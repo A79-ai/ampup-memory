@@ -14,44 +14,10 @@
   min-width: 0;
   scroll-margin-top: 12px;
 }
-.lr-focused {
-  border-color: var(--accent);
-  box-shadow: inset 3px 0 0 var(--accent);
-}
-.lr-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.lr-date {
-  margin-left: auto;
-}
-.lr-badge-team {
-  border-color: transparent;
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-.lr-badge-mine {
-  border-color: transparent;
-  background: var(--code-bg);
-  color: var(--ink);
-}
 .lr-title {
   margin: 10px 0 4px;
   font-size: 17px;
   line-height: 1.3;
-}
-.lr-title-link {
-  all: unset;
-  cursor: pointer;
-}
-.lr-title-link:hover {
-  text-decoration: underline;
-}
-.lr-when {
-  margin: 0 0 10px;
-  color: var(--muted);
 }
 .lr-card code {
   font-family: var(--mono, ui-monospace, monospace);
@@ -123,250 +89,10 @@
 .lr-more .lr-sec {
   margin-top: 8px;
 }
-.lr-advice {
-  margin: 12px 0 0;
-}
 
-/* A card's foot: where it came from, and where it was served, each opening a panel below. */
-.lr-prov {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
-  flex-wrap: wrap;
-  margin-top: 16px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
-}
-.lr-prov-btn,
-.lr-prov-text {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  padding: 5px 8px;
-  margin: 0 -8px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  font-size: 13px;
-  line-height: 1.3;
-  text-align: left;
-}
-.lr-prov-btn {
-  cursor: pointer;
-  transition: background-color 160ms cubic-bezier(0.16, 1, 0.3, 1), color 160ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-.lr-prov-btn:hover:not(:disabled),
-.lr-prov-btn[aria-expanded="true"] {
-  background: color-mix(in srgb, var(--line) 55%, transparent);
-  color: var(--ink);
-}
-.lr-prov-btn:focus-visible {
-  outline: 2px solid color-mix(in srgb, currentColor 45%, transparent);
-  outline-offset: 1px;
-}
-.lr-prov-btn:disabled {
-  cursor: default;
-}
-.lr-prov-served {
-  margin-left: auto;
-}
-.lr-prov-n {
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--ink);
-}
-.lr-prov-btn .lr-dots {
-  margin: 0 0 0 2px;
-  flex-wrap: nowrap;
-}
-.lr-prov-btn .lr-dot {
-  width: 6px;
-  height: 6px;
-}
-.lr-prov-chev {
-  flex: none;
-  opacity: 0.7;
-  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-.lr-prov-btn[aria-expanded="true"] .lr-prov-chev {
-  transform: rotate(180deg);
-}
-.lr-panel {
-  margin-top: 8px;
-  padding: 4px 0 0;
-}
-.lr-panel-sum {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin: 0 0 4px;
-}
-.lr-panel-sum .lr-dots {
-  margin: 0;
-}
-.lr-sr {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-}
-.lr-trail {
-  min-width: 0;
-}
-.lr-trail-head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.lr-trail-head h3 {
-  margin: 0;
-  font-size: 14px;
-}
-.lr-dots {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 3px;
-  margin: 6px 0 4px;
-}
-.lr-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--line);
-}
-.lr-dot-ok {
-  background: var(--ok);
-}
-.lr-dot-bad {
-  background: var(--error);
-}
-.lr-rows {
-  list-style: none;
-  margin: 4px 0 0;
-  padding: 0;
-}
-.lr-row {
-  display: flex;
-  gap: 8px;
-  padding: 7px 0;
-  border-bottom: 1px solid var(--line);
-}
-.lr-row:last-child {
-  border-bottom: 0;
-}
-.lr-row-text {
-  min-width: 0;
-  flex: 1;
-}
-.lr-row-q {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-/* A question is a link to its transcript, at most three lines; a long URL in it breaks anywhere. */
-.lr-q {
-  display: block;
-  min-width: 0;
-  max-width: 100%;
-  white-space: normal;
-}
-.lr-q-text {
-  overflow-wrap: anywhere;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.lr-mark {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  margin-top: 1px;
-  border-radius: 50%;
-  font-size: 11px;
-  font-weight: 700;
-  background: var(--code-bg);
-  border: 1px solid var(--line);
-  color: var(--muted);
-}
-.lr-mark-ok {
-  background: color-mix(in srgb, var(--ok) 18%, transparent);
-  border-color: transparent;
-  color: var(--ok);
-}
-.lr-mark-bad {
-  background: color-mix(in srgb, var(--error) 16%, transparent);
-  border-color: transparent;
-  color: var(--error);
-}
-.lr-mark-open {
-  background: none;
-  border-style: dashed;
-}
-.lr-pill {
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: 0 7px;
-  font-size: 11px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-.lr-pill-ok {
-  border-color: transparent;
-  background: color-mix(in srgb, var(--ok) 18%, transparent);
-  color: var(--ok);
-}
-.lr-prs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 4px;
-}
-.lr-pr {
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 0 6px;
-  font-size: 11px;
-  color: var(--muted);
-  text-decoration: none;
-  white-space: nowrap;
-}
-a.lr-pr:hover {
-  border-color: var(--muted);
-}
-.lr-pr-ok {
-  color: var(--ok);
-}
-.lr-pr-bad {
-  color: var(--error);
-}
-.lr-trail-foot {
-  margin: 6px 0 0;
-}
 .lr-empty ol {
   margin: 8px 0 0;
   padding-left: 20px;
-}
-
-@media (max-width: 900px) {
-  .lr-prov-served {
-    margin-left: -8px;
-  }
-  .lr-date {
-    margin-left: 0;
-  }
 }
 
 /* Advice as a list beside the one picked (Learned): its search and filter over the tiles (which count what they
@@ -388,9 +114,6 @@ a.lr-pr:hover {
 .lv-top p {
   margin: 0;
   max-width: 70ch;
-}
-.lv-scope {
-  padding: 0 var(--lv-in, 24px);
 }
 .lv-tiles {
   display: grid;
@@ -1041,20 +764,6 @@ a.lr-pr:hover {
   margin: 14px 0 0;
   font-size: 14px;
 }
-.lv-review {
-  margin: 16px 0 0;
-  padding: 14px 16px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface);
-}
-.lv-review p {
-  margin: 0 0 8px;
-}
-.lv-review-actions {
-  display: flex;
-  gap: 8px;
-}
 .lv-tabs {
   display: flex;
   gap: 26px;
@@ -1165,34 +874,6 @@ a.lr-pr:hover {
 }
 .lv-when dd {
   margin: 0;
-}
-.lv-history {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.lv-history li {
-  display: grid;
-  grid-template-columns: 14px minmax(0, 1fr);
-  gap: 10px;
-}
-.lv-dot {
-  width: 10px;
-  height: 10px;
-  margin-top: 6px;
-  border-radius: 50%;
-  border: 2px solid var(--muted);
-}
-.lv-dot.now {
-  background: var(--ink);
-  border-color: var(--ink);
-}
-.lv-hist-title {
-  color: var(--ink);
-  font-weight: 500;
 }
 .lv-pad {
   padding: 12px 16px;
@@ -1324,34 +1005,7 @@ a.lr-pr:hover {
   color: var(--error) !important;
 }
 
-/* Served: the tiles and the sessions. */
-.lv-mini {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-  margin: 4px 0 16px;
-}
-.lv-mini > div {
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-}
-.lv-mini dt {
-  color: var(--muted);
-  font-size: 12px;
-}
-.lv-mini dd {
-  margin: 4px 0 0;
-  font-size: 20px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.lv-mini small {
-  display: block;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 400;
-}
+/* Served's sessions. */
 .lv-table {
   width: 100%;
   border-collapse: collapse;
@@ -1494,11 +1148,6 @@ a.lr-pr:hover {
     overflow-y: auto;
     /* No overscroll containment: once the page has scrolled and a column sticks to the window's top, a wheel past
        the column's top must carry on to the page, or the page's head above it can never be scrolled back to. */
-  }
-}
-@media (max-width: 860px) {
-  .lv-mini {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

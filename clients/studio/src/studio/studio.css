@@ -425,9 +425,6 @@
 .st-subhead .st-quiet {
   font-weight: 400;
 }
-.st-crumb {
-  margin: 12px 16px 0;
-}
 .st-nowrap {
   white-space: nowrap;
 }
@@ -495,17 +492,6 @@
   opacity: 0.5;
   cursor: default;
 }
-.st-empty {
-  margin: 40px 16px;
-  max-width: 56ch;
-}
-.st-empty h2 {
-  font-size: 20px;
-  margin-bottom: 8px;
-}
-.st-empty .st-btn {
-  margin-top: 16px;
-}
 .st-answer {
   white-space: pre-wrap;
 }
@@ -527,16 +513,6 @@
 }
 .st-chip:hover {
   border-color: var(--ink-2);
-}
-.st-trail {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 24px;
-  width: 100%;
-}
-.st-trail h3 {
-  font-size: 14px;
-  margin-bottom: 6px;
 }
 .st-uses {
   margin: 0;
@@ -580,46 +556,8 @@
   outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
-@container studio (max-width: 960px) {
-  .st-trail {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
 
-/* A conversation's trace (Trace.tsx): the transcript as numbered steps, what it used beside it. */
-.st-trace-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
-  gap: 24px;
-  margin: 20px 16px 0;
-  align-items: start;
-}
-.st-trace-main {
-  display: grid;
-  gap: 14px;
-  min-width: 0;
-}
-.st-trace-q {
-  margin: 0;
-  font-size: 17px;
-  max-width: 70ch;
-}
-.st-trace-side {
-  display: grid;
-  gap: 18px;
-  padding: 14px 16px;
-  border: 1px solid var(--rule);
-  border-radius: 6px;
-  background: var(--sheet);
-}
-.st-trace-side h3,
-.st-outcome h3 {
-  font-size: 14px;
-  margin-bottom: 6px;
-}
-.st-trace-side p {
-  margin: 0;
-}
+/* A conversation's trace (Trace.tsx): the transcript as numbered steps. */
 .st-steps {
   list-style: none;
   margin: 0;
@@ -688,24 +626,8 @@
   border-radius: 4px;
   padding: 6px 8px;
 }
-.st-outcome {
-  border-top: 1px solid var(--rule);
-  padding-top: 12px;
-}
 /* Each kind of step its mark: amber where advice came in, green where memory was read or written, red where a
-   call failed; the rest in ink. The same colours mark the lanes and the filters. */
-.st-trace-main {
-  --k-user: var(--ink);
-  --k-assistant: var(--ink-2);
-  --k-advice: var(--watch);
-  --k-read: var(--within);
-  --k-write: var(--within);
-  --k-session: var(--ink-2);
-  --k-tool: var(--faint);
-  --k-error: var(--out);
-  --k-system: var(--faint);
-  --k-text: var(--faint);
-}
+   call failed; the rest in ink. */
 .st-step-advice .st-step-n {
   border-color: var(--watch);
   color: var(--watch);
@@ -738,173 +660,6 @@
   outline-offset: 4px;
   border-radius: 4px;
 }
-.st-gap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 0 0 14px 20px;
-  font-size: 13px;
-  color: var(--faint);
-}
-.st-lanes {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 10px;
-  align-items: start;
-}
-.st-lanes-names {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--faint);
-}
-.st-lanes svg {
-  display: block;
-  width: 100%;
-  overflow: visible;
-}
-.st-lane-rule {
-  stroke: var(--rule-soft);
-  stroke-width: 1;
-  vector-effect: non-scaling-stroke;
-}
-.st-lane-mark {
-  cursor: pointer;
-  fill: var(--k-tool);
-}
-.st-lane-mark:hover {
-  opacity: 0.6;
-}
-.st-lane-off {
-  opacity: 0.2;
-}
-.st-lane-user {
-  fill: var(--k-user);
-}
-.st-lane-assistant {
-  fill: var(--k-assistant);
-}
-.st-lane-advice {
-  fill: var(--k-advice);
-}
-.st-lane-read,
-.st-lane-write {
-  fill: var(--k-read);
-}
-.st-lane-session {
-  fill: var(--k-session);
-}
-.st-lane-error {
-  fill: var(--k-error);
-}
-.st-trace-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-}
-.st-filter {
-  all: unset;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 0 10px;
-  border: 1px solid var(--rule);
-  border-radius: 999px;
-  font-size: 13px;
-  color: var(--ink-2);
-  background: var(--sheet);
-}
-.st-filter:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-}
-.st-filter[aria-pressed="true"] {
-  border-color: var(--ink);
-  background: var(--band);
-  color: var(--ink);
-  font-weight: 600;
-}
-.st-filter-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--k-tool);
-}
-.st-filter-user .st-filter-dot {
-  background: var(--k-user);
-}
-.st-filter-assistant .st-filter-dot {
-  background: var(--k-assistant);
-}
-.st-filter-advice .st-filter-dot {
-  background: var(--k-advice);
-}
-.st-filter-read .st-filter-dot,
-.st-filter-write .st-filter-dot {
-  background: var(--k-read);
-}
-.st-filter-session .st-filter-dot {
-  background: var(--k-session);
-}
-.st-filter-error .st-filter-dot {
-  background: var(--k-error);
-}
-.st-trace-ctx {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.st-trace-filters select,
-.st-trace-filters input {
-  font: inherit;
-  font-size: 13px;
-  color: var(--ink);
-  background: var(--sheet);
-  border: 1px solid var(--rule);
-  border-radius: 6px;
-  min-height: 30px;
-  padding: 0 8px;
-}
-.st-trace-filters input {
-  width: 14rem;
-  max-width: 100%;
-}
-.st-reward {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 22px;
-  font-weight: 700;
-}
-.st-reward-bar {
-  flex: 1;
-  height: 6px;
-  border-radius: 3px;
-  background: var(--rule-soft);
-  position: relative;
-  overflow: hidden;
-}
-.st-reward-bar::after {
-  content: "";
-  position: absolute;
-  inset: 0 auto 0 50%;
-  width: 1px;
-  background: var(--ink-2);
-}
-.st-reward-bar i {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  background: var(--within);
-}
-.st-reward-bar i.st-reward-neg {
-  background: var(--out);
-}
 .st-kv {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -916,15 +671,6 @@
 }
 .st-kv dd {
   margin: 0;
-}
-.st-served {
-  display: grid;
-  gap: 1px;
-}
-@container studio (max-width: 960px) {
-  .st-trace-layout {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 /* The ⋯ menu. */
@@ -1029,90 +775,7 @@
   padding: 12px 16px;
   margin-bottom: 16px;
 }
-.st-note-src {
-  margin: 0 0 8px;
-  font-size: 13px;
-  color: var(--ink-2);
-}
-.st-note-body {
-  max-height: 420px;
-  overflow: auto;
-  font-size: 14px;
-}
-.st-clamp {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
 
-.st-impact-note {
-  margin: 0 0 12px;
-}
-.st-impact {
-  margin: 0 0 28px;
-}
-.st-impact h2 {
-  font-size: 15px;
-  margin: 0 0 2px;
-}
-.st-impact > p {
-  margin: 0 0 8px;
-}
-.st-jump {
-  all: unset;
-  cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-.st-jump:focus-visible {
-  outline: 2px solid currentColor;
-  outline-offset: 2px;
-}
-.st-impact {
-  scroll-margin-top: 16px;
-}
-.st-impact-hurting h2 {
-  color: var(--out);
-}
-.st-items {
-  list-style: none;
-  margin: 0 0 12px;
-  padding: 0;
-  font-size: 13px;
-}
-.st-items li {
-  margin: 0 0 4px;
-}
-.st-served-text summary {
-  cursor: pointer;
-  color: var(--ink-2);
-}
-.st-served-text[open] {
-  display: grid;
-  gap: 6px;
-}
-.st-served-text .st-step-text {
-  max-height: 24rem;
-  overflow: auto;
-}
-
-/* Serving: a share drawn as a hairline bar beside its figure. */
-.st-share {
-  display: inline-block;
-  width: 64px;
-  height: 6px;
-  margin-right: 6px;
-  vertical-align: middle;
-  background: var(--rule-soft);
-  border-radius: 3px;
-  overflow: hidden;
-}
-.st-share i {
-  display: block;
-  height: 100%;
-  background: var(--ink-2);
-}
 /* A session's advice lookups, in its People row and its trace. */
 .st-lookups td {
   vertical-align: top;
@@ -1125,121 +788,6 @@
   border-bottom: 0;
 }
 
-/* The trace as one tree (Trace.tsx): the conversation's parts (its sessions), each person's message heading
-   the turn it led to, the turn's steps beneath it on the rule. */
-.st-tree,
-.st-turns {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 10px;
-}
-.st-part {
-  border: 1px solid var(--rule);
-  border-radius: 6px;
-  padding: 10px 12px 4px;
-  background: var(--sheet);
-}
-.st-part-here {
-  border-color: var(--ink-2);
-}
-.st-part-head,
-.st-turn-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 10px;
-  min-width: 0;
-}
-.st-part-head {
-  margin-bottom: 10px;
-}
-.st-part-tag {
-  border: 1px solid var(--rule);
-  border-radius: 999px;
-  padding: 0 8px;
-  color: var(--ink-2);
-}
-.st-turn > .st-steps {
-  margin-top: 8px;
-  margin-left: 28px;
-}
-.st-turn-ask {
-  flex: 1 1 0;
-  min-width: 0;
-  text-align: left;
-  font: inherit;
-  color: inherit;
-  background: none;
-  border: 0;
-  padding: 2px 0;
-  cursor: pointer;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  max-height: 14em;
-  overflow: auto;
-}
-.st-turn-ask b {
-  font-size: 12px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-.st-turn-n {
-  display: inline-grid;
-  place-items: center;
-  min-width: 22px;
-  height: 22px;
-  margin-right: 6px;
-  border-radius: 50%;
-  background: var(--ink);
-  color: var(--paper);
-  font-size: 11px;
-  vertical-align: 1px;
-}
-.st-turn-lead .st-turn-ask {
-  cursor: default;
-  font-style: italic;
-}
-.st-turn-gap {
-  margin-left: 0;
-}
-.st-fold-b {
-  display: inline-grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border: 0;
-  border-radius: 4px;
-  background: none;
-  color: var(--ink-2);
-  cursor: pointer;
-  align-self: flex-start;
-  margin-top: 2px;
-}
-.st-fold-b:hover {
-  background: var(--hover);
-}
-.st-fold-b .st-chev {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.6;
-  transition: transform 0.12s;
-}
-.st-fold-b .st-chev.open {
-  transform: rotate(90deg);
-}
-.st-tree-acts {
-  display: inline-flex;
-  gap: 12px;
-  margin-left: auto;
-}
-.st-tree-empty {
-  margin: 0 0 10px 32px;
-}
-.st-trace-q-part {
-  font-size: 15px;
-}
 button.st-step-n {
   cursor: pointer;
   font-family: inherit;
@@ -1253,14 +801,6 @@ button.st-step-n:hover {
   outline: 2px solid var(--focus);
   outline-offset: 4px;
   border-radius: 4px;
-}
-@media (max-width: 700px) {
-  .st-turn > .st-steps {
-    margin-left: 14px;
-  }
-  .st-tree-acts {
-    margin-left: 0;
-  }
 }
 
 /* With the host drawing the sections, an admin page (People, Not answered, Owners, Branches, Serving) opens as the
