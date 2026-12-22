@@ -488,6 +488,20 @@ fn assert_sees(what: &str, body: &str, want: &[String]) {
 /// The other name acme goes by (`set_names`): selecting it is selecting acme, for every caller on every path.
 const ACME_ALIAS: &str = "acme_co";
 
+/// Commits the held session rows. A flush takes every test's in this process, and fails where it wrote none and a
+/// test that ended left rows for a catalog that is gone with its folder: only that is let pass, never a failure on
+/// this test's catalog, in `dir`.
+async fn flush_sessions(dir: &std::path::Path) {
+    if let Err(e) = memstore::sessions::flush().await {
+        let e = format!("{e:#}");
+        let mine = dir.file_name().unwrap().to_str().unwrap();
+        assert!(
+            e.contains("No such file or directory") && !e.contains(mine),
+            "the session rows weren't committed: {e}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     let issuer = start_idp().await;
@@ -1101,7 +1115,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     .await;
     assert!(!tool_text(&raw).1, "{raw}");
     // Session rows are held and committed in batches: what the log holds once they are.
-    memstore::sessions::flush().await.unwrap();
+    flush_sessions(dir.path()).await;
     // The server committed them; this test's own store reads them once its cached tables catch up with the
     // server's commit (as any other reader's would), not necessarily at once.
     let start = Instant::now();
@@ -1197,7 +1211,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     )
     .await;
     assert!(!tool_text(&raw).1, "{raw}");
-    memstore::sessions::flush().await.unwrap();
+    flush_sessions(dir.path()).await;
     let listed = |bearer: String| {
         let s = s.to_string();
         async move {
@@ -1434,7 +1448,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
     // Each start keeps on its row what it handed (`handover`, as the log's columns hold it once committed): carol's
     // names her own sessions alone, and no one else's start names any of hers, handed or withheld.
-    memstore::sessions::flush().await.unwrap();
+    flush_sessions(dir.path()).await;
     let start = Instant::now();
     let log = loop {
         let log = memstore::qa_log::list(&store, &Scope::org("acme").unwrap(), None)
@@ -6010,6 +6024,30 @@ async fn cross_scope_reads(
         assert!(
             t.elapsed() < Duration::from_secs(20),
             "acme's and a1's xdupsource episodes never both showed"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Neither wait above needs a1's own facts: acme's xdupsource answers the search, and `get_episode` reads the
+    // episodes, a table refreshed apart from the facts'. Wait until a1 read alone finds both of its new facts.
+    let a1_reader = &callers
+        .iter()
+        .find(|c| c.name == "a1 reader key")
+        .unwrap()
+        .bearer;
+    loop {
+        let (_, body) = post(
+            &format!("{s}/search"),
+            a1_reader,
+            &json!({"calls": [["owner", 50]]}),
+        )
+        .await;
+        if body.contains("xdupsame") && body.contains("xdupsource") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "a1's own facts never showed: {body}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
