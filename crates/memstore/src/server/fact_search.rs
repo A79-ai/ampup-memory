@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::reads::{self, Reads};
+use crate::stage_timing::Search as Stage;
 use crate::{FactId, Principal, Store, search};
 
 /// One fact search, as a caller asks it.
@@ -133,6 +134,7 @@ pub(super) async fn walk(
     rank: search::Rank,
     origins: &[String],
 ) -> Result<Found> {
+    let _t = (!origins.is_empty()).then(|| Stage::Graph.start());
     let only = only(plan);
     let hits = reads
         .walk(
@@ -245,7 +247,7 @@ pub(super) fn cut(reads: &Reads, found: &mut Found, depth: usize, explain: bool)
 /// extraction's route (`Decider::on_extraction_route`): its searches page and are judged as before. A caller that
 /// widens its search for the recall judge asks this first: a search the model orders isn't judged again.
 pub(super) async fn ranks_judged(reads: &Reads, store: &Store) -> bool {
-    match store.directory().await {
+    match directory(store).await {
         Ok(d) => {
             let scope = reads.scope();
             d.dir.ranks_judged(scope)
@@ -257,11 +259,17 @@ pub(super) async fn ranks_judged(reads: &Reads, store: &Store) -> bool {
     }
 }
 
+/// The directory a search reads its scope's settings from.
+async fn directory(store: &Store) -> Result<std::sync::Arc<crate::people::directory::Folded>> {
+    let _t = Stage::AccessChecks.start();
+    store.directory().await
+}
+
 /// The ranking `plan` searches with (and a caller's source-text search beside it).
 pub(super) async fn rank(reads: &Reads, store: &Store, plan: &Plan<'_>) -> search::Rank {
     // The scope's admins may have asked for the earlier ranking (`Settings::classic_ranking`), or for the graph
     // (`Settings::graph_ranking`); the classic ranking wins.
-    let (classic, graph) = match store.directory().await {
+    let (classic, graph) = match directory(store).await {
         Ok(d) => (
             d.dir.ranks_classic(reads.scope()),
             d.dir.ranks_by_graph(reads.scope()),

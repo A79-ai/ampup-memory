@@ -115,6 +115,7 @@ pub async fn judged<T>(
             return keep(hits);
         }
     };
+    let _t = crate::stage_timing::Search::Judge.start();
     // Every fact past the pinned hits, with its hit and its place in it (0 the hit's own).
     let (of, lines): (Vec<(usize, usize)>, Vec<String>) = hits
         .iter()

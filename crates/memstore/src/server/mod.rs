@@ -704,6 +704,10 @@ pub async fn serve_with(
     );
     metrics.register(Box::new(routing::SLOW_ROUTES.clone()));
     metrics.register(Box::new(crate::advice_timing::SECONDS.clone()));
+    metrics.register(Box::new(crate::stage_timing::SEARCH_STAGE_SECONDS.clone()));
+    metrics.register(Box::new(crate::stage_timing::SEARCH_ROWS_READ.clone()));
+    metrics.register(Box::new(crate::stage_timing::WRITE_STAGE_SECONDS.clone()));
+    metrics.register(Box::new(crate::stage_timing::SEARCHABLE_SECONDS.clone()));
     metrics.register(Box::new(crate::extract::train_log::queue::WRITES.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
@@ -10539,9 +10543,11 @@ async fn handle(
     // to its answer ([`crate::lagging_past_endings`]): none takes away what a reader may read, and on a busy memory
     // one lands every minute or so, each a build the read would wait seconds for. A session's start, which writes,
     // and every write, forget and read of what was just written are served as before.
-    let advice_call = !internal
-        && path == "/mcp"
-        && tool_call(&body).is_some_and(|(p, _)| p == audit::mcp_path("get_advice"));
+    let tool = match !internal && path == "/mcp" {
+        true => tool_call(&body).map(|(p, _)| p),
+        false => None,
+    };
+    let advice_call = tool == Some(audit::mcp_path("get_advice"));
     if view.is_main() && (browse || advice_route || advice_call) {
         crate::lag_past_endings_here();
         crate::phases::mark("reads past endings");
@@ -10568,6 +10574,9 @@ async fn handle(
             return Ok(reply(StatusCode::OK, v));
         }
     }
+    // A search's wait for what its caller may read, for `/metrics`.
+    let a_search = path == "/search" || tool == Some(audit::mcp_path("search_memory"));
+    let access = a_search.then(|| crate::stage_timing::Search::AccessChecks.start());
     // What the request reads: the selected branch, pinned to the selected workspace snapshot if any.
     let pinning =
         crate::workspace::read_session(&store, &scope, view.branch.as_deref(), view.at.as_deref());
@@ -10617,6 +10626,7 @@ async fn handle(
         }
         (_, None) => pinning.await,
     };
+    drop(access);
     // The hook's turn, given back while it pinned, taken again before its work goes on: or, none free in time, the
     // answer that the memory is busy, as at first.
     if let Some(h) = ratelimit::held()

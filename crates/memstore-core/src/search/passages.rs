@@ -27,6 +27,7 @@ use lance_index::scalar::{
 };
 
 use crate::search::{self, informative, terms};
+use crate::stage_timing::{SEARCH_ROWS_READ, Search as Stage};
 use crate::{Principal, Scope, Store, Vis};
 
 #[path = "passages_v2.rs"]
@@ -1503,6 +1504,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             if RECHECKING.lock().unwrap().insert(p_uri.clone()) {
                 let (store, scope, o) = (store.clone(), scope.clone(), o.clone());
                 tokio::spawn(async move {
+                    let _t = Stage::IndexReopenBackground.start();
                     if let Err(e) = recheck(&store, &scope, Some(o), true).await {
                         eprintln!(
                             "memstore: checking the passage index of {scope} failed (searching the one open): {e:#}"
@@ -1517,6 +1519,11 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             return Ok(o.clone());
         }
     }
+    // Opened here before (and dropped since by an update): a reopen, as one past its staleness is.
+    let _t = match OPENED.lock().unwrap().contains(&p_uri) {
+        true => Stage::IndexReopen.start(),
+        false => Stage::IndexOpen.start(),
+    };
     recheck(store, scope, cached, false).await
 }
 
@@ -1744,7 +1751,9 @@ pub async fn keep_current(
         None if !OPENED.lock().unwrap().contains(&p_uri) => return Ok(()),
         _ => {}
     }
+    let reopening = Stage::IndexReopenBackground.start();
     let fresh = recheck(store, scope, cached.clone(), true).await?;
+    drop(reopening);
     if cached.is_some_and(|o| o.loaded == fresh.loaded) {
         return Ok(());
     }
@@ -1894,6 +1903,7 @@ async fn index_for(
     if let Some(o) = OPEN.lock().unwrap().get(&key).cloned() {
         return Ok(o);
     }
+    let _t = Stage::IndexOpen.start();
     // The parts are opened at once: none needs another, and each is a storage round trip or more.
     let ((files_version, held), passages, occurrences) = tokio::try_join!(
         async {
@@ -2167,7 +2177,9 @@ async fn search_once(
     let shown = |file: &str, p: &Passage, text: &str| {
         placed(file, p) && !vis.holds_forgotten(&p.source, text)
     };
+    let reading_tail = Stage::Tail.start();
     let tail = tail(store, scope, &files, &index.held, &wanted).await?;
+    drop(reading_tail);
     mark!("tail");
     let tail_len = tail.len();
     let mut sql = filter.to_sql();
@@ -2374,6 +2386,7 @@ async fn search_once(
             return anyhow::Ok(None);
         };
         let q_t = std::time::Instant::now();
+        let timer = list_stage(q.is_some()).start();
         let ids = match q {
             Some(q) => match flat(ds, q, fetch).await? {
                 Some(ids) => ids,
@@ -2396,6 +2409,7 @@ async fn search_once(
                 search::rows::ids(scan).await?
             }
         };
+        drop(timer);
         let ms = q_t.elapsed().as_millis();
         let wanted: Vec<u64> = ids.iter().map(|(id, _)| *id).collect();
         let rows_t = std::time::Instant::now();
@@ -2405,7 +2419,9 @@ async fn search_once(
     let embedded_at = std::sync::Mutex::new(None);
     let first_vector = async {
         // None without an embedder (the local model not fetched, and offline): the keyword list alone.
+        let embedding = Stage::Embed.start();
         let q_vec = search::embed_query(text).await.map(Float32Array::from);
+        drop(embedding);
         *embedded_at.lock().unwrap() = Some(t0.elapsed().as_secs_f64() * 1000.0);
         let first = match q_vec.as_ref() {
             Some(q) => first_list(Some(q)).await?,
@@ -2471,6 +2487,7 @@ async fn search_once(
                         return anyhow::Ok((by_vector, ids, ms, Some(rows_ms)));
                     }
                     let q_t = std::time::Instant::now();
+                    let _t = list_stage(by_vector).start();
                     // Without a vector index, the embeddings held in memory are searched.
                     let flat = match q_vec.filter(|_| by_vector) {
                         Some(q) => flat(ds, q, fetch).await?,
@@ -2639,6 +2656,14 @@ async fn search_once(
     Ok(out)
 }
 
+/// The stage a ranked list is timed as.
+fn list_stage(by_vector: bool) -> Stage {
+    match by_vector {
+        true => Stage::Vector,
+        false => Stage::Keyword,
+    }
+}
+
 /// What a row of the part searched by keyword and vector stands for: a passage of the first layout (its data
 /// file and the passage), or a text of the deduplicated one with every place it occurs, newest first.
 enum Cand {
@@ -2726,6 +2751,28 @@ impl std::fmt::Display for Taken {
 /// its text's own: a text none of whose places it keeps is [`Cand::Hidden`], its text not read. Either way only
 /// [`Cand::pick`] shows a row.
 async fn candidates(
+    index: &OpenIndex,
+    ds: &Dataset,
+    ids: &[u64],
+    keep: &impl Fn(&str, &Passage) -> bool,
+    reads: Reads,
+) -> Result<(HashMap<u64, Cand>, Taken)> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let _t = Stage::RowReads.start();
+    let (rows, taken) = candidates_read(index, ds, ids, keep, reads).await?;
+    for (part, n) in [
+        ("keys", taken.keys),
+        ("texts", taken.texts),
+        ("occurrences", taken.occurrences),
+    ] {
+        SEARCH_ROWS_READ.with_label_values(&[part]).inc_by(n as u64);
+    }
+    Ok((rows, taken))
+}
+
+async fn candidates_read(
     index: &OpenIndex,
     ds: &Dataset,
     ids: &[u64],
