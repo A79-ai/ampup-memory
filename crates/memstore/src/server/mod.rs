@@ -13316,6 +13316,9 @@ async fn keyed_listener(
 
 /// The file a local server's first start writes its admin key to, in its data directory, readable by its owner alone.
 pub const ADMIN_KEY_FILE: &str = "admin.key";
+/// Marks a data folder whose first start made its admin key: no later start makes one, even with every admin key
+/// revoked (a revoked key is gone from the directory, so the directory alone can't tell).
+pub const ADMIN_KEY_MADE: &str = "admin.key.made";
 
 /// A local server's admin key ([`KeyRole::Admin`]), made on its first start with a keyed port: `AMPUP_MEMORY_ADMIN_KEY`
 /// if set, else 256 random bits, kept in the directory as its hash and written to [`ADMIN_KEY_FILE`] (mode 0600). The
@@ -13332,12 +13335,23 @@ async fn first_admin_key(store: &Store, dir: &std::path::Path, org: &str) -> Res
         .get(org)
         .is_some_and(|o| o.keys.values().any(|k| k.role == KeyRole::Admin));
     if held {
+        let made = dir.join(ADMIN_KEY_MADE);
+        if !made.exists() {
+            std::fs::write(&made, "").with_context(|| format!("write {}", made.display()))?;
+        }
         if !file.exists() {
             eprintln!(
                 "ampup-memory: {org} has an admin key, and {} is gone: make another with `ampup-memory apikey create --name <name> --role admin --local-server http://127.0.0.1:<port>` and revoke the old one",
                 file.display()
             );
         }
+        return Ok(());
+    }
+    // Made once: a revoked admin key stays revoked, and AMPUP_MEMORY_ADMIN_KEY never brings one back.
+    if dir.join(ADMIN_KEY_MADE).exists() {
+        eprintln!(
+            "ampup-memory: {org} has no admin key (its first was made, then revoked): make another with `ampup-memory apikey create --name <name> --role admin --local-server http://127.0.0.1:<port>`"
+        );
         return Ok(());
     }
     let key = match std::env::var("AMPUP_MEMORY_ADMIN_KEY") {
@@ -13389,6 +13403,8 @@ async fn first_admin_key(store: &Store, dir: &std::path::Path, org: &str) -> Res
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &file).with_context(|| format!("write {}", file.display()))?;
+    std::fs::write(dir.join(ADMIN_KEY_MADE), "")
+        .with_context(|| format!("write {}", dir.join(ADMIN_KEY_MADE).display()))?;
     eprintln!(
         "ampup-memory: admin key written to {} (readable by this user alone, and logged nowhere): ampup-memory-client admin login --url <this server's keyed address> --key-file <that file>",
         file.display()
@@ -14399,6 +14415,12 @@ async fn directory_change(
             && m.get("org").is_none_or(Value::is_null)
         {
             m.insert("org".into(), json!(local));
+        }
+        if req["org"].as_str() != Some(local.as_str()) {
+            return Err(Refused(format!(
+                "a local server serves its own org ({local:?}) alone"
+            ))
+            .into());
         }
         // The directory holds the local org with no people or teams, there is no operator's catalog of orgs, and no
         // Kubernetes to run dream jobs.

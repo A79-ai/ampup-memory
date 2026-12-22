@@ -21,9 +21,12 @@ const FILE: &str = "admin.json";
 pub enum AdminCmd {
     /// Save a server and its admin key, checked against the server first
     Login {
-        /// The server's keyed address, as the admin reaches it: http://<host>:8090
+        /// The server's keyed address, as the admin reaches it: https://<host>, or http://127.0.0.1:8090 on its machine
         #[arg(long)]
         url: String,
+        /// Send the key over plain http to a host that isn't this machine (it travels unencrypted)
+        #[arg(long)]
+        allow_http: bool,
         /// A file holding the admin key: the data folder's admin.key, copied here (read once, not kept)
         #[arg(long, conflicts_with = "key_stdin")]
         key_file: Option<std::path::PathBuf>,
@@ -270,6 +273,8 @@ fn server() -> Result<Server, Exit> {
         std::env::var("AMPUP_MEMORY_ADMIN_URL"),
         std::env::var("AMPUP_MEMORY_ADMIN_KEY"),
     ) {
+        let allow = std::env::var("AMPUP_MEMORY_ADMIN_ALLOW_HTTP").is_ok_and(|v| v == "1");
+        check_url(&url, allow)?;
         return Ok(Server { url, key });
     }
     let s = load()?;
@@ -277,9 +282,36 @@ fn server() -> Result<Server, Exit> {
     s.servers.get(&name).cloned().ok_or_else(|| {
         Exit(
             3,
-            "not signed in as a server's admin: ampup-memory-client admin login --url http://<host>:8090 --key-file admin.key".into(),
+            "not signed in as a server's admin: ampup-memory-client admin login --url http://127.0.0.1:8090 --key-file admin.key".into(),
         )
     })
+}
+
+/// The admin key goes over https, or plain http to this machine alone, unless the admin says otherwise.
+fn check_url(url: &str, allow_http: bool) -> Result<(), Exit> {
+    let plain = url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+    if plain && !allow_http && !crate::local::loopback(url) {
+        return Err(Exit(
+            2,
+            format!(
+                "{url} is plain http to another machine, so the admin key would travel unencrypted: use https, an ssh tunnel to 127.0.0.1, or --allow-http (AMPUP_MEMORY_ADMIN_ALLOW_HTTP=1)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Text from a server, safe to print on a terminal: control and bidi-override characters become spaces.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
 }
 
 async fn call(s: &Server, route: &str, body: &Value) -> Result<Value, Exit> {
@@ -326,7 +358,7 @@ pub async fn run(cmd: AdminCmd, as_json: bool) -> i32 {
     match go(cmd, as_json).await {
         Ok(()) => 0,
         Err(Exit(code, msg)) => {
-            eprintln!("ampup-memory-client admin: {msg}");
+            eprintln!("ampup-memory-client admin: {}", printable(&msg));
             code
         }
     }
@@ -343,6 +375,7 @@ async fn go(cmd: AdminCmd, as_json: bool) -> Result<(), Exit> {
     match cmd {
         AdminCmd::Login {
             url,
+            allow_http,
             key_file,
             key_stdin,
             name,
@@ -364,6 +397,7 @@ async fn go(cmd: AdminCmd, as_json: bool) -> Result<(), Exit> {
                     ));
                 }
             };
+            check_url(&url, allow_http)?;
             let key = key.trim().to_string();
             if !key.starts_with(crate::KEY_PREFIX) {
                 return Err(Exit(2, "that isn't an AmpUp Memory key (msk_…)".into()));
@@ -1125,7 +1159,7 @@ fn cell(col: &str, v: &Value) -> String {
         }
         other => other.to_string(),
     };
-    let s = s.replace(['\n', '\r', '\t'], " ");
+    let s = printable(&s);
     match s.chars().count() > 60 {
         true => format!("{}…", s.chars().take(59).collect::<String>()),
         false => s,

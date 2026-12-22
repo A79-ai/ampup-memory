@@ -497,6 +497,29 @@ async fn the_first_start_writes_an_admin_key_the_keyed_port_takes_for_the_local_
     assert_eq!(status, 200, "{text}");
     let (status, _) = post("/admin", Some(&admin_key), json!({"op": "show"})).await;
     assert_eq!(status, 401);
+    // And stays revoked: the next start makes no admin key, nor takes the revoked one back from the environment.
+    drop(_server);
+    std::fs::remove_file(&file).unwrap();
+    let (port, keyed) = (free_port(), free_port());
+    let keyed_env = keyed.to_string();
+    let _server = serve_local(
+        dir.path(),
+        port,
+        &[
+            ("AMPUP_MEMORY_KEYED_PORT", keyed_env.as_str()),
+            ("AMPUP_MEMORY_ADMIN_KEY", admin_key.as_str()),
+        ],
+    )
+    .await;
+    assert!(!file.exists());
+    let res = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{keyed}/admin"))
+        .bearer_auth(&admin_key)
+        .json(&json!({"op": "show"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 401);
 }
 
 /// A tool call on `port` with `key` as the bearer: the status, the tool's text and whether it failed.

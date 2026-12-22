@@ -171,7 +171,9 @@ A `serve --local` server with a keyed port writes an admin key to `DIR/admin.key
 logs only where it is. That key is taken on the keyed port's `/admin` and `/browse` alone; reader and writer keys are
 refused there (403). Lost, make another on the server's own port: `ampup-memory apikey create --name N --role admin
 --local-server http://127.0.0.1:<port>`; `revoke` the old one. `AMPUP_MEMORY_ADMIN_KEY` sets the first key instead of a
-generated one. Output is a table on a terminal, JSON otherwise (or with `--json`). Exit codes: 2 usage, 3 refused, 4
+generated one. The first key is made once (`DIR/admin.key.made`): a later start never makes another, nor brings back a
+revoked one. `login` refuses plain `http://` to another machine unless given `--allow-http`
+(`AMPUP_MEMORY_ADMIN_ALLOW_HTTP=1`): use https or an ssh tunnel to `127.0.0.1`. Output is a table on a terminal, JSON otherwise (or with `--json`). Exit codes: 2 usage, 3 refused, 4
 not found, 5 can't connect.
 
 | Command | What it does |
