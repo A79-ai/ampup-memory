@@ -1050,9 +1050,108 @@ fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
         .collect()
 }
 
+/// The vectors `index` holds of `wanted` texts, by text, from its rows of `episodes`. A read that fails leaves its texts
+/// out (they are embedded).
+async fn vectors_of(
+    index: &Dataset,
+    episodes: &[String],
+    wanted: &HashSet<&String>,
+) -> HashMap<String, Vec<f32>> {
+    let mut out = HashMap::new();
+    for part in episodes.chunks(500) {
+        let ids: Vec<String> = part.iter().map(|e| lit(e)).collect();
+        let read = async {
+            let mut scan = index.scan();
+            scan.filter(&format!("`episode_id` IN ({})", ids.join(", ")))?
+                .project(&["text", "vec"])?;
+            let mut batches = scan.try_into_stream().await?;
+            while let Some(b) = batches.try_next().await? {
+                let t = b.column(0).as_string::<i32>();
+                let v = b.column(1).as_fixed_size_list();
+                for i in 0..b.num_rows() {
+                    let text = t.value(i).to_string();
+                    if wanted.contains(&text) && !out.contains_key(&text) {
+                        let row = v.value(i);
+                        let f = row.as_primitive::<arrow_array::types::Float32Type>();
+                        out.insert(text, f.values().to_vec());
+                    }
+                }
+            }
+            anyhow::Ok(())
+        };
+        if let Err(e) = read.await {
+            eprintln!(
+                "memstore: {}: known vectors not read ({e:#}); embedding those texts",
+                index.uri()
+            );
+            return out;
+        }
+    }
+    out
+}
+
+/// How many earlier versions of its new documents an update looks through for their texts, this many at a time.
+const EARLIER: usize = 64;
+const EARLIER_AT_ONCE: usize = 4;
+/// So few texts without a vector are embedded rather than looked for in versions older still.
+const FEW: usize = 32;
+
+/// The vectors `index` holds of the texts of `out` that `known` lacks, from the earlier versions of the documents `rows`
+/// (episodes of `files`) are versions of. A document written again as it grows (an agent's conversation, a page) is
+/// mostly the text it was: on one production deployment 98% and more of a document of 1,280 passages, embedded whole
+/// again at each of its hundreds of versions. The newest are looked through first; an old one may be the only one left
+/// with a passage, as a prune takes the copies out.
+async fn earlier_vectors(
+    index: &Dataset,
+    files: &HashMap<String, Arc<Vec<RecordBatch>>>,
+    rows: &[(String, EpisodeRow)],
+    out: &[(String, String, Passage)],
+    known: &HashMap<String, Vec<f32>>,
+) -> HashMap<String, Vec<f32>> {
+    let mut found = HashMap::new();
+    let mut wanted: HashSet<&String> = out
+        .iter()
+        .map(|r| &r.2.text)
+        .filter(|t| !known.contains_key(*t))
+        .collect();
+    if wanted.is_empty() {
+        return found;
+    }
+    let sources: HashSet<&str> = out
+        .iter()
+        .filter(|r| wanted.contains(&r.2.text))
+        .map(|r| r.2.source.as_str())
+        .collect();
+    let new: HashSet<&str> = rows.iter().map(|(_, r)| r.id.as_str()).collect();
+    let mut earlier: Vec<(i64, String)> = files
+        .values()
+        .flat_map(|bs| bs.iter())
+        .flat_map(|b| {
+            let (id, source) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
+            let at = crate::timestamps(b, "occurred_at");
+            (0..b.num_rows())
+                .filter(|&i| sources.contains(source[i].as_str()) && !new.contains(id[i].as_str()))
+                .map(|i| (at[i].unwrap_or_default(), id[i].clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    earlier.sort_unstable_by(|a, b| b.cmp(a));
+    earlier.dedup_by(|a, b| a.1 == b.1);
+    let ids: Vec<String> = earlier.into_iter().map(|e| e.1).take(EARLIER).collect();
+    for (n, part) in ids.chunks(EARLIER_AT_ONCE).enumerate() {
+        if wanted.is_empty() || n > 0 && wanted.len() <= FEW {
+            break;
+        }
+        let more = vectors_of(index, part, &wanted).await;
+        wanted.retain(|t| !more.contains_key(*t));
+        found.extend(more);
+    }
+    found
+}
+
 /// Bring a scope's passage index up to date: drop rows of episodes files no longer current,
 /// chunk the episodes of files it doesn't hold and embed the chunks it has no vector for (a
-/// rewritten file keeps its chunks' vectors), a part of the episodes at a time as the facts
+/// rewritten file keeps its chunks' vectors, and a document's new version those of the text it kept), a part of the episodes at a time as the facts
 /// index is written (see `search::Progress`), rebuild the indexes, then mark those files (the
 /// commit point of an update). Returns (passages written, files, chunks embedded).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
@@ -1264,7 +1363,10 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
                 out.push((file.clone(), r.commit.clone(), passage(r, i as i32, text)));
             }
         }
-        let known = reuse.vectors(out.iter().map(|r| &r.2.text)).await;
+        let mut known = reuse.vectors(out.iter().map(|r| &r.2.text)).await;
+        if let Some(index) = before.first() {
+            known.extend(earlier_vectors(index, &files, &rows, &out, &known).await);
+        }
         let missing: Vec<String> = out
             .iter()
             .map(|r| &r.2.text)
@@ -1295,7 +1397,8 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         n_missing += missing.len();
         n_episodes += chunk.iter().map(|(_, b)| b.num_rows()).sum::<usize>();
         eprintln!(
-            "memstore: passage index of {}: wrote {} of {total} episodes ({n_out} passages)",
+            "memstore: passage index of {}: wrote {} of {total} episodes ({n_out} passages, {n_missing} without a \
+             vector in it)",
             scope.namespace(),
             resumed + n_episodes
         );

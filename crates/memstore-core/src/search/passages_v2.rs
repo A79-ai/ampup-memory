@@ -462,52 +462,6 @@ async fn drop_all_orphans(t_uri: &str, o_uri: &str) -> Result<usize> {
     Ok(orphans.len())
 }
 
-/// The vectors the first layout's index holds of `wanted` texts, read from its rows of `episodes`: the first
-/// layout is updated before this one, so a text new here was mostly embedded there already.
-async fn first_layout_vectors(
-    first: Option<&Dataset>,
-    episodes: &[String],
-    wanted: &HashSet<&String>,
-) -> HashMap<String, Vec<f32>> {
-    let mut out = HashMap::new();
-    let Some(d) = first else {
-        return out;
-    };
-    for part in episodes.chunks(500) {
-        let list: Vec<String> = part.iter().map(|e| lit(e)).collect();
-        let read = async {
-            let mut scan = d.scan();
-            scan.filter(&format!("`episode_id` IN ({})", list.join(", ")))?
-                .project(&["text", "vec"])?;
-            let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
-            anyhow::Ok(batches)
-        };
-        let batches = match read.await {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!(
-                    "memstore: {}: known vectors not read ({e:#}); embedding those texts",
-                    d.uri()
-                );
-                return out;
-            }
-        };
-        for b in &batches {
-            let t = b.column(0).as_string::<i32>();
-            let v = b.column(1).as_fixed_size_list();
-            for i in 0..b.num_rows() {
-                let text = t.value(i);
-                if wanted.contains(&text.to_string()) && !out.contains_key(text) {
-                    let row = v.value(i);
-                    let f = row.as_primitive::<arrow_array::types::Float32Type>();
-                    out.insert(text.to_string(), f.values().to_vec());
-                }
-            }
-        }
-    }
-    out
-}
-
 fn texts_batch(rows: &[(String, String, Vec<f32>)]) -> Result<RecordBatch> {
     let vec: ArrayRef = Arc::new(FixedSizeListArray::try_new(
         Arc::new(Field::new("item", DataType::Float32, true)),
@@ -814,7 +768,12 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let known = first_layout_vectors(first.as_ref(), &episodes, &wanted).await;
+        // Read from its rows of these episodes: the first layout is updated before this one, so a text new here was
+        // mostly embedded there already.
+        let known = match first.as_ref() {
+            Some(first) => vectors_of(first, &episodes, &wanted).await,
+            None => HashMap::new(),
+        };
         let missing: Vec<String> = wanted
             .iter()
             .filter(|t| !known.contains_key(**t))
