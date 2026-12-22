@@ -581,10 +581,12 @@ const OPEN_PAGE_MAX: usize = 200;
 /// The longest title an open trace is listed with, in characters.
 const OPEN_TITLE: usize = 200;
 
-/// A trace of an org whose members read each other's: what is kept of it, and what its first session was asked.
+/// The most titles held ([`titles`]).
+const OPEN_TITLES: usize = 20_000;
+
+/// A trace of an org whose members read each other's.
 struct Open {
     kept: Kept,
-    title: Option<String>,
 }
 
 impl Open {
@@ -616,10 +618,10 @@ impl Open {
         )
     }
 
-    fn json(&self, me: &str) -> Value {
+    fn json(&self, me: &str, title: Option<String>) -> Value {
         json!({
             "id": self.id(),
-            "title": self.title,
+            "title": title,
             "harness": self.kept.harness,
             "repo": unnamed(&self.kept.repo),
             "parts": self.kept.parts.len(),
@@ -657,29 +659,76 @@ async fn open(store: &Store, scope: &Scope) -> Result<Vec<Open>> {
             if !sessions.is_empty() && sessions.iter().all(|l| crate::sessions::discarded(l)) {
                 return None;
             }
-            let title = sessions
-                .iter()
-                .min_by_key(|l| l.asked_at)
-                .and_then(|l| {
-                    let name = l.session.as_ref().and_then(|s| s.name.as_deref());
-                    [name, l.goal.as_deref(), Some(l.question.as_str())]
-                        .into_iter()
-                        .flatten()
-                        .map(str::trim)
-                        .find(|t| !t.is_empty())
-                })
-                // Masked before it is cut: half an address is no address to the mask.
-                .map(|t| {
-                    unnamed(&crate::hook::redact(t))
-                        .chars()
-                        .take(OPEN_TITLE)
-                        .collect()
-                });
-            Some(Open { kept: k, title })
+            Some(Open { kept: k })
         })
         .collect();
     out.sort_by_cached_key(|o| (std::cmp::Reverse(o.last_at()), o.id()));
     Ok(out)
+}
+
+/// What each of `traces` is listed under: the first thing its person asked in the first part still kept, masked as its
+/// text is. Never from the session's record, which keeps what was asked after the part that says it is forgotten or
+/// aged out. None where that part asks nothing. Held by the part's episode, whose text never changes.
+async fn titles(store: &Store, scope: &Scope, traces: &[&Open]) -> Result<Vec<Option<String>>> {
+    static HELD: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let firsts: Vec<&str> = traces
+        .iter()
+        .filter_map(|o| o.kept.parts.first().map(|p| p.1.as_str()))
+        .collect();
+    let mut out: std::collections::HashMap<String, Option<String>> = {
+        let held = HELD.lock().unwrap();
+        firsts
+            .iter()
+            .filter_map(|id| Some((id.to_string(), held.get(*id)?.clone())))
+            .collect()
+    };
+    let missing: Vec<String> = firsts
+        .iter()
+        .filter(|id| !out.contains_key(**id))
+        .map(|id| id.to_string())
+        .collect();
+    // A few at a time: a part is up to a few MB.
+    for ids in missing.chunks(8) {
+        let read: Vec<(String, Option<String>)> = store
+            .episode_bodies(scope, ids.to_vec())
+            .await?
+            .into_iter()
+            .map(|(id, body)| (id, asked_first(&String::from_utf8_lossy(&body))))
+            .collect();
+        let mut held = HELD.lock().unwrap();
+        if held.len() + read.len() > OPEN_TITLES {
+            held.clear();
+        }
+        held.extend(read.iter().cloned());
+        out.extend(read);
+    }
+    Ok(traces
+        .iter()
+        .map(|o| out.get(&o.kept.parts.first()?.1).cloned().flatten())
+        .collect())
+}
+
+/// The first line of the first thing the person asked in a part's text (its `User:` turns, each line of one indented),
+/// past what the harness said for them.
+fn asked_first(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    while let Some(l) = lines.next() {
+        if l != "User:" {
+            continue;
+        }
+        let said = lines
+            .by_ref()
+            .take_while(|l| l.starts_with("  "))
+            .map(str::trim)
+            .find(|l| !l.is_empty());
+        if let Some(t) = said.filter(|t| crate::sessions::an_ask(t)) {
+            // Masked before it is cut: half an address is no address to the mask.
+            return Some(unnamed(t).chars().take(OPEN_TITLE).collect());
+        }
+    }
+    None
 }
 
 /// The one of `all` that `id` names ([`Open::id`]), exactly: never another of the same session id, which may be
@@ -706,11 +755,11 @@ pub async fn open_list(
     if req["mine"] == true {
         all.retain(|o| crate::people::directory::user_id(&o.kept.author) == me);
     }
-    let traces: Vec<Value> = all
+    let page: Vec<&Open> = all.iter().skip(offset).take(limit).collect();
+    let traces: Vec<Value> = page
         .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|o| o.json(&me))
+        .zip(titles(store, scope, &page).await?)
+        .map(|(o, title)| o.json(&me, title))
         .collect();
     let next = offset.saturating_add(traces.len());
     Ok(json!({
@@ -738,7 +787,8 @@ pub async fn open_read(
     else {
         return Ok(None);
     };
-    let mut v = o.json(&crate::people::directory::user_id(who.user()));
+    let title = titles(store, scope, &[&o]).await?.pop().flatten();
+    let mut v = o.json(&crate::people::directory::user_id(who.user()), title);
     v["text"] = json!(unnamed(page.value["text"].as_str().unwrap_or_default()));
     v["next_from"] = page.value["next_from"].clone();
     Ok(Some(v))
@@ -757,7 +807,7 @@ pub async fn own_parts(
         .await?
         .into_iter()
         .filter(|k| crate::people::directory::user_id(&k.author) == me)
-        .map(|kept| Open { kept, title: None })
+        .map(|kept| Open { kept })
         .collect();
     Ok(named(mine, id)
         .map(|o| o.kept.parts.into_iter().map(|p| p.1).collect())

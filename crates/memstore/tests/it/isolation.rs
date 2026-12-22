@@ -3033,6 +3033,7 @@ async fn open_traces_reach_only_members(
         person("bob@acme.com"),
         person("gary@globex.com"),
     );
+    const RECORDER: &str = "msk_xopentracesrecorderkey0123456789abcdef";
     let (one, two) = ("xopentraceone", "xopentracetwo");
     let session = "s-xopentrace";
     let part = |from: u64, said: &str| {
@@ -3104,7 +3105,38 @@ async fn open_traces_reach_only_members(
     );
     checked += 2;
 
-    // No one outside the org, no key, and no team's selection.
+    // A key made to record for acme's members, as Bob: a key all the same.
+    let (status, raw) = post(
+        &admin_url,
+        &alice,
+        &json!({"op": "create_key", "org": "acme", "name": "opentraces", "role": "recorder", "key": RECORDER}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let mut said = String::new();
+    for req in [&list, &open] {
+        let res = CLIENT
+            .post(format!("{s}/browse?org=acme"))
+            .bearer_auth(RECORDER)
+            .header("x-memstore-as", "bob@acme.com")
+            .json(req)
+            .send()
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        let body = res.text().await.unwrap();
+        if !matches!(status, 401 | 403) || body.contains(one) {
+            said += &format!("a recorder key as bob: {status} {body}\n");
+        }
+        // The operator's key, which reads what the org's members share, but not what people keep to themselves.
+        let (status, body) = browse("?org=acme", ADMIN_KEY, req.clone()).await;
+        if status != 403 || body.contains(one) {
+            said += &format!("the operator's key: {status} {body}\n");
+        }
+        checked += 2;
+    }
+    assert!(said.is_empty(), "a key read open traces:\n{said}");
+    // No one outside the org, no other key, and no team's selection.
     for (sel, who, what) in [
         ("?org=acme", gary.as_str(), "another org's admin"),
         ("?org=globex", gary.as_str(), "an org that opens none"),
@@ -3185,6 +3217,37 @@ async fn open_traces_reach_only_members(
         assert_eq!(keep(carol, part(from, said)).await["kept"], false);
     }
     checked += 6;
+
+    // A part she forgets takes what it said out of the trace's title too, though her session's record still has it.
+    let (asked, later) = ("xopentraceasked", "xopentracelater");
+    let named = "s-xopentracetitle";
+    let said = |from: u64, said: &str| {
+        json!({"harness": "claude-code", "repo": "launch", "session_id": named, "from": from,
+               "text": format!("Claude Code session {named} in launch.\n\nUser:\n  {said} plan the launch")})
+    };
+    let first = keep(carol, said(0, asked)).await["episode_id"].clone();
+    keep(carol, said(4, later)).await;
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        carol,
+        "start_session",
+        json!({"context": format!("{asked} plan the launch"), "harness": "claude-code", "thread": named}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    let (_, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert!(body.contains(asked), "the trace has no title: {body}");
+    let (status, body) = post(&forget_url, carol, &json!({"episode_id": first})).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert!(status == 200 && body.contains(named), "{body}");
+    assert!(
+        !body.contains(asked),
+        "a forgotten prompt is the trace's title: {body}"
+    );
+    assert!(body.contains(later), "titled by what is still kept: {body}");
+    checked += 2;
 
     // Its admin turns it off, and Bob reads none.
     let (status, body) = post(&admin_url, &alice, &set(false, None)).await;

@@ -9374,7 +9374,7 @@ async fn handle(
                         "advice_everyone": reads_all && reads,
                         "about": themselves(&state, &via) && member,
                         "context": reads && member,
-                        "open_traces": manages && member && d.opens_traces(o),
+                        "open_traces": signed_in_themselves(&via) && member && d.opens_traces(o),
                     });
                     (o.clone(), can)
                 })
@@ -13063,12 +13063,16 @@ async fn every_session(
         }
 }
 
-/// Whether `who` reads every member's traces in `scope`: a member of its org signed in as themselves, never a key, in
+/// Whether `who` reads every member's traces in `scope`: a member of its org signed in as themselves
+/// ([`signed_in_themselves`]: no key of any kind, the operator's admin key and sign-in among them), in
 /// the org's own memory (a team's stays its own), while the org opens them (`Settings::open_traces`).
 async fn reads_open_traces(store: &Store, scope: &Scope, who: &Principal, via: &SignIn) -> bool {
-    let (None, Scope::NamedOrg(org)) = (&via.key, scope) else {
+    let Scope::NamedOrg(org) = scope else {
         return false;
     };
+    if !signed_in_themselves(via) {
+        return false;
+    }
     Box::pin(crate::people::directory::Directory::load(store))
         .await
         .is_ok_and(|d| d.opens_traces(org) && d.access(who.user(), via).contains_key(org))
@@ -25508,13 +25512,18 @@ async fn about_op(
 /// (`crate::about`) is for: never a key (an org's, the keys file's, a recorder or platform acting for someone, or a
 /// provisioner), which is no one's About you and reads none.
 fn themselves(state: &State, via: &SignIn) -> bool {
-    state.fixed()
-        || (via.person
-            && via.key.is_none()
-            && !via.recorded
-            && via.platform.is_none()
-            && via.provisioner.is_none()
-            && !via.operator)
+    state.fixed() || signed_in_themselves(via)
+}
+
+/// Whether this is a person's own sign-in: not a key of any kind (an org's, the keys file's, which `via.key` doesn't
+/// hold, a recorder or platform acting for someone, a provisioner's), nor the operator's.
+fn signed_in_themselves(via: &SignIn) -> bool {
+    via.person
+        && via.key.is_none()
+        && !via.recorded
+        && via.platform.is_none()
+        && via.provisioner.is_none()
+        && !via.operator
 }
 
 /// Who remembered an episode, from its source (see [`provenance`]): a service key's `key:<org>/<name>`, else
