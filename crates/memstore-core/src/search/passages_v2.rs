@@ -924,7 +924,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     )?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
     progress.clear().await?;
-    super::drop_open_of(store, scope);
+    super::supersede(store, scope);
     record_coverage(store, scope, heads).await?;
     for (part, name) in [
         (&t_uri, "texts"),
@@ -1030,7 +1030,7 @@ pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, u
         }
     }
     if merged + compacted + dropped > 0 {
-        super::drop_open_of(store, scope);
+        super::supersede(store, scope);
         search::record_tidied(&dir, versions).await?;
     }
     Ok((merged, compacted, dropped))

@@ -111,6 +111,16 @@ pub static SEARCH_ROWS_READ: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("valid search counter")
 });
 
+/// Source text searches answered from the index open here while a newer version was looked for or opened behind them,
+/// past the point where a search used to wait for it.
+pub static SEARCHES_OF_OLDER_INDEX: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
+    prometheus::IntCounter::new(
+        "memstore_search_older_index_total",
+        "Source text searches answered from the index already open, with what is newer read beside it, while a newer version was opened in the background",
+    )
+    .expect("valid search counter")
+});
+
 /// Seconds in one stage of a write: `queued` (for its group commit to begin), `rows_committed` (the data tables'
 /// appends) and `ledger_committed` (the ledger's append, which makes the rows memory). The last two once a group.
 pub static WRITE_STAGE_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {

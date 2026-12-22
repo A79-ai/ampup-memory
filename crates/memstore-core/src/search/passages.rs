@@ -27,7 +27,7 @@ use lance_index::scalar::{
 };
 
 use crate::search::{self, informative, terms};
-use crate::stage_timing::{SEARCH_ROWS_READ, Search as Stage};
+use crate::stage_timing::{SEARCH_ROWS_READ, SEARCHES_OF_OLDER_INDEX, Search as Stage};
 use crate::{Principal, Scope, Store, Vis};
 
 #[path = "passages_v2.rs"]
@@ -1403,11 +1403,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     )?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
     progress.clear().await?;
-    {
-        let mut open = OPEN.lock().unwrap();
-        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        open.remove(&p_uri);
-    }
+    supersede(store, scope);
     record_coverage(store, scope, heads).await?;
     for (part, name) in [(&p_uri, "passages"), (&f_uri, "files")] {
         if let Some(ds) = open(part).await? {
@@ -1546,8 +1542,7 @@ async fn tidy_night_first(store: &Store, scope: &Scope) -> Result<(usize, usize,
     let convert = !v2::reads(store, scope).await.unwrap_or(false);
     let (merged, compacted) = search::tidy_with(&mut ds, search::Tidy::Night, convert).await?;
     if merged > 0 || compacted || dropped > 0 {
-        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        OPEN.lock().unwrap().remove(&p_uri);
+        supersede(store, scope);
         // Other servers open the new version once the manifest says so (`search::record_tidied`).
         if let Some(d) = open(&p_uri).await? {
             let versions = [("passages".to_string(), d.version().version)].into();
@@ -1589,9 +1584,47 @@ struct OpenIndex {
     /// Whether this is the deduplicated layout.
     v2: bool,
     held: Arc<HashSet<String>>,
+    /// Whether an update of this process wrote a newer version since these handles were opened ([`supersede`]).
+    superseded: std::sync::atomic::AtomicBool,
 }
 
-/// Drop this process's open passage index of the scope (an update moved it on).
+impl OpenIndex {
+    /// Whether a newer version may have landed: a read looks for one, in the background when it can
+    /// ([`open_cached`]).
+    fn due(&self, store: &Store) -> bool {
+        self.superseded.load(std::sync::atomic::Ordering::SeqCst)
+            || self.checked.elapsed() >= store.max_staleness()
+    }
+}
+
+/// An update or a tidy of this process wrote a newer version of the scope's passage index. Searches go on with the
+/// one open while the new one is opened and loaded in the background ([`open_cached`]). An erasure doesn't come
+/// here: it drops the index ([`drop_open_of`]).
+pub(crate) fn supersede(store: &Store, scope: &Scope) {
+    let open = OPEN.lock().unwrap();
+    // A re-check begun before the write doesn't put back what it read then.
+    DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(o) = open.get(&uri(store, scope, "passages")) {
+        o.superseded
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether what `index` doesn't hold is little enough for a search to read it beside the index: at most
+/// [`search::TAIL_EMBED_MAX`] episodes, past which a search leaves their meaning out. A compaction renames the files
+/// an older index holds, so all of them would be read beside it.
+async fn covers_most(store: &Store, scope: &Scope, index: &OpenIndex) -> Result<bool> {
+    let behind: usize = store
+        .episode_files(scope)
+        .await?
+        .iter()
+        .filter(|(f, _)| !index.held.contains(*f))
+        .flat_map(|(_, bs)| bs.iter().map(RecordBatch::num_rows))
+        .sum();
+    Ok(behind <= search::TAIL_EMBED_MAX)
+}
+
+/// Drop this process's open passage index of the scope: something was erased from it.
 pub(crate) fn drop_open_of(store: &Store, scope: &Scope) {
     let mut open = OPEN.lock().unwrap();
     DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1605,18 +1638,32 @@ static OPEN: std::sync::LazyLock<Mutex<HashMap<String, Arc<OpenIndex>>>> =
 static OPENED: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Past the staleness window a read still gets the open index at once and a check for a newer one runs in
-/// the background, as for the facts index (see `search::open_cached`), for as long as `search::serves_held` allows.
+/// The scope's passage index. Past the staleness window, or once an update of this process replaced it
+/// ([`supersede`]), a read still gets the one open at once, and a newer one is looked for, opened and loaded in the
+/// background, then takes its place: waited for, an open took a search about a second, and every index update caused
+/// one. Until then what the older one doesn't hold is read beside it ([`tail`]), and nothing it still holds is shown
+/// on its word: each hit is checked against the request's own visibility state (`placed` and `shown` in
+/// [`search_once`]), never against the index.
+///
+/// A read waits for the index when none is open, when the one open was last found current longer ago than
+/// [`search::serves_held`] allows, and, once an update of this process replaced it, when too much is missing from it
+/// ([`covers_most`]).
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
     search::sweep_copies_later(store);
     let p_uri = uri(store, scope, "passages");
     let cached = OPEN.lock().unwrap().get(&p_uri).cloned();
     if let Some(o) = &cached {
-        let age = o.checked.elapsed();
-        if age < store.max_staleness() {
+        if !o.due(store) {
             return Ok(o.clone());
         }
-        if age < search::serves_held(store) {
+        let age = o.checked.elapsed();
+        let superseded = o.superseded.load(std::sync::atomic::Ordering::SeqCst);
+        let recent = age < store.hard_staleness() && !superseded;
+        if age < search::serves_held(store) && (!superseded || covers_most(store, scope, o).await?)
+        {
+            if !recent {
+                SEARCHES_OF_OLDER_INDEX.inc();
+            }
             if RECHECKING.lock().unwrap().insert(p_uri.clone()) {
                 let (store, scope, o) = (store.clone(), scope.clone(), o.clone());
                 tokio::spawn(async move {
@@ -1635,7 +1682,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             return Ok(o.clone());
         }
     }
-    // Opened here before (and dropped since by an update): a reopen, as one past its staleness is.
+    // Opened here before: a reopen, as one past its staleness is.
     let _t = match OPENED.lock().unwrap().contains(&p_uri) {
         true => Stage::IndexReopen.start(),
         false => Stage::IndexOpen.start(),
@@ -1758,6 +1805,7 @@ async fn recheck(
             occurrences: o.occurrences.clone(),
             v2,
             held: o.held.clone(),
+            superseded: Default::default(),
         },
         _ => {
             // The parts, once `files` is read (they are written before it), opened together with its coverage.
@@ -1823,6 +1871,7 @@ async fn recheck(
                 occurrences,
                 v2,
                 held: Arc::new(held),
+                superseded: Default::default(),
             }
         }
     };
@@ -1853,7 +1902,7 @@ async fn recheck(
 /// the index again while its caller waited, 0.7-1.1 s on a production deployment whose worker updated the index
 /// after each write. A version opened anew gets one vector query for `q`, for row ids only, as [`warm`] runs: its
 /// first search otherwise loaded the new segment's partitions, 0.5-1 s more; the segments it replaced were just
-/// dropped from the index cache, so they make the room. One this process dropped after updating it is opened again
+/// dropped from the index cache, so they make the room. One this process replaced or dropped is opened again
 /// the same way; an index this process never opened is left to its first search.
 pub async fn keep_current(
     store: &Store,
@@ -1863,7 +1912,7 @@ pub async fn keep_current(
     let p_uri = uri(store, scope, "passages");
     let cached = OPEN.lock().unwrap().get(&p_uri).cloned();
     match &cached {
-        Some(o) if o.checked.elapsed() < store.max_staleness() => return Ok(()),
+        Some(o) if !o.due(store) => return Ok(()),
         None if !OPENED.lock().unwrap().contains(&p_uri) => return Ok(()),
         _ => {}
     }
@@ -2001,6 +2050,7 @@ async fn index_for(
             occurrences: None,
             v2: false,
             held: Arc::default(),
+            superseded: Default::default(),
         }));
     };
     // Pinned to the layout its versions are of.
@@ -2047,6 +2097,7 @@ async fn index_for(
         occurrences,
         v2,
         held: Arc::new(held),
+        superseded: Default::default(),
     });
     OPEN.lock().unwrap().insert(key, o.clone());
     Ok(o)
