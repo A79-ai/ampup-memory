@@ -1527,6 +1527,36 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let (status, body) = admin_as(s, &alice, on).await;
     assert_eq!(status, 200, "{body}");
 
+    // The live feed shows each member's open sessions to the whole org: off until the org's admins or the operator
+    // turn it on, never by a team, a plain member or another org's admin.
+    let feed = move || async move {
+        admin(s, json!({"op": "show", "org": "acme"})).await["view"]["settings"]["live_feed"]
+            .clone()
+    };
+    assert!(feed().await.is_null());
+    let live_on = json!({"op": "set_settings", "org": "acme", "settings": {"live_feed": true}});
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "set_settings", "org": "acme", "team": "a1", "settings": {"live_feed": true}}),
+    )
+    .await;
+    assert_ne!(status, 200, "{body}");
+    for who in [&bob, &gary] {
+        let (status, body) = admin_as(s, who, live_on.clone()).await;
+        assert_eq!(status, 403, "{body}");
+    }
+    assert!(feed().await.is_null());
+    let (status, body) = admin_as(s, &alice, live_on).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(feed().await, json!(true));
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "settings": {"live_feed": false}}),
+    )
+    .await;
+    assert_eq!(feed().await, json!(false));
+
     // Carol is in a session as she is forgotten: its row is held for the next flush (`memstore::sessions`), not
     // committed yet. Acme gives each session a branch of its own: what she remembers in it is on that branch,
     // not yet merged, as she is forgotten.

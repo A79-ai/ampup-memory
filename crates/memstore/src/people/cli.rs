@@ -463,6 +463,11 @@ pub enum OrgCmd {
         /// used (default true)
         #[arg(long)]
         activity: Option<bool>,
+        /// Whether the org's members read its live agent feed: which coding agent sessions are open now, whose,
+        /// in which repo, on what task and doing what, and whether each agent is told when a teammate's is on the
+        /// same work (default false)
+        #[arg(long)]
+        live_feed: Option<bool>,
         /// Whether each session that writes gets a branch of its own, merged into main once it ends (default
         /// false)
         #[arg(long)]
@@ -1382,6 +1387,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             lenses,
             purge,
             activity,
+            live_feed,
             session_branches,
             auto_review,
             skill_review,
@@ -1459,6 +1465,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 }),
                 purge: *purge,
                 activity: *activity,
+                live_feed: *live_feed,
                 session_branches: *session_branches,
                 auto_review: *auto_review,
                 skill_review: *skill_review,
