@@ -169,6 +169,15 @@ pub fn session_record_source(source: &str) -> Option<(&str, &str)> {
     own_record(source, &[SESSION_SOURCE, TRANSCRIPT_SOURCE])
 }
 
+/// Whether `source` is a session's conversation so far
+/// (`mcp:remember_memory:<them>:memstore:session:<id>:conversation`).
+/// The server holds one for up to a minute before it writes it, and dates it by when it arrived (`occurred_at`), which
+/// a delete by source goes by ([`retracted`]). A session's own record is not one.
+fn conversation_source(source: &str) -> bool {
+    source.ends_with(":conversation")
+        && own_record(source, &[SESSION_SOURCE]).is_some_and(|(_, own)| own != SESSION_SOURCE)
+}
+
 /// Whether `source` is a record of what a note's writer was served ([`SERVED_SOURCE_TAIL`]).
 pub fn is_served_source(source: &str) -> bool {
     own_record(source, &[SERVED_SOURCE_TAIL]).is_some_and(|(_, own)| own == SERVED_SOURCE_TAIL)
@@ -3094,8 +3103,11 @@ impl Vis {
                 }
                 // A delete by source takes what was written under it until then ([`retracted`]): a new commit's row
                 // came after every delete the state holds (a merge, which could bring an older one, isn't added
-                // here), so it stays. Any other row under a deleted source is left to a build.
-                if deleted_sources.contains(source.value(i)) && !commits.contains(commit.value(i)) {
+                // here), so it stays, but for a session's conversation, which may have arrived before one
+                // ([`conversation_source`]). That and any other row under a deleted source is left to a build.
+                if deleted_sources.contains(source.value(i))
+                    && (!commits.contains(commit.value(i)) || conversation_source(source.value(i)))
+                {
                     return Err(UNDER_DELETED_SOURCE);
                 }
                 let ends = self.retention.max_age_us(source.value(i)).map(|age| {
@@ -3453,8 +3465,9 @@ impl Vis {
                 let at = (!occurred.is_null(i)).then(|| occurred.value(i));
                 // A delete by source takes what was written under it until then ([`retracted`]): a new commit's row
                 // came after every delete the state holds (a merge, which could bring an older one, isn't extended
-                // here), so it stays. Any other row under a deleted source is left to a build.
-                if deleted_sources.contains(s) && !of_new_commit {
+                // here), so it stays, but for a session's conversation, which may have arrived before one
+                // ([`conversation_source`]). That and any other row under a deleted source is left to a build.
+                if deleted_sources.contains(s) && (!of_new_commit || conversation_source(s)) {
                     return Err(UNDER_DELETED_SOURCE);
                 }
                 if let Some(age) = self.retention.max_age_us(s) {
@@ -4453,6 +4466,12 @@ impl Vis {
                 Some((k.as_str(), at, id))
             })
             .collect()
+    }
+
+    /// When version `id` of `document` occurred, if it is one.
+    pub fn version_occurred(&self, document: &str, id: &str) -> Option<i64> {
+        let versions = self.documents.versions.get(document)?;
+        versions.iter().find(|(_, v)| v == id).map(|(at, _)| *at)
     }
 
     /// The document episode `id` is a version of, if any.
@@ -14502,7 +14521,9 @@ impl Store {
     /// written under it from then on, with no way back. What exists includes the versions a newer one
     /// superseded ([`Store::supersede`]): a delete holds for them for good too, as it did when superseding was
     /// for good. Returns the ids of the committed episodes it retracted (those readers saw), sorted; replaying
-    /// a delete retracts nothing and writes nothing. The rows stay in the tables until a purge rewrites them.
+    /// a delete retracts nothing and writes nothing, but for a session's conversation: another server may hold some
+    /// that arrived since the last delete, which this one takes. The rows stay in the tables until a purge rewrites
+    /// them.
     pub async fn retract_episodes(
         &self,
         scope: &Scope,
@@ -14590,8 +14611,9 @@ impl Store {
             .collect();
         ids.sort();
         let named = |id: &str| matcher.names(id);
-        // A delete writes the exact id or source named, unless already committed, then each episode matched by
-        // id: what a purge removes, and what stays retracted if it is written again under another source. A
+        // A delete writes the exact id or source named, unless already committed (a session's conversation again each
+        // time, as when it was last deleted counts: [`retracted`]), then each episode matched by id: what a purge
+        // removes, and what stays retracted if it is written again under another source. A
         // supersession names only the episodes it retires.
         let vis = self.visibility(scope, MAIN).await?;
         let mut rows: Vec<(Option<&str>, Option<&str>)> = vec![];
@@ -14601,7 +14623,8 @@ impl Store {
                     rows.push((Some(id.as_str()), None))
                 }
                 AclTarget::Source(s)
-                    if !vis.retraction_targets.contains(&format!("source:{s}")) =>
+                    if conversation_source(s)
+                        || !vis.retraction_targets.contains(&format!("source:{s}")) =>
                 {
                     rows.push((None, Some(s.as_str())))
                 }
@@ -14674,6 +14697,29 @@ impl Store {
         .await?;
         self.visibility(scope, MAIN).await?;
         Ok(ids)
+    }
+
+    /// When `source` was last deleted in `scope` ([`retracted`]), as this server's copy of the tables has it. None:
+    /// it knows of no delete naming it.
+    pub async fn source_deleted_at(&self, scope: &Scope, source: &str) -> Result<Option<i64>> {
+        let ns = scope.namespace();
+        let rows = self.side_rows(&ns, RETRACTIONS).await?;
+        let mut by: Vec<&str> = vec![];
+        for b in rows.iter() {
+            let (Some(commit), Some(named)) = (text(b, "commit_id"), text(b, "source")) else {
+                continue;
+            };
+            let of = (0..b.num_rows()).filter(|i| !named.is_null(*i) && named.value(*i) == source);
+            by.extend(of.map(|i| commit.value(i)));
+        }
+        if by.is_empty() {
+            return Ok(None);
+        }
+        let ledger = self.rows(SYSTEM_NS, LEDGER).await?;
+        let ledger = self.ledger_at(&ns, &ledger.rows).await;
+        let (main, times) = (ledger.visible(MAIN), ledger.times());
+        let on_main = by.into_iter().filter(|c| main.contains(*c));
+        Ok(on_main.filter_map(|c| times.get(c).copied()).max())
     }
 
     /// Retract one fact by id, or withdraw every commit an extractor (an actor prefix such as
@@ -16040,7 +16086,9 @@ enum Mark {
 /// A delete naming a source takes what was written under it until then: an episode with a row under that source of
 /// a commit no later than the delete's (one source holds many records: a person's notes, the team's rules, a
 /// channel). The same record written again keeps its id, so it stays gone; another written under the source later is
-/// current, as a new episode is. A delete or a row whose time the ledger doesn't give counts as the later. A row
+/// current, as a new episode is. A session's conversation counts as written when it arrived ([`conversation_source`]): a
+/// server holds it before it writes it, and may write it after another's delete. A delete or a row whose time the
+/// ledger doesn't give counts as the later. A row
 /// marked `superseded` (a newer version of the source replaced this one) or `released` (a delete that holds
 /// nothing back) hides the episode only until a commit after it writes the episode again: then it is current
 /// again, as a new episode is. A released one is not [`Retracted::superseded`]: a purge deletes it. Order is the ledger's:
@@ -16112,13 +16160,16 @@ pub fn retracted(
                 strings(b, "episode_id"),
                 strings(b, "source"),
             );
+            let arrived = timestamps(b, "occurred_at");
             for i in 0..b.num_rows() {
                 // Any row of the episode under a deleted source, of a commit no later than the delete: the source
                 // carried it when it was deleted, and a newer row (committed or not) naming another source must not
                 // bring it back.
                 if let Some(&until) = sources.get(&source[i])
                     && committed(&commit[i])
-                    && time(&commit[i]).is_none_or(|t| t <= until)
+                    && (time(&commit[i]).is_none_or(|t| t <= until)
+                        || (conversation_source(&source[i])
+                            && arrived[i].is_some_and(|t| t <= until)))
                 {
                     ids.insert(id[i].clone());
                 }
