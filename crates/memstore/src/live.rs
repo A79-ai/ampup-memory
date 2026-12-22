@@ -9,6 +9,10 @@
 //! read the entries of the memory they read (`/browse {"op": "live"}`): a team's sessions reach no other team's
 //! readers, and an org's reach no other org.
 //!
+//! Each session also has a task line: what it was asked to do, in a few words ("Fixing login bug WEB-1842"), written
+//! by the routing model from its first request ([`Table::name_task`]), only while the feed is on. Readers see the
+//! line, never the request: the request is its person's.
+//!
 //! Held in this server's memory alone, never written to the store. An entry is shown for [`FRESH`] after its last
 //! heartbeat, then dropped. It goes at once when its session ends, its person is forgotten, its team or org is
 //! deleted or emptied, or a heartbeat or a read finds the feed off. Those done by another process are caught too: a
@@ -37,6 +41,17 @@ const MAX_PER_SCOPE: usize = 2_000;
 const MAX_NAME: usize = 64;
 /// The longest target kept (a file's path or a command's first word), in characters.
 const MAX_TARGET: usize = 200;
+/// The longest task line kept, in characters.
+const MAX_TASK: usize = 100;
+/// The most of a session's first request the routing model reads for its task line, in characters.
+const REQUEST_CHARS: usize = 2_000;
+/// What the routing model is asked for a task line: `{request}` is the session's first request, redacted.
+const TASK_PROMPT: &str = "A coding agent was just given the request below. Teammates see a live feed of everyone's \
+agents, and other agents read it to know who is working on what. Say what this agent is working on, in one line of \
+at most 10 words that starts with a verb ending in -ing, such as \"Fixing login bug WEB-1842\" or \"Adding rate \
+limits to the billing API\". Keep an issue or ticket id, and the feature, service or file it names. Leave out \
+people's names, secrets, URLs, numbers that aren't ids, and anything personal. If the request asks for nothing to \
+be done, answer none. Answer with the line alone.\n\nThe request:\n{request}";
 
 /// The live sessions this server has heard from: by memory, then by who started each and its id.
 #[derive(Default)]
@@ -56,7 +71,10 @@ struct Entry {
     started_at: i64,
     /// When this entry was made (µs): nothing kept before the memory's `since_in` is shown.
     kept_at: i64,
-    tool: String,
+    /// What it was asked to do, in a few words ([`Table::name_task`]).
+    task: Option<String>,
+    /// The tool its last heartbeat named: none before its first.
+    tool: Option<String>,
     target: Option<String>,
     agent: Option<String>,
     /// When its last heartbeat came (µs).
@@ -83,6 +101,13 @@ impl Table {
             sessions: Default::default(),
             local,
         }
+    }
+
+    /// Whether the feed holds and shows the sessions of a caller signed in `via`: everyone's where it is on, but on
+    /// `serve --local` its own caller's alone. A person an app on that machine names in `x-memstore-user` is kept
+    /// out of it both ways, as their notes are kept from that caller.
+    pub fn holds(&self, via: &crate::people::directory::SignIn) -> bool {
+        !self.local || via.local_admin.is_some()
     }
 
     /// Whether `org`'s feed is on here.
@@ -128,29 +153,127 @@ impl Table {
             .and_then(|s| s.get_mut(&key))
             .filter(|e| e.seen.elapsed() < FRESH)
         {
-            (e.tool, e.target, e.agent, e.at, e.seen) = (tool, target, agent, now, Instant::now());
+            (e.tool, e.target, e.agent, e.at, e.seen) =
+                (Some(tool), target, agent, now, Instant::now());
             return Ok(json!({"live_feed": true}));
         }
-        // New here: its own record says it is the caller's, and where it runs.
+        let mut entry = self.opened(store, scope, who, id).await?;
+        (entry.tool, entry.target, entry.agent) = (Some(tool), target, agent);
+        self.keep(scope, key, entry);
+        Ok(json!({"live_feed": true}))
+    }
+
+    /// Gives `who`'s session `id` in `scope` its task line, from `request`, its first (as the session keeps it,
+    /// redacted): what it was asked to do in a few words, which readers see in place of the request. One short call
+    /// to the routing model ([`crate::extract::Extractor::route_from_env`], which reads every request already), made
+    /// only while the org's feed is on; none where no routing model runs, or where it answers that nothing was asked.
+    /// Kept as a heartbeat is, for the session's owner alone, and only while it is open.
+    pub async fn name_task(
+        &self,
+        store: &Store,
+        scope: &Scope,
+        who: &Principal,
+        id: &str,
+        request: &str,
+    ) -> Result<()> {
+        if !self.shows(store, scope).await? {
+            return Ok(());
+        }
+        let Some(model) = crate::extract::Extractor::route_from_env()? else {
+            return Ok(());
+        };
+        let request: String = crate::hook::redact(request.trim())
+            .chars()
+            .take(REQUEST_CHARS)
+            .collect();
+        let said = model
+            .complete_with(&TASK_PROMPT.replace("{request}", &request), 40)
+            .await?;
+        let Some(task) = task_line(&said) else {
+            return Ok(());
+        };
+        // The call took a while: the feed may be off by now.
+        if !self.shows(store, scope).await? {
+            return Ok(());
+        }
+        let key = (norm_id(who.user()), id.to_string());
+        if let Some(e) = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(scope)
+            .and_then(|s| s.get_mut(&key))
+            .filter(|e| e.seen.elapsed() < FRESH)
+        {
+            (e.task, e.seen) = (Some(task), Instant::now());
+            return Ok(());
+        }
+        let mut entry = match self.opened(store, scope, who, id).await {
+            Ok(e) => e,
+            // Ended (or no longer the caller's) while its line was written: nothing to show.
+            Err(e) if e.downcast_ref::<Refused>().is_some() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        entry.task = Some(task);
+        self.keep(scope, key, entry);
+        Ok(())
+    }
+
+    /// Whether `scope` has a live feed here: an org's memory whose org shows it.
+    pub async fn shows(&self, store: &Store, scope: &Scope) -> Result<bool> {
+        Ok(match scope.org_name() {
+            Some(org) => self.on(&store.directory().await?.dir, org),
+            None => false,
+        })
+    }
+
+    /// A new entry for `who`'s session `id` in `scope`, from its own record: refused for a session that isn't
+    /// theirs, or that has ended.
+    async fn opened(
+        &self,
+        store: &Store,
+        scope: &Scope,
+        who: &Principal,
+        id: &str,
+    ) -> Result<Entry> {
         let l = crate::sessions::find(store, scope, who, id).await?;
         let part = l.session.as_ref();
         if part.is_some_and(|s| s.ended_at.is_some()) {
             return Err(Refused(format!("session {id} has ended")).into());
         }
-        let entry = Entry {
+        let now = now_micros();
+        Ok(Entry {
             harness: part.and_then(|s| s.harness.as_deref().map(String::from)),
             repo: part.and_then(|s| s.repo.as_deref().map(String::from)),
             started_at: l.asked_at,
             kept_at: now,
-            tool,
-            target,
-            agent,
+            task: None,
+            tool: None,
+            target: None,
+            agent: None,
             at: now,
             seen: Instant::now(),
-        };
+        })
+    }
+
+    /// Keeps `entry` under `key` in `scope`, making room past [`MAX_PER_SCOPE`]. Merged into one kept there meanwhile:
+    /// a heartbeat and a task line of a new entry each read the session's record before they keep it, and the later
+    /// must not drop the other's (its step, or its line).
+    fn keep(&self, scope: &Scope, key: (String, String), entry: Entry) {
         let mut t = self.sessions.lock().unwrap();
         let s = t.entry(scope.clone()).or_default();
         s.retain(|_, e| e.seen.elapsed() < FRESH);
+        if let Some(e) = s.get_mut(&key) {
+            if entry.task.is_some() {
+                e.task = entry.task;
+            }
+            if entry.tool.is_some() {
+                (e.tool, e.target, e.agent, e.at) =
+                    (entry.tool, entry.target, entry.agent, entry.at);
+            }
+            e.seen = Instant::now();
+            return;
+        }
         if s.len() >= MAX_PER_SCOPE
             && !s.contains_key(&key)
             && let Some(oldest) = s.iter().min_by_key(|(_, e)| e.seen).map(|(k, _)| k.clone())
@@ -158,7 +281,6 @@ impl Table {
             s.remove(&oldest);
         }
         s.insert(key, entry);
-        Ok(json!({"live_feed": true}))
     }
 
     /// The open sessions of `scope`, newest heartbeat first, for `who`, whom the server let read it. Refused ([`Off`])
@@ -197,7 +319,8 @@ impl Table {
                     "harness": e.harness,
                     "repo": e.repo,
                     "started_at": e.started_at,
-                    "last": {"tool": e.tool, "target": e.target, "agent_id": e.agent},
+                    "task": e.task,
+                    "last": e.tool.as_ref().map(|tool| json!({"tool": tool, "target": e.target, "agent_id": e.agent})),
                     "at": e.at,
                 });
                 // Its id is its owner's: no one else's call names it.
@@ -257,6 +380,85 @@ fn name(v: &Value, max: usize) -> Option<String> {
         .take(max)
         .collect();
     (!s.is_empty()).then_some(s)
+}
+
+/// The task line in the routing model's answer `said`: its first line, without quotes or a closing stop, redacted, at
+/// most [`MAX_TASK`] characters. None for `none` or nothing.
+fn task_line(said: &str) -> Option<String> {
+    let line = said.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '“' | '”'))
+        .trim_end_matches('.')
+        .trim();
+    if line.is_empty() || line.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    name(&json!(crate::hook::redact(line)), MAX_TASK)
+}
+
+/// The feed `feed` ([`Table::read`]) as an agent reads it (`working_now`): a line per open session, newest first.
+pub fn as_text(feed: &Value) -> String {
+    let now = now_micros();
+    let ago = |at: i64| {
+        let secs = (now - at).max(0) / 1_000_000;
+        match secs {
+            0..60 => format!("{secs} s"),
+            60..3600 => format!("{} min", secs / 60),
+            _ => format!("{} h", secs / 3600),
+        }
+    };
+    let sessions = feed["sessions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if sessions.is_empty() {
+        return format!(
+            "No agent session in {} sent anything in the last {} s.",
+            feed["scope"].as_str().unwrap_or_default(),
+            feed["fresh_secs"]
+        );
+    }
+    let mut out = format!(
+        "Agent sessions working now in {} (newest first; each heard from in the last {} s):",
+        feed["scope"].as_str().unwrap_or_default(),
+        feed["fresh_secs"]
+    );
+    for s in sessions {
+        let who = match s["mine"].as_bool() {
+            Some(true) => "You".to_string(),
+            _ => s["person"].as_str().unwrap_or("someone").to_string(),
+        };
+        let mut line = format!("\n- {who}");
+        if let Some(h) = s["harness"].as_str() {
+            line.push_str(&format!(" ({h})"));
+        }
+        if let Some(r) = s["repo"].as_str() {
+            line.push_str(&format!(" in {r}"));
+        }
+        line.push_str(&format!(
+            ", started {} ago",
+            ago(s["started_at"].as_i64().unwrap_or(now))
+        ));
+        if let Some(t) = s["task"].as_str() {
+            line.push_str(&format!(": {t}"));
+        }
+        if let Some(tool) = s["last"]["tool"].as_str() {
+            let on = s["last"]["target"]
+                .as_str()
+                .map(|t| format!(" {t}"))
+                .unwrap_or_default();
+            let by = s["last"]["agent_id"]
+                .as_str()
+                .map(|a| format!(", subagent {a}"))
+                .unwrap_or_default();
+            line.push_str(&format!(
+                " (last: {tool}{on}{by}, {} ago)",
+                ago(s["at"].as_i64().unwrap_or(now))
+            ));
+        }
+        out.push_str(&line);
+    }
+    out
 }
 
 /// An entry's key as a reader sees it: stable while the server runs, and naming neither its session nor its person.

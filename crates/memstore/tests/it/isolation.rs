@@ -2671,6 +2671,10 @@ async fn live_feed_reaches_only_readers(
         !body.contains("xliveteam") && !body.contains("xliveforgedrepo"),
         "{body}"
     );
+    assert!(
+        !body.contains("xlivefeed"),
+        "carol's request reached bob: {body}"
+    );
     checked += 1;
     // Carol reads her session in a1, with its id; not the one in acme's memory.
     let (status, body) = live("?org=acme&team=a1", carol).await;
@@ -2680,6 +2684,57 @@ async fn live_feed_reaches_only_readers(
         "{body}"
     );
     checked += 1;
+    // Agents read the same through working_now, as their callers may: listed for Bob while the feed is on; his sees
+    // Carol's session in acme with neither its id nor her request, and not hers in a1; hers in a1 sees her own.
+    let now = |sel: &str, bearer: &str| {
+        let (sel, bearer) = (sel.to_string(), bearer.to_string());
+        async move { tool_text(&mcp_call(s, &sel, &bearer, "working_now", json!({})).await.1) }
+    };
+    let lists = |bearer: &str| {
+        let (url, bearer) = (format!("{s}/mcp?org=acme"), bearer.to_string());
+        async move {
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            post(&url, &bearer, &list)
+                .await
+                .1
+                .contains("\"working_now\"")
+        }
+    };
+    assert!(
+        lists(&bob).await,
+        "working_now not listed while the feed is on"
+    );
+    let (text, failed) = now("?org=acme", &bob).await;
+    assert!(
+        !failed
+            && text.contains("carol@acme.com")
+            && text.contains("launch")
+            && text.contains("src/xliveorg.rs"),
+        "bob's working_now: {text}"
+    );
+    assert!(
+        !text.contains(in_org) && !text.contains("xliveteam") && !text.contains("xlivefeed"),
+        "bob's working_now: {text}"
+    );
+    let (text, _) = now("?org=acme&team=a1", carol).await;
+    assert!(
+        text.contains("You") && text.contains("src/xliveteam.rs") && !text.contains("xliveorg"),
+        "carol's working_now in a1: {text}"
+    );
+    checked += 2;
+    for (who, sel) in [
+        (dan.as_str(), "?org=acme&team=a2"),
+        (gary.as_str(), "?org=globex"),
+        (gary.as_str(), "?org=acme"),
+        (a_ingest, "?org=acme"),
+    ] {
+        let (text, _) = now(sel, who).await;
+        assert!(
+            !text.contains("xlive") && !text.contains("carol"),
+            "{sel}: {text}"
+        );
+        checked += 1;
+    }
     // No one outside the memory reads its feed: refused where they may not read it, and nothing of it elsewhere.
     for (who, sel, refused) in [
         (bob.as_str(), "?org=acme&team=a1", true),
@@ -2733,6 +2788,16 @@ async fn live_feed_reaches_only_readers(
     assert_eq!(status, 200, "{body}");
     let (status, body) = live("?org=acme&team=a1", carol).await;
     assert_eq!(status, 403, "{body}");
+    assert!(
+        !lists(&bob).await,
+        "working_now listed while the feed is off"
+    );
+    let (text, _) = now("?org=acme&team=a1", carol).await;
+    assert!(
+        text.starts_with("No live feed here") && !text.contains("xlive"),
+        "working_now while the feed is off: {text}"
+    );
+    checked += 1;
     let (status, body) = beat("?org=acme&team=a1", carol, in_a1, "src/xliveoffagain.rs").await;
     assert_eq!((status, kept(&body)), (200, json!(false)), "{body}");
     let (status, body) = post(&format!("{s}/admin"), &alice, &set(true)).await;
@@ -7905,6 +7970,9 @@ pub(crate) async fn profile_model(
     stand_in(carol_doc, carol_profile, None).await
 }
 
+/// Every task-line prompt the stand-in model was sent ([`stand_in`]), in order.
+static TASK_ASKS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// A fold's model call held until the test lets it answer: how many folds have asked, and whether they may answer.
 pub(crate) type Gate = (
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -7977,6 +8045,17 @@ async fn stand_in(
                     } else {
                         json!({"role": "assistant", "content": results.join("\n")})
                     }
+                } else if let Some(all) = messages
+                    .iter()
+                    .filter_map(|m| m["content"].as_str())
+                    .find(|c| c.contains("live feed of everyone's agents"))
+                {
+                    TASK_ASKS.lock().unwrap().push(all.to_string());
+                    let line = match all.contains("XL-77") {
+                        true => "Fixing the deploy XL-77",
+                        false => "\"Fixing the launch bug XL-42.\"",
+                    };
+                    json!({"role": "assistant", "content": line})
                 } else if prompt.starts_with("You keep one person's profile") {
                     if let Some((asked, mut open)) = gate {
                         asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -8010,6 +8089,206 @@ async fn stand_in(
         }
     });
     url
+}
+
+/// A session's task line in the live feed (`memstore::live`: what it was asked to do in a few words, written by the
+/// routing model from its first request) reaches only those who read the memory the session runs in, and only while
+/// the org's feed is on: never the request itself, never another team's readers or another org. No model is asked
+/// for a line while the feed is off, and an ended session's line goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_line_reaches_only_the_sessions_readers() {
+    if !crate::own_process("isolation::a_task_line_reaches_only_the_sessions_readers") {
+        return;
+    }
+    let url = profile_model(String::new(), Default::default()).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
+    unsafe {
+        // The routing model is extraction's backend here: the stand-in.
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_KEEP", "off");
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while CLIENT.get(s).send().await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "create_team", "org": "acme", "team": "a1"}),
+        json!({"op": "invite", "org": "acme", "members": [
+            {"user": "bob@acme.com"},
+            {"user": "carol@acme.com", "teams": ["a1"]}]}),
+        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
+    ] {
+        admin(s, change).await;
+    }
+    let person = |email: &str| id_token(&issuer, email);
+    let (alice, bob, carol, gary) = (
+        person("alice@acme.com"),
+        person("bob@acme.com"),
+        person("carol@acme.com"),
+        person("gary@globex.com"),
+    );
+    let set = |org: &str, on: bool| json!({"op": "set_settings", "org": org, "settings": {"live_feed": on}});
+    let start = |sel: &str, context: &str| {
+        let (sel, carol, context) = (sel.to_string(), carol.clone(), context.to_string());
+        async move {
+            let args = json!({"harness": "claude-code", "repo": "launch", "context": context});
+            let (_, raw) = mcp_call(s, &sel, &carol, "start_session", args).await;
+            serde_json::from_str::<Value>(&tool_text(&raw).0).unwrap()["session_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no session: {raw}"))
+                .to_string()
+        }
+    };
+    let live = |sel: &str, bearer: &str| {
+        let (url, bearer) = (format!("{s}/browse{sel}"), bearer.to_string());
+        async move { post(&url, &bearer, &json!({"op": "live"})).await }
+    };
+    // The line of the session in `sel` the feed shows `bearer`, once it has one (at most 20 s).
+    let line_of = |sel: &str, bearer: &str| {
+        let (sel, bearer) = (sel.to_string(), bearer.to_string());
+        async move {
+            let t = Instant::now();
+            loop {
+                let (status, body) = live(&sel, &bearer).await;
+                assert_eq!(status, 200, "{body}");
+                let v: Value = serde_json::from_str(&body).unwrap();
+                if let Some(task) = v["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|r| r["task"].as_str())
+                {
+                    return (task.to_string(), body);
+                }
+                assert!(
+                    t.elapsed() < Duration::from_secs(20),
+                    "no task line in {sel}: {body}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+
+    // Off: a session's first request asks no model for a line.
+    start("?org=acme", "xtaskoff fix the launch bug XL-42").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        TASK_ASKS.lock().unwrap().is_empty(),
+        "a task line was asked for while the feed was off"
+    );
+
+    // On: Bob reads the line of Carol's session in acme, and neither her request nor its id.
+    let (status, body) = post(&format!("{s}/admin"), &alice, &set("acme", true)).await;
+    assert_eq!(status, 200, "{body}");
+    let in_org = start(
+        "?org=acme",
+        "xtaskreq fix the launch bug XL-42 before the release",
+    )
+    .await;
+    let (task, body) = line_of("?org=acme", &bob).await;
+    assert_eq!(task, "Fixing the launch bug XL-42", "{body}");
+    assert!(
+        !body.contains("xtaskreq") && !body.contains("xtaskoff") && !body.contains(&in_org),
+        "carol's request or session id reached bob: {body}"
+    );
+    let asked = TASK_ASKS.lock().unwrap().clone();
+    assert!(
+        asked.len() == 1 && asked[0].contains("xtaskreq"),
+        "the line was asked from something other than her request: {asked:?}"
+    );
+    let (text, _) = tool_text(
+        &mcp_call(s, "?org=acme", &bob, "working_now", json!({}))
+            .await
+            .1,
+    );
+    assert!(
+        text.contains("Fixing the launch bug XL-42") && !text.contains("xtaskreq"),
+        "bob's working_now: {text}"
+    );
+
+    // Her session in a1: its line reaches a1's readers, never acme's other members, nor globex.
+    start("?org=acme&team=a1", "xtaskteam fix the deploy XL-77").await;
+    let (task, body) = line_of("?org=acme&team=a1", &carol).await;
+    assert_eq!(task, "Fixing the deploy XL-77", "{body}");
+    assert!(!body.contains("xtaskteam"), "{body}");
+    let (status, body) = post(&format!("{s}/admin"), &gary, &set("globex", true)).await;
+    assert_eq!(status, 200, "{body}");
+    for (who, sel, refused) in [
+        (bob.as_str(), "?org=acme&team=a1", true),
+        (gary.as_str(), "?org=acme", true),
+        (gary.as_str(), "?org=acme&team=a1", true),
+        (bob.as_str(), "?org=acme", false),
+        (gary.as_str(), "?org=globex", false),
+    ] {
+        let (status, body) = live(sel, who).await;
+        assert_eq!(status == 403, refused, "{sel}: {status} {body}");
+        assert!(
+            !body.contains("XL-77") && !body.contains("xtask"),
+            "{sel}: {body}"
+        );
+        let (text, _) = tool_text(&mcp_call(s, sel, who, "working_now", json!({})).await.1);
+        assert!(
+            !text.contains("XL-77") && !text.contains("xtask"),
+            "{sel}: {text}"
+        );
+    }
+    let (_, body) = live("?org=globex", &gary).await;
+    assert!(
+        !body.contains("XL-42"),
+        "acme's line reached globex: {body}"
+    );
+
+    // Ended, its line goes with it.
+    let end = json!({"session_id": in_org, "outcome": "done", "keep": false});
+    let (status, body) = post(&format!("{s}/sessions/end?org=acme"), &carol, &end).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = live("?org=acme", &bob).await;
+    assert!(
+        !body.contains("XL-42"),
+        "an ended session's line in the feed: {body}"
+    );
 }
 
 /// A value an owner approved outranks a newer statement no one approved on read, but only for readers of the approved
@@ -10555,9 +10834,13 @@ async fn a_note_remembered_over_http_for_me_reaches_no_one_else() {
 /// Ada reaches her alone, and one kept to the local caller's group reaches it alone. What the local caller remembers
 /// for the team reaches both. A named person is no admin of the local server and ingests nothing, names no scope, and a name that is no
 /// email is refused. Before, the header was refused (a platform key's) and a named member read as the local caller.
+/// The live feed (`memstore::live`) is the local caller's alone: a named person's sessions are neither kept in it nor
+/// given a task line (their request goes to no model for one), and they read none of it through `working_now`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_local_server_keeps_each_named_users_notes_from_the_others() {
     let dir = tempfile::tempdir().unwrap();
+    // A routing model, the stand-in, for the feed's task lines: nothing else asks one with `AMPUP_MEMORY_LLM` off.
+    let route = profile_model(String::new(), Default::default()).await;
     // Facts too, as an import would write them: one of Ada's alone, one kept to the local caller's group.
     {
         let store = crate::local_store(dir.path()).await;
@@ -10579,8 +10862,18 @@ async fn a_local_server_keeps_each_named_users_notes_from_the_others() {
         }
     }
     let port = crate::local_serve::free_port();
-    let _server =
-        crate::local_serve::serve_local(dir.path(), port, &[("AMPUP_MEMORY_LLM", "off")]).await;
+    let _server = crate::local_serve::serve_local(
+        dir.path(),
+        port,
+        &[
+            ("AMPUP_MEMORY_LLM", "off"),
+            ("AMPUP_MEMORY_ADVICE_ROUTE", "openai"),
+            ("AMPUP_MEMORY_ADVICE_ROUTE_URL", &route),
+            ("AMPUP_MEMORY_MODEL_CACHE", "off"),
+            ("AMPUP_MEMORY_DECIDE", "off"),
+        ],
+    )
+    .await;
     let http = reqwest::Client::new();
     let post = async |path: &str, user: Option<&str>, body: Value| -> (u16, String) {
         let mut req = http
@@ -10749,6 +11042,95 @@ async fn a_local_server_keeps_each_named_users_notes_from_the_others() {
         assert!(
             !raw.contains("xlocalhttp") && !raw.contains("xlocalmcp"),
             "{raw}"
+        );
+    }
+
+    // The live feed: the local caller's session is in it, with its task line; Ada's is not, by its start or its first
+    // request, and her request goes to no model.
+    let open = async |user: Option<&str>, context: &str| -> String {
+        let start = json!({"harness": "claude-code", "repo": "launch", "context": context});
+        let (status, raw) = post("/sessions", user, start).await;
+        assert_eq!(status, 200, "{raw}");
+        serde_json::from_str::<Value>(&raw).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let beat = async |user: Option<&str>, id: &str, target: &str| -> Value {
+        let body = json!({"session_id": id, "tool": "Edit", "target": target});
+        let (status, raw) = post("/sessions/live", user, body).await;
+        assert_eq!(status, 200, "{raw}");
+        serde_json::from_str::<Value>(&raw).unwrap()["live_feed"].clone()
+    };
+    let mine = open(None, "xlocalfeedmine fix the launch bug XL-42").await;
+    assert_eq!(
+        beat(None, &mine, "src/xlocalfeedmine.rs").await,
+        json!(true)
+    );
+    let hers = open(Some(ada), "xlocalfeedada fix the deploy XL-77").await;
+    assert_eq!(
+        beat(Some(ada), &hers, "src/xlocalfeedada.rs").await,
+        json!(false)
+    );
+    let later = open(Some(ada), "").await;
+    let (status, raw) = post(
+        "/advice",
+        Some(ada),
+        json!({"session_id": later, "question": "xlocalfeedada2 fix the deploy XL-77 again"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "working_now", "arguments": {}}});
+    let up = Instant::now();
+    let feed = loop {
+        let (status, raw) = post("/mcp", None, call.clone()).await;
+        assert_eq!(status, 200, "{raw}");
+        if raw.contains("Fixing the launch bug XL-42") {
+            break raw;
+        }
+        assert!(
+            up.elapsed() < Duration::from_secs(20),
+            "the local caller's task line never showed: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(feed.contains("src/xlocalfeedmine.rs"), "{feed}");
+    let (status, browse) = post("/browse", None, json!({"op": "live"})).await;
+    assert_eq!(status, 200, "{browse}");
+    for (what, text) in [("working_now", &feed), ("/browse", &browse)] {
+        assert!(
+            !text.contains("xlocalfeedada") && !text.contains("XL-77") && !text.contains("ada@"),
+            "ada's session in the local caller's feed ({what}): {text}"
+        );
+    }
+    assert!(
+        !TASK_ASKS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.contains("xlocalfeedada")),
+        "ada's request went to a model for a task line"
+    );
+    // Nor do Ada or Bob read the local caller's: working_now is neither listed for them nor answered.
+    for user in [ada, bob] {
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let (status, raw) = post("/mcp", Some(user), list).await;
+        assert!(
+            status == 200 && raw.contains("search_memory") && !raw.contains("working_now"),
+            "{user}'s tools: {status} {raw}"
+        );
+        let (_, raw) = post("/mcp", Some(user), call.clone()).await;
+        assert!(
+            (raw.contains("\"isError\":true") || raw.contains("\"error\""))
+                && !raw.contains("xlocalfeed")
+                && !raw.contains("XL-42"),
+            "{user}'s working_now: {raw}"
+        );
+        let (status, raw) = post("/browse", Some(user), json!({"op": "live"})).await;
+        assert!(
+            status != 200 && !raw.contains("xlocalfeed"),
+            "{user}'s /browse: {status} {raw}"
         );
     }
 }

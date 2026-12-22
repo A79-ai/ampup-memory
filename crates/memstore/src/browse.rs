@@ -39,7 +39,8 @@
 //! is still being built); `{"op": "schema"}` reads
 //! the scope's schema on the branch read, with every version committed there; `{"op": "lessons", …}` what it
 //! learned, lesson by lesson, with each one's trail (`crate::lessons`, also `POST /lessons`); `{"op": "live"}` who is
-//! working where right now, the memory's open agent sessions while its org's live feed is on (`crate::live`).
+//! working where right now, the memory's open agent sessions while its org's live feed is on, each with its task line
+//! and last step (`crate::live`; agents read the same with the MCP tool `working_now`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
