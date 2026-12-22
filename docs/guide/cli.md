@@ -165,6 +165,25 @@ ampup-memory workspace gc                                   # delete those past 
 
 `ampup-memory-client` has `join`, `hook`, `mcp`, `doctor` and `metric`.
 
+### Administering a local server: `ampup-memory-client admin`
+
+A `serve --local` server with a keyed port writes an admin key to `DIR/admin.key` (mode 0600) at its first start, and
+logs only where it is. That key is taken on the keyed port's `/admin` and `/browse` alone; reader and writer keys are
+refused there (403). Lost, make another on the server's own port: `ampup-memory apikey create --name N --role admin
+--local-server http://127.0.0.1:<port>`; `revoke` the old one. `AMPUP_MEMORY_ADMIN_KEY` sets the first key instead of a
+generated one. Output is a table on a terminal, JSON otherwise (or with `--json`). Exit codes: 2 usage, 3 refused, 4
+not found, 5 can't connect.
+
+| Command | What it does |
+|---|---|
+| `admin login --url U (--key-file F \| --key-stdin) [--name N]`, `logout`, `status` | Save a server and its admin key (`~/.ampup-memory/admin.json`, 0600), checked first. `AMPUP_MEMORY_ADMIN_URL` with `AMPUP_MEMORY_ADMIN_KEY` take its place. |
+| `admin keys list\|create --name N --role reader\|writer\|admin\|revoke N --yes` | The server's keys; a new key is printed once. |
+| `admin stats [--days D]`, `sessions`, `traces`, `activity`, `facts`, `advice`, `conflicts`, `dream` | What the memory holds and did. |
+| `admin settings get\|keys\|set k=v... [--dry-run]\|diff -f F\|apply -f F [--dry-run]\|edit` | The server's settings, applied on the next request with no restart. `*_model` names a model on the server's own gateway (`AMPUP_MEMORY_LLM_URL`). `apply` sets what the file names and never unsets. `advice` and `skill_review` are always on locally and refused. |
+| `admin facts retract ID... [--reason R] --yes`, `forget source PREFIX [--dry-run] --yes` | Take facts back; forget what a source taught. |
+| `admin advice edit KEY [--file F]` (the note in $EDITOR, or from a file), `admin advice hold\|release\|ratify KEY...` (shared org advice), `conflicts resolve A B --keep A\|--value V`, `dream apply\|undo\|dismiss ID`, `dream now` | Curate what is served. |
+| `admin api admin\|browse OP [JSON \| @file]` | Any other op, as JSON. |
+
 ## People, orgs and access
 
 | Command | What it does |

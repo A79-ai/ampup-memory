@@ -360,6 +360,145 @@ async fn a_session_whose_run_kept_no_transcript_is_not_one_of_the_days_sessions(
     assert!(failed && said.contains("the most a day"), "{said}");
 }
 
+#[tokio::test]
+async fn the_first_start_writes_an_admin_key_the_keyed_port_takes_for_the_local_admin_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    remember(dir.path(), "billing export", "priya").await;
+    let (port, keyed) = (free_port(), free_port());
+    let keyed_env = keyed.to_string();
+    let _server = serve_local(
+        dir.path(),
+        port,
+        &[("AMPUP_MEMORY_KEYED_PORT", keyed_env.as_str())],
+    )
+    .await;
+    // Written to the data directory, readable by its owner alone.
+    let file = dir.path().join("admin.key");
+    let admin_key = std::fs::read_to_string(&file).unwrap().trim().to_string();
+    assert!(
+        admin_key.starts_with("msk_") && admin_key.len() == 68,
+        "{admin_key}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let http = reqwest::Client::new();
+    let post = |path: &str, key: Option<&str>, body: Value| {
+        let mut req = http
+            .post(format!("http://127.0.0.1:{keyed}{path}"))
+            .json(&body);
+        if let Some(k) = key {
+            req = req.bearer_auth(k);
+        }
+        async move {
+            let res = req.send().await.unwrap();
+            (res.status().as_u16(), res.text().await.unwrap())
+        }
+    };
+    let new_key = || {
+        format!(
+            "msk_{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+    };
+    // The admin key is the org's admin there: it sees the keys, browses the memory and makes a writer key.
+    let (status, text) = post("/admin", Some(&admin_key), json!({"op": "show"})).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("\"role\":\"admin\""), "{text}");
+    let (status, text) = post("/browse", Some(&admin_key), json!({"op": "facts"})).await;
+    assert_eq!(status, 200, "{text}");
+    let writer = new_key();
+    let (status, text) = post(
+        "/admin",
+        Some(&admin_key),
+        json!({"op": "create_key", "name": "laptop", "role": "writer", "key": writer}),
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    // The refused: no key, an unknown key, and the writer key on the admin routes, which see nothing.
+    for (why, key, want) in [
+        ("no key", None, 401),
+        ("an unknown key", Some(new_key()), 401),
+        ("a writer key", Some(writer.clone()), 403),
+    ] {
+        for path in ["/admin", "/browse"] {
+            let (status, text) = post(path, key.as_deref(), json!({"op": "show"})).await;
+            assert_eq!(status, want, "{why} on {path}: {text}");
+            assert!(
+                !text.contains("\"keys\"") && !text.contains("priya"),
+                "{why} on {path}: {text}"
+            );
+        }
+    }
+    // Nor does a writer key make itself an admin.
+    let (status, _) = post(
+        "/admin",
+        Some(&writer),
+        json!({"op": "create_key", "name": "mine", "role": "admin", "key": new_key()}),
+    )
+    .await;
+    assert_eq!(status, 403);
+    // The settings are the admin key's to set, its models included (the gateway is its own); a writer key sets
+    // none, and a setting a local server ignores is refused rather than kept.
+    let settings = |s: Value| json!({"op": "set_settings", "settings": s});
+    let (status, text) = post(
+        "/admin",
+        Some(&admin_key),
+        settings(json!({"extract": true, "extract_model": "glm-5.3-flash"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    let (status, text) = post(
+        "/admin",
+        Some(&admin_key),
+        json!({"op": "show", "fields": ["settings"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    assert!(
+        text.contains("\"extract_model\":\"glm-5.3-flash\""),
+        "{text}"
+    );
+    for path in ["/admin", "/browse"] {
+        let (status, text) = post(path, Some(&writer), settings(json!({"extract": false}))).await;
+        assert_eq!(
+            status, 403,
+            "a writer key setting settings on {path}: {text}"
+        );
+    }
+    let (status, text) = post(
+        "/admin",
+        Some(&admin_key),
+        settings(json!({"advice": false})),
+    )
+    .await;
+    assert_eq!(status, 403, "{text}");
+    let (_, text) = post(
+        "/admin",
+        Some(&admin_key),
+        json!({"op": "show", "fields": ["settings"]}),
+    )
+    .await;
+    assert!(
+        text.contains("\"extract\":true") && !text.contains("\"advice\""),
+        "{text}"
+    );
+    // Revoked, the admin key is refused at once.
+    let (status, text) = post(
+        "/admin",
+        Some(&admin_key),
+        json!({"op": "revoke_key", "name": "admin"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    let (status, _) = post("/admin", Some(&admin_key), json!({"op": "show"})).await;
+    assert_eq!(status, 401);
+}
+
 /// A tool call on `port` with `key` as the bearer: the status, the tool's text and whether it failed.
 async fn keyed_tool(port: u16, key: Option<&str>, name: &str, args: Value) -> (u16, String, bool) {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -473,9 +612,11 @@ async fn the_keyed_port_answers_the_orgs_keys_alone_and_never_as_its_admin() {
             let res = req.bearer_auth(key).send().await.unwrap();
             let status = res.status().as_u16();
             let text = res.text().await.unwrap();
-            assert!(status == 404, "{path}: {status} {text}");
+            // `/admin` is the admin key's alone there; the rest is on no key's route.
+            let want = if path == "/admin" { 403 } else { 404 };
+            assert!(status == want, "{path}: {status} {text}");
             assert!(
-                !text.contains("billing export") && !text.contains("laptop"),
+                !text.contains("billing export") && !text.contains("\"keys\""),
                 "{path}: {text}"
             );
         }
@@ -731,7 +872,8 @@ async fn a_held_keys_writes_reach_no_one_before_the_person_approves_them() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status().as_u16(), 404);
+    // `/admin` on the keyed port is the admin key's alone.
+    assert_eq!(res.status().as_u16(), 403);
     // Rejected, it is gone for good; approved, it is served as the local caller's own.
     assert_eq!(
         admin(json!({"op": "held_reject", "id": heronvale})).await.0,
@@ -767,7 +909,7 @@ async fn a_held_keys_writes_reach_no_one_before_the_person_approves_them() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status().as_u16(), 404);
+    assert_eq!(res.status().as_u16(), 403);
     let (status, v) = admin(json!({"op": "held_auto", "app": "chat_app", "on": true})).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(

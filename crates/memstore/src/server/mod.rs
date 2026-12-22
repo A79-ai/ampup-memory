@@ -525,7 +525,9 @@ pub struct Options {
     /// `serve --local` only): what a front proxy on this machine forwards to, so the callers it lets in are never
     /// the local caller. Every request there carries a reader or writer key of the served org (made by the local
     /// caller with `/admin` `create_key`) and is refused without one; it reads (and a writer key writes) as the
-    /// local caller, never as its admin, and only the memory routes ([`KEYED_ROUTES`]) are answered there.
+    /// local caller, never as its admin, and only the memory routes ([`KEYED_ROUTES`]) are answered there. The one
+    /// exception is an admin key ([`KEYED_ADMIN_ROUTES`]): the local caller's admin, made at the first start with a
+    /// keyed port (`first_admin_key`), which also reaches `/admin` and `/browse`.
     pub keyed_port: Option<u16>,
 }
 
@@ -2644,7 +2646,7 @@ pub async fn serve_with(
         });
     }
     if let Some(keyed_port) = options.keyed_port {
-        keyed_listener(&state, keyed_port).await?;
+        keyed_listener(&state, keyed_port, options.sources_dir.as_deref()).await?;
     }
     let stop = async {
         match options.shutdown {
@@ -2900,7 +2902,8 @@ async fn listen(
         state.scope.namespace(),
         match kind {
             Port::Internal => " (internal: app service functions)",
-            Port::Keyed => " (keyed: the org's reader and writer keys only, never its admin)",
+            Port::Keyed =>
+                " (keyed: the org's reader and writer keys, and its admin key on /admin and /browse)",
             Port::Public => "",
         }
     );
@@ -3672,7 +3675,17 @@ async fn request_principal(
                                     bound_to_none = true;
                                     auth.authenticate(token).await?
                                 }
-                                _ => auth::org_key_caller(token, &d.keys)?,
+                                _ => {
+                                    let c = auth::org_key_caller(token, &d.keys)?;
+                                    // An admin key is a local server's, taken on its keyed port alone.
+                                    anyhow::ensure!(
+                                        c.key.as_ref().is_none_or(|k| {
+                                            k.role != crate::people::directory::KeyRole::Admin
+                                        }),
+                                        "an admin key is taken on a local server's keyed port only"
+                                    );
+                                    c
+                                }
                             }
                         } else {
                             let d = if auth.wants_org_providers(token) {
@@ -8552,14 +8565,21 @@ async fn handle(
     let mut signed_in = None;
     let mut _under_way = None;
     if let Some(reader) = keyed {
-        // The local caller, as itself and never its admin (`local_admin`); a reader key only reads, as a viewer.
+        // The local caller, as itself: its admin (`local_admin`) with the admin key alone; a reader key only
+        // reads, as a viewer.
         let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
+        let admin_key = keyed_caller
+            .as_ref()
+            .is_some_and(|k| k.role == crate::people::directory::KeyRole::Admin);
         signed_in = Some(Authed {
             who: Principal::new(SERVICE_PRINCIPAL, &groups),
             via: SignIn {
                 read_only: reader,
                 // A held key reads as a reader; its writes wait for the local caller's approval (`held`).
                 held: keyed_caller.and_then(|k| k.held),
+                local_admin: admin_key
+                    .then(|| state.scope.org_name().map(String::from))
+                    .flatten(),
                 ..Default::default()
             },
             admin: false,
@@ -13156,6 +13176,17 @@ async fn select_scope(
     if !through_directory(state, via, org, team) {
         return Ok(state.scope.clone());
     }
+    // A server that identifies no one serves its scope: a client set up with its org names that org, which is
+    // taken as naming none (as the keyed port takes it).
+    if state.fixed()
+        && !state.workspaces
+        && team.is_none()
+        && !via.person
+        && via.key.is_none()
+        && org.is_some_and(|o| Some(o) == state.scope.org_name())
+    {
+        return Ok(state.scope.clone());
+    }
     let store = state.store.read().unwrap().clone();
     if state.fixed() && state.workspaces {
         return served_workspace(state, &store, org, team).await;
@@ -13240,9 +13271,19 @@ const KEYED_ROUTES: &[&str] = &[
     "/runs/reward",
 ];
 
+/// What the keyed port answers besides [`KEYED_ROUTES`] to an admin key ([`KeyRole::Admin`]) alone: the local
+/// caller's management and browsing, as the server's own port answers them.
+///
+/// [`KeyRole::Admin`]: crate::people::directory::KeyRole::Admin
+const KEYED_ADMIN_ROUTES: &[&str] = &["/admin", "/browse"];
+
 /// Opens the keyed port ([`Options::keyed_port`]) beside the public one, on the same state: refused at start but on a
 /// local server (`serve --local`) that serves an org the directory holds, whose keys it takes.
-async fn keyed_listener(state: &Arc<State>, port: u16) -> Result<()> {
+async fn keyed_listener(
+    state: &Arc<State>,
+    port: u16,
+    data_dir: Option<&std::path::Path>,
+) -> Result<()> {
     anyhow::ensure!(
         state.fixed() && state.loopback_only,
         "a keyed port is a local server's (serve --local): a server that signs callers in takes keys on its own port"
@@ -13259,6 +13300,9 @@ async fn keyed_listener(state: &Arc<State>, port: u16) -> Result<()> {
             .contains_key(org),
         "a keyed port takes the served org's keys, and the directory holds no org {org}: serve the default org (org)"
     );
+    if let Some(dir) = data_dir {
+        first_admin_key(&store, dir, org).await?;
+    }
     let listener = std::net::TcpListener::bind(("127.0.0.1", port))
         .with_context(|| format!("keyed port 127.0.0.1:{port}"))?;
     let state = state.clone();
@@ -13267,6 +13311,88 @@ async fn keyed_listener(state: &Arc<State>, port: u16) -> Result<()> {
             eprintln!("keyed port {port} stopped: {e:#}");
         }
     });
+    Ok(())
+}
+
+/// The file a local server's first start writes its admin key to, in its data directory, readable by its owner alone.
+pub const ADMIN_KEY_FILE: &str = "admin.key";
+
+/// A local server's admin key ([`KeyRole::Admin`]), made on its first start with a keyed port: `AMPUP_MEMORY_ADMIN_KEY`
+/// if set, else 256 random bits, kept in the directory as its hash and written to [`ADMIN_KEY_FILE`] (mode 0600). The
+/// key is never logged: the log names the file. A server whose org has an admin key already makes none, whether or not
+/// the file is still there.
+///
+/// [`KeyRole::Admin`]: crate::people::directory::KeyRole::Admin
+async fn first_admin_key(store: &Store, dir: &std::path::Path, org: &str) -> Result<()> {
+    use crate::people::directory::{Actor, Change, Directory, KeyRole, NewKey, apply};
+    let file = dir.join(ADMIN_KEY_FILE);
+    let directory = Directory::load(store).await?;
+    let held = directory
+        .orgs
+        .get(org)
+        .is_some_and(|o| o.keys.values().any(|k| k.role == KeyRole::Admin));
+    if held {
+        if !file.exists() {
+            eprintln!(
+                "ampup-memory: {org} has an admin key, and {} is gone: make another with `ampup-memory apikey create --name <name> --role admin --local-server http://127.0.0.1:<port>` and revoke the old one",
+                file.display()
+            );
+        }
+        return Ok(());
+    }
+    let key = match std::env::var("AMPUP_MEMORY_ADMIN_KEY") {
+        Ok(k) if !k.trim().is_empty() => k.trim().to_string(),
+        _ => format!(
+            "{}{}{}",
+            auth::KEY_PREFIX,
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        ),
+    };
+    let actor = Actor {
+        user: "serve-local".into(),
+        superuser: true,
+        owner: true,
+        ..Default::default()
+    };
+    apply(
+        store,
+        &actor,
+        &Change::CreateKey {
+            org: org.to_string(),
+            name: "admin".into(),
+            team: None,
+            role: KeyRole::Admin,
+            expires_at: None,
+            key: NewKey(key.clone()),
+            sources: vec![],
+            readers: vec![],
+            personal: false,
+            held: false,
+        },
+    )
+    .await
+    .context(
+        "make the admin key (AMPUP_MEMORY_ADMIN_KEY is msk_ and 32 or more characters after it)",
+    )?;
+    let tmp = dir.join(format!("{ADMIN_KEY_FILE}.tmp"));
+    {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o
+            .open(&tmp)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        writeln!(f, "{key}")?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, &file).with_context(|| format!("write {}", file.display()))?;
+    eprintln!(
+        "ampup-memory: admin key written to {} (readable by this user alone, and logged nowhere): ampup-memory-client admin login --url <this server's keyed address> --key-file <that file>",
+        file.display()
+    );
     Ok(())
 }
 
@@ -13290,10 +13416,11 @@ fn keyed_gate<'a>(state: &'a State, req: &'a mut Request<Incoming>) -> Boxed<'a,
                 .audit
                 .refusal_via(None, "-", None, route, status.as_u16(), why);
         };
-        if !KEYED_ROUTES.contains(&path.as_str()) {
+        let memory_route = KEYED_ROUTES.contains(&path.as_str());
+        if !memory_route && !KEYED_ADMIN_ROUTES.contains(&path.as_str()) {
             return Some(json_reply(
                 StatusCode::NOT_FOUND,
-                json!({"error": "not on this port: it answers memory routes (/mcp, /search, /query, /episode, /remember, ...) to the org's reader and writer keys"}),
+                json!({"error": "not on this port: it answers memory routes (/mcp, /search, /query, /episode, /remember, ...) to the org's reader and writer keys, and /admin and /browse to its admin key"}),
             ));
         }
         let (org, team) = selection(req);
@@ -13348,7 +13475,7 @@ fn keyed_gate<'a>(state: &'a State, req: &'a mut Request<Incoming>) -> Boxed<'a,
         let unauthorized = || {
             Some(json_reply(
                 StatusCode::UNAUTHORIZED,
-                json!({"error": "unauthorized: this is the server's keyed port (--keyed-port), which takes only the org's reader and writer keys (Authorization: Bearer msk_...). On this machine the server's own port (`serve --local`, 8080 by default) needs no token"}),
+                json!({"error": "unauthorized: this is the server's keyed port (--keyed-port), which takes only the org's keys (Authorization: Bearer msk_...): reader and writer keys, and its admin key (the data folder's admin.key). On this machine the server's own port (`serve --local`, 8080 by default) needs no token"}),
             ))
         };
         let Some(token) = bearer else {
@@ -13357,6 +13484,22 @@ fn keyed_gate<'a>(state: &'a State, req: &'a mut Request<Incoming>) -> Boxed<'a,
         };
         let org = state.scope.org_name().unwrap_or_default();
         match keyed_key(state, &token, org).await {
+            // The admin key: the local caller's, on every route here.
+            Ok(k) if k.role == KeyRole::Admin => {
+                state.key_used(&k);
+                req.extensions_mut().insert(KeyedCaller {
+                    role: k.role,
+                    held: None,
+                });
+                None
+            }
+            Ok(k) if !memory_route => {
+                refuse(StatusCode::FORBIDDEN, audit::Reason::NotMember);
+                Some(json_reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": format!("{} is a {} key: {path} takes the server's admin key only", k.user(), k.role.as_str())}),
+                ))
+            }
             Ok(k) if matches!(k.role, KeyRole::Reader | KeyRole::Writer) => {
                 state.key_used(&k);
                 // A held key is a reader's (`plan` refuses any other), and holds only where there is a queue.
@@ -13758,11 +13901,16 @@ const DIRECTORY_KEY_OPS: [&str; 8] = [
 ];
 
 /// The `/admin` ops `serve --local`'s caller may send as the admin of its org (`SignIn::local_admin`): those on
-/// the org's memory (its people's activity, advice, branches, owners and reviews, schema, offboarding). Not the
-/// directory's changes (it holds no local org), the operator's, or dreams (Kubernetes jobs): those are refused
-/// as not available locally.
+/// the org's memory (its people's activity, advice, branches, owners and reviews, schema, offboarding), and its own
+/// settings. Not the directory's people and teams (a local store has none), the operator's, or dreams (Kubernetes
+/// jobs): those are refused as not available locally.
 const LOCAL_ADMIN_OPS: &[&str] = &[
     "show",
+    // Its settings, as an org admin sets them (`plan` keeps the superuser's, such as models, refused), and the
+    // context it reviews.
+    "set_settings",
+    "context_proposal",
+    "decide_context",
     "get_schema",
     "set_schema",
     "audit",
@@ -14252,11 +14400,11 @@ async fn directory_change(
         {
             m.insert("org".into(), json!(local));
         }
-        // The directory holds no local org (no people, teams, keys or settings to change), there is no operator's
-        // catalog of orgs, and no Kubernetes to run dream jobs.
+        // The directory holds the local org with no people or teams, there is no operator's catalog of orgs, and no
+        // Kubernetes to run dream jobs.
         if !LOCAL_ADMIN_OPS.contains(&req["op"].as_str().unwrap_or_default()) {
             return Err(Refused(format!(
-                "{:?} isn't available on a local server (serve --local): its one caller manages the memory it serves and its keys, not a directory of people, teams and settings, an operator's orgs or dream jobs",
+                "{:?} isn't available on a local server (serve --local): its one caller manages the memory it serves, its settings and its keys, not a directory of people and teams, an operator's orgs or dream jobs",
                 req["op"].as_str().unwrap_or_default()
             ))
             .into());
@@ -14264,18 +14412,50 @@ async fn directory_change(
         // Its keys are for its keyed port, which reads and writes the org's memory as its one caller does; a held
         // reader key's writes wait there for its approval (`held`).
         if req["op"] == "create_key"
-            && (!matches!(req["role"].as_str(), None | Some("reader" | "writer"))
-                || !req["team"].is_null()
+            && (!matches!(
+                req["role"].as_str(),
+                None | Some("reader" | "writer" | "admin")
+            ) || !req["team"].is_null()
                 || req["personal"] == true
                 || req["sources"]
                     .as_array()
                     .map_or(!req["sources"].is_null(), |a| !a.is_empty()))
         {
             return Err(Refused(
-                "a local server's keys read (reader, held or not) or read and write (writer) its whole memory on its keyed port: no team, sources or personal key".into(),
+                "a local server's keys read (reader, held or not), read and write (writer), or manage (admin) its whole memory on its keyed port: no team, sources or personal key".into(),
             )
             .into());
         }
+    }
+    // A local server's settings are its whole org's: no team. Advice is learned and skills are reviewed in its own
+    // scope whatever the settings say (its one caller owns every trace there), so those two would be set and do
+    // nothing.
+    if via.local_admin.is_some() && req["op"] == "set_settings" {
+        if !req["team"].is_null() {
+            return Err(Refused(
+                "a local server has no teams: its settings are its org's (leave out team)".into(),
+            )
+            .into());
+        }
+        if let Some(k) = ["advice", "skill_review"]
+            .into_iter()
+            .find(|k| req["settings"].get(*k).is_some())
+        {
+            return Err(Refused(format!(
+                "{k} is always on on a local server (serve --local), whose one caller owns every trace it keeps: setting it would change nothing"
+            ))
+            .into());
+        }
+    }
+    // A local server's admin is its operator too: the models are on its own gateway and budget, so it sets them
+    // (and the other settings only an operator may) as the operator does.
+    let superuser = superuser || (via.local_admin.is_some() && req["op"] == "set_settings");
+    // An admin key is a local server's: no other server takes one.
+    if req["op"] == "create_key" && req["role"] == "admin" && via.local_admin.is_none() {
+        return Err(Refused(
+            "an admin key is a local server's (serve --local), taken on its keyed port".into(),
+        )
+        .into());
     }
     // A held key's writes wait in a local server's held queue: no other server keeps one.
     if req["op"] == "create_key" && !req["held"].is_null() && req["held"] != false {
