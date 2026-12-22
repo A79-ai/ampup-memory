@@ -1907,9 +1907,10 @@ async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result
         anyhow::Ok(n)
     };
     let read_advice = async {
-        let n = advice(store, session, who).await?.len();
+        let req = json!({"op": "advice", "limit": 1});
+        let listed = crate::listing::advice(store, session, who, &req).await?;
         crate::phases::mark("ls advice");
-        anyhow::Ok(n)
+        anyhow::Ok(listed["count"].as_u64().unwrap_or_default() as usize)
     };
     let (eps, entities, advice) = tokio::try_join!(read_eps, read_facts, read_advice)?;
     Ok(vec![
