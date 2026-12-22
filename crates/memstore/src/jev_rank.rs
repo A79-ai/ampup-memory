@@ -278,6 +278,7 @@ pub async fn scores(
             return None;
         }
     };
+    let _t = crate::stage_timing::Search::Judge.start();
     let started = Instant::now();
     let (q, model) = (query_key(query), d.model().to_string());
     let key = |r: &Rated| Key {

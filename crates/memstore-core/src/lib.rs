@@ -63,6 +63,7 @@ pub mod running;
 pub mod scripts;
 pub mod search;
 pub mod shared;
+pub mod stage_timing;
 pub mod usage;
 pub mod workspace;
 
@@ -6377,6 +6378,21 @@ struct CommitTimes {
 }
 
 impl CommitTimes {
+    /// The group's appends, for `/metrics`. A failed group's are left out: it may have stopped at either.
+    fn observe(&self, ok: bool) {
+        if !ok {
+            return;
+        }
+        for (stage, took) in [
+            ("rows_committed", self.appends),
+            ("ledger_committed", self.ledger),
+        ] {
+            stage_timing::WRITE_STAGE_SECONDS
+                .with_label_values(&[stage])
+                .observe(took.as_secs_f64());
+        }
+    }
+
     /// A line for a batch that took [`SLOW_COMMIT`] or more, or whose commits waited that long for their turn:
     /// what it held, how long its longest-queued commit waited, and where the time went.
     fn say(&self, batch: &[PendingCommit], waited: Duration, took: Duration, ok: bool) {
@@ -9434,6 +9450,9 @@ impl Store {
             running.step(format!("group commit of {}", batch.len()));
             for p in &batch {
                 crate::phases::mark_for(p.marks.as_ref(), "commit: its batch begun");
+                stage_timing::WRITE_STAGE_SECONDS
+                    .with_label_values(&["queued"])
+                    .observe(p.queued_at.elapsed().as_secs_f64());
             }
             let waited = batch
                 .iter()
@@ -9447,6 +9466,7 @@ impl Store {
                     .await
                     .map_err(|e| format!("{e:#}"));
             took.say(&batch, waited, started.elapsed(), result.is_ok());
+            took.observe(result.is_ok());
             // An owner's refusal is one commit's, not its batch's: the others (another org's write, say) are
             // committed again one at a time, and only what the owner holds is refused. Each under a new id: the
             // refused attempt's rows are in the tables under the old ones, which no ledger row names.
@@ -9493,6 +9513,9 @@ impl Store {
                     && let Some(org) = p.scope.org_name()
                 {
                     workspace::landed(org, p.episodes.iter().map(|e| e.source.as_str()));
+                }
+                if result.is_ok() && p.branch == MAIN {
+                    stage_timing::landed(&p.scope.namespace());
                 }
                 // Given back before the caller hears, so its next write isn't counted against the cap twice
                 // (once in the catalog, once still held).
@@ -13509,6 +13532,9 @@ impl Store {
         }
         cached.insert(key.clone(), (stamp, vis.clone()));
         drop(cached);
+        if key.1 == MAIN {
+            stage_timing::served(&key.0, read_at);
+        }
         // What was found of the state this one replaces holds it no longer.
         if let Some(r) = self.vis_refresh.lock().unwrap().get_mut(&key) {
             r.checked = None;

@@ -43,6 +43,7 @@ use lance_index::scalar::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::stage_timing::Search as Stage;
 use crate::{Fact, FactId, Principal, Scope, Store};
 
 /// The keyword-searched fields of a fact, each with its own inverted index, and the BM25F weight it has in a
@@ -1267,6 +1268,7 @@ async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Resu
     if let Some(o) = OPEN.lock().unwrap().get(&key).cloned() {
         return Ok(o);
     }
+    let _t = Stage::IndexOpen.start();
     let files = checkout(&dir, c, "files").await?;
     let held = match &files {
         Some(f) => covered(f).await?,
@@ -1525,6 +1527,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
         if RECHECKING.lock().unwrap().insert(uri.clone()) {
             let (base, scope, o) = (base.to_string(), scope.clone(), o.clone());
             tokio::spawn(async move {
+                let _t = Stage::IndexReopenBackground.start();
                 if let Err(e) = recheck(&base, &scope, Some(o), true).await {
                     eprintln!(
                         "memstore: checking the search index of {scope} failed (searching the one open): {e:#}"
@@ -1537,6 +1540,10 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             return Ok(o.clone());
         }
     }
+    let _t = match cached.is_some() {
+        true => Stage::IndexReopen.start(),
+        false => Stage::IndexOpen.start(),
+    };
     recheck(base, scope, cached, false).await
 }
 
@@ -6407,6 +6414,10 @@ async fn ranked(
                       q: Option<&Float32Array>|
            -> Result<Vec<(u64, Option<f32>)>> {
         let t = std::time::Instant::now();
+        let _t = match signal {
+            Some(_) => Stage::Keyword.start(),
+            None => Stage::Vector.start(),
+        };
         // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
         // the query, which makes the index return the BM25 top-k; a scanner limit would
         // truncate an unranked match stream instead.
@@ -6467,7 +6478,9 @@ async fn ranked(
     let (vector_side, found) = tokio::join!(
         async {
             // None without an embedder (the local model not fetched, and offline): keyword lists alone.
+            let embedding = Stage::Embed.start();
             let v = embed_query(query).await;
+            drop(embedding);
             if v.is_none() {
                 ranked_unembedded();
             }
@@ -6545,6 +6558,7 @@ async fn ranked(
                     let by_index = by_index[part];
                     async move {
                         let t = std::time::Instant::now();
+                        let _t = Stage::RowReads.start();
                         let asked = ids.len();
                         let (mut rows, taken) = keyed_rows_counted(ds, ids).await?;
                         // Their keyword scores, from their text: those the any-terms query matches are scored by
@@ -6729,6 +6743,7 @@ async fn ranked(
                     let by_index = by_index[part];
                     async move {
                         let t = std::time::Instant::now();
+                        let _t = Stage::RowReads.start();
                         let asked = ids.len();
                         // Without their embeddings where the part's vector index scores them ([`vectors_by_index`]).
                         let (rows, (taken, vecs)) = match by_index {
