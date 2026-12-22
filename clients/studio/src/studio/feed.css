@@ -1,61 +1,86 @@
-/* Feed: the memory's open agent sessions right now (Feed.tsx). In Studio's chart styles (`.studio`). */
+/* Feed: the memory's open agent sessions right now, as a timeline (Feed.tsx). In Studio's chart styles (`.studio`). */
 
-.feed-groups {
-  display: grid;
-  gap: 24px;
-  padding-bottom: 24px;
-}
-.feed-repo {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin: 0 0 8px;
-  font-size: 14px;
-  font-weight: 600;
-  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  color: var(--ink);
-}
-.feed-repo-count {
-  font-family: inherit;
-  font-weight: 400;
-  font-size: 12px;
-  color: var(--faint);
-}
-.feed-list {
+.feed-timeline {
   list-style: none;
-  margin: 0;
+  margin: 0 0 24px;
   padding: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-  gap: 12px;
-}
-.feed-card {
-  display: grid;
-  align-content: start;
-  gap: 6px;
-  padding: 12px 14px;
+  max-width: 640px;
   border: 1px solid var(--rule);
-  border-radius: 8px;
+  border-radius: 12px;
   background: var(--sheet);
-  min-width: 0;
+  overflow: hidden;
+}
+.feed-post {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--rule);
+  transition: background-color 0.15s;
+}
+.feed-post:first-child {
+  border-top: 0;
+}
+.feed-post:hover {
+  background: var(--hover);
+}
+.feed-post .lv-avatar {
+  width: 40px;
+  height: 40px;
+  font-size: 14px;
 }
 /* On the same work as another open session: marked, so its people check with each other. */
-.feed-card.feed-same {
-  border-color: var(--watch);
+.feed-post.feed-same {
   box-shadow: inset 3px 0 0 var(--watch);
 }
-.feed-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  align-items: baseline;
-  font-size: 13px;
-  color: var(--ink-2);
+/* Started since the last read: it comes in at the top, lit a moment. */
+.feed-post.feed-fresh {
+  animation:
+    feed-in 0.35s cubic-bezier(0.16, 1, 0.3, 1),
+    feed-lit 2.4s ease-out;
 }
-.feed-who {
-  font-weight: 600;
+@keyframes feed-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+@keyframes feed-lit {
+  from {
+    background: color-mix(in srgb, var(--watch) 14%, var(--sheet));
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .feed-post.feed-fresh {
+    animation: none;
+  }
+}
+.feed-body {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.feed-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.feed-name {
+  font-weight: 700;
   color: var(--ink);
-  overflow-wrap: anywhere;
+}
+.feed-handle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--faint);
+}
+.feed-time {
+  flex: none;
+  color: var(--faint);
 }
 .feed-task {
   margin: 0;
@@ -64,26 +89,38 @@
   color: var(--ink);
   overflow-wrap: anywhere;
 }
-.feed-step {
-  margin: 0;
+/* The sessions on the same work, as a quoted post. */
+.feed-quote {
+  margin-top: 4px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--watch) 40%, var(--rule));
+  border-radius: 10px;
   font-size: 13px;
-  color: var(--ink-2);
-  overflow-wrap: anywhere;
+  line-height: 1.4;
+  background: color-mix(in srgb, var(--watch) 8%, var(--sheet));
+  color: var(--ink);
 }
-.feed-step-label {
+.feed-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  margin-top: 4px;
+  font-size: 13px;
   color: var(--faint);
+}
+.feed-repo {
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.feed-step {
+  overflow-wrap: anywhere;
 }
 .feed-step code {
   font-size: 12px;
   padding: 1px 4px;
   border-radius: 4px;
   background: var(--band);
-}
-.feed-overlap {
-  margin: 0;
-  padding: 6px 8px;
-  border-radius: 6px;
-  font-size: 13px;
-  background: color-mix(in srgb, var(--watch) 16%, var(--sheet));
-  color: var(--ink);
+  color: var(--ink-2);
 }
