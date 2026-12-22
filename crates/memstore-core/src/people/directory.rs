@@ -3380,13 +3380,13 @@ impl Directory {
             .unwrap_or(true)
     }
 
-    /// Whether `org`'s members read its live agent feed (`Settings::live_feed`): off unless the org set it true. On
-    /// for an org the directory doesn't hold (`serve --local`'s, whose one caller sees only their own sessions), as
-    /// [`Self::admins_read_transcripts`] is.
+    /// Whether `org`'s members read its live agent feed (`Settings::live_feed`): off unless the org set it true. Off
+    /// for an org the directory doesn't hold: one deleted, or not made yet, has no feed, and nothing of an old org of
+    /// its name is shown. (Every directory holds the default org, `serve --local`'s included.)
     pub fn shows_live_feed(&self, org: &str) -> bool {
         self.orgs
             .get(org)
-            .is_none_or(|o| o.settings.live_feed == Some(true))
+            .is_some_and(|o| o.settings.live_feed == Some(true))
     }
 
     /// Whether advice in `scope` serves a situation's note with its linked procedures (`crate::advice`): its
