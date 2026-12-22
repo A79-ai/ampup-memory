@@ -662,7 +662,7 @@ pub fn openrouter_app() -> String {
     let task = WORK
         .try_with(|u| u.task)
         .unwrap_or_else(|_| crate::loads::caller());
-    format!("memory-{}", task.replace(['_', '.'], "-"))
+    format!("memory-{}", task.replace(['_', '.', ' '], "-"))
 }
 
 /// `req`, a request to OpenRouter, naming its app ([`openrouter_app`]): OpenRouter groups spend by the
@@ -679,7 +679,13 @@ pub fn openrouter_body(body: &Value) -> Value {
     if let Some(b) = body.as_object_mut() {
         let user = crate::log_org::current().unwrap_or_else(|| "server".into());
         b.entry("user").or_insert(json!(user));
-        if let Some(c) = WORK.try_with(|u| u.conversation()).ok().flatten() {
+        // OpenRouter takes a session_id of at most 256 characters.
+        if let Some(c) = WORK
+            .try_with(|u| u.conversation())
+            .ok()
+            .flatten()
+            .filter(|c| c.len() <= 256)
+        {
             b.entry("session_id").or_insert(json!(c));
         }
     }

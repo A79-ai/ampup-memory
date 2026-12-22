@@ -50,7 +50,6 @@ pub const DEFAULT_OPENAI_MODEL: &str = "text-embedding-3-small";
 pub const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_OPENROUTER_MODEL: &str = "openai/text-embedding-3-small";
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
-/// OpenRouter's attribution headers.
 /// A request holds at most this many inputs and this many characters in all (the API's
 /// limits are 2,048 inputs and about 300k tokens; characters stand in for tokens).
 pub const MAX_INPUTS: usize = 2048;
