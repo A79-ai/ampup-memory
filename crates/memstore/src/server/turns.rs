@@ -13,6 +13,44 @@ use crate::turns::Reader;
 
 /// The tool's name.
 pub(super) const TOOL: &str = "search_sessions";
+/// Longest line a cut leaves the rest of that may be a tool's answer: a trace keeps 200 characters of one, after its
+/// arrow and size.
+const HALF_LINE: usize = 240;
+
+/// A session's trace (`  tool <name> <input>`, then `    -> <answer>`) with what [`TOOL`] answered left out, as the
+/// hooks leave out what memory's tools answer: the turns stay where they are kept, so forgetting one leaves no copy in
+/// the record of a session that searched for it. None where there is nothing to leave out. The server does it because
+/// a hook client from before the tool sends the answer's start as any other tool's. Where a client cut the trace's
+/// middle, the rest of the line it cut may be such an answer without its call, so that goes too.
+pub(super) fn without_answers(trace: &str) -> Option<String> {
+    let (mut out, mut changed) = (Vec::<String>::new(), false);
+    let (mut asked, mut cut) = (false, false);
+    for line in trace.split('\n') {
+        let half = cut
+            && line.chars().count() <= HALF_LINE
+            && !line.starts_with("User: ")
+            && !line.starts_with("  tool ");
+        let answer = line.strip_prefix("    -> ").filter(|a| {
+            // A refusal holds no turn, and a newer client left the answer out itself.
+            asked && !a.starts_with("error: ") && !a.starts_with("[left out: ")
+        });
+        match answer {
+            _ if half => changed = true,
+            Some(a) => {
+                out.push(format!("    -> {}", crate::hook::memory_answer(a)));
+                changed = true;
+            }
+            None => out.push(line.to_string()),
+        }
+        cut = line.starts_with("[… ") && line.ends_with(" characters left out …]");
+        asked = line
+            .strip_prefix("  tool ")
+            .and_then(|l| l.split(' ').next())
+            .is_some_and(|name| name.ends_with(TOOL));
+    }
+    changed.then(|| out.join("\n"))
+}
+
 const ROLES: [&str; 3] = ["user", "assistant", "tool"];
 /// Longest query read, in characters: past it the words are cut.
 const MAX_QUERY: usize = 1_000;

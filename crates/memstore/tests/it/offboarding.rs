@@ -2097,6 +2097,48 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         let who = carol.clone();
         async move { post(&format!("{s}/mcp?org=acme"), &who, &call).await.1 }
     };
+    // A later session of hers searches her turns, through a hook client from before the tool, which sends an answer's
+    // start in the session's trace: while it runs (its middle cut, the rest of an answer after the cut) and as it
+    // ends. No file keeps the words found, so forgetting the turn leaves none; the rest of the trace is kept.
+    let quoting = |kept: &str| {
+        format!(
+            "User: find the launch plan {kept}\n  tool mcp__ampup-memory__search_sessions {{\"query\":\"launch\"}}\n    \
+             -> [1200 tok] session s-xqscript turn 3 · user · [1b4d p1] xqcarolquoted launch…\nClaude: found it\n\
+             [… 900 characters left out …]\nxqcarolquoted launch plan of a past turn…\nClaude: {kept} went on"
+        )
+    };
+    let hook = |name: &str, args: Value| {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args}});
+        let who = carol.clone();
+        async move {
+            let (status, body) = post(&format!("{s}/mcp/hook?org=acme"), &who, &call).await;
+            assert!(
+                status == 200 && !body.contains(r#""isError":true"#),
+                "{status} {body}"
+            );
+            body
+        }
+    };
+    let opened = hook("start_session", json!({"question": "find the launch plan"})).await;
+    let v: Value = serde_json::from_str(&opened).unwrap();
+    let text = v["result"]["content"][0]["text"].as_str().unwrap();
+    let v: Value = serde_json::from_str(text).unwrap();
+    let sid = v["session_id"].as_str().unwrap().to_string();
+    let stop = json!({"session_id": sid, "question": "-", "event": {"kind": "stop"},
+                      "conversation_so_far": quoting("xqcarolstopped"), "conversation_from": 0, "conversation_to": 9});
+    hook("get_advice", stop).await;
+    let end = json!({"session_id": sid, "transcript": quoting("xqcarolended"), "outcome": "found"});
+    hook("end_session", end).await;
+    memstore::sessions::flush().await.unwrap();
+    for t in ["xqcarolstopped", "xqcarolended"] {
+        assert!(!files_with(dir.path(), t).is_empty(), "{t} is not kept");
+    }
+    assert_eq!(
+        files_with(dir.path(), "xqcarolquoted"),
+        Vec::<PathBuf>::new(),
+        "a session that searched her turns keeps what it found"
+    );
     // The session's OpenTelemetry exports are the same words kept a second way: the org's ingest key sends them, to
     // the readers it names, and each span says whose session it is (`user.email`). Forgetting a part of her
     // transcript takes the episodes made of her session's exports with it, and no one reads its trace any more. It
@@ -3357,11 +3399,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let done: Value = serde_json::from_str(&body).unwrap();
     // Her eight notes with the records of what she was served before the last four, both parts of her advice trace,
     // her session transcript's three versions of two parts (the two she forgot too), the part she wrote and forgot
-    // of the session whose spans name Bob too, her session's conversation so far, and the two parts of it her hook's
-    // Stops sent (0 to 2, which she forgot, and 2 to 4). Of what was deleted by its source: three parts of another
-    // session's conversation (0 to 2 and 2 to 4, deleted, and 4 to 6, sent after) and two of its transcript (0 to 4,
-    // deleted, and 4 to 9, sent after).
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 26, "{body}");
+    // of the session whose spans name Bob too, her session's conversation so far, the three kept of the session that
+    // searched her turns, and the two parts of the conversation her hook's Stops sent (0 to 2, which she forgot, and 2
+    // to 4). Of what was deleted by its source: three parts of another session's conversation (0 to 2 and 2 to 4,
+    // deleted, and 4 to 6, sent after) and two of its transcript (0 to 4, deleted, and 4 to 9, sent after).
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 29, "{body}");
     // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), a1's lens fact drawn
     // from her note, and her eight notes' own (each note is a fact citing it alone). The sentences she forgot go with
     // them: the fact's, and the one she forgot before any fact was drawn from it.
