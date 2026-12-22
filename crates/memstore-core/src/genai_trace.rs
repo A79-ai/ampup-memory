@@ -655,6 +655,37 @@ pub fn note(key: &str, value: impl Into<Value>) {
     }
 }
 
+/// The app a model call made now is, in OpenRouter's spend reports: `memory-<task>`, for the unit of work it is in,
+/// else the loop making it ([`crate::loads::caller`]).
+// ponytail: units exist only with tracing on; off, a request's calls are `memory-request`/`memory-other`.
+pub fn openrouter_app() -> String {
+    let task = WORK
+        .try_with(|u| u.task)
+        .unwrap_or_else(|_| crate::loads::caller());
+    format!("memory-{}", task.replace(['_', '.'], "-"))
+}
+
+/// `req`, a request to OpenRouter, naming its app ([`openrouter_app`]): OpenRouter groups spend by the
+/// `HTTP-Referer`'s host.
+pub fn to_openrouter(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let app = openrouter_app();
+    req.header("HTTP-Referer", format!("https://{app}.llm.ampup.ai"))
+        .header("X-Title", app)
+}
+
+/// `body`, a request to OpenRouter, naming the org it is for as `user` and its conversation as `session_id`.
+pub fn openrouter_body(body: &Value) -> Value {
+    let mut body = body.clone();
+    if let Some(b) = body.as_object_mut() {
+        let user = crate::log_org::current().unwrap_or_else(|| "server".into());
+        b.entry("user").or_insert(json!(user));
+        if let Some(c) = WORK.try_with(|u| u.conversation()).ok().flatten() {
+            b.entry("session_id").or_insert(json!(c));
+        }
+    }
+    body
+}
+
 /// Its callers box `fut`: this keeps it and also moves it into its unit's scope ([`rounds`] says what that costs).
 async fn unit<F: std::future::Future>(
     task: &'static str,
