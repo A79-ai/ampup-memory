@@ -34,7 +34,9 @@
 //! it as any of their episodes, and the operator's export leaves out what was forgotten; forgetting one version of a
 //! part forgets every version of it ([`forgotten`]), and a part its author forgot, or that aged out, is never kept
 //! again: sent again from the same entry it is refused, and a hook that lost its marker sends only what comes after
-//! it ([`held`]).
+//! it ([`held`]). A part whose sender says how far it goes (`to`, the entry after its last) ends with a line saying so
+//! ([`ending`]), and one that comes late (a hook's retry), reaching no further than the one kept from the same entry,
+//! doesn't replace it: the answer's `to` says how far the memory has it.
 //!
 //! An org made for people to publish their traces in (`Settings::open_traces`, the operator's to turn on) also lets
 //! each of its members read every member's: [`open_list`] and [`open_read`], through `/browse`. Read only, without
@@ -169,6 +171,41 @@ fn repo_ok(s: &str) -> bool {
         && !s.chars().any(char::is_control)
 }
 
+/// What a part from entry `from` to entry `to` ends with, a paragraph of its own. Kept in the body, which needs no
+/// column of its own, and not in the source: what reads a source takes the session from its end.
+fn ending(from: u64, to: u64) -> String {
+    format!("\n\nEntries {from} to {to} of the session's transcript.")
+}
+
+/// A kept part's text without its [`ending`], and the entry that says it goes to (None: kept from a sender that
+/// didn't say).
+fn ended(body: &str, from: u64) -> (&str, Option<u64>) {
+    let to = body.rsplit_once("\n\n").and_then(|(text, last)| {
+        let to = last
+            .strip_prefix(&format!("Entries {from} to "))?
+            .strip_suffix(" of the session's transcript.")?;
+        Some((text, to.parse().ok()?))
+    });
+    match to {
+        Some((text, to)) => (text, Some(to)),
+        None => (body, None),
+    }
+}
+
+/// Whether the part `kept` holds every turn of `sent`, one from the same entry: its turns begin with them. Their
+/// first paragraphs, which say what the part is, aren't compared: a hook of another version words them differently.
+fn holds(kept: &str, sent: &str) -> bool {
+    let turns = |t: &str| {
+        t.split_once("\n\n")
+            .map_or(t, |(_, t)| t)
+            .trim()
+            .to_string()
+    };
+    turns(kept)
+        .strip_prefix(&turns(sent))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("\n\n"))
+}
+
 /// `{check: true}` where the scope keeps them: given `harness` and `session_id`, also where the caller's parts of
 /// that session stand, `from` the entry its last part starts at and `bytes` what the parts before it hold. A hook
 /// that lost its marker sends again from there, replacing that part, instead of sending the session twice. Where
@@ -228,7 +265,8 @@ pub async fn kept_in(store: &Store, scope: &Scope) -> Result<bool> {
 }
 
 /// `POST /transcripts`: keeps part of the caller's session transcript `args` as their own episode, signed `signed`
-/// and readable by `acl`. Answers what was kept; `{kept: false, off: true}` where the scope doesn't keep them.
+/// and readable by `acl`. Answers what was kept, and how far the memory has the transcript from there (`to`, where
+/// the part's sender said); `{kept: false, off: true}` where the scope doesn't keep them.
 pub async fn keep(
     store: &Store,
     scope: &Scope,
@@ -269,6 +307,8 @@ pub async fn keep(
             "from is the transcript entry the part starts at, 0 or more",
         ));
     };
+    // The entry after its last. A hook from before it said so sends none.
+    let to = args["to"].as_u64().filter(|to| *to > from);
     let part = text("text");
     if part.trim().is_empty() || part.len() > MAX_TEXT {
         return Err(refuse(format!(
@@ -283,37 +323,77 @@ pub async fn keep(
         true => crate::pii::redact(&body).0,
         false => body,
     };
+    let ends = to.map(|to| ending(from, to)).unwrap_or_default();
     let source = format!("{signed}{SOURCE}{harness}:{repo}:{session}");
     let doc = document(harness, session, from);
     let acl: Vec<&str> = acl.iter().map(String::as_str).collect();
-    let ep = Episode::sourced(&source, body.as_bytes(), &acl)
+    let ep = Episode::sourced(&source, format!("{body}{ends}").as_bytes(), &acl)
         .version_of(&doc)
         .without_text_index();
+    // One at a time, a late part and the hook's next one at once: each is read against what the other kept.
+    let _turn = crate::sessions::one_write(scope, &format!("{}:{doc}", who.user())).await;
+    let kept = |id: &str, to: Option<u64>| {
+        let mut v = json!({"kept": true, "episode_id": id, "document": doc});
+        if let Some(to) = to {
+            v["to"] = json!(to);
+        }
+        v
+    };
+    let forgotten = || json!({"kept": false, "off": false, "forgotten": true, "document": doc});
     // The same part sent again (its answer lost) is no new version: the same source and body are the same id, so
     // no body is read to tell.
     let pinned = store.pin(scope, MAIN).await?;
-    match pinned.vis().version_at(&doc, who, None) {
-        Some((_, id)) if id == ep.episode_id => {
-            return Ok(json!({"kept": true, "episode_id": id, "document": doc}));
+    let vis = pinned.vis();
+    match vis.version_at(&doc, who, None) {
+        Some((_, id)) if id == ep.episode_id => return Ok(kept(id, to)),
+        // One that goes no further than the part kept (a retry that comes late) doesn't replace it. A shorter one
+        // whose turns aren't the kept one's is of a transcript written anew, which does.
+        Some((_, id)) => {
+            if let Some(to) = to
+                && let Some(b) = store
+                    .episode_bodies(scope, vec![id.to_string()])
+                    .await?
+                    .remove(id)
+            {
+                let b = String::from_utf8_lossy(&b);
+                let (text, reaches) = ended(&b, from);
+                let has_it = match reaches {
+                    Some(r) => to == r || (to < r && holds(text, &body)),
+                    None => holds(text, &body),
+                };
+                if has_it {
+                    return Ok(kept(id, reaches));
+                }
+            }
         }
-        Some(_) => {}
         // A part they forgot (or that aged out) isn't kept again.
         None => {
-            if !theirs(store, &pinned, who.user(), &versions(pinned.vis(), &doc))
+            if !theirs(store, &pinned, who.user(), &versions(vis, &doc))
                 .await?
                 .is_empty()
             {
-                return Ok(
-                    json!({"kept": false, "off": false, "forgotten": true, "document": doc}),
-                );
+                return Ok(forgotten());
             }
+        }
+    }
+    // Nor one that reaches over a part they forgot, sent then from an entry of its own.
+    if let Some(to) = to {
+        let over: Vec<&str> = vis
+            .document_versions(&format!("{PREFIX}{harness}/{session}/"))
+            .into_iter()
+            .filter(|(k, _)| parsed(k).is_some_and(|(_, _, at)| from < at && at < to))
+            .filter(|(k, _)| vis.version_at(k, who, None).is_none())
+            .flat_map(|(_, v)| v)
+            .collect();
+        if !theirs(store, &pinned, who.user(), &over).await?.is_empty() {
+            return Ok(forgotten());
         }
     }
     crate::episode_types::check(&ep).map_err(|e| refuse(format!("{e:#}")))?;
     store
         .commit(scope, who.user(), std::slice::from_ref(&ep), &[])
         .await?;
-    Ok(json!({"kept": true, "episode_id": ep.episode_id, "document": doc}))
+    Ok(kept(&ep.episode_id, to))
 }
 
 /// Most bytes of parts' text one admin read hands out ([`read`]): a session keeps up to 32 MB, read a page at a time.
