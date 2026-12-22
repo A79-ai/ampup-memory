@@ -34,11 +34,15 @@ Where no hook records the conversation (ChatGPT, Claude Desktop, Grok Bot, an ID
   `claude-code:my-repo:note`, or the meeting or thread it records (`call:2026-10-11`).
 - One memory per thing. If it changes later, remember the new version and say what it replaces.
 
-Then say in one line what was remembered and who can read it. The tool's answer says.
+Then say in one line that it was remembered, what it is about in general words, and who can read it (the tool's answer
+says). Don't repeat the text: where the conversation is recorded, a copy in it would outlive a forget of the note.
 
 ## Forget
 
 `forget_memory`, where the server offers it, takes the episode id that `remember_memory` answered with. Only its
 author can forget it. If the user gives words, not an id, call `forget_memory` with `matching` (those words): it
-forgets nothing and lists their notes that hold them, with ids. Show them what you found and which episode you'll
-forget, and wait for them to confirm. Forgetting can't be undone.
+forgets nothing and lists their notes that hold them, with ids. Tell them what you found (each one's id and what it is
+about in general words) and which episode you'll forget, and wait for them to confirm. Forgetting can't be undone.
+
+Where the conversation is recorded, it would keep a copy of what they forget: don't quote what you found or repeat
+their words, and don't search for them afterwards to check. Say what the tool's answer says may remain.

@@ -237,9 +237,7 @@ async fn delete(kind: Kind, url: &str, key: Option<&str>, id: &str) {
 fn authed(kind: Kind, req: reqwest::RequestBuilder, key: Option<&str>) -> reqwest::RequestBuilder {
     match kind {
         Kind::OpenRouter => {
-            let req = req
-                .header("X-Title", "memstore")
-                .header("HTTP-Referer", "https://github.com/A79-ai/ampup-memory");
+            let req = memstore_core::genai_trace::to_openrouter(req);
             match key {
                 Some(k) => req.bearer_auth(k),
                 None => req,

@@ -295,17 +295,6 @@
   .us .us-group-head .h-section {
     margin: 0;
   }
-  .us .us-show-all {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 0;
-    border: 0;
-    background: none;
-    font-size: var(--t-sm);
-    font-weight: 550;
-    cursor: pointer;
-  }
   .us .us-row {
     align-items: flex-start;
     gap: var(--s4);

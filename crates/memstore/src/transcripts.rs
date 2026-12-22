@@ -34,7 +34,14 @@
 //! it as any of their episodes, and the operator's export leaves out what was forgotten; forgetting one version of a
 //! part forgets every version of it ([`forgotten`]), and a part its author forgot, or that aged out, is never kept
 //! again: sent again from the same entry it is refused, and a hook that lost its marker sends only what comes after
-//! it ([`held`]). An org whose `pii` setting is on has personal identifiers replaced in it, as in all it stores.
+//! it ([`held`]).
+//!
+//! An org made for people to publish their traces in (`Settings::open_traces`, the operator's to turn on) also lets
+//! each of its members read every member's: [`open_list`] and [`open_read`], through `/browse`. Read only, without
+//! whose each is, and with email addresses and home directories' names masked ([`unnamed`]). What a trace says may
+//! still tell who wrote it. Its author takes a whole one back with `/forget {trace}` ([`own_parts`]).
+//!
+//! An org whose `pii` setting is on has personal identifiers replaced in it, as in all it stores.
 
 use std::collections::HashSet;
 
@@ -566,4 +573,309 @@ pub async fn read(
         episodes,
         author: Some(k.author),
     }))
+}
+
+/// Rows of [`open_list`] on a page, unless the request asks for fewer or more, and the most it holds.
+const OPEN_PAGE: usize = 50;
+const OPEN_PAGE_MAX: usize = 200;
+/// The longest title an open trace is listed with, in characters.
+const OPEN_TITLE: usize = 200;
+
+/// The most titles held ([`titles`]).
+const OPEN_TITLES: usize = 20_000;
+
+/// A trace of an org whose members read each other's.
+struct Open {
+    kept: Kept,
+}
+
+impl Open {
+    fn first_at(&self) -> i64 {
+        self.kept
+            .parts
+            .iter()
+            .map(|p| p.2)
+            .min()
+            .unwrap_or_default()
+    }
+
+    fn last_at(&self) -> i64 {
+        self.kept
+            .parts
+            .iter()
+            .map(|p| p.2)
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Names it apart from another person's of the same session id, saying nothing of whose it is.
+    fn id(&self) -> String {
+        format!(
+            "{}/{}/{}",
+            self.kept.harness,
+            self.kept.session,
+            self.first_at()
+        )
+    }
+
+    fn json(&self, me: &str, title: Option<String>) -> Value {
+        json!({
+            "id": self.id(),
+            "title": title,
+            "harness": self.kept.harness,
+            "repo": unnamed(&self.kept.repo),
+            "parts": self.kept.parts.len(),
+            "first_at": at(self.first_at()),
+            "last_at": at(self.last_at()),
+            "mine": crate::people::directory::user_id(&self.kept.author) == me,
+        })
+    }
+}
+
+/// The traces of `scope` its members may read, newest first: every transcript kept, but one whose every logged
+/// session its person ended discarded.
+async fn open(store: &Store, scope: &Scope) -> Result<Vec<Open>> {
+    let log = crate::sessions::list(store, scope).await?;
+    let mut ran: std::collections::HashMap<(String, &str, &str), Vec<&crate::qa_log::Logged>> =
+        Default::default();
+    for l in log.iter().map(|l| &**l) {
+        if let Some((h, s)) = of_session(l) {
+            ran.entry((crate::people::directory::user_id(&l.asker), h, s))
+                .or_default()
+                .push(l);
+        }
+    }
+    let mut out: Vec<Open> = kept(store, scope)
+        .await?
+        .into_iter()
+        .filter(|k| !k.parts.is_empty())
+        .filter_map(|k| {
+            let key = (
+                crate::people::directory::user_id(&k.author),
+                k.harness.as_str(),
+                k.session.as_str(),
+            );
+            let sessions = ran.get(&key).map(Vec::as_slice).unwrap_or_default();
+            if !sessions.is_empty() && sessions.iter().all(|l| crate::sessions::discarded(l)) {
+                return None;
+            }
+            Some(Open { kept: k })
+        })
+        .collect();
+    out.sort_by_cached_key(|o| (std::cmp::Reverse(o.last_at()), o.id()));
+    Ok(out)
+}
+
+/// What each of `traces` is listed under: the first thing its person asked in the first part still kept, masked as its
+/// text is. Never from the session's record, which keeps what was asked after the part that says it is forgotten or
+/// aged out. None where that part asks nothing. Held by the part's episode, whose text never changes.
+async fn titles(store: &Store, scope: &Scope, traces: &[&Open]) -> Result<Vec<Option<String>>> {
+    static HELD: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let firsts: Vec<&str> = traces
+        .iter()
+        .filter_map(|o| o.kept.parts.first().map(|p| p.1.as_str()))
+        .collect();
+    let mut out: std::collections::HashMap<String, Option<String>> = {
+        let held = HELD.lock().unwrap();
+        firsts
+            .iter()
+            .filter_map(|id| Some((id.to_string(), held.get(*id)?.clone())))
+            .collect()
+    };
+    let missing: Vec<String> = firsts
+        .iter()
+        .filter(|id| !out.contains_key(**id))
+        .map(|id| id.to_string())
+        .collect();
+    // A few at a time: a part is up to a few MB.
+    for ids in missing.chunks(8) {
+        let read: Vec<(String, Option<String>)> = store
+            .episode_bodies(scope, ids.to_vec())
+            .await?
+            .into_iter()
+            .map(|(id, body)| (id, asked_first(&String::from_utf8_lossy(&body))))
+            .collect();
+        let mut held = HELD.lock().unwrap();
+        if held.len() + read.len() > OPEN_TITLES {
+            held.clear();
+        }
+        held.extend(read.iter().cloned());
+        out.extend(read);
+    }
+    Ok(traces
+        .iter()
+        .map(|o| out.get(&o.kept.parts.first()?.1).cloned().flatten())
+        .collect())
+}
+
+/// The first line of the first thing the person asked in a part's text (its `User:` turns, each line of one indented),
+/// past what the harness said for them.
+fn asked_first(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    while let Some(l) = lines.next() {
+        if l != "User:" {
+            continue;
+        }
+        let said = lines
+            .by_ref()
+            .take_while(|l| l.starts_with("  "))
+            .map(str::trim)
+            .find(|l| !l.is_empty());
+        if let Some(t) = said.filter(|t| crate::sessions::an_ask(t)) {
+            // Masked before it is cut: half an address is no address to the mask.
+            return Some(unnamed(t).chars().take(OPEN_TITLE).collect());
+        }
+    }
+    None
+}
+
+/// The one of `all` that `id` names ([`Open::id`]), exactly: never another of the same session id, which may be
+/// someone else's. A session's first part sent again while it runs is dated again, so its trace is listed anew.
+fn named(all: Vec<Open>, id: &str) -> Option<Open> {
+    all.into_iter().find(|o| o.id() == id)
+}
+
+/// `/browse {op: "open_traces"}`: the traces every member of the org may read, newest first, from `offset`, at most
+/// `limit`; with `mine`, the reader's own alone. The caller has checked that the org opens them to `who`.
+pub async fn open_list(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    req: &Value,
+) -> Result<Value> {
+    let me = crate::people::directory::user_id(who.user());
+    let offset = req["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = req["limit"]
+        .as_u64()
+        .map_or(OPEN_PAGE, |n| n as usize)
+        .clamp(1, OPEN_PAGE_MAX);
+    let mut all = open(store, scope).await?;
+    if req["mine"] == true {
+        all.retain(|o| crate::people::directory::user_id(&o.kept.author) == me);
+    }
+    let page: Vec<&Open> = all.iter().skip(offset).take(limit).collect();
+    let traces: Vec<Value> = page
+        .iter()
+        .zip(titles(store, scope, &page).await?)
+        .map(|(o, title)| o.json(&me, title))
+        .collect();
+    let next = offset.saturating_add(traces.len());
+    Ok(json!({
+        "traces": traces,
+        "total": all.len(),
+        "next_offset": (next < all.len()).then_some(next),
+    }))
+}
+
+/// `/browse {op: "open_trace", id, from?}`: one of [`open_list`]'s with its text, a page of parts at a time as
+/// [`read`] gives it. None where none is named so (any more).
+pub async fn open_read(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    req: &Value,
+) -> Result<Option<Value>> {
+    let id = req["id"].as_str().unwrap_or_default();
+    let Some(o) = named(open(store, scope).await?, id) else {
+        return Ok(None);
+    };
+    let from = req["from"].as_u64().unwrap_or(0);
+    let k = &o.kept;
+    let Some(page) = read(store, scope, Some(&k.author), &k.harness, &k.session, from).await?
+    else {
+        return Ok(None);
+    };
+    let title = titles(store, scope, &[&o]).await?.pop().flatten();
+    let mut v = o.json(&crate::people::directory::user_id(who.user()), title);
+    v["text"] = json!(unnamed(page.value["text"].as_str().unwrap_or_default()));
+    v["next_from"] = page.value["next_from"].clone();
+    Ok(Some(v))
+}
+
+/// The parts of `who`'s own trace `id` ([`Open::id`]), for `/forget {trace}`: never another person's, which reads as
+/// none. Theirs whether or not the org opens traces.
+pub async fn own_parts(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+) -> Result<Vec<String>> {
+    let me = crate::people::directory::user_id(who.user());
+    let mine: Vec<Open> = kept(store, scope)
+        .await?
+        .into_iter()
+        .filter(|k| crate::people::directory::user_id(&k.author) == me)
+        .map(|kept| Open { kept })
+        .collect();
+    Ok(named(mine, id)
+        .map(|o| o.kept.parts.into_iter().map(|p| p.1).collect())
+        .unwrap_or_default())
+}
+
+/// `text` without the two things in a trace that name a person by their form: email addresses (`[email]`), and the
+/// name of a home directory (`/Users/<name>`, `/home/<name>`, `\\Users\\<name>`, and `-Users-<name>`, as Claude Code
+/// names a project's folder), which becomes `user`. A name written any other way stays.
+fn unnamed(text: &str) -> String {
+    let mut out = text.to_string();
+    for home in ["/Users/", "/home/", "\\Users\\", "-Users-", "-home-"] {
+        out = homes(&out, home);
+    }
+    emails(&out)
+}
+
+fn homes(text: &str, home: &str) -> String {
+    let dashed = home.starts_with('-');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(home) {
+        let (before, after) = rest.split_at(i + home.len());
+        out.push_str(before);
+        // Quoted in JSON, a Windows path has each separator more than once.
+        let name = after.trim_start_matches('\\');
+        out.push_str(&after[..after.len() - name.len()]);
+        let end = name
+            .find(|c: char| {
+                !(c.is_alphanumeric() || matches!(c, '_' | '.') || (c == '-' && !dashed))
+            })
+            .unwrap_or(name.len());
+        if end > 0 {
+            out.push_str("user");
+        }
+        rest = &name[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn emails(text: &str) -> String {
+    let local = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('@') {
+        let (before, after) = (&rest[..i], &rest[i + 1..]);
+        let user = &before[before.trim_end_matches(local).len()..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
+            .unwrap_or(after.len());
+        let domain = after[..end].trim_end_matches(['.', '-']);
+        let address = !user.is_empty()
+            // A git remote's (`git@host:owner/repo`) names no one.
+            && user != "git"
+            && domain.rsplit_once('.').is_some_and(|(host, tld)| {
+                !host.is_empty() && tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+            });
+        if address {
+            out.push_str(&before[..before.len() - user.len()]);
+            out.push_str("[email]");
+            rest = &after[domain.len()..];
+        } else {
+            out.push_str(before);
+            out.push('@');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }

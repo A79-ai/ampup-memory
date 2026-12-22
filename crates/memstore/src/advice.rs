@@ -9538,6 +9538,8 @@ async fn route(
             .collect()
         }
     };
+    // A kind of task with nothing to serve: no note the caller may be served, and no procedure linked to it.
+    let empty = |i: usize| matches!(&candidates[i].1, Candidate::Situation { note: false, skills, .. } if skills.is_empty());
     // The line picked, with the lines of its stage and how many of them were shown; and every line of that stage
     // the decisions model found likely enough, the likeliest first (`over`).
     let mut over: Vec<usize> = vec![];
@@ -9600,7 +9602,21 @@ async fn route(
             return Ok(None);
         }
         None => {
-            let every: Vec<usize> = (0..lines.len()).collect();
+            let mut every: Vec<usize> = (0..lines.len()).collect();
+            // The router names a line by its key, and a kind of task of the caller's own may go by the same key as one
+            // of the team's: it is shown one of the two, the one with something to serve, the team's where both have.
+            if own_idx.is_some() {
+                let rank = |i: usize| (empty(i), Some(candidates[i].0) == own_idx);
+                let mut by_key: BTreeMap<&str, usize> = BTreeMap::new();
+                for i in every {
+                    let kept = by_key.entry(lines[i].0.as_str()).or_insert(i);
+                    if rank(i) < rank(*kept) {
+                        *kept = i;
+                    }
+                }
+                every = by_key.into_values().collect();
+                every.sort_unstable();
+            }
             match Box::pin(chat_pick(session, router, question, &lines, &every)).await? {
                 Some(picked) => picked,
                 None => {
@@ -9618,19 +9634,52 @@ async fn route(
     // it, or its task the conversation itself) hides no compiled skill: the skills no situation links are weighed on
     // their own, by the router that routed, against the same bar, and one likely enough is served instead. A
     // neighbouring kind of task's note never is.
-    let empty = |i: usize| matches!(&candidates[i].1, Candidate::Situation { note: false, skills, .. } if skills.is_empty());
-    // With the caller's own kinds of task on the list too, the next line over the bar that has something to serve
-    // is served before the compiled skills are weighed: a kind of task with nothing to serve (the team's, or theirs)
-    // doesn't keep a note found likely enough on the same list from them. That note is checked for fit as any is.
-    let i = match own_idx.and_then(|_| over.iter().copied().find(|&j| !empty(j))) {
-        Some(j) if empty(i) => {
+    // With the caller's own kinds of task on the list too, a kind of task with nothing to serve (the team's, or theirs)
+    // doesn't keep a note on the same list from them, whichever router routed: before the compiled skills are weighed,
+    // the next line over the decisions model's bar that has something to serve is, or, where the chat router routed (it
+    // names one line and scores none), the one it names of the other side's that have. That note is checked for fit as
+    // any is.
+    let (i, shortlist) = if own_idx.is_some() && empty(i) {
+        let next = match &decided {
+            Some(_) => over
+                .iter()
+                .copied()
+                .find(|&j| !empty(j))
+                .map(|j| (j, shortlist)),
+            None => {
+                let own = |j: usize| Some(candidates[j].0) == own_idx;
+                let others: Vec<usize> = (0..lines.len())
+                    .filter(|&j| {
+                        matches!(candidates[j].1, Candidate::Situation { .. })
+                            && own(j) != own(i)
+                            && !empty(j)
+                    })
+                    .collect();
+                if others.is_empty() {
+                    None
+                } else {
+                    // Asked over what is already picked: its failing leaves that pick, and the skills weighed next.
+                    Box::pin(chat_pick(session, router, question, &lines, &others))
+                        .await
+                        .unwrap_or_else(|e| {
+                            eprintln!(
+                                "advice: the router failed weighing the rest of the list, {} stays picked: {e:#}",
+                                lines[i].0
+                            );
+                            None
+                        })
+                }
+            }
+        };
+        if let Some((j, _)) = &next {
             eprintln!(
                 "advice: {} has nothing to serve; {} is next likeliest and has",
-                lines[i].0, lines[j].0
+                lines[i].0, lines[*j].0
             );
-            j
         }
-        _ => i,
+        next.unwrap_or((i, shortlist))
+    } else {
+        (i, shortlist)
     };
     let unlinked: Vec<usize> = (0..lines.len())
         .filter(|&i| matches!(candidates[i].1, Candidate::Skill(_)))

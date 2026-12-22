@@ -412,7 +412,7 @@ pub fn plan_template(
     let mut t = match (change.clear, superuser) {
         (false, _) => held,
         (true, true) => Template::default(),
-        // The operator's part stays: limits, models, the training log and advice traces.
+        // The operator's part stays: limits, models, the training log, advice traces and open traces.
         (true, false) => Template {
             settings: Settings {
                 extract_model: held.settings.extract_model,
@@ -423,6 +423,7 @@ pub fn plan_template(
                 judge_model: held.settings.judge_model,
                 train_log: held.settings.train_log,
                 advice_traces: held.settings.advice_traces,
+                open_traces: held.settings.open_traces,
                 ..Default::default()
             },
             limits: held.limits,
@@ -440,6 +441,12 @@ pub fn plan_template(
             return Err(Refused(
                 "a platform key may not set its tenants' models, training log or advice traces: only the operator may"
                     .into(),
+            )
+            .into());
+        }
+        if !superuser && s.open_traces == Some(true) {
+            return Err(Refused(
+                "a platform key may not open its tenants' traces to their members: only the operator may".into(),
             )
             .into());
         }

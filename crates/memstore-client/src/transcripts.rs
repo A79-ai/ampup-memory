@@ -91,38 +91,60 @@ const ADDED: &str = "what AmpUp Memory's hooks added";
 /// What a note's own words stand as wherever else a session keeps them: the note holds them, so its forget leaves
 /// no copy.
 const NOTE_WORDS: &str = "what to remember";
+/// What the words a forget finds a note by stand as: a session that forgot a note keeps no copy of it either.
+const FORGET_WORDS: &str = "what to forget";
 
-/// Whether tool `name` writes a note (`remember_memory`, under any server's name).
-fn writes_note(name: &str) -> bool {
-    name == "remember_memory"
-        || name
-            .strip_suffix("remember_memory")
-            .is_some_and(|server| server.ends_with("__"))
+/// The arguments of tool `name` (under any server's name) that hold a note's words, and what they stand as:
+/// `remember_memory`'s note, or the words `forget_memory` finds notes by and the sentence of one it forgets.
+fn note_words_args(name: &str) -> Option<(&'static [&'static str], &'static str)> {
+    let is = |tool: &str| {
+        name == tool
+            || name
+                .strip_suffix(tool)
+                .is_some_and(|server| server.ends_with("__"))
+    };
+    match () {
+        _ if is("remember_memory") => Some((&["body"], NOTE_WORDS)),
+        _ if is("forget_memory") => Some((&["matching", "sentence"], FORGET_WORDS)),
+        _ => None,
+    }
 }
 
-/// Tool `name`'s call `input`, with a note's words left out where it writes one.
+/// Tool `name`'s call `input`, with a note's words left out where it writes or forgets one ([`note_words_args`]).
 pub(super) fn note_input(name: &str, input: &Value) -> Value {
     let mut input = input.clone();
-    if writes_note(name) && input["body"].is_string() {
-        input["body"] = json!(Named::default().reference(NOTE_WORDS).trim());
+    let (args, what) = note_words_args(name).unwrap_or_default();
+    for arg in args {
+        if input[arg].is_string() {
+            input[arg] = json!(Named::default().reference(what).trim());
+        }
     }
     input
 }
 
-/// `text` with the words of a typed `/ampup-memory:remember <words>` (Cursor's `/ampup-memory-remember`) left out.
-pub fn without_note_words(text: &str) -> std::borrow::Cow<'_, str> {
+/// What the words of a typed `/ampup-memory:remember <words>` (Cursor's `/ampup-memory-remember`) or
+/// `/ampup-memory:forget <words>` stand as, with the command as typed; none for other text.
+fn typed_note_words(text: &str) -> Option<(&str, &'static str)> {
     let t = text.trim_start();
     let command = t.split_whitespace().next().unwrap_or_default();
     let name = command.trim_start_matches(['/', '$']);
-    match (name.ends_with("ampup-memory:remember") || name.ends_with("ampup-memory-remember"))
-        && !t[command.len()..].trim().is_empty()
-    {
-        true => format!(
-            "{command} {}",
-            Named::default().reference(NOTE_WORDS).trim()
-        )
-        .into(),
-        false => text.into(),
+    let what = match () {
+        _ if name.ends_with("ampup-memory:remember") || name.ends_with("ampup-memory-remember") => {
+            NOTE_WORDS
+        }
+        _ if name.ends_with("ampup-memory:forget") => FORGET_WORDS,
+        _ => return None,
+    };
+    (!t[command.len()..].trim().is_empty()).then_some((command, what))
+}
+
+/// `text` with the words of a typed remember or forget left out ([`typed_note_words`]).
+pub fn without_note_words(text: &str) -> std::borrow::Cow<'_, str> {
+    match typed_note_words(text) {
+        Some((command, what)) => {
+            format!("{command} {}", Named::default().reference(what).trim()).into()
+        }
+        None => text.into(),
     }
 }
 
@@ -143,11 +165,13 @@ pub(super) fn memory_tool(name: &str) -> bool {
     })
 }
 
-/// Whether a turn's heading (`<who> called <tool> (call n)`) is a call that writes a note ([`writes_note`]).
-fn note_call(turn: &str) -> bool {
+/// What a turn's heading (`<who> called <tool> (call n)`) stands as, where it is a call that writes or forgets a note
+/// ([`note_words_args`]).
+fn note_call(turn: &str) -> Option<&'static str> {
     turn.split_once(" called ")
         .and_then(|(_, r)| r.rsplit_once(" (call "))
-        .is_some_and(|(tool, _)| writes_note(tool))
+        .and_then(|(tool, _)| note_words_args(tool))
+        .map(|(_, what)| what)
 }
 
 /// Whether a turn's heading (`Result of <tool> (call n)`, `Error from <tool> (call n)`) is a result of one of
@@ -208,8 +232,12 @@ impl Named {
                 false => shown,
             }
         };
-        let mut s =
-            format!("  [left out: {what}, which stays in AmpUp Memory under its own access rules");
+        // What was to be forgotten stays nowhere.
+        let stays = match what {
+            FORGET_WORDS => "",
+            _ => ", which stays in AmpUp Memory under its own access rules",
+        };
+        let mut s = format!("  [left out: {what}{stays}");
         if !self.episodes.is_empty() {
             s.push_str(&format!("; episodes {}", list(&self.episodes)));
         }
@@ -256,18 +284,21 @@ fn left_out(paragraphs: Vec<String>) -> Vec<String> {
             Some("User") => injected_at(body),
             _ => None,
         };
-        match (turn, added_at) {
-            (Some(t), _) if memory_result(t) => {
+        // A call that writes or forgets a note, or a typed remember or forget: what its words stand as.
+        let words = turn.and_then(|t| match t {
+            "User" => typed_note_words(body).map(|(_, what)| what),
+            _ => note_call(t),
+        });
+        match (turn, added_at, words) {
+            (Some(t), _, _) if memory_result(t) => {
                 let mut named = Named::default();
                 named.add(body);
                 open = Some((t.to_string(), t.to_string(), ANSWER, named));
             }
-            (Some(t), None)
-                if note_call(t) || (t == "User" && without_note_words(body) != body) =>
-            {
-                open = Some((t.to_string(), t.to_string(), NOTE_WORDS, Named::default()));
+            (Some(t), None, Some(what)) => {
+                open = Some((t.to_string(), t.to_string(), what, Named::default()));
             }
-            (_, Some(at)) => {
+            (_, Some(at), _) => {
                 let (typed, added) = body.split_at(at);
                 let typed = without_note_words(typed);
                 if !typed.trim().is_empty() {

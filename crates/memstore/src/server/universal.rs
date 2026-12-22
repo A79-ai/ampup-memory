@@ -408,6 +408,12 @@ const ITEMS: usize = 50;
 /// first round held 5).
 const NOTES: usize = 5;
 
+/// Rows each list of the advice notes' and skills' search ([`NOTES`]) asks for in its first round, where its filter
+/// is applied after ranking (`PassageFilter::after_ranking_fetch`). On staging, of everyone's best ranked passages,
+/// that search found none it could show in 200 rows, none in 800, and about 20 in 3,200, so it widened through three
+/// rounds every time (1.5-2.5 s, longer than the hybrid list's own search); the last round alone took 0.7-1 s.
+const NOTES_FETCH: usize = 1_600;
+
 /// Source text read per search for its hybrid list, best first: a few more than [`ITEMS`], since the working files
 /// among them (an index, a connector's state) are never rows.
 const ITEM_POOL: usize = 60;
@@ -455,6 +461,13 @@ pub(super) struct About {
 }
 
 impl About {
+    /// Whether `query` may name a pull request or ticket (one [`About::of`] finds): it names one only by a number, a
+    /// URL or an id ([`named`]), each with a digit or a colon in it. A query with neither is searched by its own words,
+    /// so its source text's search needn't wait for what it names.
+    pub fn may_name(query: &str) -> bool {
+        query.contains(|c: char| c.is_ascii_digit() || c == ':')
+    }
+
     /// The first pull request or ticket `named` holds with a title: None when it holds none.
     pub fn of(named: &Named) -> Option<About> {
         named
@@ -970,10 +983,22 @@ fn readable(text: &str) -> &str {
 /// An item's title: a pull request's or ticket's (its record's first line, less its `(pr …)` tail), a session's task,
 /// an advice note's situation, a skill's name, else its first line that says something.
 fn title_of(text: &str) -> String {
-    let t = crate::browse::title(readable(text));
+    let text = readable(text);
+    // A record's heading (`# <title> (pr OWNER/REPO#N, merged …)`, `# <title> (linear WORKSPACE, Done)`) loses its
+    // tail before the title is cut to length. Cut first, a long title kept part of the tail (`… (pr OWNER/REPO#N,
+    // merged 2026-1…`), and a search by the title ([`About`]) searched the tail's words too.
+    let heading = text
+        .lines()
+        .next()
+        .filter(|l| l.starts_with("# "))
+        .and_then(|l| l.trim_end().strip_suffix(')'))
+        .and_then(|l| l.rsplit_once(" ("))
+        .map(|(head, _)| head)
+        .filter(|head| !head.trim_start_matches('#').trim().is_empty());
+    let t = crate::browse::title(heading.unwrap_or(text));
     let t = t.strip_prefix("Advice:").map(str::trim).unwrap_or(&t);
     match t.rfind(" (") {
-        Some(i) if t.ends_with(')') && i > 0 => t[..i].trim().to_string(),
+        Some(i) if heading.is_none() && t.ends_with(')') && i > 0 => t[..i].trim().to_string(),
         _ => t.trim().to_string(),
     }
 }
@@ -1033,7 +1058,10 @@ pub(super) async fn source_text(
         ..Default::default()
     };
     let wide = filter(source_kinds(kinds));
-    let notes = filter(vec!["advice".into(), "compile".into()]);
+    let notes = search::passages::PassageFilter {
+        after_ranking_fetch: Some(NOTES_FETCH),
+        ..filter(vec!["advice".into(), "compile".into()])
+    };
     let (all, advice) = tokio::join!(
         reads.passages(store, who, Some(query), &wide, ITEM_POOL, rank),
         async {

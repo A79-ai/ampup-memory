@@ -378,24 +378,38 @@ impl Store {
         .await
     }
 
-    /// Which of `spans` (trace id, span id) `writer` stored before, in any export: a span is one span however
-    /// many times, and in however many batches, its exporter sends it.
+    /// Which of `spans` (trace id, span id, start in µs) `writer` stored before, in any export: a span is one span
+    /// however many times, and in however many batches, its exporter sends it. A span sent again starts when it
+    /// started, so only files holding a start within the batch's are read: trace ids are random, and no file's bounds
+    /// rule one out, so that bound is what keeps this from reading every file of the table on every export.
     pub async fn otel_spans_stored(
         &self,
         scope: &Scope,
         writer: &str,
-        spans: &[(String, String)],
+        spans: &[(String, String, i64)],
     ) -> Result<std::collections::HashSet<(String, String)>> {
         if spans.is_empty() {
             return Ok(Default::default());
         }
-        let wanted: std::collections::HashSet<&(String, String)> = spans.iter().collect();
+        let wanted: std::collections::HashSet<(&str, &str)> = spans
+            .iter()
+            .map(|(t, s, _)| (t.as_str(), s.as_str()))
+            .collect();
         let traces: std::collections::BTreeSet<&str> =
-            spans.iter().map(|(t, _)| t.as_str()).collect();
+            spans.iter().map(|(t, _, _)| t.as_str()).collect();
+        let first = spans.iter().map(|(_, _, at)| *at).min().unwrap_or_default();
+        let last = spans.iter().map(|(_, _, at)| *at).max().unwrap_or_default();
         let (wanted, traces) = (&wanted, &traces);
         self.spans_read(scope, |table| async move {
+            let started = iceberg::expr::Reference::new("started_at");
             let is = iceberg::expr::Reference::new("trace_id")
-                .is_in(traces.iter().map(|t| iceberg::spec::Datum::string(*t)));
+                .is_in(traces.iter().map(|t| iceberg::spec::Datum::string(*t)))
+                .and(
+                    started
+                        .clone()
+                        .greater_than_or_equal_to(iceberg::spec::Datum::timestamptz_micros(first)),
+                )
+                .and(started.less_than_or_equal_to(iceberg::spec::Datum::timestamptz_micros(last)));
             let cols = ["trace_id", "span_id", "writer"];
             let mut stored = std::collections::HashSet::new();
             for b in crate::scan_rows(&table, Some(&cols), Some(is)).await? {
@@ -405,9 +419,8 @@ impl Store {
                     strings(&b, "writer"),
                 );
                 for i in 0..b.num_rows() {
-                    let pair = (trace[i].clone(), span[i].clone());
-                    if w[i] == writer && wanted.contains(&pair) {
-                        stored.insert(pair);
+                    if w[i] == writer && wanted.contains(&(trace[i].as_str(), span[i].as_str())) {
+                        stored.insert((trace[i].clone(), span[i].clone()));
                     }
                 }
             }

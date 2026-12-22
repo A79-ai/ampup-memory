@@ -23,5 +23,9 @@ Only what the checks can't tell you. CI (`.github/workflows/ci.yml`) enforces th
   gets an adapter there. Say in the PR what passed.
 - Before changing the directory, authentication or a read path, read `docs/design/directory.md` and answer its §5 questions
   in the PR, and show that the caller who must be refused is refused.
+- Model calls go through OpenRouter only, never a direct Anthropic, OpenAI or Google key. Each call names its app as
+  `<component>-<flow>` (`memory-extract`, `memory-dream`, ...): `HTTP-Referer: https://<app>.llm.ampup.ai` and
+  `X-Title: <app>`, with `user` set to the org and `session_id` to the run, so its spend shows up under that app.
+  Evals run through `claude -p` on your own Claude Code seat, never on an API key.
 - Before you push: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`,
   `python3 .github/scripts/repo-rules.py` and `cargo test --features dylib`.
