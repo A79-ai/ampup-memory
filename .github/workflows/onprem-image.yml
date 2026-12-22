@@ -1,0 +1,239 @@
+# The on-prem image, us-docker.pkg.dev/devragapp/onprem/ampup-memory:<tag> for linux/amd64 and linux/arm64: the
+# server, its model and a forwarder to its API-key-only port in one container (tools/deploy/docker/onprem.Dockerfile),
+# for a customer's VM. Built from a server release's own Linux archives (ampup-memory-cloud-<target>.tar.gz, as
+# published), never compiled again.
+#
+# It runs two ways:
+# - from release.yml, after each server release is published;
+# - by hand, for any server release that is already published (an older one, or one whose run failed here):
+#     gh workflow run onprem-image.yml --ref main -f tag=v0.2.47     # no tag: the newest server release
+#
+# The registry is private: each customer, or each colleague, pulls with access of their own (tools/deploy/onprem/
+# access.sh grants, revokes and shares it). Its tags are immutable, so a pinned version never changes under anyone:
+# there is no :latest, and a run for a tag that is already published only adds what is missing (a tarball, say).
+# Each platform is built on its own runner (the image installs packages for its platform), checked as it ships, and
+# pushed by digest; `publish` joins the two under the tag, signs it with cosign (keyless: this workflow's identity)
+# and puts a `docker save` tarball of each platform, with its sha256 and cosign bundle, in
+# gs://ampup-memory-onprem-dist/<tag>/ for machines that can't pull. Google Cloud is reached with the job's GitHub
+# OIDC token (.github/scripts/gcp-token.sh): no key is stored. The provider (devragapp, pool github-actions,
+# ampup-memory-release) lets in only this workflow, run from main or from a v* tag.
+name: On-prem image
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The server release to build the image for (v0.2.47)
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The server release to build the image for (v0.2.47). Empty = the newest server release.
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: onprem-image-${{ inputs.tag || 'newest' }}
+
+env:
+  IMAGE: us-docker.pkg.dev/devragapp/onprem/ampup-memory
+  BUCKET: ampup-memory-onprem-dist
+  GCP_PROVIDER: projects/795158140443/locations/global/workloadIdentityPools/github-actions/providers/ampup-memory-release
+  GCP_SA: ampup-memory-onprem-push@devragapp.iam.gserviceaccount.com
+
+jobs:
+  resolve:
+    name: Which release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      published: ${{ steps.tag.outputs.published }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/main | refs/tags/v*) ;;
+            *) echo "::error::run it from main or a v* tag, not $GITHUB_REF"; exit 1 ;;
+          esac
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --exclude-pre-releases --json tagName \
+              -q '[.[] | select(.tagName | test("^v[0-9]"))][0].tagName')
+          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::not a server release tag: '$TAG'"; exit 1; }
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName > /dev/null
+          token=$(.github/scripts/gcp-token.sh "$GCP_PROVIDER" "$GCP_SA")
+          echo "::add-mask::$token"
+          echo "$token" | docker login -u oauth2accesstoken --password-stdin https://us-docker.pkg.dev
+          if docker buildx imagetools inspect "$IMAGE:$TAG" > /dev/null 2>&1; then published=true; else published=false; fi
+          echo "$IMAGE:$TAG published already: $published"
+          { echo "tag=$TAG"; echo "published=$published"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: resolve
+    if: needs.resolve.outputs.published == 'false'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { arch: arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build, check and push by digest
+        run: |
+          archive=ampup-memory-cloud-${{ matrix.target }}.tar.gz
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D dist -p "$archive" -p "$archive.sha256" -p "$archive.sig"
+          (cd dist && sha256sum -c "$archive.sha256")
+          # A release's sha256 comes from the release itself, so only its signature (release.yml's publish job, with
+          # the key install.sh carries the public half of) tells the archive it built from one swapped in afterwards.
+          # No signature, or one that doesn't verify: no image.
+          sed -n "/^release_key='/,/-----END PUBLIC KEY-----'/p" install.sh | sed "s/^release_key='//; s/'\$//" \
+            > "$RUNNER_TEMP/release-key.pub.pem"
+          test -s "dist/$archive.sig"
+          openssl dgst -sha256 -verify "$RUNNER_TEMP/release-key.pub.pem" -signature "dist/$archive.sig" "dist/$archive"
+          ctx=$RUNNER_TEMP/image
+          mkdir -p "$ctx/bin/${{ matrix.arch }}" "$ctx/doc"
+          tar -xzf "dist/$archive" -C "$ctx/bin/${{ matrix.arch }}" ampup-memory
+          ln -s ampup-memory "$ctx/bin/${{ matrix.arch }}/memstore"
+          tar -xzf "dist/$archive" -C "$ctx/doc" LICENSE NOTICE THIRD-PARTY-NOTICES.txt
+          cp tools/deploy/docker/onprem-SOURCE-OFFER.txt "$ctx/doc/"
+          cp tools/deploy/docker/onprem-entrypoint.sh "$ctx/"
+          labels=(--label "org.opencontainers.image.version=$TAG" --label "org.opencontainers.image.revision=$GITHUB_SHA")
+          docker buildx create --use --driver docker-container
+          docker buildx build --platform "linux/${{ matrix.arch }}" --load -t onprem:check "${labels[@]}" \
+            -f tools/deploy/docker/onprem.Dockerfile "$ctx"
+          # As it ships: the version, the model with no network, the package list and source offer, and the server
+          # answering through the forwarder on 8090 from a fresh data folder (any HTTP answer is the server's: the
+          # forwarder alone gives none).
+          v=$(docker run --rm --network none onprem:check --version | cut -d' ' -f2)
+          test "$v" = "$TAG"
+          docker run --rm --network none onprem:check embed offline check
+          docker run --rm --entrypoint /bin/sh onprem:check -c \
+            'grep -q "^socat-" /usr/share/doc/memstore/IMAGE-PACKAGES.txt && test -s /usr/share/doc/memstore/onprem-SOURCE-OFFER.txt'
+          docker run -d --name onprem-check -p 127.0.0.1:8090:8090 onprem:check
+          for _ in $(seq 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/healthz || true)
+            [ "$code" != 000 ] && break
+            sleep 2
+          done
+          docker logs onprem-check
+          test "$code" != 000
+          docker rm -f onprem-check
+          token=$(.github/scripts/gcp-token.sh "$GCP_PROVIDER" "$GCP_SA")
+          echo "::add-mask::$token"
+          echo "$token" | docker login -u oauth2accesstoken --password-stdin https://us-docker.pkg.dev
+          docker buildx build --platform "linux/${{ matrix.arch }}" --attest type=sbom "${labels[@]}" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file "$RUNNER_TEMP/meta.json" -f tools/deploy/docker/onprem.Dockerfile "$ctx"
+          mkdir -p "$RUNNER_TEMP/digest"
+          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$RUNNER_TEMP/meta.json" \
+            > "$RUNNER_TEMP/digest/${{ matrix.arch }}"
+          cat "$RUNNER_TEMP/digest/${{ matrix.arch }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: onprem-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digest/${{ matrix.arch }}
+          retention-days: 1
+
+  publish:
+    name: Tag, sign and publish the tarballs
+    needs: [resolve, build]
+    # Also when the image was published already (build skipped): its tarballs are made if any is missing.
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      COSIGN_VERSION: v3.1.7
+      COSIGN_SHA256: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe # cosign-linux-amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.build.result == 'success'
+        with:
+          path: digest
+          pattern: onprem-digest-*
+          merge-multiple: true
+      - name: Tag, sign, and publish the tarballs
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/cosign" "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64"
+          echo "$COSIGN_SHA256  $RUNNER_TEMP/cosign" | sha256sum -c
+          chmod +x "$RUNNER_TEMP/cosign"
+          cosign=$RUNNER_TEMP/cosign
+          token=$(.github/scripts/gcp-token.sh "$GCP_PROVIDER" "$GCP_SA")
+          echo "::add-mask::$token"
+          echo "$token" | docker login -u oauth2accesstoken --password-stdin https://us-docker.pkg.dev
+          ref=$IMAGE:$TAG
+          # The tag is immutable: once there, the image and its signature stay as they are.
+          if docker buildx imagetools inspect "$ref" > /dev/null 2>&1; then
+            echo "$ref is already published: not tagging or signing again"
+          else
+            docker buildx imagetools create -t "$ref" "$IMAGE@$(cat digest/amd64)" "$IMAGE@$(cat digest/arm64)"
+            digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            "$cosign" sign --yes "$IMAGE@$digest"
+          fi
+          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          "$cosign" verify "$IMAGE@$digest" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp '^https://github\.com/A79-ai/ampup-memory/\.github/workflows/onprem-image\.yml@refs/(heads/main|tags/v.*)$' > /dev/null
+          echo "$ref = $IMAGE@$digest, signed"
+          # The tarballs, saved from the image as published (so `docker load` gives exactly what a pull would), under a
+          # short local name: ampup-memory-onprem:<tag>. The bucket only takes new objects (ifGenerationMatch=0), so
+          # a tarball already there from a run before is kept, and only missing ones are made.
+          have=$(curl -sSf -H "Authorization: Bearer $token" \
+            "https://storage.googleapis.com/storage/v1/b/$BUCKET/o?prefix=$TAG/&fields=items(name)" | \
+            python3 -c 'import json,sys; print("\n".join(i["name"] for i in json.load(sys.stdin).get("items", [])))')
+          mkdir out
+          for arch in amd64 arm64; do
+            f=ampup-memory-onprem-$TAG-linux-$arch.tar.gz
+            if grep -qx "$TAG/$f" <<< "$have"; then echo "gs://$BUCKET/$TAG/$f is already there"; continue; fi
+            docker pull --platform "linux/$arch" "$IMAGE@$digest"
+            docker tag "$IMAGE@$digest" "ampup-memory-onprem:$TAG"
+            docker save --platform "linux/$arch" "ampup-memory-onprem:$TAG" | gzip > "out/$f"
+            docker rmi "ampup-memory-onprem:$TAG" "$IMAGE@$digest" > /dev/null
+            (cd out && sha256sum "$f" > "$f.sha256")
+            "$cosign" sign-blob --yes --bundle "out/$f.sigstore.json" "out/$f" > /dev/null
+          done
+          if ls out/*.tar.gz > /dev/null 2>&1; then
+            (cd out && cat ./*.tar.gz.sha256 > "ampup-memory-onprem-$TAG-SHA256SUMS")
+          fi
+          ls -l out
+          for f in out/*; do
+            [ -e "$f" ] || continue
+            name=$TAG/$(basename "$f")
+            code=$(curl -sS -o "$RUNNER_TEMP/upload.json" -w '%{http_code}' -X POST -H "Authorization: Bearer $token" \
+              -H 'Content-Type: application/octet-stream' --data-binary "@$f" \
+              "https://storage.googleapis.com/upload/storage/v1/b/$BUCKET/o?uploadType=media&ifGenerationMatch=0&name=$name")
+            case "$code" in
+              200) echo "uploaded gs://$BUCKET/$name" ;;
+              412) echo "gs://$BUCKET/$name is already there: kept" ;;
+              *) cat "$RUNNER_TEMP/upload.json"; exit 1 ;;
+            esac
+          done
+          {
+            echo "### $ref"
+            echo "Digest \`$digest\`, signed. Tarballs in \`gs://$BUCKET/$TAG/\`."
+            echo "Share it: \`tools/deploy/onprem/access.sh grant <name or email>\`, or \`access.sh link $TAG\` for the tarballs."
+          } >> "$GITHUB_STEP_SUMMARY"

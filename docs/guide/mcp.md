@@ -34,6 +34,17 @@ A caller is offered only the tools it may call: an ingest key gets `remember_mem
 `search_memory` also takes `as_of`, `format: "json"`, `predicates`, `episode_type`, `tags`, `order` and
 `max_chars` by name; `AMPUP_MEMORY_MCP_TOOLS=all` lists them.
 
+`working_now {}` is listed after these while the org's `live_feed` setting is on, to whoever reads the memory: the
+agent sessions open in it now, newest first, each with whose it is, its harness and repository, what it was asked to
+do in a few words (its task line) and its last step. It is the same feed `/browse {"op": "live"}` reads
+([http-api.md](http-api.md)). On `serve --local` it is the local caller's alone. While the feed is off it says so.
+
+While the feed is on, a task's start is also checked against the sessions open in the same memory: `start_session`
+with context, and `get_advice` with no `moment`, name the ones in the same repository whose task line names an issue
+the request names (`ENG-142`, `#88`) or whose words the request has, at most three, someone else's first. The start's
+answer carries them as `working_now` (a line each); `get_advice` adds them after its text. A session is told of
+another once.
+
 ## Other tools
 
 Not listed by default, but callable by name: `record_run`, `reward_run`, `query_memory`, `get_entity`,

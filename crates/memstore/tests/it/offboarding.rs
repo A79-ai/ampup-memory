@@ -1527,6 +1527,36 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let (status, body) = admin_as(s, &alice, on).await;
     assert_eq!(status, 200, "{body}");
 
+    // The live feed shows each member's open sessions to the whole org: off until the org's admins or the operator
+    // turn it on, never by a team, a plain member or another org's admin.
+    let feed = move || async move {
+        admin(s, json!({"op": "show", "org": "acme"})).await["view"]["settings"]["live_feed"]
+            .clone()
+    };
+    assert!(feed().await.is_null());
+    let live_on = json!({"op": "set_settings", "org": "acme", "settings": {"live_feed": true}});
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "set_settings", "org": "acme", "team": "a1", "settings": {"live_feed": true}}),
+    )
+    .await;
+    assert_ne!(status, 200, "{body}");
+    for who in [&bob, &gary] {
+        let (status, body) = admin_as(s, who, live_on.clone()).await;
+        assert_eq!(status, 403, "{body}");
+    }
+    assert!(feed().await.is_null());
+    let (status, body) = admin_as(s, &alice, live_on).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(feed().await, json!(true));
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "settings": {"live_feed": false}}),
+    )
+    .await;
+    assert_eq!(feed().await, json!(false));
+
     // Carol is in a session as she is forgotten: its row is held for the next flush (`memstore::sessions`), not
     // committed yet. Acme gives each session a branch of its own: what she remembers in it is on that branch,
     // not yet merged, as she is forgotten.
@@ -3966,6 +3996,25 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .map(|(i, p)| copy(&format!("acme{i}"), p))
         .collect();
     let other_copy = copy("elsewhere", &warehouse);
+    // A session of Bob's in acme's live feed (`crate::live`) as acme is deleted, by another process: no acme of its
+    // name shows it after.
+    let on = json!({"op": "set_settings", "org": "acme", "settings": {"live_feed": true}});
+    admin(s, on.clone()).await;
+    let start = json!({"harness": "claude-code", "repo": "docs", "context": "tidy the docs"});
+    let (status, body) = post(&format!("{s}/sessions?org=acme"), &bob, &start).await;
+    assert_eq!(status, 200, "{body}");
+    let open = serde_json::from_str::<Value>(&body).unwrap()["session_id"].clone();
+    let beat = json!({"session_id": open, "tool": "Edit", "target": "docs/xqlivefeed.md"});
+    let (status, body) = post(&format!("{s}/sessions/live?org=acme"), &bob, &beat).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = post(
+        &format!("{s}/browse?org=acme"),
+        &alice,
+        &json!({"op": "live"}),
+    )
+    .await;
+    assert!(body.contains("xqlivefeed"), "{body}");
+    let beat_at = Instant::now();
     let (ok, out, err) = memstore(&home, &["org", "delete", "acme", "--confirm", "acme"]);
     assert!(ok, "{out}{err}");
     assert!(
@@ -4130,6 +4179,23 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             .is_some_and(|r| acme_tags.iter().chain(&carol_tags).all(|t| !r.contains(t)))
     })
     .await;
+    // Nor does its live feed show the old acme's sessions.
+    let (status, body) = admin_as(s, &zed, on).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(
+        &format!("{s}/browse?org=acme"),
+        &zed,
+        &json!({"op": "live"}),
+    )
+    .await;
+    assert!(
+        status == 200 && !body.contains("xqlivefeed") && !body.contains("bob@acme.com"),
+        "the old acme's session in the new acme's live feed: {status} {body}"
+    );
+    eprintln!(
+        "live feed: the new acme read {:?} after the old acme's last heartbeat",
+        beat_at.elapsed()
+    );
     // A server whose directory still held the old acme flushes what it recorded for it after the purge
     // and the new acme's creation: a sign-in, a refusal, a key's use and a person's, all this hour.
     let old_acme = store
@@ -4404,7 +4470,8 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
     // She forgets the third: the profile holds the others and nothing of it.
     let said = tool(&carol, "forget_memory", json!({"episode_id": ids[2]})).await;
     assert!(said.starts_with("forgot episode"), "{said}");
-    // A session's transcript keeps none of a note's words: not as she typed them, nor in the call that wrote it.
+    // A session's transcript keeps none of a note's words: not as she typed them, nor in the call that wrote it,
+    // nor in a forget's.
     let (status, body) = post(
         &format!("{s}/transcripts?org=acme"),
         &carol,
@@ -4412,7 +4479,11 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
                 "text": "Claude Code session s-xpnote in launch: its transcript from entry 0.\n\n\
                          User:\n  /ampup-memory:remember xpfoldtwo preference\n\n\
                          Claude called mcp__memory__remember_memory (call 1):\n  {\"body\": \"xpfoldtwo preference\"}\n\n\
-                         Claude:\n  remembered"}),
+                         Claude:\n  remembered\n\n\
+                         User:\n  /ampup-memory:forget xpfoldtwo\n\n\
+                         Claude called mcp__memory__forget_memory (call 2):\n  {\"matching\": \"xpfoldtwo\"}\n\n\
+                         Claude called mcp__memory__forget_memory (call 3):\n  {\"episode_id\": \"e1\", \"sentence\": \"xpfoldtwo preference\"}\n\n\
+                         Claude:\n  listed it"}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -4428,7 +4499,9 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
         .expect("the transcript part");
     let kept = String::from_utf8(kept).unwrap();
     assert!(
-        kept.contains("remember_memory") && !kept.contains("xpfoldtwo"),
+        kept.contains("remember_memory")
+            && kept.contains("forget_memory")
+            && !kept.contains("xpfoldtwo"),
         "{kept}"
     );
     // Her agent's answer quotes it in her session's record: forgetting the note says such copies may remain, and
@@ -4662,6 +4735,25 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
     )
     .await;
     assert!(ended.contains("\"ended\""), "{ended}");
+    // A session of hers open in acme's live feed (`crate::live`), which Bob reads.
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "settings": {"live_feed": true}}),
+    )
+    .await;
+    let start = json!({"harness": "claude-code", "repo": "docs", "context": "tidy the docs"});
+    let (status, body) = post(&format!("{s}/sessions?org=acme"), &carol, &start).await;
+    assert_eq!(status, 200, "{body}");
+    let open = serde_json::from_str::<Value>(&body).unwrap()["session_id"].clone();
+    let beat = json!({"session_id": open, "tool": "Edit", "target": "docs/xplivefeed.md"});
+    let (status, body) = post(&format!("{s}/sessions/live?org=acme"), &carol, &beat).await;
+    assert_eq!(status, 200, "{body}");
+    let live = || {
+        let (url, bob) = (format!("{s}/browse?org=acme"), bob.clone());
+        async move { post(&url, &bob, &json!({"op": "live"})).await }
+    };
+    let (status, body) = live().await;
+    assert!(status == 200 && body.contains("xplivefeed"), "{body}");
     let (status, body) = admin_as(
         s,
         &alice,
@@ -4669,6 +4761,16 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    // Forgotten, she is out of the live feed at once, and keeps nothing in it after.
+    let (status, body) = live().await;
+    assert!(
+        status == 200 && !body.contains("xplivefeed") && !body.contains("carol@acme.com"),
+        "her session outlived her forget in the live feed: {body}"
+    );
+    let (status, body) = post(&format!("{s}/sessions/live?org=acme"), &carol, &beat).await;
+    assert_ne!(status, 200, "a forgotten person's heartbeat: {body}");
+    let (_, body) = live().await;
+    assert!(!body.contains("xplivefeed"), "{body}");
     // The flush after the forget writes nothing of hers: her held transcript is dropped, not committed.
     memstore::sessions::flush().await.unwrap();
     assert_eq!(
@@ -4724,6 +4826,7 @@ async fn a_fold_racing_a_forget_leaves_nothing_of_what_was_forgotten() {
         std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &model);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
+        std::env::set_var("AMPUP_MEMORY_BODY_TTL_MS", "2000");
     }
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
@@ -4843,6 +4946,32 @@ async fn a_fold_racing_a_forget_leaves_nothing_of_what_was_forgotten() {
         !in_files("xpracebobkeeps").is_empty(),
         "bob's note went with her"
     );
+    // A body read is held for a while; one deleted by another process (a purge, offboarding) isn't served past that.
+    let body_file = files_with(&warehouse, "xpracebobkeeps")
+        .into_iter()
+        .find(|p| p.parent().is_some_and(|d| d.ends_with("bodies")))
+        .expect("bob's note has a body");
+    let id = body_file.file_name().unwrap().to_str().unwrap().to_string();
+    let bob_reads = memstore::Principal::new("bob@acme.com", &[]);
+    let read = || async {
+        let session = store.pin(&acme, memstore::MAIN).await.unwrap();
+        session.episode_body(&store, &bob_reads, &id).await.unwrap()
+    };
+    assert!(
+        read()
+            .await
+            .is_some_and(|b| String::from_utf8_lossy(&b).contains("xpracebobkeeps")),
+        "bob reads his note"
+    );
+    std::fs::remove_file(&body_file).unwrap();
+    let t = Instant::now();
+    while read().await.is_some() {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "a body deleted elsewhere is still served"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// A platform forgets a tenant's user and deletes a tenant for good: what the user wrote, and what the platform

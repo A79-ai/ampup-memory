@@ -38,7 +38,9 @@
 //! the scope's branches, each with how many compiled skills the caller may read there (null while a branch's state
 //! is still being built); `{"op": "schema"}` reads
 //! the scope's schema on the branch read, with every version committed there; `{"op": "lessons", …}` what it
-//! learned, lesson by lesson, with each one's trail (`crate::lessons`, also `POST /lessons`).
+//! learned, lesson by lesson, with each one's trail (`crate::lessons`, also `POST /lessons`); `{"op": "live"}` who is
+//! working where right now, the memory's open agent sessions while its org's live feed is on, each with its task line
+//! and last step (`crate::live`; agents read the same with the MCP tool `working_now`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -107,10 +109,13 @@ pub struct Reader<'a> {
 }
 
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
-/// `other`, never the caller's own text. `home`, `scopes`, `context` and `context_history` the server answers itself; the
-/// rest [`run`] does.
-const OPS: [&str; 33] = [
+/// `other`, never the caller's own text. `home`, `scopes`, `context`, `context_history`, `live`, `open_traces` and
+/// `open_trace` the server answers itself; the rest [`run`] does.
+const OPS: [&str; 36] = [
     "home",
+    "live",
+    "open_traces",
+    "open_trace",
     "context",
     "context_history",
     "scopes",
@@ -1636,11 +1641,18 @@ pub(crate) fn once_each<F: std::borrow::Borrow<Fact>>(mut facts: Vec<F>) -> Vec<
     facts
 }
 
-/// The advice the caller may read, each with its note's text.
+/// The advice the caller may read, each with its note's text: every page of it, not the listing's first.
 async fn advice(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Value>> {
-    let req = json!({"op": "advice", "include": "text"});
-    let listed = crate::listing::advice(store, session, who, &req).await?;
-    Ok(listed["advice"].as_array().cloned().unwrap_or_default())
+    let mut req = json!({"op": "advice", "include": "text", "limit": crate::listing::MAX_ADVICE});
+    let mut all = Vec::new();
+    loop {
+        let listed = crate::listing::advice(store, session, who, &req).await?;
+        all.extend(listed["advice"].as_array().cloned().unwrap_or_default());
+        match listed["cursor"].as_str() {
+            Some(next) => req["cursor"] = json!(next),
+            None => return Ok(all),
+        }
+    }
 }
 
 /// The root's folders and how many each holds as the caller reads them, by name.
@@ -1895,9 +1907,10 @@ async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result
         anyhow::Ok(n)
     };
     let read_advice = async {
-        let n = advice(store, session, who).await?.len();
+        let req = json!({"op": "advice", "limit": 1});
+        let listed = crate::listing::advice(store, session, who, &req).await?;
         crate::phases::mark("ls advice");
-        anyhow::Ok(n)
+        anyhow::Ok(listed["count"].as_u64().unwrap_or_default() as usize)
     };
     let (eps, entities, advice) = tokio::try_join!(read_eps, read_facts, read_advice)?;
     Ok(vec![

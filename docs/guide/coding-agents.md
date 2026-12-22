@@ -87,6 +87,17 @@ none is installed, and checks once a day for a newer one. With a client built fr
   passed on only if a decisions model finds it useful now: 0.6 at a step a new message from the user came with
   (`AMPUP_MEMORY_ADVICE_HAND_ON_MIN`), 0.7 at one where Claude only moves on to its next step
   (`AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN`). At most one ask per 30 seconds and 12 pieces of advice per session.
+- **Live feed.** Each tool call tells the server what Claude is doing, at most once every 10 seconds a session,
+  from a background copy so the hook never waits: the tool's name and what it ran on (a file's path in the repo, or
+  its name alone outside the repo; a command's first word, never its arguments), redacted, with a subagent's
+  `agent_id`. Who, which agent and which repo come from the session's own record. The server keeps it in memory for
+  2 minutes, and only while the org's `live_feed` setting is on, which shows the org's readers of that memory what
+  each agent is doing now. Once the server answers that the feed is off, the session sends no more. While it is on,
+  the routing model also writes the session's task line from its first prompt (what it was asked to do, in a few
+  words, such as "Fixing the login bug ENG-142"): teammates see that line, never the prompt. Agents read the feed
+  with the MCP tool `working_now`. A session's first prompt that is on the same work as another session open in that
+  memory (the same repository, and an issue id the prompt names or most of that session's task line) comes with a
+  line about it, ahead of the notes, so Claude can check with that person before doing the work twice.
 - **Recall.** Facts the memory holds about the repo are asked for once the session is open, in it, and reach Claude
   with the next hook (the first prompt); the first prompt's best-matching facts come with the advice.
 - **Ended with its trace.** SessionEnd ends the session with a trace (each prompt, each answer shortened, each tool
@@ -114,6 +125,11 @@ none is installed, and checks once a day for a newer one. With a client built fr
   with `AMPUP_MEMORY_TRANSCRIPTS=0`, unless a scope sets `transcripts: true`. Forgetting a part forgets every version
   of it, for your admins too, and a part you forgot is never sent again. `get_episode {"document":
   "transcripts/claude-code/<session>/"}` lists a session's parts.
+- **An org that publishes traces.** In an org whose `open_traces` setting is on, every member reads every member's
+  transcripts, those kept before it was turned on too, without names. Everything you run with that org selected is
+  shared as it is kept, private repositories included: select it only where you mean to
+  (`AMPUP_MEMORY_ORG`), and set `AMPUP_MEMORY_CAPTURE=off` where you don't. `POST /forget {"trace": "<id>"}` takes one
+  of yours back whole. One still running goes on sharing what it gains after that.
 - **Starter memory.** At session start the repo's `CLAUDE.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
   `.claude/rules` and `.cursor/rules`, and your Claude Code memory files for the repo, are imported into your own
   memory (`?scope=mine`), which no teammate reads. At most 40 files of up to 64 KB; a file is sent again only when

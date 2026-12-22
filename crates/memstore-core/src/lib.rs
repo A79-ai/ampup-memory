@@ -1983,6 +1983,9 @@ struct HeldState {
 /// Why [`Vis::only_added`] refuses when all that may take memory away since the state is an episode written again:
 /// no side table, rewrite or merge.
 const WRITTEN_AGAIN: &str = "an episode written again";
+/// Why a state isn't extended by a row under a source a delete named that no new commit holds: a build says whether
+/// the delete took it.
+const UNDER_DELETED_SOURCE: &str = "an episode of a deleted source";
 
 /// How long a store remembers an episode it committed to main ([`SentHere`]).
 const SENT_HERE_FOR: Duration = Duration::from_secs(600);
@@ -3107,7 +3110,7 @@ impl Vis {
         }
         // The new commits' episodes: each a new one (any other is written again, above), there for readers as a
         // build would have it: under its newest ACL (forgotten if that holds no one), and hidden when any row of
-        // it carries a source a delete names or is past retention.
+        // it is past retention. A new commit's row under a source a delete names came after the delete, so it stays.
         // Each row is looked at once more only when its episode is one of the new commits': the rest of the table
         // costs a lookup a row.
         let mut new_ids: HashSet<&str> = HashSet::new();
@@ -3143,12 +3146,17 @@ impl Vis {
                 if !new_ids.contains(id.value(i)) {
                     continue;
                 }
-                let deleted = deleted_sources.contains(source.value(i));
+                // A delete by source takes what was written under it until then ([`retracted`]): a new commit's row
+                // came after every delete the state holds (a merge, which could bring an older one, isn't added
+                // here), so it stays. Any other row under a deleted source is left to a build.
+                if deleted_sources.contains(source.value(i)) && !commits.contains(commit.value(i)) {
+                    return Err(UNDER_DELETED_SOURCE);
+                }
                 let ends = self.retention.max_age_us(source.value(i)).map(|age| {
                     let at = (!occurred.is_null(i)).then(|| occurred.value(i));
                     at.unwrap_or_default().saturating_add(age)
                 });
-                if deleted || ends.is_some_and(|t| t <= now_us) {
+                if ends.is_some_and(|t| t <= now_us) {
                     hidden.insert(id.value(i));
                 }
                 if !commits.contains(commit.value(i)) {
@@ -3292,7 +3300,7 @@ impl Vis {
                 {
                     return Err("an episode written again");
                 }
-                // A delete naming a source hides every episode that ever carried it, wherever it was written.
+                // A delete naming a source takes what was written under it until then ([`retracted`]): a build says.
                 if self
                     .retraction_targets
                     .contains(&format!("source:{}", source.value(i)))
@@ -3442,7 +3450,8 @@ impl Vis {
         let actors = self.actors.with(new_actors);
         step("committed");
         // Every row a build would look at anew: those of the new files, and the new commits' rows wherever they are.
-        // A source a delete names, or retention, hides an episode by any of its rows, committed or not.
+        // Retention hides an episode by any of its rows, committed or not; a new commit's row under a source a delete
+        // names came after the delete, so it stays.
         let deleted_sources: HashSet<&str> = self
             .retraction_targets
             .iter()
@@ -3496,8 +3505,11 @@ impl Vis {
                     continue;
                 }
                 let at = (!occurred.is_null(i)).then(|| occurred.value(i));
-                if deleted_sources.contains(s) {
-                    hidden.insert(e.to_string());
+                // A delete by source takes what was written under it until then ([`retracted`]): a new commit's row
+                // came after every delete the state holds (a merge, which could bring an older one, isn't extended
+                // here), so it stays. Any other row under a deleted source is left to a build.
+                if deleted_sources.contains(s) && !of_new_commit {
+                    return Err(UNDER_DELETED_SOURCE);
                 }
                 if let Some(age) = self.retention.max_age_us(s) {
                     let end = at.unwrap_or_default().saturating_add(age);
@@ -5872,9 +5884,16 @@ impl Session {
             return Ok(None);
         }
         let table = &store.rows(&self.scope.namespace(), EPISODES).await?.table;
-        let input = table.file_io().new_input(body_path(table, episode_id))?;
+        let path = body_path(table, episode_id);
+        if let Some(body) = bodies::get(&path) {
+            return Ok(Some(body));
+        }
+        let input = table.file_io().new_input(&path)?;
         match input.read().await {
-            Ok(body) => Ok(Some(body.to_vec())),
+            Ok(body) => {
+                bodies::put(&path, &body);
+                Ok(Some(body.to_vec()))
+            }
             // Deleted since this session's tables were read (a purge, or offboarding, in another process):
             // the episode is gone.
             Err(_) if !input.exists().await? => Ok(None),
@@ -6242,10 +6261,19 @@ impl Session {
         let Some((_, id)) = newest else {
             return Ok(None);
         };
-        Ok(store
+        let table = &store.rows(&self.scope.namespace(), EPISODES).await?.table;
+        let path = body_path(table, id);
+        if let Some(body) = bodies::get(&path) {
+            return Ok(Some(body));
+        }
+        let body = store
             .episode_bodies(&self.scope, vec![id.clone()])
             .await?
-            .remove(id))
+            .remove(id);
+        if let Some(b) = &body {
+            bodies::put(&path, b);
+        }
+        Ok(body)
     }
 
     async fn key(
@@ -16368,8 +16396,11 @@ enum Mark {
 }
 
 /// What committed retractions hide. A delete (any row not marked `superseded` or `released`) holds for good: an
-/// episode is gone when a delete names its id or the exact source of any of its rows, whenever it was written, so
-/// a delete that overtook its record still removes the record and the same record written again stays gone. A row
+/// episode is gone when a delete names its id, whenever it was written, so the same record written again stays gone.
+/// A delete naming a source takes what was written under it until then: an episode with a row under that source of
+/// a commit no later than the delete's (one source holds many records: a person's notes, the team's rules, a
+/// channel). The same record written again keeps its id, so it stays gone; another written under the source later is
+/// current, as a new episode is. A delete or a row whose time the ledger doesn't give counts as the later. A row
 /// marked `superseded` (a newer version of the source replaced this one) or `released` (a delete that holds
 /// nothing back) hides the episode only until a commit after it writes the episode again: then it is current
 /// again, as a new episode is. A released one is not [`Retracted::superseded`]: a purge deletes it. Order is the ledger's:
@@ -16381,7 +16412,9 @@ pub fn retracted(
     committed: &dyn Fn(&str) -> bool,
     time: &dyn Fn(&str) -> Option<i64>,
 ) -> Retracted {
-    let (mut ids, mut sources, mut targets) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut ids, mut targets) = (HashSet::new(), HashSet::new());
+    // Each deleted source, with when it was last deleted: what was written under it until then goes.
+    let mut sources: HashMap<String, i64> = HashMap::new();
     // Each superseded or released episode, with when it was last; and when each was last released and last
     // superseded: the newer of the two says whether a purge deletes it.
     let mut replaced: HashMap<String, i64> = HashMap::new();
@@ -16424,7 +16457,9 @@ pub fn retracted(
                 None => {}
             }
             if let Some(s) = &source[i] {
-                sources.insert(s.clone());
+                let at = time(&commit[i]).unwrap_or(i64::MAX);
+                let until = sources.entry(s.clone()).or_insert(at);
+                *until = (*until).max(at);
                 targets.insert(format!("source:{s}"));
             }
         }
@@ -16438,9 +16473,13 @@ pub fn retracted(
                 strings(b, "source"),
             );
             for i in 0..b.num_rows() {
-                // Any row of the episode, whatever its commit: a source that ever carried it deleted it, and a
-                // newer row (committed or not) naming another source must not bring it back.
-                if sources.contains(&source[i]) {
+                // Any row of the episode under a deleted source, of a commit no later than the delete: the source
+                // carried it when it was deleted, and a newer row (committed or not) naming another source must not
+                // bring it back.
+                if let Some(&until) = sources.get(&source[i])
+                    && committed(&commit[i])
+                    && time(&commit[i]).is_none_or(|t| t <= until)
+                {
                     ids.insert(id[i].clone());
                 }
                 if let Some(at) = replaced.get(&id[i])
@@ -18807,6 +18846,63 @@ pub fn timestamps(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
     (0..a.len())
         .map(|i| (!a.is_null(i)).then(|| a.value(i)))
         .collect()
+}
+
+/// Bodies read through a session's check that its reader may see them ([`Session::episode_body`],
+/// [`Session::engine_document`]), by path, for [`bodies::BODY_TTL`]: an episode's body never changes once written (a new
+/// version is a new episode), and every advice lookup reads the same ones again (the team's map, 3 MB on a busy org,
+/// and its notes: one org's lookups read some 1,500 bodies 400,000 times an hour). Only a read that passed the check
+/// is answered from it, so an episode taken away is not served once a session's view has it gone; one deleted in
+/// another process (a purge, offboarding) still answers from here until its entry is [`bodies::BODY_TTL`] old: no longer
+/// than a session's view may lag by default (`AMPUP_MEMORY_HARD_STALENESS_MS`). An erasure in this process drops
+/// the entries of the bodies it deletes.
+pub(crate) mod bodies {
+    use std::sync::{Arc, LazyLock};
+    use std::time::{Duration, Instant};
+
+    /// How long a read body is answered from memory: `AMPUP_MEMORY_BODY_TTL_MS`, a minute by default.
+    pub(crate) static BODY_TTL: LazyLock<Duration> =
+        LazyLock::new(|| crate::env_millis("AMPUP_MEMORY_BODY_TTL_MS", 60_000));
+    /// The most bytes the bodies held take.
+    const CAPACITY: u64 = 8 << 20;
+    /// The largest body held: the team's map is a few MB on a busy org; a transcript bigger than this isn't read again.
+    const LARGEST: usize = 4 << 20;
+
+    /// A body, and when it was read.
+    type Held = (Instant, Arc<[u8]>);
+
+    #[derive(Clone)]
+    struct Weigh;
+    impl quick_cache::Weighter<String, Held> for Weigh {
+        fn weight(&self, k: &String, v: &Held) -> u64 {
+            (k.len() + v.1.len()).max(1) as u64
+        }
+    }
+
+    static HELD: LazyLock<quick_cache::sync::Cache<String, Held, Weigh>> =
+        LazyLock::new(|| quick_cache::sync::Cache::with_weighter(1_024, CAPACITY, Weigh));
+
+    /// The body at `path`, read less than [`BODY_TTL`] ago.
+    pub(crate) fn get(path: &str) -> Option<Vec<u8>> {
+        let (at, body) = HELD.get(path)?;
+        if at.elapsed() < *BODY_TTL {
+            return Some(body.to_vec());
+        }
+        HELD.remove(path);
+        None
+    }
+
+    /// Holds `body`, just read at `path`.
+    pub(crate) fn put(path: &str, body: &[u8]) {
+        if body.len() <= LARGEST {
+            HELD.insert(path.to_string(), (Instant::now(), Arc::from(body)));
+        }
+    }
+
+    /// Drops the body at `path`: deleted.
+    pub(crate) fn forget(path: &str) {
+        HELD.remove(path);
+    }
 }
 
 /// Episode bodies sit under the episodes table's own location, so storage credentials

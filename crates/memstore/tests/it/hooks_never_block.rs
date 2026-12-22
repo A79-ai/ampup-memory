@@ -289,9 +289,17 @@ fn a_slow_memory_holds_up_no_hook() {
     );
     // A first prompt tries the memory for 1.5 s at most, then goes on.
     assert!(took < Duration::from_secs(3), "prompt took {took:?}");
-    // A session served a note: its tool calls have triggers to fire.
+    // An open session served no note: its tool call still sends the live feed its heartbeat, from a copy.
     std::fs::create_dir_all(markers(home.path())).unwrap();
     std::fs::write(markers(home.path()).join(format!("session-{sid}")), "s-1").unwrap();
+    let (_, took) = hook(
+        port,
+        home.path(),
+        "pre-tool",
+        with(json!({"tool_name": "Edit", "tool_input": {"file_path": "src/lib.rs"}})),
+    );
+    assert!(took < Duration::from_secs(2), "pre-tool took {took:?}");
+    // A session served a note: its tool calls have triggers to fire.
     std::fs::write(markers(home.path()).join(format!("advised-{sid}")), "").unwrap();
     let (_, took) = hook(
         port,

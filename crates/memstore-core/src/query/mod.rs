@@ -2102,6 +2102,7 @@ impl Exec<'_> {
             source_kinds: q.evidence_filter.sources.clone(),
             occurred_from: q.evidence_filter.from,
             occurred_to: q.evidence_filter.to,
+            after_ranking_fetch: None,
         };
         let want = q.offset + q.limit;
         // A page spreads over source kinds; a pool for grouping or time order is the best matches.
