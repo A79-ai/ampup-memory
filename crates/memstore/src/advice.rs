@@ -9602,7 +9602,16 @@ async fn route(
         None => {
             let every: Vec<usize> = (0..lines.len()).collect();
             match Box::pin(chat_pick(session, router, question, &lines, &every)).await? {
-                Some(picked) => picked,
+                Some(picked) => {
+                    // The chat router names a line by its key, and the caller's own kind of task goes by the same
+                    // key as the team's of that name: the key names both, the team's first. So one with nothing to
+                    // serve (on a personal engine, the team's: its notes need two people) leaves the other to serve,
+                    // as the decisions model's lines over its bar do.
+                    over = (0..lines.len())
+                        .filter(|&j| lines[j].0 == lines[picked.0].0)
+                        .collect();
+                    picked
+                }
                 None => {
                     crate::advice_lookups::step(
                         mine,
@@ -9624,9 +9633,19 @@ async fn route(
     // doesn't keep a note found likely enough on the same list from them. That note is checked for fit as any is.
     let i = match own_idx.and_then(|_| over.iter().copied().find(|&j| !empty(j))) {
         Some(j) if empty(i) => {
+            // Theirs named as theirs (`mine:`): it may go by the same key as the team's.
+            let named = |j: usize| {
+                let tag = if Some(candidates[j].0) == own_idx {
+                    MINE_KEY
+                } else {
+                    ""
+                };
+                format!("{tag}{}", lines[j].0)
+            };
             eprintln!(
                 "advice: {} has nothing to serve; {} is next likeliest and has",
-                lines[i].0, lines[j].0
+                named(i),
+                named(j)
             );
             j
         }
