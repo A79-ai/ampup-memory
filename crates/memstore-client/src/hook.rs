@@ -7335,7 +7335,7 @@ fn ends(text: &str, n: usize) -> String {
 /// `lines` as a trace of at most `max` characters. When all of it is longer, the lines marked to keep stay (each
 /// request, the agent's answer before it, each PR call), so the server can still grade every request by the next
 /// and link every PR, and of the rest as much of the start (`head`'s share) and of the end as fits, each run left
-/// out marked as a step that says how many it held.
+/// out marked as a step that says how many it held. More requests than that leaves room for: [`fit_requests`].
 fn fit(lines: &[(String, bool)], max: usize, head: usize) -> String {
     let len = |s: &String| s.chars().count() + 1;
     if lines.iter().map(|(l, _)| len(l)).sum::<usize>() <= max {
@@ -7349,23 +7349,7 @@ fn fit(lines: &[(String, bool)], max: usize, head: usize) -> String {
     let marks = 40 * (lines.iter().filter(|(_, k)| *k).count() + 1);
     let kept: usize = lines.iter().filter(|(_, k)| *k).map(|(l, _)| len(l)).sum();
     let Some(room) = max.checked_sub(kept + marks) else {
-        // More requests than the room holds whole (a long day's session): each request and answer shorter, then the
-        // requests alone, the PR calls as they are, then the start and end of those.
-        for (cap, answers) in [(300, true), (150, false), (80, false)] {
-            let only: Vec<String> = lines
-                .iter()
-                .filter(|(l, k)| *k && (answers || whole(l) || l.starts_with("User: ")))
-                .map(|(l, _)| match whole(l) {
-                    true => l.clone(),
-                    false => clip(l, cap),
-                })
-                .collect();
-            let only = only.join("\n");
-            if only.chars().count() <= max || cap == 80 {
-                return shorten_to(&only, max, head);
-            }
-        }
-        unreachable!("the last cap returns");
+        return fit_requests(lines, max, head);
     };
     let mut keep: Vec<bool> = lines.iter().map(|(_, k)| *k).collect();
     let mut start_room = room * head / max;
@@ -7407,6 +7391,84 @@ fn fit(lines: &[(String, bool)], max: usize, head: usize) -> String {
         out.push(format!("  tool […] ({left_out} steps left out)"));
     }
     shorten_to(&out.join("\n"), max, head)
+}
+
+/// Least of a reply worth keeping, in characters: less says nothing of what the agent answered.
+const REPLY_LEAST: usize = 80;
+
+/// [`fit`] for more requests than the room holds whole (a long day's session): the PR calls as they are, each request
+/// shortened, and each answer kept in what room those leave, as much of each as fits all of them. The requests come
+/// first: they are shortened further only where even the least of each answer ([`REPLY_LEAST`]) doesn't fit beside
+/// them, and never below what they would be without the answers. What is left out is said once, after the first
+/// request, as a step (a line of any other shape would read as more of what the person asked).
+fn fit_requests(lines: &[(String, bool)], max: usize, head: usize) -> String {
+    let asked = |l: &str| l.starts_with("User: ");
+    // A kept line that is no request, nor indented as a step is: an answer.
+    let answer = |l: &str| !asked(l) && !l.starts_with("  ");
+    let kept: Vec<&str> = lines
+        .iter()
+        .filter(|(l, k)| *k && (asked(l) || answer(l) || whole(l)))
+        .map(|(l, _)| l.as_str())
+        .collect();
+    let steps = lines
+        .iter()
+        .filter(|(l, k)| !(*k && (asked(l) || whole(l))) && !answer(l))
+        .count();
+    let said = lines.iter().filter(|(l, _)| answer(l)).count();
+    // The trace with each request at most `ask` characters and each answer at most `reply` (none: left out).
+    let trace = |ask: usize, reply: Option<usize>| {
+        let mut out: Vec<String> = vec![];
+        let mut replies = 0;
+        for l in &kept {
+            if whole(l) && !asked(l) && !answer(l) {
+                out.push(l.to_string());
+            } else if asked(l) {
+                out.push(clip(l, ask));
+            } else if let Some(n) = reply {
+                replies += 1;
+                out.push(clip(l, n));
+            }
+        }
+        let left: Vec<String> = [(steps, "steps"), (said - replies, "replies")]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
+        if !left.is_empty() {
+            let at = out.iter().position(|l| asked(l)).map_or(0, |i| i + 1);
+            out.insert(
+                at,
+                format!(
+                    "  tool […] ({} of this session left out)",
+                    left.join(" and ")
+                ),
+            );
+        }
+        out.join("\n")
+    };
+    let fits = |t: &str| t.chars().count() <= max;
+    for ask in [300, 150, 80] {
+        if fits(&trace(ask, Some(REPLY_LEAST))) {
+            // The most of each answer that fits: what fits at one length fits at any shorter.
+            let (mut least, mut most) = (REPLY_LEAST, 600);
+            while least < most {
+                let n = (least + most).div_ceil(2);
+                match fits(&trace(ask, Some(n))) {
+                    true => least = n,
+                    false => most = n - 1,
+                }
+            }
+            return trace(ask, Some(least));
+        }
+        // No room for the answers beside the requests even so: the requests, at the length they fit at.
+        if ask < 300 {
+            let only = trace(ask, None);
+            if fits(&only) || ask == 80 {
+                return shorten_to(&only, max, head);
+            }
+        }
+    }
+    unreachable!("the last length returns");
 }
 
 /// A tool call's arguments as compact JSON, each string cut short.

@@ -2,7 +2,7 @@
 // came in and where things failed read at a glance. Picking a mark opens its step in the conversation below.
 import "./trace-timeline.css";
 import { useState } from "react";
-import { shortTool, type Kind, type Step } from "./traceSteps";
+import { CUT, shortTool, type Kind, type Step } from "./traceSteps";
 
 /** How each kind of step is drawn and named, in the order the key lists them. */
 const DRAWN: { kind: Kind[]; key: string; name: string }[] = [
@@ -48,7 +48,7 @@ function said(s: Step): string {
     const head = `${shortTool(s.tool)}${s.text ? `: ${what(argsOf(s.text))}` : ""}`;
     return s.kind === "error" ? `${head} (failed)` : head;
   }
-  if (s.kind === "system" && s.label === "cut") return "The middle of the conversation was cut here";
+  if (s.kind === "system" && s.label === CUT) return s.text;
   const who = s.kind === "user" ? "Person" : s.kind === "assistant" ? "Agent" : drawn(s.kind).name;
   return s.text ? `${who}: ${what(s.text)}` : who;
 }
@@ -99,7 +99,7 @@ export function TraceTimeline({
     <div className={compact ? "tl tl-compact" : "tl"} onMouseLeave={() => setAt(null)}>
       <div className="tl-strip" role="list" aria-label={`The ${all.length} steps of the session, in order`}>
         {all.map((s, i) => {
-          const cut = s.kind === "system" && s.label === "cut";
+          const cut = s.kind === "system" && s.label === CUT;
           return (
             <span
               key={i}
