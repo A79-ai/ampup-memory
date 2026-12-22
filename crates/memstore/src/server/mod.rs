@@ -9353,6 +9353,8 @@ async fn handle(
         // - `about`: the caller's own About you (`/about`): a person signed in as themselves, in the org;
         // - `context`: the org's and its teams' context (`/browse` `context`): whoever reads the org.
         // - `open_traces`: every member's traces, unnamed (`/browse` `open_traces`): the org's members, while it opens them.
+        // - `live_feed`: the live feed (`/browse` `live`): whoever reads the org while its feed is on (on `serve --local`,
+        //   its own caller alone).
         // A server before these says none of them, so a host hides those pages there.
         // `/admin` itself is refused to every key (a directory key manages its org's members only), to a provisioner
         // and on a server that identifies no one.
@@ -9375,6 +9377,7 @@ async fn handle(
                         "about": themselves(&state, &via) && member,
                         "context": reads && member,
                         "open_traces": signed_in_themselves(&via) && member && d.opens_traces(o),
+                        "live_feed": reads && member && state.live.holds(&via) && state.live.on(d, o),
                     });
                     (o.clone(), can)
                 })

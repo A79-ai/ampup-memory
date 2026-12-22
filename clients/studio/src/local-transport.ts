@@ -34,6 +34,8 @@ export class LocalTransport implements Transport {
     held: "probe",
     // Every member's traces: a server whose org opens them says so (`/me`); one person's own memory never does.
     openTraces: "probe",
+    // The live feed: always on here, for the local caller alone (`/me` says so).
+    live: "probe",
     // A fact taken back by id: the server answers its own caller on its local port only.
     removeFacts: true,
     traceFeedback: true,
