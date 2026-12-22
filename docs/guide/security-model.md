@@ -155,7 +155,10 @@ ampup-memory apikey revoke laptop
 - A person's notes and run traces are readable by them alone, but for `advice_as` below. Their coding sessions' whole transcripts (kept unless
   the org sets `transcripts: false`) are theirs too, and their org's admins read them through `/admin` alone
   (`transcripts`, `transcript`, `conversation` with `full`), each read audited with whose it was; an org turns that off
-  with `transcripts_admins: false` (or `activity: false`). No search, extraction, profile or advice reads them.
+  with `transcripts_admins: false` (or `activity: false`). No search of the memory, extraction,
+  profile or advice reads them. Their turns are searched by the person alone (`/turns/search`, `/turns/read`,
+  `search_sessions`), in an index of their own: the caller's sign-in says whose, never the request. An org
+  that opens its traces (below) opens none of that: each member still searches their own alone.
 - An org made to publish traces (`open_traces: true`, which only the operator sets; its admins may set it false) shows
   each member's transcripts to every member signed in as themselves, never to a key (the operator's admin key included): read only, with no author, and
   with email addresses and home directories' names masked. Secrets are redacted as in every transcript; names, code

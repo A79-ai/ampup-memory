@@ -22,6 +22,7 @@ pub mod ort_lib;
 pub mod passages;
 pub mod rerank;
 pub mod rows;
+pub mod turns;
 pub mod when;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1830,7 +1831,7 @@ pub fn in_list(keys: &[String]) -> String {
 /// OOM-killed once a production deployment's indexes grew. The index cache keeps half its room for what was just read
 /// ([`cache`]).
 pub(crate) fn session() -> Arc<lance::session::Session> {
-    SESSION.read().unwrap().clone()
+    turns::own_session().unwrap_or_else(|| SESSION.read().unwrap().clone())
 }
 
 static SESSION: std::sync::LazyLock<std::sync::RwLock<Arc<lance::session::Session>>> =
@@ -1841,18 +1842,22 @@ static INDEX_CACHE: std::sync::RwLock<Option<Arc<cache::IndexCache>>> =
     std::sync::RwLock::new(None);
 
 fn new_session() -> Arc<lance::session::Session> {
-    let (cache, metadata) = session_budget();
-    let hot = index_knob("CACHE_HOT", 50).min(100) as f64 / 100.0;
-    let index = Arc::new(cache::IndexCache::new(cache, hot));
+    // The turn indexes' part of both is theirs, so neither side's entries push out the other's.
+    let ((cache, metadata), turns) = (session_budget(), turns::budget());
+    let index = Arc::new(cache::IndexCache::new(cache - turns.0, cache_hot()));
     *INDEX_CACHE.write().unwrap() = Some(index.clone());
     Arc::new(lance::session::Session::with_index_cache_backend(
         index,
-        metadata,
+        metadata - turns.1,
         Default::default(),
     ))
 }
 
-/// The shared session's bounds (`AMPUP_MEMORY_INDEX_CACHE_BYTES`, `AMPUP_MEMORY_INDEX_METADATA_BYTES`): 1 GiB of index
+fn cache_hot() -> f64 {
+    index_knob("CACHE_HOT", 50).min(100) as f64 / 100.0
+}
+
+/// The shared session's bounds, the turn indexes' part of them included ([`turns::budget`]) (`AMPUP_MEMORY_INDEX_CACHE_BYTES`, `AMPUP_MEMORY_INDEX_METADATA_BYTES`): 1 GiB of index
 /// cache and 256 MiB of metadata, or a tenth and a fortieth of the container's memory if those are less
 /// (`crate::metrics::sized`).
 pub fn session_budget() -> (usize, usize) {
@@ -2119,12 +2124,14 @@ pub fn memory_report() -> String {
         (t.0.len(), t.1)
     };
     let lance = session().size_bytes() as usize;
+    let (turn_authors, turn_bytes) = turns::held();
     let (fact_vecs, fact_vec_bytes) = (FACT_VECS.len(), FACT_VECS.bytes());
     let (keyed, keyed_bytes) = (KEYED_ROWS.len(), KEYED_ROWS.bytes());
     let (whole_rows, whole_bytes) = KEYED_ROWS.resident();
     crate::metrics::LANCE_CACHE_BYTES.set(lance as i64);
     for (holder, bytes) in [
         ("lance caches", lance),
+        ("turn indexes", turn_bytes),
         ("fact vectors", fact_vec_bytes),
         ("keyed rows", keyed_bytes),
         ("fact rows held whole", whole_bytes),
@@ -2164,11 +2171,12 @@ pub fn memory_report() -> String {
             )
         });
     format!(
-        "lance caches {} MB{index}, open indexes {} fact + {passage_open} passage, index rows {fact_vecs} fact ({} MB) \
+        "lance caches {} MB{index}, turn indexes {turn_authors} people ({} MB), open indexes {} fact + {passage_open} passage, index rows {fact_vecs} fact ({} MB) \
          + {keyed} keyed ({} MB) + {passage_rows} passage ({} MB rows, {} MB texts, {} MB occurrences), held whole \
          {whole_rows} fact rows {} MB, flat vectors {flat_parts} parts {} MB, tail vectors {tail_vecs} ({} MB), tail \
          chunks {tail_eps} episodes ({} MB), tail stems {stems} ({} MB), titles {titles}, query vectors {}",
         lance >> 20,
+        turn_bytes >> 20,
         OPEN.lock().unwrap().len(),
         fact_vec_bytes >> 20,
         keyed_bytes >> 20,
@@ -7742,6 +7750,7 @@ fn forget_cached() {
     KEYED_ROWS.clear();
     rows::clear_flat();
     passages::forget_open("");
+    turns::let_go(|_| true);
     new_caches();
 }
 

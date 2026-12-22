@@ -63,8 +63,9 @@ const NAMED_MAX: usize = 40;
 
 /// memstore's own tools, by their own names: an MCP host calls them `mcp__<server>__<tool>` (Claude Code, Codex), or
 /// by the name alone (Gemini CLI).
-const MEMORY_TOOLS: [&str; 20] = [
+const MEMORY_TOOLS: [&str; 21] = [
     "search_memory",
+    "search_sessions",
     "get_episode",
     "get_brief",
     "list_briefs",

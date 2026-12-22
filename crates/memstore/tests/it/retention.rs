@@ -1070,6 +1070,20 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         script("xqscriptfirst", 101 * DAY),
         script("xqscriptfirst xqscriptmore", 100 * DAY),
     );
+    // Another session of hers, sent today, stays.
+    let young_source =
+        "mcp:remember_memory:carol@acme.com:memstore:transcript:claude-code:launch:s-xqyoung";
+    let young = |said: &str, from: u32| {
+        let mut ep = Episode::sourced(
+            young_source,
+            format!("User:\n  {said}").as_bytes(),
+            &["user:carol@acme.com"],
+        )
+        .version_of(&format!("transcripts/claude-code/s-xqyoung/{from:08}"))
+        .without_text_index();
+        ep.occurred_at = chrono::Utc::now().timestamp_micros();
+        ep
+    };
     let script_ids = [first.episode_id.clone(), more.episode_id.clone()];
     let script_ids = [script_ids[0].as_str(), script_ids[1].as_str()];
     let mut remembered = Episode::sourced(
@@ -1090,7 +1104,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         .commit(
             &acme,
             "carol@acme.com",
-            &[first, more, remembered, record],
+            &[first, more, young("xqscriptyoung", 0), remembered, record],
             &[],
         )
         .await
@@ -1113,6 +1127,21 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         |r| r.as_ref().is_some_and(|r| r.contains("xqsessionold")),
     )
     .await;
+    // Its turns are found in the index of her sessions.
+    let sync_turns = async || {
+        store.fresh_visibility(&acme, "main").await.unwrap();
+        memstore::turns::sync_now(&store, &acme).await.unwrap();
+    };
+    let turns = async || {
+        let req = json!({"query": "xqscriptmore xqscriptyoung xqscriptlater xqscriptbeside"});
+        let (status, body) = post(&format!("{s}/turns/search?org=acme"), &carol, &req).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    sync_turns().await;
+    assert!(!files_with(&index_dir, "xqscriptmore").is_empty());
+    let body = turns().await;
+    assert!(body.contains("xqscriptmore"), "{body}");
     let (status, body) = admin_as(
         s,
         &alice,
@@ -1131,6 +1160,72 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         |r| r.as_ref().is_some_and(|r| !r.contains("xqscriptfirst")),
     )
     .await;
+    // No turn of it matches, whether or not the index of them has heard of it; then they leave its files.
+    let body = turns().await;
+    assert!(
+        body.contains("xqscriptyoung") && !body.contains("xqscriptmore"),
+        "an aged-out turn matches: {body}"
+    );
+    sync_turns().await;
+    assert!(!files_with(&index_dir, "xqscriptyoung").is_empty());
+    for t in ["xqscriptfirst", "xqscriptmore"] {
+        assert_eq!(
+            files_with(&index_dir, t),
+            Vec::<PathBuf>::new(),
+            "{t} still indexed"
+        );
+    }
+    // A delete by the young session's source takes its turns at once, then out of the index's files, while another
+    // session's stay. The same part written again stays out, and a later one under that source is found.
+    let part = json!({"harness": "claude-code", "repo": "launch", "session_id": "s-xqbeside", "from": 0,
+                      "text": "User:\n  xqscriptbeside"});
+    let (status, body) = post(&format!("{s}/transcripts?org=acme"), &carol, &part).await;
+    assert_eq!(status, 200, "{body}");
+    sync_turns().await;
+    assert!(!files_with(&index_dir, "xqscriptbeside").is_empty());
+    let gone = json!({"source": young_source});
+    let (status, body) = post(&format!("{s}/retract?org=acme"), &alice, &gone).await;
+    assert!(
+        status == 200 && body.contains(r#""retracted":1"#),
+        "{status} {body}"
+    );
+    let body = turns().await;
+    assert!(
+        body.contains("xqscriptbeside") && !body.contains("xqscriptyoung"),
+        "a turn under a deleted source matches: {body}"
+    );
+    sync_turns().await;
+    assert_eq!(
+        files_with(&index_dir, "xqscriptyoung"),
+        Vec::<PathBuf>::new(),
+        "a turn under a deleted source still indexed"
+    );
+    let again = [young("xqscriptyoung", 0), young("xqscriptlater", 1)];
+    store
+        .commit(&acme, "carol@acme.com", &again, &[])
+        .await
+        .unwrap();
+    for _ in ["read from its text", "read from the index"] {
+        // Until the server's memory holds the later part.
+        let up = Instant::now();
+        let body = loop {
+            let body = turns().await;
+            if body.contains("xqscriptlater") || up.elapsed() > Duration::from_secs(30) {
+                break body;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(
+            body.contains("xqscriptlater") && !body.contains("xqscriptyoung"),
+            "a session whose source was deleted, then written to: {body}"
+        );
+        sync_turns().await;
+        assert_eq!(
+            files_with(&index_dir, "xqscriptyoung"),
+            Vec::<PathBuf>::new()
+        );
+        assert!(!files_with(&index_dir, "xqscriptlater").is_empty());
+    }
     let listing = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_episode",
                          "arguments": {"document": "transcripts/claude-code/s-xqaged/00000000"}}});
     let (_, body) = post(&format!("{s}/mcp?org=acme"), &carol, &listing).await;

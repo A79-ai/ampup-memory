@@ -4497,6 +4497,20 @@ impl Vis {
         out
     }
 
+    /// Each document under `prefix` this reader sees a version of now, with that version ([`Vis::version_at`]), as
+    /// (document, occurred_at, episode id), in no order.
+    pub fn newest_under(&self, prefix: &str, who: &Principal) -> Vec<(&str, i64, &str)> {
+        self.documents
+            .versions
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .filter_map(|k| {
+                let (at, id) = self.version_at(k, who, None)?;
+                Some((k.as_str(), at, id))
+            })
+            .collect()
+    }
+
     /// The document episode `id` is a version of, if any.
     pub fn document_of(&self, id: &str) -> Option<&str> {
         self.documents.of.get(id).map(String::as_str)
