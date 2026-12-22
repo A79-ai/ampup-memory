@@ -24,9 +24,8 @@ const MAX_BYTES: usize = 256 * 1024;
 
 /// `sources add skills OWNER/REPO`.
 pub fn source(repo: &str) -> Result<Source> {
-    super::github::check_repo(repo)?;
     Ok(Source::Skills {
-        repo: repo.to_string(),
+        repo: super::github::parse_repo(repo)?,
     })
 }
 

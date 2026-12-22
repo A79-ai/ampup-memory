@@ -31,9 +31,8 @@ use super::{Progress, Source, http, micros};
 
 /// `sources add github-prs OWNER/REPO`.
 pub fn source(repo: &str, since: String) -> Result<Source> {
-    super::github::source(repo, since.clone())?;
     Ok(Source::GithubPrs {
-        repo: repo.to_string(),
+        repo: super::github::parse_repo(repo)?,
         since,
     })
 }

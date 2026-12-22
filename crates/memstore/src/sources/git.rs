@@ -127,7 +127,7 @@ pub fn source(target: &str, since: String) -> Result<Source> {
 
 /// `OWNER/REPO` of a GitHub remote URL (https, `git@github.com:` or `ssh://`), else `None`. Nothing else of the URL
 /// (which can carry a token) is kept.
-fn github_repo(url: &str) -> Option<String> {
+pub(super) fn github_repo(url: &str) -> Option<String> {
     let url = url.trim();
     let at = url.find("github.com")?;
     if at > 0 && !url[..at].ends_with(['@', '/']) {

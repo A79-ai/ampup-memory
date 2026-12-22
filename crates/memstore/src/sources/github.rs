@@ -38,11 +38,29 @@ pub(super) fn check_repo(repo: &str) -> Result<()> {
     }
 }
 
+pub(super) fn parse_repo(input: &str) -> Result<String> {
+    let s = input.trim().trim_end_matches('/');
+    if let Some(repo) = super::git::github_repo(s) {
+        check_repo(&repo)?;
+        return Ok(repo);
+    }
+    if s.contains("://")
+        || s.contains('@')
+        || s.split('/')
+            .next()
+            .is_some_and(|h| h.contains('.') || h.contains(':'))
+    {
+        bail!("{input:?} isn't on github.com (use OWNER/REPO or https://github.com/OWNER/REPO)");
+    }
+    let repo = s.strip_suffix(".git").unwrap_or(s);
+    check_repo(repo)?;
+    Ok(repo.to_string())
+}
+
 /// `sources add github OWNER/REPO`.
 pub fn source(repo: &str, since: String) -> Result<Source> {
-    check_repo(repo)?;
     Ok(Source::Github {
-        repo: repo.to_string(),
+        repo: parse_repo(repo)?,
         since,
     })
 }

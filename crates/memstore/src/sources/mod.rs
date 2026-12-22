@@ -222,6 +222,19 @@ pub fn remove(dir: &Path, kind: &str, target: &str) -> Result<bool> {
             "git:{}",
             git::top(target).unwrap_or_else(|_| target.to_string())
         ),
+        // As `add` kept it: `OWNER/REPO` (also match a legacy `.git` entry saved before normalization).
+        "github" | "github-prs" | "skills" => {
+            let repo = github::parse_repo(target).unwrap_or_else(|_| target.to_string());
+            let normalized = format!("{kind}:{repo}");
+            let legacy = format!("{kind}:{repo}.git");
+            if !config.sources.iter().any(|s| s.key() == normalized)
+                && config.sources.iter().any(|s| s.key() == legacy)
+            {
+                legacy
+            } else {
+                normalized
+            }
+        }
         // As `add` kept it: the channel without its `#`.
         "slack" => format!("slack:{}", target.trim().trim_start_matches('#')),
         _ => format!("{kind}:{target}"),
