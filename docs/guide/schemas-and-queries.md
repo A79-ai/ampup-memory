@@ -189,6 +189,9 @@ Queries are JSON, the same over `POST /query`, MCP `query_memory` and `ampup-mem
 
 ## How fact search ranks
 
+`POST /search` and `search_memory` don't run this search on its own: their facts are the graph walk's
+([http-api.md](http-api.md#one-search-for-everything)), ranked against the query this way.
+
 - **Keyword:** BM25F over the fact's value (weight 1), subject (0.6), quote (0.5), predicate and date (0.2).
 - **Meaning:** cosine similarity of embeddings.
 - With the graph ranking off (below), the two are min-max normalised and combined 0.6 keyword / 0.4 meaning

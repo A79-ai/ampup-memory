@@ -6,7 +6,7 @@ against any AmpUp Memory server.
 | Tool | Calls | Returns |
 |---|---|---|
 | Remember | `POST /remember` | text, and `{episode_id, scope, readers}` as JSON |
-| Search | `POST /search` and `POST /query` (`find: passages`) | the matches as text, and `{query, facts, passages}` as JSON: facts a model extracted (less the weak matches), and the source text that matches (searchable from the moment a note is saved, model or not) |
+| Search | `POST /search` | the matches as text, and `{query, facts, passages}` as JSON: the source text that matches, what the query names first (notes, pull requests, tickets, threads, sessions, searchable from the moment they are saved, model or not), and the facts linked to it (less the weak matches) |
 | Get advice | `POST /advice` | the advice as text, and `{situation, advice}`; a server with no model refuses with a message saying so |
 | Start session | `POST /sessions` | the `session_id` variable, any opening advice as text, and the answer as JSON |
 | End session | `POST /sessions/end` | `{ended, served, session_id}` |

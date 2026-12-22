@@ -206,9 +206,10 @@ async fn reads(s: &str, sel: &str, bearer: &str, ids: &[&str]) -> Option<String>
     Some(out)
 }
 
-/// What `bearer`'s search of acme's facts (`/search`: a search of everything answers with the episodes a fact
-/// cites, not the fact) says of the fact whose value is `tag`, once `check` holds for it (within the servers'
-/// staleness window): how many independent sources support it, and its freshness note.
+/// What `bearer` reads in acme of the fact whose value is `tag`, once `check` holds for it (within the servers'
+/// staleness window): how many independent sources support it, as the facts listing (`/browse`'s `facts`) says, and
+/// its freshness note, as a facts query (`/query`) says. A search no longer shows a fact by itself: it answers with
+/// the episode the fact cites.
 async fn support(
     s: &str,
     bearer: &str,
@@ -216,27 +217,39 @@ async fn support(
     what: &str,
     check: impl Fn(&Value, &Value) -> bool,
 ) {
-    let call = json!({"data": [[0, tag, 5]]});
+    // The fact whose value is `tag`, wherever an answer holds it (a query's facts give their id in `evidence`).
+    fn find(v: &Value, tag: &str) -> Option<Value> {
+        match v {
+            Value::Object(o)
+                if (o.contains_key("fact_id") || o.contains_key("evidence"))
+                    && o.get("value") == Some(&json!(tag)) =>
+            {
+                Some(v.clone())
+            }
+            Value::Object(o) => o.values().find_map(|v| find(v, tag)),
+            Value::Array(a) => a.iter().find_map(|v| find(v, tag)),
+            _ => None,
+        }
+    }
+    let listed = json!({"op": "facts", "limit": 500});
+    let queried = json!({"data": [[0, {"find": "facts", "time": "now", "limit": 500}]]});
     let t = Instant::now();
     loop {
-        let (status, text) = post(&format!("{s}/search?org=acme"), bearer, &call).await;
-        assert_eq!(status, 200, "{text}");
-        let v: Value = serde_json::from_str(&text).unwrap();
-        let hits = v["data"][0][1].clone();
-        let hit = hits
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|h| h["value"] == tag)
-            .cloned()
-            .unwrap_or(Value::Null);
-        let (n, fresh) = (&hit["corroboration"], &hit["freshness"]["note"]);
-        if check(n, fresh) {
+        let (status, list) = post(&format!("{s}/browse?org=acme"), bearer, &listed).await;
+        assert_eq!(status, 200, "{list}");
+        let (status, query) = post(&format!("{s}/query?org=acme"), bearer, &queried).await;
+        assert_eq!(status, 200, "{query}");
+        let fact = |text: &str| find(&serde_json::from_str(text).unwrap(), tag).unwrap_or_default();
+        let (n, fresh) = (
+            fact(&list)["corroboration"].clone(),
+            fact(&query)["freshness"]["note"].clone(),
+        );
+        if check(&n, &fresh) {
             return;
         }
         assert!(
             t.elapsed() < Duration::from_secs(20),
-            "{what}: corroboration {n}, freshness {fresh}: {hits}"
+            "{what}: corroboration {n}, freshness {fresh}: {list} {query}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }

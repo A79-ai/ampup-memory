@@ -3,7 +3,7 @@ pipelines, and the memory's tools for any agent that takes LangChain tools.
 
     from ampup_memory.integrations.langchain import AmpUpMemoryRetriever, memory_tools
 
-    retriever = AmpUpMemoryRetriever()  # k=10 facts by default
+    retriever = AmpUpMemoryRetriever()  # k=10 documents by default
     docs = retriever.invoke("what did we decide about the retry policy?")
 
     tools = memory_tools()  # search_memory and remember_memory
@@ -24,16 +24,19 @@ from langchain_core.retrievers import BaseRetriever
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import ConfigDict, PrivateAttr
 
-from ampup_memory.client import AmpUpMemory, Hit
+from ampup_memory.client import AmpUpMemory, Hit, SearchResult
 from ampup_memory.integrations._core import REMEMBER_DESCRIPTION, SEARCH_DESCRIPTION, Conversation
 
 
 class AmpUpMemoryRetriever(BaseRetriever):
-    """The facts in AmpUp Memory that best match a query, one `Document` each.
+    """What AmpUp Memory has that best matches a query, up to `k` `Document`s: what the query names and the source
+    text that matches (pull requests, tickets, threads, notes, ...), then facts a graph walk from them reached.
 
-    A document's text is the fact (`entity predicate: value`, then the source text it was read from when the server
-    has it); its metadata holds the fact's id, entity, predicate, value, when it held, its score and the episodes it
-    came from (read one with `AmpUpMemory.episode`). `memory` defaults to `AmpUpMemory.connect()`, made on first use.
+    A source text's document is its title and best matching passage; its metadata holds its episode id (read the
+    whole of it with `AmpUpMemory.episode`), kind, source, when it happened and its score. A fact's document is the
+    fact (`entity predicate: value`, then the source text it was read from when the server has it); its metadata
+    holds the fact's id, entity, predicate, value, when it held, its score and the episodes it came from. `memory`
+    defaults to `AmpUpMemory.connect()`, made on first use.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -52,18 +55,35 @@ class AmpUpMemoryRetriever(BaseRetriever):
         return self._client
 
     def _get_relevant_documents(self, query: str, *, run_manager: CallbackManagerForRetrieverRun) -> list[Document]:
-        return [document(h) for h in self._memory().search(query, self.k)]
+        return documents(self._memory().search(query, self.k))[: self.k]
 
     async def _aget_relevant_documents(
         self, query: str, *, run_manager: AsyncCallbackManagerForRetrieverRun
     ) -> list[Document]:
         # The client is synchronous: off the event loop, so a slow memory doesn't stall it.
-        hits = await asyncio.to_thread(self._memory().search, query, self.k)
-        return [document(h) for h in hits]
+        found = await asyncio.to_thread(self._memory().search, query, self.k)
+        return documents(found)[: self.k]
+
+
+def documents(found: SearchResult) -> list[Document]:
+    """A search's answer as LangChain `Document`s, in its order: what the query names, the source text, the facts."""
+    items = [*(found.get("named") or []), *(found.get("passages") or [])]
+    return [*(item_document(i) for i in items), *(document(h) for h in found.get("hits") or [])]
+
+
+def item_document(item: dict[str, Any]) -> Document:
+    """One source text a search found (a pull request, ticket, thread, note, ...) as a LangChain `Document`."""
+    # An item with no title of its own is titled by its source, which the metadata has already.
+    title = item.get("title") if item.get("title") != item.get("source") else None
+    text = item.get("text") or ""
+    content = f"{title}\n\n{text}" if title and text and title != text else text or title or ""
+    keys = ("episode_id", "kind", "title", "source", "source_kind", "occurred_at", "score", "document", "state")
+    metadata: dict[str, Any] = {k: item[k] for k in keys if item.get(k) is not None}
+    return Document(page_content=content, metadata=metadata, id=item.get("episode_id"))
 
 
 def document(hit: Hit) -> Document:
-    """One search hit as a LangChain `Document`."""
+    """One fact a search found as a LangChain `Document`."""
     fact = " ".join(str(p) for p in (hit.get("entity"), hit.get("predicate")) if p)
     value = hit.get("value")
     text = f"{fact}: {value}" if value is not None and value != "" else fact

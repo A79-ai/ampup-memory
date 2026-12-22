@@ -425,18 +425,10 @@ async fn share_answer(scope: &Scope, tag: &str) {
     assert_eq!(answers.get(&key).await.unwrap(), Some(answer));
 }
 
-/// The hits `bearer` gets from `/search` for `query` in selection `sel`, by the value each fact holds.
-async fn hits(s: &str, sel: &str, bearer: &str, query: &str) -> HashMap<String, Value> {
-    fn walk(v: &Value, out: &mut HashMap<String, Value>) {
-        match v {
-            Value::Object(o) if o.contains_key("fact_id") => {
-                out.insert(o["value"].as_str().unwrap_or_default().into(), v.clone());
-            }
-            Value::Object(o) => o.values().for_each(|v| walk(v, out)),
-            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
-            _ => {}
-        }
-    }
+/// What `bearer` reads in selection `sel` that answers with facts: `/search` for `query` (its graph rows), then the
+/// facts listing (`/browse`'s `facts`, every fact they may read). A search answers with the episodes facts cite, not
+/// the facts, so the listing is where a fact they may read is always found.
+async fn fact_reads(s: &str, sel: &str, bearer: &str, query: &str) -> Vec<Value> {
     let (status, text) = post(
         &format!("{s}/search{sel}"),
         bearer,
@@ -444,18 +436,44 @@ async fn hits(s: &str, sel: &str, bearer: &str, query: &str) -> HashMap<String, 
     )
     .await;
     assert_eq!(status, 200, "/search{sel}: {text}");
+    let listing = json!({"op": "facts", "limit": 500});
+    let (status, listed) = post(&format!("{s}/browse{sel}"), bearer, &listing).await;
+    assert_eq!(status, 200, "/browse{sel}: {listed}");
+    [text, listed]
+        .iter()
+        .map(|t| serde_json::from_str(t).unwrap())
+        .collect()
+}
+
+/// The facts `bearer` is served in selection `sel` ([`fact_reads`]), by the value each holds.
+async fn hits(s: &str, sel: &str, bearer: &str, query: &str) -> HashMap<String, Value> {
+    fn walk(v: &Value, out: &mut HashMap<String, Value>) {
+        match v {
+            Value::Object(o) if o.contains_key("fact_id") => {
+                let value = o.get("value").and_then(Value::as_str).unwrap_or_default();
+                out.insert(value.into(), v.clone());
+            }
+            Value::Object(o) => o.values().for_each(|v| walk(v, out)),
+            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
     let mut out = HashMap::new();
-    walk(&serde_json::from_str(&text).unwrap(), &mut out);
+    for v in fact_reads(s, sel, bearer, query).await {
+        walk(&v, &mut out);
+    }
     out
 }
 
-/// Every fact value `/search` serves `bearer` for `query`, those grouped under another hit's entity included.
+/// Every fact value `bearer` is served in selection `sel` ([`fact_reads`]), those grouped under another fact
+/// included.
 async fn values_served(s: &str, sel: &str, bearer: &str, query: &str) -> Vec<String> {
     fn walk(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::Object(o) => {
                 if o.contains_key("fact_id") {
-                    out.push(o["value"].as_str().unwrap_or_default().into());
+                    let value = o.get("value").and_then(Value::as_str).unwrap_or_default();
+                    out.push(value.into());
                 }
                 o.values().for_each(|v| walk(v, out));
             }
@@ -463,15 +481,10 @@ async fn values_served(s: &str, sel: &str, bearer: &str, query: &str) -> Vec<Str
             _ => {}
         }
     }
-    let (status, text) = post(
-        &format!("{s}/search{sel}"),
-        bearer,
-        &json!({"data": [[0, query, 50]]}),
-    )
-    .await;
-    assert_eq!(status, 200, "/search{sel}: {text}");
     let mut out = vec![];
-    walk(&serde_json::from_str(&text).unwrap(), &mut out);
+    for v in fact_reads(s, sel, bearer, query).await {
+        walk(&v, &mut out);
+    }
     out
 }
 
@@ -2717,7 +2730,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     }
     // Feedback ahead of the forget. Carol flags Bob's fact wrong, and a served-fact check flags the org's fact in
     // her session (her vote, its reason naming the session, counted as acme turns fact checks on). Bob votes on the
-    // org's fact and on the fact her note and his back. Bob's tallies count them all.
+    // org's fact and on the fact her note and his back. Every vote is kept.
     let (status, body) = admin_as(
         s,
         &alice,
@@ -2758,31 +2771,6 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     ] {
         let (status, body) = feedback(s, "?org=acme", who, fact, signal, reason).await;
         assert_eq!(status, 200, "{reason}: {body}");
-    }
-    let tally = |h: &HashMap<String, Value>, tag: &str| h.get(tag).map(|v| v["feedback"].clone());
-    let t = Instant::now();
-    loop {
-        let h = hits(
-            s,
-            "?org=acme",
-            &bob,
-            "owner deal xqbobfact xqorgalpha xqmixedfact",
-        )
-        .await;
-        let counted = tally(&h, "xqbobfact")
-            == Some(json!({"positive": 0, "negative": 1, "very_negative": 0}))
-            && tally(&h, "xqorgalpha")
-                == Some(json!({"positive": 1, "negative": 1, "very_negative": 0}))
-            && tally(&h, "xqmixedfact")
-                == Some(json!({"positive": 0, "negative": 0, "very_negative": 1}));
-        if counted {
-            break;
-        }
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "tallies before the forget: {h:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     for t in [
         "xqcarolvoted",
@@ -3556,8 +3544,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         ["xqscriptbobkeeps"],
         "the team's scripts after forgetting carol"
     );
-    // The feedback she gave is gone (her flag on Bob's fact, the check's flag in her session), and so is Bob's vote
-    // on the fact her note backed; his vote on the org's fact stays and is all its tally counts.
+    // The fact her note backed is gone with it, and Bob's own and the org's stay. The feedback she gave is gone too
+    // (her flag on Bob's fact, the check's flag in her session), and so is Bob's vote on the fact her note backed;
+    // his vote on the org's fact stays. A fact's tally is served only on a search's graph rows, which these facts
+    // never are (a search answers with the notes they cite), so the votes are checked where they are kept.
     let t = Instant::now();
     loop {
         let h = hits(
@@ -3567,17 +3557,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             "owner deal xqbobfact xqorgalpha xqmixedfact",
         )
         .await;
-        let counted = h.contains_key("xqbobfact")
-            && tally(&h, "xqbobfact") == Some(Value::Null)
-            && tally(&h, "xqorgalpha")
-                == Some(json!({"positive": 1, "negative": 0, "very_negative": 0}))
+        let kept = h.contains_key("xqbobfact")
+            && h.contains_key("xqorgalpha")
             && !h.contains_key("xqmixedfact");
-        if counted {
+        if kept {
             break;
         }
         assert!(
             t.elapsed() < Duration::from_secs(20),
-            "tallies after the forget: {h:?}"
+            "facts after the forget: {h:?}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }

@@ -110,11 +110,15 @@ class Memory:
         return cast("str | None", out.get("episode_id"))
 
     def search(self, query: str, k: int = 10) -> list[dict[str, Any]]:
-        """Up to `k` matches for `query`, best first: facts, then the kept text no fact cites (with no model, that is
-        all of it). Each is a dict with `text`, `id` (what `get` and `forget` take), `score` and `type` ("fact" or
-        "passage"), and the server's own fields."""
-        res = self._call(lambda c: c.search(query, k, passages=True))
+        """Up to `k` matches for `query`, best first: the kept text that matches, then facts that no shown text
+        says (with no model, there are none). Each is a dict with `text`, `id` (what `get` and `forget` take),
+        `score` and `type` ("passage" or "fact"), and the server's own fields."""
+        res = self._call(lambda c: c.search(query, k))
         rows: list[dict[str, Any]] = []
+        for p in [*(res.get("named") or []), *(res.get("passages") or [])]:
+            rows.append(
+                {**p, "type": "passage", "text": p.get("text") or p.get("title") or "", "id": p.get("episode_id")}
+            )
         for h in res.get("hits") or []:
             hit = cast(dict[str, Any], h)
             value = hit.get("value")
@@ -127,10 +131,6 @@ class Memory:
                 iter(hit.get("source_episodes") or []), None
             )
             rows.append({**hit, "type": "fact", "text": text, "id": episode or hit.get("fact_id")})
-        for p in res.get("passages") or []:
-            rows.append(
-                {**p, "type": "passage", "text": p.get("text") or p.get("title") or "", "id": p.get("episode_id")}
-            )
         return rows[:k]
 
     def get(self, id: str) -> str | None:

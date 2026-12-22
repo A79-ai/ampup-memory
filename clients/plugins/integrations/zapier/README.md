@@ -8,7 +8,7 @@ it, against the hosted AmpUp Memory or a personal server.
 | Trigger: New Memory | `new_memory` | `POST /query` (`find: passages`, newest first) | one item a note, `{id, text, source, occurred_at}`; Zapier fires once for each new `id` |
 | Action: Remember | `remember` | `POST /remember` | `{episode_id, scope, readers}` |
 | Action: Get Advice | `get_advice` | `POST /advice` | `{situation, advice}`; a server with no model refuses with a message saying so |
-| Search: Search Memory | `search` | `POST /query` (`find: passages`) and `POST /search` | the matching notes first, then the facts a model extracted (less the weak matches), each `{id, kind, text, source, occurred_at}` |
+| Search: Search Memory | `search` | `POST /search` | the matching notes and other source text first (what the query names leading), then the facts linked to them (less the weak matches), each `{id, kind, text, source, occurred_at}` |
 
 New Memory polls the newest 50 notes remembered through the API, agents and Zaps (sources `mcp:…`), leaving out the
 records the memory keeps of ended sessions. With **All Sources** on, it also fires for what connectors and imports

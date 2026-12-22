@@ -57,21 +57,14 @@ export class LocalTransport implements Transport {
       case "browse":
         return this.send<T>("POST", "/browse", sel, body);
       case "search": {
-        // With options: one search for everything, answered as the route answers it
-        // (`{named, hits, passages, groups, counts, judged, cursor}`).
-        if (body.options) {
-          const r = await this.send<{ replies?: unknown[] }>("POST", "/search", sel, {
-            calls: [[body.query, 30, -1, null, body.cursor ?? null, body.options]],
-          });
-          const answer = r.replies?.[0] as { error?: string } | undefined;
-          if (answer?.error) throw new Error(answer.error);
-          return answer as T;
-        }
-        // The best 30 facts, current and past (memstore's `/search` takes a batch of calls).
-        const r = await this.send<{ replies?: unknown[][] }>("POST", "/search", sel, {
-          calls: [[body.query, 30, -1]],
+        // One search for everything, answered as the route answers it
+        // (`{named, hits, passages, groups, counts, judged, cursor}`; memstore's `/search` takes a batch of calls).
+        const r = await this.send<{ replies?: unknown[] }>("POST", "/search", sel, {
+          calls: [[body.query, 30, -1, null, body.cursor ?? null, body.options ?? null]],
         });
-        return { facts: r.replies?.[0] ?? [] } as T;
+        const answer = r.replies?.[0] as { error?: string } | undefined;
+        if (answer?.error) throw new Error(answer.error);
+        return answer as T;
       }
       case "me":
         return this.send<T>("GET", "/me", sel);

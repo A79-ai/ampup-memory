@@ -71,19 +71,15 @@ function read<T>(
 /** What `browse(req, sel)` last answered on this page, if it has. */
 export const keptBrowse = <T>(req: Record<string, unknown>, sel: Selection) =>
   kept.get(keyOf("browse", req, sel)) as T | undefined;
-/** What `search(query, sel)` last answered on this page, if it has. */
-export const keptSearch = <T>(query: string, sel: Selection) =>
-  kept.get(keyOf("search", { query }, sel)) as T | undefined;
 
 export const browse = <T>(req: Record<string, unknown>, sel: Selection) =>
   read<T>("browse", req, sel);
 export const me = <T>(sel: Selection) => call<T>(sel, "me");
-export const search = <T>(query: string, sel: Selection) => read<T>("search", { query }, sel);
 
 /**
- * One search for everything (memstore's `/search` with options): what the query names, the facts and the items
- * found by their source text, each with its kind, and the kinds in order with how many of each. `options` are the
- * route's own (`kinds`, `start_date`, `end_date`); `cursor` asks for the facts' next page.
+ * One search for everything (memstore's `/search`): what the query names, the facts and the items found by their
+ * source text, each with its kind, and the kinds in order with how many of each. `options` are the route's own
+ * (`kinds`, `start_date`, `end_date`), `{}` for none; `cursor` asks for the facts' next page.
  */
 export const searchAll = <T>(
   query: string,

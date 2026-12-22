@@ -21,9 +21,7 @@
 //! isn't ordered by the model, both come back as found. Grouped by kind ([`groups`]), the item kinds go in order of
 //! their best row and facts last.
 //!
-//! A search that asks for facts alone (`kinds` of `fact`, or `/search` with no options) has no hybrid list: fact
-//! search gathers its facts by keyword, meaning and the graph walk (`super::fact_search`), and the model rates them
-//! against a floor ([`rank`]).
+//! No search asks for facts alone: facts are no longer extracted by default, so a fact is only ever a graph row.
 //!
 //! Callers differ only in which kinds they ask for, how long the model may take (`jev_rank::Budget`), and how they
 //! write the rows.
@@ -38,10 +36,9 @@ use super::fact_search;
 use super::reads::Reads;
 use crate::{Principal, Store, search};
 
-/// The kinds of row a search returns, as `/search`'s `kinds` option and each row's `kind` name them.
-pub(super) const KINDS: [&str; 7] = [
-    "fact", "pr", "ticket", "thread", "session", "advice", "skill",
-];
+/// The kinds of row `/search`'s `kinds` option asks for, as each row's `kind` names them. A graph row's kind is
+/// `fact`, which no option asks for: asking for none of these kinds is what brings the graph rows.
+pub(super) const KINDS: [&str; 6] = ["pr", "ticket", "thread", "session", "advice", "skill"];
 
 /// An item: one episode the search found by its source text or by name, as one row of its kind.
 #[derive(Clone, Debug)]
@@ -240,102 +237,10 @@ pub(super) async fn rank_lists(
     rated_ok
 }
 
-/// Orders the facts of a search for facts alone, at its end: the first `found.rate` facts fact search gathered for
-/// the model, rated in one batch (`crate::jev_rank::scores`). They are then sorted by score, equal scores keeping
-/// the order found, and what the model rated below the relevance floor (`crate::jev_rank::min_score`) is left out, as
-/// are the facts past `found.rate`, which it wasn't asked about: rated, a search shows only what the model says
-/// answers the query, and may show nothing. Then the facts are cut to `depth` ([`fact_search::cut`]). Where the model
-/// can't rate them in time, or the scope isn't ordered by it, the graph ranking's order is kept, nothing left out. A
-/// fact that links what the query names (`named`) to another entity, either way ([`attached`]), is kept rated or
-/// not, after what the model kept: a search for a pull request still lists the ticket and the decision that name it,
-/// and one for a person who they're linked with. Whether the model rated the facts is returned.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn rank(
-    reads: &Reads,
-    query: &str,
-    named: &[String],
-    found: &mut fact_search::Found,
-    depth: usize,
-    explain: bool,
-    budget: crate::jev_rank::Budget,
-    searched: Duration,
-) -> bool {
-    let judged = found.judged;
-    let mut rated_ok = false;
-    if judged {
-        let rate = found.rate.min(found.hits.items.len());
-        let rated = crate::jev_rank::facts(&found.hits.items[..rate]);
-        if let Some(facts) = crate::jev_rank::scores(query, &rated, budget, searched).await {
-            rated_ok = true;
-            let floor = crate::jev_rank::min_score();
-            let mut order: Vec<usize> = (0..rate).collect();
-            // A stable sort: equal scores keep the graph ranking's order.
-            order.sort_by(|&a, &b| facts[b].total_cmp(&facts[a]));
-            // The entities the search found facts of: a named entity's fact whose value is one links to it.
-            let known: HashSet<String> = found
-                .hits
-                .items
-                .iter()
-                .map(|h| h.fact.entity.to_string())
-                .collect();
-            let attached = |f: &crate::Fact| attached(f, named, &known);
-            let mut taken: Vec<Option<search::Hit>> =
-                found.hits.items.drain(..rate).map(Some).collect();
-            // Kept: what the model says answers the query, then what is attached to what the query names.
-            let (mut kept, mut pointing, mut left_out) = (vec![], vec![], vec![]);
-            for i in order {
-                let Some(mut h) = taken[i].take() else {
-                    continue;
-                };
-                h.parts.judged = Some(facts[i] as f32);
-                match (facts[i] >= floor, attached(&h.fact)) {
-                    (true, _) => kept.push(h),
-                    (false, true) => pointing.push(h),
-                    (false, false) => left_out.push(h),
-                }
-            }
-            // The facts past those rated: below the first of every list the model was asked about, and never rated
-            // themselves. Shown only where the floor is off (0), as before it, or where they're attached to what the
-            // query names.
-            for h in std::mem::take(&mut found.hits.items) {
-                match floor <= 0.0 || attached(&h.fact) {
-                    true => pointing.push(h),
-                    false => left_out.push(h),
-                }
-            }
-            kept.append(&mut pointing);
-            // A kept fact's group (its entity's other facts from the same sources, as `/search` shows them) keeps
-            // only what is attached to what the query names: the rest the model didn't keep, or wasn't asked about.
-            if floor > 0.0 {
-                for h in &mut kept {
-                    h.group.retain(|f| attached(f));
-                }
-            }
-            found.hits.items = kept;
-            found.rate = found.rate.min(found.hits.items.len());
-            let dropped = left_out.len();
-            for h in left_out {
-                let i = found.hits.from.remove(&h.fact.fact_id).unwrap_or(0);
-                if explain {
-                    let cut = search::Cut::NotRelevant;
-                    found.missed.push((i, search::Miss { hit: h, cut }));
-                }
-            }
-            eprintln!(
-                "jev rank: kept {} facts at {floor:.2}, left out {dropped}",
-                found.hits.items.len(),
-            );
-        }
-        crate::phases::mark("jev ranked");
-    }
-    fact_search::cut(reads, found, depth, explain);
-    rated_ok
-}
-
 /// The kinds of a search's rows in the order their groups are shown: the items' kinds in order of their best row's
 /// score (as source text found them, where the model didn't rate them), then `fact` where the answer has facts
-/// (`facts`). Facts are last: a general search's are its graph rows, which come after its hybrid rows, and a search
-/// for facts alone has no other group. Kinds with no rows are left out.
+/// (`facts`). Facts are last: they are the graph rows, which come after the hybrid rows. Kinds with no rows are left
+/// out.
 pub(super) fn groups(facts: bool, items: &[Item], judged: bool) -> Vec<String> {
     let mut best: Vec<(String, f32, usize)> = vec![];
     for (i, item) in items.iter().enumerate() {
@@ -388,14 +293,9 @@ pub(super) fn kinds(v: &Value) -> std::result::Result<Vec<String>, String> {
         .collect()
 }
 
-/// Whether a search asking for `kinds` reads facts (none asked, or `fact` among them).
+/// Whether a search asking for `kinds` walks the graph for its facts: only one asking for every kind (none named).
 pub(super) fn wants_facts(kinds: &[String]) -> bool {
-    kinds.is_empty() || kinds.iter().any(|k| k == "fact")
-}
-
-/// Whether a search asking for `kinds` reads source text (none asked, or any kind but `fact`).
-pub(super) fn wants_items(kinds: &[String]) -> bool {
-    kinds.is_empty() || kinds.iter().any(|k| k != "fact")
+    kinds.is_empty()
 }
 
 /// Episodes a search's hybrid list holds at most, before the advice notes and skills searched apart ([`NOTES`]):
@@ -427,22 +327,6 @@ const GRAPH_ROWS: usize = 20;
 
 /// Things a query names that a search looks up at most: past it, the rest of the query is only searched.
 const NAMED_MAX: usize = 5;
-
-/// Whether `fact` links an entity the query names by its id (`named`, as [`by_name`] found them) to another: another
-/// entity's fact that points at it (a ticket that links a named pull request, a decision made in it, an account
-/// someone owns), or its own that points at another (who it's linked with). A link is the graph walk's: a
-/// `value_ref`, or a value that is an entity's id, as far as `known` (the entities the search found facts of) holds
-/// them. What is attached to the exact thing searched for is about it, so a search the model rated keeps it, whatever
-/// the model said. The named entity's other facts (its team, its title) aren't: a search for one thing about it shows
-/// that thing, not all it holds.
-fn attached(fact: &crate::Fact, named: &[String], known: &HashSet<String>) -> bool {
-    let value = fact.value.trim();
-    let is_named = |e: &str| named.iter().any(|n| n == e);
-    match is_named(&fact.entity) {
-        true => fact.value_ref.is_some() || (known.contains(value) && value != &*fact.entity),
-        false => is_named(value) || fact.value_ref.as_deref().is_some_and(is_named),
-    }
-}
 
 /// What a query names exactly ([`by_name`]): each as its own row, and the pull requests, tickets and other entities
 /// it names by id as the entities fact search's graph walk starts from (`search::naming`).
@@ -1039,7 +923,7 @@ pub(super) async fn source_text(
     kinds: &[String],
     episode_types: &[&str],
 ) -> anyhow::Result<Vec<Item>> {
-    if query.trim().is_empty() || !wants_items(kinds) {
+    if query.trim().is_empty() {
         return Ok(vec![]);
     }
     let query = about.map_or(query, |a| a.title.as_str());
