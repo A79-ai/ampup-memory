@@ -1489,7 +1489,7 @@ static OPENED: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Past the staleness window a read still gets the open index at once and a check for a newer one runs in
-/// the background, as for the facts index (see `search::open_cached`).
+/// the background, as for the facts index (see `search::open_cached`), for as long as `search::serves_held` allows.
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
     search::sweep_copies_later(store);
     let p_uri = uri(store, scope, "passages");
@@ -1499,7 +1499,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
         if age < store.max_staleness() {
             return Ok(o.clone());
         }
-        if age < store.hard_staleness() {
+        if age < search::serves_held(store) {
             if RECHECKING.lock().unwrap().insert(p_uri.clone()) {
                 let (store, scope, o) = (store.clone(), scope.clone(), o.clone());
                 tokio::spawn(async move {
@@ -1654,12 +1654,17 @@ async fn recheck(
                     // ms loaded.
                     if let Some(ds) = &ds {
                         let t0 = std::time::Instant::now();
-                        // The vector partitions only in a background re-check (`search::load_index`).
+                        // The vector partitions the open version doesn't have, only in a background re-check
+                        // (`search::load_index`).
                         tokio::join!(
                             search::warm_keyword_indexes(ds, &["passages_text"]),
                             async {
                                 if background {
-                                    search::warm_vectors(ds).await
+                                    search::warm_vectors(
+                                        ds,
+                                        cached.as_ref().and_then(|o| o.passages.as_ref()),
+                                    )
+                                    .await
                                 }
                             }
                         );

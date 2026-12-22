@@ -1286,9 +1286,15 @@ async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Resu
     Ok(o)
 }
 
-/// `vectors`: also load the parts' vector partitions ([`warm_vectors`]), only in a background re-check, while
-/// reads still use the index they have; a reader waiting for the open leaves them to its own search.
-async fn load_index(base: &str, scope: &Scope, vectors: bool) -> Result<OpenIndex> {
+/// `vectors`: also load the parts' vector partitions that `before` (the version reads use now) doesn't have
+/// ([`warm_vectors`]), only in a background re-check, while reads still use `before`; a reader waiting for the open
+/// leaves them to its own search.
+async fn load_index(
+    base: &str,
+    scope: &Scope,
+    vectors: bool,
+    before: Option<&OpenIndex>,
+) -> Result<OpenIndex> {
     // Read before the parts: a record that lands after them is seen as a change at the next check.
     let manifest_version = manifest_version(&base_uri(base, scope)).await?;
     let (open, closed, files) = tokio::try_join!(
@@ -1307,13 +1313,22 @@ async fn load_index(base: &str, scope: &Scope, vectors: bool) -> Result<OpenInde
         None => (None, None),
     };
     let t0 = std::time::Instant::now();
-    futures::future::join_all(open.iter().chain(&closed).map(|ds| async move {
-        tokio::join!(warm_keywords(ds), async {
-            if vectors {
-                warm_vectors(ds).await
-            }
-        })
-    }))
+    let parts = [
+        (&open, before.and_then(|b| b.open.as_ref())),
+        (&closed, before.and_then(|b| b.closed.as_ref())),
+    ];
+    futures::future::join_all(
+        parts
+            .into_iter()
+            .filter_map(|(ds, was)| Some((ds.as_ref()?, was)))
+            .map(|(ds, was)| async move {
+                tokio::join!(warm_keywords(ds), async {
+                    if vectors {
+                        warm_vectors(ds, was).await
+                    }
+                })
+            }),
+    )
     .await;
     if t0.elapsed() > std::time::Duration::from_secs(1) {
         eprintln!(
@@ -1345,30 +1360,123 @@ async fn warm_keywords(ds: &Dataset) {
     warm_keyword_indexes(ds, &names).await;
 }
 
-/// Load a part's vector index partitions into the index cache before reads use it, as [`warm_keywords`] does its
-/// postings (`AMPUP_MEMORY_INDEX_PREWARM=0` leaves them to the searches). An update or merge replaces a part's
-/// vector segments every few minutes on a busy memory, and the first searches after it read the new segment's
-/// partitions from object storage one probe at a time: a vector list took 2-7 s where the keyword list beside it took
-/// 40-90 ms (staging, Dec 2026). Here they are read in a few large reads while reads still use the index they have;
-/// partitions already held are skipped. Not when the index cache is full: what it would load would evict what
-/// searches hold. Best effort: what doesn't load is loaded by the searches that need it.
-pub(crate) async fn warm_vectors(ds: &Dataset) {
-    if index_knob("PREWARM", 1) == 0 || index_cache_full() {
+/// Load the vector index partitions of a part's new version into the index cache before reads use it, as
+/// [`warm_keywords`] does its postings (`AMPUP_MEMORY_INDEX_PREWARM=0` leaves them to the searches). An update or
+/// merge replaces a part's vector segments every few minutes on a busy memory, and the first searches after it read
+/// the new segment's partitions from object storage one probe at a time: a vector list took 2-7 s where the keyword
+/// list beside it took 40-90 ms (staging, Dec 2026). Here they are read in a few large reads while reads still use the
+/// version they have (`before`), which a re-check replaces only once this is done.
+///
+/// Only the segments `before` doesn't have ([`new_vector_segments`]: an update's delta, a merge of deltas), since
+/// those it has the searches loaded already. A full index cache doesn't stop them: it used to, and a server whose
+/// cache stays full (staging's 2 GiB) then had every delta loaded by a search, while the segments a delta replaces
+/// leave the cache as its version is published ([`drop_replaced`]) and make the room. New segments over more than a
+/// quarter of the part's rows (a rebuild, the night's merge) still wait for room ([`warm_new_vectors`]): loaded into a
+/// full cache they would evict what searches hold now. Best effort: what doesn't load is loaded by the searches that
+/// need it.
+pub(crate) async fn warm_vectors(ds: &Dataset, before: Option<&Dataset>) {
+    if index_knob("PREWARM", 1) == 0 {
         return;
     }
-    if !ds
-        .load_indices()
-        .await
-        .is_ok_and(|ix| ix.iter().any(|i| i.name == "vec"))
-    {
+    let Some(new) = new_vector_segments(ds, before).await else {
+        return;
+    };
+    if new.ids.is_empty() {
         return;
     }
-    if let Err(e) = ds.prewarm_index("vec").await {
+    if !warm_new_vectors(index_cache_full(), new.rows, new.of) {
         eprintln!(
+            "memstore: vector index of {}: {} new segments over {} of {} rows left to load on use: the index cache is full",
+            ds.uri(),
+            new.ids.len(),
+            new.rows,
+            new.of
+        );
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    match ds.prewarm_index_segments("vec", &new.ids).await {
+        Ok(()) => eprintln!(
+            "memstore: vector index of {}: {} new segments over {} of {} rows loaded in {} ms before searches use them",
+            ds.uri(),
+            new.ids.len(),
+            new.rows,
+            new.of,
+            t0.elapsed().as_millis()
+        ),
+        Err(e) => eprintln!(
             "memstore: vector index of {} left to load on use: {e}",
             ds.uri()
-        );
+        ),
     }
+}
+
+/// A part's vector index segments that the version searches used before it doesn't have ([`new_vector_segments`]).
+struct NewSegments {
+    ids: Vec<uuid::Uuid>,
+    /// The live rows they cover.
+    rows: u64,
+    /// The part's live rows.
+    of: u64,
+}
+
+/// The vector index segments of `ds` that `before` doesn't have (all of them without one), and the rows they cover;
+/// none without a vector index or when its segments can't be listed.
+async fn new_vector_segments(ds: &Dataset, before: Option<&Dataset>) -> Option<NewSegments> {
+    let indices = ds.load_indices().await.ok()?;
+    let had: HashSet<uuid::Uuid> = match before {
+        Some(b) => b
+            .load_indices()
+            .await
+            .map(|ix| {
+                ix.iter()
+                    .filter(|i| i.name == "vec")
+                    .map(|i| i.uuid)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => HashSet::new(),
+    };
+    let live = live_rows(ds);
+    let mut new = NewSegments {
+        ids: vec![],
+        rows: 0,
+        of: live.values().sum(),
+    };
+    for i in indices
+        .iter()
+        .filter(|i| i.name == "vec" && !had.contains(&i.uuid))
+    {
+        new.ids.push(i.uuid);
+        new.rows += i
+            .fragment_bitmap
+            .as_ref()
+            .map_or(0, |b| b.iter().filter_map(|f| live.get(&f)).sum::<u64>());
+    }
+    Some(new)
+}
+
+/// Whether a new version's vector segments over `rows` of its part's `of` live rows are loaded before reads use it
+/// ([`warm_vectors`]): while the index cache has room, and once it is full while they cover a quarter of the rows at
+/// most, as an update's delta does.
+fn warm_new_vectors(cache_full: bool, rows: u64, of: u64) -> bool {
+    !cache_full || rows.saturating_mul(4) <= of
+}
+
+/// Each fragment's live rows (its rows less those deleted), by its id.
+fn live_rows(ds: &Dataset) -> HashMap<u32, u64> {
+    ds.fragments()
+        .iter()
+        .map(|f| {
+            let gone = f
+                .deletion_file
+                .as_ref()
+                .and_then(|d| d.num_deleted_rows)
+                .unwrap_or(0);
+            let n = f.physical_rows.unwrap_or(0).saturating_sub(gone);
+            (f.id as u32, n as u64)
+        })
+        .collect()
 }
 
 /// [`warm_keywords`] for the keyword indexes `names` of `ds` (a passage index has one, `passages_text`).
@@ -1401,9 +1509,9 @@ pub(crate) async fn warm_keyword_indexes(ds: &Dataset, names: &[&str]) {
 /// The scope's current index, opened once per process. Past the store's staleness window the next read
 /// still gets it at once and starts a check for a newer one in the background (one at a time per index),
 /// as cached tables are refreshed: opening `files` is a few object-store round trips, which every read
-/// would otherwise wait for. A reader waits only for the first open, or once the copy is older than the
-/// hard staleness limit, and then for the check under way ([`recheck`] runs one at a time). This
-/// process's own updates drop the copy, so it reads them at once.
+/// would otherwise wait for. A reader waits only for the first open, or once the copy was last found current
+/// longer ago than [`serves_held`] allows, and then for the check under way ([`recheck`] runs one at a time).
+/// This process's own updates drop the copy, so it reads them at once.
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
     sweep_copies_later(store);
     let base = store.index_base();
@@ -1425,11 +1533,28 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
                 RECHECKING.lock().unwrap().remove(&base_uri(&base, &scope));
             });
         }
-        if age < store.hard_staleness() {
+        if age < serves_held(store) {
             return Ok(o.clone());
         }
     }
     recheck(base, scope, cached, false).await
+}
+
+/// How long since an index version a server holds was last found current a read may still use it without waiting
+/// for a look at the newest ([`open_cached`], `passages::open_cached`): the hard staleness limit, or
+/// `AMPUP_MEMORY_INDEX_SERVE_HELD_SECS` (600) if longer, which stays under half of how long a replaced version's
+/// files are kept (`AMPUP_MEMORY_INDEX_KEEP_VERSIONS_SECS`, [`drop_old_versions`]) so what it reads is still there.
+/// Until then the read gets the held version at once and a check runs in the background, which publishes a newer
+/// version only once its new vector segments are loaded ([`warm_vectors`]). A reader that waited instead, after a
+/// minute without searches, opened the new version itself and loaded its vector segments as it searched (0.5-7 s).
+/// Nothing written since is missed: episodes the held version doesn't cover are searched from the unindexed tail, as
+/// between any two updates, and who may read each episode is checked as it is read now.
+pub(crate) fn serves_held(store: &Store) -> std::time::Duration {
+    let keep = index_knob("KEEP_VERSIONS_SECS", 3_600);
+    let held = index_knob("SERVE_HELD_SECS", 600).min(keep / 2);
+    store
+        .hard_staleness()
+        .max(std::time::Duration::from_secs(held as u64))
 }
 
 /// Indexes whose re-check is under way (see [`open_cached`]).
@@ -1593,7 +1718,7 @@ async fn recheck(
             multi: o.multi.clone(),
         },
         (cached, _) => {
-            let fresh = load_index(base, scope, background).await?;
+            let fresh = load_index(base, scope, background, cached.as_deref()).await?;
             if let Some(o) = &cached {
                 forget_rebuilt_copies(&[(&o.open, &fresh.open), (&o.closed, &fresh.closed)]);
             }
@@ -2545,19 +2670,7 @@ async fn live_namespaces(store: &Store) -> Result<HashSet<String>> {
 /// each update's merge of "all but the first" rewrote the live one (2.2 GB of vectors and 0.2 GB of postings
 /// every 20 to 40 minutes, each copy loaded again by every server) while compaction took its files as loose.
 async fn settled_segments(ds: &Dataset) -> Result<HashMap<String, (usize, uuid::Uuid)>> {
-    let rows: HashMap<u32, u64> = ds
-        .fragments()
-        .iter()
-        .map(|f| {
-            let gone = f
-                .deletion_file
-                .as_ref()
-                .and_then(|d| d.num_deleted_rows)
-                .unwrap_or(0);
-            let n = f.physical_rows.unwrap_or(0).saturating_sub(gone);
-            (f.id as u32, n as u64)
-        })
-        .collect();
+    let rows = live_rows(ds);
     let mut place: HashMap<&str, usize> = HashMap::new();
     let mut best: HashMap<String, (usize, uuid::Uuid, u64)> = HashMap::new();
     let indices = ds.load_indices().await?;
@@ -2942,11 +3055,11 @@ pub(crate) async fn drop_duplicates(ds: &mut Dataset, key: &[&str]) -> Result<us
 /// behind, with the index files a compaction or merge replaced (a production facts index: 942 versions, 94
 /// GB of index files over 2 GB of rows). Every update and tidy that changes a part records its new version in the
 /// index manifest (in `dir`), and a server holding the index open opens the new versions once the manifest moves
-/// on: it looks each staleness window a read comes in, and no read uses handles older than the hard staleness limit
-/// (a minute) without looking ([`recheck`]). So every version a record of the last hour names, or the one before
-/// them did, is kept, with every version made since the oldest of them. A snapshot's versions are tagged
-/// (`tag_versions`) and kept whatever their age. A reader that still meets a dropped file opens the index again
-/// ([`reload_if_missing`]).
+/// on: it looks each staleness window a read comes in, and no read uses handles last found current longer ago than
+/// [`serves_held`] (ten minutes at most, under half of this) without looking ([`recheck`]). So every version a
+/// record of the last hour names, or the one before them did, is kept, with every version made since the oldest of
+/// them. A snapshot's versions are tagged (`tag_versions`) and kept whatever their age. A reader that still meets a
+/// dropped file opens the index again ([`reload_if_missing`]).
 pub(crate) async fn drop_old_versions(ds: &Dataset, dir: &str, part: &str) {
     let keep = chrono::Duration::seconds(index_knob("KEEP_VERSIONS_SECS", 3_600) as i64);
     let cutoff = (chrono::Utc::now() - keep).timestamp_micros();
