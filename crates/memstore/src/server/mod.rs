@@ -25070,7 +25070,9 @@ async fn forget_matching(store: &Store, scope: &Scope, who: &Principal, m: &str)
         ));
     }
     out.push_str(
-        "Forget a whole note by its episode_id only when the user wants all of it gone; confirm with them first.",
+        "Forget a whole note by its episode_id only when the user wants all of it gone; confirm with them first. Tell \
+         them of each by its id and what it is about in general words, never quoting it: this conversation may be \
+         recorded, and would keep a copy of what they forget.",
     );
     Ok(out)
 }

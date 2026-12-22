@@ -4470,7 +4470,8 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
     // She forgets the third: the profile holds the others and nothing of it.
     let said = tool(&carol, "forget_memory", json!({"episode_id": ids[2]})).await;
     assert!(said.starts_with("forgot episode"), "{said}");
-    // A session's transcript keeps none of a note's words: not as she typed them, nor in the call that wrote it.
+    // A session's transcript keeps none of a note's words: not as she typed them, nor in the call that wrote it,
+    // nor in a forget's.
     let (status, body) = post(
         &format!("{s}/transcripts?org=acme"),
         &carol,
@@ -4478,7 +4479,11 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
                 "text": "Claude Code session s-xpnote in launch: its transcript from entry 0.\n\n\
                          User:\n  /ampup-memory:remember xpfoldtwo preference\n\n\
                          Claude called mcp__memory__remember_memory (call 1):\n  {\"body\": \"xpfoldtwo preference\"}\n\n\
-                         Claude:\n  remembered"}),
+                         Claude:\n  remembered\n\n\
+                         User:\n  /ampup-memory:forget xpfoldtwo\n\n\
+                         Claude called mcp__memory__forget_memory (call 2):\n  {\"matching\": \"xpfoldtwo\"}\n\n\
+                         Claude called mcp__memory__forget_memory (call 3):\n  {\"episode_id\": \"e1\", \"sentence\": \"xpfoldtwo preference\"}\n\n\
+                         Claude:\n  listed it"}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -4494,7 +4499,9 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
         .expect("the transcript part");
     let kept = String::from_utf8(kept).unwrap();
     assert!(
-        kept.contains("remember_memory") && !kept.contains("xpfoldtwo"),
+        kept.contains("remember_memory")
+            && kept.contains("forget_memory")
+            && !kept.contains("xpfoldtwo"),
         "{kept}"
     );
     // Her agent's answer quotes it in her session's record: forgetting the note says such copies may remain, and
