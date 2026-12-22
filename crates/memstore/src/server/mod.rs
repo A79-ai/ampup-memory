@@ -4881,7 +4881,8 @@ fn episode_target(req: &Value) -> Result<(crate::AclTarget, &'static str, &str)>
 /// `x-memstore-team`; else the caller's own, or the operator's served scope). Every episode named is retracted
 /// for every reader and at every time, from their next read, with every fact citing it; facts other episodes
 /// wrote stay. A plain `source` or `episode_id` also holds for that record arriving again later (a late
-/// retry stays retracted); `except` retracts the source's other versions as they are now and keeps the ones
+/// retry, the same record, stays retracted); a `source` takes what was written under it until the delete, and a
+/// record written under it later is current; `except` retracts the source's other versions as they are now and keeps the ones
 /// named, so a record re-sent with a new body keeps its new version and every later one. A retraction is a
 /// delete, for good: what it names never comes back, also the versions a newer one had superseded (which
 /// `/ingest` would otherwise bring back when written again). Replaying a delete retracts nothing.
@@ -4897,11 +4898,11 @@ fn episode_target(req: &Value) -> Result<(crate::AclTarget, &'static str, &str)>
 /// or a source prefix that names at least a family and something in it (`<kind>:<more>`, never a bare `""` or
 /// `slack:`: [`narrow_prefix`]), so a connector removed from the org takes what it wrote. Never under a source
 /// the server owns ([`RESERVED_SOURCES`]), and never outside its source prefixes if it has them. Nor does it
-/// place a standing delete: a plain `source` no episode has yet retracts nothing and holds nothing back (an
-/// admin may still pre-block one), and a prefix, from anyone, takes only what exists now (a prefix with no
-/// episodes retracts 0). Answers `{"retracted": n, "episode_ids": [...]}`; an ingest key, which reads nothing,
+/// place a delete that takes nothing: a plain `source` no episode has yet retracts nothing. No delete holds a
+/// source back from what is written under it later, from anyone: a `source` takes what was written until then, and
+/// a prefix takes only what exists now (a prefix with no episodes retracts 0). Answers `{"retracted": n, "episode_ids": [...]}`; an ingest key, which reads nothing,
 /// gets only the count. Nobody deletes by a source many notes share ([`notes_source`]: the team's rules, a person's
-/// kept notes): such a delete would hide every note written there later too, so each goes by its `episode_id`.
+/// kept notes): such a delete takes every one of them at once, so each goes by its `episode_id`.
 async fn retract(
     state: &State,
     scope: &Scope,
@@ -4948,8 +4949,8 @@ async fn retract(
         && notes_source(s)
     {
         return Err(BadRequest(format!(
-            "{s:?} holds many notes under one source, and a delete by it would also hold every note written there \
-             later: delete each note by its episode_id"
+            "{s:?} holds many notes under one source, and a delete by it takes every one of them: delete each note \
+             by its episode_id"
         ))
         .into());
     }
@@ -5622,8 +5623,8 @@ fn forget_source_targets(req: &Value) -> Result<(Vec<crate::AclTarget>, String)>
                 }
                 if notes_source(s) {
                     return Err(Invalid(format!(
-                        "{s:?} holds many notes under one source, and a delete by it would also hold every note \
-                         written there later: forget each note by its id"
+                        "{s:?} holds many notes under one source, and a delete by it takes every one of them: \
+                         forget each note by its id"
                     ))
                     .into());
                 }
@@ -5640,7 +5641,7 @@ fn forget_source_targets(req: &Value) -> Result<(Vec<crate::AclTarget>, String)>
 
 /// Whether `source` is one many notes share: the team's rules ([`crate::note_facts::is_shared`]) or a person's kept
 /// notes ([`crate::keep::is_kept`]), each one sentence under the same source as every other of its kind. A delete by
-/// such a source holds for good for every episode written under it, later ones too, so each goes by its episode id.
+/// such a source takes every one of them, so each goes by its episode id.
 fn notes_source(source: &str) -> bool {
     crate::note_facts::is_shared(source)
         || crate::profile::author_of(source).is_some_and(|(_, rest)| crate::keep::is_kept(rest))
