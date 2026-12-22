@@ -58,6 +58,7 @@ mod reads;
 mod reports;
 pub(crate) use reports::standalone;
 mod routing;
+pub(crate) mod session_reads;
 mod signin;
 pub mod studio;
 mod tenants;
@@ -12016,9 +12017,10 @@ async fn handle(
                 false => Box::pin(crate::transcripts::open_read(&store, &scope, &who, &req)).await,
             };
             return Ok(match done {
-                Ok(Some(v)) => {
+                Ok(Some(read)) => {
                     crate::usage::METER.op(crate::usage::Op::Read, who.user());
-                    reply(StatusCode::OK, v)
+                    session_reads::audit_open_traces(&state, &store, &who, &scope, &read).await;
+                    reply(StatusCode::OK, read.value)
                 }
                 Ok(None) => reply(StatusCode::NOT_FOUND, json!({"error": "no such trace"})),
                 Err(e) => {
@@ -12076,6 +12078,19 @@ async fn handle(
         return Ok(
             match Box::pin(crate::browse::run(&store, &session, reader, &req)).await {
                 Ok(v) => {
+                    // Another person's session, read by one who reads all of the org's memory: whose it was.
+                    if who.reads_all() {
+                        let op = req["op"].as_str().unwrap_or_default();
+                        let ids = session_reads::shown(op, &v);
+                        let one = std::iter::once(&session);
+                        let theirs = session_reads::of_ids(&store, one, &who, &ids).await;
+                        let route = match op {
+                            "otel_trace" => audit::BROWSE_TRACE,
+                            _ => audit::BROWSE_EPISODE,
+                        };
+                        session_reads::audit_theirs(&state, &who, &via, &scope, route, &theirs)
+                            .await;
+                    }
                     crate::usage::METER.op(crate::usage::Op::Read, who.user());
                     reply(StatusCode::OK, v)
                 }
@@ -14961,7 +14976,16 @@ async fn directory_change(
         let offset = req["offset"].as_u64().unwrap_or(0) as usize;
         let limit = req["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
         eprintln!("advice_traces: {} read {scope}'s from {offset}", who.user());
-        let mut v = crate::advice_traces::export(&store, &scope, offset, limit).await?;
+        let (mut v, whose) = crate::advice_traces::export(&store, &scope, offset, limit).await?;
+        for (author, ids) in whose {
+            let read = crate::transcripts::Read {
+                value: Value::Null,
+                episodes: ids,
+                author: Some(author),
+            };
+            let route = audit::ADVICE_TRACES;
+            audit_transcripts(state, &dir, who, via, org, &scope, route, &read);
+        }
         v["org"] = json!(org);
         v["scope"] = json!(scope.to_string());
         return Ok(v);
@@ -15160,6 +15184,7 @@ async fn directory_change(
                 "conversation: {} read their own {id} in {scope}",
                 who.user()
             );
+            session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
             if req["full"] == true {
                 let from = req["from"].as_u64().unwrap_or(0);
                 full_transcript(
@@ -15233,6 +15258,7 @@ async fn directory_change(
                 return Err(Refused(format!("no entry {id:?} in {scope}'s answer log")).into());
             };
             eprintln!("conversation: {} read {id} in {scope}", who.user());
+            session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
             if req["full"] == true {
                 let from = req["from"].as_u64().unwrap_or(0);
                 let dir = Directory::load(&store).await?;
@@ -16536,6 +16562,12 @@ async fn directory_change(
         if req["op"] == "export_org" {
             let org = org.ok_or_else(|| Invalid("which org?".into()))?;
             let files = crate::offboard::export_org(&store, &actor, Some(who), org).await?;
+            let dir = crate::people::directory::Directory::load(&store).await;
+            if let Err(e) = &dir {
+                eprintln!("audit: an export of {org} is in the operator's view alone: {e:#}");
+            }
+            let under = dir.as_ref().ok().and_then(|d| reader_org(d, who, via, org));
+            session_reads::exported(&state.audit, under, who.user(), org, &files);
             let files: serde_json::Map<String, Value> = files
                 .into_iter()
                 .map(|(p, rows)| (p, json!(rows)))
@@ -17610,6 +17642,12 @@ async fn audit_read(
     route: &'static str,
     reads: &Reads,
 ) {
+    // Other people's sessions have rows of their own; where nothing else was read, those say it all.
+    if let Some(w) = who
+        && session_reads::audit_others(state, w, via, route, reads).await
+    {
+        return;
+    }
     // The org it is recorded under, from the directory the request was signed in by ([`Store::directory_behind`]),
     // so a read never waits on a directory read for its audit.
     let store = state.store.read().unwrap().clone();
@@ -17650,6 +17688,20 @@ async fn audit_read(
         items,
         &episodes,
     );
+}
+
+/// The org (and which incarnation) a read of `org`'s sessions is recorded under: `org` where the reader belongs to
+/// it, else (the operator) none.
+fn reader_org<'a>(
+    dir: &crate::people::directory::Directory,
+    who: &Principal,
+    via: &SignIn,
+    org: &'a str,
+) -> audit::OrgOf<'a> {
+    dir.orgs
+        .get(org)
+        .filter(|_| !operator_reads(via) && dir.access(who.user(), via).contains_key(org))
+        .map(|o| (org, o.created_at))
 }
 
 /// `conversation` with `full`: beside logged session `id`'s own record, the whole transcript of the conversation it
@@ -17712,9 +17764,9 @@ async fn full_transcript(
     Ok(())
 }
 
-/// Audit a read of `org`'s members' session transcripts (`/admin` `transcripts`, `transcript`, or `conversation` with
-/// `full`) under `route` ([`audit::TRANSCRIPT_READS`]): who read whose, which parts. Always a row: in the org's audit
-/// where the reader belongs to it, else (the operator) in the operator's view.
+/// Audit a read of `org`'s members' session transcripts (`/admin` `transcripts`, `transcript`, `conversation` or
+/// `advice_traces`) under `route` ([`audit::TRANSCRIPT_READS`]): who read whose, which parts. Always a row: in the
+/// org's audit where the reader belongs to it, else (the operator) in the operator's view.
 #[allow(clippy::too_many_arguments)]
 fn audit_transcripts(
     state: &State,
@@ -17726,13 +17778,8 @@ fn audit_transcripts(
     route: &'static str,
     read: &crate::transcripts::Read,
 ) {
-    let theirs = dir
-        .orgs
-        .get(org)
-        .filter(|_| !operator_reads(via) && dir.access(who.user(), via).contains_key(org))
-        .map(|o| (org, o.created_at));
     state.audit.transcript_read(
-        theirs,
+        reader_org(dir, who, via, org),
         who.user(),
         read.author.as_deref(),
         &scope.to_string(),
@@ -17841,7 +17888,10 @@ async fn search_rows(
                 v => v.clone(),
             };
             match query::run_json(&store, session, who, &ir).await {
-                Ok(v) => v,
+                Ok(v) => {
+                    reads.read_query(who, &v);
+                    v
+                }
                 // A mistake in the query goes back to the caller; anything else is logged.
                 Err(e) => match e.downcast_ref::<query::QueryError>() {
                     Some(q) if one => return Err(BadRequest(q.0.clone()).into()),
@@ -17859,12 +17909,15 @@ async fn search_rows(
                 json!(session.documents(who, key, at))
             } else {
                 match session.document(&store, who, key, at).await? {
-                    Some((id, t, body)) => json!({
-                        "document": key,
-                        "episode_id": id,
-                        "occurred_at": t,
-                        "text": excerpt(&String::from_utf8_lossy(&body), None, max),
-                    }),
+                    Some((id, t, body)) => {
+                        reads.read_document(&id);
+                        json!({
+                            "document": key,
+                            "episode_id": id,
+                            "occurred_at": t,
+                            "text": excerpt(&String::from_utf8_lossy(&body), None, max),
+                        })
+                    }
                     None => Value::Null,
                 }
             }
@@ -19723,7 +19776,7 @@ async fn mcp(
                         }),
                     }
                 }
-                "query_memory" => run_query(session, &store, who, &args["query"]).await,
+                "query_memory" => run_query(reads, &store, who, &args["query"]).await,
                 "working_now" => working_now(state, &store, scope, who, via).await,
                 // For the memory browser page (an artifact calls them by name): never in DEFAULT_TOOLS, and
                 // `tools/list` doesn't offer them, so an agent in a run isn't handed a way to page the whole
@@ -19745,7 +19798,7 @@ async fn mcp(
                     if let Some(t) = args["as_of"].as_str() {
                         ir["time"] = json!({"as_of": t});
                     }
-                    run_query(session, &store, who, &ir).await
+                    run_query(reads, &store, who, &ir).await
                 }
                 // A held key's writes wait in the held queue for the person's approval (`held`).
                 "remember_memory" if let Some(app) = held => {
@@ -20192,14 +20245,12 @@ async fn mcp(
 }
 
 /// A query's answer as pretty JSON; a mistake in the query is shown to the caller.
-async fn run_query(
-    session: &Session,
-    store: &Store,
-    who: &Principal,
-    ir: &Value,
-) -> Result<String> {
-    match query::run_json(store, session, who, ir).await {
-        Ok(v) => Ok(serde_json::to_string_pretty(&v).unwrap_or_default()),
+async fn run_query(reads: &Reads, store: &Store, who: &Principal, ir: &Value) -> Result<String> {
+    match query::run_json(store, reads, who, ir).await {
+        Ok(v) => {
+            reads.read_query(who, &v);
+            Ok(serde_json::to_string_pretty(&v).unwrap_or_default())
+        }
         Err(e) => match e.downcast_ref::<query::QueryError>() {
             Some(q) => Err(ToolError(q.0.clone()).into()),
             None => Err(e),
@@ -24478,6 +24529,7 @@ async fn document_text(
         });
     }
     if let Some((id, t, body)) = session.document(store, who, key, at).await? {
+        reads.read_document(&id);
         let day = chrono::DateTime::from_timestamp_micros(t)
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_default();
