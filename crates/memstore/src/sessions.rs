@@ -1619,6 +1619,45 @@ fn held_transcripts(server: usize, ns: &str) -> std::collections::HashSet<String
         .collect()
 }
 
+/// Commits what this server holds of sessions in `scope` that `target` names, before a delete of it: a delete by source
+/// takes what was written under it until then, and one of these committed after it would be read again. Those alone,
+/// beside any flush under way ([`commit_together`] writes none of them after this), so the delete neither waits for
+/// another org's nor fails with it. Refused where one of these can't be written now, so nothing is said to be
+/// deleted that comes back.
+pub(crate) async fn commit_named(
+    store: &Store,
+    scope: &Scope,
+    target: &crate::AclTarget,
+) -> Result<()> {
+    let (server, ns, target) = (store.server_id(), scope.namespace(), target.clone());
+    let named = move |(s, n, id): &Key, t: &HeldTranscript| {
+        *s == server && *n == ns && target.matches(id, &t.ep.source)
+    };
+    let held = || {
+        let held = TRANSCRIPTS.lock().unwrap();
+        held.by_id.iter().filter(|(k, t)| named(k, t)).count()
+    };
+    if held() == 0 {
+        return Ok(());
+    }
+    // In a task of its own, as [`landed`] runs one: a caller that gives up keeps no turn from its commit.
+    let only = named.clone();
+    let failed = crate::log_org::spawn(async move {
+        let mut failed = None;
+        flush_transcripts(&mut Catalogs::new(), &mut failed, &only).await;
+        failed
+    })
+    .await?;
+    match (held(), failed) {
+        (0, _) => Ok(()),
+        (n, e) => Err(e
+            .unwrap_or_else(|| anyhow::anyhow!("still held"))
+            .context(format!(
+                "{n} records of what this names couldn't be written yet: nothing deleted, try again"
+            ))),
+    }
+}
+
 /// Session `id`'s conversation so far as held for the next flush ([`keep_conversation`]), by the document key each
 /// is a version of ([`conversation_key`], or a hook's part of it, [`part_key`]), the newest held of each key. Held
 /// conversations are kept to their session's ACL by its asker, so `who` reads those its asker wrote (None: all, as an
@@ -2188,7 +2227,7 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     let mut catalogs = Catalogs::new();
     let mut failed = None;
     let transcripts = match only {
-        None => flush_transcripts(&mut catalogs, &mut failed).await,
+        None => flush_transcripts(&mut catalogs, &mut failed, &|_, _| true).await,
         Some(_) => 0,
     };
     // The rows, then the transcripts still held: a row read here whose session's end held its transcript was held
@@ -2316,14 +2355,19 @@ fn refused_for_good(e: &anyhow::Error) -> bool {
 /// rows are. One whose asker left their org since is dropped, never written, as their rows are ([`still_theirs`]).
 /// One refused for good ([`refused_for_good`]) is dropped too, and its session's row no longer names it: the session
 /// is kept without its transcript, rather than held for ever. Any other failure keeps it for the next flush, its
-/// error in `failed`. How many were written.
-async fn flush_transcripts(catalogs: &mut Catalogs, failed: &mut Option<anyhow::Error>) -> usize {
+/// error in `failed`. Those `only` takes alone. How many were written.
+async fn flush_transcripts(
+    catalogs: &mut Catalogs,
+    failed: &mut Option<anyhow::Error>,
+    only: &(dyn Fn(&Key, &HeldTranscript) -> bool + Sync),
+) -> usize {
     use futures::StreamExt as _;
     let held: Vec<(Key, HeldTranscript)> = TRANSCRIPTS
         .lock()
         .unwrap()
         .by_id
         .iter()
+        .filter(|(k, t)| only(k, t))
         .map(|(k, t)| (k.clone(), t.clone()))
         .collect();
     if held.is_empty() {
@@ -2393,47 +2437,10 @@ async fn flush_transcripts(catalogs: &mut Catalogs, failed: &mut Option<anyhow::
     written
 }
 
-/// Commits `group`, held transcripts of one catalog, scope and asker, in one commit, but those main holds already
-/// but for their time ([`Store::held_but_time`], as [`commit_unless_held`] checks one), each under its
-/// [`one_write`] turn. When that commit fails, each is committed on its own ([`commit_unless_held`]), so one the
-/// store refuses doesn't hold up the rest. Each with how it went.
+/// Commits `group`, held transcripts of one catalog, scope and asker, in one commit ([`commit_together`]). When that
+/// fails, each is committed on its own, so one the store refuses doesn't hold up the rest. Each with how it went.
 async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscript, Result<()>)> {
-    let Some((_, first)) = group.first() else {
-        return vec![];
-    };
-    let (store, scope, asker) = (
-        first.store.clone(),
-        first.scope.clone(),
-        first.asker.clone(),
-    );
-    let together = async {
-        let mut ids: Vec<&str> = group.iter().map(|(k, _)| k.2.as_str()).collect();
-        ids.sort();
-        let mut turns = vec![];
-        for id in ids {
-            turns.push(one_write(&scope, id).await);
-        }
-        let all: Vec<Episode> = group.iter().map(|(_, t)| (*t.ep).clone()).collect();
-        let held = store.held_but_time(&scope, &all).await?;
-        let taken = taken(&store, &scope, &all).await?;
-        let rest: Vec<Episode> = all
-            .into_iter()
-            .filter(|e| !held.contains(&e.episode_id) && !taken.contains(&e.episode_id))
-            .collect();
-        if !held.is_empty() {
-            eprintln!(
-                "sessions {scope}: {} held transcripts on main already, not written again",
-                held.len()
-            );
-        }
-        if !rest.is_empty() {
-            store.commit_record(&scope, &asker, &rest).await?;
-            note_landed(&store, &scope, &rest);
-        }
-        drop(turns);
-        anyhow::Ok(())
-    };
-    match together.await {
+    match commit_together(&group).await {
         Ok(()) => group.into_iter().map(|(k, t)| (k, t, Ok(()))).collect(),
         Err(e) if group.len() == 1 => {
             let (k, t) = group.into_iter().next().expect("one");
@@ -2441,17 +2448,59 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
         }
         Err(e) => {
             eprintln!(
-                "sessions {scope}: {} held transcripts not written together, each on its own now: {e:#}",
+                "sessions {}: {} held transcripts not written together, each on its own now: {e:#}",
+                group[0].1.scope,
                 group.len()
             );
             let mut done = vec![];
-            for (k, t) in group {
-                let r = commit_unless_held(&t.store, &t.scope, &t.asker, &t.ep).await;
-                done.push((k, t, r));
+            for one in group {
+                let r = commit_together(std::slice::from_ref(&one)).await;
+                done.push((one.0, one.1, r));
             }
             done
         }
     }
+}
+
+/// Commits `group` in one commit, each under its [`one_write`] turn, but those main holds already but for their time
+/// ([`Store::held_but_time`], as [`commit_unless_held`] checks one) and those no longer held once their turn comes:
+/// a delete naming one wrote it first ([`commit_named`]) and may have deleted it since, so it isn't written again.
+async fn commit_together(group: &[(Key, HeldTranscript)]) -> Result<()> {
+    let Some((_, first)) = group.first() else {
+        return Ok(());
+    };
+    let (store, scope) = (&first.store, &first.scope);
+    let mut ids: Vec<&str> = group.iter().map(|(k, _)| k.2.as_str()).collect();
+    ids.sort();
+    let mut turns = vec![];
+    for id in ids {
+        turns.push(one_write(scope, id).await);
+    }
+    let all: Vec<Episode> = {
+        let held = TRANSCRIPTS.lock().unwrap();
+        let still = group.iter().filter(|(k, _)| held.by_id.contains_key(k));
+        still.map(|(_, t)| (*t.ep).clone()).collect()
+    };
+    if all.is_empty() {
+        return Ok(());
+    }
+    let held = store.held_but_time(scope, &all).await?;
+    let taken = taken(store, scope, &all).await?;
+    let rest: Vec<Episode> = all
+        .into_iter()
+        .filter(|e| !held.contains(&e.episode_id) && !taken.contains(&e.episode_id))
+        .collect();
+    if !held.is_empty() {
+        eprintln!(
+            "sessions {scope}: {} held transcripts on main already, not written again",
+            held.len()
+        );
+    }
+    if !rest.is_empty() {
+        store.commit_record(scope, &first.asker, &rest).await?;
+        note_landed(store, scope, &rest);
+    }
+    Ok(())
 }
 
 /// The episodes session row `l` names that a flush may hold back ([`TRANSCRIPTS`]): those its entry cites (its end's

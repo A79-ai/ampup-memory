@@ -795,7 +795,8 @@ pub enum AclTarget {
 }
 
 impl AclTarget {
-    fn matches(&self, episode_id: &str, source: &str) -> bool {
+    /// Whether it names the episode `episode_id`, from `source`.
+    pub fn matches(&self, episode_id: &str, source: &str) -> bool {
         match self {
             AclTarget::Episode(id) => id == episode_id,
             AclTarget::Source(s) => s == source,

@@ -1689,6 +1689,84 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         !read.contains("xqcarolpartgone"),
         "a part of her conversation she forgot is read again: {read}"
     );
+    // An admin deletes what another session of hers said, and its transcript, by source: neither what was committed
+    // nor what was still held comes back when a hook sends it again, however it cuts it, and what is new is kept.
+    let started = ask(
+        "/mcp",
+        "start_session",
+        json!({"context": "the next launch"}),
+    )
+    .await;
+    let started: Value = serde_json::from_str(&started).unwrap();
+    let other = started["session_id"].as_str().unwrap().to_string();
+    let send = |from: u64, to: u64, said: &str| {
+        let event = json!({"session_id": other, "question": "-", "event": {"kind": "stop"}, "keep": false,
+                           "conversation_from": from, "conversation_to": to, "conversation_so_far": said});
+        ask("/mcp/hook", "get_advice", event)
+    };
+    let sent = |from: u64, to: u64, said: &str| {
+        let body = json!({"harness": "claude-code", "repo": "launch", "session_id": "s-xqdeleted",
+                          "from": from, "to": to, "text": format!("Its transcript.\n\n{said}")});
+        let (who, url) = (carol.clone(), format!("{s}/transcripts?org=acme"));
+        async move { post(&url, &who, &body).await.1 }
+    };
+    let delete = |rest: String| {
+        let body = json!({"source": format!("mcp:remember_memory:carol@acme.com:memstore:{rest}")});
+        let (who, url) = (alice.clone(), format!("{s}/retract?org=acme"));
+        async move {
+            let (status, said) = post(&url, &who, &body).await;
+            assert_eq!(status, 200, "{said}");
+            serde_json::from_str::<Value>(&said).unwrap()["retracted"].clone()
+        }
+    };
+    let one = "User: xqcarolsrcone";
+    let two = "User: xqcarolsrctwo";
+    let three = "User: xqcarolsrcthree";
+    send(0, 2, one).await;
+    memstore::sessions::flush().await.unwrap();
+    send(2, 4, two).await;
+    let gone = delete(format!("session:{other}:conversation")).await;
+    assert_eq!(gone, json!(2), "what was held isn't deleted");
+    send(2, 4, two).await;
+    send(0, 6, &format!("{one}\n{two}\n{three}")).await;
+    memstore::sessions::flush().await.unwrap();
+    let body = sent(0, 4, "User: xqcarolsrcran").await;
+    assert!(body.contains(r#""kept":true"#), "{body}");
+    let gone = delete("transcript:claude-code:launch:s-xqdeleted".into()).await;
+    assert_eq!(gone, json!(1));
+    for (from, to) in [(0, 4), (0, 9), (2, 9)] {
+        let body = sent(from, to, "User: xqcarolsrcran\n\nUser: more").await;
+        assert!(
+            body.contains(r#""forgotten":true"#),
+            "{from} to {to}: {body}"
+        );
+    }
+    let body = sent(4, 9, "User: xqcarolsrcnext").await;
+    assert!(body.contains(r#""kept":true"#), "{body}");
+    let fresh = Store::new(catalog.clone());
+    let main = fresh.pin(&acme, memstore::MAIN).await.unwrap();
+    let mut said = String::new();
+    for prefix in [
+        format!("sessions/{other}/conversation/"),
+        "transcripts/claude-code/s-xqdeleted/".to_string(),
+    ] {
+        for (_, ids) in main.vis().document_versions(&prefix) {
+            for id in ids.into_iter().filter(|id| !main.vis().is_gone(id)) {
+                let body = fresh.episode_bodies(&acme, vec![id.into()]).await.unwrap();
+                said += &String::from_utf8_lossy(&body[id]);
+            }
+        }
+    }
+    assert!(
+        said.contains("xqcarolsrcthree") && said.contains("xqcarolsrcnext"),
+        "{said}"
+    );
+    assert!(
+        ["xqcarolsrcone", "xqcarolsrctwo", "xqcarolsrcran"]
+            .iter()
+            .all(|t| !said.contains(t)),
+        "what was deleted by its source is current again: {said}"
+    );
     // A later step's conversation is still held as she is forgotten: the flush after the forget drops it, never
     // writing it.
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -3240,8 +3318,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // Her eight notes with the records of what she was served before the last four, both parts of her advice trace,
     // her session transcript's three versions of two parts (the two she forgot too), the part she wrote and forgot
     // of the session whose spans name Bob too, her session's conversation so far, and the two parts of it her hook's
-    // Stops sent (0 to 2, which she forgot, and 2 to 4).
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 21, "{body}");
+    // Stops sent (0 to 2, which she forgot, and 2 to 4). Of what was deleted by its source: three parts of another
+    // session's conversation (0 to 2 and 2 to 4, deleted, and 4 to 6, sent after) and two of its transcript (0 to 4,
+    // deleted, and 4 to 9, sent after).
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 26, "{body}");
     // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), a1's lens fact drawn
     // from her note, and her eight notes' own (each note is a fact citing it alone). The sentences she forgot go with
     // them: the fact's, and the one she forgot before any fact was drawn from it.
@@ -3399,6 +3479,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqcarolheldconvo",
         "xqcarolpartgone",
         "xqcarolpartafter",
+        "xqcarolsrcone",
+        "xqcarolsrctwo",
+        "xqcarolsrcthree",
+        "xqcarolsrcran",
+        "xqcarolsrcnext",
         "xqcarollonger",
         "xqscriptmixed",
         "xqscriptcarols",

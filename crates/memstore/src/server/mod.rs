@@ -5032,6 +5032,7 @@ async fn retract(
             _ => {}
         }
     }
+    crate::sessions::commit_named(&store, scope, &target).await?;
     let ids = match hold {
         true => store.retract_episodes(scope, actor, &target).await?,
         false => store.retract_released(scope, actor, &name).await?,
