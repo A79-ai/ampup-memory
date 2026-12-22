@@ -22658,8 +22658,9 @@ async fn get_advice_tool(
 ) -> Result<String> {
     // A hook's call answers within its wait, whatever its step still waits on (a model, a read): see `advise_tool`.
     // Not the event before a final answer, whose router has its own longer wait (`sessions::final_route_wait`).
-    // Nor a stop that sends a part of its conversation: it answers once the part is kept, saying how far
-    // (`kept_to`), so the hook sends the next from there; answered before, the hook would send it again.
+    // Nor a stop that sends a part of its conversation: it answers once the part is held, saying how far the
+    // conversation is committed (`kept_to`), so the hook sends the next from there; answered before, the hook would
+    // send all of it again.
     let until = (hook && !before_final_answer(args) && crate::sessions::Part::of(args).is_none())
         .then(|| Instant::now() + hook_advice_wait());
     crate::advice_lookups::traced(
@@ -23719,7 +23720,7 @@ async fn get_advice_step(
 
 /// An event in session `id`'s run (`crate::sessions::fire`): the op the note it was served says, if any. A hook's
 /// `part` of the conversation (what its transcript gained between two entries) is kept as one, and a stop says how
-/// far it was kept.
+/// far the conversation is committed.
 #[allow(clippy::too_many_arguments)]
 async fn session_fire(
     session: &Session,
@@ -23778,7 +23779,7 @@ async fn session_fire(
         }
         return Ok(answered);
     }
-    // A stop that sends a part answers once it is kept ([`get_advice_tool`]).
+    // A stop that sends a part answers once it is held ([`get_advice_tool`]).
     if event.kind == "stop" && part.is_none() {
         stop_checked();
     }
@@ -23787,7 +23788,7 @@ async fn session_fire(
     let mut kept_to = None;
     if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
         let signed = provenance(who, "");
-        Box::pin(crate::sessions::keep(
+        kept_to = Box::pin(crate::sessions::keep(
             store,
             session.scope(),
             who,
@@ -23799,7 +23800,6 @@ async fn session_fire(
             usage,
         ))
         .await?;
-        kept_to = part.map(|p| p.to);
         l = Box::pin(crate::sessions::find(store, session.scope(), who, id)).await?;
         // The person's messages in it: the preferences in them are kept ([`crate::keep`]).
         if keep {
@@ -25300,7 +25300,7 @@ async fn forget(
     let asked = episode_id;
     // Whether it is a note (not a record AmpUp Memory keeps of a session): records of their sessions may quote it.
     let note = std::sync::Mutex::new(false);
-    let (parts, records, (copies, mixed), episode_id) = {
+    let (parts, records, (copies, mixed), overlapping, episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
         let session = store.pin(scope, MAIN).await?;
@@ -25333,15 +25333,18 @@ async fn forget(
             crate::transcripts::other_versions(session.vis(), &episode_id),
             crate::echo::versions(session.vis(), &episode_id),
             (copies, mixed),
+            // A session's conversation is kept in parts too, some holding the same words.
+            crate::sessions::overlapping(session.vis(), &episode_id),
             episode_id,
         )
     };
     let episode_id = episode_id.as_str();
     crate::phases::mark("forget: versions");
-    let (part, record, copy) = (
+    let (part, record, copy, conversation) = (
         |s: &str| crate::transcripts::is_theirs(s, me),
         |s: &str| crate::echo::is_theirs(s, me),
         |s: &str| crate::otel::is_session_copy(s),
+        |s: &str| crate::sessions::is_theirs(s, me),
     );
     let also: Vec<(String, &crate::IsAuthor<'_>)> = parts
         .iter()
@@ -25355,6 +25358,11 @@ async fn forget(
             copies
                 .iter()
                 .map(|v| (v.clone(), &copy as &crate::IsAuthor<'_>)),
+        )
+        .chain(
+            overlapping
+                .iter()
+                .map(|v| (v.clone(), &conversation as &crate::IsAuthor<'_>)),
         )
         .collect();
     let mine = |source: &str| remembered_by(source) == Some(me);
@@ -25372,15 +25380,19 @@ async fn forget(
         // And what it gave their profile: no version of it keeps what the note said.
         crate::profile::forgotten(store, scope, me, state.fixed(), episode_id).await?;
         crate::phases::mark("forget: profile");
-        let traces = forgot[parts.len() + records.len()..]
-            .iter()
-            .filter(|f| **f)
-            .count();
+        let (traces, shared) = forgot[parts.len() + records.len()..].split_at(copies.len());
+        let [traces, shared] = [traces, shared].map(|f| f.iter().filter(|f| **f).count());
         let mut said = format!("forgot episode {episode_id}");
         if more > 0 {
             said += &format!(
                 ", and {more} other version{} of the same transcript part",
                 if more == 1 { "" } else { "s" }
+            );
+        }
+        if shared > 0 {
+            said += &format!(
+                ", and {shared} other part{} of the same conversation holding some of it",
+                if shared == 1 { "" } else { "s" }
             );
         }
         if traces > 0 {

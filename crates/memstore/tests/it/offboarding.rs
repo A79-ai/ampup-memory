@@ -1597,6 +1597,98 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         !in_files("xqcarolconvo").is_empty(),
         "her conversation so far wasn't kept: {raw}"
     );
+    // The hook's Stops send it in parts, each from where the last answer said main has it. She forgets one: sent
+    // again with more after it, only what is after it is kept, and cut so that it can't be told apart, none is.
+    let ask = |path: &str, name: &str, args: Value| {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args}});
+        let (who, url) = (carol.clone(), format!("{s}{path}?org=acme"));
+        async move {
+            let (status, raw) = post(&url, &who, &call).await;
+            assert_eq!(status, 200, "{raw}");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            let text = &v["result"]["content"][0]["text"];
+            text.as_str().unwrap_or_default().to_string()
+        }
+    };
+    let stop = |to: u64, said: &str| {
+        let sent = ask(
+            "/mcp/hook",
+            "get_advice",
+            json!({"session_id": sid, "question": "-", "event": {"kind": "stop"}, "keep": false,
+                   "conversation_from": 0, "conversation_to": to, "conversation_so_far": said}),
+        );
+        async move {
+            let said = sent.await;
+            let v: Value = serde_json::from_str(&said).unwrap_or_else(|e| panic!("{e}: {said}"));
+            memstore::sessions::flush().await.unwrap();
+            v["kept_to"].as_u64()
+        }
+    };
+    // What she reads of a part once her reads show it: they may be a moment behind a commit.
+    let kept_part = |from: u64, to: u64, has: &'static str| {
+        let ask = &ask;
+        let doc = json!({"document": format!("sessions/{sid}/conversation/{from:010}-{to:010}")});
+        async move {
+            let mut read = String::new();
+            for _ in 0..100 {
+                read = ask("/mcp", "get_episode", doc.clone()).await;
+                if read.contains(has) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(read.contains(has), "{from} to {to}: {read}");
+            read
+        }
+    };
+    // Every part committed, those taken away too (read with a fresh store, no cache).
+    let committed = || async {
+        let main = Store::new(catalog.clone())
+            .pin(&acme, memstore::MAIN)
+            .await
+            .unwrap();
+        let prefix = format!("sessions/{sid}/conversation/");
+        let parts = main.vis().document_versions(&prefix);
+        let parts = parts
+            .into_iter()
+            .map(|(k, _)| k[prefix.len()..].to_string());
+        parts.collect::<Vec<_>>()
+    };
+    let first = "User: xqcarolpartgone ship it\nClaude: shipped";
+    assert_eq!(
+        stop(2, first).await,
+        Some(0),
+        "said to be kept while it was only held"
+    );
+    kept_part(0, 2, "xqcarolpartgone").await;
+    let id = Store::new(catalog.clone())
+        .pin(&acme, memstore::MAIN)
+        .await
+        .unwrap()
+        .vis()
+        .document_versions(&format!("sessions/{sid}/conversation/"))[0]
+        .1[0]
+        .to_string();
+    let said = ask("/mcp", "forget_memory", json!({"episode_id": id})).await;
+    assert!(said.contains("forgot episode"), "{said}");
+    let more = format!("{first}\nUser: xqcarolpartafter now the notes");
+    assert_eq!(stop(4, &more).await, Some(2));
+    let after = kept_part(2, 4, "xqcarolpartafter").await;
+    assert!(!after.contains("xqcarolpartgone"), "{after}");
+    let cut = "User: xqcarolpartgone ship\n[… 90 characters left out …]\nClaude: noted";
+    assert_eq!(stop(6, cut).await, Some(4));
+    assert_eq!(
+        committed().await,
+        ["0000000000-0000000002", "0000000002-0000000004"],
+        "a part holding one she forgot was kept"
+    );
+    let gone = json!({"document": format!("sessions/{sid}/conversation/0000000000-0000000002")});
+    let read = ask("/mcp", "get_episode", gone).await;
+    assert!(
+        !read.contains("xqcarolpartgone"),
+        "a part of her conversation she forgot is read again: {read}"
+    );
     // A later step's conversation is still held as she is forgotten: the flush after the forget drops it, never
     // writing it.
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -3147,8 +3239,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let done: Value = serde_json::from_str(&body).unwrap();
     // Her eight notes with the records of what she was served before the last four, both parts of her advice trace,
     // her session transcript's three versions of two parts (the two she forgot too), the part she wrote and forgot
-    // of the session whose spans name Bob too, and her session's conversation so far.
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 19, "{body}");
+    // of the session whose spans name Bob too, her session's conversation so far, and the two parts of it her hook's
+    // Stops sent (0 to 2, which she forgot, and 2 to 4).
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 21, "{body}");
     // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), a1's lens fact drawn
     // from her note, and her eight notes' own (each note is a fact citing it alone). The sentences she forgot go with
     // them: the fact's, and the one she forgot before any fact was drawn from it.
@@ -3304,6 +3397,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqcarolsession",
         "xqcarolconvo",
         "xqcarolheldconvo",
+        "xqcarolpartgone",
+        "xqcarolpartafter",
+        "xqcarollonger",
         "xqscriptmixed",
         "xqscriptcarols",
         "xqcallcarols",
