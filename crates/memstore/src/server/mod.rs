@@ -13348,7 +13348,8 @@ async fn first_admin_key(store: &Store, dir: &std::path::Path, org: &str) -> Res
         return Ok(());
     }
     // Made once: a revoked admin key stays revoked, and AMPUP_MEMORY_ADMIN_KEY never brings one back.
-    if dir.join(ADMIN_KEY_MADE).exists() {
+    // An `admin.key` with no admin key held is a revoked one's, made before the marker was.
+    if dir.join(ADMIN_KEY_MADE).exists() || file.exists() {
         eprintln!(
             "ampup-memory: {org} has no admin key (its first was made, then revoked): make another with `ampup-memory apikey create --name <name> --role admin --local-server http://127.0.0.1:<port>`"
         );

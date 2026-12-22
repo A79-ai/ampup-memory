@@ -253,6 +253,9 @@ struct Saved {
 struct Server {
     url: String,
     key: String,
+    /// Plain http to another machine, as `login --allow-http` said.
+    #[serde(default)]
+    allow_http: bool,
 }
 
 fn load() -> Result<Saved> {
@@ -274,33 +277,42 @@ fn server() -> Result<Server, Exit> {
         std::env::var("AMPUP_MEMORY_ADMIN_KEY"),
     ) {
         let allow = std::env::var("AMPUP_MEMORY_ADMIN_ALLOW_HTTP").is_ok_and(|v| v == "1");
-        check_url(&url, allow)?;
-        return Ok(Server { url, key });
+        let url = check_url(&url, allow)?;
+        return Ok(Server {
+            url,
+            key,
+            allow_http: allow,
+        });
     }
     let s = load()?;
     let name = s.current.clone().unwrap_or_else(|| "default".into());
-    s.servers.get(&name).cloned().ok_or_else(|| {
+    let saved = s.servers.get(&name).cloned().ok_or_else(|| {
         Exit(
             3,
             "not signed in as a server's admin: ampup-memory-client admin login --url http://127.0.0.1:8090 --key-file admin.key".into(),
         )
-    })
+    })?;
+    // admin.json may have been edited since login: the same rule holds.
+    check_url(&saved.url, saved.allow_http)?;
+    Ok(saved)
 }
 
 /// The admin key goes over https, or plain http to this machine alone, unless the admin says otherwise.
-fn check_url(url: &str, allow_http: bool) -> Result<(), Exit> {
-    let plain = url
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
-    if plain && !allow_http && !crate::local::loopback(url) {
-        return Err(Exit(
+fn check_url(url: &str, allow_http: bool) -> Result<String, Exit> {
+    let u = reqwest::Url::parse(url)
+        .map_err(|e| Exit(2, format!("{url} isn't a server address: {e}")))?;
+    let url = u.as_str().trim_end_matches('/').to_string();
+    match u.scheme() {
+        "https" => Ok(url),
+        "http" if allow_http || crate::local::loopback(&url) => Ok(url),
+        "http" => Err(Exit(
             2,
             format!(
                 "{url} is plain http to another machine, so the admin key would travel unencrypted: use https, an ssh tunnel to 127.0.0.1, or --allow-http (AMPUP_MEMORY_ADMIN_ALLOW_HTTP=1)"
             ),
-        ));
+        )),
+        other => Err(Exit(2, format!("{url}: {other} isn't http or https"))),
     }
-    Ok(())
 }
 
 /// Text from a server, safe to print on a terminal: control and bidi-override characters become spaces.
@@ -397,14 +409,15 @@ async fn go(cmd: AdminCmd, as_json: bool) -> Result<(), Exit> {
                     ));
                 }
             };
-            check_url(&url, allow_http)?;
+            let url = check_url(&url, allow_http)?;
             let key = key.trim().to_string();
             if !key.starts_with(crate::KEY_PREFIX) {
                 return Err(Exit(2, "that isn't an AmpUp Memory key (msk_…)".into()));
             }
             let s = Server {
-                url: url.trim_end_matches('/').to_string(),
+                url,
                 key,
+                allow_http,
             };
             // A key the server takes for its admin: `show` is an admin's op alone.
             op(&s, "admin", "show", json!({})).await?;
