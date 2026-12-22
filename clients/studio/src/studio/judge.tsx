@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { call } from "../memory/api";
 import { errorText } from "../transport";
 import type { Selection } from "../memory/types";
@@ -6,38 +6,19 @@ import type { Selection } from "../memory/types";
 /** An org admin's word on how a session went: good or bad, and why (`review_conversation`). The reasons people give
  * are what context proposals are built from, so a wrong mark with a reason can change the org's or team's context
  * once an admin approves it. Shown to those who may decide the org's context; to anyone else, nothing. */
-export function Judge(props: {
-  sel: Selection;
-  id: string;
-  reward?: number | null;
-  card?: boolean;
-  /** Whether a reviewer has already marked it: the button says so. */
-  reviewed?: boolean;
-  /** Told what was saved, so the page shows it at once. */
-  onSaved?: (reward: 1 | -1, why: string) => void;
-}) {
-  const body = <JudgeBody {...props} heading={!!props.card} />;
-  return props.card ? <JudgeCard>{body}</JudgeCard> : body;
-}
-
-/** Its own card, where the trace has no "How it went" one; empty for those who may not mark it. */
-function JudgeCard({ children }: { children: ReactNode }) {
-  return <div className="tr-judge-card">{children}</div>;
-}
-
-function JudgeBody({
+export function Judge({
   sel,
   id,
   reward,
-  heading,
   reviewed,
   onSaved,
 }: {
   sel: Selection;
   id: string;
   reward?: number | null;
-  heading?: boolean;
+  /** Whether a reviewer has already marked it: the button says so. */
   reviewed?: boolean;
+  /** Told what was saved, so the page shows it at once. */
   onSaved?: (reward: 1 | -1, why: string) => void;
 }) {
   const [may, setMay] = useState(false);
@@ -91,11 +72,9 @@ function JudgeBody({
       setBusy(false);
     }
   };
-  const title = heading ? <h2>How it went</h2> : null;
   if (!open)
     return (
       <div className="tr-judge">
-        {title}
         {said && <span className="tr-muted tr-small">{said} </span>}
         <button
           className="btn"
@@ -109,7 +88,6 @@ function JudgeBody({
     );
   return (
     <div className="tr-judge tr-judge-open">
-      {title}
       <div
         className="tr-judge-picks"
         role="radiogroup"

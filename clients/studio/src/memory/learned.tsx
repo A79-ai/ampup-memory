@@ -88,13 +88,6 @@ function useSources(sel: Selection): LearnedSource[] | null {
   return list;
 }
 
-/** A source's name to read: its connector and what it read (`slack:C0123` is "Slack · C0123"). */
-export function sourceName(prefix: string): string {
-  const i = prefix.indexOf(":");
-  if (i < 0) return prefix;
-  return `${humanize(prefix.slice(0, i))} · ${prefix.slice(i + 1)}`;
-}
-
 /**
  * The bar above the Explorer's entities: what they are narrowed to (a source, and for the org's admins a person),
  * a picker for each, and once narrowed, what was learned: the counts, and the newest facts with their entities.

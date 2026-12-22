@@ -1,8 +1,7 @@
 import { when } from "../memory/format";
 
 // Advice lookups (memstore's `crate::advice_lookups`): what each time an agent asked for advice came to, kept on its
-// session's row, and the window's sum (`/admin {op: "activity"}`'s `serving`). Studio's Serving pane and a
-// session's trace read them.
+// session's row. A session's trace reads them.
 
 /** One advice lookup, as its session keeps it. */
 export interface Lookup {
@@ -22,29 +21,6 @@ export interface Lookup {
   own?: string;
   error?: string;
   ms: number;
-}
-
-/** Lookups and sessions counted together. */
-export interface Tally {
-  sessions: number;
-  sessions_served: number;
-  sessions_withheld: number;
-  lookups: number;
-  served: number;
-  outcomes: Record<string, number>;
-}
-
-/** The window's sum: when advice was served and when it wasn't. */
-export interface Serving extends Tally {
-  /** From when lookups are known (µs): sessions kept before count in `sessions` and `sessions_served` only. */
-  lookups_since: number | null;
-  by_moment: Record<string, Tally>;
-  by_caller: Record<string, Tally>;
-  by_person: (Tally & { user: string })[];
-  by_harness: (Tally & { harness: string })[];
-  top_served: { key: string; lookups: number; sessions: number }[];
-  top_no_advice: { key: string; lookups: number }[];
-  top_off_task: { key: string; lookups: number }[];
 }
 
 /** What each outcome means, in the order a reader takes them: advice given first, then why not. */
@@ -160,16 +136,7 @@ export const MOMENTS: Record<string, string> = {
   outside: "Outside a session",
 };
 
-export const pct = (n: number, of: number) => (of ? `${Math.round((100 * n) / of)}%` : "—");
 const p2 = (p?: number) => (p == null ? "" : p.toFixed(2));
-
-/** The outcome that most often kept advice from being given, of a tally's lookups. */
-export function topMiss(t: Tally): string | null {
-  const miss = Object.entries(t.outcomes)
-    .filter(([o]) => !given(o))
-    .sort((a, b) => b[1] - a[1])[0];
-  return miss ? `${outcomeLabel(miss[0])} (${pct(miss[1], t.lookups)})` : null;
-}
 
 /** A session's lookups as a narrow list, for a trace's side: what each came to, its line, and its scores. */
 function LookupItems({ lookups }: { lookups: Lookup[] }) {

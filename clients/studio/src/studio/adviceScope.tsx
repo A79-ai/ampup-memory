@@ -49,25 +49,6 @@ export function useAdviceScope(admin: boolean, everyone = false) {
   return { range, setRange, days, person, setPerson };
 }
 
-/** Whose own notes Served counts beside the team's, for the platform's operator: theirs, or every person's. */
-export function WhoseSeg({ person, setPerson }: { person: string; setPerson: (p: string | null) => void }) {
-  return (
-    <div className="ap-seg" role="group" aria-label="Whose own advice">
-      <button aria-pressed={!person} className={!person ? "on" : ""} onClick={() => setPerson(null)}>
-        Yours
-      </button>
-      <button
-        aria-pressed={person === EVERYONE}
-        className={person === EVERYONE ? "on" : ""}
-        onClick={() => setPerson(EVERYONE)}
-        title="Every person's own advice in this org, each with whose it is (the operator's view)"
-      >
-        Everyone&apos;s
-      </button>
-    </div>
-  );
-}
-
 /** The window's segmented control. */
 export function RangeSeg({
   range,
@@ -90,19 +71,4 @@ export function RangeSeg({
       ))}
     </div>
   );
-}
-
-/**
- * What a tab counts, in words: whose notes, and over which runs or sessions. `days` is the window the server says it
- * applied (null: all of them); `what` names what the window cuts ("sessions", "runs and sessions").
- */
-export function scopeText(person: string, days: number | null, what: string): string {
-  const whose =
-    person === EVERYONE
-      ? "the team's advice and every person's own"
-      : person
-        ? `the team's advice and ${person}'s`
-        : "the team's advice and yours";
-  const span = days ? `${what} in the last ${days} days` : `every one of their ${what}`;
-  return `Counting ${whose}, ${span}`;
 }
