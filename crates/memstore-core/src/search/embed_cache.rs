@@ -4,10 +4,11 @@
 //! for, sends only the misses to the model, and writes their vectors back.
 //!
 //! - **Keyed by content.** An entry is the vector of one text, keyed by the SHA-256 of the text exactly as it is
-//!   sent to the model, under the backend, model and width (`<root>/v1/<backend>-<model>-<dims>/`). A vector
+//!   sent to the model, under the backend, model and width (`<root>/v2/<backend>-<model>-<dims>/`). A vector
 //!   is stored as the model returned it (after the engine's own normalization), as little-endian `f32`s, so a
-//!   cached vector is bit for bit the one the model gave the first time. `v1` names how the engine turns a
-//!   text into a vector (pieces of a long text averaged, unit length); a change to that gets a new prefix.
+//!   cached vector is bit for bit the one the model gave the first time. `v2` names how the engine turns a
+//!   text into a vector (a long text in pieces sized to the model's input, averaged by their lengths, unit length;
+//!   `v1` averaged pieces of 24,000 bytes with equal weight); a change to that gets a new prefix.
 //! - **Sharded, immutable segments.** Entries live in 16 shards by the hash's first four bits. A write adds one
 //!   segment file per shard it touches (`<shard>/<content hash>-<count>.seg`: a header, the sorted hashes,
 //!   then the vectors), never rewrites one. Concurrent writers can't clash: two that write the same entries
@@ -38,7 +39,7 @@ use sha2::{Digest, Sha256};
 use super::embed::Provider;
 
 /// How the engine turns a text into a vector; a change to that (pieces, averaging, normalization) gets a new one.
-const RECIPE: &str = "v1";
+const RECIPE: &str = "v2";
 const SHARDS: usize = 16;
 const MAGIC: &[u8; 8] = b"MSEMBED1";
 /// Magic, width (u32) and entry count (u32).
@@ -170,7 +171,7 @@ struct Shard {
 
 struct Cache {
     op: opendal::Operator,
-    /// `v1/<backend>-<model>-<dims>/`, under the operator's root.
+    /// `v2/<backend>-<model>-<dims>/`, under the operator's root.
     dir: String,
     dims: usize,
     location: String,

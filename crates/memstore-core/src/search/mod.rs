@@ -388,7 +388,8 @@ pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
             if *DELAY > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(*DELAY)).await;
             }
-            let v = embed(vec![text.to_string()])
+            // As the model embeds a query (Qwen3's with its task line); the cache keeps it by the text as asked.
+            let v = embed(vec![embed::provider().query_text(text).into_owned()])
                 .await
                 .map_err(|e| (format!("{e:#}"), e.is::<embed::Unavailable>()))?
                 .remove(0);

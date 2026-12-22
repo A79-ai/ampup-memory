@@ -57,11 +57,20 @@ pub const MAX_CHARS: usize = 300_000;
 /// Requests in flight at once during an index build.
 const API_CONCURRENCY: usize = 4;
 const API_ATTEMPTS: u32 = 5;
-/// One input is split into pieces of at most this many bytes (about 6k tokens, under the
-/// 8,191-token limit of the OpenAI models), and the pieces' vectors are averaged.
+/// One input is split into pieces of at most this many bytes when the model's own limit isn't known (about 6k
+/// tokens, under the 8,191-token limit of the OpenAI models), and the pieces' vectors are averaged, each weighted by
+/// its length. A model the engine knows takes pieces sized to its limit ([`Provider::input_bytes`]).
 pub const MAX_INPUT_BYTES: usize = 24_000;
+/// Bytes allowed per token of a model's input limit: 24,000 bytes for 8,191 tokens, so text that tokenizes densely
+/// (diffs, JSON, ids) still fits.
+const BYTES_PER_TOKEN: usize = 3;
+/// The local models' inputs are cut at 512 tokens; a piece of this many bytes is about that much prose.
+const LOCAL_INPUT_BYTES: usize = 1_500;
 /// The smallest pieces an input is cut into when the API says a piece is too long ([`embed_api`]).
 const MIN_INPUT_BYTES: usize = 3_000;
+/// Qwen3's embedding models were trained with a one-line task before each query and nothing before a document;
+/// their makers measure 1-5% worse retrieval without it. Only queries get it ([`query_text`]).
+const QWEN3_QUERY_TASK: &str = "Given a question about a team's work, retrieve the messages, documents and records that answer it";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Provider {
@@ -223,6 +232,41 @@ impl Provider {
         }
     }
 
+    /// The most bytes one input may hold before it is cut into pieces whose vectors are averaged:
+    /// `AMPUP_MEMORY_EMBED_INPUT_BYTES` when set, else the model's input limit in tokens at [`BYTES_PER_TOKEN`] (a
+    /// whole one-hour meeting, about 54,000 characters, is one input to Qwen3 Embedding, and about three to
+    /// text-embedding-3-small), else [`MAX_INPUT_BYTES`]. A local model's is [`LOCAL_INPUT_BYTES`].
+    pub fn input_bytes(&self) -> usize {
+        static SET: LazyLock<Option<usize>> = LazyLock::new(|| {
+            std::env::var("AMPUP_MEMORY_EMBED_INPUT_BYTES")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n >= MIN_INPUT_BYTES)
+        });
+        if let Some(n) = *SET {
+            return n;
+        }
+        match self {
+            Provider::Local { .. } => LOCAL_INPUT_BYTES,
+            Provider::OpenAI { model, .. } | Provider::OpenRouter { model, .. } => {
+                known_input_tokens(model).map_or(MAX_INPUT_BYTES, |t| t * BYTES_PER_TOKEN)
+            }
+        }
+    }
+
+    /// A search's text as this model embeds a query: with Qwen3's task line before it ([`QWEN3_QUERY_TASK`]), as
+    /// is for every other model. Stored texts are embedded as they are.
+    pub fn query_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        match self {
+            Provider::OpenAI { model, .. } | Provider::OpenRouter { model, .. }
+                if base_model(model).starts_with("qwen3-embedding") =>
+            {
+                format!("Instruct: {QWEN3_QUERY_TASK}\nQuery:{text}").into()
+            }
+            _ => text.into(),
+        }
+    }
+
     /// The cosine similarity below which a text's nearest stored text is no more than what an unrelated text
     /// reaches with this model: each model spreads unrelated texts over its own range. Measured over a sales
     /// memory with nonsense queries (best hit) against paraphrased ones: the default local model put nonsense at
@@ -274,6 +318,17 @@ fn known_dims(model: &str) -> Option<i32> {
         "qwen3-embedding-8b" => 4096,
         "qwen3-embedding-4b" => 2560,
         "qwen3-embedding-0.6b" | "mistral-embed" => 1024,
+        _ => return None,
+    })
+}
+
+/// The documented input limit, in tokens, of the API models the engine knows.
+fn known_input_tokens(model: &str) -> Option<usize> {
+    Some(match base_model(model) {
+        "text-embedding-3-small" | "text-embedding-3-large" | "text-embedding-ada-002" => 8_191,
+        "qwen3-embedding-8b" | "qwen3-embedding-4b" | "qwen3-embedding-0.6b" => 32_000,
+        "mistral-embed" => 8_192,
+        "gemini-embedding-001" => 2_048,
         _ => return None,
     })
 }
@@ -371,6 +426,10 @@ async fn embed_local(provider: &Provider, texts: Vec<String>) -> Result<Vec<Vec<
     } else {
         &EMBEDDER
     };
+    // A text longer than the model reads (an episode indexed whole) is embedded in pieces, averaged by length, as
+    // an API's are: the model would read only its first 512 tokens.
+    let max_bytes = provider.input_bytes();
+    let (counts, texts) = split_into_pieces(&texts, max_bytes);
     // The batch runs on a blocking thread, which nothing can stop from outside: dropping this future (an index
     // update given up, or the runtime shutting down on SIGTERM) only stops waiting for it, and the runtime waits
     // for blocking threads before the process can exit. So the thread looks between slices whether anyone still
@@ -393,9 +452,22 @@ async fn embed_local(provider: &Provider, texts: Vec<String>) -> Result<Vec<Vec<
             parking_lot::MutexGuard::unlock_fair(m);
         }
         v.iter_mut().for_each(|e| normalize(e));
-        Ok(v)
+        Ok(fold_pieces(&counts, v))
     })
     .await?
+}
+
+/// Each text as [`pieces`] of at most `max_bytes`, all in one list, and how many pieces each text became:
+/// (lengths of each text's pieces, the pieces).
+fn split_into_pieces(texts: &[String], max_bytes: usize) -> (Vec<Vec<usize>>, Vec<String>) {
+    let mut counts = Vec::with_capacity(texts.len());
+    let mut out = Vec::with_capacity(texts.len());
+    for t in texts {
+        let p = pieces(t, max_bytes);
+        counts.push(p.iter().map(|s| s.len()).collect());
+        out.extend(p.into_iter().map(String::from));
+    }
+    (counts, out)
 }
 
 /// Where the local model's files are kept: `HF_HOME` where it is set (fastembed reads it first), else
@@ -621,15 +693,22 @@ fn pieces(text: &str, max_bytes: usize) -> Vec<&str> {
     out
 }
 
-/// One vector per text from the vectors of its pieces: the mean of the pieces, unit length.
-fn fold_pieces(counts: &[usize], mut vecs: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
-    let mut out = Vec::with_capacity(counts.len());
+/// One vector per text from the vectors of its pieces (`lengths`: each text's pieces' lengths, in bytes): the mean
+/// of the pieces, each weighted by its length, unit length. A short last piece counts for what it holds, not as
+/// much as a full one.
+fn fold_pieces(lengths: &[Vec<usize>], mut vecs: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+    let mut out = Vec::with_capacity(lengths.len());
     let mut pieces = vecs.drain(..);
-    for &n in counts {
+    for ls in lengths {
         let mut acc = pieces.next().expect("a vector per piece");
-        for _ in 1..n {
-            let v = pieces.next().expect("a vector per piece");
-            acc.iter_mut().zip(&v).for_each(|(a, b)| *a += b);
+        if ls.len() > 1 {
+            let w = ls[0].max(1) as f32;
+            acc.iter_mut().for_each(|a| *a *= w);
+            for &l in &ls[1..] {
+                let v = pieces.next().expect("a vector per piece");
+                let w = l.max(1) as f32;
+                acc.iter_mut().zip(&v).for_each(|(a, b)| *a += w * b);
+            }
         }
         normalize(&mut acc);
         out.push(acc);
@@ -775,16 +854,17 @@ fn floats(v: &serde_json::Value) -> Vec<f32> {
 
 /// `texts` through an embeddings API (OpenAI's or OpenRouter's): long texts in pieces, requests
 /// within the input and character budgets, a few requests in flight, replies matched by
-/// `index`, every vector checked against the layout width. A piece of [`MAX_INPUT_BYTES`] is about 6k
-/// tokens of prose, but text that tokenizes densely (diffs, JSON, ids, hashes) passes the model's 8,192
-/// tokens in fewer bytes: when the API refuses a piece as too long, the texts are cut into pieces half
-/// as long and sent again, down to [`MIN_INPUT_BYTES`]. Texts it took whole are embedded as before.
+/// `index`, every vector checked against the layout width. Pieces are sized to the model's input limit
+/// ([`Provider::input_bytes`]: 24,000 bytes, about 6k tokens of prose, for the OpenAI models' 8,191), but text that
+/// tokenizes densely (diffs, JSON, ids, hashes) passes the limit in fewer bytes: when the API refuses a piece as too
+/// long, the texts are cut into pieces half as long and sent again, down to [`MIN_INPUT_BYTES`]. Texts it took whole
+/// are embedded as before.
 pub async fn embed_api(
     provider: &Provider,
     key: &str,
     texts: Vec<String>,
 ) -> Result<Vec<Vec<f32>>> {
-    let mut max_bytes = MAX_INPUT_BYTES;
+    let mut max_bytes = provider.input_bytes();
     loop {
         match embed_api_in(provider, key, &texts, max_bytes).await {
             Err(e) if too_long(&e) && max_bytes / 2 >= MIN_INPUT_BYTES => {
@@ -829,17 +909,7 @@ async fn embed_api_in(
         Provider::Local { .. } => anyhow::bail!("not an API provider"),
     };
     let url = format!("{base_url}/embeddings");
-    let (counts, inputs): (Vec<usize>, Vec<String>) = texts
-        .iter()
-        .map(|t| {
-            let p = pieces(t, max_bytes);
-            (p.len(), p.into_iter().map(String::from).collect::<Vec<_>>())
-        })
-        .fold((vec![], vec![]), |(mut c, mut i), (n, p)| {
-            c.push(n);
-            i.extend(p);
-            (c, i)
-        });
+    let (counts, inputs) = split_into_pieces(texts, max_bytes);
     let batches = budget_batches(inputs, MAX_INPUTS, MAX_CHARS);
     let out: Vec<Vec<Vec<f32>>> = futures::stream::iter(batches)
         .map(|batch| {

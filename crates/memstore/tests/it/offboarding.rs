@@ -3038,9 +3038,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let mut carol_vectors = vec![];
     for tag in ["xqcarolfact", "xqmixedfact"] {
         let text = format!("deal:{tag} owner {tag}");
-        let vector: Vec<u8> = memstore::search::embed_text(&text)
+        // Embedded as a stored text is (a search's text may be embedded as a query: `embed::Provider::query_text`).
+        let vector: Vec<u8> = memstore::search::embed(vec![text.clone()])
             .await
             .unwrap()
+            .remove(0)
             .iter()
             .flat_map(|f| f.to_le_bytes())
             .collect();

@@ -18088,7 +18088,69 @@ fn passage_text(reads: &Reads, p: &search::passages::PassageHit, query: &str) ->
         })
         .map(|u| crate::episode_types::render(&u))
         .unwrap_or_else(|| p.passage.text.clone());
+    // A whole episode (a call, a long thread, a session) is longer than any chunk: what matched may be a few places
+    // in it, so the reader is shown up to three of them rather than one.
+    if text.chars().count() > LONG_PASSAGE_CHARS {
+        return best_windows(&text, query, PASSAGE_CHARS * 2 / 3, 3);
+    }
     best_window(&text, query, PASSAGE_CHARS)
+}
+
+/// A passage this long (characters) is a whole episode rather than a chunk of one (chunks are about 1,500 bytes):
+/// [`passage_text`] shows several windows of it.
+const LONG_PASSAGE_CHARS: usize = 3_000;
+
+/// Up to `k` windows of `n` characters of `body` (longer than `n`) holding the most of the query's informative
+/// terms, apart from each other, in the order they come in `body` and joined by ` … `; the first `n` characters
+/// when no window holds any. Windows step by half their length, as [`best_window`]'s do.
+pub(crate) fn best_windows(body: &str, query: &str, n: usize, k: usize) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    if chars.len() <= n {
+        return body.to_string();
+    }
+    let terms: Vec<String> = search::terms(query)
+        .into_iter()
+        .filter(|t| search::informative(t))
+        .collect();
+    let hits = |w: &[char]| {
+        let w = w.iter().collect::<String>().to_lowercase();
+        terms
+            .iter()
+            .map(|t| w.matches(t.as_str()).count())
+            .sum::<usize>()
+    };
+    let step = (n / 2).max(1);
+    let mut scored: Vec<(usize, usize)> = (0..chars.len() - n + 1)
+        .step_by(step)
+        .map(|start| (hits(&chars[start..start + n]), start))
+        .filter(|(h, _)| *h > 0)
+        .collect();
+    // Most hits first; among equals, the earlier.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut picked: Vec<usize> = vec![];
+    for (_, start) in scored {
+        if picked.len() >= k {
+            break;
+        }
+        if picked.iter().all(|&p| start + n <= p || p + n <= start) {
+            picked.push(start);
+        }
+    }
+    if picked.is_empty() {
+        return chars[..n].iter().collect();
+    }
+    picked.sort_unstable();
+    picked
+        .iter()
+        .map(|&s| {
+            chars[s..s + n]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" … ")
 }
 
 /// `/search`'s options, its sixth argument: `true`, or an object naming any of [`SEARCH_OPTIONS`] as
