@@ -106,10 +106,6 @@ pub struct Rank {
     /// hits); when the query names one, its facts come first, then those one link from it, then the rest. `classic`
     /// wins over it. Passages ignore it.
     pub graph: bool,
-    /// Once a fact search holds this many hits, it ranks a deeper pool for the rest of its `k` only before this
-    /// instant. A judged search asks for more hits than it shows, so the recall judge can move some up, and the
-    /// judge skips a search that took longer than this. None: deeper pools until `k`, however long it takes.
-    pub widen_until: Option<(usize, std::time::Instant)>,
 }
 
 impl Rank {
@@ -121,7 +117,6 @@ impl Rank {
             group: 0,
             classic: false,
             graph: false,
-            widen_until: None,
         }
     }
     /// Match alone.
@@ -132,7 +127,6 @@ impl Rank {
             group: 0,
             classic: false,
             graph: false,
-            widen_until: None,
         }
     }
 }
@@ -5266,9 +5260,6 @@ pub struct Parts {
     /// What the distance rerank added to its score to keep the groups apart when scopes' hits are merged by score
     /// (see [`graph`]): `score - lift` is its merged score.
     pub lift: f32,
-    /// How directly the decisions model judged the fact answers the query (0 to 1), where it ordered the search
-    /// (`Settings::judged_ranking`); None where it didn't.
-    pub judged: Option<f32>,
 }
 
 /// A fact the search found and the caller may read that isn't among the hits, and why ([`search_why`]). A fact the
@@ -5715,7 +5706,6 @@ pub async fn search(
         group: 0,
         classic: false,
         graph: false,
-        widen_until: None,
     };
     session.search(store, who, query, k, valid_at, rank).await
 }
@@ -6096,13 +6086,6 @@ async fn search_why_once(
             out.push(h);
         }
         if out.len() >= k || !deeper || pool >= MAX_FETCH {
-            break;
-        }
-        // Enough hits for what is shown, and too late for the rest to be judged (`Rank::widen_until`).
-        if let Some((enough, until)) = rank.widen_until
-            && out.len() >= enough
-            && std::time::Instant::now() >= until
-        {
             break;
         }
         pool = (pool * 4).min(MAX_FETCH);

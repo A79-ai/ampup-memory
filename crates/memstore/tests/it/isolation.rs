@@ -9539,6 +9539,9 @@ async fn a_claim_of_absence_counts_only_what_its_reader_may_read() {
     }
     // An agent's search of everything, asked the same and as of the same day: the claims' message and each reader's
     // own tickets and note, and not a row, a count or a word of what only the other may read, nor of another org's.
+    // The query says what the tickets say ("broke"), so they are rows above the step the search cuts its rows at
+    // (`universal::cut`): a ticket only the meaning ranking found would be cut for everyone, and then not showing the
+    // other's would prove nothing.
     let tomorrow = tomorrow.format("%Y-%m-%d").to_string();
     for (who, own, others) in [
         (
@@ -9573,7 +9576,7 @@ async fn a_claim_of_absence_counts_only_what_its_reader_may_read() {
             "?org=acme",
             &id_token(&issuer, who),
             "search_memory",
-            json!({"query": "linear tickets memory ingestion", "format": "json", "k": 50, "as_of": tomorrow}),
+            json!({"query": "linear tickets broke memory ingestion", "format": "json", "k": 50, "as_of": tomorrow}),
         )
         .await;
         assert_eq!(status, 200, "{raw}");

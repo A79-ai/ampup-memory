@@ -116,24 +116,23 @@ answers with three lists, in this order:
   entities the hybrid list's first 5 rows are about: at most 20, less every fact that cites an episode the hybrid
   list already holds. Facts that only match the query's words or meaning are not part of this answer.
 
-Where the scope is ranked by the decisions model, it rates the rows of both lists together, once. The hybrid rows
-are sorted by that score and cut at its one steep step, if there is one: the rows above the step are kept and the
-rest dropped. A step is steep when the scores above and below it differ by `AMPUP_MEMORY_RANK_STEP_HEIGHT` (0.3) on
-average and fall by `AMPUP_MEMORY_RANK_STEP_STEEP` (0.5) of that within three rows. With no steep step every hybrid
-row is kept, unless the best scores under `AMPUP_MEMORY_RANK_STEP_EMPTY_BELOW` (0.2), which keeps none. The graph
-rows follow, sorted by their score and never cut. When the model fails or is late, the hybrid rows come as found
-and the graph rows are left out; where no model ranks the scope, both lists come as found. With `options` or
-without, `/search` answers:
+No model rates the rows. The hybrid rows come in the hybrid search's order and are cut at the one steep drop in
+their scores, if there is one. A row's score is the hybrid search's own: the reciprocal-rank fusion of its keyword
+and meaning rankings, scaled so that a row first in both scores 1, a row first in one alone 1/2, and a row 50th in
+one alone about 0.27. The rows that score at least the lowest one above the drop are kept and the rest dropped. A
+drop is steep when the scores above and below it differ by `AMPUP_MEMORY_RANK_STEP_HEIGHT` (0.3) on average and fall
+by `AMPUP_MEMORY_RANK_STEP_STEEP` (0.5) of that within three rows. With no steep drop, every hybrid row is kept. The
+graph rows follow in the walk's order, never cut. With `options` or without, `/search` answers:
 
 ```json
 {"named": [{"kind": "pr", "title": "…", "episode_id": "…", "source": "github:acme/app#413", "named": true, …}],
- "hits": [{"kind": "fact", "source_kind": "github", "judged": 0.91, …}],
- "passages": [{"kind": "advice", "title": "…", "text": "…", "judged": 0.84, …}],
- "groups": ["advice", "pr", "fact"], "counts": {"fact": 12, "advice": 1, "pr": 2}, "judged": true,
+ "hits": [{"kind": "fact", "source_kind": "github", …}],
+ "passages": [{"kind": "advice", "title": "…", "text": "…", "score": 0.0328, …}],
+ "groups": ["advice", "pr", "fact"], "counts": {"fact": 12, "advice": 1, "pr": 2},
  "cursor": "…"}
 ```
 
-`groups` names the kinds, those named first, then the hybrid list's in order of their best row, then `fact`, for a
+`groups` names the kinds, those named first, then the hybrid list's in order of their first row, then `fact`, for a
 page to show a group per kind; `counts` how many rows of each this page answers with. `named`, `passages`, `groups`
 and `counts` come on the first page only. `"kinds": ["pr", "ticket"]` narrows the rows to those kinds and leaves the
 graph list out. `fact` is not a kind to ask for: facts are no longer searched by themselves, only reached by the

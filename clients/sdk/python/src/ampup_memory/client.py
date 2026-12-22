@@ -53,7 +53,6 @@ class SearchResult(TypedDict, total=False):
     partial: list[dict[str, Any]]  # what was left out, when the source text failed or took too long
     groups: list[str]  # the kinds of row, in order of their best
     counts: dict[str, int]  # how many rows of each kind
-    judged: bool  # whether the decisions model ordered them
     ranking: str  # "keyword" when ranked without the query's embedding
 
 
