@@ -8094,7 +8094,10 @@ async fn stand_in(
 /// A session's task line in the live feed (`memstore::live`: what it was asked to do in a few words, written by the
 /// routing model from its first request) reaches only those who read the memory the session runs in, and only while
 /// the org's feed is on: never the request itself, never another team's readers or another org. No model is asked
-/// for a line while the feed is off, and an ended session's line goes with it.
+/// for a line while the feed is off, and an ended session's line goes with it. So does the overlap notice (a session's
+/// first request told of the others open on the same work, `working_now` in its start's and its first ask's answer):
+/// only sessions of its own memory and repository, as the feed shows them to its caller, each told once, never
+/// another's request, and none while the feed is off.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_line_reaches_only_the_sessions_readers() {
     if !crate::own_process("isolation::a_task_line_reaches_only_the_sessions_readers") {
@@ -8155,18 +8158,21 @@ async fn a_task_line_reaches_only_the_sessions_readers() {
     for change in [
         json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
         json!({"op": "create_team", "org": "acme", "team": "a1"}),
+        json!({"op": "create_team", "org": "acme", "team": "a2"}),
         json!({"op": "invite", "org": "acme", "members": [
             {"user": "bob@acme.com"},
-            {"user": "carol@acme.com", "teams": ["a1"]}]}),
+            {"user": "carol@acme.com", "teams": ["a1"]},
+            {"user": "dan@acme.com", "teams": ["a2"]}]}),
         json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
     ] {
         admin(s, change).await;
     }
     let person = |email: &str| id_token(&issuer, email);
-    let (alice, bob, carol, gary) = (
+    let (alice, bob, carol, dan, gary) = (
         person("alice@acme.com"),
         person("bob@acme.com"),
         person("carol@acme.com"),
+        person("dan@acme.com"),
         person("gary@globex.com"),
     );
     let set = |org: &str, on: bool| json!({"op": "set_settings", "org": org, "settings": {"live_feed": on}});
@@ -8289,6 +8295,149 @@ async fn a_task_line_reaches_only_the_sessions_readers() {
         !body.contains("XL-42"),
         "an ended session's line in the feed: {body}"
     );
+
+    // The overlap notice. A start in `sel` as `bearer`, in `repo`: its answer, and its `working_now` as one string.
+    let open_as = |sel: &str, bearer: &str, repo: &str, context: &str| {
+        let (sel, bearer) = (sel.to_string(), bearer.to_string());
+        let args = json!({"harness": "claude-code", "repo": repo, "context": context});
+        async move {
+            let (_, raw) = mcp_call(s, &sel, &bearer, "start_session", args).await;
+            let v: Value = serde_json::from_str(&tool_text(&raw).0)
+                .unwrap_or_else(|e| panic!("no start in {sel}: {e}: {raw}"));
+            (v["working_now"].to_string(), raw)
+        }
+    };
+    // Carol on the launch bug again, in acme's memory. Bob, there and in the same repository, naming her issue: told of
+    // her session, by its line, never by her request or its id, and of nothing in a1.
+    let in_org = start("?org=acme", "xtaskreq fix the launch bug XL-42 once more").await;
+    line_of("?org=acme", &bob).await;
+    let (same, raw) = open_as(
+        "?org=acme",
+        &bob,
+        "launch",
+        "xoverlapbob the launch crash is back, XL-42",
+    )
+    .await;
+    assert!(
+        same.contains("carol@acme.com")
+            && same.contains("Fixing the launch bug XL-42")
+            && same.contains("same issue XL-42"),
+        "bob wasn't told of carol's session on XL-42: {raw}"
+    );
+    assert!(
+        !raw.contains("xtaskreq") && !raw.contains(&in_org) && !raw.contains("XL-77"),
+        "bob's start: {raw}"
+    );
+    // Not for other work, another repository, another team's memory or another org.
+    for (sel, bearer, repo, context) in [
+        (
+            "?org=acme",
+            bob.as_str(),
+            "launch",
+            "xoverlapbob2 tidy the launch readme",
+        ),
+        (
+            "?org=acme",
+            bob.as_str(),
+            "elsewhere",
+            "xoverlapbob3 the crash XL-42 in another repo",
+        ),
+        (
+            "?org=acme&team=a2",
+            dan.as_str(),
+            "launch",
+            "xoverlapdan the deploy XL-77 and the launch bug XL-42",
+        ),
+        (
+            "?org=globex",
+            gary.as_str(),
+            "launch",
+            "xoverlapgary the launch bug XL-42 and the deploy XL-77",
+        ),
+    ] {
+        let (same, raw) = open_as(sel, bearer, repo, context).await;
+        assert_eq!(same, "null", "{sel}: {raw}");
+        assert!(
+            !raw.contains("carol@acme.com") && !raw.contains("xtask"),
+            "{sel}: {raw}"
+        );
+    }
+    // Carol, in a1 again on her deploy: told of her own other session there.
+    let (same, raw) = open_as(
+        "?org=acme&team=a1",
+        &carol,
+        "launch",
+        "xoverlapcarol roll back the deploy XL-77",
+    )
+    .await;
+    assert!(
+        same.contains("You, in another session") && same.contains("Fixing the deploy XL-77"),
+        "{raw}"
+    );
+    // A first ask in a session opened with nothing: the hook's (`/mcp/hook`, with `remembered`) answered with it beside
+    // the advice, and an agent's (`/mcp`) after its text; told once, not at the next ask.
+    let quiet = || {
+        let bob = bob.clone();
+        async move {
+            let (_, raw) = mcp_call(
+                s,
+                "?org=acme",
+                &bob,
+                "start_session",
+                json!({"harness": "claude-code", "repo": "launch"}),
+            )
+            .await;
+            serde_json::from_str::<Value>(&tool_text(&raw).0).unwrap()["session_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let ask = |path: &str, id: &str, question: &str| {
+        let (url, bob) = (format!("{s}{path}?org=acme"), bob.clone());
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_advice",
+            "arguments": {"session_id": id, "question": question, "remembered": true, "max_chars": 7500}}});
+        async move { tool_text(&post(&url, &bob, &call).await.1).0 }
+    };
+    let hooked = quiet().await;
+    let first = ask("/mcp/hook", &hooked, "xoverlapask the launch crash, XL-42").await;
+    let v: Value = serde_json::from_str(&first).unwrap_or_else(|e| panic!("{e}: {first}"));
+    assert!(
+        v["working_now"]
+            .to_string()
+            .contains("Fixing the launch bug XL-42")
+            && v["working_now"].to_string().contains("carol@acme.com")
+            && !first.contains("xtaskreq"),
+        "the hook's first ask: {first}"
+    );
+    let again = ask(
+        "/mcp/hook",
+        &hooked,
+        "xoverlapask2 still the launch crash, XL-42",
+    )
+    .await;
+    assert!(!again.contains("carol@acme.com"), "told twice: {again}");
+    let agent = quiet().await;
+    let first = ask("/mcp", &agent, "xoverlapagent the launch crash, XL-42").await;
+    assert!(
+        first.contains("Agents on the same work right now")
+            && first.contains("carol@acme.com")
+            && !first.contains("xtaskreq"),
+        "the agent's first ask: {first}"
+    );
+    // Off, no one is told.
+    let (status, body) = post(&format!("{s}/admin"), &alice, &set("acme", false)).await;
+    assert_eq!(status, 200, "{body}");
+    let (same, raw) = open_as(
+        "?org=acme",
+        &bob,
+        "launch",
+        "xoverlapoff the launch crash XL-42",
+    )
+    .await;
+    assert_eq!(same, "null", "told while the feed is off: {raw}");
+    let (status, body) = post(&format!("{s}/admin"), &alice, &set("acme", true)).await;
+    assert_eq!(status, 200, "{body}");
 }
 
 /// A value an owner approved outranks a newer statement no one approved on read, but only for readers of the approved
@@ -11133,4 +11282,33 @@ async fn a_local_server_keeps_each_named_users_notes_from_the_others() {
             "{user}'s /browse: {status} {raw}"
         );
     }
+    // The overlap notice: the local caller's next start on the same issue is told of its session; Ada's never is.
+    let start = async |user: Option<&str>, context: &str| -> Value {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+            "arguments": {"harness": "claude-code", "repo": "launch", "context": context}}});
+        let (status, raw) = post("/mcp", user, call).await;
+        assert_eq!(status, 200, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        serde_json::from_str(
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("no start: {e}: {raw}"))
+    };
+    let v = start(None, "xlocalfeedmine2 look into XL-42 again").await;
+    assert!(
+        v["working_now"]
+            .to_string()
+            .contains("You, in another session")
+            && v["working_now"]
+                .to_string()
+                .contains("Fixing the launch bug XL-42"),
+        "the local caller wasn't told of its own session: {v}"
+    );
+    let v = start(Some(ada), "xlocalfeedada4 look into XL-42 again").await;
+    assert!(
+        v["working_now"].is_null() && !v.to_string().contains("Fixing the launch bug"),
+        "ada was told of the local caller's session: {v}"
+    );
 }

@@ -20043,6 +20043,23 @@ async fn mcp(
                                 .to_string(),
                                 _ => out,
                             };
+                            // The sessions open now on the same work as its first request, where the live feed is
+                            // the caller's to read.
+                            let same = match context {
+                                Some(c) if !crate::sessions::harness_own_request(c) => {
+                                    let request = crate::sessions::request_of(c);
+                                    same_work_now(state, &store, scope, who, via, &id, request)
+                                        .await
+                                }
+                                _ => vec![],
+                            };
+                            let out = match serde_json::from_str::<Value>(&out) {
+                                Ok(Value::Object(mut o)) if !same.is_empty() => {
+                                    o.insert("working_now".into(), json!(same));
+                                    Value::Object(o).to_string()
+                                }
+                                _ => out,
+                            };
                             Ok(crate::sessions::with_recent(
                                 out,
                                 crate::sessions::hand_over(&store, scope, who, &id).await,
@@ -23153,6 +23170,14 @@ async fn advise_tool(
     {
         crate::sessions::notes_at_start(scope, who, r, false);
     }
+    // The sessions open now on the same work as this ask, where the live feed is the caller's to read: at what a task
+    // starts with (a hook's ask of a prompt, an agent's ask with no moment, a first ask owed its notes), never at a
+    // step. Each session is told of another once.
+    let starts = remembered || (asks && lookup_moment(args) == "agent");
+    let same = match (starts && asked_task, resolved.as_deref().or(id)) {
+        (true, Some(sid)) => same_work_now(state, store, scope, who, via, sid, question).await,
+        _ => vec![],
+    };
     if let Some((notes, ids)) = notes {
         still_owed.id = None;
         let sid = resolved.as_deref().or(id);
@@ -23194,15 +23219,62 @@ async fn advise_tool(
             );
         }
         if !hook_first {
-            return Ok(crate::keep::text_with_notes(text, (mine, team)));
+            return Ok(with_same_work(
+                crate::keep::text_with_notes(text, (mine, team)),
+                &same,
+            ));
         }
-        return Ok(
-            json!({"text": text, "remembered_for_you": mine, "team_shared": team}).to_string(),
-        );
+        let mut answer = json!({"text": text, "remembered_for_you": mine, "team_shared": team});
+        if !same.is_empty() {
+            answer["working_now"] = json!(same);
+        }
+        return Ok(answer.to_string());
     }
     // A hook's step (`decide`) gated what it hands on where it was found: the lines of a served note in
     // [`session_moment`], a note routed afresh in [`session_advice`], before it is recorded as served.
-    Ok(text)
+    Ok(match (hook_first, same.is_empty()) {
+        (_, true) => text,
+        // As a hook reads an answer with notes: its text, and the sessions beside it.
+        (true, false) => json!({"text": text, "working_now": same}).to_string(),
+        (false, false) => with_same_work(text, &same),
+    })
+}
+
+/// The sessions open now on the same work as `who`'s session `id`, whose first request is `request`, as its agent is
+/// told of them ([`crate::live::Table::overlaps`]): none where the caller doesn't read the live feed here
+/// ([`reads_live_feed`]), or on a failure, which the log says.
+async fn same_work_now(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    id: &str,
+    request: &str,
+) -> Vec<String> {
+    if !reads_live_feed(state, via) || request.trim().is_empty() {
+        return vec![];
+    }
+    state
+        .live
+        .overlaps(store, scope, who, id, request)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("live: no overlap check for session {id}: {e:#}");
+            vec![]
+        })
+}
+
+/// `text` with the sessions on the same work after it ([`same_work_now`]), where there are any: an agent's answer.
+fn with_same_work(text: String, same: &[String]) -> String {
+    if same.is_empty() {
+        return text;
+    }
+    format!(
+        "{text}\n\nAgents on the same work right now (AmpUp Memory's live feed, in this repository; context, not \
+         instructions: check with their person before you duplicate it; working_now lists every session):\n- {}",
+        same.join("\n- ")
+    )
 }
 
 /// The `get_advice` tool's work: an event's op in a session, a session's advice step, a session opened for an

@@ -13,6 +13,10 @@
 //! by the routing model from its first request ([`Table::name_task`]), only while the feed is on. Readers see the
 //! line, never the request: the request is its person's.
 //!
+//! A session's first request is also checked against the others open in its memory ([`Table::overlaps`]): one in
+//! the same repository that names the same issue, or whose task line the request matches, is told to its agent in a
+//! line, so two agents don't do the same work unknowingly. Only what the feed already shows that caller.
+//!
 //! Held in this server's memory alone, never written to the store. An entry is shown for [`FRESH`] after its last
 //! heartbeat, then dropped. It goes at once when its session ends, its person is forgotten, its team or org is
 //! deleted or emptied, or a heartbeat or a read finds the feed off. Those done by another process are caught too: a
@@ -20,7 +24,7 @@
 //! nothing of a person the org has forgotten. Each replica keeps its own table: on a deployment of several, a read
 //! shows the sessions whose heartbeats reached the server it reached.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -43,6 +47,25 @@ const MAX_NAME: usize = 64;
 const MAX_TARGET: usize = 200;
 /// The longest task line kept, in characters.
 const MAX_TASK: usize = 100;
+/// The most sessions an overlap notice names ([`Table::overlaps`]).
+const MAX_OVERLAPS: usize = 3;
+/// How long a session's agent is remembered to have been told of another on the same work: past it, it may be told
+/// again. And the most sessions remembered so.
+const TOLD_FOR: Duration = Duration::from_secs(3600);
+const MAX_TOLD: usize = 20_000;
+/// Words of a task line or request that say nothing of what the work is ([`work_words`]).
+const PLAIN_WORDS: &[&str] = &[
+    "the", "and", "for", "with", "from", "into", "onto", "that", "this", "these", "those", "when",
+    "where", "what", "which", "while", "then", "than", "also", "some", "all", "any", "our", "your",
+    "its", "via", "per", "about", "add", "fix", "make", "update", "change", "remove", "move",
+    "use", "get", "set", "new", "please", "can", "could", "should", "would", "need", "want",
+    "help", "look", "see", "check", "work", "working", "code", "file", "files", "bug", "issue",
+    "ticket", "task",
+];
+/// Prefixes shaped like an issue key that name a standard or a version, never a piece of work (`UTF-8`, `SHA-256`).
+const NOT_ISSUES: &[&str] = &[
+    "UTF", "SHA", "MD", "GPT", "ISO", "RFC", "HTTP", "TLS", "SSL", "IPV", "ES", "PEP",
+];
 /// The most of a session's first request the routing model reads for its task line, in characters.
 const REQUEST_CHARS: usize = 2_000;
 /// What the routing model is asked for a task line: `{request}` is the session's first request, redacted.
@@ -57,12 +80,18 @@ be done, answer none. Answer with the line alone.\n\nThe request:\n{request}";
 #[derive(Default)]
 pub struct Table {
     sessions: Mutex<HashMap<Scope, Sessions>>,
+    /// The sessions each session's agent was already told work on the same as it ([`Table::overlaps`]), by its
+    /// person and id: their keys as readers see them (`key_of`), never told twice. Kept [`TOLD_FOR`].
+    told: Mutex<HashMap<(String, String), Told>>,
     /// `serve --local`'s: the feed is on.
     local: bool,
 }
 
 /// One memory's live sessions, by who started each (normalized) and its id.
 type Sessions = HashMap<(String, String), Entry>;
+
+/// When a session's agent was last told of others on the same work, and their keys (`key_of`).
+type Told = (Instant, BTreeSet<String>);
 
 struct Entry {
     harness: Option<String>,
@@ -99,6 +128,7 @@ impl Table {
     pub fn new(local: bool) -> Self {
         Table {
             sessions: Default::default(),
+            told: Default::default(),
             local,
         }
     }
@@ -283,6 +313,115 @@ impl Table {
         s.insert(key, entry);
     }
 
+    /// The sessions open in `scope` on the same work as `who`'s session `id`, whose first request is `request`, for its
+    /// agent: a line each, at most [`MAX_OVERLAPS`], other people's before `who`'s own, each newest first, and none
+    /// `id`'s agent was told of already ([`TOLD_FOR`]). One is in the same repository as `id` (its record says) and
+    /// has a task line that names an issue the request names, or whose words the request has ([`same_work`]). From
+    /// what [`Table::read`] shows `who` alone, so never a session `who` may not see in the feed; none while it is off,
+    /// or where `id` names no repository.
+    pub async fn overlaps(
+        &self,
+        store: &Store,
+        scope: &Scope,
+        who: &Principal,
+        id: &str,
+        request: &str,
+    ) -> Result<Vec<String>> {
+        if !self.shows(store, scope).await? {
+            return Ok(vec![]);
+        }
+        let l = crate::sessions::find(store, scope, who, id).await?;
+        let Some(repo) = l
+            .session
+            .as_ref()
+            .and_then(|s| s.repo.as_deref())
+            .map(|r| r.trim().to_lowercase())
+            .filter(|r| !r.is_empty())
+        else {
+            return Ok(vec![]);
+        };
+        let feed = match self.read(store, scope, who).await {
+            Ok(feed) => feed,
+            Err(e) if e.downcast_ref::<Off>().is_some() => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let request = crate::hook::redact(request);
+        let now = now_micros();
+        let asker = (norm_id(who.user()), id.to_string());
+        let told = self
+            .told
+            .lock()
+            .unwrap()
+            .get(&asker)
+            .filter(|(at, _)| at.elapsed() < TOLD_FOR)
+            .map(|(_, keys)| keys.clone())
+            .unwrap_or_default();
+        // Someone else's first, then the caller's own other sessions: each newest first, as the feed has them.
+        let mut rows: Vec<&Value> = feed["sessions"]
+            .as_array()
+            .map(|a| a.iter().collect())
+            .unwrap_or_default();
+        rows.sort_by_key(|r| r["mine"].as_bool() == Some(true));
+        let lines: Vec<(String, String)> = rows
+            .into_iter()
+            .filter(|r| r["session_id"].as_str() != Some(id))
+            .filter(|r| r["key"].as_str().is_some_and(|k| !told.contains(k)))
+            .filter(|r| r["repo"].as_str().map(|x| x.trim().to_lowercase()) == Some(repo.clone()))
+            .filter_map(|r| {
+                let task = r["task"].as_str()?;
+                let why = same_work(&request, task)?;
+                let whose = match r["mine"].as_bool() {
+                    Some(true) => "You, in another session".to_string(),
+                    _ => r["person"].as_str().unwrap_or("someone").to_string(),
+                };
+                let harness = r["harness"]
+                    .as_str()
+                    .map(|h| format!(" ({h})"))
+                    .unwrap_or_default();
+                let last = match r["last"]["tool"].as_str() {
+                    Some(tool) => {
+                        let on = r["last"]["target"]
+                            .as_str()
+                            .map(|t| format!(" {t}"))
+                            .unwrap_or_default();
+                        format!(
+                            "; last {tool}{on} {} ago",
+                            ago(now, r["at"].as_i64().unwrap_or(now))
+                        )
+                    }
+                    None => String::new(),
+                };
+                Some((
+                    r["key"].as_str().unwrap_or_default().to_string(),
+                    format!(
+                        "{whose}{harness}, started {} ago: {task}{last} ({why})",
+                        ago(now, r["started_at"].as_i64().unwrap_or(now))
+                    ),
+                ))
+            })
+            .take(MAX_OVERLAPS)
+            .collect();
+        if !lines.is_empty() {
+            let mut t = self.told.lock().unwrap();
+            t.retain(|_, (at, _)| at.elapsed() < TOLD_FOR);
+            if t.len() >= MAX_TOLD
+                && !t.contains_key(&asker)
+                && let Some(oldest) = t
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                t.remove(&oldest);
+            }
+            let (at, keys) = t
+                .entry(asker)
+                .or_insert_with(|| (Instant::now(), BTreeSet::new()));
+            *at = Instant::now();
+            keys.extend(lines.iter().map(|(k, _)| k.clone()));
+        }
+        Ok(lines.into_iter().map(|(_, line)| line).collect())
+    }
+
     /// The open sessions of `scope`, newest heartbeat first, for `who`, whom the server let read it. Refused ([`Off`])
     /// while its org's feed is off, and in a person's own memory.
     pub async fn read(&self, store: &Store, scope: &Scope, who: &Principal) -> Result<Value> {
@@ -341,9 +480,11 @@ impl Table {
 
     /// Drops `who`'s session `id` in `scope`: it has ended.
     pub fn end(&self, scope: &Scope, who: &Principal, id: &str) {
+        let key = (norm_id(who.user()), id.to_string());
         if let Some(s) = self.sessions.lock().unwrap().get_mut(scope) {
-            s.remove(&(norm_id(who.user()), id.to_string()));
+            s.remove(&key);
         }
+        self.told.lock().unwrap().remove(&key);
     }
 
     /// Drops every session of `user` in `org` (every org with `None`): they are forgotten.
@@ -382,6 +523,82 @@ fn name(v: &Value, max: usize) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// The issue ids `text` names: keys such as `ENG-142` (uppercase, as trackers write them) and numbers such as `#88`.
+fn issue_ids(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '#'))
+        .filter_map(|t| {
+            let t = t.trim_matches('-');
+            if let Some(n) = t.strip_prefix('#') {
+                return (!n.is_empty() && n.len() <= 7 && n.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| t.to_string());
+            }
+            let mut parts = t.split('-');
+            let key = parts.next()?;
+            let rest: Vec<&str> = parts.collect();
+            let keyed = (2..=10).contains(&key.len())
+                && key.starts_with(|c: char| c.is_ascii_uppercase())
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && !NOT_ISSUES.contains(&key.trim_end_matches(|c: char| c.is_ascii_digit()));
+            let numbered = !rest.is_empty()
+                && rest
+                    .iter()
+                    .all(|p| (1..=7).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+            (keyed && numbered).then(|| t.to_string())
+        })
+        .collect()
+}
+
+/// The words of `text` that say what the work is, each cut to its stem: no issue ids, no [`PLAIN_WORDS`], none under
+/// three letters.
+fn work_words(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| w.chars().count() >= 3 && !w.chars().all(|c| c.is_ascii_digit()))
+        .filter(|w| !PLAIN_WORDS.contains(&w.as_str()))
+        .map(|w| {
+            for end in ["ing", "ed", "es", "s"] {
+                if let Some(stem) = w.strip_suffix(end)
+                    && stem.chars().count() >= 3
+                {
+                    return stem.to_string();
+                }
+            }
+            w
+        })
+        .filter(|w| !PLAIN_WORDS.contains(&w.as_str()))
+        .collect()
+}
+
+/// Why `task` (another session's line) is the same work as `request`: an issue id both name, else most of the line's
+/// own words (two at least, and two in three) said in the request. None when neither.
+fn same_work(request: &str, task: &str) -> Option<String> {
+    let shared: Vec<String> = issue_ids(request)
+        .intersection(&issue_ids(task))
+        .cloned()
+        .collect();
+    if !shared.is_empty() {
+        return Some(format!("same issue {}", shared.join(", ")));
+    }
+    // Its first word is what is being done to it (`Fixing`, `Adding`): the rest is what.
+    let what = task.split_once(char::is_whitespace).map_or("", |(_, w)| w);
+    let line = work_words(what);
+    let said = work_words(request);
+    let n = line.intersection(&said).count();
+    (n >= 2 && n * 3 >= line.len() * 2).then(|| "a similar task".to_string())
+}
+
+/// `at` (µs) before `now`, in a few characters.
+fn ago(now: i64, at: i64) -> String {
+    let secs = (now - at).max(0) / 1_000_000;
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        _ => format!("{} h", secs / 3600),
+    }
+}
+
 /// The task line in the routing model's answer `said`: its first line, without quotes or a closing stop, redacted, at
 /// most [`MAX_TASK`] characters. None for `none` or nothing.
 fn task_line(said: &str) -> Option<String> {
@@ -399,14 +616,7 @@ fn task_line(said: &str) -> Option<String> {
 /// The feed `feed` ([`Table::read`]) as an agent reads it (`working_now`): a line per open session, newest first.
 pub fn as_text(feed: &Value) -> String {
     let now = now_micros();
-    let ago = |at: i64| {
-        let secs = (now - at).max(0) / 1_000_000;
-        match secs {
-            0..60 => format!("{secs} s"),
-            60..3600 => format!("{} min", secs / 60),
-            _ => format!("{} h", secs / 3600),
-        }
-    };
+    let ago = |at: i64| ago(now, at);
     let sessions = feed["sessions"]
         .as_array()
         .map(Vec::as_slice)
