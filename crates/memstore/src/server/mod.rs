@@ -9352,7 +9352,8 @@ async fn handle(
         //   platform's operator, or a super admin, signed in as themselves, who read all of the org's memory.
         // - `about`: the caller's own About you (`/about`): a person signed in as themselves, in the org;
         // - `context`: the org's and its teams' context (`/browse` `context`): whoever reads the org.
-        // A server before these says neither, so a host hides those pages there.
+        // - `open_traces`: every member's traces, unnamed (`/browse` `open_traces`): the org's members, while it opens them.
+        // A server before these says none of them, so a host hides those pages there.
         // `/admin` itself is refused to every key (a directory key manages its org's members only), to a provisioner
         // and on a server that identifies no one.
         let org = scope.as_ref().ok().and_then(|s| s.org_name());
@@ -9373,6 +9374,7 @@ async fn handle(
                         "advice_everyone": reads_all && reads,
                         "about": themselves(&state, &via) && member,
                         "context": reads && member,
+                        "open_traces": manages && member && d.opens_traces(o),
                     });
                     (o.clone(), can)
                 })
@@ -10378,10 +10380,19 @@ async fn handle(
         if forget_route {
             let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let store = state.store.read().unwrap().clone();
-            let eid = args["episode_id"].as_str().unwrap_or_default();
+            // A whole trace of theirs, by the id `/browse {op: "open_traces"}` lists it under, or one episode.
+            let trace = args["trace"].as_str().filter(|t| !t.trim().is_empty());
+            let eid = trace.unwrap_or(args["episode_id"].as_str().unwrap_or_default());
             return Ok(match writes {
-                Writes::Scope => match forget(&state, &store, &scope, &who, eid).await {
-                    Ok(_) => reply(StatusCode::OK, json!({"forgotten": eid})),
+                Writes::Scope => match async {
+                    match trace {
+                        Some(t) => Box::pin(forget_trace(&state, &store, &scope, &who, t)).await,
+                        None => forget(&state, &store, &scope, &who, eid).await.map(drop),
+                    }
+                }
+                .await
+                {
+                    Ok(()) => reply(StatusCode::OK, json!({"forgotten": eid})),
                     Err(e) => match e.downcast_ref::<ToolError>() {
                         Some(m) if eid.trim().is_empty() => {
                             reply(StatusCode::BAD_REQUEST, json!({"error": m.0}))
@@ -12018,6 +12029,37 @@ async fn handle(
                 },
             });
         }
+        // Every member's traces, for each member of an org that opens them (`Settings::open_traces`): read only, and
+        // with no one's name (`crate::transcripts::open_list`).
+        if req["op"] == "open_traces" || req["op"] == "open_trace" {
+            if !reads_open_traces(&store, &scope, &who, &via).await {
+                return Ok(reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "this memory's traces are not open to you: only an org whose open_traces setting is on shows them, to its members signed in as themselves, in the org's own memory"}),
+                ));
+            }
+            let done = match req["op"] == "open_traces" {
+                true => Box::pin(crate::transcripts::open_list(&store, &scope, &who, &req))
+                    .await
+                    .map(Some),
+                false => Box::pin(crate::transcripts::open_read(&store, &scope, &who, &req)).await,
+            };
+            return Ok(match done {
+                Ok(Some(v)) => {
+                    crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                    reply(StatusCode::OK, v)
+                }
+                Ok(None) => reply(StatusCode::NOT_FOUND, json!({"error": "no such trace"})),
+                Err(e) => {
+                    eprintln!("open traces read failed: {e:#}");
+                    crate::report::failure("open traces read", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "browse failed"}),
+                    )
+                }
+            });
+        }
         let every_session = every_session(&store, &scope, &who, &via, superuser).await;
         let reader = crate::browse::Reader {
             who: &who,
@@ -13019,6 +13061,17 @@ async fn every_session(
                 }),
             None => false,
         }
+}
+
+/// Whether `who` reads every member's traces in `scope`: a member of its org signed in as themselves, never a key, in
+/// the org's own memory (a team's stays its own), while the org opens them (`Settings::open_traces`).
+async fn reads_open_traces(store: &Store, scope: &Scope, who: &Principal, via: &SignIn) -> bool {
+    let (None, Scope::NamedOrg(org)) = (&via.key, scope) else {
+        return false;
+    };
+    Box::pin(crate::people::directory::Directory::load(store))
+        .await
+        .is_ok_and(|d| d.opens_traces(org) && d.access(who.user(), via).contains_key(org))
 }
 
 async fn key_caller(state: &State, via: &SignIn) -> Option<((String, i64), String)> {
@@ -25263,6 +25316,49 @@ async fn forget(
         ))
         .into())
     }
+}
+
+/// `/forget {trace}`: every part of one of the caller's own transcripts, in every version, so no one reads any of it
+/// again. All but the first part go in one commit, then the first as [`forget`] takes any part, with the copies made
+/// of the session's exports: stopped between the two, the trace is still listed, and asking again finishes it. The
+/// same answer for a trace that isn't theirs as for one that doesn't exist.
+async fn forget_trace(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    trace: &str,
+) -> Result<()> {
+    let parts = crate::transcripts::own_parts(store, scope, who, trace).await?;
+    let Some((first, rest)) = parts.split_first() else {
+        return Err(ToolError(format!("no trace {trace} of yours in {scope}")).into());
+    };
+    if !rest.is_empty() {
+        let vis = store.fresh_visibility(scope, MAIN).await?;
+        let mut ids: Vec<String> = vec![];
+        for p in rest {
+            ids.push(p.clone());
+            ids.extend(crate::transcripts::other_versions(&vis, p));
+        }
+        let mine = |source: &str| crate::transcripts::is_theirs(source, who.user());
+        let also: Vec<(String, &crate::IsAuthor<'_>)> = ids[1..]
+            .iter()
+            .map(|id| (id.clone(), &mine as &crate::IsAuthor<'_>))
+            .collect();
+        if store
+            .forget_with(scope, who.user(), &ids[0], &mine, &also)
+            .await?
+            .is_none()
+        {
+            return Err(ToolError(format!("no trace {trace} of yours in {scope}")).into());
+        }
+        for id in &ids {
+            if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", id).await {
+                eprintln!("training log: not purged of episode {id}: {e:#}");
+            }
+        }
+    }
+    forget(state, store, scope, who, first).await.map(drop)
 }
 
 /// A person's About you (`/about`), one `op` of: `get` (their basics, switches and lines), `set` (`about`: basics

@@ -125,6 +125,11 @@ none is installed, and checks once a day for a newer one. With a client built fr
   with `AMPUP_MEMORY_TRANSCRIPTS=0`, unless a scope sets `transcripts: true`. Forgetting a part forgets every version
   of it, for your admins too, and a part you forgot is never sent again. `get_episode {"document":
   "transcripts/claude-code/<session>/"}` lists a session's parts.
+- **An org that publishes traces.** In an org whose `open_traces` setting is on, every member reads every member's
+  transcripts, those kept before it was turned on too, without names. Everything you run with that org selected is
+  shared as it is kept, private repositories included: select it only where you mean to
+  (`AMPUP_MEMORY_ORG`), and set `AMPUP_MEMORY_CAPTURE=off` where you don't. `POST /forget {"trace": "<id>"}` takes one
+  of yours back whole. One still running goes on sharing what it gains after that.
 - **Starter memory.** At session start the repo's `CLAUDE.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
   `.claude/rules` and `.cursor/rules`, and your Claude Code memory files for the repo, are imported into your own
   memory (`?scope=mine`), which no teammate reads. At most 40 files of up to 64 KB; a file is sent again only when

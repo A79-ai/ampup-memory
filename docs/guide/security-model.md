@@ -156,6 +156,10 @@ ampup-memory apikey revoke laptop
   the org sets `transcripts: false`) are theirs too, and their org's admins read them through `/admin` alone
   (`transcripts`, `transcript`, `conversation` with `full`), each read audited with whose it was; an org turns that off
   with `transcripts_admins: false` (or `activity: false`). No search, extraction, profile or advice reads them.
+- An org made to publish traces (`open_traces: true`, which only the operator sets; its admins may set it false) shows
+  each member's transcripts to every member signed in as themselves, never to a key: read only, with no author, and
+  with email addresses and home directories' names masked. Secrets are redacted as in every transcript; names, code
+  and anything else a session said are not. Only its author (or a forget by an admin) deletes one.
 - Their notes and own advice reach their org's admins (and the operator) one way: `/admin {"op": "advice_as"}`, the
   advice the member would be served for a question, now or as memory stood at a time, as they would be served it.
   It is a read only (no session, nothing recorded as served), only for a member the directory holds, and each ask is

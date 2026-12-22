@@ -2538,6 +2538,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     checked += trace_sessions_and_links_reach_only_readers(s, &carol, &person, &a_ingest).await;
     checked += trace_monitors_reach_only_admins(s, &carol, &person, keys).await;
     checked += transcripts_reach_only_admins(s, &carol, &person, keys).await;
+    checked += open_traces_reach_only_members(s, &carol, &person, keys).await;
     checked += live_feed_reaches_only_readers(s, &carol, &person, keys).await;
 
     // Taken out of the org, carol's personal key goes with her: refused on every read, at once.
@@ -3015,6 +3016,185 @@ async fn transcripts_reach_only_admins(
     .await;
     assert!(raw.contains(kept_tag), "{raw}");
     checked + 1
+}
+
+/// An org that opens its traces (`Settings::open_traces`, which only the operator turns on): its members read each
+/// other's transcripts, with no name on them, and nothing more of each other's. No one outside it, no key and no
+/// team's selection reads them; only its author deletes one, and then no one reads it, nor is it kept again.
+async fn open_traces_reach_only_members(
+    s: &str,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+    [a_ingest, a_reader, b_writer]: [&str; 3],
+) -> usize {
+    let mut checked = 0;
+    let (alice, bob, gary) = (
+        person("alice@acme.com"),
+        person("bob@acme.com"),
+        person("gary@globex.com"),
+    );
+    let (one, two) = ("xopentraceone", "xopentracetwo");
+    let session = "s-xopentrace";
+    let part = |from: u64, said: &str| {
+        json!({"harness": "claude-code", "repo": "launch", "session_id": session, "from": from,
+               "text": format!("Result of Bash (call 1):\n  /Users/carolhome/launch by carol@acme.com {said}")})
+    };
+    let keep = |bearer: &str, part: Value| {
+        let (url, bearer) = (format!("{s}/transcripts?org=acme"), bearer.to_string());
+        async move {
+            let (status, body) = post(&url, &bearer, &part).await;
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()
+        }
+    };
+    for (from, said) in [(0, one), (4, two)] {
+        assert_eq!(keep(carol, part(from, said)).await["kept"], true);
+    }
+    let browse = |sel: &str, bearer: &str, req: Value| {
+        let (url, bearer) = (format!("{s}/browse{sel}"), bearer.to_string());
+        async move { post(&url, &bearer, &req).await }
+    };
+    let list = json!({"op": "open_traces"});
+    let set = |on: bool, team: Option<&str>| json!({"op": "set_settings", "org": "acme", "team": team, "settings": {"open_traces": on}});
+    let admin_url = format!("{s}/admin");
+
+    // Off until the operator turns it on: not its admin, nor for a team.
+    let (status, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = post(&admin_url, &alice, &set(true, None)).await;
+    assert_eq!(
+        status, 403,
+        "an org admin opened its members' traces: {body}"
+    );
+    let (status, body) = post(&admin_url, ADMIN_KEY, &set(true, Some("a1"))).await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert_eq!(status, 403, "{body}");
+    admin(s, set(true, None)).await;
+
+    // Bob reads Carol's, whole, and not whose it is. His own of the same session id is another trace.
+    assert_eq!(keep(&bob, part(0, "xopentracebob")).await["kept"], true);
+    let (status, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("carol"), "whose it is reached bob: {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let ids = |mine: bool| -> Vec<String> {
+        v["traces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["mine"] == mine)
+            .filter_map(|t| t["id"].as_str())
+            .filter(|t| t.contains(session))
+            .map(String::from)
+            .collect()
+    };
+    let (theirs, own) = (ids(false), ids(true));
+    assert!(theirs.len() == 1 && own.len() == 1, "{body}");
+    let open = json!({"op": "open_trace", "id": theirs[0]});
+    let (status, body) = browse("?org=acme", &bob, open.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(one) && body.contains(two) && !body.contains("xopentracebob"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("carol"),
+        "her address or home directory reached bob: {body}"
+    );
+    checked += 2;
+
+    // No one outside the org, no key, and no team's selection.
+    for (sel, who, what) in [
+        ("?org=acme", gary.as_str(), "another org's admin"),
+        ("?org=globex", gary.as_str(), "an org that opens none"),
+        ("?org=acme", a_ingest, "acme's ingest key"),
+        ("?org=acme", a_reader, "acme's reader key"),
+        ("?org=acme", b_writer, "a team's writer key"),
+        ("", a_reader, "acme's reader key"),
+        ("?org=acme&team=a1", carol, "a team's reader"),
+    ] {
+        for req in [&list, &open] {
+            let (status, body) = browse(sel, who, req.clone()).await;
+            assert!(
+                matches!(status, 401 | 403),
+                "{what}: {req}: {status} {body}"
+            );
+            assert!(
+                !body.contains(one) && !body.contains(session),
+                "{what}: {body}"
+            );
+            checked += 1;
+        }
+    }
+    // It opens nothing else: the admins' reads, everyone's sessions and the part itself stay refused to Bob.
+    for op in ["transcripts", "activity"] {
+        let (status, body) = post(&admin_url, &bob, &json!({"op": op, "org": "acme"})).await;
+        assert_eq!(status, 403, "{op}: {body}");
+        checked += 1;
+    }
+    let (status, body) = browse(
+        "?org=acme",
+        &bob,
+        json!({"op": "agent_sessions", "whose": "all"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let document = json!({"document": format!("transcripts/claude-code/{session}/00000004")});
+    let (_, raw) = mcp_call(s, "?org=acme", &bob, "get_episode", document).await;
+    assert!(!raw.contains(two), "{raw}");
+    checked += 2;
+
+    // Only she deletes it, whole: not Bob, nor the org's admin through this.
+    let forget = json!({"trace": theirs[0]});
+    let forget_url = format!("{s}/forget?org=acme");
+    for who in [&bob, &alice, &gary] {
+        let (status, body) = post(&forget_url, who, &forget).await;
+        assert!(matches!(status, 403 | 404), "{status} {body}");
+    }
+    // Nor did asking for hers take his own of the same session id.
+    let bobs = json!({"op": "open_trace", "id": own[0]});
+    let (status, body) = browse("?org=acme", &bob, bobs).await;
+    assert!(status == 200 && body.contains("xopentracebob"), "{body}");
+    let (status, body) = browse("?org=acme", &bob, open.clone()).await;
+    assert!(
+        status == 200 && body.contains(one) && body.contains(two),
+        "{body}"
+    );
+    let (status, body) = post(&forget_url, carol, &forget).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = browse("?org=acme", &bob, open.clone()).await;
+    assert_eq!(status, 404, "a deleted trace is read: {body}");
+    let (status, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert!(status == 200 && !body.contains(&theirs[0]), "{body}");
+    // Nor by the admins' own read, once the org lets them again.
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "settings": {"transcripts_admins": true}}),
+    )
+    .await;
+    let (status, body) = post(
+        &admin_url,
+        ADMIN_KEY,
+        &json!({"op": "transcripts", "org": "acme", "session": session, "user": "carol@acme.com"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains(session), "a deleted trace is listed: {body}");
+    for (from, said) in [(0, one), (4, two)] {
+        assert_eq!(keep(carol, part(from, said)).await["kept"], false);
+    }
+    checked += 6;
+
+    // Its admin turns it off, and Bob reads none.
+    let (status, body) = post(&admin_url, &alice, &set(false, None)).await;
+    assert_eq!(status, 200, "{body}");
+    for req in [list, json!({"op": "open_trace", "id": own[0]})] {
+        let (status, body) = browse("?org=acme", &bob, req).await;
+        assert_eq!(status, 403, "{body}");
+        checked += 1;
+    }
+    checked
 }
 
 /// Trace monitoring (`POST /traces/monitors`: scoring rules, alert rules, the webhook, firings) is the org's

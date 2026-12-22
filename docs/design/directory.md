@@ -83,7 +83,7 @@ Resolution goes through `tenants`, never the name: a tenant renamed later keeps 
   `member.attrs` events stay in the append-only directory log (readable by the operator and the catalog owner
   only), but the fold drops their attributes on `member.remove`, so no `show` serves them.
 - **Templates.** A platform sets its own template's settings and schema; `limits` (they spend the deployment's
-  budget), the models, `train_log` and `advice_traces` are the operator's, and a platform's `clear` resets only
+  budget), the models, `train_log`, `advice_traces` and turning `open_traces` on are the operator's, and a platform's `clear` resets only
   what it may set. Values are checked as `SetSettings` checks them (`directory::check_values`). A template schema
   (a built-in, by name) is given, `if_unset`, to any of the platform's tenants that has none, on that tenant's
   next request on each server: one look per org and schema name per server process.
@@ -210,7 +210,8 @@ Callers are the ones in the review's threat model. In the table, ✓ means allow
 | Read the operator's audit; `snapshot`; `check_directory` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | admin file key only for the operator's audit | ✗ | — | `directory_change` |
 | `/ingest`, `/acl`, `/closure`, `/team`, `/metrics` (public port) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | `/ingest` into the tenant it names, ACLs translated | admin file key | ✗ | — | `server/mod.rs:require_admin` |
 | `POST /sessions/prs`: what became of a PR, added to the sessions that link it (no directory event; a session row) | ✗ | their own sessions | their own sessions | the sessions of a member it signs in | a writer key: its user's own; a recorder key: the member it names in `x-memstore-as`; the org's own `ingest` key (no team's, in the org's memory, acting for nobody): every session of the org's memory that links the PR, whoever's, answered with a count only; a team's `ingest` key, another org's, or any with `x-memstore-as`: ✗ | ✗ | its user's own, in its server's scope | the tenant member's own | its own (none) | its own | — | `server/mod.rs:org_connector` (`handle`'s ingest-read gate and the sessions route); `sessions::pr_event` |
-| `set_tenant_template` (`platform.template`) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | its own, never `limits`, `reads`, `require_mfa`, `require_sso`, models, `train_log` or `advice_traces`; its `clear` keeps the operator's part | ✓ (any platform, models too; never the three sign-in and read settings) | ✗ | ✓ | `tenants::plan_template`; `directory_change` |
+| `SetSettings` of `open_traces` (`org.settings`): the org's members read each other's transcripts, unnamed | ✗ | ✗ | own: `false` only | `false` only (as whoever it signs in) | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ (any org) | ✓ | `plan`; read by `reads_open_traces` |
+| `set_tenant_template` (`platform.template`) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | its own, never `limits`, `reads`, `require_mfa`, `require_sso`, models, `train_log`, `advice_traces` or `open_traces: true`; its `clear` keeps the operator's part | ✓ (any platform, models too; never the three sign-in and read settings) | ✗ | ✓ | `tenants::plan_template`; `directory_change` |
 | `member.attrs` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | a member of its own tenant, from the user's headers | ✗ | ✗ | ✓ | `tenants::enroll` |
 
 ## 3. Trust boundaries and assumptions
