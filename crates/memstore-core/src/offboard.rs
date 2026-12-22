@@ -2767,7 +2767,8 @@ impl Store {
     }
 
     /// Delete for good the episodes retracted in one namespace (deleted at their source, `POST /retract`)
-    /// or past its retention policy: their rows and bodies, the facts citing them, those facts' backfilled
+    /// or past its retention policy, or of a session its author forgot whole (`crate::SESSION_FORGOTTEN`): their rows and
+    /// bodies, the facts citing them, those facts' backfilled
     /// quotes, the closures they are evidence for, the records of their extraction, and the namespace's search
     /// indexes. The retraction rows
     /// stay (they hold only ids), so a late retry of a purged episode is still retracted, but for one a delete by
@@ -2915,6 +2916,12 @@ impl Store {
             });
             gone.retain(|id| now.hidden.contains(id));
         }
+        // What reached a session after its author forgot it is hidden by that alone, and goes with the rest of it. What
+        // says it was forgotten stays.
+        let forgotten: HashSet<String> = crate::in_forgotten_sessions(&episodes, &settled)
+            .into_iter()
+            .collect();
+        gone.extend(forgotten.iter().cloned());
         let retention = read(RETENTION).await?;
         let (now_policy, then_policy) = (
             crate::newest_retention(&retention, &on_main)?,
@@ -2927,8 +2934,8 @@ impl Store {
             .filter(|id| expired_then.contains(id))
             .collect();
         // What a delete holds goes whole, past its retention or not. The rest may be written again and be current: one
-        // released, and one past its retention, by a new time.
-        again.retain(|id, _| gone.contains(id));
+        // released, and one past its retention, by a new time. Nothing written to a session its author forgot is current.
+        again.retain(|id, _| gone.contains(id) && !forgotten.contains(id));
         let mut again: HashSet<String> = again.into_keys().collect();
         again.extend(expired.into_iter().filter(|id| !gone.contains(id)));
         gone.extend(again.iter().cloned());
@@ -2940,6 +2947,9 @@ impl Store {
         // A person's profile version that names any of them goes with them (its lines hold their notes' words), as
         // does one an earlier purge should have taken and didn't finish.
         gone.extend(self.profiles_naming(ns, &episodes, &gone).await?);
+        for id in episodes.iter().flat_map(crate::session_markers) {
+            gone.remove(id);
+        }
         // Only those still stored: a purge run again finds the rest of what it left, nothing more.
         let stored: HashSet<String> = episodes
             .iter()
