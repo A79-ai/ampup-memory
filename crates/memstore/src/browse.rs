@@ -1641,11 +1641,18 @@ pub(crate) fn once_each<F: std::borrow::Borrow<Fact>>(mut facts: Vec<F>) -> Vec<
     facts
 }
 
-/// The advice the caller may read, each with its note's text.
+/// The advice the caller may read, each with its note's text: every page of it, not the listing's first.
 async fn advice(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Value>> {
-    let req = json!({"op": "advice", "include": "text"});
-    let listed = crate::listing::advice(store, session, who, &req).await?;
-    Ok(listed["advice"].as_array().cloned().unwrap_or_default())
+    let mut req = json!({"op": "advice", "include": "text", "limit": crate::listing::MAX_ADVICE});
+    let mut all = Vec::new();
+    loop {
+        let listed = crate::listing::advice(store, session, who, &req).await?;
+        all.extend(listed["advice"].as_array().cloned().unwrap_or_default());
+        match listed["cursor"].as_str() {
+            Some(next) => req["cursor"] = json!(next),
+            None => return Ok(all),
+        }
+    }
 }
 
 /// The root's folders and how many each holds as the caller reads them, by name.
@@ -1900,9 +1907,10 @@ async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result
         anyhow::Ok(n)
     };
     let read_advice = async {
-        let n = advice(store, session, who).await?.len();
+        let req = json!({"op": "advice", "limit": 1});
+        let listed = crate::listing::advice(store, session, who, &req).await?;
         crate::phases::mark("ls advice");
-        anyhow::Ok(n)
+        anyhow::Ok(listed["count"].as_u64().unwrap_or_default() as usize)
     };
     let (eps, entities, advice) = tokio::try_join!(read_eps, read_facts, read_advice)?;
     Ok(vec![
