@@ -47,8 +47,12 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   path or a command's first word). Only the session's owner sends one (anyone else's gets 404), and who started it,
   its harness and its repository come from the session's own record. It is kept in the server's memory alone, for
   2 minutes after the last one, and goes at once when the session ends or its person is forgotten. Readers of the
-  memory it runs in read it with `/browse {"op": "live"}`, while the org's `live_feed` setting is on (403 while off;
-  always on for `serve --local`, whose one caller reads it).
+  memory it runs in read it with `/browse {"op": "live"}` (and agents with the MCP tool `working_now`), while the
+  org's `live_feed` setting is on (403 while off; always on for `serve --local`, whose one caller alone reads it and
+  whose sessions alone it holds: a person named in `x-memstore-user` is told `{"live_feed": false}`). Each session
+  there has a `task`, what it was asked to do in a few words, once the routing model has written it from the
+  session's first request (null before, and where the server has no routing model); readers see that line, never the
+  request. Its `last` step is null until its first heartbeat.
 - `/sessions/prs` reports what became of a pull request a session opened or pushed to (`merged`, `closed`,
   `reverted`, `regression`). A revert or a regression marks its sessions failed; a merge marks them succeeded
   (0.5, then 1 once it has stood 14 days).

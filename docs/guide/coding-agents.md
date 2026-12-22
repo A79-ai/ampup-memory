@@ -92,7 +92,10 @@ none is installed, and checks once a day for a newer one. With a client built fr
   its name alone outside the repo; a command's first word, never its arguments), redacted, with a subagent's
   `agent_id`. Who, which agent and which repo come from the session's own record. The server keeps it in memory for
   2 minutes, and only while the org's `live_feed` setting is on, which shows the org's readers of that memory what
-  each agent is doing now. Once the server answers that the feed is off, the session sends no more.
+  each agent is doing now. Once the server answers that the feed is off, the session sends no more. While it is on,
+  the routing model also writes the session's task line from its first prompt (what it was asked to do, in a few
+  words, such as "Fixing the login bug ENG-142"): teammates see that line, never the prompt. Agents read the feed
+  with the MCP tool `working_now`.
 - **Recall.** Facts the memory holds about the repo are asked for once the session is open, in it, and reach Claude
   with the next hook (the first prompt); the first prompt's best-matching facts come with the advice.
 - **Ended with its trace.** SessionEnd ends the session with a trace (each prompt, each answer shortened, each tool
