@@ -2466,12 +2466,13 @@ async fn a_body_is_read_only_once_its_sender_is_known() {
     assert_eq!(got, None, "a member's body was not waited for");
 }
 
-/// A batch costs its rows: with five requests a minute, a `/search` of five queries spends alice's minute and
-/// her next query waits, while bob's bucket is his own.
+/// A batch costs its rows: with five requests an hour, a `/search` of five queries spends alice's hour and
+/// her next query waits, while bob's bucket is his own. An hour, not a minute: a minute's bucket gets a request back
+/// after 12 s, and on a busy machine the batch of 50 has taken longer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_costs_a_token_per_query() {
     let (s, issuer, _dir) = start_tuned(true, |o| Options {
-        rate_limit: Some("5/min".into()),
+        rate_limit: Some("5/hour".into()),
         ..o
     })
     .await;
