@@ -9,3 +9,6 @@ reports/evals/*.jsonl
 .DS_Store
 __pycache__/
 
+
+# A customer pull key made by tools/deploy/onprem/access.sh, if ever moved here: never commit it.
+*-pull.json
