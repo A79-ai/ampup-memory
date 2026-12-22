@@ -652,7 +652,8 @@ pub async fn read(
             if !text.is_empty() {
                 text.push_str("\n\n");
             }
-            text.push_str(&String::from_utf8_lossy(b));
+            // Without the line that says how far it goes ([`ending`]), which is for the store alone.
+            text.push_str(ended(&String::from_utf8_lossy(b), p.0).0);
             parts.push(
                 json!({"from": p.0, "episode_id": p.1, "sent_at": at(p.2), "bytes": b.len()}),
             );
