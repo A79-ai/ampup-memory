@@ -2428,6 +2428,7 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
         }
         if !rest.is_empty() {
             store.commit_record(&scope, &asker, &rest).await?;
+            note_landed(&store, &scope, &rest);
         }
         drop(turns);
         anyhow::Ok(())
@@ -3793,9 +3794,26 @@ async fn taken(
     episodes: &[Episode],
 ) -> Result<std::collections::HashSet<String>> {
     let view = store.lagging_view(scope, MAIN).await?;
+    let part = |e: &Episode| {
+        let (session, part) = session_part(e.document.as_deref()?)?;
+        Some((session.to_string(), part))
+    };
+    let vis = match episodes.iter().any(|e| part(e).is_some()) {
+        true => Some(store.lagging_visibility(scope, MAIN).await?),
+        false => None,
+    };
+    // A part holding some of one its person forgot since ([`placed`]).
+    let over_gone = |e: &Episode| {
+        let (Some(vis), Some((session, p))) = (&vis, part(e)) else {
+            return false;
+        };
+        parts_in(vis, &session)
+            .iter()
+            .any(|k| k.gone && k.part.overlaps(&p))
+    };
     let taken: std::collections::HashSet<String> = episodes
         .iter()
-        .filter(|e| view.is_taken(&e.episode_id))
+        .filter(|e| view.is_taken(&e.episode_id) || over_gone(e))
         .map(|e| e.episode_id.clone())
         .collect();
     if !taken.is_empty() {
@@ -3836,9 +3854,10 @@ pub(crate) async fn commit_unless_held(
     let (store, scope_of, actor, ep) =
         (store.clone(), scope.clone(), actor.to_string(), ep.clone());
     landed(scope, turn, async move {
-        store
-            .commit_record(&scope_of, &actor, std::slice::from_ref(&ep))
-            .await
+        let one = std::slice::from_ref(&ep);
+        store.commit_record(&scope_of, &actor, one).await?;
+        note_landed(&store, &scope_of, one);
+        Ok(())
     })
     .await?;
     // The commit runs on a task of its own, whose marks the request's line doesn't have: the wait for it, apart
@@ -4103,8 +4122,8 @@ impl Part {
 }
 
 /// The document part `p` of session `id`'s conversation is a version of: below [`conversation_key`], by its entries,
-/// so a session's parts list in order and a part sent again (from the same entry, to the same or a later one) is a
-/// document beside the one before, which [`stitched`] reads in its place.
+/// so a session's parts list in order. One sent again from the same entry with more is kept from where the one before
+/// ends ([`placed`]).
 fn part_key(id: &str, p: Part) -> String {
     format!("{}/{:010}-{:010}", conversation_key(id), p.from, p.to)
 }
@@ -4128,56 +4147,401 @@ fn both_ends_of(s: &str, max: usize) -> String {
     )
 }
 
-/// Session `id`'s conversation as its hook's parts hold it ([`part_key`]), read as `who` (None: whatever their ACL,
-/// as an admin reads their people's activity, `crate::activity`): each part once, in order of its entries, the one
-/// reaching furthest where two start at the same entry (a part sent again once more was said), within
-/// [`MAX_TRANSCRIPT`] (its start and its end). None where the session has no part `who` may read.
+/// The entries the part of session `id`'s conversation kept as document `key` holds ([`part_key`]).
+fn part_of(id: &str, key: &str) -> Option<Part> {
+    let (from, to) = key
+        .strip_prefix(&conversation_key(id))?
+        .strip_prefix('/')?
+        .split_once('-')?;
+    Some(Part {
+        from: from.parse().ok()?,
+        to: to.parse().ok()?,
+    })
+}
+
+/// A part of a session's conversation as the memory has it: its entries, its newest version's episode, and whether
+/// it was taken away (forgotten, deleted, aged out).
+struct Kept {
+    part: Part,
+    episode: String,
+    gone: bool,
+}
+
+/// The parts of session `id`'s conversation on main as `vis` holds them.
+fn parts_in(vis: &crate::Vis, id: &str) -> Vec<Kept> {
+    vis.document_versions(&format!("{}/", conversation_key(id)))
+        .into_iter()
+        .filter_map(|(k, versions)| {
+            // Newest first.
+            let here = versions.iter().find(|v| !vis.is_gone(v));
+            Some(Kept {
+                part: part_of(id, k)?,
+                episode: here.or(versions.first())?.to_string(),
+                gone: here.is_none(),
+            })
+        })
+        .collect()
+}
+
+/// The parts this server committed that main's last state may not hold yet, by server, namespace and session, each
+/// with when: a read may be answered from the state before a commit ([`Store::lagging_visibility`]), and a part it
+/// doesn't show would be taken for lost and kept again. Only what [`placed`] reads, and only until the state holds
+/// it, which says from then on whether it was taken away; at most [`LANDED_FOR`].
+type Landed = std::collections::HashMap<(usize, String, String), Vec<(Part, String, i64)>>;
+static LANDED: std::sync::LazyLock<std::sync::Mutex<Landed>> =
+    std::sync::LazyLock::new(Default::default);
+const LANDED_FOR: Duration = Duration::from_secs(3600);
+
+/// Notes those of `episodes` that are parts of a session's conversation as committed ([`LANDED`]).
+fn note_landed(store: &Store, scope: &Scope, episodes: &[Episode]) {
+    let now = now_micros();
+    let mut all = LANDED.lock().unwrap();
+    all.retain(|_, v| {
+        v.retain(|(_, _, at)| now - at < LANDED_FOR.as_micros() as i64);
+        !v.is_empty()
+    });
+    for e in episodes {
+        if let Some((session, part)) = e.document.as_deref().and_then(session_part) {
+            all.entry((store.server_id(), scope.namespace(), session.to_string()))
+                .or_default()
+                .push((part, e.episode_id.clone(), now));
+        }
+    }
+}
+
+/// Session `id`'s parts committed that `vis` doesn't hold yet ([`LANDED`]).
+fn landed_since(store: &Store, scope: &Scope, vis: &crate::Vis, id: &str) -> Vec<Kept> {
+    let key = (store.server_id(), scope.namespace(), id.to_string());
+    let mut all = LANDED.lock().unwrap();
+    let Some(v) = all.get_mut(&key) else {
+        return vec![];
+    };
+    v.retain(|(_, e, _)| vis.document_of(e).is_none());
+    let kept = v.iter().map(|(part, e, _)| Kept {
+        part: *part,
+        episode: e.clone(),
+        gone: false,
+    });
+    kept.collect()
+}
+
+/// The session a part's document `key` is of, and the entries it holds.
+fn session_part(key: &str) -> Option<(&str, Part)> {
+    let session = key.strip_prefix("sessions/")?.split('/').next()?;
+    Some((session, part_of(session, key)?))
+}
+
+impl Part {
+    fn overlaps(&self, other: &Part) -> bool {
+        self.from < other.to && other.from < self.to
+    }
+}
+
+/// Where a hook's part goes ([`placed`]).
+struct Placed {
+    /// The part kept from its start, with what that one's hook had left out ([`filled`]).
+    fill: Option<(Part, String)>,
+    /// What of it the memory doesn't have yet, and the entries that is. None: nothing to keep.
+    gain: Option<(Part, String)>,
+    /// How far the memory has the conversation on main, from where the part starts.
+    kept_to: u64,
+}
+
+/// What of part `p` of `who`'s session `id`, whose text is `said` (redacted), is new, and how far the parts on main
+/// already go from where it starts. A part is held for up to a minute before it is on main ([`hold_record`]), and
+/// lost if the server dies in that time, so the hook is told only what main has and its next part starts there: over
+/// what is held, or was committed since. That is cut from its front here, so nothing is kept twice, and a part no
+/// server has any more comes back with it.
+///
+/// A part its hook had to cut to size may not begin with what is kept: it is kept from the cut on ([`past_cut`]), and
+/// where what is kept was cut there, its start goes into that part ([`filled`]), so no two parts hold the same
+/// entries. One that begins otherwise is kept whole, beside what is, and [`stitched`] reads around it. Not where it
+/// holds a part its person forgot: the hook goes on past that one.
+async fn placed(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    p: Part,
+    said: String,
+) -> Result<Placed> {
+    let vis = store.lagging_visibility(scope, MAIN).await?;
+    let mut main = parts_in(&vis, id);
+    main.extend(landed_since(store, scope, &vis, id));
+    let mut have: BTreeMap<(u64, u64), (String, bool)> = main
+        .iter()
+        .map(|k| ((k.part.from, k.part.to), (k.episode.clone(), k.gone)))
+        .collect();
+    let mut held = std::collections::HashSet::new();
+    for (k, ep) in held_conversation(store, scope, Some(who), id) {
+        if let Some(h) = part_of(id, &k) {
+            held.insert((h.from, h.to));
+            let e = have.entry((h.from, h.to)).or_default();
+            if !e.1 {
+                e.0 = ep.episode_id.clone();
+            }
+        }
+    }
+    // Where the last forgotten part among the entries of `p` ends.
+    let over_gone = |p: Part| {
+        main.iter()
+            .filter(|k| k.gone && k.part.overlaps(&p))
+            .map(|k| k.part.to.min(p.to))
+            .max()
+    };
+    let reach = |mut at: u64| {
+        while let Some(to) = main
+            .iter()
+            .map(|k| (k.part.from, k.part.to))
+            .filter(|k| k.0 <= at && at < k.1 && k.1 <= p.to && !held.contains(k))
+            .map(|k| k.1)
+            .max()
+        {
+            at = to;
+        }
+        at
+    };
+    // The parts that follow on from its start, the furthest reaching of each start.
+    let (mut at, mut chain) = (p.from, vec![]);
+    while at < p.to
+        && let Some(((_, to), (ep, _))) = have.range((at, at + 1)..=(at, p.to)).next_back()
+    {
+        chain.push(ep.clone());
+        at = *to;
+    }
+    let mut texts = bodies(store, scope, chain.clone()).await?;
+    let texts: Option<Vec<String>> = chain
+        .iter()
+        .map(|e| Some(String::from_utf8_lossy(&texts.remove(e)?).into_owned()))
+        .collect();
+    // The first of them starts where its hook left some out, and this send has that: a new version of it, with both.
+    let fill = match (&texts, over_gone(p)) {
+        (Some(t), None) => t.first().and_then(|had| filled(&said, had)),
+        _ => None,
+    };
+    let fill = fill.and_then(|t| {
+        let ((from, to), _) = have
+            .range((p.from, p.from + 1)..=(p.from, p.to))
+            .next_back()?;
+        Some((
+            Part {
+                from: *from,
+                to: *to,
+            },
+            t,
+        ))
+    });
+    let rest = texts.and_then(|t| match gained(&said, &t) {
+        Some(rest) => Some(rest.to_string()),
+        // What follows a cut may still say some of what is kept: never where that holds a part they forgot.
+        None if over_gone(p).is_none() => past_cut(&said, &t).map(String::from),
+        None => None,
+    });
+    // What it gained, else all of it.
+    let (part, text) = match rest {
+        Some(rest) => (Part { from: at, to: p.to }, rest),
+        None => (p, said),
+    };
+    if part.from >= part.to || text.is_empty() {
+        return Ok(Placed {
+            fill,
+            gain: None,
+            kept_to: reach(p.from),
+        });
+    }
+    Ok(match over_gone(part) {
+        Some(past) => Placed {
+            fill: None,
+            gain: None,
+            kept_to: reach(past),
+        },
+        None => Placed {
+            fill,
+            gain: Some((part, text)),
+            kept_to: reach(p.from),
+        },
+    })
+}
+
+/// The least the end of a text has to say to tell where another goes on from it ([`end_in`]), in characters.
+const TELLING: usize = 40;
+
+/// Whether a line says its hook (`memstore_client::hook`'s `fit`, `head_and_tail`) or [`both_ends_of`] left some out
+/// there.
+fn cut_line(l: &str) -> bool {
+    let l = l.trim();
+    (l.starts_with("tool […] (") && l.ends_with(" steps left out)"))
+        || (l.starts_with("[… ") && l.ends_with(" characters left out …]"))
+}
+
+/// `text` before its first [`cut_line`], and from it on. None where nothing was left out.
+fn at_cut(text: &str) -> Option<(&str, &str)> {
+    let mut at = 0;
+    for l in text.split_inclusive('\n') {
+        if cut_line(l) {
+            return Some(text.split_at(at));
+        }
+        at += l.len();
+    }
+    None
+}
+
+/// Where the end of `had` ends in `said`: its last lines, as many as it takes to tell ([`TELLING`]) and to be there
+/// once. None where they aren't there, or can't be told.
+fn end_in(said: &str, had: &str) -> Option<usize> {
+    let had = had.trim();
+    let starts = had.rmatch_indices('\n').map(|(i, _)| i + 1).chain([0]);
+    for from in starts {
+        let last = &had[from..];
+        let mut there = said.match_indices(last).map(|(i, _)| i).filter(|i| {
+            let (before, after) = (&said[..*i], &said[i + last.len()..]);
+            (before.is_empty() || before.ends_with('\n'))
+                && (after.is_empty() || after.starts_with('\n'))
+        });
+        match (there.next(), there.next()) {
+            (None, _) => return None,
+            (Some(i), None) if last.chars().count() >= TELLING => return Some(i + last.len()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What `said` says after `had`, texts it goes on from, in order: past each of them where it begins with them, else
+/// past the end of the last (a hook cuts a long part's middle, never a turn's last answer). None where it can't be
+/// told.
+fn gained<'a>(said: &'a str, had: &[String]) -> Option<&'a str> {
+    let begins = had.iter().try_fold(said.trim(), |rest, h| {
+        rest.trim_start()
+            .strip_prefix(h.trim())
+            .filter(|r| r.is_empty() || r.starts_with('\n'))
+    });
+    if let Some(rest) = begins {
+        return Some(rest.trim());
+    }
+    Some(said[end_in(said, had.last()?)?..].trim())
+}
+
+/// `had`, which starts where its hook left some out, with what `said`, sent from the same entry, says there: up to
+/// where `said` has some left out itself, or to the end of `had`. None where `had` starts otherwise, or `said` has
+/// no more.
+fn filled(said: &str, had: &str) -> Option<String> {
+    let had = had.trim();
+    let (mark, after) = had.split_once('\n')?;
+    if !cut_line(mark) {
+        return None;
+    }
+    let head = at_cut(said).map_or(said, |(head, _)| head).trim();
+    if let Some(end) = end_in(head, had) {
+        return Some(head[..end].to_string());
+    }
+    if head.is_empty() || head.len() == said.trim().len() {
+        return None;
+    }
+    // Where `head` goes on into what `had` has: past the line it starts in the middle of.
+    let lines = after.match_indices('\n').map(|(i, _)| i + 1);
+    let met = after.split_once('\n').and_then(|(_, rest)| {
+        let from = after.len() - rest.len();
+        lines
+            .chain([after.len()])
+            .filter(|to| *to > from)
+            .map(|to| &after[from..to])
+            .find(|t| t.trim().chars().count() >= TELLING)
+            .map(str::trim)
+            .filter(|t| head.matches(t).count() == 1)
+            .and_then(|t| head.find(t))
+            .map(|i| format!("{}{rest}", &head[..i]))
+    });
+    Some(met.unwrap_or_else(|| format!("{head}\n{had}")))
+}
+
+/// Where [`gained`] can't tell what `said` says after `had`, as its hook left some of it out: from where that was on,
+/// when all before it is the beginning of `had`, as far as `had` has it whole. None where nothing was left out, or
+/// `said` begins otherwise (a transcript written anew).
+fn past_cut<'a>(said: &'a str, had: &[String]) -> Option<&'a str> {
+    let (before, rest) = at_cut(said)?;
+    let mut kept = had.iter().flat_map(|h| h.trim().lines());
+    let mut before = before.trim().lines().peekable();
+    while let Some(l) = before.next() {
+        let k = kept.next()?.trim();
+        if cut_line(k) {
+            break;
+        }
+        // The last may be cut short.
+        let same = k == l.trim() || (before.peek().is_none() && k.starts_with(l.trim()));
+        if !same {
+            return None;
+        }
+    }
+    Some(rest.trim())
+}
+
+/// When a person forgets episode `id` (`forget_memory`): where it is a part of a session's conversation, the other
+/// parts holding some of the same entries ([`placed`] keeps one whole that it can't cut), which go with it in the
+/// same commit. [`is_theirs`] says which are the person's own.
+pub fn overlapping(vis: &crate::Vis, id: &str) -> Vec<String> {
+    let Some((session, part)) = vis.document_of(id).and_then(session_part) else {
+        return vec![];
+    };
+    vis.document_versions(&format!("{}/", conversation_key(session)))
+        .into_iter()
+        .filter(|(k, _)| part_of(session, k).is_some_and(|p| p.overlaps(&part)))
+        .flat_map(|(_, v)| v)
+        .filter(|v| *v != id && !vis.is_gone(v))
+        .map(String::from)
+        .collect()
+}
+
+/// Whether `source` is that of `person`'s own session's conversation ([`overlapping`]).
+pub fn is_theirs(source: &str, person: &str) -> bool {
+    conversation_so_far(source) && crate::own_source(source).is_some_and(|(p, _)| p == person)
+}
+
+/// Session `id`'s conversation as its hook's parts hold it ([`part_key`]), read as `who` (None: as an admin reads
+/// their people's activity, `crate::activity`): its entries in order, each once, within [`MAX_TRANSCRIPT`] (its start
+/// and its end). Read back from the part reaching furthest, each time the part that ends where the one after it
+/// starts, else the one that reaches least past there (twice is better than a gap), else the nearest before it.
+/// None of a part that was forgotten, nor of another that holds some of it. None where the session has no part `who`
+/// may read.
 pub async fn stitched(
     store: &Store,
     scope: &Scope,
     who: Option<&Principal>,
     id: &str,
 ) -> Result<Option<String>> {
-    let prefix = format!("{}/", conversation_key(id));
     let pinned = store.pin(scope, MAIN).await?;
     let vis = pinned.vis();
-    let span = |k: &str| -> Option<(u64, u64)> {
-        let (from, to) = k.strip_prefix(&prefix)?.split_once('-')?;
-        Some((from.parse().ok()?, to.parse().ok()?))
-    };
-    let mut by_key: BTreeMap<String, (u64, u64, String)> = vis
-        .document_versions(&prefix)
-        .into_iter()
-        .filter_map(|(k, versions)| {
-            let (from, to) = span(k)?;
-            let id = match who {
-                Some(w) => vis.version_at(k, w, None)?.1,
-                // Newest first.
-                None => versions.first().copied()?,
-            };
-            Some((k.to_string(), (from, to, id.to_string())))
-        })
+    let main = parts_in(vis, id);
+    let mut by_key: BTreeMap<(u64, u64), String> = main
+        .iter()
+        .filter(|k| !k.gone && who.is_none_or(|w| vis.can_see_episode(&k.episode, w)))
+        .map(|k| ((k.part.from, k.part.to), k.episode.clone()))
         .collect();
     // A part held for the next flush is newer than what main has of its key.
     for (k, ep) in held_conversation(store, scope, who, id) {
-        if let Some((from, to)) = span(&k) {
-            by_key.insert(k, (from, to, ep.episode_id.clone()));
+        if let Some(p) = part_of(id, &k) {
+            by_key.insert((p.from, p.to), ep.episode_id.clone());
         }
     }
-    let mut parts: Vec<(u64, u64, String)> = by_key.into_values().collect();
-    // By start, the furthest reaching first.
-    parts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    let mut reached: Option<u64> = None;
+    by_key.retain(|(from, to), _| {
+        let p = Part {
+            from: *from,
+            to: *to,
+        };
+        !main.iter().any(|k| k.gone && k.part.overlaps(&p))
+    });
     let mut read: Vec<String> = vec![];
-    for (_, to, ep) in parts {
-        // Held already by a part read (one sent again, to fewer entries than another sent from where it starts). One
-        // reaching past it is read whole, though its start was read already: twice is better than a gap.
-        if reached.is_some_and(|r| to <= r) {
-            continue;
-        }
-        reached = Some(to);
-        read.push(ep);
+    let mut next = by_key
+        .iter()
+        .max_by_key(|((from, to), _)| (*to, std::cmp::Reverse(*from)));
+    while let Some(((start, _), ep)) = next {
+        read.push(ep.clone());
+        next = by_key
+            .iter()
+            .filter(|((from, _), _)| from < start)
+            .min_by_key(|((from, to), _)| (to < start, to.abs_diff(*start), *from));
     }
+    read.reverse();
     if read.is_empty() {
         return Ok(None);
     }
@@ -4298,6 +4662,9 @@ fn reopen_idle(l: &mut Logged) -> bool {
 /// idle while its owner was away reopens ([`reopen_idle`]). The name its harness gave the conversation so far
 /// (`name`, [`name_arg`]) is kept with it, and what its model calls used so far (`usage`): an end that brings no
 /// usage of its own (one the server ends idle) keeps that.
+///
+/// Of a hook's `part`, what the memory doesn't have yet ([`placed`]). Answers how far main has the conversation from
+/// where that part starts, where the hook's next part is to start; what is only held isn't said to be kept.
 #[allow(clippy::too_many_arguments)]
 pub async fn keep(
     store: &Store,
@@ -4309,7 +4676,12 @@ pub async fn keep(
     part: Option<Part>,
     name: Option<String>,
     usage: Option<crate::session_usage::Usage>,
-) -> Result<()> {
+) -> Result<Option<u64>> {
+    // A session's parts one at a time: each is placed after those before it.
+    let _turn = match part {
+        Some(_) => Some(one_write(scope, &conversation_key(id)).await),
+        None => None,
+    };
     let mut l = Box::pin(find(store, scope, who, id)).await?;
     let reopened = reopen_idle(&mut l);
     let asked_at = l.asked_at;
@@ -4317,29 +4689,53 @@ pub async fn keep(
     if s.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
     }
+    let placed = match part {
+        Some(p) => {
+            let said = crate::hook::redact(&both_ends_of(conversation.trim(), MAX_TRANSCRIPT));
+            Some(Box::pin(placed(store, scope, who, id, p, said)).await?)
+        }
+        None => None,
+    };
+    let kept_to = placed.as_ref().map(|p| p.kept_to);
+    let (fill, placed) = match placed {
+        Some(mut p) => (p.fill.take(), Some(p)),
+        None => (None, None),
+    };
+    let (conversation, part) = match placed {
+        None => (Some(conversation.to_string()), None),
+        Some(p) => p.gain.map(|(p, t)| (t, p)).unzip(),
+    };
     // The usage so far is kept with an unchanged conversation too, but never reopens one the server ended idle: only
     // more conversation does.
-    if Box::pin(keep_conversation(
-        store,
-        scope,
-        who,
-        signed,
-        id,
-        s,
-        asked_at,
-        Some(conversation),
-        part,
-    ))
-    .await?
-        || (usage.is_some() && !reopened)
+    let mut kept = false;
+    for (said, part) in [
+        fill.map(|(p, t)| (t, Some(p))),
+        conversation.map(|c| (c, part)),
+    ]
+    .into_iter()
+    .flatten()
     {
+        kept |= Box::pin(keep_conversation(
+            store,
+            scope,
+            who,
+            signed,
+            id,
+            s,
+            asked_at,
+            Some(&said),
+            part,
+        ))
+        .await?;
+    }
+    if kept || (usage.is_some() && !reopened) {
         let kept = s.conversation.as_deref().map(String::from);
         Box::pin(write_conversation(
             store, scope, who, id, kept, true, name, usage,
         ))
         .await?;
     }
-    Ok(())
+    Ok(kept_to)
 }
 
 /// The note of situation `k`, as the caller may read it.
@@ -5298,8 +5694,9 @@ pub struct Fired {
     pub op: Op,
     pub situation: Option<String>,
     pub text: String,
-    /// How far a hook's part of the conversation (`conversation_from`..`conversation_to`) was kept: its next part
-    /// starts there. Only on a stop that sent one.
+    /// How far the memory has the conversation, committed, from where the part a hook sent (`conversation_from`)
+    /// starts: its next part starts there, so it brings again what was only held ([`keep`]). Only on a stop that sent
+    /// a part.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept_to: Option<u64>,
 }
