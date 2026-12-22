@@ -376,18 +376,33 @@ pub async fn keep(
             }
         }
     }
-    // Nor one that reaches over a part they forgot, sent then from an entry of its own.
-    if let Some(to) = to {
-        let over: Vec<&str> = vis
-            .document_versions(&format!("{PREFIX}{harness}/{session}/"))
-            .into_iter()
-            .filter(|(k, _)| parsed(k).is_some_and(|(_, _, at)| from < at && at < to))
-            .filter(|(k, _)| vis.version_at(k, who, None).is_none())
-            .flat_map(|(_, v)| v)
-            .collect();
-        if !theirs(store, &pinned, who.user(), &over).await?.is_empty() {
-            return Ok(forgotten());
-        }
+    // Nor one that reaches over a part they forgot, sent then from an entry of its own, or starts within one.
+    let gone: Vec<(u64, Vec<&str>)> = vis
+        .document_versions(&format!("{PREFIX}{harness}/{session}/"))
+        .into_iter()
+        .filter(|(k, _)| vis.version_at(k, who, None).is_none())
+        .filter_map(|(k, v)| Some((parsed(k)?.2, v)))
+        .collect();
+    let mut over: Vec<&str> = gone
+        .iter()
+        .filter(|(at, _)| from < *at && to.is_some_and(|to| *at < to))
+        .flat_map(|(_, v)| v.iter().copied())
+        .collect();
+    let before: std::collections::HashMap<&str, u64> = gone
+        .iter()
+        .filter(|(at, _)| *at < from)
+        .flat_map(|(at, v)| v.iter().map(|id| (*id, *at)))
+        .collect();
+    if !before.is_empty() {
+        let ids = before.keys().map(|id| id.to_string()).collect();
+        let bodies = store.episode_bodies(scope, ids).await?;
+        over.extend(before.iter().filter_map(|(id, at)| {
+            let b = String::from_utf8_lossy(bodies.get(*id)?);
+            ended(&b, *at).1.is_some_and(|to| from < to).then_some(*id)
+        }));
+    }
+    if !theirs(store, &pinned, who.user(), &over).await?.is_empty() {
+        return Ok(forgotten());
     }
     crate::episode_types::check(&ep).map_err(|e| refuse(format!("{e:#}")))?;
     store
