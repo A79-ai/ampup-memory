@@ -13894,13 +13894,15 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
 ];
 
 /// The `/admin` ops a provisioner key may send ([`SignIn::provisioner`]). `set_schema` only as its handler
-/// allows one: a built-in by name, on an org it created that has no schema yet.
-const PROVISIONER_OPS: [&str; 7] = [
+/// allows one: a built-in by name, on an org it created that has no schema yet. `invite` only one plain member, into
+/// an org that opens its traces.
+const PROVISIONER_OPS: [&str; 8] = [
     "create_org",
     "set_auth0_org",
     "create_key",
     "set_limits",
     "set_schema",
+    "invite",
     "show",
     "standing",
 ];
