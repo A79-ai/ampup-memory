@@ -49,6 +49,9 @@ fn lens_of(own: &Scope) -> Option<String> {
 struct Seen {
     items: usize,
     episodes: Vec<String>,
+    /// Episodes past the audit row's most, and those read outside the shared read path (a document, a query's session
+    /// records): for whose sessions they are ([`Reads::returned`]).
+    more: BTreeSet<String>,
     /// The facts of the caller's own scope these reads served, for `crate::served_checks`.
     facts: Vec<FactId>,
     /// Every fact the reads served, with the episodes it came from, for `crate::fact_reuse`.
@@ -351,11 +354,46 @@ impl Reads {
         s.items += items;
         for id in ids {
             if s.episodes.len() >= crate::audit::MAX_READ_IDS {
-                break;
-            }
-            if !s.episodes.iter().any(|e| e == id) {
+                s.more.insert(id.to_string());
+            } else if !s.episodes.iter().any(|e| e == id) {
                 s.episodes.push(id.to_string());
             }
+        }
+    }
+
+    /// Note a document read by its key: one item, its version's episode.
+    pub fn read_document(&self, episode: &str) {
+        let mut s = self.seen.lock().unwrap();
+        s.items += 1;
+        s.more.insert(episode.to_string());
+    }
+
+    /// Note the records of sessions a query answered with, for a reader of all of the org's memory: anyone else's
+    /// query answers with no other person's.
+    pub fn read_query(&self, who: &Principal, answer: &serde_json::Value) {
+        if !who.reads_all() {
+            return;
+        }
+        let mut ids = vec![];
+        super::session_reads::named(answer, &mut ids);
+        for id in ids {
+            if let Ok(Some(e)) = search::passages::resolve_episode(self.vis(), who, &id) {
+                self.read_document(&e);
+            }
+        }
+    }
+
+    /// Every episode the reads so far returned, those no `read` row's ids hold too.
+    pub fn returned(&self) -> Vec<String> {
+        let s = self.seen.lock().unwrap();
+        s.episodes.iter().chain(&s.more).cloned().collect()
+    }
+
+    /// These reads with nothing noted yet: for one call of several that share them.
+    pub fn apart(&self) -> Self {
+        Reads {
+            seen: Default::default(),
+            ..self.clone()
         }
     }
 
@@ -1220,7 +1258,7 @@ fn scoped<T, K: std::hash::Hash + Eq>(
 }
 
 /// The sources of these episodes in `scope`, from its episodes' rows (no body is read).
-async fn episode_sources(
+pub(super) async fn episode_sources(
     store: &Store,
     scope: &Scope,
     ids: &HashSet<&str>,

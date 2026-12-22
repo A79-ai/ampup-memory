@@ -402,10 +402,30 @@ pub fn mcp_path(tool: &str) -> &'static str {
         .map_or("/mcp other", |(_, p)| p)
 }
 
-/// The paths an admin's read of the org's members' session transcripts is recorded under (`/admin {op:
-/// "transcripts"}`, which lists them, and `transcript`, or `conversation` with `full`, which read one's text): a
-/// `read` row whose `of` names whose transcript it was ([`Recorder::transcript_read`]).
-pub const TRANSCRIPT_READS: [&str; 2] = ["/admin transcripts", "/admin transcript"];
+/// The paths a read of other people's session transcripts and records is recorded under, where no route of its own
+/// names it: `/admin {op: "transcripts"}`, which lists them, `transcript` (or `conversation` with `full`), which
+/// reads one's text, `conversation`, `advice_traces` and `export_org`; `/document`; and `/browse`'s `episode`,
+/// `otel_trace`, `open_traces` and `open_trace`. A `read` row whose `of` names whose it was ([`Recorder::transcript_read`]).
+pub const TRANSCRIPT_READS: [&str; 10] = [
+    "/admin transcripts",
+    "/admin transcript",
+    CONVERSATION,
+    ADVICE_TRACES,
+    EXPORT,
+    DOCUMENT,
+    BROWSE_EPISODE,
+    BROWSE_TRACE,
+    OPEN_TRACES,
+    OPEN_TRACE,
+];
+pub const CONVERSATION: &str = "/admin conversation";
+pub const ADVICE_TRACES: &str = "/admin advice_traces";
+pub const EXPORT: &str = "/admin export_org";
+pub const DOCUMENT: &str = "/document transcript";
+pub const BROWSE_EPISODE: &str = "/browse episode";
+pub const BROWSE_TRACE: &str = "/browse otel_trace";
+pub const OPEN_TRACES: &str = "/browse open_traces";
+pub const OPEN_TRACE: &str = "/browse open_trace";
 
 /// The path an admin's (or the operator's) ask for advice as one of the org's members is recorded under (`/admin
 /// {op: "advice_as"}`): a `read` row whose `of` names the member and whose `question` is what was asked
@@ -472,8 +492,8 @@ pub struct Entry {
     pub detail: Option<String>,
     /// `refusal`: the HTTP status.
     pub status: Option<i64>,
-    /// `read` of members' session transcripts ([`TRANSCRIPT_READS`]): whose transcript it was, as the directory
-    /// holds them. `read` of advice as a member ([`ADVICE_AS`]): the member.
+    /// `read` of another person's session transcript or record ([`Recorder::transcript_read`]): whose it was.
+    /// `read` of advice as a member ([`ADVICE_AS`]): the member.
     /// `key`, `read`: a personal key's owner (the member it was made for, as the directory holds them: a verified
     /// email, lower case). None for a key no one owns (a connector's, an automation's) and for every other row.
     pub owner: Option<String>,
@@ -577,7 +597,9 @@ impl Entry {
                         .collect();
                     o.insert("episodes".into(), json!(ids));
                 }
+                // Only a key has an owner: on a person's read, and on these paths, it is whose was read.
                 let of = advice_as
+                    || !self.actor.starts_with("key:")
                     || self
                         .path
                         .as_deref()
@@ -1010,9 +1032,9 @@ impl Recorder {
         p.reads.push(e);
     }
 
-    /// An admin or the operator (`actor`) read the org's members' session transcripts in `scope` through `route`
-    /// (one of [`TRANSCRIPT_READS`]): the parts `episodes`, of `author`'s transcript (none where a list held more than
-    /// one person's). A `read` row of its own per request, as [`Recorder::read`] keeps one, so who read whose
+    /// `actor` read other people's session transcripts or records in `scope` through `route` (one of
+    /// [`TRANSCRIPT_READS`], or the route a memory read came by): the parts `episodes`, of `author`'s (none where a
+    /// list held more than one person's). A `read` row of its own per request, as [`Recorder::read`] keeps one, so who read whose
     /// transcript, and when, can be told.
     pub fn transcript_read(
         &self,

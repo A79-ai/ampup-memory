@@ -2088,7 +2088,16 @@ async fn admin_post(url: &str, path: &str, key: &str, body: Value) -> Result<Str
 /// `memstore org export`: the files the catalog (or the server) gives, written under `out`.
 async fn export(to: &Target<'_>, org: &str, out: &std::path::Path) -> Result<()> {
     let files: Vec<(String, Vec<Value>)> = match to.store {
-        Some(store) => crate::offboard::export_org(store, &owner(), None, org).await?,
+        Some(store) => {
+            let files = crate::offboard::export_org(store, &owner(), None, org).await?;
+            // As a server records one, in the operator's view.
+            let audit = crate::audit::Recorder::new();
+            crate::server::session_reads::exported(&audit, None, &owner().user, org, &files);
+            if let Err(e) = audit.flush(store).await {
+                eprintln!("audit: this export isn't recorded: {e:#}");
+            }
+            files
+        }
         None => {
             let body = json!({"op": "export_org", "org": org});
             let v = client::call("POST", "/admin", Some(body)).await?;

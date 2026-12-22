@@ -838,13 +838,9 @@ fn named(all: Vec<Open>, id: &str) -> Option<Open> {
 }
 
 /// `/browse {op: "open_traces"}`: the traces every member of the org may read, newest first, from `offset`, at most
-/// `limit`; with `mine`, the reader's own alone. The caller has checked that the org opens them to `who`.
-pub async fn open_list(
-    store: &Store,
-    scope: &Scope,
-    who: &Principal,
-    req: &Value,
-) -> Result<Value> {
+/// `limit`; with `mine`, the reader's own alone. The caller has checked that the org opens them to `who`. Its
+/// `episodes` are the other people's parts the titles are from.
+pub async fn open_list(store: &Store, scope: &Scope, who: &Principal, req: &Value) -> Result<Read> {
     let me = crate::people::directory::user_id(who.user());
     let offset = req["offset"].as_u64().unwrap_or(0) as usize;
     let limit = req["limit"]
@@ -862,11 +858,20 @@ pub async fn open_list(
         .map(|(o, title)| o.json(&me, title))
         .collect();
     let next = offset.saturating_add(traces.len());
-    Ok(json!({
-        "traces": traces,
-        "total": all.len(),
-        "next_offset": (next < all.len()).then_some(next),
-    }))
+    let theirs = page
+        .iter()
+        .filter(|o| crate::people::directory::user_id(&o.kept.author) != me);
+    Ok(Read {
+        value: json!({
+            "traces": traces,
+            "total": all.len(),
+            "next_offset": (next < all.len()).then_some(next),
+        }),
+        episodes: theirs
+            .filter_map(|o| Some(o.kept.parts.first()?.1.clone()))
+            .collect(),
+        author: None,
+    })
 }
 
 /// `/browse {op: "open_trace", id, from?}`: one of [`open_list`]'s with its text, a page of parts at a time as
@@ -876,7 +881,7 @@ pub async fn open_read(
     scope: &Scope,
     who: &Principal,
     req: &Value,
-) -> Result<Option<Value>> {
+) -> Result<Option<Read>> {
     let id = req["id"].as_str().unwrap_or_default();
     let Some(o) = named(open(store, scope).await?, id) else {
         return Ok(None);
@@ -891,7 +896,7 @@ pub async fn open_read(
     let mut v = o.json(&crate::people::directory::user_id(who.user()), title);
     v["text"] = json!(unnamed(page.value["text"].as_str().unwrap_or_default()));
     v["next_from"] = page.value["next_from"].clone();
-    Ok(Some(v))
+    Ok(Some(Read { value: v, ..page }))
 }
 
 /// The parts of `who`'s own trace `id` ([`Open::id`]), for `/forget {trace}`: never another person's, which reads as
