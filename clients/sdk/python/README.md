@@ -673,7 +673,7 @@ those.
 | `episode(episode_id)` | `POST /episode` | the episode's text, or `None` |
 | `session(task, *, harness)` | `POST /sessions` | a `Session`: `id`, `task`, `opening` (the advice served at its start) |
 | `Session.advice(question=None, *, moment, conversation)` | `POST /advice` | advice for the task or the step at hand, recorded in the session |
-| `Session.end(outcome, reward, *, transcript, reason)` | `POST /sessions/end` | `{ended, served, session_id}` |
+| `Session.end(outcome, reward, *, transcript, reason, usage, keep, graded)` | `POST /sessions/end` | `{ended, served, session_id}` |
 | `end_session(session_id, outcome, reward, *, transcript, reason, task)` | `POST /sessions/end` | the same, for a session by its id |
 | `advice(question)` | `POST /advice` | advice outside any session |
 | `call_tool(name, arguments)` | `POST /mcp` | one of the server's MCP tools (`start_session`, `get_advice`, `search_memory`, ...): its text |
