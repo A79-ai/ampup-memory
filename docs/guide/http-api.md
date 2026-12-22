@@ -19,6 +19,7 @@ Examples below run against `ampup-memory serve --local` on `localhost:8080`.
 | `POST /runs` | `{task, trace, used?, outcome?, advice?}` or `{runs: [...]}`; an org admin's `{import: <label>, runs: [...], acl?}` | `{run_id}` or `{run_ids}` (an import: `{run_ids, recorded, already, import}`) |
 | `POST /runs/reward` | `{run_id, reward, reason?}` or `{rewards: [...]}` | `{run_id}` or `{run_ids}` |
 | `POST /sessions/prs` | `{repo, number, branch?, event, at?, by?}` | how many sessions it reached |
+| `POST /sessions/live` | `{session_id, tool, target?, agent_id?}` | `{live_feed}`: whether the org's live feed is on (nothing is kept while it is off) |
 | `POST /advice/seed` | any | `{advises: false, why}`: removed; kept so older clients stop sending a repository's material |
 
 ```bash
@@ -42,6 +43,12 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   version of that document.
 - `/sessions/end` and `/advice` in a session: only the person who started the session may use it; anyone else
   gets 404.
+- `/sessions/live` is a session's heartbeat for the live feed: the tool its agent ran and on what (`target`, a file's
+  path or a command's first word). Only the session's owner sends one (anyone else's gets 404), and who started it,
+  its harness and its repository come from the session's own record. It is kept in the server's memory alone, for
+  2 minutes after the last one, and goes at once when the session ends or its person is forgotten. Readers of the
+  memory it runs in read it with `/browse {"op": "live"}`, while the org's `live_feed` setting is on (403 while off;
+  always on for `serve --local`, whose one caller reads it).
 - `/sessions/prs` reports what became of a pull request a session opened or pushed to (`merged`, `closed`,
   `reverted`, `regression`). A revert or a regression marks its sessions failed; a merge marks them succeeded
   (0.5, then 1 once it has stood 14 days).

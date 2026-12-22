@@ -229,6 +229,8 @@ struct State {
     warm_error: std::sync::Mutex<Option<String>>,
     /// This server has its own team csv (`AMPUP_MEMORY_TEAM_CSV`).
     team_file: bool,
+    /// What each open agent session is doing right now, from its heartbeats (`crate::live`): this server's alone.
+    live: crate::live::Table,
 }
 
 impl State {
@@ -806,6 +808,7 @@ pub async fn serve_with(
         closing: Default::default(),
         warm_error: Default::default(),
         team_file,
+        live: crate::live::Table::new(options.loopback_only),
     });
     if state.directory_only {
         crate::extract::readers_through_directory();
@@ -8305,12 +8308,15 @@ async fn handle(
             json!({"error": "POST {harness, repo, session_id, from, text} (or {check: true}) to /transcripts"}),
         ));
     }
-    let sessions_route =
-        !internal && (path == "/sessions" || path == "/sessions/end" || path == "/sessions/prs");
+    let sessions_route = !internal
+        && matches!(
+            path.as_str(),
+            "/sessions" | "/sessions/end" | "/sessions/prs" | "/sessions/live"
+        );
     if sessions_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {harness?, context?} to /sessions, {session_id, transcript?, outcome?, reward?, reason?} to /sessions/end, {repo, number, branch?, event, at?, by?} to /sessions/prs"}),
+            json!({"error": "POST {harness?, context?} to /sessions, {session_id, transcript?, outcome?, reward?, reason?} to /sessions/end, {repo, number, branch?, event, at?, by?} to /sessions/prs, {session_id, tool, target?, agent_id?} to /sessions/live"}),
         ));
     }
     let digest_route = !internal && path == "/digest/preview";
@@ -11140,6 +11146,16 @@ async fn handle(
                 },
             });
         }
+        // A heartbeat of one of the caller's own sessions, for the live feed (`crate::live`): kept in this server's
+        // memory alone, only while the org's feed is on, and never written to the store.
+        if path == "/sessions/live" {
+            let store = state.store.read().unwrap().clone();
+            let args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
+            return Ok(match state.live.beat(&store, &scope, &who, &args).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => sessions_reply(e),
+            });
+        }
         if (path == "/sessions/end" || path == "/sessions/prs") && !via.may_write() {
             return Ok(reply(
                 StatusCode::FORBIDDEN,
@@ -11948,6 +11964,27 @@ async fn handle(
                 }
             });
         }
+        // Who is working where right now (`crate::live`): every open session of this memory, for whoever reads it,
+        // while its org's live feed is on.
+        if req["op"] == "live" {
+            return Ok(match state.live.read(&store, &scope, &who).await {
+                Ok(v) => {
+                    crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                    reply(StatusCode::OK, v)
+                }
+                Err(e) => match e.downcast_ref::<crate::live::Off>() {
+                    Some(off) => reply(StatusCode::FORBIDDEN, json!({"error": off.0})),
+                    None => {
+                        eprintln!("live feed read failed: {e:#}");
+                        crate::report::failure("live feed read", &e);
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "browse failed"}),
+                        )
+                    }
+                },
+            });
+        }
         let every_session = every_session(&store, &scope, &who, &via, superuser).await;
         let reader = crate::browse::Reader {
             who: &who,
@@ -12592,6 +12629,7 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/forget",
     "/sessions",
     "/sessions/end",
+    "/sessions/live",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -13172,6 +13210,7 @@ const KEYED_ROUTES: &[&str] = &[
     "/forget",
     "/sessions",
     "/sessions/end",
+    "/sessions/live",
     "/runs/reward",
 ];
 
@@ -13521,6 +13560,7 @@ const LOCAL_USER_ROUTES: &[&str] = &[
     "/mcp",
     "/sessions",
     "/sessions/end",
+    "/sessions/live",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -16154,6 +16194,9 @@ async fn directory_change(
             if !refused {
                 // Nothing of the team is served from this server's caches, nor kept in the training log.
                 let gone = Scope::team(&org, &team).ok();
+                if let Some(gone) = &gone {
+                    state.live.drop_scope(gone);
+                }
                 state
                     .served
                     .lock()
@@ -16628,6 +16671,7 @@ async fn before_org_delete(state: &State, store: &Store) {
 /// What a delete of `org` does on this server after the directory change: nothing of the org is served, indexed or
 /// counted here any more, and the training log holds none of its calls.
 async fn after_org_delete(state: &State, org: &str) {
+    state.live.drop_org(org);
     state
         .served
         .lock()
@@ -16676,6 +16720,7 @@ async fn forget_user_for_good(
 ) -> Result<Value> {
     let store = state.store.read().unwrap().clone();
     let done = crate::offboard::forget_user(&store, actor, user, org).await?;
+    state.live.drop_person(user, org);
     renew_store(state);
     drop(store);
     sweep_train_log(state, org).await;
@@ -23485,6 +23530,9 @@ async fn end_session(
     recorder_writes(via, &l)?;
     let signed = provenance(who, "");
     let l = crate::sessions::end(store, scope, who.user(), &signed, l, args, Some(claim)).await?;
+    // Ended: out of the live feed at once, not when its last heartbeat goes stale.
+    state.live.end(scope, who, &resolved);
+    state.live.end(scope, who, id);
     // The person's messages in its transcript the session hasn't read yet: the preferences in them are kept.
     if args["keep"].as_bool() != Some(false) {
         let t = args["transcript"].as_str().unwrap_or_default();
