@@ -709,6 +709,9 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::advice_timing::SECONDS.clone()));
     metrics.register(Box::new(crate::stage_timing::SEARCH_STAGE_SECONDS.clone()));
     metrics.register(Box::new(crate::stage_timing::SEARCH_ROWS_READ.clone()));
+    metrics.register(Box::new(
+        crate::stage_timing::SEARCHES_OF_OLDER_INDEX.clone(),
+    ));
     metrics.register(Box::new(crate::stage_timing::WRITE_STAGE_SECONDS.clone()));
     metrics.register(Box::new(crate::stage_timing::SEARCHABLE_SECONDS.clone()));
     metrics.register(Box::new(crate::extract::train_log::queue::WRITES.clone()));
