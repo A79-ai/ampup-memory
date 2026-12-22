@@ -3219,6 +3219,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     checked += open_traces_reach_only_members(s, &carol, &person, keys).await;
     checked += live_feed_reaches_only_readers(s, &carol, &person, keys).await;
     checked += turns_reach_only_their_author(s, &store, &carol, &person, keys).await;
+    checked += appended_messages_are_their_authors(s, &store, &carol, &person, keys).await;
 
     // Taken out of the org, carol's personal key goes with her: refused on every read, at once.
     admin(
@@ -3695,6 +3696,196 @@ async fn transcripts_reach_only_admins(
     .await;
     assert!(raw.contains(kept_tag), "{raw}");
     checked + 1
+}
+
+/// Messages appended to a session (`POST /turns`) are their author's alone, whatever the request says of whose they are.
+/// A session of the same app and id is another one for each person: Bob's append to "hers" numbers from 1 in his own and
+/// changes nothing of hers, and his forget of hers finds none. Everyone else, admin and operator among them, is answered
+/// about hers as about one nobody has; no key appends or forgets, nor someone whose place in the org was taken. No
+/// message reaches `search_memory` or `get_advice`, hers neither, nor another reader by its document.
+async fn appended_messages_are_their_authors(
+    s: &str,
+    store: &Store,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+    [a_ingest, a_reader, b_writer]: [&str; 3],
+) -> usize {
+    let mut checked = 0;
+    let (alice, bob, gary) = (
+        person("alice@acme.com"),
+        person("bob@acme.com"),
+        person("gary@globex.com"),
+    );
+    let (hers, nobodys) = ("s-xapphers", "s-xappnone");
+    let append = |bearer: &str, session: &str, id: &str, said: &str| {
+        let (url, bearer) = (format!("{s}/turns?org=acme"), bearer.to_string());
+        let req = json!({"app": "helpdesk", "session_id": session, "user": "carol@acme.com",
+            "author": "carol@acme.com", "messages": [{"id": id, "role": "user", "content": said}]});
+        async move { post(&url, &bearer, &req).await }
+    };
+    let ask = |bearer: &str, path: &str, req: Value| {
+        let (url, bearer) = (format!("{s}{path}?org=acme"), bearer.to_string());
+        async move { post(&url, &bearer, &req).await }
+    };
+    let whole =
+        |session: &str| json!({"session_id": session, "app": "helpdesk", "user": "carol@acme.com"});
+    let (status, body) = append(carol, hers, "m1", "xappcarol turbine manual").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""stored":1"#), "{body}");
+    // Bob, naming her session and her: his own, from 1, with none of hers in it.
+    let (status, body) = append(&bob, hers, "m1", "xappbob turbine manual").await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (status, &v["stored"], &v["first_seq"]),
+        (200, &json!(1), &json!(1)),
+        "{body}"
+    );
+    for (who, mine, not) in [
+        (carol, "xappcarol", "xappbob"),
+        (&bob, "xappbob", "xappcarol"),
+    ] {
+        for (path, req) in [
+            ("/turns/read", whole(hers)),
+            ("/turns/search", json!({"query": "turbine"})),
+        ] {
+            let (status, body) = ask(who, path, req).await;
+            assert_eq!(status, 200, "{body}");
+            assert!(
+                body.contains(mine) && !body.contains(not),
+                "LEAK {path}: {body}"
+            );
+            checked += 1;
+        }
+    }
+    let (status, body) = ask(&bob, "/turns/forget", whole(hers)).await;
+    assert!(
+        status == 200 && body.contains(r#""forgotten":true"#),
+        "{body}"
+    );
+    let (_, body) = ask(carol, "/turns/read", whole(hers)).await;
+    assert!(body.contains("xappcarol"), "bob's forget took hers: {body}");
+    checked += 1;
+    let key = |name: &str, role: &str| {
+        let k = format!("msk_{}{name}", uuid::Uuid::new_v4().simple());
+        let change =
+            json!({"op": "create_key", "org": "acme", "name": name, "role": role, "key": k});
+        async move {
+            admin(s, change).await;
+            k
+        }
+    };
+    let (writer, recorder) = (
+        key("appendwriter", "writer").await,
+        key("appendrecorder", "recorder").await,
+    );
+    let doc = format!("transcripts/helpdesk/{hers}/t0000000001");
+    for (who, bearer, writes) in [
+        ("a plain member", bob.as_str(), true),
+        ("acme's admin", alice.as_str(), true),
+        ("another org's admin", gary.as_str(), false),
+        ("acme's ingest key", a_ingest, false),
+        ("acme's reader key", a_reader, false),
+        ("acme's writer key", &writer, false),
+        ("another org's writer key", b_writer, false),
+        ("the recorder key", &recorder, false),
+        ("the operator's key", ADMIN_KEY, false),
+    ] {
+        let (status, body) = append(bearer, nobodys, "m1", "xappforged").await;
+        assert_eq!(status == 200, writes, "{who} appends: {status} {body}");
+        let (status, body) = ask(bearer, "/turns/forget", whole("s-xappnever")).await;
+        assert_eq!(status == 200, writes, "{who} forgets: {status} {body}");
+        let (_, body) = ask(
+            bearer,
+            "/turns/forget",
+            json!({"app": "helpdesk", "session_id": hers, "seq": 1}),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap_or_default();
+        // Bob forgot his own session of that id.
+        assert!(
+            who == "a plain member" || v["forgotten"] != true,
+            "{who} forgets hers: {body}"
+        );
+        for path in ["/turns/sessions", "/turns/read", "/turns/search"] {
+            let (status, body) = ask(bearer, path, whole(hers)).await;
+            let none = ask(bearer, path, whole("s-xappnever")).await;
+            assert_eq!(
+                (status, body.replace(hers, "s-xappnever")),
+                none,
+                "{who} on {path}"
+            );
+            assert!(!body.contains("xappcarol"), "LEAK {who} {path}: {body}");
+            checked += 1;
+        }
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            bearer,
+            "get_episode",
+            json!({"document": doc}),
+        )
+        .await;
+        assert!(
+            !raw.contains("xappcarol"),
+            "LEAK {who} by its document: {raw}"
+        );
+        checked += 3;
+    }
+    // Nor the recorder key acting for Carol: none of these routes takes `x-memstore-as`.
+    let mut one = whole(hers);
+    one["seq"] = json!(1);
+    one["messages"] = json!([{"id": "m9", "role": "user", "content": "xappacted"}]);
+    for path in [
+        "/turns",
+        "/turns/forget",
+        "/turns/sessions",
+        "/turns/read",
+        "/turns/search",
+    ] {
+        let r = CLIENT
+            .post(format!("{s}{path}"))
+            .bearer_auth(&recorder)
+            .header("x-memstore-as", "carol@acme.com")
+            .json(&one)
+            .send()
+            .await
+            .unwrap();
+        let (status, body) = (r.status(), r.text().await.unwrap());
+        assert!(
+            status == 403 && body.contains("x-memstore-as is taken on"),
+            "LEAK acting for her on {path}: {status} {body}"
+        );
+        checked += 1;
+    }
+    let (_, body) = ask(carol, "/turns/read", whole(hers)).await;
+    assert!(body.contains("xappcarol"), "someone took hers: {body}");
+    assert!(!body.contains("xappacted"), "a key added to hers: {body}");
+    for who in [carol, &bob, &alice] {
+        for (tool, args) in [
+            ("search_memory", json!({"query": "turbine manual"})),
+            ("get_advice", json!({"question": "turbine manual"})),
+        ] {
+            let (_, raw) = mcp_call(s, "?org=acme", who, tool, args).await;
+            assert!(!raw.contains("xapp"), "a message in {tool}: {raw}");
+            checked += 1;
+        }
+    }
+    // Hers in the store are read by no one else's principal, in any version.
+    let vis = store
+        .fresh_visibility(&Scope::org("acme").unwrap(), "main")
+        .await
+        .unwrap();
+    for (_, ids) in vis.document_versions(&doc) {
+        let read = |who: &str| {
+            let who = memstore::Principal::new(who, &["acme"]);
+            ids.iter()
+                .filter(|id| vis.can_see_episode(id, &who))
+                .count()
+        };
+        assert_eq!((read("carol@acme.com"), read("alice@acme.com")), (1, 0));
+        checked += 1;
+    }
+    checked
 }
 
 /// The turns of a person's sessions (`/turns/search`, `/turns/read`, `search_sessions`) are theirs alone. Every other
@@ -4365,6 +4556,47 @@ async fn open_traces_reach_only_members(
     let body = listed(&bob).await;
     assert!(trace_of(&body, twice).is_empty(), "{body}");
     checked += 2;
+
+    // What she appended with an app stays hers alone, in a session of its own or beside a transcript's parts; and
+    // deleting that trace leaves it to her.
+    let (mixed, apart) = ("s-xopenmixed", "s-xopenapart");
+    let sent = json!({"harness": "claude-code", "repo": "launch", "session_id": mixed, "from": 0,
+                      "text": "User:\n  xopenmixedpart"});
+    assert_eq!(keep(carol, sent).await["kept"], true);
+    for id in [mixed, apart] {
+        let said = json!({"app": "claude-code", "session_id": id,
+                          "messages": [{"id": "m1", "role": "user", "content": "xopenturn told an app"}]});
+        let (status, body) = post(&format!("{s}/turns?org=acme"), carol, &said).await;
+        assert!(status == 200 && body.contains(r#""stored":1"#), "{body}");
+    }
+    let (_, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert!(body.contains(mixed) && !body.contains(apart), "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let traces = v["traces"].as_array().unwrap();
+    let trace = traces
+        .iter()
+        .find(|t| t["id"].as_str().unwrap().contains(mixed))
+        .unwrap();
+    let open = json!({"op": "open_trace", "id": trace["id"]});
+    let (status, body) = browse("?org=acme", &bob, open).await;
+    assert!(status == 200 && body.contains("xopenmixedpart"), "{body}");
+    assert!(
+        !body.contains("xopenturn"),
+        "an app's message reached bob: {body}"
+    );
+    // Nor asked for from where they stand in the session.
+    let past = json!({"op": "open_trace", "id": trace["id"], "from": 9_000_000_001_u64});
+    let (_, body) = browse("?org=acme", &bob, past).await;
+    assert!(!body.contains("xopenturn"), "{body}");
+    let (status, body) = post(&forget_url, carol, &json!({"trace": trace["id"]})).await;
+    assert_eq!(status, 200, "{body}");
+    let read = json!({"app": "claude-code", "session_id": mixed});
+    let (_, body) = post(&format!("{s}/turns/read?org=acme"), carol, &read).await;
+    assert!(
+        body.contains("xopenturn") && !body.contains("xopenmixedpart"),
+        "{body}"
+    );
+    checked += 3;
 
     // Its admin turns it off, and Bob reads none.
     let (status, body) = post(&admin_url, &alice, &set(false, None)).await;

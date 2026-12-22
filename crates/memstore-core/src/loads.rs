@@ -39,6 +39,8 @@ tokio::task_local! {
     static LATER: bool;
     static COMMITTING: ();
     static PACED: ();
+    /// Its table updates are held to the small part of a table's rate that appended messages may take ([`appending`]).
+    static APPENDING: bool;
 }
 
 /// `fut`, its catalog loads counted as `caller`'s.
@@ -431,31 +433,108 @@ async fn paced<T>(
 /// The window a catalog limits one table's updates in (BigLake: 5 per 10 s).
 const UPDATE_WINDOW: Duration = Duration::from_secs(10);
 
+/// The ledger's key among [`UPDATES`]: every scope's commits go to it.
+pub fn ledger() -> String {
+    format!("{}.{}", crate::SYSTEM_NS, crate::LEDGER)
+}
+
 /// Updates of one table this process may send per [`UPDATE_WINDOW`]: 4 on `gcp` (BigLake allows 5 a table, one left
 /// for other servers), else none counted (0).
-static UPDATES_PER_WINDOW: LazyLock<usize> =
-    LazyLock::new(
-        || match crate::settings::PLATFORM.given().as_deref() == Some("gcp") {
-            true => 4,
-            false => 0,
-        },
-    );
+static UPDATES_PER_WINDOW: LazyLock<usize> = LazyLock::new(|| {
+    let gcp = crate::settings::PLATFORM.given().as_deref() == Some("gcp");
+    crate::settings::fixed("table_updates_per_10s", if gcp { 4 } else { 0 })
+});
 
 /// Per table (`ns.name`): when this process last sent its updates, and until when the next waits because the
 /// catalog refused one for the table's update rate.
 #[derive(Default)]
 struct Updates {
-    sent: std::collections::VecDeque<Instant>,
+    /// With whether it was an append's ([`appending`]).
+    sent: std::collections::VecDeque<(Instant, bool)>,
     held_until: Option<Instant>,
 }
 
 static UPDATES: LazyLock<Mutex<HashMap<String, Updates>>> = LazyLock::new(Default::default);
+
+impl Updates {
+    /// Until when an update sent at `now`, an append's or not, waits; None when it may go.
+    fn full_until(&mut self, now: Instant, limit: usize, append: bool) -> Option<Instant> {
+        while self
+            .sent
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= UPDATE_WINDOW)
+        {
+            self.sent.pop_front();
+        }
+        let held = self.held_until.filter(|h| *h > now);
+        let full = (limit > 0 && self.sent.len() >= limit)
+            .then(|| self.sent.front().map(|(t, _)| *t + UPDATE_WINDOW))
+            .flatten();
+        let share = (limit > 0 && append)
+            .then(|| {
+                let own = self.sent.iter().filter(|(_, a)| *a);
+                let over = (own.clone().count() + 1).saturating_sub(append_share(limit));
+                own.map(|(t, _)| *t + UPDATE_WINDOW).take(over).last()
+            })
+            .flatten();
+        held.max(full).max(share)
+    }
+}
+
+/// Of a table's updates per window, those appended messages may take: a quarter, one at least. Every other write shares
+/// the table (the ledger is one for all scopes) and queues for the same rate, and an append that lands also makes a
+/// write planned before it start again, so with one in four at least two others land in every window.
+fn append_share(limit: usize) -> usize {
+    (limit / 4).max(1)
+}
+
+/// `fut`, its table updates counted as appended messages' ([`append_share`]).
+pub async fn appending<F: Future>(fut: F) -> F::Output {
+    APPENDING.scope(true, fut).await
+}
+
+/// `fut`, a table's upkeep after a commit: never held to what its caller may take ([`appending`]).
+pub(crate) async fn upkeep<F: Future>(fut: F) -> F::Output {
+    APPENDING.scope(false, fut).await
+}
+
+/// The one append's turn at `table` in this process, once the table may take one, so what it writes is worked out then
+/// and not a window earlier. None where no rate is set. `Err` when none came up within `patience`.
+pub async fn append_turn(
+    table: &str,
+    patience: Duration,
+) -> std::result::Result<Option<tokio::sync::SemaphorePermit<'static>>, tokio::time::error::Elapsed>
+{
+    static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let limit = *UPDATES_PER_WINDOW;
+    if limit == 0 {
+        return Ok(None);
+    }
+    tokio::time::timeout(patience, async {
+        let turn = ONE.acquire().await.expect("never closed");
+        loop {
+            let now = Instant::now();
+            let until = {
+                let mut all = UPDATES.lock().unwrap();
+                all.entry(table.to_string())
+                    .or_default()
+                    .full_until(now, limit, true)
+            };
+            match until {
+                Some(t) => tokio::time::sleep(t - now).await,
+                None => return Some(turn),
+            }
+        }
+    })
+    .await
+}
 
 /// Wait until `table` may take another update: past any hold a refusal set, and within the rate. The turn is taken
 /// (the update counted) when this returns.
 pub async fn pace_update(table: &TableIdent) {
     let key = format!("{}.{}", table.namespace().to_url_string(), table.name());
     let limit = *UPDATES_PER_WINDOW;
+    let append = APPENDING.try_with(|a| *a).unwrap_or(false);
     loop {
         let wait = {
             let now = Instant::now();
@@ -464,25 +543,14 @@ pub async fn pace_update(table: &TableIdent) {
             if all.len() > 1024 {
                 all.retain(|_, u| {
                     u.held_until.is_some_and(|h| h > now)
-                        || u.sent.back().is_some_and(|t| now - *t < UPDATE_WINDOW)
+                        || u.sent.back().is_some_and(|(t, _)| now - *t < UPDATE_WINDOW)
                 });
             }
             let u = all.entry(key.clone()).or_default();
-            while u
-                .sent
-                .front()
-                .is_some_and(|t| now.saturating_duration_since(*t) >= UPDATE_WINDOW)
-            {
-                u.sent.pop_front();
-            }
-            let held = u.held_until.filter(|h| *h > now);
-            let full = (limit > 0 && u.sent.len() >= limit)
-                .then(|| u.sent.front().map(|t| *t + UPDATE_WINDOW))
-                .flatten();
-            match held.max(full) {
+            match u.full_until(now, limit, append) {
                 Some(until) => until - now,
                 None => {
-                    u.sent.push_back(now);
+                    u.sent.push_back((now, append));
                     break;
                 }
             }

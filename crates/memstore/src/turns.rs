@@ -17,6 +17,9 @@
 //! **A turn's number** is [`STEP`] times the transcript entry its part starts at, plus its paragraph in the part. The part
 //! says both, so a part sent again, longer, gives its turns the numbers they had, and no two parts share one. Numbers
 //! rise through a session and leave gaps. The paragraph is the unit `get_episode` counts, so it can read around a hit.
+//!
+//! A session may also hold messages appended to it ([`crate::turns_append`]), numbered 1, 2, 3 of their own: they come
+//! after its parts' turns, and every turn says its `kind`, `turns` or `transcript`, and its `id` names it whole.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -28,13 +31,14 @@ use serde_json::{Value, json};
 
 use crate::people::directory::user_id;
 use crate::search::turns::{self as index, Filter, Open, Turn};
-use crate::transcripts::{PREFIX, author_of, ended, parsed};
+use crate::transcripts::{APPENDED, PREFIX, author_of, ended, parsed};
 use crate::{Principal, Scope, Session, Store};
 
 /// Turn numbers a part has room for: more than the paragraphs of the longest part kept.
 const STEP: u64 = 1_000_000;
-/// The last entry a part may start at to have numbers a JSON reader keeps whole (2^53).
-const LAST_FROM: u64 = 9_000_000_000;
+/// Where the index and a read count appended messages from: message 1 is at this plus 1, after every part's turns. The
+/// highest is still a number a JSON reader keeps whole (2^53).
+const AFTER_PARTS: u64 = APPENDED * STEP;
 /// Bytes of a turn the index holds: what is after them isn't searched, and is read all the same.
 const INDEXED: usize = 8 << 10;
 const TITLE: usize = 120;
@@ -76,6 +80,13 @@ struct Part<'a> {
     at: i64,
 }
 
+impl Part<'_> {
+    /// Whether it is a block of appended messages, whose `at` is when it was last written, not when it began.
+    fn appended(&self) -> bool {
+        self.from >= APPENDED
+    }
+}
+
 /// Every part the reader sees now, by episode id. Whether each is of their own session is its index's to say (theirs
 /// holds no other's), or its source's ([`authored`]).
 fn current<'a>(pinned: &'a Session, who: &Reader, f: &Filter) -> HashMap<&'a str, Part<'a>> {
@@ -85,8 +96,7 @@ fn current<'a>(pinned: &'a Session, who: &Reader, f: &Filter) -> HashMap<&'a str
         .into_iter()
         .filter_map(|(doc, at, id)| {
             let (app, session, from) = parsed(doc)?;
-            let wanted = from <= LAST_FROM
-                && f.app.as_deref().is_none_or(|a| a == app)
+            let wanted = f.app.as_deref().is_none_or(|a| a == app)
                 && f.session.as_deref().is_none_or(|s| s == session);
             wanted.then_some((
                 id,
@@ -188,42 +198,77 @@ fn turns_in(text: &str) -> Vec<(u64, &'static str, String)> {
     out
 }
 
-/// A part's turns with their numbers, and its title: the first line of its first prompt.
-fn rows_of(p: &Part, repo: &str, body: &[u8]) -> (Vec<Turn>, String) {
-    // The line that says how far the part goes is its last paragraph: without it, the others keep their numbers.
-    let body = String::from_utf8_lossy(body);
-    let turns: Vec<Turn> = turns_in(ended(&body, p.from).0)
-        .into_iter()
-        .map(|(i, role, text)| Turn {
-            episode_id: p.id.into(),
-            app: p.app.into(),
-            session: p.session.into(),
-            repo: repo.into(),
-            seq: (p.from * STEP + i.min(STEP - 1)) as i64,
-            role: role.into(),
-            at: p.at,
-            text,
-        })
-        .collect();
+/// What a list says of a part: its title, the first line of its first prompt, and when it began.
+struct Opening {
+    title: String,
+    began: i64,
+}
+
+/// A part's turns with their numbers, and how it opens.
+fn rows_of(p: &Part, repo: &str, body: &[u8]) -> (Vec<Turn>, Opening) {
+    let turn = |seq: u64, role: &str, at: i64, text: String| Turn {
+        episode_id: p.id.into(),
+        app: p.app.into(),
+        session: p.session.into(),
+        repo: repo.into(),
+        seq: seq as i64,
+        role: role.into(),
+        at,
+        text,
+    };
+    let (turns, began): (Vec<Turn>, _) = match p.appended() {
+        true => {
+            let (messages, began) = crate::turns_append::messages_in(body);
+            let turns = messages
+                .into_iter()
+                .map(|m| turn(AFTER_PARTS + m.seq, m.role, m.at, m.text));
+            (turns.collect(), began)
+        }
+        false => {
+            // The line that says how far the part goes is its last paragraph: without it, the others keep their numbers.
+            let body = String::from_utf8_lossy(body);
+            let turns = turns_in(ended(&body, p.from).0)
+                .into_iter()
+                .map(|(i, role, text)| turn(p.from * STEP + i.min(STEP - 1), role, p.at, text))
+                .collect();
+            (turns, None)
+        }
+    };
     let title = turns
         .iter()
         .find(|t| t.role == "user")
         .and_then(|t| t.text.lines().find(|l| !l.trim().is_empty()))
         .map(|l| l.trim().chars().take(TITLE).collect())
         .unwrap_or_default();
-    (turns, title)
+    let began = began.unwrap_or(p.at);
+    (turns, Opening { title, began })
+}
+
+/// The kinds of turn a session holds: those of the parts sent to `/transcripts`, and the messages appended to it.
+pub const KINDS: [&str; 2] = ["transcript", "turns"];
+
+/// The kind of the turn at `place`, its number, and the unit `get_episode` reads it as.
+fn numbered(place: i64) -> (&'static str, u64, u64) {
+    let place = place as u64;
+    match place.checked_sub(AFTER_PARTS) {
+        Some(seq) if seq > 0 => (KINDS[1], seq, crate::turns_append::unit_of(seq)),
+        _ => (KINDS[0], place, place % STEP),
+    }
 }
 
 fn hit(t: &Turn) -> Value {
+    let (kind, seq, unit) = numbered(t.seq);
     json!({
+        "id": format!("{kind}:{}/{}#{seq}", t.app, t.session),
+        "kind": kind,
         "session_id": t.session,
         "app": t.app,
         "repo": t.repo,
-        "seq": t.seq,
+        "seq": seq,
         "role": t.role,
         "at": crate::audit::rfc3339(t.at),
         "episode_id": t.episode_id,
-        "unit": t.seq as u64 % STEP,
+        "unit": unit,
     })
 }
 
@@ -289,7 +334,7 @@ async fn indexed(
     Ok(r?.unwrap_or(none))
 }
 
-/// The row of each of the reader's parts their index holds: its repo and title.
+/// The row of each of the reader's parts their index holds: its repo, its title, and when it began.
 async fn listed(store: &Store, scope: &Scope, who: &Reader) -> Result<HashMap<String, Turn>> {
     let key = &index::author_key(who.0.user());
     let once = |again: bool| async move {
@@ -307,14 +352,14 @@ async fn listed(store: &Store, scope: &Scope, who: &Reader) -> Result<HashMap<St
 }
 
 /// The turns of the reader's parts the index doesn't hold yet, newest part first, handed to `each` a part at a time
-/// with its title. Whether that was all of them.
+/// with how it opens. Whether that was all of them.
 async fn tail(
     store: &Store,
     scope: &Scope,
     pinned: &Session,
     who: &Reader,
     mut parts: Vec<&Part<'_>>,
-    mut each: impl FnMut(&Part, Vec<Turn>, String),
+    mut each: impl FnMut(&Part, Vec<Turn>, Opening),
 ) -> Result<bool> {
     let repos = authored(
         store,
@@ -333,8 +378,8 @@ async fn tail(
     while let (Some((id, body)), Some(p)) = (bodies.next().await, left.next()) {
         let Some(body) = body else { continue };
         read += body.len();
-        let (turns, title) = rows_of(p, &repos[&id], &body);
-        each(p, turns, title);
+        let (turns, opening) = rows_of(p, &repos[&id], &body);
+        each(p, turns, opening);
         if read >= TAIL_BYTES && left.len() > 0 {
             all = false;
             break;
@@ -383,12 +428,17 @@ pub async fn search(
         .values()
         .filter(|p| !holds.contains(p.id))
         .filter(|p| {
-            filter.since.is_none_or(|t| p.at >= t) && filter.until.is_none_or(|t| p.at <= t)
+            // An appended message may be older than its block.
+            filter.since.is_none_or(|t| p.at >= t)
+                && (p.appended() || filter.until.is_none_or(|t| p.at <= t))
         })
         .collect();
     let all = tail(store, scope, pinned, who, unindexed, |_, turns, _| {
         for mut t in turns {
-            if filter.role.as_deref().is_some_and(|r| r != t.role) {
+            if filter.role.as_deref().is_some_and(|r| r != t.role)
+                || filter.since.is_some_and(|s| t.at < s)
+                || filter.until.is_some_and(|u| t.at > u)
+            {
                 continue;
             }
             t.text.truncate(t.text.floor_char_boundary(INDEXED));
@@ -423,12 +473,14 @@ pub async fn search(
     Ok(json!({"turns": turns, "partial": !all}))
 }
 
-/// `POST /turns/search` with no query: the reader's sessions, the one a part was last sent of first.
+/// `POST /turns/sessions`, and `/turns/search` with no query: the reader's sessions past the first `offset`, the one a
+/// part or a message was last sent of first.
 pub async fn sessions(
     store: &Store,
     pinned: &Session,
     who: Option<&Reader>,
     filter: &Filter,
+    offset: usize,
     limit: usize,
 ) -> Result<Value> {
     let Some(who) = who else {
@@ -439,9 +491,12 @@ pub async fn sessions(
     let held = listed(store, scope, who).await?;
     // A part's repo and title, of those known to be theirs.
     let mut said: HashMap<&str, (String, String)> = HashMap::new();
+    // When a part began, of those known.
+    let mut began: HashMap<&str, i64> = HashMap::new();
     for (id, t) in held {
         if let Some((id, _)) = now.get_key_value(id.as_str()) {
             said.insert(id, (t.repo, t.text));
+            began.insert(id, t.at);
         }
     }
     let unindexed: Vec<&Part> = now.values().filter(|p| !said.contains_key(p.id)).collect();
@@ -455,6 +510,9 @@ pub async fn sessions(
     for p in &unindexed {
         if let Some(repo) = repos.get(p.id) {
             said.insert(p.id, (repo.clone(), String::new()));
+            if !p.appended() {
+                began.insert(p.id, p.at);
+            }
         }
     }
     let mut by: BTreeMap<(&str, &str), Vec<&Part>> = BTreeMap::new();
@@ -466,22 +524,54 @@ pub async fn sessions(
         parts.sort_by_key(|p| p.from);
     }
     let last = |parts: &[&Part]| parts.iter().map(|p| p.at).max().unwrap_or_default();
-    let first = |parts: &[&Part]| parts.iter().map(|p| p.at).min().unwrap_or_default();
-    all.retain(|p| {
-        filter.since.is_none_or(|t| last(p) >= t) && filter.until.is_none_or(|t| first(p) <= t)
-    });
+    all.retain(|p| filter.since.is_none_or(|t| last(p) >= t));
     all.sort_by_key(|p| std::cmp::Reverse(last(p)));
+    // What a session's list needs of its text: how its first part opens, and its first block, where not indexed yet.
+    let unread = |parts: &[&Part<'_>]| -> Vec<String> {
+        let block = parts.iter().find(|p| p.appended());
+        let mut ids: Vec<&str> = parts
+            .first()
+            .into_iter()
+            .chain(block)
+            .map(|p| p.id)
+            .collect();
+        ids.dedup();
+        ids.retain(|id| repos.contains_key(*id));
+        ids.into_iter().map(String::from).collect()
+    };
+    let first = |parts: &[&Part], began: &HashMap<&str, i64>| {
+        // A session's first block is its earliest; one not read says nothing of when it began.
+        let block = parts.iter().find(|p| p.appended());
+        let known = parts.iter().filter(|p| !p.appended()).chain(block);
+        let known: Option<Vec<i64>> = known.map(|p| began.get(p.id).copied()).collect();
+        known?.into_iter().min()
+    };
+    let mut titles: HashMap<String, String> = HashMap::new();
+    if let Some(until) = filter.until {
+        let blocks: Vec<&Part> = all
+            .iter()
+            .filter(|parts| parts.iter().all(|p| p.at > until))
+            .filter_map(|parts| parts.iter().find(|p| p.appended()).copied())
+            .filter(|p| !began.contains_key(p.id))
+            .collect();
+        tail(store, scope, pinned, who, blocks, |p, _, o| {
+            began.insert(now[p.id].id, o.began);
+            titles.insert(p.id.to_string(), o.title);
+        })
+        .await?;
+        all.retain(|parts| {
+            parts.iter().any(|p| p.at <= until) || first(parts, &began).is_some_and(|t| t <= until)
+        });
+    }
+    all.drain(..offset.min(all.len()));
     let more = all.len() > limit;
     all.truncate(limit);
-    // The titles of the sessions shown whose first part isn't indexed yet, from its text.
-    let untitled: Vec<&Part> = all
-        .iter()
-        .filter_map(|p| p.first().copied())
-        .filter(|p| repos.contains_key(p.id))
-        .collect();
-    let mut titles: HashMap<String, String> = HashMap::new();
-    tail(store, scope, pinned, who, untitled, |p, _, title| {
-        titles.insert(p.id.to_string(), title);
+    let shown: HashSet<String> = all.iter().flat_map(|parts| unread(parts)).collect();
+    let shown = shown.iter().filter(|id| !titles.contains_key(*id));
+    let shown: Vec<&Part> = shown.map(|id| &now[id.as_str()]).collect();
+    tail(store, scope, pinned, who, shown, |p, _, o| {
+        began.insert(now[p.id].id, o.began);
+        titles.insert(p.id.to_string(), o.title);
     })
     .await?;
     let sessions: Vec<Value> = all
@@ -496,7 +586,7 @@ pub async fn sessions(
                 "app": parts[0].app,
                 "repo": said[parts[0].id].0,
                 "title": title,
-                "first_at": crate::audit::rfc3339(first(parts)),
+                "first_at": first(parts, &began).map(crate::audit::rfc3339),
                 "last_at": crate::audit::rfc3339(last(parts)),
             })
         })
@@ -506,16 +596,22 @@ pub async fn sessions(
 
 /// `POST /turns/read`: the turns of the reader's session, in order from number `from`, at most `limit` and about
 /// [`PAGE_BYTES`]; `next_seq` where there are more. Of the app its newest part came from, where `filter` names none and
-/// two have the id.
+/// two have the id. Of the turns of `kind`, `from` is a number: those of a session's parts come first, then the messages
+/// appended to it, and `next_kind` says which `next_seq` is of. Refused where the session has both and `from` doesn't
+/// say of which.
 pub async fn read(
     store: &Store,
     pinned: &Session,
     who: Option<&Reader>,
     filter: &Filter,
     from: u64,
+    kind: Option<&str>,
     limit: usize,
 ) -> Result<Value> {
-    let answer = |turns: Vec<Value>, next: Option<i64>| json!({"session_id": filter.session, "turns": turns, "next_seq": next});
+    let answer = |turns: Vec<Value>, next: Option<i64>| {
+        let next = next.map(numbered);
+        json!({"session_id": filter.session, "turns": turns, "next_seq": next.map(|n| n.1), "next_kind": next.map(|n| n.0)})
+    };
     let Some(who) = who else {
         return Ok(answer(vec![], None));
     };
@@ -531,7 +627,24 @@ pub async fn read(
     let Some(app) = parts.iter().max_by_key(|p| (p.at, p.app)).map(|p| p.app) else {
         return Ok(answer(vec![], None));
     };
-    parts.retain(|p| p.app == app && (p.from + 1) * STEP > from);
+    parts.retain(|p| p.app == app);
+    let appended = parts.iter().filter(|p| p.from >= APPENDED).count();
+    let from = match kind {
+        Some(k) if k == KINDS[1] => AFTER_PARTS + from.min(STEP * STEP),
+        Some(_) => from,
+        None if from > 0 && appended > 0 && appended < parts.len() => {
+            return Err(crate::transcripts::refuse(format!(
+                "this session holds turns of two kinds, each with numbers of its own: say kind ({}) with from_seq",
+                KINDS.join(" or ")
+            )));
+        }
+        None if from > 0 && appended > 0 => AFTER_PARTS + from.min(STEP * STEP),
+        None => from,
+    };
+    parts.retain(|p| match p.from.checked_sub(APPENDED) {
+        Some(first) => AFTER_PARTS + first + crate::turns_append::BLOCK > from,
+        None => (p.from + 1) * STEP > from,
+    });
     parts.sort_by_key(|p| p.from);
     let ids = parts.iter().map(|p| p.id.to_string()).collect();
     let mut bodies = Box::pin(store.episode_body_stream(pinned.scope(), ids, 2).await?);
@@ -573,7 +686,7 @@ pub async fn sync(store: &Store, scope: &Scope, night: bool) -> Result<bool> {
             continue;
         }
         let of = by.entry(index::author_key(&k.author)).or_default();
-        of.extend(k.parts.iter().filter(|p| p.0 <= LAST_FROM).map(|p| {
+        of.extend(k.parts.iter().map(|p| {
             let part = Part {
                 id: &p.1,
                 app: &k.harness,
@@ -681,7 +794,7 @@ async fn author(
             all = false;
             continue;
         };
-        let (turns, title) = rows_of(&p, repo, &body);
+        let (turns, opening) = rows_of(&p, repo, &body);
         for mut t in turns {
             t.text.truncate(t.text.floor_char_boundary(INDEXED));
             bytes += t.text.len() + 256;
@@ -694,10 +807,10 @@ async fn author(
                 session: p.session.into(),
                 repo: repo.into(),
                 seq: (p.from * STEP) as i64,
-                at: p.at,
+                at: opening.began,
                 ..Default::default()
             }
-            .part(title),
+            .part(opening.title),
         );
         if bytes >= WRITE_BYTES {
             index::append(store, scope, key, &rows).await?;

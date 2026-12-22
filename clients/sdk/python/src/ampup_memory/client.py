@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Literal, TypedDict, cast
@@ -71,6 +72,19 @@ class Advice(TypedDict, total=False):
 Moment = Literal["next", "fork", "stuck", "done"]
 
 
+class _MessageRequired(TypedDict):
+    id: str  # your own id for it, the same each time you send it
+    role: Literal["user", "assistant", "tool"]
+    content: str
+
+
+class Message(_MessageRequired, total=False):
+    """One message of a session, as `sessions.append` takes it."""
+
+    at: str | int  # when: RFC 3339, or microseconds since the epoch; now if you leave it out
+    tool: str  # the tool an assistant message calls, or a tool message answers for
+
+
 class AmpUpMemoryError(Exception):
     """A failed call: `status` is the HTTP status, or 0 when the server couldn't be reached or didn't answer in time
     (the underlying error is the exception's `__cause__`). `retry_after` is in seconds, on a 429 or 503."""
@@ -113,6 +127,7 @@ class AmpUpMemory:
         self._headers = _identity(org, team, tenant, tenant_name, user, user_email, user_name)
         self._tenant, self._tenant_name = tenant, tenant_name
         self.tenants = Tenants(self)
+        self.sessions = Sessions(self)
 
     @classmethod
     def from_profile(cls, context: str | None = None, *, timeout: float = 60) -> AmpUpMemory:
@@ -158,6 +173,7 @@ class AmpUpMemory:
         c._headers = headers
         c._tenant, c._tenant_name = tenant, tenant_name
         c.tenants = Tenants(c)
+        c.sessions = Sessions(c)
         return c
 
     def close(self) -> None:
@@ -406,6 +422,76 @@ def _id(param: str, value: str) -> str:
     if not (1 <= len(value) <= 128 and all(" " <= c <= "~" for c in value)):
         raise ValueError(f"{param} must be 1 to 128 printable ASCII characters: {value!r}")
     return value
+
+
+class Sessions:
+    """The word-for-word messages of the signed-in user's own sessions: `memory.sessions`. Theirs alone: every call is
+    about the user the token signs in, and a key has none."""
+
+    def __init__(self, memory: AmpUpMemory) -> None:
+        self._memory = memory
+
+    def append(self, app: str, session_id: str, messages: Sequence[Message], *, repo: str | None = None) -> dict[str, Any]:
+        """Keep `messages` (at most 200, 2 MB) at the end of a session, which starts with its first. The server numbers
+        them from 1: `{first_seq, last_seq, stored, duplicates, messages}`, `messages` giving each one's `seq`.
+
+        Safe to send again, as after a timeout: a message whose `id` is among the session's last 200 keeps the number
+        it got and isn't stored twice. `off: True` where the memory keeps no sessions, `forgotten: True` where the
+        user forgot this one."""
+        req: dict[str, Any] = {"app": app, "session_id": session_id, "messages": [*messages]}
+        if repo is not None:
+            req["repo"] = repo
+        return self._post("/turns", req, "stored")
+
+    def list(
+        self, *, app: str | None = None, since: str | None = None, limit: int | None = None, offset: int | None = None
+    ) -> dict[str, Any]:
+        """The user's sessions, the latest first: `{sessions, more}`."""
+        return self._post("/turns/sessions", {"app": app, "since": since, "limit": limit, "offset": offset}, "sessions")
+
+    def get(
+        self,
+        session_id: str,
+        *,
+        app: str | None = None,
+        from_seq: int | None = None,
+        kind: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """A session's messages in order: `{turns, next_seq, next_kind}`. For the next page pass `next_seq` as
+        `from_seq` and `next_kind` as `kind`."""
+        req = {"session_id": session_id, "app": app, "from_seq": from_seq, "kind": kind, "limit": limit}
+        return self._post("/turns/read", req, "turns")
+
+    def search(
+        self,
+        query: str,
+        *,
+        app: str | None = None,
+        session_id: str | None = None,
+        role: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """The messages that match `query`'s words, best first: `{turns, partial}`."""
+        req = {"query": query, "app": app, "session_id": session_id, "role": role}
+        return self._post("/turns/search", {**req, "since": since, "until": until, "limit": limit}, "turns")
+
+    def forget(self, app: str, session_id: str, seq: int | None = None) -> bool:
+        """Forget one message, or with no `seq` every message and transcript kept of the session: sent again, neither
+        is kept. What a coding agent's hooks keep of the session elsewhere (its conversation, its end, its note) and
+        notes saved from it stay. False where the user has no such message or session."""
+        out = self._post("/turns/forget", {"app": app, "session_id": session_id, "seq": seq}, "forgotten")
+        return cast(bool, out["forgotten"])
+
+    def _post(self, path: str, req: dict[str, Any], says: str) -> dict[str, Any]:
+        """One call. A server from before these routes answers any path with a success that says nothing: an error
+        here, so messages it dropped are never taken for kept."""
+        out = self._memory._call("POST", path, {k: v for k, v in req.items() if v is not None})
+        if not isinstance(out, dict) or says not in out:
+            raise AmpUpMemoryError(200, f"{path}: this server keeps no session messages: update it")
+        return out
 
 
 class Tenants:

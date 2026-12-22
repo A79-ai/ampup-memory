@@ -2664,6 +2664,23 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     }
     assert!(!turn_files("xqcarolran").is_empty());
     assert!(turns("xqcarolran").await.contains("xqcarolran"));
+    // Messages she appends to a session of an app: one she forgets, one she keeps, for her offboarding below.
+    let appended = json!({"app": "helpdesk", "session_id": "s-xqapp", "messages": [
+        {"id": "m1", "role": "user", "content": "xqcarolappended"},
+        {"id": "m2", "role": "assistant", "content": "xqcarolunsaid"}]});
+    let one = json!({"app": "helpdesk", "session_id": "s-xqapp", "seq": 2});
+    for (path, req, said) in [
+        ("/turns", &appended, r#""stored":2"#),
+        ("/turns/forget", &one, r#""forgotten":true"#),
+    ] {
+        let (status, body) = post(&format!("{s}{path}?org=acme"), &carol, req).await;
+        assert!(
+            status == 200 && body.contains(said),
+            "{path}: {status} {body}"
+        );
+    }
+    sync_turns().await;
+    assert!(!turn_files("xqcarolappended").is_empty());
     let body = tool("forget_memory", json!({"matching": "xqcarolsaw"})).await;
     assert!(
         !body.contains(&parts[2]) && !body.contains(&newest),
@@ -3107,6 +3124,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert!(ok, "{out}{err}");
     let exported = std::fs::read_to_string(forgot.join("org/episodes.jsonl")).unwrap();
     assert!(exported.contains("xqcarolran"), "{exported}");
+    assert!(
+        exported.contains("xqcarolappended") && !exported.contains("xqcarolunsaid"),
+        "{exported}"
+    );
     for t in ["xqcarolsaw", "xqcarolmore"] {
         assert!(
             !exported.contains(t),
@@ -3798,11 +3819,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // Her eight notes with the records of what she was served before the last four, both parts of her advice trace,
     // her session transcript's three versions of two parts (the two she forgot too), the part she wrote and forgot
     // of the session whose spans name Bob too, her session's conversation so far, the two kept of the session that
-    // searched her turns, and the two parts of the conversation her hook's Stops sent (0 to 2, which she forgot, and 2
-    // to 4). Of what was deleted by its source: three parts of another session's conversation (0 to 2 and 2 to 4,
-    // deleted, and 4 to 6, sent after) and two of its transcript (0 to 4, deleted, and 4 to 9, sent after). And the
-    // two sessions' traces her own keys sent.
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 30, "{body}");
+    // searched her turns, the two versions of the messages she appended to one, and the two parts of the conversation
+    // her hook's Stops sent (0 to 2, which she forgot, and 2 to 4). Of what was deleted by its source: three parts of
+    // another session's conversation (0 to 2 and 2 to 4, deleted, and 4 to 6, sent after) and two of its transcript
+    // (0 to 4, deleted, and 4 to 9, sent after). And the two sessions' traces her own keys sent.
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 32, "{body}");
     // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), a1's lens fact drawn
     // from her note, and her eight notes' own (each note is a fact citing it alone). The sentences she forgot go with
     // them: the fact's, and the one she forgot before any fact was drawn from it.
@@ -3819,6 +3840,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqcarolran",
         "xqcarolsaw",
         "xqcarolmore",
+        "xqcarolappended",
+        "xqcarolunsaid",
     ] {
         assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t} still stored");
     }
@@ -10861,4 +10884,112 @@ async fn what_no_table_names_is_deleted_and_nothing_a_save_or_a_table_needs() {
     let notes = store.current_episodes(&acme).await;
     let notes = notes.expect("the records' table names a file that was deleted");
     assert_eq!(notes.len(), said.len());
+}
+
+/// A delete by source takes a message appended to the session that had arrived by then and still waits to be written:
+/// the first time and when the source is deleted again. What arrives after a delete is kept, though the delete was timed
+/// by a clock an hour ahead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_by_source_takes_a_message_on_its_way() {
+    if !crate::own_process("offboarding::a_delete_by_source_takes_a_message_on_its_way") {
+        return;
+    }
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        // Of these an append may take a quarter: past that it waits, up to 10 s.
+        std::env::set_var("AMPUP_MEMORY_TEST", "table_updates_per_10s=16");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let issuer = crate::isolation::start_idp().await;
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let s = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(serve_with(
+        listener.local_addr().unwrap().port(),
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(store.catalog()),
+            index_base: Some(store.index_base().into()),
+            token_auth: Some(auth),
+            ..Default::default()
+        },
+    ));
+    let up = Instant::now();
+    while reqwest::get(&s).await.is_err() {
+        assert!(up.elapsed() < Duration::from_secs(30), "never came up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let org = json!({"op": "create_org", "org": "acme", "admin": "amy@acme.com"});
+    let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &org).await;
+    assert_eq!(status, 200, "{body}");
+    let amy = crate::isolation::id_token(&issuer, "amy@acme.com");
+    let append = |session: &str, id: &str| {
+        let (url, amy) = (format!("{s}/turns?org=acme"), amy.clone());
+        let req = json!({"app": "helpdesk", "session_id": session, "repo": "launch",
+            "messages": [{"id": id, "role": "user", "content": format!("xqway{id}")}]});
+        async move {
+            let (status, body) = post(&url, &amy, &req).await;
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()
+        }
+    };
+    let read = async || {
+        let req = json!({"app": "helpdesk", "session_id": "s-way", "limit": 200});
+        let (status, body) = post(&format!("{s}/turns/read?org=acme"), &amy, &req).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let acme = Scope::org("acme").unwrap();
+    // Another server, its clock an hour ahead of this one's.
+    let other = Store::new(store.catalog()).with_clock_offset(Duration::from_secs(3600), true);
+    let source = "mcp:remember_memory:amy@acme.com:memstore:transcript:helpdesk:launch:s-way";
+    for round in ["a", "b"] {
+        if round == "b" {
+            // The first round's appends no longer count, so this round's use up the share together.
+            tokio::time::sleep(Duration::from_secs(11)).await;
+        }
+        // It arrives after the last delete, if any, and is kept.
+        let v = append("s-way", &format!("{round}kept")).await;
+        assert_eq!(v["stored"], 1, "round {round}: {v}");
+        assert!(read().await.contains(&format!("xqway{round}kept")));
+        // With that one these use up the appends' share, and the next waits for its turn while the source is deleted.
+        for i in 0..3 {
+            append("s-other", &format!("{round}{i}")).await;
+        }
+        let waits = tokio::spawn(append("s-way", &format!("{round}late")));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let target = AclTarget::Source(source.into());
+        other
+            .retract_episodes(&acme, "test", &target)
+            .await
+            .unwrap();
+        assert!(!waits.is_finished(), "round {round}: it never waited");
+        let v = waits.await.unwrap();
+        assert_eq!(
+            (&v["stored"], &v["messages"][0]["forgotten"]),
+            (&json!(0), &json!(true)),
+            "round {round}: {v}"
+        );
+        assert!(!read().await.contains("xqway"), "round {round}");
+    }
+    let v = append("s-way", "last").await;
+    assert_eq!(v["stored"], 1, "{v}");
+    assert!(read().await.contains("xqwaylast"));
+    let files =
+        files_with(dir.path(), "xqwayalate").len() + files_with(dir.path(), "xqwayblate").len();
+    assert_eq!(files, 0, "a message taken on its way was written");
 }

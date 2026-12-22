@@ -56,6 +56,9 @@ use crate::{Episode, MAIN, Principal, Scope, Store};
 pub const SOURCE: &str = crate::TRANSCRIPT_SOURCE;
 /// Where a transcript's parts are kept in versions: `transcripts/<harness>/<session>/<from>`.
 pub const PREFIX: &str = "transcripts/";
+/// Where the messages appended to a session ([`crate::turns_append`]) stand after its parts, past any entry a part may
+/// start at: their block from number `n` on is at `APPENDED + n` ([`parsed`]).
+pub(crate) const APPENDED: u64 = 9_000_000_000;
 /// The harnesses whose transcripts the hooks read tool calls from.
 pub(crate) const HARNESSES: [&str; 11] = [
     "claude-code",
@@ -86,7 +89,7 @@ impl std::fmt::Debug for Refused {
 }
 impl std::error::Error for Refused {}
 
-fn refuse(m: impl Into<String>) -> anyhow::Error {
+pub(crate) fn refuse(m: impl Into<String>) -> anyhow::Error {
     Refused(m.into()).into()
 }
 
@@ -155,7 +158,7 @@ pub fn document(harness: &str, session: &str, from: u64) -> String {
 }
 
 /// A session's id: letters, digits, `-`, `_` and `.`, not starting with `.`.
-fn id_ok(s: &str) -> bool {
+pub(crate) fn id_ok(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && !s.starts_with('.')
@@ -164,7 +167,7 @@ fn id_ok(s: &str) -> bool {
 }
 
 /// A repo's name as the hooks give it: no `:` or `/`, which would make the source ambiguous.
-fn repo_ok(s: &str) -> bool {
+pub(crate) fn repo_ok(s: &str) -> bool {
     !s.trim().is_empty()
         && s.len() <= 200
         && !s.contains([':', '/', '\\'])
@@ -220,7 +223,14 @@ async fn held(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Re
     }
     let pinned = store.pin(scope, MAIN).await?;
     let vis = pinned.vis();
-    let parts = vis.document_versions(&format!("{PREFIX}{harness}/{session}/"));
+    if crate::turns_append::forgotten(store, &pinned, who, harness, session).await? {
+        v["forgotten"] = json!(true);
+        v["bytes"] = json!(0);
+        return Ok(v);
+    }
+    let mut parts = vis.document_versions(&format!("{PREFIX}{harness}/{session}/"));
+    // Messages appended to the session are no part of what the hook sent.
+    parts.retain(|(k, _)| !is_appended(k));
     let read: Vec<&str> = parts
         .iter()
         .filter(|(_, vs)| vs.iter().any(|e| vis.can_see_episode(e, who)))
@@ -308,7 +318,12 @@ pub async fn keep(
         ));
     };
     // The entry after its last. A hook from before it said so sends none.
-    let to = args["to"].as_u64().filter(|to| *to > from);
+    let to = args["to"]
+        .as_u64()
+        .filter(|to| *to > from && *to <= APPENDED);
+    if from >= APPENDED {
+        return Err(refuse(format!("from is below {APPENDED}")));
+    }
     let part = text("text");
     if part.trim().is_empty() || part.len() > MAX_TEXT {
         return Err(refuse(format!(
@@ -343,6 +358,10 @@ pub async fn keep(
     // The same part sent again (its answer lost) is no new version: the same source and body are the same id, so
     // no body is read to tell.
     let pinned = store.pin(scope, MAIN).await?;
+    // A session they forgot whole takes no part either.
+    if crate::turns_append::forgotten(store, &pinned, who, harness, session).await? {
+        return Ok(forgotten());
+    }
     let vis = pinned.vis();
     match vis.version_at(&doc, who, None) {
         Some((_, id)) if id == ep.episode_id => return Ok(kept(id, to)),
@@ -380,7 +399,7 @@ pub async fn keep(
     let gone: Vec<(u64, Vec<&str>)> = vis
         .document_versions(&format!("{PREFIX}{harness}/{session}/"))
         .into_iter()
-        .filter(|(k, _)| vis.version_at(k, who, None).is_none())
+        .filter(|(k, _)| !is_appended(k) && vis.version_at(k, who, None).is_none())
         .filter_map(|(k, v)| Some((parsed(k)?.2, v)))
         .collect();
     let mut over: Vec<&str> = gone
@@ -408,6 +427,10 @@ pub async fn keep(
     store
         .commit(scope, who.user(), std::slice::from_ref(&ep), &[])
         .await?;
+    // Forgotten through another server since `pinned`: the part went as it landed.
+    if crate::turns_append::forgotten_since(store, scope, who, harness, session).await? {
+        return Ok(forgotten());
+    }
     Ok(kept(&ep.episode_id, to))
 }
 
@@ -424,11 +447,22 @@ pub(crate) struct Kept {
     pub parts: Vec<(u64, String, i64)>,
 }
 
-/// A part's document's harness, session and entry it starts at.
+/// Whether `doc` holds messages appended to a session ([`crate::turns_append`]), not a part sent here: its last word
+/// starts with `t`, where a part's is digits alone.
+pub(crate) fn is_appended(doc: &str) -> bool {
+    parsed(doc).is_some_and(|(_, _, from)| from >= APPENDED)
+}
+
+/// A part's document's harness, session and entry it starts at; of a block of appended messages, where it stands
+/// ([`APPENDED`]).
 pub(crate) fn parsed(doc: &str) -> Option<(&str, &str, u64)> {
     let mut it = doc.strip_prefix(PREFIX)?.split('/');
     let (harness, session, from) = (it.next()?, it.next()?, it.next()?);
-    Some((harness, session, from.parse().ok()?))
+    let from = match from.strip_prefix('t') {
+        Some(n) => APPENDED.checked_add(n.parse().ok()?)?,
+        None => from.parse().ok()?,
+    };
+    Some((harness, session, from))
 }
 
 /// Every transcript `scope` keeps, each person's sessions apart (two people may send the same session id), each part
@@ -558,6 +592,15 @@ pub async fn list(
     }
     let total = all.len();
     let page: Vec<&Kept> = all.iter().skip(offset).take(limit).collect();
+    // A block of appended messages is dated when it was last written: when it began is in its text.
+    let blocks = |k: &Kept| {
+        k.parts
+            .iter()
+            .find(|p| p.0 >= APPENDED)
+            .map(|p| p.1.clone())
+    };
+    let blocks = page.iter().filter_map(|k| blocks(k)).collect();
+    let began = crate::turns_append::began(store, scope, blocks).await?;
     let mut episodes = vec![];
     let mut authors: HashSet<&str> = HashSet::new();
     let shown: Vec<Value> = page
@@ -577,7 +620,12 @@ pub async fn list(
                 "repo": k.repo,
                 "document": format!("{PREFIX}{}/{}/", k.harness, k.session),
                 "parts": k.parts.len(),
-                "first_at": at(k.parts.iter().map(|p| p.2).min().unwrap_or_default()),
+                "first_at": at(k
+                    .parts
+                    .iter()
+                    .map(|p| began.get(&p.1).copied().unwrap_or(p.2))
+                    .min()
+                    .unwrap_or_default()),
                 "last_at": at(last(k)),
                 "conversations": ran.get(&key).cloned().unwrap_or_default(),
             })
@@ -633,6 +681,11 @@ pub async fn read(
     let Some(k) = found.pop() else {
         return Ok(None);
     };
+    page(store, scope, &k, from).await.map(Some)
+}
+
+/// `k`'s parts from the one starting at entry `from` on, as [`read`] answers them: those of `k` and no other.
+async fn page(store: &Store, scope: &Scope, k: &Kept, from: u64) -> Result<Read> {
     let wanted: Vec<&(u64, String, i64)> = k.parts.iter().filter(|p| p.0 >= from).collect();
     let (mut text, mut parts, mut episodes) = (String::new(), vec![], vec![]);
     let mut next = None;
@@ -660,7 +713,7 @@ pub async fn read(
             episodes.push(p.1.clone());
         }
     }
-    Ok(Some(Read {
+    Ok(Read {
         value: json!({
             "author": k.author,
             "harness": k.harness,
@@ -672,8 +725,8 @@ pub async fn read(
             "next_from": next,
         }),
         episodes,
-        author: Some(k.author),
-    }))
+        author: Some(k.author.clone()),
+    })
 }
 
 /// Rows of [`open_list`] on a page, unless the request asks for fewer or more, and the most it holds.
@@ -744,11 +797,20 @@ impl Open {
     }
 }
 
+/// `kept` without the messages an app appended ([`is_appended`]), nor a session that holds only those: an org that
+/// opens its traces opens what coding agents sent to `/transcripts`, never a person's sessions with an app.
+fn of_agents(kept: Vec<Kept>) -> impl Iterator<Item = Kept> {
+    kept.into_iter().filter_map(|mut k| {
+        k.parts.retain(|p| p.0 < APPENDED);
+        (!k.parts.is_empty()).then_some(k)
+    })
+}
+
 /// Every trace of `scope`, whoever may read it: its transcripts, and the Claude Code sessions its members' own trace
 /// keys sent ([`crate::otel::own_session`]), but one the hooks sent a transcript of too: that is its record.
 async fn traces(store: &Store, scope: &Scope) -> Result<Vec<Open>> {
     let vis = store.fresh_visibility(scope, MAIN).await?;
-    let hooks = kept_at(store, scope, &vis).await?;
+    let hooks: Vec<Kept> = of_agents(kept_at(store, scope, &vis).await?).collect();
     let user = crate::people::directory::user_id;
     let have: HashSet<(String, String)> = hooks
         .iter()
@@ -1006,10 +1068,8 @@ pub async fn open_read(
             author: Some(k.author.clone()),
         }));
     }
-    let Some(page) = read(store, scope, Some(&k.author), &k.harness, &k.session, from).await?
-    else {
-        return Ok(None);
-    };
+    // Of what it lists alone: looked up again by its session, it would have the messages an app appended too.
+    let page = page(store, scope, k, from).await?;
     let title = titles(store, scope, &[&o]).await?.pop().flatten();
     let mut v = o.json(&crate::people::directory::user_id(who.user()), title);
     v["text"] = json!(unnamed(page.value["text"].as_str().unwrap_or_default()));
