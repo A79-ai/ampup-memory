@@ -1885,6 +1885,8 @@ pub struct Vis {
     pub retracted_facts: shared::Shared<HashSet<FactId>>,
     /// What committed deletes name (`id:` or `source:` and the name).
     retraction_targets: shared::Shared<HashSet<String>>,
+    /// The sessions their authors forgot whole, whose episodes are in `retracted`: a later one goes there as it lands.
+    forgotten_sessions: shared::Shared<ForgottenSessions>,
     /// The sentences people forgot ([`Store::forget_fact`]), as [`forgettable`] gives them, each with whose words
     /// they were ([`origin::sayer_id`]): no reader sees a fact quoting one, or a passage holding one, from that person.
     forgotten: shared::Shared<HashMap<u64, Vec<String>>>,
@@ -2011,6 +2013,8 @@ pub struct Added {
     /// after every row of them it holds ([`Vis::extended`] alone lets these through): each is read under its new
     /// ACL, as a build reads it. A narrower one takes memory away, so the state made counts a loss.
     reacled: HashSet<String>,
+    /// The sessions forgotten since ([`Vis::extended`] alone lets these through): it hides what it holds of them.
+    sessions: ForgottenSessions,
 }
 
 /// The episodes the new commits retire as a newer version's ([`Vis::retirements`]), each with those commits, and
@@ -2032,6 +2036,8 @@ struct HeldState {
 /// Why [`Vis::only_added`] refuses when all that may take memory away since the state is an episode written again:
 /// no side table, rewrite or merge.
 const WRITTEN_AGAIN: &str = "an episode written again";
+/// Why a state that lags isn't served past a session forgotten whole ([`SESSION_FORGOTTEN`]).
+const SESSION_GONE: &str = "a session forgotten whole";
 /// Why a state isn't extended by a row under a source a delete named that no new commit holds: a build says whether
 /// the delete took it.
 const UNDER_DELETED_SOURCE: &str = "an episode of a deleted source";
@@ -2527,6 +2533,111 @@ fn behind_held(
 /// The retractions table's place in a [`VisStamp`].
 const RETRACTED: usize = 5;
 
+/// The last word of the document that says a person forgot a whole session of theirs: beside the documents that hold
+/// it (`transcripts/<app>/<session>/…`), and of the same author. From its commit on no reader sees any of them, nor what
+/// reaches the session later: that one commit is the whole forget, with nothing left to do after it.
+pub const SESSION_FORGOTTEN: &str = "/t0000000000";
+const SESSION_DOCUMENTS: &str = "transcripts/";
+
+/// Row `i`'s document.
+fn document(b: &RecordBatch, i: usize) -> Option<&str> {
+    let c = text_of(b, "document")?;
+    (!c.is_null(i)).then(|| c.value(i))
+}
+
+/// Whether `document` says a session was forgotten ([`SESSION_FORGOTTEN`]).
+fn forgets_session(document: &str) -> bool {
+    document.starts_with(SESSION_DOCUMENTS) && document.ends_with(SESSION_FORGOTTEN)
+}
+
+/// Of `b`'s rows, those that say a session was forgotten: they outlive a purge, whatever it was asked to take and
+/// however old they are, as a delete's own rows do, so that nothing of the session is read however late it lands.
+/// Erasing the person takes them.
+pub(crate) fn session_markers(b: &RecordBatch) -> HashSet<&str> {
+    let (id, source) = (string_column(b, "episode_id"), string_column(b, "source"));
+    (0..b.num_rows())
+        .filter(|&i| marks_forgotten(document(b, i), source.value(i)))
+        .map(|i| id.value(i))
+        .collect()
+}
+
+/// Whether a row of `document` from `source` is what says its author forgot a session.
+fn marks_forgotten(document: Option<&str>, source: &str) -> bool {
+    document.is_some_and(forgets_session) && transcript_source(source).is_some()
+}
+
+/// The sessions their authors forgot whole ([`SESSION_FORGOTTEN`]): under each (`transcripts/<app>/<session>`), who did.
+type ForgottenSessions = HashMap<String, HashSet<String>>;
+
+/// The sessions `episodes` say were forgotten, by the rows of the commits `committed` passes (with their batch).
+fn forgotten_sessions<'a>(
+    episodes: impl IntoIterator<Item = &'a RecordBatch>,
+    committed: &dyn Fn(&RecordBatch, &str) -> bool,
+) -> ForgottenSessions {
+    let mut out = ForgottenSessions::new();
+    for b in episodes {
+        let Some(documents) = text_of(b, "document") else {
+            continue;
+        };
+        let (commit, source) = (string_column(b, "commit_id"), string_column(b, "source"));
+        for i in 0..b.num_rows() {
+            let d = documents.value(i);
+            if forgets_session(d)
+                && committed(b, commit.value(i))
+                && let Some((session, _)) = d.rsplit_once('/')
+                && let Some((author, _)) = transcript_source(source.value(i))
+            {
+                let by = out.entry(session.to_string()).or_default();
+                by.insert(directory::user_id(author));
+            }
+        }
+    }
+    out
+}
+
+/// Whether an episode of `document` from `source` is of a session its author forgot, and so hidden whenever it landed.
+/// What says so isn't: no one reads it anyway.
+fn in_forgotten(sessions: &ForgottenSessions, document: Option<&str>, source: &str) -> bool {
+    !sessions.is_empty()
+        && document
+            .filter(|d| d.starts_with(SESSION_DOCUMENTS) && !d.ends_with(SESSION_FORGOTTEN))
+            .and_then(|d| sessions.get(d.rsplit_once('/')?.0))
+            .is_some_and(|by| {
+                transcript_source(source).is_some_and(|(a, _)| by.contains(&directory::user_id(a)))
+            })
+}
+
+/// The episodes of `sessions` ([`in_forgotten`]).
+fn of_sessions(episodes: &[RecordBatch], sessions: &ForgottenSessions) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if sessions.is_empty() {
+        return out;
+    }
+    for b in episodes {
+        let Some(documents) = text_of(b, "document") else {
+            continue;
+        };
+        let (id, source) = (string_column(b, "episode_id"), string_column(b, "source"));
+        for i in 0..b.num_rows() {
+            if in_forgotten(sessions, Some(documents.value(i)), source.value(i)) {
+                out.insert(id.value(i).to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The episodes of the sessions their authors forgot whole, by the commits `committed` passes.
+pub(crate) fn in_forgotten_sessions(
+    episodes: &[RecordBatch],
+    committed: &dyn Fn(&str) -> bool,
+) -> HashSet<String> {
+    of_sessions(
+        episodes,
+        &forgotten_sessions(episodes, &|_, c| committed(c)),
+    )
+}
+
 /// Whether all that the side table `now` holds past `was` is rows of commits the ledger `ledger` holds none of yet:
 /// rows written ahead of their commit, which can land seconds later (a retirement waits for its owner check
 /// between the two). A build reads a retraction only through the commits its ledger holds ([`retracted`],
@@ -2992,6 +3103,29 @@ impl Vis {
                 }
             }
         }
+        // The sessions forgotten since, by a new commit or by a row read after its commit: what is held of them goes.
+        let files: HashSet<usize> = episodes.iter().map(|b| batch_id(b)).collect();
+        let mut sessions = forgotten_sessions(now[1].iter(), &|b, c| {
+            commits.contains(c) || (files.contains(&batch_id(b)) && self.committed.contains(c))
+        });
+        for (session, by) in self.forgotten_sessions.iter() {
+            if let Some(new) = sessions.get_mut(session) {
+                new.retain(|a| !by.contains(a));
+            }
+        }
+        sessions.retain(|_, by| !by.is_empty());
+        if !sessions.is_empty() && !reacl {
+            return Err(SESSION_GONE);
+        }
+        let none_forgotten = self.forgotten_sessions.is_empty() && sessions.is_empty();
+        let hides = |b: &RecordBatch, i: usize| {
+            if none_forgotten {
+                return false;
+            }
+            let (d, source) = (document(b, i), string_column(b, "source"));
+            in_forgotten(&self.forgotten_sessions, d, source.value(i))
+                || in_forgotten(&sessions, d, source.value(i))
+        };
         // An episode readers have written again: a forget, a narrowed ACL or a new version, which its commit may
         // take away. Rows of a new commit are looked for in every file: one written before its commit lands
         // counts with it. Such a row is let through only when its episode is current here and the row says what
@@ -3032,7 +3166,8 @@ impl Vis {
                     .to_string()
             };
             let ids: Vec<String> = again.iter().map(|(b, i)| id_of(b, *i)).collect();
-            if ids.iter().any(|e| !self.acls.contains_key(e)) {
+            let mut unread = again.iter().zip(&ids);
+            if unread.any(|((b, i), e)| !self.acls.contains_key(e) && !hides(b, *i)) {
                 return Err(WRITTEN_AGAIN);
             }
             let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
@@ -3045,6 +3180,14 @@ impl Vis {
                 let held_at = held.get(e).map(|(at, _)| *at);
                 match held.get(e).and_then(|(_, h)| h.as_ref()) {
                     Some(h) if *h == says => {}
+                    // Of a forgotten session: a build hides it whatever this row says of its readers, and reads of it
+                    // only its document's versions.
+                    Some(h)
+                        if hides(b, *i)
+                            && (&h.source, &h.document) == (&says.source, &says.document)
+                            && !self.revived.contains_key(e)
+                            && !self.superseded.contains_key(e)
+                            && !self.released.contains_key(e) => {}
                     // The same record sent again with the time of this send (a hook's note after a retry, the
                     // record of what its writer was served, a connector's record read again): a build holds it
                     // under the same readers, kind and subjects, and differs only in when it ages out
@@ -3093,6 +3236,7 @@ impl Vis {
         let mut added = Added {
             rewritten,
             reacled,
+            sessions: sessions.clone(),
             fresh_until: retimed,
             ..Added::default()
         };
@@ -3150,7 +3294,7 @@ impl Vis {
                     let at = (!occurred.is_null(i)).then(|| occurred.value(i));
                     at.unwrap_or_default().saturating_add(age)
                 });
-                if ends.is_some_and(|t| t <= now_us) {
+                if ends.is_some_and(|t| t <= now_us) || hides(b, i) {
                     hidden.insert(id.value(i));
                 }
                 if !commits.contains(commit.value(i)) {
@@ -3302,6 +3446,12 @@ impl Vis {
                     return Err("an episode of a deleted source");
                 }
             }
+        }
+        // A session forgotten since, by a new commit in whichever file its row is, or by a row read after its commit.
+        let files: HashSet<usize> = episodes.iter().map(|b| batch_id(b)).collect();
+        let since = |b: &RecordBatch, c: &str| commits.contains(c) || files.contains(&batch_id(b));
+        if !forgotten_sessions(now[1].iter(), &since).is_empty() {
+            return Err(SESSION_GONE);
         }
         // Retention ages every episode, held or not, and the state lasts until the next one ages out.
         let appended: Vec<RecordBatch> = episodes.iter().map(|b| (*b).clone()).collect();
@@ -3506,6 +3656,11 @@ impl Vis {
                 if deleted_sources.contains(s) && (!of_new_commit || conversation_source(s)) {
                     return Err(UNDER_DELETED_SOURCE);
                 }
+                let d = document.filter(|d| !d.is_null(i)).map(|d| d.value(i));
+                // Of a session forgotten before it landed; one forgotten since is looked for below, all of it.
+                if in_forgotten(&self.forgotten_sessions, d, s) {
+                    hidden.insert(e.to_string());
+                }
                 if let Some(age) = self.retention.max_age_us(s) {
                     let end = at.unwrap_or_default().saturating_add(age);
                     if end <= now_us {
@@ -3527,6 +3682,30 @@ impl Vis {
                     ));
                 }
             }
+        }
+        // A session forgotten since takes what this state holds of it, as well as what landed with the forget.
+        let taken = of_sessions(&now[1], &added.sessions);
+        let gone: Vec<&String> = taken
+            .iter()
+            .filter(|e| self.acls.contains_key(*e))
+            .collect();
+        if taken.iter().any(|e| {
+            self.superseded.contains_key(e)
+                || self.released.contains_key(e)
+                || self.revived.contains_key(e)
+        }) || (!taken.is_empty() && !retired.marks.is_empty())
+        {
+            return Err(SESSION_GONE);
+        }
+        hidden.extend(taken.iter().cloned());
+        let mut forgotten_sessions = self.forgotten_sessions.clone();
+        if !added.sessions.is_empty() {
+            shared::edit(&mut forgotten_sessions, |f| {
+                for (session, by) in &added.sessions {
+                    let to = f.entry(session.clone()).or_default();
+                    to.extend(by.iter().cloned());
+                }
+            });
         }
         step("episodes");
         // Each new episode under its newest ACL, as a build holds it (a forgotten one too, which grants no one).
@@ -3704,6 +3883,7 @@ impl Vis {
             released: self.released.clone(),
             retracted_facts: self.retracted_facts.clone(),
             retraction_targets: self.retraction_targets.clone(),
+            forgotten_sessions,
             forgotten: self.forgotten.clone(),
             retention: self.retention.clone(),
             fresh_until,
@@ -3720,10 +3900,13 @@ impl Vis {
             build: next_build(),
             own: Default::default(),
         };
+        if !gone.is_empty() {
+            next.let_go(&gone);
+        }
         next.counted();
         // An episode read under a new ACL: a reader it no longer grants loses it, a loss a build counts
-        // ([`Vis::lost_since`]), which drops every answer kept as of this state.
-        if !added.reacled.is_empty()
+        // ([`Vis::lost_since`]), which drops every answer kept as of this state. So is one of a session forgotten.
+        if !(added.reacled.is_empty() && gone.is_empty())
             && let Some(why) = next.lost_since(self)
         {
             eprintln!("memstore: {ns} lost something ({why}): its kept metric answers go");
@@ -3933,32 +4116,8 @@ impl Vis {
         if timed.len() != retiring.len() || latest_older >= first_retiring {
             return refused("a retirement not past what it retires");
         }
-        // The retired episodes' ordinals, before the index forgets them.
-        let ordinals: Vec<u32> = marks.keys().filter_map(|e| next.index.ordinal(e)).collect();
         let gone: Vec<&String> = marks.keys().collect();
-        next.acls = next.acls.without(gone.iter().copied());
-        next.index = shared::shared(next.index.without(gone.iter().copied()));
-        next.kinds = next.kinds.without(gone.iter().copied());
-        next.kind_ordinals = match next.kind_ordinals.get() {
-            None => Arc::default(),
-            Some(by_kind) => {
-                let mut by_kind = by_kind.clone();
-                for b in by_kind.values_mut() {
-                    for o in &ordinals {
-                        b.remove(*o);
-                    }
-                }
-                by_kind.retain(|_, b| !b.is_empty());
-                Arc::new(std::sync::OnceLock::from(by_kind))
-            }
-        };
-        if gone.iter().any(|e| next.merges.contains(*e)) {
-            shared::edit(&mut next.merges, |m| {
-                for e in &gone {
-                    m.remove(*e);
-                }
-            });
-        }
+        next.let_go(&gone);
         if gone.iter().any(|e| next.revived.contains_key(*e)) {
             shared::edit(&mut next.revived, |r| {
                 for e in &gone {
@@ -4023,6 +4182,35 @@ impl Vis {
         }
         next.counted();
         Ok(next)
+    }
+
+    /// Takes episodes `gone`, which this state holds, out of what readers are served.
+    fn let_go(&mut self, gone: &[&String]) {
+        // Their ordinals, before the index forgets them.
+        let ordinals: Vec<u32> = gone.iter().filter_map(|e| self.index.ordinal(e)).collect();
+        self.acls = self.acls.without(gone.iter().copied());
+        self.index = shared::shared(self.index.without(gone.iter().copied()));
+        self.kinds = self.kinds.without(gone.iter().copied());
+        self.kind_ordinals = match self.kind_ordinals.get() {
+            None => Arc::default(),
+            Some(by_kind) => {
+                let mut by_kind = by_kind.clone();
+                for b in by_kind.values_mut() {
+                    for o in &ordinals {
+                        b.remove(*o);
+                    }
+                }
+                by_kind.retain(|_, b| !b.is_empty());
+                Arc::new(std::sync::OnceLock::from(by_kind))
+            }
+        };
+        if gone.iter().any(|e| self.merges.contains(*e)) {
+            shared::edit(&mut self.merges, |m| {
+                for e in gone {
+                    m.remove(*e);
+                }
+            });
+        }
     }
 
     /// [`Vis::extended`]'s documents: this state's, with the versions `versions` added (episode → document and time),
@@ -4215,6 +4403,10 @@ impl Vis {
                 self.retraction_targets != full.retraction_targets,
                 "retraction targets",
             ),
+            (
+                self.forgotten_sessions != full.forgotten_sessions,
+                "forgotten sessions",
+            ),
             (self.retention != full.retention, "retention"),
             (self.fresh_until != full.fresh_until, "fresh until"),
             (heads(self) != heads(full), "heads"),
@@ -4314,6 +4506,7 @@ impl Vis {
             released: part!(released),
             retracted_facts: part!(retracted_facts),
             retraction_targets: part!(retraction_targets),
+            forgotten_sessions: part!(forgotten_sessions),
             forgotten: part!(forgotten),
             retention: self.retention.clone(),
             fresh_until: self.fresh_until,
@@ -13302,6 +13495,10 @@ impl Store {
             // Retention is the scope's, set on main: it holds on every branch.
             step("withdrawn");
             let retention = newest_retention(&retention, &deleted)?;
+            // A session its author forgot whole holds nothing, what reached it after the forget included.
+            let forgotten_sessions = forgotten_sessions(episodes.rows.iter(), &|_, c| deleted(c));
+            let forgotten_whole = of_sessions(&episodes.rows, &forgotten_sessions);
+            step("forgotten sessions");
             committed.retain(|c| !withdrawn.contains(c));
             let (aged, fresh_until) = expired(&episodes.rows, &retention, now_micros());
             let replaced_aged: HashSet<String> = aged
@@ -13310,6 +13507,7 @@ impl Store {
                 .cloned()
                 .collect();
             retracted.extend(aged);
+            retracted.extend(forgotten_whole);
             // Each episode this view holds, under its newest ACL here or on main.
             step("aged");
             let mut acls = match &on_main {
@@ -13453,6 +13651,7 @@ impl Store {
                 released: shared::shared(released),
                 retracted_facts: shared::shared(retracted_facts),
                 retraction_targets: shared::shared(retraction_targets),
+                forgotten_sessions: shared::shared(forgotten_sessions),
                 forgotten: shared::shared(forgotten),
                 retention,
                 fresh_until,

@@ -485,6 +485,230 @@ fn assert_sees(what: &str, body: &str, want: &[String]) {
     );
 }
 
+/// A session its author forgot whole ([`memstore::SESSION_FORGOTTEN`]) is hidden from the commit that says so, with what
+/// lands of it later, whatever its retention, until a purge deletes its text. That hides nothing else: not another
+/// person's session of the same app and id, nor the same one in another org, nor the author's own of another id or app,
+/// nor a note or a fact that only names the session; and no one's word but the author's forgets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_session_hides_its_authors_episodes_of_it_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let open = || {
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string())
+    };
+    let store = open();
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let (acme, globex) = (Scope::org("acme").unwrap(), Scope::org("globex").unwrap());
+    for scope in [&acme, &globex] {
+        store.ensure_scope(scope).await.unwrap();
+    }
+    let part = |user: &str, of: &str, last: &str, said: &str| {
+        let (app, session) = of.split_once('/').unwrap();
+        let source = format!("mcp:remember_memory:{user}:memstore:transcript:{app}::{session}");
+        let user = format!("user:{user}");
+        let acl = match last == "t0000000000" {
+            true => memstore::FORGOTTEN,
+            false => user.as_str(),
+        };
+        Episode::sourced(&source, said.as_bytes(), &[acl])
+            .version_of(&format!("transcripts/{of}/{last}"))
+            .without_text_index()
+    };
+    let (amy, bob) = ("amy@acme.com", "bob@acme.com");
+    let hers = part(amy, "chat/s-one", "00000000", "zqhers");
+    let block = part(amy, "chat/s-one", "t0000000001", "zqblock");
+    let mut note = Episode::sourced(
+        "mcp:remember_memory:amy@acme.com:note",
+        b"zqnote of transcripts/chat/s-one/t0000000001",
+        &["user:amy@acme.com"],
+    );
+    note.document = Some("notes/chat/s-one".into());
+    let others = [
+        part(bob, "chat/s-one", "00000000", "zqbobs"),
+        part(amy, "chat/s-on", "00000000", "zqprefix"),
+        part(amy, "chat/s-two", "t0000000001", "zqtwo"),
+        part(amy, "other/s-one", "00000000", "zqapp"),
+        note.clone(),
+    ];
+    let abroad = part(amy, "chat/s-one", "00000000", "zqabroad");
+    let fact =
+        |of: &Episode, value: &str| Fact::new("session:s-one", "owner", value).from_episodes(&[of]);
+    let mut first = vec![hers.clone(), block.clone()];
+    first.extend(others.iter().cloned());
+    let facts = [fact(&hers, "zqfacthers"), fact(&note, "zqfactnote")];
+    store.commit(&acme, amy, &first, &facts).await.unwrap();
+    store
+        .commit(&globex, amy, std::slice::from_ref(&abroad), &[])
+        .await
+        .unwrap();
+    // Every read of a state made from the last one, and of one built from nothing, sees the same.
+    let sees = async |scope: &Scope, user: &str, e: &Episode| -> bool {
+        let who = memstore::Principal::new(user, &["acme", "globex"]);
+        let mut seen = vec![];
+        for s in [&store, &open()] {
+            let vis = s.fresh_visibility(scope, "main").await.unwrap();
+            seen.push(vis.can_see_episode(&e.episode_id, &who));
+            let session = s.pin(scope, "main").await.unwrap();
+            let body = session.episode_body(s, &who, &e.episode_id).await.unwrap();
+            seen.push(body.is_some());
+            let doc = e.document.as_deref().unwrap();
+            let found = session.document(s, &who, doc, None).await.unwrap();
+            seen.push(found.is_some_and(|(id, _, _)| id == e.episode_id));
+            let rows = s
+                .current_episodes_seen_where(scope, &vis, |_, _| true)
+                .await
+                .unwrap();
+            seen.push(rows.contains_key(&e.episode_id));
+        }
+        assert!(
+            seen.iter().all(|x| *x == seen[0]),
+            "{:?}: {seen:?}",
+            e.document
+        );
+        seen[0]
+    };
+    let values = async |s: &Store| -> Vec<String> {
+        s.fresh_visibility(&acme, "main").await.unwrap();
+        let who = memstore::Principal::new(amy, &["acme"]);
+        let facts = s.read(&acme, &who, None).await.unwrap();
+        let mut v: Vec<String> = facts.iter().map(|f| f.value.to_string()).collect();
+        v.sort();
+        v
+    };
+    assert!(sees(&acme, amy, &hers).await && sees(&acme, amy, &block).await);
+    assert_eq!(values(&store).await, ["zqfacthers", "zqfactnote"]);
+    // Branches read what main forgot as main does: one made (and read) before the forget, and one made after it.
+    let on_branch = async |branch: &str, user: &str, e: &Episode| -> bool {
+        let who = memstore::Principal::new(user, &["acme"]);
+        let mut seen = vec![];
+        for s in [&store, &open()] {
+            let vis = s.fresh_visibility(&acme, branch).await.unwrap();
+            seen.push(vis.can_see_episode(&e.episode_id, &who));
+            let session = s.pin(&acme, branch).await.unwrap();
+            let body = session.episode_body(s, &who, &e.episode_id).await.unwrap();
+            seen.push(body.is_some());
+        }
+        assert!(seen.iter().all(|x| *x == seen[0]), "{branch}: {seen:?}");
+        seen[0]
+    };
+    store.create_branch(&acme, "before", amy).await.unwrap();
+    assert!(on_branch("before", amy, &hers).await && on_branch("before", amy, &block).await);
+    // Bob's word forgets his own session of that id, and of one he never had, nothing.
+    let marks = [
+        part(bob, "chat/s-two", "t0000000000", "Forgotten."),
+        part(amy, "chat/s-one", "t0000000000", "Forgotten."),
+    ];
+    store.commit(&acme, bob, &marks[..1], &[]).await.unwrap();
+    assert!(sees(&acme, amy, &others[2]).await, "bob forgot hers");
+    store.commit(&acme, amy, &marks[1..], &[]).await.unwrap();
+    let rest = async || {
+        for e in &others {
+            let user = if e.source.contains(bob) { bob } else { amy };
+            assert!(sees(&acme, user, e).await, "hidden too: {:?}", e.source);
+        }
+        assert!(sees(&globex, amy, &abroad).await, "hidden in another org");
+        for s in [&store, &open()] {
+            assert_eq!(values(s).await, ["zqfactnote"]);
+        }
+    };
+    assert!(!sees(&acme, amy, &hers).await && !sees(&acme, amy, &block).await);
+    rest().await;
+    let kept = on_branch("before", amy, &hers).await || on_branch("before", amy, &block).await;
+    assert!(!kept, "a branch made before the forget reads it");
+    // What a server that hadn't heard lands later, of either kind.
+    let late = [
+        part(amy, "chat/s-one", "00000007", "zqlate"),
+        part(amy, "chat/s-one", "t0000000201", "zqlateblock"),
+    ];
+    store.commit(&acme, amy, &late[..1], &[]).await.unwrap();
+    assert!(!sees(&acme, amy, &late[0]).await, "a late part is read");
+    store.commit(&acme, amy, &late[1..], &[]).await.unwrap();
+    for e in &late {
+        assert!(!sees(&acme, amy, e).await, "a late part is read");
+    }
+    rest().await;
+    store.create_branch(&acme, "after", amy).await.unwrap();
+    for branch in ["before", "after"] {
+        let late = part(
+            amy,
+            "chat/s-one",
+            "00000009",
+            &format!("zqlate on {branch}"),
+        );
+        store
+            .commit_on(&acme, branch, amy, std::slice::from_ref(&late), &[])
+            .await
+            .unwrap();
+        for e in [&hers, &block, &late] {
+            assert!(
+                !on_branch(branch, amy, e).await,
+                "{branch} reads {:?}",
+                e.document
+            );
+        }
+        for e in &others {
+            let user = if e.source.contains(bob) { bob } else { amy };
+            assert!(
+                on_branch(branch, user, e).await,
+                "{branch} hides {:?}",
+                e.source
+            );
+        }
+    }
+    // A session deleted by its source, so that what is written again is current, and then forgotten.
+    let both = part(amy, "chat/s-both", "00000000", "zqboth");
+    let one = std::slice::from_ref(&both);
+    store.commit(&acme, amy, one, &[]).await.unwrap();
+    let released = store.retract_released(&acme, "admin", &both.source).await;
+    assert_eq!(released.unwrap(), std::slice::from_ref(&both.episode_id));
+    let mark = part(amy, "chat/s-both", "t0000000000", "Forgotten.");
+    store.commit(&acme, amy, &[mark], &[]).await.unwrap();
+    // A purge deletes the text of all of it and of nothing else, at once, though it was put just now. What says it was
+    // forgotten outlives it, and every policy: what lands after that is hidden like the rest.
+    let gone = store.purge_retracted_in(&acme.namespace()).await.unwrap();
+    assert_eq!(gone.episodes, 7);
+    let store = open();
+    let stored = async |e: &Episode| {
+        let ids = vec![e.episode_id.clone()];
+        !store.episode_bodies(&acme, ids).await.unwrap().is_empty()
+    };
+    for e in [&hers, &block, &late[0], &late[1], &both] {
+        assert!(!stored(e).await, "{:?} still stored", e.document);
+    }
+    for e in &others {
+        assert!(stored(e).await, "{:?} went too", e.document);
+    }
+    // Nor does deleting it all by its source take the marker.
+    let by_source = memstore::AclTarget::Source(hers.source.clone());
+    store
+        .retract_all(&acme, "admin", &[by_source])
+        .await
+        .unwrap();
+    store.purge_retracted_in(&acme.namespace()).await.unwrap();
+    let store = open();
+    let policy = memstore::retention::Retention::parse(&["=1d".into()]).unwrap();
+    store.set_retention(&acme, "admin", &policy).await.unwrap();
+    let mut old = part(amy, "chat/s-old", "t0000000000", "Forgotten.");
+    old.occurred_at = chrono::Utc::now().timestamp_micros() - 100 * 86_400_000_000;
+    store.commit(&acme, amy, &[old], &[]).await.unwrap();
+    store.purge_retracted_in(&acme.namespace()).await.unwrap();
+    let store = open();
+    let after = [
+        part(amy, "chat/s-one", "00000008", "zqafter"),
+        part(amy, "chat/s-old", "00000000", "zqold"),
+        part(amy, "chat/s-new", "00000000", "zqnew"),
+    ];
+    store.commit(&acme, amy, &after, &[]).await.unwrap();
+    let who = memstore::Principal::new(amy, &["acme"]);
+    let vis = store.fresh_visibility(&acme, "main").await.unwrap();
+    let read = after
+        .each_ref()
+        .map(|e| vis.can_see_episode(&e.episode_id, &who));
+    assert_eq!(read, [false, false, true]);
+}
+
 /// The other name acme goes by (`set_names`): selecting it is selecting acme, for every caller on every path.
 const ACME_ALIAS: &str = "acme_co";
 
