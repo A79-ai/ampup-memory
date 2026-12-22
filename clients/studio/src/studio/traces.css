@@ -752,7 +752,7 @@
 .tov-track {
   position: relative;
   height: 22px;
-  margin-right: 110px;
+  margin-inline: 110px;
   background: linear-gradient(var(--line-strong, var(--line)), var(--line-strong, var(--line))) var(--zero) 0 / 1px 100% no-repeat;
 }
 .tov-bar {
