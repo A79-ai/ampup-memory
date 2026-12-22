@@ -575,7 +575,7 @@ pub struct UsageCounters {
     pub active_seats: u64,
     /// Model tokens read and written on a key that isn't the customer's own, by the model's family
     /// ([`ModelFamily::of`]): every model call the engine makes (extracting, advice, judging, dreaming,
-    /// compiling, answering, remote embeddings; a recording transcribed at its token rate), as an org's month
+    /// compiling, answering; not embeddings; a recording transcribed at its token rate), as an org's month
     /// counts them (`crate::limits`). Named for the first it counted.
     pub extraction_tokens: Counts<ModelFamily>,
     /// Model tokens read and written on the customer's own key (`AMPUP_MEMORY_BYOK=on`). Absent: 0 (an older

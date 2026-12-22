@@ -15,6 +15,7 @@ mod cache;
 pub mod embed;
 pub mod embed_cache;
 pub mod graph;
+pub mod hot;
 pub mod manage;
 #[cfg(feature = "ort-dynamic")]
 pub mod ort_lib;
@@ -293,9 +294,10 @@ pub(crate) fn rows_cap(rows_knob: &str, rows: usize, per_row: usize, share: f64)
 static TAIL_EMBEDDING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Unit-length embeddings of unindexed text (`texts`, in order): from the tail cache, embedding
-/// only what it lacks, once however many searches ask at the same time.
-pub async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
+/// Unit-length embeddings of `scope`'s unindexed text (`texts`, in order): from the tail cache, then from what the
+/// deployment's other processes embedded ([`hot`]), embedding only what both lack, once however many searches ask at
+/// the same time.
+pub async fn embed_tail(store: &Store, scope: &Scope, texts: &[String]) -> Result<Vec<Vec<f32>>> {
     // What's cached now, copied: a search may clear the cache while another embeds.
     let cached = |texts: &[String]| -> (HashMap<String, Vec<f32>>, Vec<String>) {
         let guard = TAIL_CACHE.lock().unwrap();
@@ -319,11 +321,7 @@ pub async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
         // The search ahead may have just embedded them.
         let (now, missing) = cached(texts);
         have = now;
-        let fresh: HashMap<String, Vec<f32>> = missing
-            .iter()
-            .cloned()
-            .zip(embed(missing.clone()).await?)
-            .collect();
+        let fresh = hot::for_search(store, scope, missing).await?;
         let mut guard = TAIL_CACHE.lock().unwrap();
         let (cache, bytes) = &mut *guard;
         let adding: usize = fresh.iter().map(|(t, v)| vector_bytes(t, v)).sum();
@@ -597,21 +595,33 @@ static QUERY_EMBED_FAILED: std::sync::Mutex<Option<std::time::Instant>> =
 const QUERY_EMBED_REST: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`embed_tail`], or None where the embedder fails ([`keyword_only`]): the tail is matched by its words.
-pub async fn embed_tail_or_none(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+pub async fn embed_tail_or_none(
+    store: &Store,
+    scope: &Scope,
+    texts: &[String],
+) -> Option<Vec<Vec<f32>>> {
     if !texts.is_empty() && model_coming() {
         return None;
     }
-    embed_tail(texts).await.map_err(|e| keyword_only(&e)).ok()
+    embed_tail(store, scope, texts)
+        .await
+        .map_err(|e| keyword_only(&e))
+        .ok()
 }
 
 /// [`embed_tail_or_none`] for a search, which waits for it as long as for its query's two tries: the embedding runs
 /// on its own task, so one that takes longer is matched by its words now and still fills the tail cache for the
 /// next search.
-pub async fn embed_tail_for_search(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+pub async fn embed_tail_for_search(
+    store: &Store,
+    scope: &Scope,
+    texts: &[String],
+) -> Option<Vec<Vec<f32>>> {
     let wait = query_embed_try() * 2;
-    let texts = texts.to_vec();
+    let (store, scope, texts) = (store.clone(), scope.clone(), texts.to_vec());
     let n = texts.len();
-    let job = crate::log_org::spawn(async move { embed_tail_or_none(&texts).await });
+    let job =
+        crate::log_org::spawn(async move { embed_tail_or_none(&store, &scope, &texts).await });
     match tokio::time::timeout(wait, job).await {
         Ok(v) => v.ok().flatten(),
         Err(_) => {
@@ -1047,7 +1057,13 @@ fn fts_texts(
 /// Facts table rows of one Iceberg data file, as Lance rows, and how many of their texts had a vector to reuse.
 /// `reuse` holds vectors already computed for fact texts; only other texts are embedded (or found in the
 /// embedding cache, `embed_cache`).
-async fn to_lance(data_file: &str, b: &RecordBatch, reuse: &Reuse) -> Result<(RecordBatch, usize)> {
+async fn to_lance(
+    store: &Store,
+    scope: &Scope,
+    data_file: &str,
+    b: &RecordBatch,
+    reuse: &Reuse,
+) -> Result<(RecordBatch, usize)> {
     let col = |n: &str| crate::strings(b, n);
     let (ent, pred, val) = (col("entity"), col("predicate"), col("value"));
     let n = b.num_rows();
@@ -1087,11 +1103,7 @@ async fn to_lance(data_file: &str, b: &RecordBatch, reuse: &Reuse) -> Result<(Re
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let fresh: HashMap<String, Vec<f32>> = missing
-        .iter()
-        .cloned()
-        .zip(embed_cache::embed_cached(missing.clone()).await?)
-        .collect();
+    let fresh = hot::for_index(store, scope, missing.clone()).await?;
     let vecs: Vec<Vec<f32>> = text
         .iter()
         .map(|t| known.get(t).or_else(|| fresh.get(t)).unwrap().clone())
@@ -3998,7 +4010,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             if reuse.is_none() {
                 reuse = Some(reuse_facts(&before, &clear, base, scope).await?);
             }
-            let (l, n) = to_lance(file, &b, reuse.as_ref().unwrap()).await?;
+            let (l, n) = to_lance(store, scope, file, &b, reuse.as_ref().unwrap()).await?;
             reused += n;
             let is_open = arrow_array::BooleanArray::from_iter(
                 (0..l.num_rows()).map(|i| Some(l.column(7).is_null(i))),
@@ -5697,11 +5709,20 @@ enum Warm {
 }
 
 impl Warm {
-    async fn tail(self, scope: &Scope, texts: &[String]) -> Result<()> {
+    /// Whether the scope's unindexed text is embedded ahead of a search: as a server starts, with the local model
+    /// (which costs nothing), and while the scope is searched. One that is only written to waits for its index update,
+    /// and a first search embeds what it still lacks.
+    fn wants_tail(self, scope: &Scope) -> bool {
+        self == Self::Serving
+            || matches!(embed::provider(), embed::Provider::Local { .. })
+            || hot::searched_lately(scope)
+    }
+
+    async fn tail(self, store: &Store, scope: &Scope, texts: &[String]) -> Result<()> {
         if self == Self::Serving {
-            crate::log_org::with(scope.org_name(), embed_tail(texts)).await?;
+            crate::log_org::with(scope.org_name(), embed_tail(store, scope, texts)).await?;
         } else {
-            crate::log_org::with(scope.org_name(), embed_tail_or_none(texts)).await;
+            crate::log_org::with(scope.org_name(), embed_tail_or_none(store, scope, texts)).await;
         }
         Ok(())
     }
@@ -5774,7 +5795,7 @@ async fn warm_once(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
     let (_, tail) = store.fact_files(scope, &index.held).await?;
     // And the unindexed tail's embeddings, which a search otherwise computes while its caller waits: 81 tail facts
     // took 4.5 s of a 5.3 s search on one production deployment. Only text the tail cache lacks is embedded.
-    if q.is_some() {
+    if q.is_some() && mode.wants_tail(scope) {
         let texts: Vec<String> = tail
             .iter()
             .flat_map(|(_, rows)| rows.iter())
@@ -5782,7 +5803,7 @@ async fn warm_once(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
             .map(|(_, f)| fact_text(&f.entity, &f.predicate, &f.value))
             .collect();
         if !texts.is_empty() && texts.len() <= TAIL_EMBED_MAX {
-            mode.tail(scope, &texts).await?;
+            mode.tail(store, scope, &texts).await?;
         }
     }
     if mode == Warm::Refresh {
@@ -6479,6 +6500,7 @@ async fn ranked(
         async {
             // None without an embedder (the local model not fetched, and offline): keyword lists alone.
             let embedding = Stage::Embed.start();
+            hot::searched(scope);
             let v = embed_query(query).await;
             drop(embedding);
             if v.is_none() {
@@ -6644,7 +6666,7 @@ async fn ranked(
                         .iter()
                         .map(|(_, f)| fact_text(&f.entity, &f.predicate, &f.value))
                         .collect();
-                    let v = embed_tail_for_search(&texts).await;
+                    let v = embed_tail_for_search(store, scope, &texts).await;
                     if v.is_none() {
                         ranked_unembedded();
                     }

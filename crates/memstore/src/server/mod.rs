@@ -7902,6 +7902,8 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                 }
             }
             drop(turn);
+            round.step("index round: hot vectors past their time");
+            search::hot::sweep(&store).await;
         });
         return true;
     }

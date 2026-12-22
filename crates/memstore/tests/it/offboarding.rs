@@ -3021,6 +3021,20 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             .await
             .unwrap();
     }
+    // And in the vectors the deployment's processes share until the index has them (`search::hot`): files of hashes and
+    // vectors, which go with her too.
+    let hot = |ns: &str| -> Vec<PathBuf> {
+        std::fs::read_dir(index_dir.join(ns))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|d| d.file_name().to_string_lossy().starts_with("hot-"))
+            .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+            .map(|f| f.path())
+            .collect()
+    };
+    let her_hot = hot("memory_org_acme");
+    assert!(!her_hot.is_empty(), "acme has no hot vectors");
     let mut carol_vectors = vec![];
     for tag in ["xqcarolfact", "xqmixedfact"] {
         let text = format!("deal:{tag} owner {tag}");
@@ -3053,6 +3067,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         write_late.lock().unwrap().is_none(),
         "the forget made no commit after it swept a1's readers"
     );
+    // An index update since may have left vectors again, of what stays: none that was there with hers.
+    for f in &her_hot {
+        assert!(!f.exists(), "{} outlived the forget", f.display());
+    }
     // She is in neither scope's readers any more; Bob still is in acme's.
     assert_eq!(
         readers_with("carol@acme.com"),
@@ -3990,6 +4008,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         acme_parts.len() > 1,
         "acme's index has no parts: {acme_parts:?}"
     );
+    let hot_dir = hot("memory_org_acme")
+        .first()
+        .expect("acme has no hot vectors")
+        .parent()
+        .unwrap()
+        .to_path_buf();
     let acme_copies: Vec<PathBuf> = acme_parts
         .iter()
         .enumerate()
@@ -4024,6 +4048,30 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for d in &acme_copies {
         assert!(!d.exists(), "{} outlived acme's delete", d.display());
     }
+    assert_eq!(
+        hot("memory_org_acme"),
+        Vec::<PathBuf>::new(),
+        "hot vectors outlived acme's delete"
+    );
+    // One a server still behind the delete wrote just after it goes with the next sweep past its time, though no
+    // index update goes over acme again.
+    std::fs::create_dir_all(&hot_dir).unwrap();
+    std::fs::write(hot_dir.join("late.vec"), b"late").unwrap();
+    assert_eq!(
+        memstore::search::hot::sweep_older(&store, Duration::from_secs(1200))
+            .await
+            .unwrap(),
+        0,
+        "a sweep took vectors still in their time"
+    );
+    memstore::search::hot::sweep_older(&store, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        hot("memory_org_acme"),
+        Vec::<PathBuf>::new(),
+        "late hot vectors outlived the sweep"
+    );
     assert!(
         other_copy.join("uri").exists(),
         "a copy of no part of acme's went with it"

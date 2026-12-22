@@ -853,15 +853,8 @@ async fn embed_api_in(
                     body["dimensions"] = (*dims).into();
                 }
                 let out = post_json(&url, key, &body, label, openrouter).await?;
-                // A remote embedding is spend: counted against the org it is for (never refused, so search and
-                // indexing go on past an org's model allowance).
-                crate::limits::count(
-                    model,
-                    out["usage"]["total_tokens"]
-                        .as_u64()
-                        .or_else(|| out["usage"]["prompt_tokens"].as_u64())
-                        .unwrap_or(0),
-                );
+                // What it cost us, by org. Not the org's model tokens: how often a text is embedded is the engine's
+                // doing, not the org's, so an embedding uses up no credits and no model allowance.
                 crate::limits::spent(model, &out["usage"]);
                 let data = out["data"]
                     .as_array()

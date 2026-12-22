@@ -1248,11 +1248,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             .collect();
         let mut embedded: HashMap<String, Vec<f32>> = HashMap::new();
         for part in missing.chunks(4096) {
-            embedded.extend(
-                part.iter()
-                    .cloned()
-                    .zip(search::embed_cache::embed_cached(part.to_vec()).await?),
-            );
+            embedded.extend(search::hot::for_index(store, scope, part.to_vec()).await?);
         }
         let mut batches = vec![];
         for part in out.chunks(4096) {
@@ -1799,7 +1795,7 @@ pub(super) async fn warm_with(
     // a search wouldn't embed that tail, and reading it means every body the tail cache lacks, which on a staging
     // org with 25,000 unindexed passages took a warm-up 117 s and, beside searches doing the same, its server's
     // memory past its limit.
-    let files = match q {
+    let files = match q.filter(|_| mode.wants_tail(scope)) {
         Some(_) => store.episode_files(scope).await?,
         None => HashMap::new(),
     };
@@ -1818,7 +1814,7 @@ pub(super) async fn warm_with(
             .map(|p| p.text)
             .collect();
         if !texts.is_empty() && texts.len() <= 4 * search::TAIL_EMBED_MAX {
-            mode.tail(scope, &texts).await?;
+            mode.tail(store, scope, &texts).await?;
         }
     }
     crate::priority::pause_for_reads().await;
@@ -2338,7 +2334,7 @@ async fn search_once(
             n if n > search::TAIL_EMBED_MAX => None,
             _ => {
                 let texts: Vec<String> = tail.iter().map(|p| p.text.clone()).collect();
-                search::embed_tail_for_search(&texts).await
+                search::embed_tail_for_search(store, scope, &texts).await
             }
         }
     };
@@ -2420,6 +2416,7 @@ async fn search_once(
     let first_vector = async {
         // None without an embedder (the local model not fetched, and offline): the keyword list alone.
         let embedding = Stage::Embed.start();
+        search::hot::searched(scope);
         let q_vec = search::embed_query(text).await.map(Float32Array::from);
         drop(embedding);
         *embedded_at.lock().unwrap() = Some(t0.elapsed().as_secs_f64() * 1000.0);
