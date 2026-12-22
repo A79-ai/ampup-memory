@@ -62,6 +62,7 @@ mod routing;
 mod signin;
 pub mod studio;
 mod tenants;
+mod turns;
 mod universal;
 mod unsubscribe;
 mod upload;
@@ -7860,7 +7861,9 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                     let indexed = turn.store(&store);
                     let result = async {
                         search::update(&indexed, &scope).await?;
-                        crate::search::passages::update(&indexed, &scope).await
+                        crate::search::passages::update(&indexed, &scope).await?;
+                        // Last: what the memory's own searches read never waits on people's sessions.
+                        crate::turns::sync(&indexed, &scope, false).await
                     }
                     .await;
                     turn.finish(&indexed).await;
@@ -7870,8 +7873,10 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                 match r {
                     // Up to date with what it holds: nothing to index until something is committed there.
                     // (Unless a first build of the deduplicated passage layout stopped at its budget: more to do.)
-                    Ok(_)
-                        if st.role == Role::Worker
+                    // (Nor while people's turns are still being built.)
+                    Ok(turns)
+                        if turns
+                            && st.role == Role::Worker
                             && !crate::search::passages::v2::unfinished(&scope) =>
                     {
                         WALK.lock().await.settled(&scope)
@@ -8347,6 +8352,13 @@ async fn handle(
             path.as_str(),
             "/sessions" | "/sessions/end" | "/sessions/prs" | "/sessions/live"
         );
+    let turns_route = !internal && (path == "/turns/search" || path == "/turns/read");
+    if turns_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {query?, session_id?, app?, role?, since?, until?, limit?} to /turns/search, {session_id, app?, from_seq?, limit?} to /turns/read"}),
+        ));
+    }
     if sessions_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -8475,6 +8487,7 @@ async fn handle(
         && !runs_route
         && !traces_route
         && !transcripts_route
+        && !turns_route
         && !seed_route
         && !sessions_route
         && !digest_route
@@ -11146,6 +11159,46 @@ async fn handle(
             },
         });
     }
+    if turns_route {
+        let who = who.expect("public port");
+        let store = state.store.read().unwrap().clone();
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let _turn = state.limiter.search(&search_lane(&state, &who, &via)).await;
+        let done = async {
+            let session = store.pin(&scope, MAIN).await?;
+            // Sessions are read on main as it is now: a branch, or a past time, has none of anyone's.
+            let reader = match view.is_main() {
+                true => turns::reader(&state, &session, &who, &via),
+                false => None,
+            };
+            match path.as_str() {
+                "/turns/search" => turns::search(&store, &session, reader.as_ref(), &args).await,
+                _ => turns::read(&store, &session, reader.as_ref(), &args).await,
+            }
+        }
+        .await;
+        return Ok(match done {
+            Ok(v) => {
+                let op = match path.as_str() {
+                    "/turns/search" => crate::usage::Op::Search,
+                    _ => crate::usage::Op::Read,
+                };
+                crate::usage::METER.op(op, who.user());
+                reply(StatusCode::OK, v)
+            }
+            Err(e) => match e.downcast_ref::<BadRequest>() {
+                Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
+                None => {
+                    eprintln!("turns failed: {e:#}");
+                    crate::report::failure("turns", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "turns failed"}),
+                    )
+                }
+            },
+        });
+    }
     if sessions_route {
         let who = who.expect("public port");
         let writes = writes_for(
@@ -12722,6 +12775,8 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/sessions",
     "/sessions/end",
     "/sessions/live",
+    "/turns/search",
+    "/turns/read",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -13739,6 +13794,9 @@ const LOCAL_USER_ROUTES: &[&str] = &[
     "/sessions",
     "/sessions/end",
     "/sessions/live",
+    "/transcripts",
+    "/turns/search",
+    "/turns/read",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -19277,6 +19335,9 @@ async fn mcp(
                 }
                 tools.as_array_mut().unwrap().push(tool);
             }
+            if turns::reader(state, session, who, via).is_some() {
+                tools.as_array_mut().unwrap().push(turns::tool());
+            }
             // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, those learned from
             // runs (`crate::advice`: a note is `advice/<category>/<situation>`), and those the team's admins imported
             // (`crate::skill_review::import`).
@@ -19846,6 +19907,17 @@ async fn mcp(
                     Some(key) => document_text(reads, &store, who, key, args).await,
                     None => episode_page::get(reads, &store, who, args).await,
                 },
+                turns::TOOL => {
+                    let _turn = state.limiter.search(&search_lane(state, who, via)).await;
+                    let reader = turns::reader(state, session, who, via);
+                    match turns::search(&store, session, reader.as_ref(), args).await {
+                        Ok(v) => Ok(turns::text(&v)),
+                        Err(e) => Err(match e.downcast::<BadRequest>() {
+                            Ok(b) => ToolError(b.0).into(),
+                            Err(e) => e,
+                        }),
+                    }
+                }
                 "query_memory" => run_query(session, &store, who, &args["query"]).await,
                 "working_now" => working_now(state, &store, scope, who, via).await,
                 // For the memory browser page (an artifact calls them by name): never in DEFAULT_TOOLS, and
@@ -20273,7 +20345,7 @@ async fn mcp(
             if result.is_ok() {
                 use crate::usage::Op;
                 let op = match name {
-                    "search_memory" | "query_memory" => Some(Op::Search),
+                    "search_memory" | "query_memory" | turns::TOOL => Some(Op::Search),
                     "get_episode" | "get_entity" => Some(Op::Read),
                     "remember_memory" => Some(Op::Turn),
                     "ask_memory" => Some(Op::Ask { byok: state.byok }),
@@ -20480,19 +20552,21 @@ fn article(word: &str) -> &'static str {
 /// and between them an agent looks up facts and their sources and remembers what it learns. Six tools leave an
 /// agent little to choose wrongly among; `record_run` stays callable for harnesses that record runs themselves.
 /// And `feedback_memory`, where the memory is written: whether a skill or a fact helped, which grades it.
-const DEFAULT_TOOLS: [&str; 8] = [
+/// And `search_sessions`, for a person signed in as themselves: their own past sessions, word for word.
+const DEFAULT_TOOLS: [&str; 9] = [
     "start_session",
     "get_advice",
     "end_session",
     "search_memory",
     "get_episode",
+    turns::TOOL,
     "remember_memory",
     "forget_memory",
     "feedback_memory",
 ];
 
 /// The routes that background loops step aside for ([`crate::priority`]), including all agent tools.
-const INTERACTIVE_ROUTES: [&str; 15] = [
+const INTERACTIVE_ROUTES: [&str; 17] = [
     "/mcp",
     "/mcp/hook",
     "/sessions",
@@ -20505,13 +20579,16 @@ const INTERACTIVE_ROUTES: [&str; 15] = [
     "/advice-traces",
     "/brief",
     "/transcripts",
+    "/turns/search",
+    "/turns/read",
     "/advice",
     "/search",
     "/episode",
 ];
 
 /// The mark each tool's call sets in a slow request's steps (`crate::phases`, which takes static names).
-const MCP_TOOL_MARKS: [(&str, &str); 18] = [
+const MCP_TOOL_MARKS: [(&str, &str); 19] = [
+    (turns::TOOL, "tool search_sessions"),
     ("search_memory", "tool search_memory"),
     ("get_episode", "tool get_episode"),
     ("query_memory", "tool query_memory"),

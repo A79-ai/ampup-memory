@@ -2555,6 +2555,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     checked += transcripts_reach_only_admins(s, &carol, &person, keys).await;
     checked += open_traces_reach_only_members(s, &carol, &person, keys).await;
     checked += live_feed_reaches_only_readers(s, &carol, &person, keys).await;
+    checked += turns_reach_only_their_author(s, &store, &carol, &person, keys).await;
 
     // Taken out of the org, carol's personal key goes with her: refused on every read, at once.
     admin(
@@ -3031,6 +3032,248 @@ async fn transcripts_reach_only_admins(
     .await;
     assert!(raw.contains(kept_tag), "{raw}");
     checked + 1
+}
+
+/// The turns of a person's sessions (`/turns/search`, `/turns/read`, `search_sessions`) are theirs alone. Every other
+/// caller, their org's admin and every key among them, is answered about Carol's session word for word as about one
+/// nobody ever had, whatever the request says of whose it is; and Bob, whose session has the id one of hers has, finds
+/// his own turns there and none of hers. Before her parts are indexed and after, and also while the org opens its
+/// members' traces to each other. No turn reaches `search_memory`, hers neither.
+async fn turns_reach_only_their_author(
+    s: &str,
+    store: &Store,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+    [a_ingest, a_reader, b_writer]: [&str; 3],
+) -> usize {
+    let mut checked = 0;
+    let (alice, bob, gary) = (
+        person("alice@acme.com"),
+        person("bob@acme.com"),
+        person("gary@globex.com"),
+    );
+    // One session of hers alone, one whose id Bob has a session of too; and an id nobody has.
+    let (hers, both, nobodys) = ("s-xturnhers", "s-xturnboth", "s-xturnnone");
+    for (who, session, tag) in [
+        (carol, hers, "xturncarola"),
+        (carol, both, "xturncarolb"),
+        (bob.as_str(), both, "xturnbob"),
+    ] {
+        let part = json!({"harness": "claude-code", "repo": "launch", "session_id": session, "from": 0,
+            "text": format!("Claude Code session {session} in launch: its transcript from entry 0.\n\n\
+                             User:\n  {tag} calibrate the gyroscope\n\n\
+                             Claude:\n  {tag} gyroscope calibrated")});
+        let (status, body) = post(&format!("{s}/transcripts?org=acme"), who, &part).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""kept":true"#), "{body}");
+    }
+    let key = |name: &str, role: &str| {
+        let k = format!("msk_{}{name}", uuid::Uuid::new_v4().simple());
+        let change =
+            json!({"op": "create_key", "org": "acme", "name": name, "role": role, "key": k});
+        async move {
+            admin(s, change).await;
+            k
+        }
+    };
+    let (writer, recorder) = (
+        key("turnswriter", "writer").await,
+        key("turnsrecorder", "recorder").await,
+    );
+    let ask = |bearer: &str, path: &str, req: &Value| {
+        let (url, bearer, req) = (
+            format!("{s}{path}?org=acme"),
+            bearer.to_string(),
+            req.clone(),
+        );
+        async move { post(&url, &bearer, &req).await }
+    };
+    // As the recorder key acts for Carol, in the org it is of.
+    let acting = |path: &str, req: &Value| {
+        let r = CLIENT
+            .post(format!("{s}{path}"))
+            .bearer_auth(&recorder)
+            .header("accept", "application/json, text/event-stream")
+            .header("x-memstore-as", "carol@acme.com")
+            .json(req)
+            .send();
+        async move {
+            let r = r.await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    let tool = |name: &str, args: &Value| {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": name, "arguments": args}})
+    };
+    let acme = Scope::org("acme").unwrap();
+    // The same while the org opens its members' traces to each other (`Settings::open_traces`): that is another read.
+    for (indexed, opened) in [(false, false), (false, true), (true, true), (true, false)] {
+        if indexed && opened {
+            store.fresh_visibility(&acme, "main").await.unwrap();
+            memstore::turns::sync_now(store, &acme).await.unwrap();
+        }
+        admin(
+            s,
+            json!({"op": "set_settings", "org": "acme", "settings": {"open_traces": opened}}),
+        )
+        .await;
+        let (status, body) = ask(&bob, "/browse", &json!({"op": "open_traces"})).await;
+        assert_eq!(status == 200 && body.contains(hers), opened, "{body}");
+        if opened {
+            // By the id her trace has there, neither.
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let traces = v["traces"].as_array().unwrap();
+            let ids = traces.iter().filter(|t| t["mine"] == false);
+            for id in ids.filter_map(|t| t["id"].as_str()) {
+                for (path, req) in [
+                    ("/turns/read", json!({"session_id": id})),
+                    (
+                        "/turns/search",
+                        json!({"session_id": id, "query": "gyroscope"}),
+                    ),
+                ] {
+                    let (_, body) = ask(&bob, path, &req).await;
+                    assert!(!body.contains("xturncarol"), "LEAK {path} {req}: {body}");
+                    checked += 1;
+                }
+            }
+        }
+        // What each asks of a session: found by its words, listed, read; and naming Carol as whose it is.
+        let asks = |session: &str| {
+            let whose = json!({"user": "carol@acme.com", "author": "carol@acme.com", "query": "gyroscope",
+                               "session_id": session});
+            [
+                (
+                    "/turns/search",
+                    json!({"query": "gyroscope", "session_id": session}),
+                ),
+                ("/turns/search", json!({"session_id": session})),
+                ("/turns/search", whose.clone()),
+                ("/turns/read", json!({"session_id": session})),
+                ("/turns/read", whose),
+            ]
+        };
+        // She finds and reads her own, hers and not Bob's, and so does he.
+        for (who, session, mine, not) in [
+            (carol, hers, "xturncarola", "xturnbob"),
+            (carol, both, "xturncarolb", "xturnbob"),
+            (bob.as_str(), both, "xturnbob", "xturncarol"),
+        ] {
+            for (path, req) in asks(session) {
+                let (status, body) = ask(who, path, &req).await;
+                assert_eq!(status, 200, "{path} {req}: {body}");
+                assert!(
+                    body.contains(mine) && !body.contains(not),
+                    "indexed {indexed}, opened {opened}: {path} {req}: {body}"
+                );
+                checked += 1;
+            }
+        }
+        // Everyone else, about hers and about one nobody has: one answer.
+        for (who, bearer) in [
+            ("a plain member", bob.as_str()),
+            ("acme's admin", alice.as_str()),
+            ("another org's admin", gary.as_str()),
+            ("acme's ingest key", a_ingest),
+            ("acme's reader key", a_reader),
+            ("acme's writer key", &writer),
+            ("another org's writer key", b_writer),
+            ("the recorder key", &recorder),
+            ("the operator's key", ADMIN_KEY),
+        ] {
+            for ((path, real), (_, none)) in asks(hers).into_iter().zip(asks(nobodys)) {
+                let (status, body) = ask(bearer, path, &real).await;
+                let made_up = ask(bearer, path, &none).await;
+                assert_eq!(
+                    (status, body.replace(hers, nobodys)),
+                    made_up,
+                    "{who} is told of her session (traces opened: {opened}): {path} {real}"
+                );
+                assert!(
+                    !body.contains("xturncarol"),
+                    "LEAK {who} {path}, traces opened: {opened}: {body}"
+                );
+                checked += 2;
+            }
+            for all in [json!({"query": "gyroscope"}), json!({})] {
+                let (_, body) = ask(bearer, "/turns/search", &all).await;
+                assert!(
+                    !body.contains("xturncarol") && !body.contains(hers),
+                    "LEAK {who}: {all}: {body}"
+                );
+                let (_, raw) = mcp_call(s, "?org=acme", bearer, "search_sessions", all).await;
+                assert!(
+                    !raw.contains("xturncarol") && !raw.contains(hers),
+                    "LEAK {who} over MCP: {raw}"
+                );
+                checked += 2;
+            }
+        }
+        // Nor the recorder key when it acts for Carol, whose turns match: the routes and the tool are refused it, by
+        // name, while what it may call for her answers.
+        let (status, raw) = acting(
+            "/mcp",
+            &tool("search_memory", &json!({"query": "gyroscope"})),
+        )
+        .await;
+        assert!(
+            status == 200 && raw.contains(r#""isError":false"#),
+            "the recorder key doesn't act for her: {status} {raw}"
+        );
+        for ((path, real), (_, none)) in asks(hers).into_iter().zip(asks(nobodys)) {
+            for (path, real, none, why) in [
+                (
+                    path,
+                    real.clone(),
+                    none.clone(),
+                    "x-memstore-as is taken on",
+                ),
+                (
+                    "/mcp",
+                    tool("search_sessions", &real),
+                    tool("search_sessions", &none),
+                    "is not a tool a recorder key may call for a member",
+                ),
+            ] {
+                let (status, body) = acting(path, &real).await;
+                assert!(
+                    !body.contains("xturncarol") && body.contains(why),
+                    "LEAK acting for her: {path} {real}: {status} {body}"
+                );
+                assert_eq!(
+                    (status, body.replace(hers, nobodys)),
+                    acting(path, &none).await
+                );
+                checked += 2;
+            }
+        }
+        // The memory's own search holds no turn, for her either.
+        for who in [carol, &bob, &alice] {
+            for query in ["gyroscope", "calibrate the gyroscope"] {
+                let (_, raw) = mcp_call(
+                    s,
+                    "?org=acme",
+                    who,
+                    "search_memory",
+                    json!({"query": query}),
+                )
+                .await;
+                assert!(!raw.contains("xturn"), "a turn in search_memory: {raw}");
+                let (_, raw) = mcp_call(
+                    s,
+                    "?org=acme",
+                    who,
+                    "get_advice",
+                    json!({"question": query}),
+                )
+                .await;
+                assert!(!raw.contains("xturn"), "a turn in get_advice: {raw}");
+                checked += 2;
+            }
+        }
+    }
+    checked
 }
 
 /// An org that opens its traces (`Settings::open_traces`, which only the operator turns on): its members read each
@@ -7244,6 +7487,26 @@ async fn asking_to_join_grants_nothing_until_an_admin_approves() {
         assert!(
             !finds(&operator, org, &format!("xgone{org}")).await,
             "the operator read a forgotten episode in {org}"
+        );
+    }
+    // Not the turns of a member's sessions, on their own routes: one of bob's is answered as one nobody ever had.
+    let part = json!({"harness": "claude-code", "repo": "launch", "session_id": "s-xbobsturns", "from": 0,
+        "text": "Claude Code session s-xbobsturns in launch: its transcript from entry 0.\n\n\
+                 User:\n  xbobsturn calibrate the gyroscope"});
+    let (status, body) = post(&format!("{s}/transcripts?org=acme"), &bob_google, &part).await;
+    assert_eq!(status, 200, "{body}");
+    for path in ["/turns/search", "/turns/read"] {
+        let ask = async |t: &str, session: &str| {
+            let req = json!({"query": "gyroscope", "session_id": session});
+            post(&format!("{s}{path}?org=acme"), t, &req).await
+        };
+        let (status, body) = ask(&bob_google, "s-xbobsturns").await;
+        assert!(status == 200 && body.contains("xbobsturn "), "{body}");
+        let (status, body) = ask(&operator, "s-xbobsturns").await;
+        assert_eq!(
+            (status, body.replace("s-xbobsturns", "s-xnobodys")),
+            ask(&operator, "s-xnobodys").await,
+            "the operator is told of bob's session on {path}"
         );
     }
     assert!(

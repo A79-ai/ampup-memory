@@ -179,7 +179,7 @@ fn ending(from: u64, to: u64) -> String {
 
 /// A kept part's text without its [`ending`], and the entry that says it goes to (None: kept from a sender that
 /// didn't say).
-fn ended(body: &str, from: u64) -> (&str, Option<u64>) {
+pub(crate) fn ended(body: &str, from: u64) -> (&str, Option<u64>) {
     let to = body.rsplit_once("\n\n").and_then(|(text, last)| {
         let to = last
             .strip_prefix(&format!("Entries {from} to "))?
@@ -416,16 +416,16 @@ const PAGE_BYTES: usize = 8 << 20;
 
 /// One person's transcript of one session as its admins read it ([`kept`]): each part's version its author reads
 /// now, in order, as (the entry it starts at, its episode id, when it was sent in µs).
-struct Kept {
-    author: String,
-    harness: String,
-    session: String,
-    repo: String,
-    parts: Vec<(u64, String, i64)>,
+pub(crate) struct Kept {
+    pub author: String,
+    pub harness: String,
+    pub session: String,
+    pub repo: String,
+    pub parts: Vec<(u64, String, i64)>,
 }
 
 /// A part's document's harness, session and entry it starts at.
-fn parsed(doc: &str) -> Option<(&str, &str, u64)> {
+pub(crate) fn parsed(doc: &str) -> Option<(&str, &str, u64)> {
     let mut it = doc.strip_prefix(PREFIX)?.split('/');
     let (harness, session, from) = (it.next()?, it.next()?, it.next()?);
     Some((harness, session, from.parse().ok()?))
@@ -437,8 +437,13 @@ fn parsed(doc: &str) -> Option<(&str, &str, u64)> {
 /// a moment ago through any server is not handed out: for the `/admin` reads alone, which check who may first.
 async fn kept(store: &Store, scope: &Scope) -> Result<Vec<Kept>> {
     let vis = store.fresh_visibility(scope, MAIN).await?;
+    kept_at(store, scope, &vis).await
+}
+
+/// [`kept`], as `vis` holds them: for the index of their turns ([`crate::turns::sync`]), which answers no one.
+pub(crate) async fn kept_at(store: &Store, scope: &Scope, vis: &crate::Vis) -> Result<Vec<Kept>> {
     let rows = store
-        .current_episodes_seen_where(scope, &vis, |source, doc| {
+        .current_episodes_seen_where(scope, vis, |source, doc| {
             doc.is_some_and(|d| d.starts_with(PREFIX)) && is_transcript(source)
         })
         .await?;

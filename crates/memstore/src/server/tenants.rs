@@ -32,6 +32,8 @@ const USER_NAME: &str = "x-memstore-user-name";
 const USER_ROUTES: &[&str] = &[
     "/sessions",
     "/sessions/end",
+    "/turns/search",
+    "/turns/read",
     "/advice",
     "/runs",
     "/runs/reward",

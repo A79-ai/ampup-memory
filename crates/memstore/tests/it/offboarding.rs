@@ -2082,6 +2082,28 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     );
     let part3 = json!({"document": "transcripts/claude-code/s-xqscript/00000003"});
     assert!(episode(&carol, part3.clone()).await.contains("xqcarolmore"));
+    // Her turns are in the index of her sessions, which finds them.
+    let turn_files = |tag: &str| files_with(&index_dir, tag);
+    let sync_turns = async || {
+        store.fresh_visibility(&acme, "main").await.unwrap();
+        memstore::turns::sync_now(&store, &acme).await.unwrap();
+    };
+    let turns = |query: &str| {
+        let (who, req) = (
+            carol.clone(),
+            json!({"query": query, "session_id": "s-xqscript"}),
+        );
+        async move {
+            let (status, body) = post(&format!("{s}/turns/search?org=acme"), &who, &req).await;
+            assert_eq!(status, 200, "{body}");
+            body
+        }
+    };
+    sync_turns().await;
+    for t in ["xqcarolran", "xqcarolsaw", "xqcarolmore"] {
+        assert!(!turn_files(t).is_empty(), "{t} is not in her turns' index");
+        assert!(turns(t).await.contains(t), "{t} is not found in her turns");
+    }
     let tool = |name: &str, args: Value| {
         let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                           "params": {"name": name, "arguments": args}});
@@ -2291,6 +2313,21 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         body.contains("s-xqscript/00000000") && !body.contains("s-xqscript/00000003"),
         "{body}"
     );
+    // Nor do its turns match, whether or not her turns' index has heard of the forget; then they leave its files, every
+    // version of them, and the part she kept stays.
+    for t in ["xqcarolsaw", "xqcarolmore"] {
+        let body = turns(t).await;
+        assert!(
+            !body.contains("xqcarol"),
+            "a turn she forgot matches: {body}"
+        );
+    }
+    sync_turns().await;
+    for t in ["xqcarolsaw", "xqcarolmore"] {
+        assert_eq!(turn_files(t), Vec::<PathBuf>::new(), "{t} still indexed");
+    }
+    assert!(!turn_files("xqcarolran").is_empty());
+    assert!(turns("xqcarolran").await.contains("xqcarolran"));
     let body = tool("forget_memory", json!({"matching": "xqcarolsaw"})).await;
     assert!(
         !body.contains(&parts[2]) && !body.contains(&newest),
@@ -3231,6 +3268,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         );
         carol_vectors.push((tag, hash, vector));
     }
+    // Her turns are in their index too, which goes with her.
+    sync_turns().await;
+    assert!(!turn_files("xqcarolran").is_empty());
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -3669,7 +3709,22 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         json!({"op": "create_org", "org": "initech", "admin": "ida@initech.com"}),
     )
     .await;
-    let initech_note = seed(&store, &Scope::org("initech").unwrap(), "xqinitech").await;
+    let initech = Scope::org("initech").unwrap();
+    let initech_note = seed(&store, &initech, "xqinitech").await;
+    // And the turns of a session of its admin's, in the index of them.
+    let ida = id_token(&issuer, "ida@initech.com");
+    let part = json!({"harness": "claude-code", "repo": "launch", "session_id": "s-xqida", "from": 0,
+        "text": "Claude Code session s-xqida in launch: its transcript from entry 0.\n\nUser:\n  xqinitech plan"});
+    let (status, body) = post(&format!("{s}/transcripts?org=initech"), &ida, &part).await;
+    assert_eq!(status, 200, "{body}");
+    store.fresh_visibility(&initech, "main").await.unwrap();
+    memstore::turns::sync_now(&store, &initech).await.unwrap();
+    assert!(
+        files_with(&index_dir, "xqinitech")
+            .iter()
+            .any(|f| f.to_string_lossy().contains("/turns/")),
+        "ida's turns are not in the index"
+    );
     let mut halfway = Event {
         at: 0,
         actor: "svc:platform".into(),

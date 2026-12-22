@@ -75,6 +75,8 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /query` | `{"data": [[row, <query JSON>]]}` | Typed queries, passages, metrics ([schemas-and-queries.md](schemas-and-queries.md)) |
 | `POST /episode` | `{"data": [[row, episode_id, near_text?, max_chars?]]}` | An episode's text; `episode_id` may be a passage id a search showed (`9b26c2aadfb65ce3#0`) |
 | `POST /document` | `{"data": [[row, key, at_µs?, max?]]}` | A document's version at a time; a key ending in `/` lists |
+| `POST /turns/search` | `{query?, session_id?, app?, role?, since?, until?, limit?}` | The caller's own past sessions, by keyword ([below](#your-own-sessions)) |
+| `POST /turns/read` | `{session_id, app?, from_seq?, limit?}` | One of the caller's own sessions, its turns in order |
 | `POST /browse` | `{op, path?, …}` | Memory as file trees: `sources/`, `entities/`, `skills/` |
 | `POST /facts/list` | `{entity?, entity_type?, predicate?, source?, tags?, status?, text?, limit?, cursor?}` | Facts the caller may read, newest first |
 | `POST /advice/list` | `{space?, category?, situation?, text?, …}` | Situations whose advice the caller may read, with evidence tallies |
@@ -163,6 +165,25 @@ lists nothing for a note the caller may not read; with `"person": "*"`, each per
 curl -s localhost:8080/browse -d '{"op": "ls", "path": ["sources"]}'
 curl -s localhost:8080/browse -d '{"op": "ls", "path": ["entities", "deal", "42"]}'
 ```
+
+### Your own sessions
+
+`/turns/search` and `/turns/read` answer from the transcripts the coding-agent hooks keep
+([coding-agents.md](coding-agents.md)), to the person whose sessions they are and to nobody else. Another member, an
+admin, the operator and every service key get the answer an unknown session gets. `/search` and `/advice` never return a
+turn.
+
+- `/turns/search` with a `query` answers `{turns: [{session_id, app, repo, seq, role, at, episode_id, unit, snippet}],
+  partial}`, best match first. `role` is `user`, `assistant` or `tool` (a tool's call or its result). `since` and `until`
+  are dates or RFC 3339 times. `limit` is 10 by default, 50 at most. `partial: true` says that so much was sent lately
+  that some of it wasn't searched yet. The first 8 KB of a turn are searched.
+- With no `query` it answers `{sessions: [{session_id, app, repo, title, first_at, last_at}], more}`, newest first.
+- `/turns/read` answers `{session_id, turns: [{…, text}], next_seq}`, from turn `from_seq` on, 20 turns by default, 200 or
+  about 1 MB at most. `next_seq` is where the next page starts, or null.
+
+`seq` orders a session's turns and stays the same when a part of the transcript is sent again. It has gaps: it is the
+transcript entry the turn's part starts at times 1,000,000, plus the turn's paragraph in that part (`unit`, which
+`get_episode` takes as `around: "p<unit>"` with the `episode_id`). `at` is when the part was sent.
 
 ### What it learned: `/lessons`
 

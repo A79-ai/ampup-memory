@@ -118,7 +118,9 @@ none is installed, and checks once a day for a newer one. With a client built fr
 - **Transcripts (on by default).** The hooks also keep each Claude Code, Codex and Gemini CLI session's whole
   transcript: each prompt, each answer and each tool call with its input and result (whole up to 64 KB, else its
   first and last 32 KB), never thinking. It goes in parts as the session grows, at most 32 MB a session, and is never
-  searched, extracted or read for the team. You read your own, and so do your org's admins, through `/admin`
+  searched, extracted or read for the team. You search and read your own, turn by turn (the `search_sessions` tool,
+  [`/turns/search`](http-api.md#your-own-sessions)), and nobody else's. You read whole parts of your own, and so do
+  your org's admins, through `/admin`
   (`transcripts`, `transcript`, and `conversation` with `full`), each of their reads in the org's audit naming whose
   it was; no other member does. An org stops its admins reading them with `transcripts_admins: false` (or `activity:
   false`), and stops keeping them with `transcripts: false` (a team can set that for itself); a server keeps none

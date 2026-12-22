@@ -477,7 +477,11 @@ pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Value>> {
         store.index_base().trim_end_matches('/'),
         scope.namespace()
     );
-    let mut current = vec![super::dir_name(), super::passages::dir_name(store)];
+    let mut current = vec![
+        super::dir_name(),
+        super::passages::dir_name(store),
+        super::turns::DIR.to_string(),
+    ];
     if super::passages::v2::mode() != super::passages::v2::Mode::Off {
         current.push(super::passages::v2::dir_name(store));
     }
