@@ -925,7 +925,8 @@ fn watch_as(
         }
     }
     if first {
-        tokio::spawn(crate::loads::by("home_ahead", ahead_loop(ns)));
+        let ahead = crate::rounds::restarted("home_ahead", move || ahead_loop(ns.clone()));
+        tokio::spawn(crate::loads::by("home_ahead", ahead));
     }
 }
 

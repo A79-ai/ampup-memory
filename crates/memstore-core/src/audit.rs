@@ -1116,7 +1116,9 @@ impl Recorder {
             return Ok(0);
         }
         let n = rows.len();
-        match store.append_audit(&rows).await {
+        // A panic too hands the rows back, below: they have left the buffer.
+        let written = store.append_audit(&rows);
+        match crate::rounds::tried("audit_flush", "a flush", written).await {
             Ok(()) => {
                 self.failing.store(false, Ordering::Relaxed);
                 Ok(n)

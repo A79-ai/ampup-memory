@@ -328,7 +328,9 @@ ledger last. A backup holds what was deleted after it: apply forgets and deletes
   `memstore_http_request_seconds`, `memstore_studio_read_seconds` (the Studio's reads by op and org),
   `memstore_auth_refusals_total`, `memstore_index_freshness_lag_seconds`,
   `memstore_store_commit_failures_total`, `memstore_extraction_backlog_episodes`, `memstore_model_tokens_total`,
-  `memstore_model_cache_total`, `memstore_writer_lease_held`, `memstore_directory_blocked`.
+  `memstore_model_cache_total`, `memstore_writer_lease_held`, `memstore_directory_blocked`,
+  `memstore_background_panics_total` (by `job`: background work that panicked, counted as a failed round while the rest
+  goes on; above 0, look for `ERROR background` in the log).
   Where the time goes, by stage only: `memstore_search_stage_seconds` (stages overlap, so they don't add up to a
   search's time) and `memstore_write_stage_seconds`; `memstore_search_rows_read_total` (index rows searches read from
   storage) and `memstore_write_searchable_seconds` (from a commit to the first state reads are served from that holds

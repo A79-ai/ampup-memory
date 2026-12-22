@@ -56,7 +56,8 @@ pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
         // Named in a memory jump's line while it runs ([`crate::running`]).
         let _round = crate::running::running("lenses round");
         let store = st.writing_store();
-        let dir = match Directory::load(&store).await {
+        let load = Directory::load(&store);
+        let dir = match crate::rounds::tried("lenses", "the directory", load).await {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("lenses: the directory didn't load: {e:#}");
@@ -150,6 +151,7 @@ pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
                         router.as_ref(),
                         per_round,
                     );
+                    let run = crate::rounds::tried("lenses", &org, run);
                     match crate::log_org::with(Some(&org_name), run).await {
                         Ok(r) => {
                             if r.read

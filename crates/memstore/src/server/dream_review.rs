@@ -1541,6 +1541,7 @@ async fn now(state: &Arc<State>, store: &Store, scope: &Scope, who: &Principal) 
     state.background("dream", async move {
         let _running = crate::running::running(format!("dream now {scope}"));
         let pass = dream::pass(&store, &scope, &ex, &budget, false);
+        let pass = crate::rounds::tried("dream", &scope, pass);
         match crate::log_org::with(scope.org_name(), pass).await {
             Ok(r) => eprintln!("dream now over {scope}: {}", r.counts()),
             Err(e) => {
