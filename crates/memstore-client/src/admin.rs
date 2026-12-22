@@ -328,10 +328,12 @@ fn printable(s: &str) -> String {
 
 async fn call(s: &Server, route: &str, body: &Value) -> Result<Value, Exit> {
     let url = format!("{}{route}", s.url.trim_end_matches('/'));
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(anyhow::Error::from)?;
+    let mut http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(120));
+    // Plain http was allowed for this machine alone: no proxy carries it elsewhere.
+    if crate::local::loopback(&s.url) {
+        http = http.no_proxy();
+    }
+    let http = http.build().map_err(anyhow::Error::from)?;
     let req = match route {
         "/me" => http.get(&url),
         _ => http.post(&url).json(body),
