@@ -218,6 +218,8 @@ export type Focus =
   | { kind: "facts"; entity?: string[] }
   /** Waiting: what paired apps asked a local memory to remember, held for the person's approval. */
   | { kind: "held" }
+  /** Traces, one member's read by its id: in an org that opens its members' traces to each other (`open_traces`). */
+  | { kind: "open-traces"; trace?: string }
   /** Feed: the memory's open agent sessions right now, while the org's live feed is on (studio/Feed.tsx). */
   | { kind: "feed" };
 

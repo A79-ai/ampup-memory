@@ -14,7 +14,7 @@ import { defineConfig, type Plugin } from "vite";
 const server = process.env.AMPUP_MEMORY_STUDIO_SERVER ?? "http://127.0.0.1:8080";
 const token = process.env.AMPUP_MEMORY_STUDIO_TOKEN;
 const org = process.env.AMPUP_MEMORY_STUDIO_ORG;
-const ROUTES = ["/browse", "/search", "/me", "/lessons", "/mcp", "/agent/run", "/admin", "/learn", "/skills", "/traces"];
+const ROUTES = ["/browse", "/search", "/me", "/lessons", "/mcp", "/agent/run", "/admin", "/learn", "/skills", "/traces", "/forget"];
 const memory = {
   target: server,
   changeOrigin: true,

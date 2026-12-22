@@ -27,8 +27,8 @@ struct ApiKeyRow {
     #[serde(default)]
     admin: bool,
     /// A provisioner key: a sign-up service's. It reaches `/admin` alone, and there only creates orgs, binds a
-    /// new one to its Auth0 Organization, makes a new one's ingest key, sets orgs' limits and reads back the
-    /// orgs it created (`directory::provisioner_may`). Never an admin key too.
+    /// new one to its Auth0 Organization, makes a new one's ingest key, sets orgs' limits, lets members into an org
+    /// that opens its traces and reads back the orgs it created (`directory::provisioner_may`). Never an admin key too.
     #[serde(default)]
     provisioner: bool,
     /// A platform key: one service serving many tenants, named by the platform it is (`"platform": "<name>"`, the

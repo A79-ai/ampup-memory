@@ -21,6 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -79,10 +80,11 @@ pub async fn run(opts: Options) -> Result<()> {
         bail!("no Claude Code prompts from {year} on this machine: nothing to wrap yet");
     }
 
-    // Tokens and their value: measured in the transcripts (each reply once, automated runs left out), then scaled to
-    // the year by prompts: the sessions read hold `measured` of the year's prompts. `stats-cache.json` (`/stats`) is
-    // the fallback only where no transcript does: it counts a reply once per line it streamed over (often twice or
-    // more), takes in automated runs, and can miss whole months.
+    // Tokens and their value: measured in the transcripts (each reply once across every file, automated runs left
+    // out), then scaled to the year by prompts: the sessions read hold `measured` of the year's prompts.
+    // `stats-cache.json` (`/stats`) is the fallback only where no transcript does: before Claude Code 2.1.354 it counted
+    // a reply once per line it streamed over (often twice or more), it takes in automated runs, and it can miss whole
+    // months.
     let prompts = history.minutes.len() as u64;
     let measured: u64 = detail
         .typed
@@ -810,14 +812,18 @@ fn read_transcripts(root: &Path, lo: f64, hi: f64) -> Detail {
         .map_or(2, |n| n.get())
         .clamp(1, 8);
     let mut all = Detail::default();
+    // Replies already counted, by (message id, request id), across every file: a forked or resumed session copies
+    // its parent's replies into its own transcript.
+    let seen = Mutex::new(HashSet::new());
     std::thread::scope(|s| {
         let files = &files;
+        let seen = &seen;
         let workers: Vec<_> = (0..n)
             .map(|w| {
                 s.spawn(move || {
                     let mut d = Detail::default();
                     for p in files.iter().skip(w).step_by(n) {
-                        d.merge(read_session(p, lo, hi));
+                        d.merge(read_session(p, lo, hi, seen));
                     }
                     d
                 })
@@ -834,10 +840,10 @@ fn read_transcripts(root: &Path, lo: f64, hi: f64) -> Detail {
 
 /// One session, and its sub-agents' transcripts (`<session>/subagents/*.jsonl`): nothing but the automated count if
 /// a program ran it.
-fn read_session(path: &Path, lo: f64, hi: f64) -> Detail {
+fn read_session(path: &Path, lo: f64, hi: f64, seen: &Mutex<Replies>) -> Detail {
     let mut d = Detail::default();
     let mut s = Session::default();
-    if !scan(path, lo, hi, &mut d, Some(&mut s)) {
+    if !scan(path, lo, hi, &mut d, Some(&mut s), seen) {
         return Detail {
             automated: 1,
             ..Detail::default()
@@ -847,7 +853,7 @@ fn read_session(path: &Path, lo: f64, hi: f64) -> Detail {
     for f in std::fs::read_dir(subs).into_iter().flatten().flatten() {
         let p = f.path();
         if p.extension().is_some_and(|e| e == "jsonl") {
-            scan(&p, lo, hi, &mut d, None);
+            scan(&p, lo, hi, &mut d, None, seen);
         }
     }
     if s.prompts > 0 && s.start > 0.0 {
@@ -879,9 +885,18 @@ struct Session {
     first: Option<(f64, String)>,
 }
 
+/// The replies counted so far, by (message id, request id).
+type Replies = HashSet<(String, String)>;
+
 /// Reads one transcript into `d`, and `s` for the session's own (not a sub-agent's). False: a program ran it.
-fn scan(path: &Path, lo: f64, hi: f64, d: &mut Detail, mut s: Option<&mut Session>) -> bool {
-    let mut seen = HashSet::new();
+fn scan(
+    path: &Path,
+    lo: f64,
+    hi: f64,
+    d: &mut Detail,
+    mut s: Option<&mut Session>,
+    seen: &Mutex<Replies>,
+) -> bool {
     let mut decided = false;
     for line in lines(path) {
         if !decided && let Some(i) = line.find("\"entrypoint\":\"") {
@@ -929,7 +944,7 @@ fn scan(path: &Path, lo: f64, hi: f64, d: &mut Detail, mut s: Option<&mut Sessio
             }
         }
         match v["type"].as_str() {
-            Some("assistant") => assistant(&v["message"], d, &mut seen),
+            Some("assistant") => assistant(&v, d, seen),
             Some("user") => {
                 if let Some(s) = s.as_deref_mut()
                     && let Some(text) = human(&v)
@@ -953,14 +968,21 @@ fn touch(s: &mut Session, t: f64) {
     s.last = s.last.max(t);
 }
 
-fn assistant(m: &Value, d: &mut Detail, seen: &mut HashSet<String>) {
+fn assistant(row: &Value, d: &mut Detail, seen: &Mutex<Replies>) {
+    let m = &row["message"];
     let model = m["model"].as_str().unwrap_or_default();
     if model.is_empty() || model == "<synthetic>" {
         return;
     }
-    // A reply streams over several lines with the same id: its usage counts once.
+    // A reply streams over several lines with the same id, each carrying the whole reply's usage, and a forked or
+    // resumed session copies it into another file: its usage counts once.
     if let Some(id) = m["id"].as_str()
-        && seen.insert(id.to_string())
+        && seen.lock().is_ok_and(|mut seen| {
+            seen.insert((
+                id.to_string(),
+                row["requestId"].as_str().unwrap_or_default().to_string(),
+            ))
+        })
     {
         let u = &m["usage"];
         let n = |k: &str| u[k].as_u64().unwrap_or(0);

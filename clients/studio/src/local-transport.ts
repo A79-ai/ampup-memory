@@ -32,6 +32,8 @@ export class LocalTransport implements Transport {
     about: true,
     // What its paired apps wrote, waiting: the server answers its own caller on its local port only.
     held: "probe",
+    // Every member's traces: a server whose org opens them says so (`/me`); one person's own memory never does.
+    openTraces: "probe",
     // The live feed: always on here, for the local caller alone (`/me` says so).
     live: "probe",
     // A fact taken back by id: the server answers its own caller on its local port only.
@@ -109,6 +111,8 @@ export class LocalTransport implements Transport {
         return this.send<T>("POST", "/traces/monitors", sel, body);
       case "trace_replay":
         return this.send<T>("POST", "/traces/replay", sel, body);
+      case "forget":
+        return this.send<T>("POST", "/forget", sel, body);
     }
   }
 

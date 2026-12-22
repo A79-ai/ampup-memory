@@ -420,7 +420,13 @@ const pointOf = (m: Metric, a: PointArm) =>
 /** How much better served did than held out, as a share of held out, signed so better is positive. */
 const relOf = (m: Metric, s: number | null, h: number | null) =>
   s != null && h != null && h !== 0 ? ((h - s) / Math.abs(h)) * (m.better === "lower" ? 1 : -1) : null;
-const said = (r: number) => (Math.round(100 * r) === 0 ? "same" : `${Math.abs(Math.round(100 * r))}% ${r > 0 ? "better" : "worse"}`);
+/** How far served was from held out, as a number moved, not a verdict: points for a share, else a share of held out. */
+const said = (m: Metric, s: number, h: number) => {
+  const points = m.show === pctOf;
+  const d = points ? 100 * (s - h) : h !== 0 ? (100 * (s - h)) / Math.abs(h) : 0;
+  const k = Math.round(Math.abs(d));
+  return k === 0 ? "same" : `${k}${points ? " points" : "%"} ${d > 0 ? "higher" : "lower"}`;
+};
 
 /** The whole window's typical session, per group, as the savings report pools it. */
 const wholeOf = (sv: Savings, arm: "advice" | "holdout"): Typical => {
@@ -458,6 +464,13 @@ function TrendChart({
   const many = Math.max(labels.length - 1, 1);
   const x = (i: number) => L + (i * (R - L)) / many;
   const y = (v: number) => B - (v / hi) * (B - T);
+  // A point's hover column, kept inside the plot: one past its right edge makes the panel scroll sideways.
+  const hit = (i: number) => {
+    const half = (R - L) / many / 2;
+    const from = Math.max(0, x(i) - half);
+    const w = Math.min(1000, x(i) + half) - from;
+    return { left: pc(from, 1000), width: pc(w, 1000), backgroundPositionX: pc(x(i) - from, w) };
+  };
   const pc = (v: number, of: number) => `${((100 * v) / of).toFixed(2)}%`;
   const tick = (v: number) => (/^\d+\.\d+$/.test(show(1.5)) ? v.toFixed(Math.max(0, -Math.floor(Math.log10(step)))) : show(v));
   const runs = (vs: (number | null)[]) => {
@@ -513,7 +526,7 @@ function TrendChart({
           <span
             key={`hit${i}`}
             className={`tov-hit${at === i ? " on" : ""}`}
-            style={{ left: pc(x(i), 1000), width: pc((R - L) / many, 1000) }}
+            style={hit(i)}
             tabIndex={0}
             aria-label={`${lab}: ${lines.map((l) => `${l.name} ${l.values[i] != null ? show(l.values[i]!) : "too few sessions"}`).join(", ")}`}
             onMouseEnter={() => setAt(i)}
@@ -560,17 +573,17 @@ function Arms({ sv, on, onOpen }: { sv: Savings; on?: string | null; onOpen: (id
     <Section
       id="arms"
       title="Team notes vs held out"
-      lede={`Sessions a team note matched: served the note, or held out without it, over the last ${sv.days ?? 30} days. Each bar shows how much better (blue, right) or worse (orange, left) served sessions did than held-out ones, whichever way is better for that metric. Select a metric for its details.${
+      lede={`Sessions a team note matched: served the note, or held out without it, over the last ${sv.days ?? 30} days. Each bar shows how far served sessions were from held-out ones: blue, right, where that is the better direction for the metric, orange, left, where it isn't. Not a randomized comparison: these sessions can differ in more than the note, so a gap isn't proof the notes caused it. Select a metric for its details.${
         m.holdout.sessions ? "" : " No matched session has been held out yet."
       }`}
     >
       <div className="tov-ab-key ap-small">
         <span>
-          <i className="good" /> Better with team notes
+          <i className="good" /> The better direction for that metric
         </span>
         {worse && (
           <span>
-            <i className="bad" /> Worse with team notes
+            <i className="bad" /> The other way
           </span>
         )}
       </div>
@@ -597,7 +610,7 @@ function Arms({ sv, on, onOpen }: { sv: Savings; on?: string | null; onOpen: (id
                 tabIndex={0}
                 onClick={() => onOpen(mt.id)}
                 onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen(mt.id))}
-                title={`${mt.label}: served ${a != null ? mt.show(a) : "—"}, held out ${b != null ? mt.show(b) : "—"}${r != null ? `, ${said(r)} with team notes` : ""}`}
+                title={`${mt.label}: served ${a != null ? mt.show(a) : "—"}, held out ${b != null ? mt.show(b) : "—"}${a != null && b != null ? `, ${said(mt, a, b)}` : ""}`}
               >
                 <td>
                   <span className="tov-ab-name">{mt.label}</span>
@@ -614,12 +627,12 @@ function Arms({ sv, on, onOpen }: { sv: Savings; on?: string | null; onOpen: (id
                           style={r >= 0 ? { left: at(0), width: `calc(${at(r)} - ${at(0)})` } : { left: at(r), width: `calc(${at(0)} - ${at(r)})` }}
                         />
                         <span className="tov-blab" style={r >= 0 ? { left: `calc(${at(r)} + 8px)` } : { right: `calc(100% - ${at(r)} + 8px)` }}>
-                          {said(r)}
+                          {said(mt, a!, b!)}
                         </span>
                       </>
                     ) : (
                       <span className="tov-blab ap-muted" style={{ left: `calc(${at(0)} + 8px)` }}>
-                        too few sessions yet
+                        {MEDIAN.includes(mt.id) && !sv.saved ? "not available" : "too few sessions yet"}
                       </span>
                     )}
                   </div>
@@ -767,7 +780,7 @@ function MetricDetail({
                   {r != null && (
                     <div className="tr-head-pills">
                       <span className={`tov-pill-verdict ${Math.round(100 * r) === 0 ? "" : r > 0 ? "good" : "bad"}`}>
-                        {said(r)}
+                        {said(mt, a!, b!)}
                       </span>
                     </div>
                   )}
@@ -803,7 +816,7 @@ function MetricDetail({
                   </div>
                   <div className={r == null ? "" : r >= 0 ? "good" : "bad"}>
                     <span className="tov-ab-name">Difference</span>
-                    <b>{r != null ? said(r) : "—"}</b>
+                    <b>{r != null ? said(mt, a!, b!) : "—"}</b>
                     <small className="ap-muted">{mt.better === "lower" ? "Lower" : "Higher"} is better</small>
                   </div>
                 </div>
@@ -850,8 +863,9 @@ function MetricDetail({
                       head: "Served vs held out",
                       num: true,
                       cell: (p) => {
-                        const d = relOf(mt, pointOf(mt, p.advice), pointOf(mt, p.holdout));
-                        return d != null ? <span className={Math.round(100 * d) === 0 ? undefined : d > 0 ? "tov-good" : "tov-bad"}>{said(d)}</span> : <Dash />;
+                        const [s, h] = [pointOf(mt, p.advice), pointOf(mt, p.holdout)];
+                        const d = relOf(mt, s, h);
+                        return d != null ? <span className={Math.round(100 * d) === 0 ? undefined : d > 0 ? "tov-good" : "tov-bad"}>{said(mt, s!, h!)}</span> : <Dash />;
                       },
                     },
                   ]}

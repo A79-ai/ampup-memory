@@ -55,6 +55,12 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   request. Its `last` step is null until its first heartbeat. A session on the same work as others of the same read
   (the same repository, and task lines that name the same issue or say most of the same) lists them in `same_work`,
   each `{key, why}`. The Studio's Feed page shows this read, listed while `/me` says `live_feed`.
+- `/browse {"op": "open_traces", "mine"?, "limit"?, "offset"?}` lists every member's session transcripts, newest first,
+  to each member of an org whose `open_traces` setting is on (403 otherwise, to every key, and in a team's memory):
+  `{traces: [{id, title, harness, repo, parts, first_at, last_at, mine}], total, next_offset}`. `{"op": "open_trace",
+  "id", "from"?}` reads one's `text`, a page at a time (`next_from`). Neither says whose a trace is, and email
+  addresses and home directories' names are masked; what the text itself says may still tell. `/me`'s
+  `capabilities.open_traces` says whether the caller reads them.
 - `/sessions/prs` reports what became of a pull request a session opened or pushed to (`merged`, `closed`,
   `reverted`, `regression`). A revert or a regression marks its sessions failed; a merge marks them succeeded
   (0.5, then 1 once it has stood 14 days).
@@ -219,7 +225,7 @@ as if it didn't exist.
 | `POST /ingest` | an org's `ingest` key, the operator, or `serve --local`'s caller on its own port | `{episodes: [{source, occurred_at (µs), acl, about?, index_text?, document?, replaces_source?, body}]}`, 1 to 500, up to 8 MiB, one commit |
 | `POST /facts` | a caller who may read and write | `{facts: [{entity, predicate, value, quote, source_episodes, valid_from?}]}`, 1 to 500 |
 | `POST /close` | a caller who may write | `{fact_id, reason, when?, acl?}` |
-| `POST /forget` | the note's author | `{episode_id}` |
+| `POST /forget` | the note's author | `{episode_id}`, or `{trace}`: one of your own transcripts whole, by its `/browse {"op": "open_traces"}` id |
 | `POST /retract` | the operator, an org admin, or an ingest key for its own records | `{source_prefix \| source \| episode_id, except?, hold?}` |
 | `POST /acl` | admin key | `{source_prefix \| source \| episode_id, acl}` |
 | `POST /feedback` | a person who may read the fact | `{fact_id, signal: positive \| negative \| very_negative, reason?}` |
