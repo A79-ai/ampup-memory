@@ -9,3 +9,7 @@ This product includes ONNX Runtime, Copyright (c) Microsoft Corporation, under t
 The memstore and memstore-client binaries include third-party software, each under its own license. Their license
 texts, the NOTICE files of the Apache License 2.0 works among them, and ONNX Runtime's own third-party notices are
 in THIRD-PARTY-NOTICES.txt, distributed with this product.
+
+The on-prem container image also holds unmodified packages from the Wolfi Linux distribution, some under the GNU GPL
+or LGPL. The image lists them in /usr/share/doc/memstore/IMAGE-PACKAGES.txt, and onprem-SOURCE-OFFER.txt beside it is
+the written offer for their source.

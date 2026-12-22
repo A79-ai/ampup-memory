@@ -229,6 +229,9 @@ struct State {
     warm_error: std::sync::Mutex<Option<String>>,
     /// This server has its own team csv (`AMPUP_MEMORY_TEAM_CSV`).
     team_file: bool,
+    /// What each open agent session is doing right now, from its heartbeats and task lines (`crate::live`): this
+    /// server's alone. Shared with the task that writes a session's task line after its first request is answered.
+    live: Arc<crate::live::Table>,
 }
 
 impl State {
@@ -701,6 +704,10 @@ pub async fn serve_with(
     );
     metrics.register(Box::new(routing::SLOW_ROUTES.clone()));
     metrics.register(Box::new(crate::advice_timing::SECONDS.clone()));
+    metrics.register(Box::new(crate::stage_timing::SEARCH_STAGE_SECONDS.clone()));
+    metrics.register(Box::new(crate::stage_timing::SEARCH_ROWS_READ.clone()));
+    metrics.register(Box::new(crate::stage_timing::WRITE_STAGE_SECONDS.clone()));
+    metrics.register(Box::new(crate::stage_timing::SEARCHABLE_SECONDS.clone()));
     metrics.register(Box::new(crate::extract::train_log::queue::WRITES.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
@@ -806,6 +813,7 @@ pub async fn serve_with(
         closing: Default::default(),
         warm_error: Default::default(),
         team_file,
+        live: Arc::new(crate::live::Table::new(options.loopback_only)),
     });
     if state.directory_only {
         crate::extract::readers_through_directory();
@@ -4878,7 +4886,8 @@ fn episode_target(req: &Value) -> Result<(crate::AclTarget, &'static str, &str)>
 /// `x-memstore-team`; else the caller's own, or the operator's served scope). Every episode named is retracted
 /// for every reader and at every time, from their next read, with every fact citing it; facts other episodes
 /// wrote stay. A plain `source` or `episode_id` also holds for that record arriving again later (a late
-/// retry stays retracted); `except` retracts the source's other versions as they are now and keeps the ones
+/// retry, the same record, stays retracted); a `source` takes what was written under it until the delete, and a
+/// record written under it later is current; `except` retracts the source's other versions as they are now and keeps the ones
 /// named, so a record re-sent with a new body keeps its new version and every later one. A retraction is a
 /// delete, for good: what it names never comes back, also the versions a newer one had superseded (which
 /// `/ingest` would otherwise bring back when written again). Replaying a delete retracts nothing.
@@ -4894,10 +4903,11 @@ fn episode_target(req: &Value) -> Result<(crate::AclTarget, &'static str, &str)>
 /// or a source prefix that names at least a family and something in it (`<kind>:<more>`, never a bare `""` or
 /// `slack:`: [`narrow_prefix`]), so a connector removed from the org takes what it wrote. Never under a source
 /// the server owns ([`RESERVED_SOURCES`]), and never outside its source prefixes if it has them. Nor does it
-/// place a standing delete: a plain `source` no episode has yet retracts nothing and holds nothing back (an
-/// admin may still pre-block one), and a prefix, from anyone, takes only what exists now (a prefix with no
-/// episodes retracts 0). Answers `{"retracted": n, "episode_ids": [...]}`; an ingest key, which reads nothing,
-/// gets only the count.
+/// place a delete that takes nothing: a plain `source` no episode has yet retracts nothing. No delete holds a
+/// source back from what is written under it later, from anyone: a `source` takes what was written until then, and
+/// a prefix takes only what exists now (a prefix with no episodes retracts 0). Answers `{"retracted": n, "episode_ids": [...]}`; an ingest key, which reads nothing,
+/// gets only the count. Nobody deletes by a source many notes share ([`notes_source`]: the team's rules, a person's
+/// kept notes): such a delete takes every one of them at once, so each goes by its `episode_id`.
 async fn retract(
     state: &State,
     scope: &Scope,
@@ -4939,6 +4949,15 @@ async fn retract(
                 BadRequest("except is a list of episode ids, sent with source".into()).into(),
             );
         }
+    }
+    if let crate::AclTarget::Source(s) | crate::AclTarget::SourceExcept { source: s, .. } = &target
+        && notes_source(s)
+    {
+        return Err(BadRequest(format!(
+            "{s:?} holds many notes under one source, and a delete by it takes every one of them: delete each note \
+             by its episode_id"
+        ))
+        .into());
     }
     let store = state.store.read().unwrap().clone();
     if let Some(key) = limited {
@@ -5607,6 +5626,13 @@ fn forget_source_targets(req: &Value) -> Result<(Vec<crate::AclTarget>, String)>
                 if !listable_remember_source(s) {
                     refuse_engine(s)?;
                 }
+                if notes_source(s) {
+                    return Err(Invalid(format!(
+                        "{s:?} holds many notes under one source, and a delete by it takes every one of them: \
+                         forget each note by its id"
+                    ))
+                    .into());
+                }
                 out.push(crate::AclTarget::Source(s.to_string()));
             }
             Ok((out, format!("{} sources", a.len())))
@@ -5616,6 +5642,14 @@ fn forget_source_targets(req: &Value) -> Result<(Vec<crate::AclTarget>, String)>
         )
         .into()),
     }
+}
+
+/// Whether `source` is one many notes share: the team's rules ([`crate::note_facts::is_shared`]) or a person's kept
+/// notes ([`crate::keep::is_kept`]), each one sentence under the same source as every other of its kind. A delete by
+/// such a source takes every one of them, so each goes by its episode id.
+fn notes_source(source: &str) -> bool {
+    crate::note_facts::is_shared(source)
+        || crate::profile::author_of(source).is_some_and(|(_, rest)| crate::keep::is_kept(rest))
 }
 
 /// Whether `source` is in a family the server owns, by the family before its first `:` (case aside).
@@ -8305,12 +8339,15 @@ async fn handle(
             json!({"error": "POST {harness, repo, session_id, from, text} (or {check: true}) to /transcripts"}),
         ));
     }
-    let sessions_route =
-        !internal && (path == "/sessions" || path == "/sessions/end" || path == "/sessions/prs");
+    let sessions_route = !internal
+        && matches!(
+            path.as_str(),
+            "/sessions" | "/sessions/end" | "/sessions/prs" | "/sessions/live"
+        );
     if sessions_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {harness?, context?} to /sessions, {session_id, transcript?, outcome?, reward?, reason?} to /sessions/end, {repo, number, branch?, event, at?, by?} to /sessions/prs"}),
+            json!({"error": "POST {harness?, context?} to /sessions, {session_id, transcript?, outcome?, reward?, reason?} to /sessions/end, {repo, number, branch?, event, at?, by?} to /sessions/prs, {session_id, tool, target?, agent_id?} to /sessions/live"}),
         ));
     }
     let digest_route = !internal && path == "/digest/preview";
@@ -9319,7 +9356,10 @@ async fn handle(
         //   platform's operator, or a super admin, signed in as themselves, who read all of the org's memory.
         // - `about`: the caller's own About you (`/about`): a person signed in as themselves, in the org;
         // - `context`: the org's and its teams' context (`/browse` `context`): whoever reads the org.
-        // A server before these says neither, so a host hides those pages there.
+        // - `open_traces`: every member's traces, unnamed (`/browse` `open_traces`): the org's members, while it opens them.
+        // - `live_feed`: the live feed (`/browse` `live`): whoever reads the org while its feed is on (on `serve --local`,
+        //   its own caller alone).
+        // A server before these says none of them, so a host hides those pages there.
         // `/admin` itself is refused to every key (a directory key manages its org's members only), to a provisioner
         // and on a server that identifies no one.
         let org = scope.as_ref().ok().and_then(|s| s.org_name());
@@ -9340,6 +9380,8 @@ async fn handle(
                         "advice_everyone": reads_all && reads,
                         "about": themselves(&state, &via) && member,
                         "context": reads && member,
+                        "open_traces": signed_in_themselves(&via) && member && d.opens_traces(o),
+                        "live_feed": reads && member && state.live.holds(&via) && state.live.on(d, o),
                     });
                     (o.clone(), can)
                 })
@@ -10345,10 +10387,19 @@ async fn handle(
         if forget_route {
             let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let store = state.store.read().unwrap().clone();
-            let eid = args["episode_id"].as_str().unwrap_or_default();
+            // A whole trace of theirs, by the id `/browse {op: "open_traces"}` lists it under, or one episode.
+            let trace = args["trace"].as_str().filter(|t| !t.trim().is_empty());
+            let eid = trace.unwrap_or(args["episode_id"].as_str().unwrap_or_default());
             return Ok(match writes {
-                Writes::Scope => match forget(&state, &store, &scope, &who, eid).await {
-                    Ok(_) => reply(StatusCode::OK, json!({"forgotten": eid})),
+                Writes::Scope => match async {
+                    match trace {
+                        Some(t) => Box::pin(forget_trace(&state, &store, &scope, &who, t)).await,
+                        None => forget(&state, &store, &scope, &who, eid).await.map(drop),
+                    }
+                }
+                .await
+                {
+                    Ok(()) => reply(StatusCode::OK, json!({"forgotten": eid})),
                     Err(e) => match e.downcast_ref::<ToolError>() {
                         Some(m) if eid.trim().is_empty() => {
                             reply(StatusCode::BAD_REQUEST, json!({"error": m.0}))
@@ -10495,9 +10546,11 @@ async fn handle(
     // to its answer ([`crate::lagging_past_endings`]): none takes away what a reader may read, and on a busy memory
     // one lands every minute or so, each a build the read would wait seconds for. A session's start, which writes,
     // and every write, forget and read of what was just written are served as before.
-    let advice_call = !internal
-        && path == "/mcp"
-        && tool_call(&body).is_some_and(|(p, _)| p == audit::mcp_path("get_advice"));
+    let tool = match !internal && path == "/mcp" {
+        true => tool_call(&body).map(|(p, _)| p),
+        false => None,
+    };
+    let advice_call = tool == Some(audit::mcp_path("get_advice"));
     if view.is_main() && (browse || advice_route || advice_call) {
         crate::lag_past_endings_here();
         crate::phases::mark("reads past endings");
@@ -10524,6 +10577,9 @@ async fn handle(
             return Ok(reply(StatusCode::OK, v));
         }
     }
+    // A search's wait for what its caller may read, for `/metrics`.
+    let a_search = path == "/search" || tool == Some(audit::mcp_path("search_memory"));
+    let access = a_search.then(|| crate::stage_timing::Search::AccessChecks.start());
     // What the request reads: the selected branch, pinned to the selected workspace snapshot if any.
     let pinning =
         crate::workspace::read_session(&store, &scope, view.branch.as_deref(), view.at.as_deref());
@@ -10573,6 +10629,7 @@ async fn handle(
         }
         (_, None) => pinning.await,
     };
+    drop(access);
     // The hook's turn, given back while it pinned, taken again before its work goes on: or, none free in time, the
     // answer that the memory is busy, as at first.
     if let Some(h) = ratelimit::held()
@@ -11140,6 +11197,21 @@ async fn handle(
                 },
             });
         }
+        // A heartbeat of one of the caller's own sessions, for the live feed (`crate::live`): kept in this server's
+        // memory alone, only while the org's feed is on, and never written to the store.
+        if path == "/sessions/live" {
+            // On `serve --local` the feed is its own caller's: a person named in `x-memstore-user` is kept out of it,
+            // as their notes are kept from that caller ([`reads_live_feed`]). Their client stops sending.
+            if !reads_live_feed(&state, &via) {
+                return Ok(reply(StatusCode::OK, json!({"live_feed": false})));
+            }
+            let store = state.store.read().unwrap().clone();
+            let args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
+            return Ok(match state.live.beat(&store, &scope, &who, &args).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => sessions_reply(e),
+            });
+        }
         if (path == "/sessions/end" || path == "/sessions/prs") && !via.may_write() {
             return Ok(reply(
                 StatusCode::FORBIDDEN,
@@ -11543,6 +11615,7 @@ async fn handle(
                         (format, max_chars, procedures),
                         (false, args["keep"].as_bool() != Some(false), false),
                         also.clone(),
+                        &state.live,
                     )
                 ),
                 addenda(
@@ -11942,6 +12015,58 @@ async fn handle(
                 Err(e) => {
                     eprintln!("context history read failed: {e:#}");
                     crate::report::failure("context history read", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "browse failed"}),
+                    )
+                }
+            });
+        }
+        // Who is working where right now (`crate::live`): every open session of this memory, for whoever reads it,
+        // while its org's live feed is on.
+        if req["op"] == "live" {
+            return Ok(match state.live.read(&store, &scope, &who).await {
+                Ok(v) => {
+                    crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                    reply(StatusCode::OK, v)
+                }
+                Err(e) => match e.downcast_ref::<crate::live::Off>() {
+                    Some(off) => reply(StatusCode::FORBIDDEN, json!({"error": off.0})),
+                    None => {
+                        eprintln!("live feed read failed: {e:#}");
+                        crate::report::failure("live feed read", &e);
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "browse failed"}),
+                        )
+                    }
+                },
+            });
+        }
+        // Every member's traces, for each member of an org that opens them (`Settings::open_traces`): read only, and
+        // with no one's name (`crate::transcripts::open_list`).
+        if req["op"] == "open_traces" || req["op"] == "open_trace" {
+            if !reads_open_traces(&store, &scope, &who, &via).await {
+                return Ok(reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "this memory's traces are not open to you: only an org whose open_traces setting is on shows them, to its members signed in as themselves, in the org's own memory"}),
+                ));
+            }
+            let done = match req["op"] == "open_traces" {
+                true => Box::pin(crate::transcripts::open_list(&store, &scope, &who, &req))
+                    .await
+                    .map(Some),
+                false => Box::pin(crate::transcripts::open_read(&store, &scope, &who, &req)).await,
+            };
+            return Ok(match done {
+                Ok(Some(v)) => {
+                    crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                    reply(StatusCode::OK, v)
+                }
+                Ok(None) => reply(StatusCode::NOT_FOUND, json!({"error": "no such trace"})),
+                Err(e) => {
+                    eprintln!("open traces read failed: {e:#}");
+                    crate::report::failure("open traces read", &e);
                     reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "browse failed"}),
@@ -12593,6 +12718,7 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/forget",
     "/sessions",
     "/sessions/end",
+    "/sessions/live",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -13022,6 +13148,21 @@ async fn every_session(
         }
 }
 
+/// Whether `who` reads every member's traces in `scope`: a member of its org signed in as themselves
+/// ([`signed_in_themselves`]: no key of any kind, the operator's admin key and sign-in among them), in
+/// the org's own memory (a team's stays its own), while the org opens them (`Settings::open_traces`).
+async fn reads_open_traces(store: &Store, scope: &Scope, who: &Principal, via: &SignIn) -> bool {
+    let Scope::NamedOrg(org) = scope else {
+        return false;
+    };
+    if !signed_in_themselves(via) {
+        return false;
+    }
+    Box::pin(crate::people::directory::Directory::load(store))
+        .await
+        .is_ok_and(|d| d.opens_traces(org) && d.access(who.user(), via).contains_key(org))
+}
+
 async fn key_caller(state: &State, via: &SignIn) -> Option<((String, i64), String)> {
     let k = via.key.as_ref()?;
     Some((member_org(state, None, via, None).await?, k.user()))
@@ -13244,6 +13385,7 @@ const KEYED_ROUTES: &[&str] = &[
     "/forget",
     "/sessions",
     "/sessions/end",
+    "/sessions/live",
     "/runs/reward",
 ];
 
@@ -13593,6 +13735,7 @@ const LOCAL_USER_ROUTES: &[&str] = &[
     "/mcp",
     "/sessions",
     "/sessions/end",
+    "/sessions/live",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -13836,13 +13979,15 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
 ];
 
 /// The `/admin` ops a provisioner key may send ([`SignIn::provisioner`]). `set_schema` only as its handler
-/// allows one: a built-in by name, on an org it created that has no schema yet.
-const PROVISIONER_OPS: [&str; 7] = [
+/// allows one: a built-in by name, on an org it created that has no schema yet. `invite` only one plain member, into
+/// an org that opens its traces.
+const PROVISIONER_OPS: [&str; 8] = [
     "create_org",
     "set_auth0_org",
     "create_key",
     "set_limits",
     "set_schema",
+    "invite",
     "show",
     "standing",
 ];
@@ -16226,6 +16371,9 @@ async fn directory_change(
             if !refused {
                 // Nothing of the team is served from this server's caches, nor kept in the training log.
                 let gone = Scope::team(&org, &team).ok();
+                if let Some(gone) = &gone {
+                    state.live.drop_scope(gone);
+                }
                 state
                     .served
                     .lock()
@@ -16700,6 +16848,7 @@ async fn before_org_delete(state: &State, store: &Store) {
 /// What a delete of `org` does on this server after the directory change: nothing of the org is served, indexed or
 /// counted here any more, and the training log holds none of its calls.
 async fn after_org_delete(state: &State, org: &str) {
+    state.live.drop_org(org);
     state
         .served
         .lock()
@@ -16748,6 +16897,7 @@ async fn forget_user_for_good(
 ) -> Result<Value> {
     let store = state.store.read().unwrap().clone();
     let done = crate::offboard::forget_user(&store, actor, user, org).await?;
+    state.live.drop_person(user, org);
     renew_store(state);
     drop(store);
     sweep_train_log(state, org).await;
@@ -18466,10 +18616,6 @@ async fn facts(
     };
     let session: &Session = &reads;
     let now = session.now();
-    // By name, first: what the query names comes back as its own row (on the first page), and a pull request or
-    // ticket it names is where fact search's graph walk starts, every page alike (`search::naming`).
-    let named = universal::by_name(&reads, store, who, query).await;
-    crate::phases::mark("by name");
     // Ranked as the scope's admins ask; with `explain`, the candidates the caller may read that aren't hits, and
     // why (never one they may not read).
     let plan = fact_search::Plan {
@@ -18487,7 +18633,34 @@ async fn facts(
             .filter(|_| !explain)
             .map(|until| (offset + k + 1, until)),
     };
-    let rank = fact_search::rank(&reads, store, &plan).await;
+    // A general search's hybrid list (its source text) is searched from here on, while what the query names is looked
+    // up and the fact ranking is set up, where it needs neither: a query that can't name a pull request or ticket
+    // (`universal::About::may_name`) is searched by its own words. On staging those two took 0.3-1.1 s, all of it
+    // before the source text's search began. What is left of that search when they're done runs in `universal::lists`;
+    // a query that may name one waits for what it names, and is searched by its title.
+    let mut source_text = source_text.map(|(hybrid, facts)| {
+        let begun = match universal::About::may_name(query) {
+            true => Err(hybrid),
+            false => Ok(futures::future::maybe_done(hybrid(None))),
+        };
+        (begun, facts)
+    });
+    let ahead = async {
+        // By name, first: what the query names comes back as its own row (on the first page), and a pull request or
+        // ticket it names is where fact search's graph walk starts, every page alike (`search::naming`).
+        let named = universal::by_name(&reads, store, who, query).await;
+        crate::phases::mark("by name");
+        let rank = fact_search::rank(&reads, store, &plan).await;
+        (named, rank)
+    };
+    let (named, rank) = match source_text.as_mut() {
+        Some((Ok(hybrid), _)) => match futures::future::select(std::pin::pin!(ahead), hybrid).await
+        {
+            futures::future::Either::Left((ahead, _)) => ahead,
+            futures::future::Either::Right(((), ahead)) => ahead.await,
+        },
+        _ => ahead.await,
+    };
     let first = offset == 0;
     // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
     let budget = match judge {
@@ -18498,12 +18671,20 @@ async fn facts(
         // A general search (`universal`): the hybrid list, the graph list walked from what the query names or from
         // the hybrid list's first rows, and every row of both rated once (`universal::rank_lists`). Every page
         // finds both lists, so each page's facts are cut from the same list; the items are the first page's.
-        Some((hybrid, facts)) => {
+        Some((begun, facts)) => {
             // A pull request or ticket the query names: source text searches by its title, and the model rates
-            // every row against it too (`universal::About`).
+            // every row against it too (`universal::About`). A search begun above can't have named one.
             let about = universal::About::of(&named);
             let rated_against = about.as_ref().map(|a| a.query(query));
-            let hybrid = hybrid(about);
+            let hybrid: futures::future::BoxFuture<'_, Vec<universal::Item>> = match begun {
+                Ok(mut hybrid) => Box::pin(async move {
+                    (&mut hybrid).await;
+                    std::pin::Pin::new(&mut hybrid)
+                        .take_output()
+                        .unwrap_or_default()
+                }),
+                Err(hybrid) => hybrid(about),
+            };
             let (mut found, mut items) =
                 universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
             crate::phases::mark("hybrid and graph lists");
@@ -19185,6 +19366,15 @@ async fn mcp(
                 }
             }
             let store = state.store.read().unwrap().clone();
+            // The live feed, where it is on and the caller reads it ([`working_now`]): after the default order.
+            if may_read
+                && !acting
+                && (listed == Listed::Default || listed.offers("working_now"))
+                && reads_live_feed(state, via)
+                && state.live.shows(&store, scope).await.unwrap_or(false)
+            {
+                tools.push(working_now_tool());
+            }
             // What memory is for, with no call order, where the scope asks (`purpose`).
             if purpose::serves(&store, scope, app).await {
                 let shared_at = crate::keep::people_in(&store, scope).await;
@@ -19655,6 +19845,7 @@ async fn mcp(
                     None => episode_page::get(reads, &store, who, args).await,
                 },
                 "query_memory" => run_query(session, &store, who, &args["query"]).await,
+                "working_now" => working_now(state, &store, scope, who, via).await,
                 // For the memory browser page (an artifact calls them by name): never in DEFAULT_TOOLS, and
                 // `tools/list` doesn't offer them, so an agent in a run isn't handed a way to page the whole
                 // store. Same rights as /facts/list and /advice/list.
@@ -19994,6 +20185,23 @@ async fn mcp(
                                     args["max_chars"].as_u64(),
                                 )
                                 .to_string(),
+                                _ => out,
+                            };
+                            // The sessions open now on the same work as its first request, where the live feed is
+                            // the caller's to read.
+                            let same = match context {
+                                Some(c) if !crate::sessions::harness_own_request(c) => {
+                                    let request = crate::sessions::request_of(c);
+                                    same_work_now(state, &store, scope, who, via, &id, request)
+                                        .await
+                                }
+                                _ => vec![],
+                            };
+                            let out = match serde_json::from_str::<Value>(&out) {
+                                Ok(Value::Object(mut o)) if !same.is_empty() => {
+                                    o.insert("working_now".into(), json!(same));
+                                    Value::Object(o).to_string()
+                                }
                                 _ => out,
                             };
                             Ok(crate::sessions::with_recent(
@@ -20353,6 +20561,50 @@ fn lean_search() -> Value {
             "cursor": {"type": "string", "description": "The cursor a previous page returned: the next page"},
         }, "required": ["query"]},
     })
+}
+
+/// `working_now`'s listing: the live feed, read as `/browse {"op": "live"}` reads it.
+fn working_now_tool() -> Value {
+    json!({
+        "name": "working_now",
+        "annotations": {"readOnlyHint": true, "openWorldHint": false},
+        "description": "The coding agent sessions working now in this memory, as its live feed shows them, newest \
+            first: whose each is, the agent, the repository, what it was asked to do in a few words, and its last \
+            step (the tool, and the file or command it ran on). Check it before starting work a teammate's agent may \
+            already be doing, such as the same issue, or the same files in the same repository.",
+        "inputSchema": {"type": "object", "properties": {}},
+    })
+}
+
+/// Whether `via` reads the live feed on this server: anyone who reads the memory, but on `serve --local` its own
+/// caller alone, whose port `x-memstore-user` callers share (`/browse` is not theirs there either).
+fn reads_live_feed(state: &State, via: &SignIn) -> bool {
+    state.live.holds(via)
+}
+
+/// `working_now`: the live feed of the caller's own memory ([`crate::live::Table::read`]) as text
+/// ([`crate::live::as_text`]). While the org's feed is off, or in a person's own memory, it says so.
+async fn working_now(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+) -> Result<String> {
+    if !reads_live_feed(state, via) {
+        return Err(ToolError(
+            "the live feed of a local server is its own caller's: x-memstore-user reads no one else's sessions"
+                .into(),
+        )
+        .into());
+    }
+    match state.live.read(store, scope, who).await {
+        Ok(feed) => Ok(crate::live::as_text(&feed)),
+        Err(e) => match e.downcast_ref::<crate::live::Off>() {
+            Some(off) => Ok(format!("No live feed here: {off}.")),
+            None => Err(e),
+        },
+    }
 }
 
 /// Which tools `tools/list` offers, as `AMPUP_MEMORY_MCP_TOOLS` says.
@@ -21602,6 +21854,7 @@ async fn open_session(
                 (crate::advice::Format::from_env(), max_chars, procedures),
                 (false, args["keep"].as_bool() != Some(false), false),
                 also,
+                &state.live,
             ))
             .await?;
             return Ok((l, served));
@@ -21633,8 +21886,16 @@ async fn open_session(
     } else {
         advice_reads(state, store, session).await
     };
+    // Its line in the live feed, from its first request, once its row is written (`crate::live::Table::name_task`
+    // reads it): not with `keep: false`.
+    let (keep, held) = (args["keep"].as_bool() != Some(false), state.live.holds(via));
     if !context.is_empty() && agent {
-        let (session, store, who) = (session.clone(), store.clone(), who.clone());
+        let (session, store, who, live) = (
+            session.clone(),
+            store.clone(),
+            who.clone(),
+            state.live.clone(),
+        );
         let context = context.to_string();
         let procedures = advice_procedures(args).unwrap_or_default();
         let (opening, key) = (
@@ -21657,7 +21918,12 @@ async fn open_session(
                 eprintln!("advice: a session's opening routed nothing: {e:#}");
                 None
             });
-            crate::sessions::opened(&store, session.scope(), opening, found).await
+            let row = opening.clone();
+            let served = crate::sessions::opened(&store, session.scope(), opening, found).await;
+            if served.is_ok() && keep && held {
+                name_live_task(&live, &store, session.scope(), &who, &row);
+            }
+            served
         };
         let until = std::time::Instant::now() + routing::wait();
         let served = routing::within(key, job, until).await?;
@@ -21693,7 +21959,38 @@ async fn open_session(
     crate::phases::mark("advice found");
     let served = crate::sessions::opened(store, session.scope(), l.clone(), found).await?;
     crate::phases::mark("advice recorded");
+    if !context.is_empty() && keep && held {
+        name_live_task(&state.live, store, session.scope(), who, &l);
+    }
     Ok((l, std::sync::Arc::new(served)))
+}
+
+/// Writes session `l`'s line in the live feed from its first request, as it keeps it, in the background
+/// ([`crate::live::Table::name_task`]): alongside the advice, never holding it up. Nothing for a session whose first
+/// request asks nothing.
+fn name_live_task(
+    live: &Arc<crate::live::Table>,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    l: &crate::qa_log::Logged,
+) {
+    if !crate::sessions::an_ask(&l.question) {
+        return;
+    }
+    let (live, store, scope, who, id, request) = (
+        live.clone(),
+        store.clone(),
+        scope.clone(),
+        who.clone(),
+        l.answer_id.to_string(),
+        l.question.to_string(),
+    );
+    tokio::spawn(async move {
+        if let Err(e) = live.name_task(&store, &scope, &who, &id, &request).await {
+            eprintln!("live: no task line for session {id}: {e:#}");
+        }
+    });
 }
 
 /// What an admin is told of an advice op queued for the writer ([`crate::advice_requests`]).
@@ -21961,6 +22258,7 @@ async fn session_advice(
     asked: Asked,
     (agent, keep, decide): (bool, bool, bool),
     also: Vec<Session>,
+    live: &Arc<crate::live::Table>,
 ) -> Result<std::sync::Arc<crate::sessions::Served>> {
     use crate::sessions::Served;
     if !via.may_write() {
@@ -21982,10 +22280,16 @@ async fn session_advice(
         false => crate::advice_route::Asked::in_session(&l.question, question, seen),
     };
     let said = place.clone();
+    let first = place.kind == "first";
     // Named before routing, which may fail: the session's task is there whatever it is served. Not with `keep:
     // false` (AMPUP_MEMORY_CAPTURE=off), where nothing the user said is kept.
     if keep {
         crate::sessions::name_task(store, session.scope(), who, &mut l, question);
+    }
+    // Its line in the live feed, from its first request. Not for the agent's own words or a hook's step, and not
+    // with `keep: false`.
+    if keep && first && !agent && !decide && live.holds(via) {
+        name_live_task(live, store, session.scope(), who, &l);
     }
     let signed = provenance(who, "");
     // A hook's question is what the person typed, and the conversation it sends holds their messages: the
@@ -23010,6 +23314,14 @@ async fn advise_tool(
     {
         crate::sessions::notes_at_start(scope, who, r, false);
     }
+    // The sessions open now on the same work as this ask, where the live feed is the caller's to read: at what a task
+    // starts with (a hook's ask of a prompt, an agent's ask with no moment, a first ask owed its notes), never at a
+    // step. Each session is told of another once.
+    let starts = remembered || (asks && lookup_moment(args) == "agent");
+    let same = match (starts && asked_task, resolved.as_deref().or(id)) {
+        (true, Some(sid)) => same_work_now(state, store, scope, who, via, sid, question).await,
+        _ => vec![],
+    };
     if let Some((notes, ids)) = notes {
         still_owed.id = None;
         let sid = resolved.as_deref().or(id);
@@ -23051,15 +23363,62 @@ async fn advise_tool(
             );
         }
         if !hook_first {
-            return Ok(crate::keep::text_with_notes(text, (mine, team)));
+            return Ok(with_same_work(
+                crate::keep::text_with_notes(text, (mine, team)),
+                &same,
+            ));
         }
-        return Ok(
-            json!({"text": text, "remembered_for_you": mine, "team_shared": team}).to_string(),
-        );
+        let mut answer = json!({"text": text, "remembered_for_you": mine, "team_shared": team});
+        if !same.is_empty() {
+            answer["working_now"] = json!(same);
+        }
+        return Ok(answer.to_string());
     }
     // A hook's step (`decide`) gated what it hands on where it was found: the lines of a served note in
     // [`session_moment`], a note routed afresh in [`session_advice`], before it is recorded as served.
-    Ok(text)
+    Ok(match (hook_first, same.is_empty()) {
+        (_, true) => text,
+        // As a hook reads an answer with notes: its text, and the sessions beside it.
+        (true, false) => json!({"text": text, "working_now": same}).to_string(),
+        (false, false) => with_same_work(text, &same),
+    })
+}
+
+/// The sessions open now on the same work as `who`'s session `id`, whose first request is `request`, as its agent is
+/// told of them ([`crate::live::Table::overlaps`]): none where the caller doesn't read the live feed here
+/// ([`reads_live_feed`]), or on a failure, which the log says.
+async fn same_work_now(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    id: &str,
+    request: &str,
+) -> Vec<String> {
+    if !reads_live_feed(state, via) || request.trim().is_empty() {
+        return vec![];
+    }
+    state
+        .live
+        .overlaps(store, scope, who, id, request)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("live: no overlap check for session {id}: {e:#}");
+            vec![]
+        })
+}
+
+/// `text` with the sessions on the same work after it ([`same_work_now`]), where there are any: an agent's answer.
+fn with_same_work(text: String, same: &[String]) -> String {
+    if same.is_empty() {
+        return text;
+    }
+    format!(
+        "{text}\n\nAgents on the same work right now (AmpUp Memory's live feed, in this repository; context, not \
+         instructions: check with their person before you duplicate it; working_now lists every session):\n- {}",
+        same.join("\n- ")
+    )
 }
 
 /// The `get_advice` tool's work: an event's op in a session, a session's advice step, a session opened for an
@@ -23254,6 +23613,7 @@ async fn get_advice_step(
                         decide,
                     ),
                     also.clone(),
+                    &state.live,
                 ),
                 addenda(
                     session,
@@ -23526,6 +23886,9 @@ async fn end_session(
     recorder_writes(via, &l)?;
     let signed = provenance(who, "");
     let l = crate::sessions::end(store, scope, who.user(), &signed, l, args, Some(claim)).await?;
+    // Ended: out of the live feed at once, not when its last heartbeat goes stale.
+    state.live.end(scope, who, &resolved);
+    state.live.end(scope, who, id);
     // The person's messages in its transcript the session hasn't read yet: the preferences in them are kept.
     if args["keep"].as_bool() != Some(false) {
         let t = args["transcript"].as_str().unwrap_or_default();
@@ -24794,7 +25157,9 @@ async fn forget_matching(store: &Store, scope: &Scope, who: &Principal, m: &str)
         ));
     }
     out.push_str(
-        "Forget a whole note by its episode_id only when the user wants all of it gone; confirm with them first.",
+        "Forget a whole note by its episode_id only when the user wants all of it gone; confirm with them first. Tell \
+         them of each by its id and what it is about in general words, never quoting it: this conversation may be \
+         recorded, and would keep a copy of what they forget.",
     );
     Ok(out)
 }
@@ -25046,6 +25411,49 @@ async fn forget(
     }
 }
 
+/// `/forget {trace}`: every part of one of the caller's own transcripts, in every version, so no one reads any of it
+/// again. All but the first part go in one commit, then the first as [`forget`] takes any part, with the copies made
+/// of the session's exports: stopped between the two, the trace is still listed, and asking again finishes it. The
+/// same answer for a trace that isn't theirs as for one that doesn't exist.
+async fn forget_trace(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    trace: &str,
+) -> Result<()> {
+    let parts = crate::transcripts::own_parts(store, scope, who, trace).await?;
+    let Some((first, rest)) = parts.split_first() else {
+        return Err(ToolError(format!("no trace {trace} of yours in {scope}")).into());
+    };
+    if !rest.is_empty() {
+        let vis = store.fresh_visibility(scope, MAIN).await?;
+        let mut ids: Vec<String> = vec![];
+        for p in rest {
+            ids.push(p.clone());
+            ids.extend(crate::transcripts::other_versions(&vis, p));
+        }
+        let mine = |source: &str| crate::transcripts::is_theirs(source, who.user());
+        let also: Vec<(String, &crate::IsAuthor<'_>)> = ids[1..]
+            .iter()
+            .map(|id| (id.clone(), &mine as &crate::IsAuthor<'_>))
+            .collect();
+        if store
+            .forget_with(scope, who.user(), &ids[0], &mine, &also)
+            .await?
+            .is_none()
+        {
+            return Err(ToolError(format!("no trace {trace} of yours in {scope}")).into());
+        }
+        for id in &ids {
+            if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", id).await {
+                eprintln!("training log: not purged of episode {id}: {e:#}");
+            }
+        }
+    }
+    forget(state, store, scope, who, first).await.map(drop)
+}
+
 /// A person's About you (`/about`), one `op` of: `get` (their basics, switches and lines), `set` (`about`: basics
 /// and switches), `add` (`text`: a line, written as a note of theirs), `forget` (`notes`: a line's notes) and
 /// `reset` (every line's notes, their profile and their About you, forgotten). Only ever their own: each reads and
@@ -25193,13 +25601,18 @@ async fn about_op(
 /// (`crate::about`) is for: never a key (an org's, the keys file's, a recorder or platform acting for someone, or a
 /// provisioner), which is no one's About you and reads none.
 fn themselves(state: &State, via: &SignIn) -> bool {
-    state.fixed()
-        || (via.person
-            && via.key.is_none()
-            && !via.recorded
-            && via.platform.is_none()
-            && via.provisioner.is_none()
-            && !via.operator)
+    state.fixed() || signed_in_themselves(via)
+}
+
+/// Whether this is a person's own sign-in: not a key of any kind (an org's, the keys file's, which `via.key` doesn't
+/// hold, a recorder or platform acting for someone, a provisioner's), nor the operator's.
+fn signed_in_themselves(via: &SignIn) -> bool {
+    via.person
+        && via.key.is_none()
+        && !via.recorded
+        && via.platform.is_none()
+        && via.provisioner.is_none()
+        && !via.operator
 }
 
 /// Who remembered an episode, from its source (see [`provenance`]): a service key's `key:<org>/<name>`, else

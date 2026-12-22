@@ -535,6 +535,9 @@ impl Decider {
         loop {
             progress.attempt += 1;
             let mut req = HTTP.post(&self.url).json(body);
+            if self.url.starts_with("https://openrouter.ai/") {
+                req = memstore_core::genai_trace::to_openrouter(req);
+            }
             if let Some(k) = &self.key {
                 req = req.bearer_auth(k);
             }

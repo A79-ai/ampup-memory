@@ -814,9 +814,30 @@ impl Credentials {
 /// A failure worth sending again: the memory unreachable, slow, down, busy or the sign-in stale, or the sign-in's
 /// provider unreachable, down or busy while renewing it. A refusal (bad arguments, a session that isn't the
 /// caller's) never is, and a renewal the provider refused is [`SignedOut`]. With the seconds it said to wait first,
-/// when it said.
+/// when it said, and how it failed.
 #[derive(Debug)]
-pub(crate) struct Unreached(pub(crate) String, pub(crate) Option<u64>);
+pub(crate) struct Unreached(pub(crate) String, pub(crate) Option<u64>, pub(crate) Gone);
+
+/// How a send failed, for how soon it goes again: only a server that isn't there is tried again soon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Gone {
+    /// Nothing there to take it: the connection refused or never made, or a 502 or 503 that didn't say how long.
+    Down,
+    /// No answer in time: it may still be at work on it.
+    TimedOut,
+    /// Anything else: busy, failing, or the sign-in stale.
+    Other,
+}
+
+impl Gone {
+    pub(crate) fn of(e: &reqwest::Error) -> Self {
+        match (e.is_connect(), e.is_timeout()) {
+            (true, _) => Gone::Down,
+            (_, true) => Gone::TimedOut,
+            _ => Gone::Other,
+        }
+    }
+}
 
 impl std::fmt::Display for Unreached {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -862,11 +883,20 @@ async fn token_request(endpoint: &str, form: &[(&str, String)]) -> Result<Value>
         Unreached(
             format!("no answer from {endpoint}: {}", sent_error(&e)),
             None,
+            match e.is_connect() {
+                true => Gone::Down,
+                false => Gone::Other,
+            },
         )
     })?;
     let status = r.status();
     if status.is_server_error() || [408, 429].contains(&status.as_u16()) {
-        return Err(Unreached(format!("token request to {endpoint}: HTTP {status}"), None).into());
+        return Err(Unreached(
+            format!("token request to {endpoint}: HTTP {status}"),
+            None,
+            Gone::Other,
+        )
+        .into());
     }
     let body: Value = r.json().await.unwrap_or(Value::Null);
     anyhow::ensure!(

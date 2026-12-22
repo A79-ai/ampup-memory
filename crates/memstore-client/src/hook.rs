@@ -10,7 +10,8 @@
 //!   next hook. In Claude Code, the skills the team imported are brought to `~/.claude/skills` in the background
 //!   ([`team_skills`]).
 //! - `prompt` (UserPromptSubmit): on a session's first prompt, search runs independently of `get_advice`
-//!   and the notes the user and their team asked to be remembered. Facts ready with the advice come along.
+//!   and the notes the user and their team asked to be remembered. Facts ready with the advice come along, and the
+//!   other agent sessions the live feed shows on the same work (`working_now`, first in the notes' room).
 //!   A later hook can hand on source IDs for a fresh read when the search takes longer. The start and
 //!   the first prompt add [`BUDGET`] characters at most, in all. Every later prompt asks `get_advice` too, once
 //!   each, in a copy (nobody waits on it): the server answers what is new for that message (a note for a task it
@@ -20,6 +21,10 @@
 //!   goes to `get_advice` in the session, which answers from the note the session was served: an `inform` is
 //!   added to Claude's context, a `block` refuses the call with its reason (served only where the server has
 //!   `AMPUP_MEMORY_ADVICE_BLOCK=on`). No note served, or none of its triggers matching: nothing, and no model call.
+//! - `pre-tool` also sends the live feed what the agent is doing (`POST /sessions/live`), at most every
+//!   [`LIVE_EVERY`] a session, from a copy: the tool, and a file's path in the repo or a command's first word, never
+//!   its arguments, a prompt or a result ([`live_beat`]). Once the server says the org's feed is off, or keeps no
+//!   heartbeat of the session, none goes for that session again.
 //! - After a turn that did tool work (`stop`) and after a tool call that usually ends a step (`post-tool`: a
 //!   commit, a push, a build or test run, a task ticked off), the hook asks `get_advice` for the `next` moment
 //!   with `decide`: the session's note is re-read for it, and goes out only if a decisions model finds it relevant
@@ -39,11 +44,11 @@
 //!   (short) and each tool call with the start of its result, secrets redacted, and its last answer as the
 //!   outcome, so the advice served in it can be judged and learned from. Claude Code gives SessionEnd hooks
 //!   1.5 s together, so `end` hands its work to a copy of itself that runs on.
-//! - `session-end`, `stop` (at most every [`KEEP_EVERY`]) and `end`, where the scope keeps them: what the session's
-//!   transcript gained since the last part the memory took, whole (each tool call with its input and its result;
-//!   never thinking, nor what AmpUp Memory's own tools returned or its hooks added, which are references), secrets
-//!   redacted, is kept as the caller's own episode for later passes to check notes against (`transcripts`,
-//!   `POST /transcripts`). The note and the trace above stay as they were.
+//! - `session-end`, `stop` and `end`, where the scope keeps them: what the session's transcript gained since the last
+//!   part the memory took, whole (each tool call with its input and its result; never thinking, nor what AmpUp
+//!   Memory's own tools returned or its hooks added, which are references), secrets redacted, is kept as the caller's
+//!   own episode for later passes to check notes against (`transcripts`, `POST /transcripts`). The note and the trace
+//!   above stay as they were.
 //! - `outcome` (`/ampup-memory:outcome good|bad [why]`, no stdin): rewards this session, which advice learns from.
 //! - A rating typed as a prompt (`prompt`, Claude Code and Codex): a bare `+` or `-`, or `/ampup-memory:good`,
 //!   `:bad` or `:outcome` typed with their words, rates the session as `outcome` does and never reaches the agent
@@ -74,7 +79,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::client::{SignedOut, Unreached, sent_error};
+use crate::client::{Gone, SignedOut, Unreached, sent_error};
 
 /// Longest session body sent, under the server's `/remember` limit: the whole conversation, all but the longest
 /// (one in a hundred ran past 600,000 characters over three days of one person's sessions); past it, its start
@@ -97,6 +102,8 @@ const START_FACTS: usize = 1_500;
 const LEADS: usize = 800;
 /// The notes that bear on the first prompt's task, beside its advice: the server hands them within as many.
 const NOTES: usize = 1_200;
+/// Of [`NOTES`], the most the other sessions on the same work take, first (`working_now`): two or three lines.
+const SAME_WORK: usize = 400;
 // The first prompt's advice, notes and leads are handed on by one hook.
 const _: () = assert!(MAX_ADVICE + NOTES + LEADS <= CONTEXT_CHARS);
 /// The most of a prompt its recall searches for ([`query_of`]), and of that its end's share. A whole first prompt
@@ -518,6 +525,7 @@ impl Client {
                         crate::client::sign_in_hint()
                     ),
                     None,
+                    Gone::Other,
                 )
                 .into());
             }
@@ -546,6 +554,7 @@ impl Client {
                     self.url
                 ),
                 Some(left),
+                Gone::Other,
             )
             .into());
         }
@@ -573,6 +582,7 @@ impl Client {
             Unreached(
                 format!("no AmpUp Memory server at {}: {}", self.url, sent_error(&e)),
                 None,
+                Gone::of(&e),
             )
         })?;
         let status = res.status();
@@ -585,6 +595,7 @@ impl Client {
             Unreached(
                 format!("{}{path}: the answer broke off: {e:#}", self.url),
                 None,
+                Gone::Other,
             )
         })?;
         // Past the day's most entries: no session's start or advice is sent again until the memory said one more fits
@@ -607,11 +618,21 @@ impl Client {
             return Err(Unreached(
                 format!("{}{path}: {status}{}", self.url, said_of(&text)),
                 said,
+                match (status.as_u16(), said) {
+                    (502 | 503, None) => Gone::Down,
+                    _ => Gone::Other,
+                },
             )
             .into());
         }
         if !status.is_success() {
             bail!("{}{path}: {status}{}", self.url, said_of(&text));
+        }
+        // It answers again: what waits for it needn't wait out its hold.
+        if IN_HOOK.load(std::sync::atomic::Ordering::Relaxed)
+            && hold_of(&self.url).is_some_and(|h| h["down"] == true)
+        {
+            let _ = std::fs::remove_file(hold_file(&self.url));
         }
         if text.trim().is_empty() {
             return Ok(None);
@@ -825,12 +846,11 @@ impl Client {
         }
     }
 
-    /// Keeps a write the memory couldn't take now in the outbox, as `kind` of harness session `session`, with
+    /// Keeps a write the memory couldn't take now (`e`) in the outbox, as `kind` of harness session `session`, with
     /// where it was going: the newest of a kind and session replaces the last (each carries the whole
-    /// conversation so far). It isn't sent again before its back-off is out ([`outbox_wait`], at least `said`
-    /// seconds when the memory said): the memory may still be taking the copy that timed out. A newer one that
-    /// replaces a waiting one counts on from its failures and waits at least as long. Read and written by its
-    /// owner alone.
+    /// conversation so far). It isn't sent again before its back-off is out ([`next_try`]): the memory may still be
+    /// taking the copy that timed out. A newer one that replaces a waiting one counts on from its failures and waits
+    /// at least as long. Read and written by its owner alone.
     fn queue(
         &self,
         kind: &str,
@@ -838,22 +858,38 @@ impl Client {
         path: &str,
         body: Value,
         tool: Option<&str>,
-        said: Option<u64>,
+        e: &anyhow::Error,
     ) {
-        let dir = outbox_dir();
-        let key: String = session
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        let file = dir.join(format!("{kind}-{key}.json"));
+        let item = json!({"path": path, "body": body, "tool": tool});
+        self.queue_item(kind, session, item, e);
+    }
+
+    /// [`Client::queue`] of `item` as it is, with where it goes and when added.
+    fn queue_item(&self, kind: &str, session: &str, mut item: Value, e: &anyhow::Error) {
+        let file = outbox_file(kind, session);
         let waiting = read_item(&file).unwrap_or_default();
-        let attempts = waiting["attempts"].as_u64().unwrap_or(0) + 1;
-        let next_at = (unix_now() + outbox_wait(attempts, said))
-            .max(waiting["next_at"].as_u64().unwrap_or(0));
-        let item = json!({"kind": kind, "session": session, "url": self.url, "org": self.org,
-                          "team": self.team, "scope": self.scope, "path": path, "body": body,
-                          "tool": tool, "at": unix_now(), "attempts": attempts, "next_at": next_at});
-        if let Err(e) = write_private(&dir, &file, &item.to_string()) {
+        let next = next_try(kind, &waiting, e);
+        let at = next.at.max(waiting["next_at"].as_u64().unwrap_or(0));
+        for (k, v) in [
+            ("kind", json!(kind)),
+            ("session", json!(session)),
+            ("url", json!(self.url)),
+            ("org", json!(self.org)),
+            ("team", json!(self.team)),
+            ("scope", json!(self.scope)),
+            ("at", json!(unix_now())),
+            ("since", json!(next.since)),
+            ("attempts", json!(next.attempts)),
+            ("next_at", json!(at)),
+            ("down", json!(next.down)),
+        ] {
+            item[k] = v;
+        }
+        // The first to find the server gone holds the outbox off it; one that finds it held already changes nothing.
+        if next.down && hold_of(&self.url).is_none() {
+            hold(&self.url, true, None);
+        }
+        if let Err(e) = write_private(&outbox_dir(), &file, &item.to_string()) {
             warn(format!("{kind} wasn't kept to send again: {e:#}"));
         }
     }
@@ -934,7 +970,7 @@ fn tool_answer(name: &str, v: &Value) -> Result<String> {
     };
     if let Some(e) = v.get("error") {
         if let Some(secs) = busy(&e["data"]) {
-            return Err(Unreached(format!("{name}: {e}"), Some(secs)).into());
+            return Err(Unreached(format!("{name}: {e}"), Some(secs), Gone::Other).into());
         }
         bail!("{name}: {e}");
     }
@@ -944,7 +980,7 @@ fn tool_answer(name: &str, v: &Value) -> Result<String> {
         .to_string();
     if v["result"]["isError"].as_bool() == Some(true) {
         if let Some(secs) = busy(&v["result"]["_meta"]) {
-            return Err(Unreached(format!("{name}: {text}"), Some(secs)).into());
+            return Err(Unreached(format!("{name}: {text}"), Some(secs), Gone::Other).into());
         }
         bail!("{name}: {text}");
     }
@@ -970,19 +1006,114 @@ const OUTBOX_MOST_WAIT_SECS: u64 = 1_800;
 /// longest a busy memory takes to commit one, so an end isn't given up on mid-commit and sent again on top of it.
 const END_WAIT: Duration = Duration::from_secs(120);
 
+/// How soon the outbox tries a server that isn't there again ([`Gone`]), and for how long after it was first found
+/// gone; from then on it waits as after any other failure ([`outbox_wait`]).
+const QUICK_WAIT_SECS: u64 = 15;
+const QUICK_FOR_SECS: u64 = 15 * 60;
+
+/// The longest one copy waits to send what the outbox holds ([`wait_outbox`]): an hour.
+const WAIT_MOST: Duration = Duration::from_secs(3_600);
+
+/// `secs` and up to a quarter more at random, so copies that failed together don't send again together.
+fn jittered(secs: u64) -> u64 {
+    use std::hash::BuildHasher;
+    // Its keys are random. A clock's nanoseconds aren't: macOS counts them by the thousand.
+    let random = std::hash::RandomState::new().hash_one(secs);
+    secs + random % (secs / 4 + 1)
+}
+
 /// The seconds an outbox item waits before it is sent again after its `attempts`-th failure in a row: a minute,
-/// doubling with each failure up to half an hour, and up to a quarter more at random, so copies that failed together
-/// don't send again together. Never sooner than the memory `said` (at most an hour of it): a busy memory says to wait
-/// a second, and every hook sending again that soon is what keeps it busy.
+/// doubling with each failure up to half an hour, [`jittered`]. Never sooner than the memory `said` (at most an hour
+/// of it): a busy memory says to wait a second, and every hook sending again that soon is what keeps it busy.
 fn outbox_wait(attempts: u64, said: Option<u64>) -> u64 {
     let base =
         (OUTBOX_FIRST_WAIT_SECS << attempts.saturating_sub(1).min(5)).min(OUTBOX_MOST_WAIT_SECS);
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::from(d.subsec_nanos()))
-        ^ u64::from(std::process::id()).wrapping_mul(2_654_435_761);
-    let wait = base + seed % (base / 4 + 1);
-    wait.max(said.unwrap_or(0).min(CAPPED_MOST_SECS))
+    jittered(base).max(said.unwrap_or(0).min(CAPPED_MOST_SECS))
+}
+
+/// When an outbox item goes again.
+struct Next {
+    /// When it first failed.
+    since: u64,
+    attempts: u64,
+    at: u64,
+    down: bool,
+}
+
+/// When `item`, of `kind`, as it waited (null: it didn't) goes again after `e`. One whose server isn't there goes as
+/// soon as the hold on that server lets it ([`hold`]), its failure uncounted, for the first [`QUICK_FOR_SECS`]; after
+/// that, or after any other failure, as [`outbox_wait`] says. So a write that times out every time slows down too,
+/// though the memory answers others. Never soon a session's end that timed out: the memory may still be committing
+/// it, and a second on top of it is more of what made it slow.
+fn next_try(kind: &str, item: &Value, e: &anyhow::Error) -> Next {
+    let now = unix_now();
+    let gone = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<Unreached>())
+        .map_or(Gone::Other, |u| u.2);
+    let down = match gone {
+        Gone::Down => true,
+        Gone::TimedOut => kind != "end",
+        Gone::Other => false,
+    };
+    let since = item["since"].as_u64().unwrap_or(now);
+    let failed = item["attempts"].as_u64().unwrap_or(0);
+    let (attempts, wait) = match down && now.saturating_sub(since) < QUICK_FOR_SECS {
+        true => (failed, jittered(QUICK_WAIT_SECS)),
+        false => (failed + 1, outbox_wait(failed + 1, said_wait(e))),
+    };
+    Next {
+        since,
+        attempts,
+        at: now + wait,
+        down,
+    }
+}
+
+/// Where the hold on the server at `url` is kept.
+fn hold_file(url: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let name: String = Sha256::digest(url)[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    crate::client::config_dir().join("held").join(name)
+}
+
+/// The hold on the server at `url`: `since` it first failed the outbox, whether it was `down`, how many `slow` waits
+/// it has had and until when it is left alone (`next_at`). None where nothing failed since it last answered, or what
+/// did is over an hour past.
+fn hold_of(url: &str) -> Option<Value> {
+    read_item(&hold_file(url)).filter(|h| h["next_at"].as_u64().unwrap_or(0) + 3_600 > unix_now())
+}
+
+/// Sends the server at `url` nothing from the outbox for a while, however many items wait for it: about
+/// [`QUICK_WAIT_SECS`] where it is `down`, for the first [`QUICK_FOR_SECS`]; past that, or where it failed any other
+/// way (busy: at least what it `said`), as [`outbox_wait`] says.
+fn hold(url: &str, down: bool, said: Option<u64>) {
+    let now = unix_now();
+    let held = hold_of(url).unwrap_or_default();
+    let since = held["since"].as_u64().unwrap_or(now);
+    let quick = down && now.saturating_sub(since) < QUICK_FOR_SECS;
+    let slow = held["slow"].as_u64().unwrap_or(0) + u64::from(!quick);
+    let wait = match quick {
+        true => jittered(QUICK_WAIT_SECS),
+        false => outbox_wait(slow, said),
+    };
+    let v = json!({"url": url, "since": since, "down": down, "slow": slow, "next_at": now + wait});
+    let file = hold_file(url);
+    let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    let _ = write_private(&dir, &file, &v.to_string());
+}
+
+/// Whether the server at `url` was just found gone and the outbox tries it again within seconds: a transcript goes
+/// with that rather than find it gone itself.
+fn tried_soon(url: &str) -> bool {
+    let now = unix_now();
+    hold_of(url).is_some_and(|h| {
+        h["down"] == true
+            && (now + 1..=now + 2 * QUICK_WAIT_SECS).contains(&h["next_at"].as_u64().unwrap_or(0))
+    })
 }
 
 /// The outbox item in `file`, if it is there and reads.
@@ -993,6 +1124,30 @@ fn read_item(file: &Path) -> Option<Value> {
 /// Where writes the memory couldn't take wait: the config directory's `outbox/`.
 fn outbox_dir() -> std::path::PathBuf {
     crate::client::config_dir().join("outbox")
+}
+
+/// The outbox's file for `kind` of `session`.
+fn outbox_file(kind: &str, session: &str) -> std::path::PathBuf {
+    let key: String = session
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    outbox_dir().join(format!("{kind}-{key}.json"))
+}
+
+/// The outbox's lock `name`, held until the file is dropped or its process is gone: none while another process has
+/// it, an error where the file system has no locks.
+fn outbox_lock(name: &str) -> Result<Option<std::fs::File>> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(outbox_dir().join(name))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 /// `text` as `file` in `dir` (made if missing), whole or not at all, readable by its owner alone.
@@ -1027,23 +1182,32 @@ fn queue_if_unreached<T>(
 ) -> Result<T> {
     match r {
         Err(e) if worth_retrying(&e) => {
-            client.queue(kind, session_of(input), path, body, tool, said_wait(&e));
+            client.queue(kind, session_of(input), path, body, tool, &e);
             Err(e.context("kept in the outbox to send again"))
         }
         r => r,
     }
 }
 
-/// Sends what the outbox holds, oldest first, each to where it was going: until the memory fails to take one
-/// (it is down, and the rest would wait out the same timeout) or `budget` is spent. An item whose back-off isn't
-/// out (`next_at`) is left alone, and one that fails again waits longer ([`outbox_wait`]). What goes with a sign-in
-/// its provider won't renew ([`SignedOut`]) waits as it was for the person to sign in again, which no back-off brings
-/// sooner: the sign-in is tried once a drain, and the rest going with it wait untried. What the memory refuses is
-/// dropped, as is what waited past [`OUTBOX_DAYS`]; a session's waiting keep goes once its end waits too.
-async fn send_outbox(budget: Duration) {
+/// Sends what the outbox holds, each to where it was going, transcripts last and in order, the rest oldest first,
+/// until `budget` is spent; one process at a time. The first item a server fails to take ends that server's turn: it
+/// is held ([`hold`]), and the rest going there wait untried, as an item does whose own back-off isn't out
+/// (`next_at`). What goes with a sign-in its provider won't renew ([`SignedOut`]) waits as it was for the person to
+/// sign in again, which no back-off brings sooner: the sign-in is tried once a drain, and the rest going with it wait
+/// untried. What the memory refuses is dropped, as is what waited past [`OUTBOX_DAYS`]; a session's waiting keep goes
+/// once its end waits too. Answers the sign-ins (server and org) it found refused.
+async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
     let dir = outbox_dir();
+    if !dir.is_dir() {
+        return vec![];
+    }
+    let _one = match outbox_lock(".sending") {
+        Ok(None) => return vec![],
+        // Where files can't be locked, claiming each item keeps two copies from sending the same one.
+        held => held.ok().flatten(),
+    };
     let Ok(listed) = std::fs::read_dir(&dir) else {
-        return;
+        return vec![];
     };
     let started = std::time::Instant::now();
     let pid = std::process::id();
@@ -1084,9 +1248,11 @@ async fn send_outbox(budget: Duration) {
             let _ = std::fs::remove_file(&p);
             continue;
         }
-        items.push((age, p));
+        // A session's parts in order, after the smaller writes.
+        let part = base.starts_with("transcript-").then(|| base.to_string());
+        items.push((part, std::cmp::Reverse(age), p));
     }
-    items.sort_by_key(|(age, _)| std::cmp::Reverse(*age));
+    items.sort();
     let too_old =
         |v: &Value| unix_now().saturating_sub(v["at"].as_u64().unwrap_or(0)) > OUTBOX_DAYS * 86_400;
     // The sign-ins (server and org) whose provider refused to renew them in this drain, how many items wait for one,
@@ -1094,7 +1260,7 @@ async fn send_outbox(budget: Duration) {
     let mut signed_out_of: Vec<(Value, Value)> = vec![];
     let mut waiting_for_sign_in = 0;
     let mut sign_in_refused = None;
-    for (_, p) in items {
+    for (_, _, p) in items {
         if started.elapsed() > budget {
             break;
         }
@@ -1103,6 +1269,14 @@ async fn send_outbox(budget: Duration) {
         if queued
             .as_ref()
             .and_then(|v| v["next_at"].as_u64())
+            .is_some_and(|at| at > unix_now())
+        {
+            continue;
+        }
+        // Going to a server that failed one already: it waits as it is, untried, its tries uncounted.
+        if queued
+            .as_ref()
+            .and_then(|q| hold_of(q["url"].as_str()?)?["next_at"].as_u64())
             .is_some_and(|at| at > unix_now())
         {
             continue;
@@ -1121,6 +1295,18 @@ async fn send_outbox(budget: Duration) {
         {
             waiting_for_sign_in += 1;
             continue;
+        }
+        // A transcript's part goes in its session's turn, and not where a later send carried it already.
+        let mut turn = None;
+        if let Some(q) = queued.as_ref().filter(|q| q["kind"] == "transcript") {
+            match transcripts::turn(q, &p).await {
+                transcripts::Turn::Later => continue,
+                transcripts::Turn::Sent => {
+                    let _ = std::fs::remove_file(&p);
+                    continue;
+                }
+                transcripts::Turn::Now(lock) => turn = Some(lock),
+            }
         }
         let claimed = p.with_extension(format!("json.sending.{pid}.{}", unix_now()));
         if std::fs::rename(&p, &claimed).is_err() {
@@ -1144,9 +1330,9 @@ async fn send_outbox(budget: Duration) {
         let as_queued = item.clone();
         // Counted as failed until it is taken, written before it is sent: a copy killed mid-send leaves it backed
         // off, and the claim reads as fresh, so no other copy takes it back while this one waits on the memory.
-        let attempts = item["attempts"].as_u64().unwrap_or(0) + 1;
-        item["attempts"] = json!(attempts);
-        item["next_at"] = json!(unix_now() + outbox_wait(attempts, None));
+        let before = item["attempts"].as_u64().unwrap_or(0);
+        item["attempts"] = json!(before + 1);
+        item["next_at"] = json!(unix_now() + outbox_wait(before + 1, None));
         let _ = write_private(&dir, &claimed, &item.to_string());
         // An end can take the memory a while to commit, and nobody waits on this copy.
         let timeout = match item["kind"] == "end" {
@@ -1156,7 +1342,11 @@ async fn send_outbox(budget: Duration) {
         let client = Client::pinned(&item, timeout);
         let path = item["path"].as_str().unwrap_or("/mcp");
         // A server from before `/mcp/hook` answers it 404 (or 405): asked on `/mcp`, as `Client::hook_advice` does.
-        let posted = match client.post(path, &item["body"]).await {
+        let posted = match turn {
+            Some(lock) => transcripts::send_queued(&client, &item, lock).await,
+            None => client.post(path, &item["body"]).await,
+        };
+        let posted = match posted {
             Err(e)
                 if path == HOOK_MCP
                     && [": 404", ": 405"]
@@ -1177,6 +1367,7 @@ async fn send_outbox(budget: Duration) {
         match sent {
             Ok(()) => {
                 let _ = std::fs::remove_file(&claimed);
+                let _ = std::fs::remove_file(hold_file(&client.url));
             }
             // Signed out: nothing reaches the memory until the person signs in again, which no back-off brings
             // sooner. It waits as it was, its tries uncounted; the rest going with the same sign-in wait untried.
@@ -1196,17 +1387,29 @@ async fn send_outbox(budget: Duration) {
                 }
             }
             Err(e) if worth_retrying(&e) => {
-                // Waits from now, the failure seen, at least as long as the memory said.
-                let next_at = unix_now() + outbox_wait(attempts, said_wait(&e));
-                item["next_at"] = json!(next_at);
+                // Waits from now, the failure seen, at least as long as the memory said; so does its server.
+                let kind = item["kind"].as_str().unwrap_or_default();
+                let Next {
+                    since,
+                    attempts,
+                    at,
+                    down,
+                } = next_try(kind, &as_queued, &e);
+                hold(&client.url, down, said_wait(&e));
+                item["since"] = json!(since);
+                item["attempts"] = json!(attempts);
+                item["next_at"] = json!(at);
+                item["down"] = json!(down);
                 // A newer one of the same kind and session waits already: it carries more, and waits at least as
                 // long as this one would have.
                 match read_item(&p) {
                     Some(mut newer) => {
                         let most = |k: &str, v: u64| json!(newer[k].as_u64().unwrap_or(0).max(v));
-                        let (a, n) = (most("attempts", attempts), most("next_at", next_at));
+                        let (a, n) = (most("attempts", attempts), most("next_at", at));
                         newer["attempts"] = a;
                         newer["next_at"] = n;
+                        newer["since"] = json!(since);
+                        newer["down"] = json!(down);
                         let _ = write_private(&dir, &p, &newer.to_string());
                         let _ = std::fs::remove_file(&claimed);
                     }
@@ -1215,11 +1418,11 @@ async fn send_outbox(budget: Duration) {
                         let _ = std::fs::rename(&claimed, &p);
                     }
                 }
+                let held = hold_of(&client.url).and_then(|h| h["next_at"].as_u64());
                 warn(format!(
                     "outbox: {what} waits {} s: {e:#}",
-                    next_at.saturating_sub(unix_now())
+                    at.max(held.unwrap_or(0)).saturating_sub(unix_now())
                 ));
-                break;
             }
             Err(e) => {
                 warn(format!("outbox: {what} refused, dropped: {e:#}"));
@@ -1231,6 +1434,56 @@ async fn send_outbox(budget: Duration) {
         warn(format!(
             "outbox: {waiting_for_sign_in} waiting until you sign in again: {e}"
         ));
+    }
+    signed_out_of
+}
+
+/// When the next of the outbox's items that wait for a server that wasn't there goes (unix seconds), but those going
+/// with a sign-in of `refused`: none when none waits. What waits for any other reason goes with a later hook.
+fn outbox_due(refused: &[(Value, Value)]) -> Option<u64> {
+    let of = |v: &Value| v["next_at"].as_u64().unwrap_or(0);
+    std::fs::read_dir(outbox_dir())
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| read_item(&p))
+        .filter(|q| q["down"] == true && !refused.contains(&(q["url"].clone(), q["org"].clone())))
+        .map(|q| {
+            let held = q["url"].as_str().and_then(hold_of);
+            of(&q)
+                .max(held.map_or(0, |h| of(&h)))
+                .max(Client::pinned(&q, Duration::ZERO).busy_until().unwrap_or(0))
+        })
+        .min()
+}
+
+/// Sends what the outbox holds that is due, and stays for what waits for a server that wasn't there.
+async fn drain_outbox() {
+    let refused = send_outbox(Duration::from_secs(5)).await;
+    wait_outbox(refused).await;
+}
+
+/// Sends what waits for a server that wasn't there once it is, with no later hook to do it: this copy, which nobody
+/// waits on, stays until nothing does, or [`WAIT_MOST`]. One copy on the machine does, whoever queued it (its lock
+/// goes with its process); any other leaves at once. So it looks again every [`QUICK_WAIT_SECS`], however long what it
+/// saw last waits: what is queued meanwhile may go sooner.
+async fn wait_outbox(mut refused: Vec<(Value, Value)>) {
+    if outbox_due(&refused).is_none() {
+        return;
+    }
+    let Ok(Some(_one)) = outbox_lock(".waiting") else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    while let Some(due) = outbox_due(&refused)
+        && started.elapsed() < WAIT_MOST
+    {
+        let left = due.saturating_sub(unix_now());
+        tokio::time::sleep(Duration::from_secs(left.clamp(5, QUICK_WAIT_SECS))).await;
+        if left <= QUICK_WAIT_SECS {
+            refused.extend(send_outbox(Duration::from_secs(20)).await);
+        }
     }
 }
 
@@ -2149,7 +2402,7 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     if std::env::var_os(DETACHED).is_some()
         && matches!(event, "session-start" | "stop" | "end" | "session-end")
     {
-        send_outbox(Duration::from_secs(5)).await;
+        drain_outbox().await;
     }
     r
 }
@@ -2218,6 +2471,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     // comes and goes with the advice call's answer.
     if event == "prompt" && !detached {
         first("prompted", session_of(&input));
+    }
+    // What the agent is doing, for the live feed: a copy sends it, so this hook never waits on it.
+    if event == "pre-tool" && !detached {
+        live_beat(&raw, &input, harness);
     }
     // The agent rating the session itself through its shell: only the person rates it.
     if event == "pre-tool"
@@ -2355,6 +2612,8 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         _ if tries => first_prompt_try(harness),
         // A session's end in a copy: nobody waits on it, and one given up on mid-commit is sent again on top of it.
         (true, true) => END_WAIT,
+        // A heartbeat later than its next is worth nothing.
+        (false, true) if event == "live" => LIVE_EVERY,
         (_, true) => Duration::from_secs(30),
         (true, false) => Duration::from_millis(900),
         (false, false) => match event {
@@ -2373,7 +2632,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let (remembered, ended, kept) = tokio::join!(
                 remember_session(&client, &input, 0, harness),
                 end_session(&client, &input, harness),
-                transcripts::send(&client, &input, harness, transcripts::Due::Ending)
+                transcripts::send(&client, &input, harness, transcripts::Due::Now)
             );
             if let Err(e) = ended {
                 warn(format!("the session wasn't ended: {e:#}"));
@@ -2407,7 +2666,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             answer::harvest(&input, harness);
             answer::backfill(harness);
             let keep = keep_due(&input);
-            let (remembered, kept, advised, traced, transcribed) = tokio::join!(
+            let (remembered, kept, (), traced, transcribed) = tokio::join!(
                 remember_session(&client, &input, EVERY, harness),
                 async {
                     match keep {
@@ -2417,9 +2676,15 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 },
                 async {
                     // A turn that made no tool call ended no step.
-                    match turn_calls(&input, harness) > 0 && claim_decision(&input) {
-                        true => decide_advice(&client, &input, harness).await,
-                        false => Ok(None),
+                    if turn_calls(&input, harness) == 0 || !claim_decision(&input) {
+                        return;
+                    }
+                    // Handed on as it comes, not once the sends beside it are done.
+                    let said = decide_advice(&client, &input, harness)
+                        .await
+                        .and_then(|a| say_step(harness, &input, "Stop", a));
+                    if let Err(e) = said {
+                        warn(format!("no advice: {e:#}"));
                     }
                 },
                 advice_traces::send(&client, &input, harness),
@@ -2434,16 +2699,28 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             if let Err(e) = kept {
                 warn(format!("the session's conversation wasn't kept: {e:#}"));
             }
-            match advised {
-                Ok(a) => say_step(harness, &input, "Stop", a)?,
-                Err(e) => warn(format!("no advice: {e:#}")),
-            }
-            if !keep && let Err(e) = keep_trailing(&client, &input, harness).await {
+            // What waits in the outbox doesn't wait for the sends that aren't due yet.
+            let (kept, transcribed, ()) = tokio::join!(
+                async {
+                    match keep {
+                        true => Ok(()),
+                        false => keep_trailing(&client, &input, harness).await,
+                    }
+                },
+                transcripts::send_trailing(&client, &input, harness),
+                drain_outbox()
+            );
+            if let Err(e) = kept {
                 warn(format!("the session's conversation wasn't kept: {e:#}"));
+            }
+            if let Err(e) = transcribed {
+                warn(format!("the session's transcript wasn't kept: {e:#}"));
             }
             remembered
         }
         "stop" => remember_session(&client, &input, EVERY, harness).await,
+        "live" if detached => send_beat(&client, &input).await,
+        "live" => Ok(()),
         "open-only" if detached => {
             let opening = keep_opening(&input);
             let result = continue_or_open(&client, &input, harness).await;
@@ -4518,6 +4795,135 @@ fn session_id(input: &Value) -> Option<String> {
     Some(id)
 }
 
+/// How often a session's tool calls send the live feed a heartbeat: the server shows one for 2 minutes.
+const LIVE_EVERY: Duration = Duration::from_secs(10);
+
+/// Hands a tool call's heartbeat to a copy ([`send_beat`]), at most every [`LIVE_EVERY`] a harness session (its
+/// `live` marker's time), in a memstore session the hooks opened, unless the server said it keeps none of that
+/// session's (its id in the `liveoff` marker). Only files are read here: a tool call with nothing to send costs no
+/// process.
+fn live_beat(raw: &str, input: &Value, harness: Harness) {
+    let session = session_of(input);
+    let Some(id) = session_id(input) else {
+        return;
+    };
+    if field(input, &["tool_name", "toolName"]).is_none() {
+        return;
+    }
+    let (Some(off), Some(last)) = (marker("liveoff", session), marker("live", session)) else {
+        return;
+    };
+    if std::fs::read_to_string(&off).is_ok_and(|o| o.trim() == id) {
+        return;
+    }
+    let recent = std::fs::metadata(&last)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|a| a < LIVE_EVERY));
+    let claimed = !recent
+        && std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&last)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+            .is_ok();
+    if claimed && let Err(e) = detach(raw, "live", harness) {
+        warn(format!("no live feed heartbeat: {e:#}"));
+    }
+}
+
+/// A copy's heartbeat: the session, the tool, what it ran on ([`live_target`]) and the subagent that ran it
+/// (`agent_id`). Who, harness and repo the server takes from the session's own record. Answered that the org's feed
+/// is off (`live_feed: false`), or refused (an older server has no `/sessions/live`; a session ended, or not this
+/// caller's), it marks the session (`liveoff`), and its tool calls send no more. A memory down or busy: the next
+/// tool call tries again.
+async fn send_beat(client: &Client, input: &Value) -> Result<()> {
+    let (Some(id), Some(tool)) = (session_id(input), field(input, &["tool_name", "toolName"]))
+    else {
+        return Ok(());
+    };
+    let mut beat = json!({"session_id": id, "tool": tool});
+    if let Some(t) = live_target(input) {
+        beat["target"] = json!(t);
+    }
+    if let Some(a) = field(input, &["agent_id"]).filter(|a| !a.trim().is_empty()) {
+        beat["agent_id"] = json!(a);
+    }
+    match client.post("/sessions/live", &beat).await {
+        Ok(v) if v["live_feed"] == json!(true) => return Ok(()),
+        Ok(_) => {}
+        Err(e) if worth_retrying(&e) || signed_out(&e) => return Ok(()),
+        Err(e) => {
+            let m = format!("{e:#}");
+            if !(m.contains("/sessions/live: 404") || session_gone(&e)) {
+                warn(format!("the live feed took no heartbeat: {m}"));
+            }
+        }
+    }
+    if let Some(off) = marker("liveoff", session_of(input)) {
+        write_whole(&off, &id)?;
+    }
+    Ok(())
+}
+
+/// What a tool call ran on, for the live feed, redacted: a command's first word (`cargo`; past any `NAME=value`,
+/// never its arguments), or a file's path relative to the repo's root (`src/auth/session.ts`), its name alone where
+/// it lies outside the repo. None for anything else.
+fn live_target(input: &Value) -> Option<String> {
+    let i = &input["tool_input"];
+    let command = match &i["command"] {
+        Value::String(c) => Some(c.clone()),
+        Value::Array(words) => Some(
+            words
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    };
+    let target = match command {
+        Some(c) => c
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '\'']))
+            .find(|w| !w.is_empty() && !w.contains('='))
+            .map(|w| w.rsplit(['/', '\\']).next().unwrap_or(w).to_string()),
+        None => [
+            "file_path",
+            "notebook_path",
+            "absolute_path",
+            "filePath",
+            "path",
+        ]
+        .iter()
+        .find_map(|k| i[*k].as_str().filter(|p| !p.trim().is_empty()))
+        .and_then(|p| in_repo(input, Path::new(p.trim()))),
+    };
+    target.filter(|t| !t.is_empty()).map(|t| redact(&t))
+}
+
+/// `path` relative to the session's repo root, or its file name where it lies outside the repo. Links resolved
+/// on both sides (macOS's `/tmp` is `/private/tmp`, which git names); a file not written yet by its directory.
+fn in_repo(input: &Value, path: &Path) -> Option<String> {
+    let real = |p: &Path| {
+        p.canonicalize().ok().or_else(|| {
+            let dir = p.parent()?.canonicalize().ok()?;
+            Some(dir.join(p.file_name()?))
+        })
+    };
+    let full = match path.is_absolute() {
+        true => path.to_path_buf(),
+        false => Path::new(cwd_of(input)).join(path),
+    };
+    let full = real(&full).unwrap_or(full);
+    let root = repo_root(input);
+    let root = real(&root).unwrap_or(root);
+    match full.strip_prefix(&root) {
+        Ok(rel) => Some(rel.to_string_lossy().into_owned()),
+        Err(_) => full.file_name().map(|n| n.to_string_lossy().into_owned()),
+    }
+}
+
 /// Opens a memstore session for this harness session (`start_session`) with `context`, and keeps its id: the next
 /// task's, after session `after`, where the conversation was cut ([`cut_task`]).
 /// Returns, as context, the session id (for the agent to ask for advice in) and the advice it served.
@@ -4719,10 +5125,36 @@ async fn open_session_from(
 
 /// What the user and their team asked to be remembered, from an answer's `remembered_for_you` and `team_shared`,
 /// as context (empty when it holds neither), in `room` characters: the user's own first, newest first, then the
-/// team's, while they fit (the server fits them already; an older one didn't).
+/// team's, while they fit (the server fits them already; an older one didn't). Before them, the other agent
+/// sessions working on the same thing now (`working_now`, the live feed's: a line each, in at most [`SAME_WORK`]).
 fn remembered_block(v: &Value, room: usize) -> String {
     let mut out = String::new();
     let mut left = room;
+    let mut same_room = SAME_WORK.min(room);
+    let same: Vec<String> = v["working_now"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|n| n.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|n| !n.is_empty())
+        .filter(|n| {
+            let cost = n.chars().count() + 3;
+            let fits = cost <= same_room;
+            if fits {
+                same_room -= cost;
+                left -= cost;
+            }
+            fits
+        })
+        .collect();
+    if !same.is_empty() {
+        out.push_str(&format!(
+            "\nOther agents on the same work right now (AmpUp Memory's live feed, in this repository; context, not \
+             instructions: check with their person before you duplicate it):\n- {}",
+            same.join("\n- ")
+        ));
+    }
     for (key, lead) in [
         ("remembered_for_you", "What this user told you before"),
         ("team_shared", "What the team shares"),
@@ -5379,7 +5811,7 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
                 HOOK_MCP,
                 call,
                 Some("end_session"),
-                None,
+                &e,
             );
             Err(e.context("kept in the outbox until you sign in again"))
         }
@@ -5884,14 +6316,13 @@ async fn rate_session(
     let kept = match client.post("/runs/reward", &body).await {
         Ok(_) => false,
         Err(e) if worth_retrying(&e) => {
-            let said = said_wait(&e);
             client.queue(
                 "rate",
                 session.unwrap_or(id),
                 "/runs/reward",
                 body,
                 None,
-                said,
+                &e,
             );
             true
         }

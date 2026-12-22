@@ -222,6 +222,7 @@
         "secretsmanager:GetRandomPassword",
         "cloudfront:*VpcOrigin",
         "cloudfront:*Distribution",
+        "cloudfront:*Function",
         "cloudfront:GetDistributionConfig",
         "cloudfront:TagResource",
         "cloudfront:UntagResource",

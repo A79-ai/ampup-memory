@@ -329,6 +329,10 @@ ledger last. A backup holds what was deleted after it: apply forgets and deletes
   `memstore_auth_refusals_total`, `memstore_index_freshness_lag_seconds`,
   `memstore_store_commit_failures_total`, `memstore_extraction_backlog_episodes`, `memstore_model_tokens_total`,
   `memstore_model_cache_total`, `memstore_writer_lease_held`, `memstore_directory_blocked`.
+  Where the time goes, by stage only: `memstore_search_stage_seconds` (stages overlap, so they don't add up to a
+  search's time) and `memstore_write_stage_seconds`; `memstore_search_rows_read_total` (index rows searches read from
+  storage) and `memstore_write_searchable_seconds` (from a commit to the first state reads are served from that holds
+  it).
 - **Slow requests.** A request taking `AMPUP_MEMORY_SLOW_REQUEST_MS` (1000) or longer is logged with its route and time.
   Every advice call and every MCP request is logged once with the caller's app and outcome.
 - **Errors to Sentry.** Set `SENTRY_DSN` (and `SENTRY_ENVIRONMENT` other than `local`) to report 500s and panics.

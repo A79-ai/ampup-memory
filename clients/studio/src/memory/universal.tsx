@@ -1,7 +1,7 @@
 // Search: one search for everything (memstore's `/search` with options). What the query names comes first, as a
-// card, with an overview written from the memory (`ask_memory`); then every kind of thing it found, a group per
-// kind: facts, advice, pull requests, tickets, threads, sessions, skills. A tab asks the server for its kinds
-// alone, so "Code" is a full page of pull requests, not the few the first answer held.
+// card, with an overview written from the memory (`ask_memory`); then everything it found in one list, best first,
+// each row badged with its kind: facts, advice, pull requests, tickets, threads, sessions, skills. A tab asks the
+// server for its kinds alone, so "Code" is a full page of pull requests, not the few the first answer held.
 import {
   useEffect,
   useMemo,
@@ -101,10 +101,13 @@ const BADGE: Record<string, [string]> = {
 };
 /** The most items of a kind the search answers (memstore's `universal::ITEMS`): they don't page yet. */
 const ITEMS = 20;
-/** How many rows of each group All shows before its "Show all". */
-const PREVIEW = 5;
-/** Whether All is showing only some of each group. */
-const preview = (shown: unknown[], tab?: Tab) => !tab && shown.length > 1;
+/** How many rows All shows at first, and how many more each "Show more" adds. */
+const SHOWN = 20;
+/** A row of the results: a fact, or an item. */
+type Row = { fact: FactHit } | { item: Item };
+/** A row's rating by the decisions model, from 0 to 1: -1 where it wasn't rated. */
+const ratingOf = (r: Row) =>
+  ("fact" in r ? r.fact.judged : r.item.judged) ?? -1;
 /** Each kind's colour (the design system's `k-*`) and icon, so a list reads by kind at a glance. */
 const LOOK: Record<string, [string, string]> = {
   fact: ["k-crm", "entity"],
@@ -678,30 +681,21 @@ function Results({
         ...first.items,
       ]
     : first.items;
-  // The groups in the answer's order, each holding its tab's rows: facts first, then advice, then the rest.
-  const groups: { tab: Tab; facts: FactHit[]; items: Item[] }[] = [];
-  const groupOf = (t: Tab) => {
-    let g = groups.find((x) => x.tab.id === t.id);
-    if (!g) groups.push((g = { tab: t, facts: [], items: [] }));
-    return g;
-  };
-  if (facts.length) groupOf(tabOf("fact")).facts.push(...facts);
-  if (items.some((i) => i.kind === "advice")) groupOf(tabOf("advice"));
-  for (const i of items) groupOf(tabOf(i.kind)).items.push(i);
-  // The answer's `groups` lead with what the query names, which is the card here, not a group: the groups go in
-  // order of their best rated row where the decisions model rated them, else facts first, then items as found.
-  const best = (g: (typeof groups)[number]) =>
-    Math.max(
-      -1,
-      ...g.facts.map((f) => f.judged ?? -1),
-      ...g.items.map((i) => i.judged ?? -1),
-    );
-  if (answer.judged) groups.sort((a, b) => best(b) - best(a));
-  const shown = groups.filter((g) => g.facts.length || g.items.length);
+  // Every row in one list, a badge on each saying what it is. On All, best first: by the decisions model's rating
+  // where it rated them, facts and items alike, so a weak row of one kind never sits above a strong row of another;
+  // else facts first, then items as the search found them. A tab's rows stay in the order the search ranked them.
+  const rows: Row[] = [
+    ...facts.map((fact) => ({ fact })),
+    ...items.map((item) => ({ item })),
+  ];
+  if (!tab && answer.judged) rows.sort((a, b) => ratingOf(b) - ratingOf(a));
+  // All shows the first SHOWN rows, and SHOWN more on each "Show more".
+  const [limit, setLimit] = useState(SHOWN);
+  const visible = tab ? rows : rows.slice(0, limit);
   const lead = tab ? undefined : named[0];
   const partial = answer.partial?.length ? answer.partial : null;
 
-  if (!lead && !shown.length)
+  if (!lead && !rows.length)
     return (
       <EmptyState icon="search" title="Nothing found">
         Nothing you can read matches “{query}”
@@ -732,37 +726,32 @@ function Results({
           {partial.map((p) => `${p.part}: ${p.reason}`).join(", ")}).
         </p>
       )}
-      {shown.map((g) => {
-        // All shows a few of each group; its "Show all" opens the group's tab, which shows every row and pages.
-        const preview = !tab && shown.length > 1;
-        const facts = preview ? g.facts.slice(0, PREVIEW) : g.facts;
-        const items = preview
-          ? g.items.slice(0, Math.max(0, PREVIEW - facts.length))
-          : g.items;
-        return (
-          <section key={g.tab.id} className="us-group">
+      {rows.length > 0 && (
+        <section className="us-group">
+          {tab && (
             <div className="us-group-head">
-              <h3 className="h-section">{g.tab.title}</h3>
-              {preview && g.tab.id !== "other" && (
-                <button
-                  className="link us-show-all"
-                  onClick={() => onTab(g.tab.id)}
-                >
-                  Show all <Icon name="arrow" size={12} />
-                </button>
-              )}
+              <h3 className="h-section">{tab.title}</h3>
             </div>
-            <div className="list">
-              {facts.map((f) => (
-                <FactRow key={f.fact_id} fact={f} onFocus={onFocus} />
-              ))}
-              {items.map((i) => (
-                <ItemRow key={i.episode_id} item={i} onFocus={onFocus} />
-              ))}
-            </div>
-          </section>
-        );
-      })}
+          )}
+          <div className="list">
+            {visible.map((r) =>
+              "fact" in r ? (
+                <FactRow
+                  key={`f:${r.fact.fact_id}`}
+                  fact={r.fact}
+                  onFocus={onFocus}
+                />
+              ) : (
+                <ItemRow
+                  key={`i:${r.item.episode_id}`}
+                  item={r.item}
+                  onFocus={onFocus}
+                />
+              ),
+            )}
+          </div>
+        </section>
+      )}
       <div className="us-end">
         {/* The cursor pages the facts: a tab of items alone gets one, and its Load more would add nothing. */}
         {tab?.kinds.includes("fact") && more.cursor && options ? (
@@ -777,16 +766,15 @@ function Results({
             The {ITEMS} best matches. The search doesn't page past {ITEMS} of
             these yet.
           </span>
+        ) : !tab && rows.length > limit ? (
+          <button className="btn" onClick={() => setLimit(limit + SHOWN)}>
+            Show {Math.min(SHOWN, rows.length - limit)} more
+          </button>
         ) : (
           <span className="muted">
-            {preview(shown, tab) &&
-            shown.some(
-              (g) =>
-                g.facts.length + g.items.length > PREVIEW ||
-                g.items.length >= ITEMS ||
-                (g.facts.length > 0 && more.cursor),
-            )
-              ? "Open a section's Show all to see the rest of it."
+            {/* All holds the first page of facts and the items of every kind together; a tab searches its kind alone. */}
+            {!tab && options && (more.cursor || items.length >= ITEMS)
+              ? "These are the best matches of every kind. A tab above finds more of its own kind."
               : "That's everything this search found."}
           </span>
         )}

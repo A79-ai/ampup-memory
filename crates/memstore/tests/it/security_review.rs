@@ -41,7 +41,8 @@
 //! - a provisioner key (a sign-up service's) creates an org, binds it to its Auth0 Organization once, mints it an
 //!   ingest key, sets any org's limits and reads back the orgs it created, and does nothing else: no deleting,
 //!   no other org, no existing name, no other key role, no members, settings or schema, and no route but
-//!   `/admin`, not even one that only reads; an org's own admin can't set its limits.
+//!   `/admin`, not even one that only reads; an org's own admin can't set its limits. The one org it lets people
+//!   into is one that opens its traces: one plain member at a time, never an admin, a team or a change of role.
 //! - what became of a pull request (`/sessions/prs`) reaches every session of an org that links it only through the
 //!   org's own connector (its ingest key, as the GitHub App's webhook sends it), once however often it is sent: a
 //!   member's event reaches their own sessions alone, and another org's connector, a team's ingest key and the
@@ -561,6 +562,57 @@ async fn a_provisioner_key_sets_up_only_the_orgs_it_creates() {
         let (status, body) = admin(change.clone()).await;
         assert_eq!(status, 403, "{change}: {body}");
     }
+    // People join an org that opens its traces through it, one plain member at a time; no other org, though it
+    // created it, and never as an admin, in a team, several at once, or by anything but a plain email.
+    let let_in =
+        |org: &str, members: Value| json!({"op": "invite", "org": org, "members": members});
+    let lee = json!([{"user": "lee@example.com"}]);
+    for org in ["trial", "acme"] {
+        let (status, body) = admin(let_in(org, lee.clone())).await;
+        assert_eq!(status, 403, "{org}: {body}");
+    }
+    let traces =
+        |on: bool| json!({"op": "set_settings", "org": "trial2", "settings": {"open_traces": on}});
+    let (status, body) = post(&s, "/admin", ADMIN_KEY, &traces(true)).await;
+    assert_eq!(status, 200, "{body}");
+    for members in [
+        json!([{"user": "mallory@evil.com", "role": "admin"}]),
+        json!([{"user": "sam@example.com", "role": "viewer"}]),
+        json!([{"user": "mallory@evil.com", "teams": ["core"]}]),
+        json!([{"user": "mallory@evil.com"}, {"user": "eve@evil.com"}]),
+        json!([{"user": "mallory evil@evil.com"}]),
+        json!([]),
+    ] {
+        let (status, body) = admin(let_in("trial2", members.clone())).await;
+        assert_eq!(status, 403, "{members}: {body}");
+    }
+    for who in ["lee@example.com", "sam@example.com"] {
+        let (status, body) = admin(let_in("trial2", json!([{"user": who}]))).await;
+        assert_eq!(status, 200, "{who}: {body}");
+    }
+    let (status, body) =
+        admin(json!({"op": "remove_member", "org": "trial2", "user": "lee@example.com"})).await;
+    assert_eq!(status, 403, "{body}");
+    // Someone an admin removed isn't let back in this way.
+    let who = "kit@example.com";
+    let (status, body) = admin(let_in("trial2", json!([{"user": who}]))).await;
+    assert_eq!(status, 200, "{body}");
+    let out = json!({"op": "remove_member", "org": "trial2", "user": who});
+    let (status, body) = post(&s, "/admin", ADMIN_KEY, &out).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = admin(let_in("trial2", json!([{"user": who}]))).await;
+    assert_eq!(status, 403, "{body}");
+    // The org closed again takes no one more.
+    let (status, body) = post(&s, "/admin", ADMIN_KEY, &traces(false)).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = admin(let_in("trial2", json!([{"user": "eve@evil.com"}]))).await;
+    assert_eq!(status, 403, "{body}");
+    let (_, shown) = admin(json!({"op": "show", "org": "trial2", "fields": ["members"]})).await;
+    assert_eq!(
+        shown["view"]["members"],
+        json!({"sam@example.com": "admin", "lee@example.com": "member"}),
+        "{shown}"
+    );
     // Another provisioner key sets up only its own orgs, not this one's; it sets limits, as on any org.
     let (status, body) =
         admin(json!({"op": "create_org", "org": "trial4", "admin": "kim@example.com"})).await;

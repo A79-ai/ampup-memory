@@ -19,6 +19,7 @@ Examples below run against `ampup-memory serve --local` on `localhost:8080`.
 | `POST /runs` | `{task, trace, used?, outcome?, advice?}` or `{runs: [...]}`; an org admin's `{import: <label>, runs: [...], acl?}` | `{run_id}` or `{run_ids}` (an import: `{run_ids, recorded, already, import}`) |
 | `POST /runs/reward` | `{run_id, reward, reason?}` or `{rewards: [...]}` | `{run_id}` or `{run_ids}` |
 | `POST /sessions/prs` | `{repo, number, branch?, event, at?, by?}` | how many sessions it reached |
+| `POST /sessions/live` | `{session_id, tool, target?, agent_id?}` | `{live_feed}`: whether the org's live feed is on (nothing is kept while it is off) |
 | `POST /advice/seed` | any | `{advises: false, why}`: removed; kept so older clients stop sending a repository's material |
 
 ```bash
@@ -42,6 +43,24 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   version of that document.
 - `/sessions/end` and `/advice` in a session: only the person who started the session may use it; anyone else
   gets 404.
+- `/sessions/live` is a session's heartbeat for the live feed: the tool its agent ran and on what (`target`, a file's
+  path or a command's first word). Only the session's owner sends one (anyone else's gets 404), and who started it,
+  its harness and its repository come from the session's own record. It is kept in the server's memory alone, for
+  2 minutes after the last one, and goes at once when the session ends or its person is forgotten. Readers of the
+  memory it runs in read it with `/browse {"op": "live"}` (and agents with the MCP tool `working_now`), while the
+  org's `live_feed` setting is on (403 while off; always on for `serve --local`, whose one caller alone reads it and
+  whose sessions alone it holds: a person named in `x-memstore-user` is told `{"live_feed": false}`). Each session
+  there has a `task`, what it was asked to do in a few words, once the routing model has written it from the
+  session's first request (null before, and where the server has no routing model); readers see that line, never the
+  request. Its `last` step is null until its first heartbeat. A session on the same work as others of the same read
+  (the same repository, and task lines that name the same issue or say most of the same) lists them in `same_work`,
+  each `{key, why}`. The Studio's Feed page shows this read, listed while `/me` says `live_feed`.
+- `/browse {"op": "open_traces", "mine"?, "limit"?, "offset"?}` lists every member's session transcripts, newest first,
+  to each member of an org whose `open_traces` setting is on (403 otherwise, to every key, and in a team's memory):
+  `{traces: [{id, title, harness, repo, parts, first_at, last_at, mine}], total, next_offset}`. `{"op": "open_trace",
+  "id", "from"?}` reads one's `text`, a page at a time (`next_from`). Neither says whose a trace is, and email
+  addresses and home directories' names are masked; what the text itself says may still tell. `/me`'s
+  `capabilities.open_traces` says whether the caller reads them.
 - `/sessions/prs` reports what became of a pull request a session opened or pushed to (`merged`, `closed`,
   `reverted`, `regression`). A revert or a regression marks its sessions failed; a merge marks them succeeded
   (0.5, then 1 once it has stood 14 days).
@@ -62,7 +81,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /lessons` | `{space?, person?, key?, since?, limit?, days?, as_usage?}` | What it learned: each lesson with the runs it came from and the sessions it was served in, and how each went |
 | `POST /brief` | `{subject, refresh?}` | Where a subject stands (needs `extract.aggregates`) |
 | `POST /pin` | `{ttl_secs?}`, `{renew}`, `{release}` | A leased pin; read through it with `x-memstore-at: pin_…` or `?at=` |
-| `GET /me` | | The caller, their groups, selected scope and its `org`, memberships, the org's memory profile, and `capabilities`: for each org they belong to, `{admin, activity, review, lessons, advice_everyone}`, what the `/admin` reads of its admins, owner review, `/lessons` and `advice_usage` with `"person": "*"` would answer them (from the directory, so an org whose cell is down still says) |
+| `GET /me` | | The caller, their groups, selected scope and its `org`, memberships, the org's memory profile, and `capabilities`: for each org they belong to, `{admin, activity, review, lessons, advice_everyone, about, context, live_feed}`, what the `/admin` reads of its admins, owner review, `/lessons`, `advice_usage` with `"person": "*"`, `/about`, the context and the live feed (`/browse {"op": "live"}`) would answer them (from the directory, so an org whose cell is down still says) |
 | `GET /doctor` | | What the memory runs for this caller: extraction, compiling, advice and its evidence bar |
 | `GET /ready` | | 503 during startup, shutdown, or blocked directory or writer state. 200 when ready to receive traffic |
 
@@ -206,7 +225,7 @@ as if it didn't exist.
 | `POST /ingest` | an org's `ingest` key, the operator, or `serve --local`'s caller on its own port | `{episodes: [{source, occurred_at (µs), acl, about?, index_text?, document?, replaces_source?, body}]}`, 1 to 500, up to 8 MiB, one commit |
 | `POST /facts` | a caller who may read and write | `{facts: [{entity, predicate, value, quote, source_episodes, valid_from?}]}`, 1 to 500 |
 | `POST /close` | a caller who may write | `{fact_id, reason, when?, acl?}` |
-| `POST /forget` | the note's author | `{episode_id}` |
+| `POST /forget` | the note's author | `{episode_id}`, or `{trace}`: one of your own transcripts whole, by its `/browse {"op": "open_traces"}` id |
 | `POST /retract` | the operator, an org admin, or an ingest key for its own records | `{source_prefix \| source \| episode_id, except?, hold?}` |
 | `POST /acl` | admin key | `{source_prefix \| source \| episode_id, acl}` |
 | `POST /feedback` | a person who may read the fact | `{fact_id, signal: positive \| negative \| very_negative, reason?}` |

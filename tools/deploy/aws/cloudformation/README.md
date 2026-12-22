@@ -69,6 +69,7 @@ For [your own VPC](#your-own-vpc), all empty otherwise:
 | `SubnetIds` | Two or more private subnets in different zones, comma-separated with no spaces, for the cluster and its nodes. |
 | `AlbSubnetIds` | Optional: private subnets in two or more zones for the internal ALB. Empty: `SubnetIds`. |
 | `EndpointSubnetIds` | Optional, with `ModelGatewayEndpointService`: subnets for the gateway's PrivateLink endpoint. Empty: those of `SubnetIds` in zones the endpoint service covers. |
+| `AllowedCidrs` | Optional: the only networks that may reach the stack's address, as IPv4 ranges separated by commas (`203.0.113.0/24,198.51.100.7/32`). Empty: anyone on the internet, who still has to sign in. See [Who can reach it](#who-can-reach-it). |
 
 Defaults you can change: `BedrockModel` (`us.anthropic.claude-haiku-4-5-20251001-v1:0`, which must be a
 cross-region inference profile) and `KubectlImage` (the enrollment Job's).
@@ -159,6 +160,28 @@ What the install reaches out to, for a firewall's allow list (all TCP 443; `<reg
 VPC endpoints serve the AWS hosts as well as a NAT does. An S3 gateway endpoint is free and keeps the memory's and
 the images' S3 traffic off your NAT gateway: recommended. A proxy alone isn't enough yet: the nodes pull images
 directly.
+
+### Who can reach it
+
+The stack's address is CloudFront's (`https://<id>.cloudfront.net`), on the internet. Every call still needs a
+sign-in (Auth0) or the stack's admin key, but anyone can reach the sign-in. To fence it, give `AllowedCidrs`: your
+office's or VPN's egress ranges. A CloudFront function then answers every other address with 403, at CloudFront's
+edge, before anything reaches the load balancer or the engine:
+
+- People sign in and use memory only from those networks (on the VPN, or in the office). Claude Code on a laptop
+  off the VPN gets the 403, which names its address.
+- With `AllowedCidrs` the distribution answers IPv4 only (it publishes no IPv6 address), so a laptop on an IPv6
+  network still connects over IPv4 and is matched by its IPv4 address. List IPv4 ranges only.
+- The stack's own setup (its bootstrap function creates your org through the engine's `/admin`) runs from AWS's
+  addresses, not yours: it sends a random pass the function lets through for `POST /admin` only, which still needs
+  the stack's admin key. The pass is made again whenever `AllowedCidrs` changes and at each release, kept out of the
+  stack's events and API, and stripped before the request reaches the engine. Anyone in your account who may read
+  CloudFront functions can read it.
+- Nothing else reaches the address: the control plane never calls it (the engine reports out to it), and the
+  deployment agent works inside the cluster.
+- Change or clear `AllowedCidrs` in a stack update; it takes effect within a few minutes.
+
+A stack reachable only from your network, with no address on the internet at all, isn't offered yet.
 
 ## Who can launch it
 
