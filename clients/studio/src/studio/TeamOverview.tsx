@@ -458,6 +458,13 @@ function TrendChart({
   const many = Math.max(labels.length - 1, 1);
   const x = (i: number) => L + (i * (R - L)) / many;
   const y = (v: number) => B - (v / hi) * (B - T);
+  // A point's hover column, kept inside the plot: one past its right edge makes the panel scroll sideways.
+  const hit = (i: number) => {
+    const half = (R - L) / many / 2;
+    const from = Math.max(0, x(i) - half);
+    const w = Math.min(1000, x(i) + half) - from;
+    return { left: pc(from, 1000), width: pc(w, 1000), backgroundPositionX: pc(x(i) - from, w) };
+  };
   const pc = (v: number, of: number) => `${((100 * v) / of).toFixed(2)}%`;
   const tick = (v: number) => (/^\d+\.\d+$/.test(show(1.5)) ? v.toFixed(Math.max(0, -Math.floor(Math.log10(step)))) : show(v));
   const runs = (vs: (number | null)[]) => {
@@ -513,7 +520,7 @@ function TrendChart({
           <span
             key={`hit${i}`}
             className={`tov-hit${at === i ? " on" : ""}`}
-            style={{ left: pc(x(i), 1000), width: pc((R - L) / many, 1000) }}
+            style={hit(i)}
             tabIndex={0}
             aria-label={`${lab}: ${lines.map((l) => `${l.name} ${l.values[i] != null ? show(l.values[i]!) : "too few sessions"}`).join(", ")}`}
             onMouseEnter={() => setAt(i)}
