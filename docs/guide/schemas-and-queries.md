@@ -315,6 +315,11 @@ is active.
 its text, so the same text is embedded once wherever it is indexed. `serve --local` keeps it in
 `<dir>/embeddings`; other processes keep none unless it is set.
 
+Vectors of text the index doesn't hold yet are also shared by a deployment's processes for about 20 minutes, by the SHA-256 of
+the text, in each namespace's own index directory (`<index>/<namespace>/hot-*`), so new text is embedded once, not by
+every server that searches it and again by the index update. They are deleted with the namespace's index. Embeddings
+count toward no org's model tokens; `memstore_model_spend_usd_total` has their cost where the API reports one.
+
 ## Loading a corpus
 
 `ampup-memory load <dir>` loads `episodes*.jsonl`, `facts*.jsonl` and `closures*.jsonl` (facts stand in for
