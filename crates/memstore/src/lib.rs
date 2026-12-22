@@ -87,6 +87,7 @@ pub mod landing;
 pub mod learned_from;
 pub mod lessons;
 pub mod listing;
+pub mod live;
 pub use memstore_client::hook;
 pub use memstore_client::hook_install;
 pub mod keep;

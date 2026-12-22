@@ -2538,6 +2538,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     checked += trace_sessions_and_links_reach_only_readers(s, &carol, &person, &a_ingest).await;
     checked += trace_monitors_reach_only_admins(s, &carol, &person, keys).await;
     checked += transcripts_reach_only_admins(s, &carol, &person, keys).await;
+    checked += live_feed_reaches_only_readers(s, &carol, &person, keys).await;
 
     // Taken out of the org, carol's personal key goes with her: refused on every read, at once.
     admin(
@@ -2568,6 +2569,185 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     eprintln!("checked {checked} responses");
+}
+
+/// The live feed (`crate::live`): who is working where right now, once acme turns it on (`live_feed`, off until
+/// then). A session's heartbeats (`POST /sessions/live`) are its owner's alone: another person's, with its id, is
+/// refused and changes nothing, and who ran it and in which repository come from the session's own record, never from
+/// the heartbeat. Its readers are the readers of the memory it runs in: Bob, in acme, reads Carol's session in acme's
+/// memory, without its id, and not her session in a1 (which he may not select); Dan, in a2, reads neither; Globex's
+/// admin reads acme's feed nowhere, and an ingest key reads none. While the feed is off every read is refused, no
+/// heartbeat is kept and what was kept before goes; an ended session goes at once, and takes no heartbeat after.
+async fn live_feed_reaches_only_readers(
+    s: &str,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+    [a_ingest, _, _]: [&str; 3],
+) -> usize {
+    let mut checked = 0;
+    let (alice, bob, dan, gary) = (
+        person("alice@acme.com"),
+        person("bob@acme.com"),
+        person("dan@acme.com"),
+        person("gary@globex.com"),
+    );
+    let mut ids = vec![];
+    for sel in ["?org=acme", "?org=acme&team=a1"] {
+        let start = json!({"harness": "claude-code", "repo": "launch", "context": "xlivefeed fix the launch bug"});
+        let (status, body) = post(&format!("{s}/sessions{sel}"), carol, &start).await;
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        ids.push(v["session_id"].as_str().unwrap().to_string());
+    }
+    let (in_org, in_a1) = (ids[0].as_str(), ids[1].as_str());
+    // What the heartbeat says of who and where is never taken.
+    let beat = |sel: &str, bearer: &str, id: &str, target: &str| {
+        let url = format!("{s}/sessions/live{sel}");
+        let (bearer, body) = (
+            bearer.to_string(),
+            json!({"session_id": id, "tool": "Edit", "target": target, "repo": "xliveforgedrepo",
+                   "person": "bob@acme.com"}),
+        );
+        async move { post(&url, &bearer, &body).await }
+    };
+    let live = |sel: &str, bearer: &str| {
+        let (url, bearer) = (format!("{s}/browse{sel}"), bearer.to_string());
+        async move { post(&url, &bearer, &json!({"op": "live"})).await }
+    };
+    let kept = |body: &str| serde_json::from_str::<Value>(body).unwrap()["live_feed"].clone();
+    let set =
+        |on: bool| json!({"op": "set_settings", "org": "acme", "settings": {"live_feed": on}});
+
+    // Off until acme turns it on: no heartbeat is kept, and every read is refused.
+    let (status, body) = beat("?org=acme", carol, in_org, "src/xliveoff.rs").await;
+    assert_eq!((status, kept(&body)), (200, json!(false)), "{body}");
+    for who in [carol, &alice, &bob] {
+        let (status, body) = live("?org=acme", who).await;
+        assert_eq!(status, 403, "the feed read while it is off: {body}");
+        checked += 1;
+    }
+    let (status, body) = post(&format!("{s}/admin"), &alice, &set(true)).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = live("?org=acme", &bob).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.contains("xliveoff"),
+        "a heartbeat sent while the feed was off: {body}"
+    );
+    for (sel, id, target) in [
+        ("?org=acme", in_org, "src/xliveorg.rs"),
+        ("?org=acme&team=a1", in_a1, "src/xliveteam.rs"),
+    ] {
+        let (status, body) = beat(sel, carol, id, target).await;
+        assert_eq!((status, kept(&body)), (200, json!(true)), "{body}");
+    }
+
+    // Bob reads Carol's session in acme's memory, as its record has it, without its id; not hers in a1.
+    let (status, body) = live("?org=acme", &bob).await;
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let row = v["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["last"]["target"] == "src/xliveorg.rs")
+        .unwrap_or_else(|| panic!("bob doesn't see carol's session in acme: {body}"))
+        .clone();
+    assert_eq!(
+        (&row["person"], &row["repo"], &row["harness"], &row["mine"]),
+        (
+            &json!("carol@acme.com"),
+            &json!("launch"),
+            &json!("claude-code"),
+            &json!(false)
+        ),
+        "{body}"
+    );
+    assert!(
+        row.get("session_id").is_none() && !body.contains(in_org),
+        "carol's session id reached bob: {body}"
+    );
+    assert!(
+        !body.contains("xliveteam") && !body.contains("xliveforgedrepo"),
+        "{body}"
+    );
+    checked += 1;
+    // Carol reads her session in a1, with its id; not the one in acme's memory.
+    let (status, body) = live("?org=acme&team=a1", carol).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("xliveteam") && body.contains(in_a1) && !body.contains("xliveorg"),
+        "{body}"
+    );
+    checked += 1;
+    // No one outside the memory reads its feed: refused where they may not read it, and nothing of it elsewhere.
+    for (who, sel, refused) in [
+        (bob.as_str(), "?org=acme&team=a1", true),
+        (gary.as_str(), "?org=acme", true),
+        (gary.as_str(), "?org=acme&team=a1", true),
+        (a_ingest, "?org=acme", true),
+        (dan.as_str(), "?org=acme&team=a2", false),
+        (gary.as_str(), "?org=globex", true),
+    ] {
+        let (status, body) = live(sel, who).await;
+        assert_eq!(status == 403, refused, "{sel}: {status} {body}");
+        assert!(!body.contains("xlive"), "{sel}: {body}");
+        checked += 1;
+    }
+    // Someone else's heartbeat with her session's id is refused, and changes nothing: in acme by its admin and by Bob,
+    // and from globex.
+    for who in [&alice, &bob] {
+        let (status, body) = beat("?org=acme", who, in_org, "src/xliveforged.rs").await;
+        assert_eq!(status, 404, "a heartbeat of someone else's session: {body}");
+        checked += 1;
+    }
+    let (status, body) = beat("?org=globex", &gary, in_org, "src/xliveforged.rs").await;
+    assert!(
+        status == 404 || kept(&body) == json!(false),
+        "another org's heartbeat of carol's session: {status} {body}"
+    );
+    let (_, body) = live("?org=acme", &bob).await;
+    assert!(
+        body.contains("xliveorg") && !body.contains("xliveforged"),
+        "{body}"
+    );
+    checked += 1;
+
+    // Ended, it goes at once, and takes no heartbeat after.
+    let end = json!({"session_id": in_org, "outcome": "done", "keep": false});
+    let (status, body) = post(&format!("{s}/sessions/end?org=acme"), carol, &end).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = live("?org=acme", &bob).await;
+    assert!(
+        !body.contains("xliveorg"),
+        "an ended session in the feed: {body}"
+    );
+    let (status, body) = beat("?org=acme", carol, in_org, "src/xliveended.rs").await;
+    assert_eq!(status, 400, "a heartbeat after its session ended: {body}");
+    let (_, body) = live("?org=acme", &bob).await;
+    assert!(!body.contains("xliveended"), "{body}");
+    checked += 1;
+
+    // Turned off, what was kept goes: refused while off, and not there once it is on again.
+    let (status, body) = post(&format!("{s}/admin"), &alice, &set(false)).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = live("?org=acme&team=a1", carol).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = beat("?org=acme&team=a1", carol, in_a1, "src/xliveoffagain.rs").await;
+    assert_eq!((status, kept(&body)), (200, json!(false)), "{body}");
+    let (status, body) = post(&format!("{s}/admin"), &alice, &set(true)).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = live("?org=acme&team=a1", carol).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.contains("xliveteam") && !body.contains("xliveoffagain"),
+        "kept through the feed's turning off: {body}"
+    );
+    checked += 1;
+    // As acme had it.
+    let (status, body) = post(&format!("{s}/admin"), &alice, &set(false)).await;
+    assert_eq!(status, 200, "{body}");
+    checked
 }
 
 /// A session's whole transcript (`POST /transcripts`, kept unless the org turns it off) is its author's and their
