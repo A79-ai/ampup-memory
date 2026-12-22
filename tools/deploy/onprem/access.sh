@@ -9,9 +9,9 @@
 #   access.sh revoke <customer|email>   takes it away: read access, link signing, a customer's keys and account.
 #                                       Download links already sent keep working until they expire (cut-links)
 #   access.sh list                      who has access, and each customer key's age
-#   access.sh link <tag> [amd64|arm64] [days]
-#                                       download links to a release's tarballs (default both platforms, 3 days; 7
-#                                       at most), for someone who can't pull
+#   access.sh link <tag> [amd64|arm64] [hours]
+#                                       download links to a release's tarballs (default both platforms, 12 hours,
+#                                       the most Google signs for without a key file), for someone who can't pull
 #   access.sh cut-links                 every download link sent so far stops working now (the signing account is
 #                                       made again); links made after it work
 #   access.sh pulls [customer|email] [days]
@@ -170,7 +170,7 @@ revoke() {
   pol=$(bucket_policy)
   if has "$m" roles/storage.objectViewer <<< "$pol"; then die "${m#*:} still reads the bucket"; fi
   echo "revoked: ${m#*:} can no longer pull, read the bucket or make links (images already pulled keep running)."
-  echo "Download links already sent work until they expire (3 days by default, 7 at most): access.sh cut-links ends them all now."
+  echo "Download links already sent work until they expire (12 hours at most): access.sh cut-links ends them all now."
 }
 
 cut_links() {
@@ -226,8 +226,9 @@ list() {
 }
 
 link() {
-  local tag=${1:?access.sh link <tag> [amd64|arm64] [days]} arch=${2:-} days=${3:-3} archs f url names=()
-  [[ "$days" =~ ^[1-7]$ ]] || die "a signed link lasts 1 to 7 days"
+  local tag=${1:?access.sh link <tag> [amd64|arm64] [hours]} arch=${2:-} hours=${3:-12} archs f url names=()
+  # Signing as $SIGNER without a key file (Google signs for us) caps a link at 12 hours.
+  [[ "$hours" =~ ^([1-9]|1[0-2])$ ]] || die "a signed link lasts 1 to 12 hours, not '$hours'"
   case "$arch" in "") archs="amd64 arm64" ;; amd64|arm64) archs=$arch ;; *) die "amd64 or arm64, not '$arch'" ;; esac
   for a in $archs; do
     f=ampup-memory-onprem-$tag-linux-$a.tar.gz
@@ -237,10 +238,10 @@ link() {
     gcloud storage ls "gs://$BUCKET/$tag/$f" > /dev/null 2>&1 ||
       die "gs://$BUCKET/$tag/$f isn't there: run .github/workflows/onprem-image.yml for $tag first"
   done
-  echo "Download links, valid $days days (anyone with a link can download that file):"
+  echo "Download links, valid $hours hours (anyone with a link can download that file):"
   for f in "${names[@]}"; do
     echo "  $f"
-    url=$(gcloud storage sign-url "gs://$BUCKET/$tag/$f" --region $REGION --duration "${days}d" \
+    url=$(gcloud storage sign-url "gs://$BUCKET/$tag/$f" --region $REGION --duration "${hours}h" \
       --impersonate-service-account "$SIGNER" --format 'value(signed_url)' 2> /dev/null) && [ -n "$url" ] ||
       die "couldn't sign a link for $f: are you allowed to sign? (access.sh list; access.sh setup)"
     echo "    $url"
