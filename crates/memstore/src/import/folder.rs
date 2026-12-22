@@ -1,5 +1,6 @@
 //! A folder of notes: Markdown and text files (`.md`, `.markdown`, `.txt`), such as an Obsidian vault. Each note
-//! is one episode under `file:<folder>/<path in it>`, dated by its modification time. Its YAML frontmatter is kept
+//! is one episode under `file:<folder>/<path in it>`, dated by the first of `updated`, `modified`, `date` and
+//! `created` in its YAML frontmatter that parses as a date, else its modification time. Its YAML frontmatter is kept
 //! as its properties (under its heading, as `key: value` lines, as written), and `[[wikilinks]]`, tags and
 //! everything else in the text are kept as they are. Hidden folders (`.obsidian`, `.git`, `.trash`) and the
 //! dependency folders tools leave behind are skipped.
@@ -57,16 +58,6 @@ pub fn read(path: &Path) -> Result<Found> {
             found.skip("files that aren't UTF-8 text");
             continue;
         };
-        let at = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_micros() as i64)
-            .filter(|t| *t > 0);
-        let Some(at) = at else {
-            found.skip("files with no modification time");
-            continue;
-        };
         let text = text.replace("\r\n", "\n");
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let (props, body) = frontmatter(text);
@@ -74,6 +65,17 @@ pub fn read(path: &Path) -> Result<Found> {
             found.skip("empty files");
             continue;
         }
+        let at = frontmatter_date(&props).or_else(|| {
+            meta.modified()
+                .ok()
+                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_micros() as i64)
+                .filter(|t| *t > 0)
+        });
+        let Some(at) = at else {
+            found.skip("files with no modification time");
+            continue;
+        };
         let stem = segs
             .last()
             .and_then(|f| f.rsplit_once('.').map(|(s, _)| s))
@@ -103,6 +105,22 @@ pub fn read(path: &Path) -> Result<Found> {
         }));
     }
     Ok(found)
+}
+
+/// The first of `updated`, `modified`, `date` and `created` in `props` that parses as a date.
+fn frontmatter_date(props: &[String]) -> Option<i64> {
+    for key in ["updated", "modified", "date", "created"] {
+        for line in props {
+            let Some(val) = line.strip_prefix(key).and_then(|r| r.strip_prefix(':')) else {
+                continue;
+            };
+            let val = val.trim().trim_matches(['"', '\'']);
+            if let Some(us) = time::parse(val) {
+                return Some(us);
+            }
+        }
+    }
+    None
 }
 
 /// A note's YAML frontmatter (between `---` lines at its top) as its lines, and the text after it. Kept as
