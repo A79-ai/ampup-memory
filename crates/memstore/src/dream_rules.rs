@@ -63,8 +63,12 @@ const NOTES_PER_RULE: usize = 12;
 const TASK_NOTES_PER_CALL: usize = 10;
 /// Calls in flight at once for the task notes.
 const PARALLEL: usize = 4;
-/// The longest the step takes in one run: no call starts after it.
+/// The time the rules' merge has in one run: no call of it starts after it.
 const BUDGET: Duration = Duration::from_secs(300);
+/// The time the task notes have, from when the merge is done: no call of theirs starts after it. Their own, so a merge
+/// that runs long (one call over a few hundred rules can take its whole budget and more) never leaves them waiting
+/// night after night. The step's whole run is bounded by the two, and each call by the model's request timeout.
+const TRIM_BUDGET: Duration = Duration::from_secs(300);
 /// Each call's reply cap, where the route sends one: the share pass's ([`crate::keep::SHARE_REPLY_TOKENS`]). The
 /// cap counts the model's thinking: over 39 rules and 300 notes Haiku 5.5 thought 24k tokens before a 1.5k answer,
 /// and 1.8k before rewording one sentence, so 1,500 stopped every call before it wrote a word.
@@ -310,7 +314,8 @@ fn fingerprint(rules: &[Rule], notes: &[crate::advice::TeamNote], people: usize)
 }
 
 /// One run of the step over `scope`, when it is due: at most once since `since` (µs; the dream's night), and only
-/// when what it reads changed since it last ran. `until`: no model call starts after it.
+/// when what it reads changed since it last ran. `until`: no model call starts after it. Within it, the merge has
+/// [`BUDGET`] and the task notes [`TRIM_BUDGET`] after it.
 pub async fn step(
     store: &Store,
     scope: &Scope,
@@ -331,7 +336,8 @@ pub async fn step(
         r.skipped_for = Some("off");
         return done(r);
     }
-    let until = until.map_or(started + BUDGET, |u| u.min(started + BUDGET));
+    let cap = until;
+    let until = cap.map_or(started + BUDGET, |u| u.min(started + BUDGET));
     // The standing rules alone for the gate; what was taken back (a scan of the episodes) only once it is due.
     let rules = read_rules(store, scope, false).await?;
     if rules.standing.is_empty() {
@@ -365,7 +371,9 @@ pub async fn step(
             rules.standing.clone()
         }
     };
-    if let Err(e) = trim_notes(store, scope, ex, &standing, notes, until, &mut r).await {
+    let trim_until = Instant::now() + TRIM_BUDGET;
+    let trim_until = cap.map_or(trim_until, |u| u.min(trim_until));
+    if let Err(e) = trim_notes(store, scope, ex, &standing, notes, trim_until, &mut r).await {
         r.failed += 1;
         eprintln!("dream rules {scope}: trimming the task notes failed: {e:#}");
     }
