@@ -87,6 +87,12 @@ none is installed, and checks once a day for a newer one. With a client built fr
   passed on only if a decisions model finds it useful now: 0.6 at a step a new message from the user came with
   (`AMPUP_MEMORY_ADVICE_HAND_ON_MIN`), 0.7 at one where Claude only moves on to its next step
   (`AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN`). At most one ask per 30 seconds and 12 pieces of advice per session.
+- **Live feed.** Each tool call tells the server what Claude is doing, at most once every 10 seconds a session,
+  from a background copy so the hook never waits: the tool's name and what it ran on (a file's path in the repo, or
+  its name alone outside the repo; a command's first word, never its arguments), redacted, with a subagent's
+  `agent_id`. Who, which agent and which repo come from the session's own record. The server keeps it in memory for
+  2 minutes, and only while the org's `live_feed` setting is on, which shows the org's readers of that memory what
+  each agent is doing now. Once the server answers that the feed is off, the session sends no more.
 - **Recall.** Facts the memory holds about the repo are asked for once the session is open, in it, and reach Claude
   with the next hook (the first prompt); the first prompt's best-matching facts come with the advice.
 - **Ended with its trace.** SessionEnd ends the session with a trace (each prompt, each answer shortened, each tool
