@@ -2119,6 +2119,22 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         body.contains(r#""forgotten":true"#) && !body.contains(r#""kept":true"#),
         "a part she forgot is kept again: {body}"
     );
+    // Nor from a hook that says how far it goes, whether the part that comes late is shorter than what she forgot,
+    // longer, or reaches over it from an entry before.
+    for (from, to, said) in [
+        (3, 4, "xqcarolsaw"),
+        (3, 9, "xqcarolsaw xqcarolmore xqcarollonger"),
+        (0, 9, "xqcarolran xqcarolsaw"),
+    ] {
+        let mut late = part(from, said);
+        late["to"] = json!(to);
+        let (status, body) = post(&format!("{s}/transcripts?org=acme"), &carol, &late).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains(r#""forgotten":true"#) && !body.contains(r#""kept":true"#),
+            "a part she forgot is kept again, {from} to {to}: {body}"
+        );
+    }
     let resume = json!({"check": true, "harness": "claude-code", "session_id": "s-xqscript"});
     let (status, body) = post(&format!("{s}/transcripts?org=acme"), &carol, &resume).await;
     assert_eq!(status, 200, "{body}");
