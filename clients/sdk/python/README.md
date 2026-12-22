@@ -61,6 +61,7 @@ mem = AmpUpMemory.from_profile()  # the CLI's current context; or AmpUpMemory.fr
 ep = mem.remember("note:acme", "The Acme renewal is owned by Priya.")
 print(mem.episode(ep["episode_id"]))
 print(mem.search("who owns the Acme renewal", k=5))  # facts: extracted by the server's model
+print(list(mem.search_all("Acme renewal", k=10)))       # every matching fact, across all pages
 print(mem.search("Acme renewal", passages=True)["passages"])  # the source text itself, with or without a model
 print(mem.query({"find": "passages", "text": "Acme renewal"})["results"])
 mem.ingest([{"source": "email:1", "body": "...", "occurred_at": micros(datetime.now(timezone.utc)), "acl": ["group:sales"]}])
@@ -668,7 +669,8 @@ those.
 | `ingest(episodes)` | `POST /ingest` | every episode id; sent in batches of 500; needs an ingest or admin key |
 | `remember(source, body, *, acl, document)` | `POST /remember` | `{episode_id, scope, readers}`, or `{queued, message}` |
 | `forget(episode_id)` | `POST /forget` | the forgotten id |
-| `search(query, k=10, *, passages=False)` | `POST /search` | a list of fact hits; with `passages=True`, `{hits, passages, cursor}`: the source text that matches too |
+| `search(query, k=10, *, passages=False, cursor=None)` | `POST /search` | a list of fact hits; with `passages=True` or `cursor` (`0` or a page cursor), a `SearchResult` (`{hits, cursor, ...}`) |
+| `search_all(query, k=10)` | `POST /search` | an iterator over every matching fact across all pages |
 | `query(q)` | `POST /query` | a query-language result (`find`: entities, facts, count, changes, passages, schema, metrics) |
 | `episode(episode_id)` | `POST /episode` | the episode's text, or `None` |
 | `session(task, *, harness)` | `POST /sessions` | a `Session`: `id`, `task`, `opening` (the advice served at its start) |

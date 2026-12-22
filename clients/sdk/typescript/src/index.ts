@@ -259,13 +259,39 @@ export class AmpUpMemory {
    * The facts that best match `query`, with the episodes they came from. Facts are extracted by the server's model:
    * without one (`serve --local` with no model key), or before extraction catches up, there may be none.
    * `{ passages: true }` also searches the source text itself and returns a `SearchResult`: `{hits, passages,
-   * cursor}`, where `passages` are the notes, documents and threads that match.
+   * cursor}`, where `passages` are the notes, documents and threads that match. Passing `{ cursor }` (`0` for the
+   * first page, or the previous page's `cursor`) returns a `SearchResult` with `{hits, cursor}`.
    */
-  search(query: string, k?: number, opts?: { passages?: false }): Promise<Hit[]>;
-  search(query: string, k: number | undefined, opts: { passages: true }): Promise<SearchResult>;
-  search(query: string, k?: number, opts?: { passages?: boolean }): Promise<Hit[] | SearchResult>;
-  search(query: string, k = 10, opts: { passages?: boolean } = {}): Promise<Hit[] | SearchResult> {
-    return opts.passages ? this.row("/search", query, k, null, 0, null, true) : this.row("/search", query, k);
+  search(query: string, k?: number, opts?: { passages?: false; cursor?: undefined }): Promise<Hit[]>;
+  search(
+    query: string,
+    k: number | undefined,
+    opts: { passages: true; cursor?: string | number | null },
+  ): Promise<SearchResult>;
+  search(query: string, k: number | undefined, opts: { passages?: boolean; cursor: string | number }): Promise<SearchResult>;
+  search(
+    query: string,
+    k?: number,
+    opts?: { passages?: boolean; cursor?: string | number | null },
+  ): Promise<Hit[] | SearchResult>;
+  search(
+    query: string,
+    k = 10,
+    opts: { passages?: boolean; cursor?: string | number | null } = {},
+  ): Promise<Hit[] | SearchResult> {
+    if (opts.passages) return this.row("/search", query, k, null, 0, opts.cursor ?? null, true);
+    if (opts.cursor !== undefined && opts.cursor !== null) return this.row("/search", query, k, null, 0, opts.cursor);
+    return this.row("/search", query, k);
+  }
+
+  /** Yield every fact that matches `query`, reading `k` per page until the server has no more. */
+  async *searchAll(query: string, k = 10): AsyncGenerator<Hit> {
+    let cursor: string | number | null | undefined = 0;
+    while (cursor !== null && cursor !== undefined) {
+      const page = await this.search(query, k, { cursor });
+      yield* page.hits ?? [];
+      cursor = page.cursor as string | null | undefined;
+    }
   }
 
   /** A query-language request, e.g. {find: "passages", text: "renewal"}. */

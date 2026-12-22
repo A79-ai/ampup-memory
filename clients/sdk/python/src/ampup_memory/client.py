@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Literal, TypedDict, cast, overload
@@ -216,19 +217,40 @@ class AmpUpMemory:
         return cast(str, self._call("POST", "/forget", {"episode_id": episode_id})["forgotten"])
 
     @overload
-    def search(self, query: str, k: int = 10, *, passages: Literal[False] = False) -> list[Hit]: ...
+    def search(
+        self, query: str, k: int = 10, *, passages: Literal[False] = False, cursor: None = None
+    ) -> list[Hit]: ...
     @overload
-    def search(self, query: str, k: int = 10, *, passages: Literal[True]) -> SearchResult: ...
+    def search(
+        self, query: str, k: int = 10, *, passages: Literal[True], cursor: str | int | None = None
+    ) -> SearchResult: ...
     @overload
-    def search(self, query: str, k: int = 10, *, passages: bool) -> list[Hit] | SearchResult: ...
-    def search(self, query: str, k: int = 10, *, passages: bool = False) -> list[Hit] | SearchResult:
+    def search(self, query: str, k: int = 10, *, passages: bool = False, cursor: str | int) -> SearchResult: ...
+    @overload
+    def search(
+        self, query: str, k: int = 10, *, passages: bool = False, cursor: str | int | None = None
+    ) -> list[Hit] | SearchResult: ...
+    def search(
+        self, query: str, k: int = 10, *, passages: bool = False, cursor: str | int | None = None
+    ) -> list[Hit] | SearchResult:
         """The facts that best match `query`, with the episodes they came from. Facts are extracted by the server's
         model: without one (`serve --local` with no model key), or before extraction catches up, there may be none.
         `passages=True` also searches the source text itself and returns a `SearchResult`: `{hits, passages,
-        cursor}`, where `passages` are the notes, documents and threads that match."""
+        cursor}`, where `passages` are the notes, documents and threads that match. Passing `cursor` (`0` for the
+        first page, or the previous page's `cursor`) returns a `SearchResult` with `{hits, cursor}`."""
         if passages:
-            return cast(SearchResult, self._row("/search", query, k, None, 0, None, True))
+            return cast(SearchResult, self._row("/search", query, k, None, 0, cursor, True))
+        if cursor is not None:
+            return cast(SearchResult, self._row("/search", query, k, None, 0, cursor))
         return cast(list[Hit], self._row("/search", query, k))
+
+    def search_all(self, query: str, k: int = 10) -> Iterator[Hit]:
+        """Yield every fact that matches `query`, reading `k` per page until the server has no more."""
+        cursor: str | int | None = 0
+        while cursor is not None:
+            page = self.search(query, k, cursor=cursor)
+            yield from page.get("hits", [])
+            cursor = page.get("cursor")
 
     def query(self, q: dict[str, Any]) -> dict[str, Any]:
         """A query-language request, e.g. {"find": "passages", "text": "renewal"}."""
