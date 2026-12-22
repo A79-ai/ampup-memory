@@ -1050,100 +1050,103 @@ fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
         .collect()
 }
 
-/// The vectors `index` holds of `wanted` texts, by text, from its rows of `episodes`. A read that fails leaves its texts
-/// out (they are embedded).
-async fn vectors_of(
-    index: &Dataset,
-    episodes: &[String],
-    wanted: &HashSet<&String>,
-) -> HashMap<String, Vec<f32>> {
-    let mut out = HashMap::new();
-    for part in episodes.chunks(500) {
-        let ids: Vec<String> = part.iter().map(|e| lit(e)).collect();
-        let read = async {
-            let mut scan = index.scan();
-            scan.filter(&format!("`episode_id` IN ({})", ids.join(", ")))?
-                .project(&["text", "vec"])?;
-            let mut batches = scan.try_into_stream().await?;
-            while let Some(b) = batches.try_next().await? {
-                let t = b.column(0).as_string::<i32>();
-                let v = b.column(1).as_fixed_size_list();
-                for i in 0..b.num_rows() {
-                    let text = t.value(i).to_string();
-                    if wanted.contains(&text) && !out.contains_key(&text) {
-                        let row = v.value(i);
-                        let f = row.as_primitive::<arrow_array::types::Float32Type>();
-                        out.insert(text, f.values().to_vec());
-                    }
-                }
+/// A source with this few texts lacking a vector has them embedded, not looked for in its earlier versions.
+const FEW: usize = 8;
+/// How many earlier versions of each source an update looks through, newest first, and how many of them at a time.
+const EARLIER: usize = 16;
+const EARLIER_AT_ONCE: usize = 4;
+/// The most episodes looked through at a time, over all sources: those lacking most texts first.
+const EARLIER_EPISODES: usize = 2_000;
+
+/// The newest [`EARLIER`] episodes of each source of the files `fresh` that the index holds already (`held`), newest
+/// first.
+fn earlier_versions(
+    files: &HashMap<String, Arc<Vec<RecordBatch>>>,
+    held: &HashSet<String>,
+    fresh: &[(&String, &Arc<Vec<RecordBatch>>)],
+) -> HashMap<String, Vec<String>> {
+    let mut of: HashMap<String, Vec<(i64, String)>> = fresh
+        .iter()
+        .flat_map(|(_, bs)| bs.iter())
+        .flat_map(|b| crate::strings(b, "source"))
+        .map(|s| (s, vec![]))
+        .collect();
+    for b in files
+        .iter()
+        .filter(|(k, _)| held.contains(*k))
+        .flat_map(|(_, bs)| bs.iter())
+    {
+        let (id, source) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
+        let at = crate::timestamps(b, "occurred_at");
+        for (i, id) in id.into_iter().enumerate() {
+            if let Some(v) = of.get_mut(&source[i]) {
+                v.push((at[i].unwrap_or_default(), id));
             }
-            anyhow::Ok(())
-        };
-        if let Err(e) = read.await {
-            eprintln!(
-                "memstore: {}: known vectors not read ({e:#}); embedding those texts",
-                index.uri()
-            );
-            return out;
         }
     }
-    out
+    of.into_iter()
+        .map(|(source, mut v)| {
+            v.sort_unstable_by(|a, b| b.cmp(a));
+            v.dedup();
+            v.truncate(EARLIER);
+            (source, v.into_iter().map(|(_, id)| id).collect())
+        })
+        .collect()
 }
 
-/// How many earlier versions of its new documents an update looks through for their texts, this many at a time.
-const EARLIER: usize = 64;
-const EARLIER_AT_ONCE: usize = 4;
-/// So few texts without a vector are embedded rather than looked for in versions older still.
-const FEW: usize = 32;
-
-/// The vectors `index` holds of the texts of `out` that `known` lacks, from the earlier versions of the documents `rows`
-/// (episodes of `files`) are versions of. A document written again as it grows (an agent's conversation, a page) is
-/// mostly the text it was: on one production deployment 98% and more of a document of 1,280 passages, embedded whole
-/// again at each of its hundreds of versions. The newest are looked through first; an old one may be the only one left
-/// with a passage, as a prune takes the copies out.
+/// The vectors `index` holds of the texts of `out` that `known` lacks, from the `earlier` versions of their sources. A
+/// document written again as it grows (an agent's conversation, a page) is mostly the text it was: on one production
+/// deployment 98% and more of a document of 1,280 passages, embedded whole again at each of its hundreds of versions.
+/// A source's older versions are read only while the newer ones gave a quarter or more of what it lacked. A read that
+/// fails leaves its texts out (they are embedded).
 async fn earlier_vectors(
     index: &Dataset,
-    files: &HashMap<String, Arc<Vec<RecordBatch>>>,
-    rows: &[(String, EpisodeRow)],
+    earlier: &HashMap<String, Vec<String>>,
     out: &[(String, String, Passage)],
     known: &HashMap<String, Vec<f32>>,
 ) -> HashMap<String, Vec<f32>> {
-    let mut found = HashMap::new();
-    let mut wanted: HashSet<&String> = out
-        .iter()
-        .map(|r| &r.2.text)
-        .filter(|t| !known.contains_key(*t))
-        .collect();
-    if wanted.is_empty() {
-        return found;
+    let mut found: HashMap<String, Vec<f32>> = HashMap::new();
+    let mut lacking: HashMap<&str, HashSet<&String>> = HashMap::new();
+    for (_, _, p) in out {
+        if !known.contains_key(&p.text) {
+            lacking.entry(&p.source).or_default().insert(&p.text);
+        }
     }
-    let sources: HashSet<&str> = out
-        .iter()
-        .filter(|r| wanted.contains(&r.2.text))
-        .map(|r| r.2.source.as_str())
-        .collect();
-    let new: HashSet<&str> = rows.iter().map(|(_, r)| r.id.as_str()).collect();
-    let mut earlier: Vec<(i64, String)> = files
-        .values()
-        .flat_map(|bs| bs.iter())
-        .flat_map(|b| {
-            let (id, source) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
-            let at = crate::timestamps(b, "occurred_at");
-            (0..b.num_rows())
-                .filter(|&i| sources.contains(source[i].as_str()) && !new.contains(id[i].as_str()))
-                .map(|i| (at[i].unwrap_or_default(), id[i].clone()))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    earlier.sort_unstable_by(|a, b| b.cmp(a));
-    earlier.dedup_by(|a, b| a.1 == b.1);
-    let ids: Vec<String> = earlier.into_iter().map(|e| e.1).take(EARLIER).collect();
-    for (n, part) in ids.chunks(EARLIER_AT_ONCE).enumerate() {
-        if wanted.is_empty() || n > 0 && wanted.len() <= FEW {
+    for from in (0..EARLIER).step_by(EARLIER_AT_ONCE) {
+        lacking.retain(|s, t| t.len() > FEW && earlier.get(*s).is_some_and(|v| v.len() > from));
+        let mut most: Vec<(&str, usize)> = lacking.iter().map(|(s, t)| (*s, t.len())).collect();
+        most.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        most.truncate(EARLIER_EPISODES / EARLIER_AT_ONCE);
+        let read: HashSet<&str> = most.iter().map(|(s, _)| *s).collect();
+        lacking.retain(|s, _| read.contains(s));
+        if lacking.is_empty() {
             break;
         }
-        let more = vectors_of(index, part, &wanted).await;
-        wanted.retain(|t| !more.contains_key(*t));
+        let ids: Vec<String> = most
+            .iter()
+            .flat_map(|(s, _)| earlier[*s].iter().skip(from).take(EARLIER_AT_ONCE))
+            .map(|id| lit(id))
+            .collect();
+        let filters: Vec<String> = ids
+            .chunks(500)
+            .map(|c| format!("`episode_id` IN ({})", c.join(", ")))
+            .collect();
+        let texts: HashSet<&String> = lacking.values().flatten().copied().collect();
+        let more = match search::Reuse::matching(index.clone(), &filters, &texts).await {
+            Ok(r) => r.vectors(texts).await,
+            Err(e) => {
+                eprintln!(
+                    "memstore: {}: earlier versions not read ({e:#}); embedding their texts",
+                    index.uri()
+                );
+                break;
+            }
+        };
+        lacking.retain(|_, t| {
+            let before = t.len();
+            t.retain(|t| !more.contains_key(*t));
+            (before - t.len()) * 4 >= before
+        });
         found.extend(more);
     }
     found
@@ -1307,6 +1310,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         .iter()
         .map(|(k, _)| (*k, progress.written(k)))
         .collect();
+    let mut earlier = None;
     // An episode makes a few passages: a chunk is a quarter as many episodes as facts.
     for chunk in search::chunks(
         fresh.iter().map(|(k, b)| (*k, b.as_slice())),
@@ -1365,7 +1369,8 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         }
         let mut known = reuse.vectors(out.iter().map(|r| &r.2.text)).await;
         if let Some(index) = before.first() {
-            known.extend(earlier_vectors(index, &files, &rows, &out, &known).await);
+            let earlier = earlier.get_or_insert_with(|| earlier_versions(&files, &held, &fresh));
+            known.extend(earlier_vectors(index, earlier, &out, &known).await);
         }
         let missing: Vec<String> = out
             .iter()
