@@ -6448,7 +6448,7 @@ fn stamp_ids(note: &str, key: &str) -> String {
             });
         }
         let id = (0..)
-            .map(|salt| curate::mint_id(key, item, salt))
+            .map(|nth| curate::mint_id(key, item, nth))
             .find(|id| !taken.contains(id))
             .expect("an id");
         taken.insert(id.clone());

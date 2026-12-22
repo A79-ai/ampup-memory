@@ -17,8 +17,9 @@ permissions:
   contents: read
 
 # On main a scan under way finishes, and of the merges that land meanwhile only the newest is scanned next.
+# A scan of a branch started by hand is that branch's own: a merge to main doesn't cancel it.
 concurrency:
-  group: codeql-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  group: codeql-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
