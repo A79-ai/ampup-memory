@@ -221,15 +221,13 @@ async fn keep_as(
         .and_then(chrono::DateTime::from_timestamp_micros)
         .map(|d| d.date_naive())
         .unwrap_or_else(|| chrono::Utc::now().date_naive());
-    // A search that may stop widening short of `k` (`Rank::widen_until`) is kept apart from one that never does,
-    // so a search that wants all `k` is never answered with a shorter list; one ranked by the graph
-    // (`Rank::graph`), from one that isn't, so switching the setting changes the next answer.
+    // A search ranked by the graph (`Rank::graph`) is kept apart from one that isn't, so switching the setting
+    // changes the next answer.
     let key = format!(
-        "{}\n{k}\n{valid_at:?}\n{filter:?}\n{day}\n{}\n{}\n{:?}\n{}\n{query}",
+        "{}\n{k}\n{valid_at:?}\n{filter:?}\n{day}\n{}\n{}\n{}\n{query}",
         crate::kept_answers::reader_key(who),
         rank.group,
         rank.diverse,
-        rank.widen_until.map(|(enough, _)| enough),
         rank.graph,
     );
     Ok(Some((at, key)))

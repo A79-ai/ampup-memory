@@ -62,7 +62,6 @@ export interface SearchResult {
   passages?: Json[]; // each with its `episode_id`, `kind`, `title`, `text`, `source` and `score`
   hits: Hit[]; // each with `kind: "fact"`, `source_kind` and `source: {episode_id, source, occurred_at}` too
   cursor: unknown; // the next page's cursor, or null
-  judged: boolean; // whether the decisions model ordered them
   groups?: string[]; // the kinds of row, in order of their best
   counts?: Record<string, number>; // how many rows of each kind
   partial?: Json[]; // what was left out, when the source text failed or took too long

@@ -379,10 +379,6 @@ pub enum OrgCmd {
         /// query names, merged by rank (default: the server's AMPUP_MEMORY_RANK_GRAPH, on)
         #[arg(long)]
         graph_ranking: Option<bool>,
-        /// Order fact search by the decisions model, a pull request or ticket the query names first; the graph
-        /// ranking's own order when the model can't answer in time (default: the server's AMPUP_MEMORY_RANK_JUDGED, on)
-        #[arg(long)]
-        judged_ranking: Option<bool>,
         /// Mark what the schema says has gone stale on read: values past their predicate's freshness_days, and
         /// plans whose date has passed while still pending (default: the server's AMPUP_MEMORY_FRESHNESS, off)
         #[arg(long)]
@@ -1371,7 +1367,6 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             advice_traces,
             classic_ranking,
             graph_ranking,
-            judged_ranking,
             freshness,
             conflicts,
             advice_curation,
@@ -1446,7 +1441,6 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 advice_traces: *advice_traces,
                 classic_ranking: *classic_ranking,
                 graph_ranking: *graph_ranking,
-                judged_ranking: *judged_ranking,
                 freshness: *freshness,
                 conflicts: *conflicts,
                 advice_curation: *advice_curation,

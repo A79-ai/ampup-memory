@@ -18231,9 +18231,9 @@ fn search_options(v: &Value) -> std::result::Result<SearchOptions, String> {
 /// found by its text's words or meaning), each with its `kind` and `title`; and the facts of the graph list (`hits`:
 /// those of, and one link from, what the query names, else what the first items are about, that no item's episode
 /// already says), each naming its first episode's source and the kind of source that is (`source_kind`: `slack`,
-/// `github`, `advice`, …). Items and facts are rated in one step, the items shown first; `groups` names what the
-/// query names, then the items' kinds in order of their best row, then `fact`, `counts` how many rows of each the
-/// answer has, and `judged` whether the decisions model ordered them. `kinds` narrows the rows to those kinds, and
+/// `github`, `advice`, …). The items are cut at the step in their hybrid scores (`universal::cut`) and shown first;
+/// `groups` names what the query names, then the items' kinds in order of their first row, then `fact`, and `counts`
+/// how many rows of each the answer has. `kinds` narrows the rows to those kinds, and
 /// leaves the graph list's facts out: no kind asks for facts, which are no longer searched by themselves. Source
 /// text past [`PASSAGE_WAIT`], or failed, leaves the answer without items, with `partial` naming what was left out.
 /// Only what the reader may read, as every search.
@@ -18318,7 +18318,6 @@ async fn search_with_source_text(
         false,
         &[],
         only.as_ref(),
-        false,
         (
             Box::new(move |a| Box::pin(source_text(a))),
             universal::wants_facts(&o.kinds),
@@ -18331,7 +18330,6 @@ async fn search_with_source_text(
         next,
         named,
         items,
-        judged,
         ..
     } = found;
     if !universal::wants_facts(&o.kinds) {
@@ -18361,12 +18359,12 @@ async fn search_with_source_text(
         }
     }
     let first = page.is_null() || page.as_u64() == Some(0);
-    // What the query names comes first, then the items' kinds in order of their best row, then the facts.
+    // What the query names comes first, then the items' kinds in order of their first row, then the facts.
     let mut groups: Vec<String> = vec![];
     for k in named
         .iter()
         .map(|i| i.kind.clone())
-        .chain(universal::groups(!hits.is_empty(), &items, judged))
+        .chain(universal::groups(!hits.is_empty(), &items))
     {
         if !groups.contains(&k) {
             groups.push(k);
@@ -18375,7 +18373,6 @@ async fn search_with_source_text(
     let mut v = json!({
         "hits": hits,
         "cursor": next,
-        "judged": judged,
     });
     if first {
         v["named"] = json!(
@@ -18480,7 +18477,6 @@ async fn unmentioned(
         group: 0,
         classic: false,
         graph: false,
-        widen_until: None,
     };
     // Each name at once, and its facts and source text at once: each is a search of its own, with an embedding of
     // its own, and one after another they cost a search what the search itself did.
@@ -18612,7 +18608,7 @@ fn page_start(page: &Value, fingerprint: &str) -> Result<(usize, Option<Vec<crat
 /// What a search found ([`facts`]): its facts as its JSON answer writes them, the cursor of its next page, the claims
 /// of absence it left out (each with its episodes), with `explain` the candidates that aren't hits; what the query
 /// names (`universal::by_name`) and the items of its hybrid list, its facts being its graph list's
-/// (`universal::rank_lists`).
+/// (`universal::lists`).
 struct Searched {
     hits: Vec<Value>,
     next: Option<String>,
@@ -18620,8 +18616,6 @@ struct Searched {
     missed: Vec<Value>,
     named: Vec<universal::Item>,
     items: Vec<universal::Item>,
-    /// Whether the decisions model ordered the rows: then their scores compare across kinds.
-    judged: bool,
 }
 
 /// The hybrid list's search ([`universal::source_text`]), started once [`facts`] knows what the query names: a pull
@@ -18633,8 +18627,8 @@ type SourceText<'a> = Box<
 >;
 
 /// The search every caller runs (`universal`): what the query names first; then the items of the hybrid list
-/// (`source_text`: its search, and whether the search asks for the graph list's facts too) and the facts of the
-/// graph list, rated in one step at the end. A page of facts (`page`), each written as a JSON hit; the named rows and
+/// (`source_text`: its search, and whether the search asks for the graph list's facts too), cut at the step in their
+/// scores at the end (`universal::cut`), and the facts of the graph list. A page of facts (`page`), each written as a JSON hit; the named rows and
 /// items on the first page.
 #[allow(clippy::too_many_arguments)]
 async fn facts(
@@ -18650,24 +18644,9 @@ async fn facts(
     explain: bool,
     tags: &[String],
     filter: Option<&search::Filter>,
-    judge: bool,
     source_text: (SourceText<'_>, bool),
     team: Option<&TeamNotes>,
 ) -> Result<Searched> {
-    let started = std::time::Instant::now();
-    // A scope whose search the decisions model orders (`Settings::judged_ranking`) is never judged the recall
-    // judge's way too, so its search isn't widened for that judge.
-    let by_model = fact_search::ranks_judged(reads, store).await;
-    // Judged (a first prompt's recall, [`crate::recall_judge`]): a wider pool, judged down to `k` before the hits
-    // are filled in, as one page. Only while the judging can still run: it never does without a decisions model,
-    // and skips a search that took too long, so past then search's own first `k` are all a wider pool would show.
-    let judged_until = (judge && !by_model)
-        .then(|| crate::recall_judge::runs_until(query, started))
-        .flatten();
-    let wide = match judged_until {
-        Some(_) => k.max(crate::recall_judge::POOL),
-        None => k,
-    };
     // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pins>`) that reads what its first page read.
     let fingerprint = {
         use sha2::Digest;
@@ -18709,17 +18688,12 @@ async fn facts(
     // Ranked as the scope's admins ask.
     let plan = fact_search::Plan {
         query,
-        depth: offset + wide + 1,
+        depth: offset + k + 1,
         valid_at,
         rank_at,
         tags,
         filter,
         grouped: true,
-        // Past the hits this page shows, a deeper pool's are only for the judge, which doesn't run past
-        // `judged_until`. An explanation reads every pool's misses, as before.
-        widen_until: judged_until
-            .filter(|_| !explain)
-            .map(|until| (offset + k + 1, until)),
     };
     // The hybrid list (its source text) is searched from here on, while what the query names is looked up and the
     // fact ranking is set up, where it needs neither: a query that can't name a pull request or ticket
@@ -18747,19 +18721,13 @@ async fn facts(
         Err(_) => ahead.await,
     };
     let first = offset == 0;
-    // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
-    let budget = match judge {
-        true => crate::jev_rank::Budget::HOOK,
-        false => crate::jev_rank::Budget::AGENT,
-    };
-    // The hybrid list, the graph list walked from what the query names or from the hybrid list's first rows, and every
-    // row of both rated once (`universal::rank_lists`). Every page finds both lists, so each page's facts are cut from
-    // the same list; the items are the first page's.
-    let (gathered, mut items, rated) = {
-        // A pull request or ticket the query names: source text searches by its title, and the model rates every row
-        // against it too (`universal::About`). A search begun above can't have named one.
+    // The hybrid list, cut at the step in its scores (`universal::cut`), and the graph list walked from what the query
+    // names or from the hybrid list's first rows. Every page finds both lists, so each page's facts are cut from the
+    // same list; the items are the first page's.
+    let (gathered, mut items) = {
+        // A pull request or ticket the query names: source text searches by its title (`universal::About`). A search
+        // begun above can't have named one.
         let about = universal::About::of(&named);
-        let rated_against = about.as_ref().map(|a| a.query(query));
         let hybrid: futures::future::BoxFuture<'_, Vec<universal::Item>> = match begun {
             Ok(mut hybrid) => Box::pin(async move {
                 (&mut hybrid).await;
@@ -18769,17 +18737,14 @@ async fn facts(
             }),
             Err(hybrid) => hybrid(about),
         };
-        let (mut found, mut items) =
+        let (found, mut items) =
             universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
         crate::phases::mark("hybrid and graph lists");
-        let searched = started.elapsed();
-        let query = rated_against.as_deref().unwrap_or(query);
-        let rated =
-            universal::rank_lists(&reads, query, &mut found, &mut items, budget, searched).await;
+        universal::cut(&reads, &found, &mut items);
         if !first {
             items.clear();
         }
-        (found, items, rated)
+        (found, items)
     };
     let fact_search::Found {
         hits: reads::Scoped {
@@ -18787,8 +18752,6 @@ async fn facts(
             from,
         },
         mut missed,
-        judged: ranked_by_model,
-        ..
     } = gathered;
     // In a session of the holdout arm, nothing that rests on the team's shared notes alone ([`TeamNotes`]).
     if let Some(t) = team {
@@ -18816,21 +18779,8 @@ async fn facts(
         .map(|f| f.fact_id.clone())
         .collect();
     missed.retain(|(_, m)| !shown_before.contains(&m.hit.fact.fact_id));
-    let found: Vec<_> = found.drain(..).skip(offset).take(wide).collect();
-    // A search the decisions model already ordered (`Settings::judged_ranking`) isn't judged again.
-    let judge = judge && !ranked_by_model;
-    let found = match judge {
-        // Each hit judged with the facts grouped with it; a moved hit keeps only those the model is sure of.
-        true => {
-            let lines = fact_search::Lines::WithGroup;
-            let (kept, _) = fact_search::judge(query, found, k, started.elapsed(), lines).await;
-            crate::phases::mark("recall judged");
-            kept
-        }
-        false => found,
-    };
-    // A search the model orders is ordered afresh each time: no next page until its order is kept (`Settings::judged_ranking`).
-    let next = match (more && !judge && !ranked_by_model, pin) {
+    let found: Vec<_> = found.drain(..).skip(offset).take(k).collect();
+    let next = match (more, pin) {
         (false, _) => None,
         (true, Some(p)) => Some(format!(
             "{}.{fingerprint}.{}",
@@ -18938,10 +18888,6 @@ async fn facts(
             v["conflict"] = c.to_json();
         }
         origin_json(&mut v, h.origin, h.fact.valid_from);
-        // How directly the decisions model said it answers the query, where it rated it (`universal::rank_lists`).
-        if let Some(j) = h.parts.judged {
-            v["judged"] = json!(j);
-        }
         // Only the best of what matched poorly (`weak_match`): the score ranks this answer's facts against each
         // other, so the nearest facts to a query nothing matches still score high.
         // A fact the graph ranking found by a link (`search::graph`) is there for the link, not for how it matched.
@@ -19066,7 +19012,6 @@ async fn facts(
         missed,
         named,
         items,
-        judged: rated,
     })
 }
 
@@ -19098,10 +19043,6 @@ fn why_json(h: &search::Hit, rank: usize, terms: usize) -> Value {
     if p.walk > 0.0 || p.graph_distance.is_some() {
         v["signals"]["walk"] =
             json!({"part": p.walk, "distance": p.graph_distance, "lift": p.lift});
-    }
-    // What the decisions model judged, where it ordered the search (`crate::jev_rank`).
-    if let Some(j) = p.judged {
-        v["signals"]["judged"] = json!({"relevant": j});
     }
     v
 }
@@ -19725,8 +19666,6 @@ async fn mcp(
                                 .map_or(cards::DEFAULT_CHARS, |n| n as usize)
                                 .clamp(cards::MIN_CHARS, cards::MAX_CHARS),
                             dated,
-                            judge: matches!(page, Value::Null)
-                                && args["judge"].as_bool() == Some(true),
                             team: notes,
                         };
                         let cards = cards::search(reads, &store, who, &ask).await;
@@ -19735,9 +19674,6 @@ async fn mcp(
                     } else {
                         // The first page's source text is searched while the facts are.
                         let first = matches!(page, Value::Null);
-                        // A first prompt's recall (`judge`, as the prompt hook asks it): a wider pool, judged and
-                        // cut to `k` ([`crate::recall_judge`]).
-                        let judge = first && args["judge"].as_bool() == Some(true);
                         // And what arrived in the window, from the episodes' rows: a dated search's first page says so.
                         let arrived = async {
                             match first && dated {
@@ -19790,7 +19726,6 @@ async fn mcp(
                                 explain,
                                 &tags,
                                 only.as_ref(),
-                                judge,
                                 (Box::new(move |a| Box::pin(source_text(a)) as _), true),
                                 notes,
                             ),
@@ -26203,7 +26138,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         return Err(ToolError("question is required".into()).into());
     }
     // ask_memory answers from the caller's own scope, by the search every caller runs (`universal`): what the
-    // question names, the items source text finds and the facts linked to them, rated in one step.
+    // question names, the items source text finds and the facts linked to them.
     let reads = Reads::alone(session.clone());
     let read = &reads;
     let source_text = move |about: Option<universal::About>| async move {
@@ -26229,7 +26164,6 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         false,
         &[],
         None,
-        false,
         (Box::new(move |a| Box::pin(source_text(a)) as _), true),
         None,
     )

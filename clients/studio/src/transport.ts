@@ -44,7 +44,7 @@ export function retryable(e: unknown): boolean {
  *             branches, the schema, advice usage).
  * - `search`  `{query, options, cursor?}`: one search for everything, answered as memstore's `/search` answers
  *             it (`{calls: [[query, 30, -1, null, cursor, options]]}`): `{named, hits, passages, groups, counts,
- *             judged, cursor}`. There is no search of the facts alone: `/search` answers this with options or
+ *             cursor}`. There is no search of the facts alone: `/search` answers this with options or
  *             without.
  * - `me`      `{}`: who the memory says the caller is (memstore's `GET /me`).
  * - `lessons` `{space?, person?, key?, since?, limit?}`: what the memory learned (memstore's `/lessons`).
