@@ -38,7 +38,8 @@
 //! the scope's branches, each with how many compiled skills the caller may read there (null while a branch's state
 //! is still being built); `{"op": "schema"}` reads
 //! the scope's schema on the branch read, with every version committed there; `{"op": "lessons", …}` what it
-//! learned, lesson by lesson, with each one's trail (`crate::lessons`, also `POST /lessons`).
+//! learned, lesson by lesson, with each one's trail (`crate::lessons`, also `POST /lessons`); `{"op": "live"}` who is
+//! working where right now, the memory's open agent sessions while its org's live feed is on (`crate::live`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -107,10 +108,11 @@ pub struct Reader<'a> {
 }
 
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
-/// `other`, never the caller's own text. `home`, `scopes`, `context` and `context_history` the server answers itself; the
-/// rest [`run`] does.
-const OPS: [&str; 33] = [
+/// `other`, never the caller's own text. `home`, `scopes`, `context`, `context_history` and `live` the server answers
+/// itself; the rest [`run`] does.
+const OPS: [&str; 34] = [
     "home",
+    "live",
     "context",
     "context_history",
     "scopes",
