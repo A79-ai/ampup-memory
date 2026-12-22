@@ -171,6 +171,7 @@ class Sandbox:
                                                   str(Path.home() / ".cache/memstore/models")),
             AMPUP_MEMORY_EXTRACT="openai", AMPUP_MEMORY_EXTRACT_URL=stub, AMPUP_MEMORY_EXTRACT_MODEL="stand-in",
             AMPUP_MEMORY_DECIDE="off", AMPUP_MEMORY_MODEL_CACHE="off", AMPUP_MEMORY_ADVICE_HOLDOUT="0",
+            AMPUP_MEMORY_ADVICE_CATALOG_CACHE=os.environ.get("AMPUP_MEMORY_ADVICE_CATALOG_CACHE", "off"),
             AMPUP_MEMORY_SESSION_SWEEP_SECS="3", AMPUP_MEMORY_SESSION_FLUSH_SECS="2",
             AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS="1", AMPUP_MEMORY_ADVICE_SECS="5",
             AMPUP_MEMORY_ADVICE_MIN_NEW="1",
