@@ -8,12 +8,14 @@ import { InfoTip } from "../memory/InfoTip";
 import { Markdown } from "../memory/markdown";
 import type { Selection } from "../memory/types";
 import {
+  CUT,
   HARNESS,
   mentions,
   noUsageNote,
   openingNote,
   openingOnly,
   readView,
+  repliesLost,
   shortTool,
   steps,
   turns,
@@ -31,6 +33,7 @@ import { isSearch, searchArgs, Why } from "../memory/why";
 import { COMPARE_MIN, count, type Arm, type ModelUse } from "./traceStats";
 import { cutAt, headline, withShortUrls } from "./urls";
 import { UrlText } from "./UrlText";
+import { WholeTranscript } from "./WholeTranscript";
 import { SidePanelBar } from "./listKit";
 import { optionsOf } from "../memory/hashOptions";
 import { briefOfSession, FixStrip } from "./sendToAgent";
@@ -191,7 +194,8 @@ export function StepView({
   s: Step;
   n: number;
   linked: boolean;
-  onLink: (n: number) => void;
+  /** Links to the step; without it, its number is only a number. */
+  onLink?: (n: number) => void;
   sel: Selection;
   /** When the session ran (µs), for a replayed memory read. */
   at: number;
@@ -204,16 +208,20 @@ export function StepView({
   return (
     <li
       className={`st-step st-step-${s.kind} ${linked ? "st-step-linked" : ""}`}
-      id={`st-step-${n}`}
+      id={onLink && `st-step-${n}`}
     >
-      <button
-        className="st-step-n st-fig"
-        title={`Link to step ${n}`}
-        aria-label={`Link to step ${n}`}
-        onClick={() => onLink(n)}
-      >
-        {n}
-      </button>
+      {onLink ? (
+        <button
+          className="st-step-n st-fig"
+          title={`Link to step ${n}`}
+          aria-label={`Link to step ${n}`}
+          onClick={() => onLink(n)}
+        >
+          {n}
+        </button>
+      ) : (
+        <span className="st-step-n st-fig">{n}</span>
+      )}
       <div className="st-step-body">
         <div className="st-step-head">
           <span className="st-step-role">
@@ -1246,6 +1254,8 @@ export function Trace({
   const [opened, setOpened] = useState<Set<number>>(new Set());
   // Turns opened or shut by hand, by their first step: the rest open as `opensAs` says.
   const [turnOpen, setTurnOpen] = useState<Map<number, boolean>>(new Map());
+  /** The session whose whole transcript is shown in place of its short record. */
+  const [wholeOf, setWholeOf] = useState<string | null>(null);
   const [details, setDetails] = useState(false);
   const detailsRef = useRef<HTMLElement>(null);
   const [toDetails, setToDetails] = useState(false);
@@ -1265,12 +1275,13 @@ export function Trace({
     });
 
   /** A turn's steps after its ask: each reply on its own, each run of other steps as one fold (keyed by its first). */
-  type Piece = { reply: number } | { asked: number } | { handed: number } | { run: number[] };
+  type Piece = { reply: number } | { cut: number } | { asked: number } | { handed: number } | { run: number[] };
   const pieces = (t: Turn): Piece[] => {
     const out: Piece[] = [];
     for (const i of t.steps) {
       const s = all[i]!;
       if (s.kind === "assistant" && !s.tool) out.push({ reply: i });
+      else if (s.label === CUT) out.push({ cut: i });
       else if (isAdviceCall(s)) out.push({ asked: i });
       else if (s.handed) out.push({ handed: i });
       else {
@@ -1556,7 +1567,7 @@ export function Trace({
           const who = ask ? (ask.label === "User" || !ask.label ? person : ask.label) : null;
           const replies = t.steps.filter((i) => all[i]!.kind === "assistant" && !all[i]!.tool).length;
           const errors = t.steps.filter((i) => all[i]!.kind === "error").length;
-          const rest = t.steps.length - replies;
+          const rest = t.steps.filter((i) => all[i]!.label !== CUT).length - replies;
           // A turn's one reply goes without saying, unless it is all there is.
           const meta = [
             rest > 0 && plural(rest, "step"),
@@ -1672,6 +1683,10 @@ export function Trace({
                         lessonOf={lessonOf}
                         raw={stepRow(p.asked)}
                       />
+                    ) : "cut" in p ? (
+                      <p key={p.cut} id={`st-step-${p.cut + 1}`} className="tr-muted tr-small">
+                        {all[p.cut]!.text}
+                      </p>
                     ) : "reply" in p ? (
                       <div key={p.reply} id={`st-step-${p.reply + 1}`}>
                         <div className="tr-who tr-who-claude">{all[p.reply]!.label || "Claude"}</div>
@@ -1716,9 +1731,13 @@ export function Trace({
     toolUse.set(t, (toolUse.get(t) ?? 0) + 1);
     if (s.kind === "error") toolFails.set(t, (toolFails.get(t) ?? 0) + 1);
   }
+  const keptCalls = [...toolUse.values()].reduce((n, v) => n + v, 0);
+  // A record that lost its replies to the client's cut (an ended session's: an open one may not have been answered).
+  const lost = !stillOpen && c.kind === "session" && segments.some((g) => !g.opening && repliesLost(all, g.from, g.to));
+  const whole = wholeOf === id;
   const topTools = [...toolUse].sort((x, y) => y[1] - x[1]);
   const failedSteps = all.filter((s) => s.kind === "error").length;
-  const toolCalls = spend?.toolCalls ?? (all.length ? [...toolUse.values()].reduce((n, v) => n + v, 0) : null);
+  const toolCalls = spend?.toolCalls ?? (all.length ? keptCalls : null);
   const toolErrors = spend?.toolErrors ?? failedSteps;
   const ms = end > start ? (end - start) / 1000 : null;
   const vs = (v: number | null, t: number | null | undefined) => (v != null && t ? v / t : null);
@@ -1731,7 +1750,7 @@ export function Trace({
       bad: toolErrors > 0 ? `${toolErrors} failed` : undefined,
       vs: vs(toolCalls, typical?.tools),
     });
-  if (topTools.length) work.push({ value: topTools.length.toLocaleString(), label: topTools.length === 1 ? "tool" : "different tools" });
+  if (topTools.length && !lost) work.push({ value: topTools.length.toLocaleString(), label: topTools.length === 1 ? "tool" : "different tools" });
   if (spend?.calls != null) work.push({ value: spend.calls.toLocaleString(), label: "model calls", vs: vs(spend.calls, typical?.calls) });
   if (ms != null) work.push({ value: span(end - start), label: stillOpen ? "so far" : "start to end", vs: vs(ms, typical?.ms) });
   if (many) work.push({ value: String(segments.length), label: "sessions in this conversation" });
@@ -1780,6 +1799,11 @@ export function Trace({
             </ol>
             {topTools.length > 6 && (
               <p className="tr-muted tr-small">and {plural(topTools.length - 6, "other tool")}</p>
+            )}
+            {toolCalls != null && keptCalls < toolCalls && (
+              <p className="tr-muted tr-small">
+                Of the {keptCalls.toLocaleString()} of {plural(toolCalls, "tool call")} this record kept.
+              </p>
             )}
           </div>
         )}
@@ -2132,27 +2156,43 @@ export function Trace({
         <div className="tr-card-head">
           <h2 id="tr-conv-h">
             Conversation
-            {asked > 0 && (
+            {asked > 0 && !whole && (
               <span className="tr-h-n">
                 <b> · </b>
                 {plural(asked, "turn")}
               </span>
             )}
           </h2>
-          {everyLo.length > 1 && (
-            <button
-              type="button"
-              className="tr-link"
-              onClick={() => setTurnOpen(new Map(everyLo.map((lo) => [lo, !allOpen])))}
-            >
-              {allOpen ? "Collapse all" : "Expand all"}
-            </button>
-          )}
+          <span className="tr-conv-acts">
+            {everyLo.length > 1 && !whole && (
+              <button
+                type="button"
+                className="tr-link"
+                onClick={() => setTurnOpen(new Map(everyLo.map((lo) => [lo, !allOpen])))}
+              >
+                {allOpen ? "Collapse all" : "Expand all"}
+              </button>
+            )}
+            {c.session?.thread && (
+              <button type="button" className="tr-link" onClick={() => setWholeOf(whole ? null : id)}>
+                {whole ? "Back to the short record" : "Read the full transcript"}
+              </button>
+            )}
+          </span>
         </div>
-        {convs.some((x) => x.transcript_cut) && (
+        {lost && !whole && (
+          <p className="tr-lost" role="note">
+            <b>The agent&rsquo;s replies were left out of this record.</b> The session was too long for it, so it kept
+            the messages{!toolCalls ? "" : keptCalls ? ` and ${keptCalls.toLocaleString()} of ${plural(toolCalls, "tool call")}` : ` and none of its ${plural(toolCalls, "tool call")}`}.
+            {c.session?.thread ? " The full transcript has them, if one was kept." : ""}
+          </p>
+        )}
+        {!whole && convs.some((x) => x.transcript_cut) && (
           <p className="tr-muted tr-small">Its beginning is cut: the last 200,000 characters.</p>
         )}
-        {many
+        {whole ? (
+          <WholeTranscript key={id} sel={sel} id={id} person={person} at={c.asked_at} />
+        ) : many
           ? segments.map((g, k) => (
               <div key={g.part.id} className="tr-part">
                 <div className="tr-part-head">
@@ -2178,7 +2218,7 @@ export function Trace({
                 {outcomeOf(0)}
               </>
             )}
-        {loadingParts && many && (
+        {loadingParts && many && !whole && (
           <p className="tr-muted tr-small">Reading the conversation's other parts…</p>
         )}
         {c.kind === "answer" && c.answer && <Reply text={c.answer} />}

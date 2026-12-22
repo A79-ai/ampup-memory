@@ -536,6 +536,20 @@ a.tr-repo:hover {
   text-align: right;
 }
 
+.tr-conv-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+/* What the record lost, over what it kept. */
+.tr-lost {
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  font-size: 13px;
+}
+
 /* The conversation, one row per turn. */
 .tr-turns {
   list-style: none;
