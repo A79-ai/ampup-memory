@@ -983,10 +983,22 @@ fn readable(text: &str) -> &str {
 /// An item's title: a pull request's or ticket's (its record's first line, less its `(pr …)` tail), a session's task,
 /// an advice note's situation, a skill's name, else its first line that says something.
 fn title_of(text: &str) -> String {
-    let t = crate::browse::title(readable(text));
+    let text = readable(text);
+    // A record's heading (`# <title> (pr OWNER/REPO#N, merged …)`, `# <title> (linear WORKSPACE, Done)`) loses its
+    // tail before the title is cut to length. Cut first, a long title kept part of the tail (`… (pr OWNER/REPO#N,
+    // merged 2026-1…`), and a search by the title ([`About`]) searched the tail's words too.
+    let heading = text
+        .lines()
+        .next()
+        .filter(|l| l.starts_with("# "))
+        .and_then(|l| l.trim_end().strip_suffix(')'))
+        .and_then(|l| l.rsplit_once(" ("))
+        .map(|(head, _)| head)
+        .filter(|head| !head.trim_start_matches('#').trim().is_empty());
+    let t = crate::browse::title(heading.unwrap_or(text));
     let t = t.strip_prefix("Advice:").map(str::trim).unwrap_or(&t);
     match t.rfind(" (") {
-        Some(i) if t.ends_with(')') && i > 0 => t[..i].trim().to_string(),
+        Some(i) if heading.is_none() && t.ends_with(')') && i > 0 => t[..i].trim().to_string(),
         _ => t.trim().to_string(),
     }
 }
