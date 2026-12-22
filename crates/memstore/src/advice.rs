@@ -6170,10 +6170,10 @@ async fn ungeneric_edits(
 }
 
 /// On how many days [`check_corrected`] must find too few people's rules saying what an item does before the curb
-/// may drop it. One answer isn't enough: it rests on the rules of the runs that learn read. On one org an item one
-/// learn found 2 people for was found fewer by the next (which read the runs again, as the first lost its writer
-/// lease before it saved the yes), and lost its note's line for good. Asked again for the same rules, the decisions
-/// model answers the same, so a later ask waits for a later day.
+/// may drop it. One answer isn't enough: on one org an item one learn found 2 people for (a learn that lost its
+/// writer lease before it saved the yes) was found fewer by the next, and lost its note's line for good. An answer
+/// near the bar moves with the runs and rules a learn reads, and now and then from one ask to the next; asked again
+/// for the same rules the decisions model mostly answers the same, so a later ask waits for a later day.
 const CORRECTED_ASKS: u8 = 3;
 
 /// What [`Map::checked`] made of one answer of [`check_corrected`]'s.
