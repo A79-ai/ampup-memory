@@ -1916,20 +1916,13 @@ pub async fn serve_with(
     // for the server.
     if let Some(cx) = crate::extract::Extractor::compile_from_env()? {
         let st = state.clone();
-        let every = std::env::var("AMPUP_MEMORY_COMPILE_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map_or(Duration::from_secs(60), Duration::from_secs);
+        let every = Duration::from_secs(60);
         eprintln!(
             "compiling skill libraries and AIP graphs with {}{}{}, where a scope has compile sources",
             cx.model(),
-            std::env::var("AMPUP_MEMORY_AIP_MODEL")
-                .ok()
-                .filter(|m| !m.trim().is_empty())
-                .map_or(String::new(), |m| format!(
-                    " (AIP graphs with {})",
-                    m.trim()
-                )),
+            crate::settings::AIP_MODEL
+                .given()
+                .map_or(String::new(), |m| format!(" (AIP graphs with {m})")),
             if cx.batched() {
                 " through OpenRouter's Batch API"
             } else {
@@ -2029,7 +2022,7 @@ pub async fn serve_with(
     // once enough rewarded runs are new. It reads every recorder's traces, so only where an org's or a team's
     // admins turned it on (`set_settings {advice}`), and in the own scope of a server that identifies no one,
     // whose operator owns every trace there: its one caller's, and those of each person a request named in
-    // `x-memstore-as` (operator trust), every one of which it learns from. Unless `AMPUP_MEMORY_ADVICE_LEARN=off`.
+    // `x-memstore-as` (operator trust), every one of which it learns from. Unless `AMPUP_MEMORY_ADVICE_SECS=0`.
     if crate::advice_loop::enabled()
         && let Some(cx) = crate::extract::Extractor::advice_from_env()?
     {
@@ -2121,7 +2114,7 @@ pub async fn serve_with(
         let st = state.clone();
         let lst = state.clone();
         lst.background("advice_requests", async move {
-            let every = crate::advice_requests::every();
+            let every = crate::advice_requests::EVERY;
             let mut walk = ScopeWalk::default();
             let mut scopes: Vec<Scope> = vec![];
             // From the ledger's start: a request queued while no server held the lease is applied by the next one.
@@ -11631,7 +11624,7 @@ async fn handle(
         let max_chars = args["max_chars"].as_u64().map(|n| n.max(500) as usize);
         // `format` (notes or checklist) chooses how this answer is written; the server's setting otherwise.
         let format = match args["format"].as_str() {
-            None => crate::advice::Format::from_env(),
+            None => crate::advice::Format::default(),
             Some(f) => match crate::advice::Format::parse(f) {
                 Some(f) => f,
                 None => {
@@ -21049,7 +21042,7 @@ async fn doctor_report(
             "ratified": ratified,
             "proven": proof(true),
             "not_proven": proof(false),
-            "proof_sessions": crate::sessions::proof_sessions(),
+            "proof_sessions": crate::sessions::PROOF_SESSIONS,
             "evidence_bar": bar,
             "holdout": crate::sessions::holdout_share(),
         },
@@ -21109,7 +21102,7 @@ async fn advice_as(
     };
     let max_chars = req["max_chars"].as_u64().map(|n| n.max(500) as usize);
     let format = match req["format"].as_str() {
-        None => crate::advice::Format::from_env(),
+        None => crate::advice::Format::default(),
         Some(f) => crate::advice::Format::parse(f)
             .ok_or_else(|| Invalid("format is notes or checklist".into()))?,
     };
@@ -21753,7 +21746,7 @@ async fn open_session(
                 (&id, None),
                 context,
                 (args["conversation"].as_str(), None),
-                (crate::advice::Format::from_env(), max_chars, procedures),
+                (crate::advice::Format::default(), max_chars, procedures),
                 (false, args["keep"].as_bool() != Some(false), false),
                 also,
                 &state.live,
@@ -21805,7 +21798,7 @@ async fn open_session(
             (session.scope().namespace(), l.answer_id.clone()),
         );
         let job = async move {
-            let asked = (crate::advice::Format::from_env(), None, procedures);
+            let asked = (crate::advice::Format::default(), None, procedures);
             let routed = Box::pin(advice(
                 &session,
                 &store,
@@ -21843,7 +21836,7 @@ async fn open_session(
             store,
             who,
             context,
-            (crate::advice::Format::from_env(), max_chars, procedures),
+            (crate::advice::Format::default(), max_chars, procedures),
             true,
             &also,
             Some(crate::advice_route::Asked::opening()),
@@ -21967,7 +21960,7 @@ const REQUEST_TRIES: u32 = 6;
 /// scope's learn claim its caller holds, oldest first; whether every one was dealt with (applied, or given up on and
 /// said so). One refused (the model refused it, or it can't be applied: a note that isn't there) is given up on at
 /// once. One that failed otherwise (the model or the store down) stays queued, it and those after it, and is tried
-/// again in a later round, after [`crate::advice_requests::every`] and twice as long each time, [`REQUEST_TRIES`]
+/// again in a later round, after [`crate::advice_requests::EVERY`] and twice as long each time, [`REQUEST_TRIES`]
 /// times in all (counted in this process: a new lease holder starts again); then it is given up on. A request given
 /// up on is said in the scope's status, where `advice_status` shows its id and why ([`crate::advice_loop::
 /// request_failed`]). Ones it stopped writing during are left for the next holder of the lease.
@@ -22089,7 +22082,7 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
             ),
             // It may pass: tried again later, it and those after it waiting.
             Err(e) if e.downcast_ref::<Refused>().is_none() && tries + 1 < REQUEST_TRIES => {
-                let wait = crate::advice_requests::every() * 2u32.pow(tries);
+                let wait = crate::advice_requests::EVERY * 2u32.pow(tries);
                 RETRYING
                     .lock()
                     .unwrap()
@@ -22250,7 +22243,7 @@ async fn session_advice(
                             &text,
                             None,
                             Some(&said),
-                            crate::sessions::useful_min(),
+                            crate::sessions::USEFUL_MIN,
                         )
                         .await?
                         {
@@ -22290,10 +22283,10 @@ async fn session_advice(
         }
         return Ok(std::sync::Arc::new(served?));
     }
-    // An agent's own call waits on routing for at most `routing::ask_wait`, all told. What the session's last step
+    // An agent's own call waits on routing for at most `routing::ASK_WAIT`, all told. What the session's last step
     // routed after its caller went on is handed on first, whatever this question; one that served nothing gives way
     // to this question, routed in what is left of the wait.
-    let until = std::time::Instant::now() + routing::ask_wait();
+    let until = std::time::Instant::now() + routing::ASK_WAIT;
     let key = (session.scope().namespace(), l.answer_id.clone());
     if let Some(taken) = measure!("previous_route", routing::take(&key, until).await) {
         let taken = taken?;
@@ -22561,12 +22554,12 @@ async fn get_advice_tool(
     hook: bool,
 ) -> Result<String> {
     // A hook's call answers within its wait, whatever its step still waits on (a model, a read): see `advise_tool`.
-    // Not the event before a final answer, whose router has its own longer wait (`sessions::final_route_wait`).
+    // Not the event before a final answer, whose router has its own longer wait (`sessions::FINAL_ROUTE_WAIT`).
     // Nor a stop that sends a part of its conversation: it answers once the part is held, saying how far the
     // conversation is committed (`kept_to`), so the hook sends the next from there; answered before, the hook would
     // send all of it again.
     let until = (hook && !before_final_answer(args) && crate::sessions::Part::of(args).is_none())
-        .then(|| Instant::now() + hook_advice_wait());
+        .then(|| Instant::now() + HOOK_ADVICE_WAIT);
     crate::advice_lookups::traced(
         lookup_moment(args),
         Box::pin(advise_tool(
@@ -22576,17 +22569,10 @@ async fn get_advice_tool(
     .await
 }
 
-/// How long a hook's `get_advice` takes at most, from when its tool starts (after sign-in and the read's pin):
-/// `AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS` (default 2,000). What its step finds later is handed on with the session's next
+/// How long a hook's `get_advice` takes at most, from when its tool starts (after sign-in and the read's pin).
+/// What its step finds later is handed on with the session's next
 /// hook call that has nothing to say (`sessions::hand_late`).
-fn hook_advice_wait() -> Duration {
-    Duration::from_millis(
-        std::env::var("AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(2_000),
-    )
-}
+const HOOK_ADVICE_WAIT: Duration = Duration::from_secs(2);
 
 /// `text`, a hook's answer in session `id`, or where it says nothing, the session's advice found after an earlier
 /// call went on (`sessions::take_late`): as an event's inform, or as a step's advice.
@@ -23510,7 +23496,7 @@ async fn get_advice_step(
                     (conversation, args["conversation_so_far"].as_str()),
                     // A hook fits the advice to its context's cap (not offered to agents).
                     (
-                        crate::advice::Format::from_env(),
+                        crate::advice::Format::default(),
                         args["max_chars"].as_u64().map(|n| n.max(500) as usize),
                         procedures.unwrap_or_default(),
                     ),
@@ -23585,7 +23571,7 @@ async fn get_advice_step(
             .map_err(runs_error)
     } else {
         let asked = (
-            crate::advice::Format::from_env(),
+            crate::advice::Format::default(),
             None,
             procedures.unwrap_or_default(),
         );

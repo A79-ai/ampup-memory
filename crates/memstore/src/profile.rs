@@ -155,20 +155,9 @@ pub async fn on(store: &Store, scope: &Scope) -> bool {
 }
 
 /// The model profiles are folded with: the one the server keeps what users say with (`AMPUP_MEMORY_ADVICE_ROUTE`, else
-/// extraction's backend, a small model), or `AMPUP_MEMORY_PROFILE_MODEL` on that backend.
+/// extraction's backend, a small model).
 pub fn model() -> Result<Option<Extractor>> {
-    let Some(m) = Extractor::route_from_env()? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        match std::env::var("AMPUP_MEMORY_PROFILE_MODEL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-        {
-            Some(name) => m.with_model(name.trim()),
-            None => m,
-        },
-    ))
+    Extractor::route_from_env()
 }
 
 /// `author`'s profile source.

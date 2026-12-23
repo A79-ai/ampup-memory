@@ -95,7 +95,7 @@ fn max_per_day() -> usize {
 /// The server's share of new sessions in the holdout arm: `AMPUP_MEMORY_ADVICE_HOLDOUT`, 0 to 1, default 0. A
 /// scope's own `advice_holdout` setting wins over it ([`advice_holdout_in`]).
 pub fn holdout_share() -> f64 {
-    share("AMPUP_MEMORY_ADVICE_HOLDOUT", 0.0)
+    crate::settings::ADVICE_HOLDOUT.get()
 }
 
 /// The share of `scope`'s new sessions in the holdout arm: its team's or org's `advice_holdout` setting
@@ -105,17 +105,11 @@ pub fn advice_holdout_in(dir: &Directory, scope: &Scope) -> f64 {
         .map_or_else(holdout_share, |h| h.clamp(0.0, 1.0))
 }
 
-/// The server's share of new sessions in the handover's holdout arm: `AMPUP_MEMORY_HANDOVER_HOLDOUT`, 0 to 1,
-/// default 0. A scope's own `handover_holdout` setting wins over it ([`handover_holdout_in`]).
-pub fn handover_holdout_share() -> f64 {
-    share("AMPUP_MEMORY_HANDOVER_HOLDOUT", 0.0)
-}
-
 /// The share of `scope`'s new sessions handed none of their person's recent sessions ([`hand_over`]): its team's or
-/// org's `handover_holdout` setting (`Directory::handover_holdout`), else the server's ([`handover_holdout_share`]).
+/// org's `handover_holdout` setting (`Directory::handover_holdout`), else none.
 pub fn handover_holdout_in(dir: &Directory, scope: &Scope) -> f64 {
     dir.handover_holdout(scope)
-        .map_or_else(handover_holdout_share, |h| h.clamp(0.0, 1.0))
+        .map_or(0.0, |h| h.clamp(0.0, 1.0))
 }
 
 /// The arm a session is handed nothing memory holds in ([`holdout_share`], [`ARM_VERSION`]), and the handover arm a
@@ -220,41 +214,27 @@ pub async fn held_out(
         .map(|l| l.session.is_some_and(|s| s.arm == HOLDOUT))
 }
 
-fn share(var: &str, default: f64) -> f64 {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .map_or(default, |s| s.clamp(0.0, 1.0))
-}
-
 /// The people a note must have helped before `scope` reports it ratified ([`Tally::ratified`]; a team note must also
 /// be backed by outcomes or people: [`crate::advice::team_ratified`]): its team's or org's `advice_evidence` setting
 /// (`Directory::advice_evidence`), else the server's `AMPUP_MEMORY_ADVICE_EVIDENCE`, default 3 (0: every note's
 /// evidence is enough). Reported only: every note is served whatever its tally.
 pub fn min_evidence(dir: Option<&Directory>, scope: &Scope) -> usize {
     dir.and_then(|d| d.advice_evidence(scope))
-        .unwrap_or_else(|| {
-            std::env::var("AMPUP_MEMORY_ADVICE_EVIDENCE")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(3)
-        })
+        .unwrap_or_else(|| crate::settings::ADVICE_EVIDENCE.get())
 }
 
 /// The people whose runs a team note, and each of its items, is learned from in `scope`
-/// ([`crate::advice`]): its team's or org's `advice_learn_people` setting, else the server's
-/// `AMPUP_MEMORY_ADVICE_LEARN_PEOPLE`, default 2, never below 2. Apart from [`min_evidence`]: an org that serves every
+/// ([`crate::advice`]): its team's or org's `advice_learn_people` setting, else
+/// [`LEARN_PEOPLE`], and never below it. Apart from [`min_evidence`]: an org that serves every
 /// note (0 there) still learns no team note from one person's traces.
 pub fn min_learn_people(dir: Option<&Directory>, scope: &Scope) -> usize {
     dir.and_then(|d| d.advice_learn_people(scope))
-        .unwrap_or_else(|| {
-            std::env::var("AMPUP_MEMORY_ADVICE_LEARN_PEOPLE")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(2)
-        })
-        .max(2)
+        .unwrap_or(LEARN_PEOPLE)
+        .max(LEARN_PEOPLE)
 }
+
+/// The fewest people a team note is ever learned from, and where no org or team says.
+const LEARN_PEOPLE: usize = 2;
 
 /// [`min_learn_people`] in `scope`, as the directory has it now.
 pub async fn learn_people_bar(store: &Store, scope: &Scope) -> Result<usize> {
@@ -5004,7 +4984,7 @@ pub fn owe_notes(scope: &Scope, who: &Principal, id: &str) {
     asked_in(scope, who, id, |a| a.notes_owed = true);
 }
 
-/// Advice a hook's call in a session found after the hook stopped waiting for it ([`event_route_wait`], the hook's
+/// Advice a hook's call in a session found after the hook stopped waiting for it ([`EVENT_ROUTE_WAIT`], the hook's
 /// whole wait in the server): the session's next hook call that has nothing to say hands it on instead.
 #[derive(Clone, Debug)]
 pub struct Late {
@@ -5289,21 +5269,16 @@ pub enum Useful {
     WhenMismatch,
 }
 
-/// `AMPUP_MEMORY_ADVICE_USEFUL_MIN`: how useful the decisions model must find a note routed afresh at a hook's step
-/// for it to be served there ([`useful`], default 0.5). It was 0.4: on one production org from 11-04 to 11-19, 14 of
+/// How useful the decisions model must find a note routed afresh at a hook's step for it to be served there
+/// ([`useful`]). It was 0.4: on one production org from 11-04 to 11-19, 14 of
 /// the 25 hand-ons a judge read with the message they were handed at were for another task (a request to resolve
 /// review comments handed a note on investigating incidents), 8 of them scored 0.40 to 0.49, and every one judged
 /// to fit scored 0.5 or more.
-pub fn useful_min() -> f64 {
-    std::env::var("AMPUP_MEMORY_ADVICE_USEFUL_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0.5)
-}
+pub const USEFUL_MIN: f64 = 0.5;
 
 /// How useful the decisions model must find the lines of a note the session was served for a hook's step to hand
-/// them on ([`useful`]): `AMPUP_MEMORY_ADVICE_HAND_ON_MIN` (0.6) at a step a new message from the user came with,
-/// `AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN` (0.7) at one where the agent only moves on to its next step.
+/// them on ([`useful`]): 0.6 at a step a new message from the user came with, 0.7 at one where
+/// the agent only moves on to its next step.
 ///
 /// At 0.5 a step handed far more than it should. Replaying 332 real hook steps with their live state rebuilt (task,
 /// conversation end, `asked`, the note's `When` and the lines picked), the small decisions model handed lines on at
@@ -5318,21 +5293,14 @@ pub fn useful_min() -> f64 {
 /// sessions, and on 38 steps set aside while the bars were chosen, 16 hand-ons to 4 and kappa 0.02 to 0.28. A
 /// question reworded to ask about the very next step, or about what the agent would otherwise miss, did no
 /// better than these bars at any setting tried. A note routed afresh at a step was not in the replay and keeps
-/// [`useful_min`].
+/// [`USEFUL_MIN`].
 pub fn hand_on_min(asked: &crate::advice_route::Asked) -> f64 {
-    let (var, default) = match asked.no_user_message {
-        true => ("AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN", 0.7),
-        false => ("AMPUP_MEMORY_ADVICE_HAND_ON_MIN", 0.6),
-    };
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
+    if asked.no_user_message { 0.7 } else { 0.6 }
 }
 
 /// Whether `advice`, found for the agent's `task` and the end of its `conversation`, is relevant to what it is
 /// doing now and would help it next: a decisions model answers, and advice it scores below `min` is dropped
-/// ([`useful_min`] for a note routed afresh at a step, [`hand_on_min`] for the lines of one already served). With no decisions model, or none that answers, nothing is served: advice no one checked stays out of
+/// ([`USEFUL_MIN`] for a note routed afresh at a step, [`hand_on_min`] for the lines of one already served). With no decisions model, or none that answers, nothing is served: advice no one checked stays out of
 /// the way.
 ///
 /// With the `When` of the note the advice comes from, the same call also asks whether the agent's step is in that
@@ -5412,9 +5380,9 @@ pub async fn useful(
         );
         crate::advice_lookups::when_fitted(pw, ph);
         let (when_min, withhold_min, arrival_min) = (
-            crate::advice_route::when_min(),
-            crate::advice_route::withhold_min(),
-            crate::advice_route::arrival_min(),
+            crate::advice_route::WHEN_MIN,
+            crate::advice_route::WITHHOLD_MIN,
+            crate::advice_route::ARRIVAL_MIN,
         );
         eprintln!(
             "advice useful: {p:.2} (bar {min}), its When {pw:.2} (bar {when_min}){}{}",
@@ -5760,16 +5728,9 @@ pub struct Fired {
     pub kept_to: Option<u64>,
 }
 
-/// Whether a `block` op is served as one: `AMPUP_MEMORY_ADVICE_BLOCK=on`. Off (the default), a block is served
-/// as an inform: a wrong block costs the agent the call, and the judge that would catch it isn't validated
-/// yet.
-pub fn block_enabled() -> bool {
-    std::env::var("AMPUP_MEMORY_ADVICE_BLOCK").is_ok_and(|v| v.trim() == "on")
-}
-
 /// Whether `tool` hands in the agent's final answer (`claude -p --json-schema`'s StructuredOutput): the run
-/// ends with it, so an inform there is never read. What fires before one is served as a block, once a session,
-/// [`block_enabled`] or not: a wrong one costs a turn, and the second try goes ahead.
+/// ends with it, so an inform there is never read. What fires before one is served as a block, once a session:
+/// a wrong one costs a turn, and the second try goes ahead.
 pub fn final_answer(tool: &str) -> bool {
     tool == "StructuredOutput"
 }
@@ -5809,8 +5770,9 @@ pub fn stopped(l: &Logged) -> Result<Fired> {
 /// An event's advice step of open session `l`: the note last served in the session (none served, nothing to
 /// say) has its Triggers matched against the event; one matching, the router `cx` reads the note's Triggers
 /// and Pitfalls with the event and answers an op, recorded on the session as a fire. A block is served as an
-/// inform unless [`block_enabled`], and before a [`final_answer`] any op is a block, once. Never routes a new situation: an event serves nothing the session wasn't
-/// already served. The router is waited for [`event_route_wait`] at most ([`final_route_wait`] before a final
+/// inform (a wrong block costs the agent the call, and the judge that would catch it isn't validated yet), and before
+/// a [`final_answer`] any op is a block, once. Never routes a new situation: an event serves nothing the session wasn't
+/// already served. The router is waited for [`EVENT_ROUTE_WAIT`] at most ([`FINAL_ROUTE_WAIT`] before a final
 /// answer): an op it gives later is recorded all the same, and handed on, as an inform, by the session's next event
 /// that has nothing to say.
 pub async fn fire(
@@ -5907,12 +5869,12 @@ async fn fire_now(
         event.kind
     );
     // The router's answer, recorded on the session, on a task of its own: the hook waits for it only so long
-    // ([`event_route_wait`]), and one given later is recorded all the same and handed on with the session's next
+    // ([`EVENT_ROUTE_WAIT`]), and one given later is recorded all the same and handed on with the session's next
     // event that has nothing to say ([`hand_late`]).
     let final_one = tool.is_some_and(final_answer) && event.kind == "pre_tool";
     let wait = match final_one {
-        true => final_route_wait(),
-        false => event_route_wait(),
+        true => FINAL_ROUTE_WAIT,
+        false => EVENT_ROUTE_WAIT,
     };
     let routing = Routing {
         store: store.clone(),
@@ -5980,27 +5942,13 @@ async fn fire_now(
     }
 }
 
-/// How long an event's advice step waits for the router: `AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS` (default 800). The hook
-/// that sent the event waits on the step; the router took 5 to 8 s on a busy deployment.
-pub fn event_route_wait() -> Duration {
-    wait_ms("AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS", 800)
-}
+/// How long an event's advice step waits for the router. The hook that sent the event waits on the step; the router
+/// took 5 to 8 s on a busy deployment.
+pub const EVENT_ROUTE_WAIT: Duration = Duration::from_millis(800);
 
-/// How long the event before a [`final_answer`] waits for the router: `AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS` (default
-/// 6,000), inside the 7 s its hook gives it. No event comes after a final answer to hand a later op on with, and
-/// what fires there is the session's one block.
-pub fn final_route_wait() -> Duration {
-    wait_ms("AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS", 6_000)
-}
-
-fn wait_ms(var: &str, default: u64) -> Duration {
-    Duration::from_millis(
-        std::env::var(var)
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(default),
-    )
-}
+/// How long the event before a [`final_answer`] waits for the router, inside the 7 s its hook gives it. No event comes
+/// after a final answer to hand a later op on with, and what fires there is the session's one block.
+pub const FINAL_ROUTE_WAIT: Duration = Duration::from_secs(6);
 
 /// An event's call to the router ([`fire`]), with what it needs to read the answer and record it on its own.
 struct Routing {
@@ -6055,14 +6003,7 @@ impl Routing {
             text = then;
         }
         let op = match v["op"].as_str() {
-            Some("block") if !text.is_empty() => {
-                if block_enabled() {
-                    Op::Block
-                } else {
-                    Op::Inform
-                }
-            }
-            Some("inform") if !text.is_empty() => Op::Inform,
+            Some("block" | "inform") if !text.is_empty() => Op::Inform,
             _ => Op::None,
         };
         let op = match tool {
@@ -8477,8 +8418,8 @@ pub async fn sweep(
     let (mut tried, mut rejudged, mut regraded, mut synced, mut counted) = (0, 0, 0, 0, 0);
     let before = now_micros() - idle.as_micros() as i64;
     let settled = now_micros() - judge_wait().as_micros() as i64;
-    // What the served-fact checks do here (`crate::served_checks::Mode`): read once a sweep.
-    let fact_checks = crate::served_checks::Mode::of(store, scope).await;
+    // Whether served facts are checked here: read once a sweep.
+    let fact_checks = crate::served_checks::on(store, scope).await;
     let sessions: Vec<Arc<Logged>> =
         list_where(store, scope, |l| l.kind.as_deref() == Some(KIND)).await?;
     // The copies their harness ended ([`open_named`]): the session each was opened for joins it at this sweep, not
@@ -8618,7 +8559,7 @@ pub async fn sweep(
         // The facts served in it, checked against how it went once it settled (`crate::served_checks`): a person's
         // session, not a program's or an eval's, and only where advice learns: a team that turned learning off sends
         // no transcript to a model. Once checked, what it served is no longer held, so a later sweep asks nothing.
-        let checkable = fact_checks != crate::served_checks::Mode::Off
+        let checkable = fact_checks
             && learning
             && s.ended_at.is_some()
             && !automated(&l)
@@ -8848,10 +8789,10 @@ impl Tally {
     }
 
     /// The note's value by the outcomes people gave ([`checked_outcome`]): the success rate of the sessions it was
-    /// served in less that of the sessions it was withheld from, once each side has [`proof_sessions`] of them.
+    /// served in less that of the sessions it was withheld from, once each side has [`PROOF_SESSIONS`] of them.
     /// None until then.
     pub fn checked_value(&self) -> Option<f64> {
-        let n = proof_sessions();
+        let n = PROOF_SESSIONS;
         let (served, withheld) = (
             self.checked_served_succeeded + self.checked_served_failed,
             self.checked_withheld_succeeded + self.checked_withheld_failed,
@@ -9028,14 +8969,8 @@ pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
 }
 
 /// Sessions each side of a note's holdout comparison needs, by outcomes people gave, before it can prove the note
-/// ([`Tally::proven`]): `AMPUP_MEMORY_ADVICE_PROOF_SESSIONS`, default 5, at least 1.
-pub fn proof_sessions() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_PROOF_SESSIONS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(5)
-        .max(1)
-}
+/// ([`Tally::proven`]).
+pub const PROOF_SESSIONS: usize = 5;
 
 /// How session `l` turned out by what a person did, not by the judge's reading of it: the person's rating of it,
 /// else their next moves ([`graded_tasks`], [`by_requests`]): failed when they corrected more requests than they

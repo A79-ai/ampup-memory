@@ -1,6 +1,6 @@
 //! Advice curation: what keeps learned notes ([`crate::advice`]) from rotting as runs come in, where a scope turns it
-//! on (`set_settings {settings: {advice_curation: true}}`, a team's over its org's, else the server's
-//! `AMPUP_MEMORY_ADVICE_CURATION`; on by default, for the team's advice and each person's own alike, unless one of
+//! on (`set_settings {settings: {advice_curation: true}}`, a team's over its org's; on by default, for the
+//! team's advice and each person's own alike, unless one of
 //! them turns it off). It runs inside each learn, so on the advice timer's 10-minute round:
 //!
 //! 1. **Retired by reward, not by a model's opinion.** A note stops being served (withheld: its documents stay, and
@@ -15,7 +15,7 @@
 //!    found of each item (helped, or redundant: the agent would have done it anyway). Apart from the editor, every
 //!    learn drops the items the judge kept finding redundant, with no model call, and cuts an edited note to its
 //!    budget (`crate::advice`'s `curb`): the shrink guard measures an edit from the note without them. A note nobody
-//!    was served or routed to in the last `AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS` (14) isn't updated until somebody is
+//!    was served or routed to in the last 14 days isn't updated until somebody is
 //!    (`learn_advice {force: true}` updates it anyway): most of what learning spends is this editor's read.
 //! 3. **Near-duplicate situations merged.** Situations the learning model finds are the same task ([`MERGE_PROMPT`])
 //!    are merged into one, every run of each moving with it; the merged one's name stays as an alias, so a task
@@ -28,8 +28,8 @@
 //!
 //! **Which rewards count toward retiring.** Only the ones somebody gave: a recorder's `reward_run` (a benchmark's
 //! verifier, a CI job, a reviewer), a reward its agent gave at `end_session`, and a person's rating of an answer. A
-//! reward the judge gave (its reason starting `judged: `, `crate::qa_log::JUDGED`) doesn't, unless
-//! `AMPUP_MEMORY_ADVICE_RETIRE_JUDGED=on`: it is a model's opinion that nothing has checked against outcomes known
+//! reward the judge gave (its reason starting `judged: `, `crate::qa_log::JUDGED`) doesn't: it is
+//! a model's opinion that nothing has checked against outcomes known
 //! otherwise, and a session's judge is shown the notes served in it, so its verdict on a served session isn't
 //! independent of the serving it would be judging.
 
@@ -57,65 +57,21 @@ const SECTIONS: [&str; 8] = [
     "Evidence",
 ];
 
-fn env_on(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
-}
-
-/// Whether the environment leaves curation on where no setting says: on unless `AMPUP_MEMORY_ADVICE_CURATION` is
-/// `off` (or `0`, `false`, `no`).
-pub fn from_env() -> bool {
-    !env_off("AMPUP_MEMORY_ADVICE_CURATION")
-}
-
-fn env_off(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
-}
-
-/// Whether advice in `scope` is curated: its team's `advice_curation` setting, else its org's, else
-/// [`from_env`]. On unless one of them turns it off.
+/// Whether advice in `scope` is curated: its team's `advice_curation` setting, else its org's. On
+/// unless one of them turns it off.
 pub async fn on(store: &crate::Store, scope: &crate::Scope) -> bool {
     match store.directory().await {
-        Ok(d) => d.dir.curates_advice(scope, from_env()),
-        Err(_) => from_env(),
+        Ok(d) => d.dir.curates_advice(scope),
+        Err(_) => true,
     }
 }
 
-/// Whether judged rewards count toward retiring a note: `AMPUP_MEMORY_ADVICE_RETIRE_JUDGED=on` (off by default; the
-/// module's doc says why).
-pub fn counts_judged() -> bool {
-    env_on("AMPUP_MEMORY_ADVICE_RETIRE_JUDGED")
-}
-
-/// The runs each side needs, with a reward that counts, before a note may be withheld:
-/// `AMPUP_MEMORY_ADVICE_RETIRE_MIN`, default 8.
-pub fn retire_min() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_RETIRE_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(8usize)
-        .max(2)
-}
+/// The runs each side needs, with a reward that counts, before a note may be withheld.
+pub const RETIRE_MIN: usize = 8;
 
 /// How much lower (in mean reward, -1 to 1) a note's served runs must score than its situation's other runs before
-/// it is withheld: `AMPUP_MEMORY_ADVICE_RETIRE_MARGIN`, default 0.2 (10 points of success rate with rewards of ±1).
-pub fn retire_margin() -> f64 {
-    std::env::var("AMPUP_MEMORY_ADVICE_RETIRE_MARGIN")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|m| m.is_finite())
-        .unwrap_or(0.2)
-        .clamp(0.0, 2.0)
-}
+/// it is withheld: 10 points of success rate with rewards of ±1.
+pub const RETIRE_MARGIN: f64 = 0.2;
 
 /// Which side of a note's comparison a run is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,19 +154,18 @@ pub fn utility(samples: impl IntoIterator<Item = (f64, Side)>) -> Utility {
 }
 
 /// Whether a note with utility `u` is withheld now; `was` whether it was withheld before. It is withheld once each
-/// side has [`retire_min`] runs and its served runs scored at least [`retire_margin`] lower, at a one-sided z of
+/// side has [`RETIRE_MIN`] runs and its served runs scored at least [`RETIRE_MARGIN`] lower, at a one-sided z of
 /// [`RETIRE_Z`] or more. A withheld note stays withheld while each side still has that many runs and its served
 /// runs still score lower than the others (so noise around the threshold doesn't flip it back and forth); it is
 /// served again once they score as well or better, or once the runs that showed it are gone.
 pub fn withhold(u: &Utility, was: bool) -> bool {
-    let min = retire_min();
-    if u.served < min || u.others < min {
+    if u.served < RETIRE_MIN || u.others < RETIRE_MIN {
         return false;
     }
     if was {
         u.difference < 0.0
     } else {
-        u.difference <= -retire_margin() && u.z <= -RETIRE_Z
+        u.difference <= -RETIRE_MARGIN && u.z <= -RETIRE_Z
     }
 }
 

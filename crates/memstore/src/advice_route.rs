@@ -4,9 +4,8 @@
 //! **The shortlist.** Each line costs every routing call about 125 tokens, and the lines grow with the skill
 //! library: about 0.29 skills per source compiled, so a year of an org's merged PRs (about 18,000 episodes) makes
 //! about 5,000 skills, some 650k tokens a call, past the routing model's context. So above
-//! `AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST` lines (default [`SHORTLIST`], 60; `0` never shortlists) the lines are first
-//! ranked against the question as memstore's search ranks facts: BM25 over the words its full-text index keeps
-//! (stemmed, stop words out), and the embeddings' cosine similarity, fused by reciprocal rank
+//! [`SHORTLIST`] lines the lines are first ranked against the question as memstore's search ranks facts: BM25 over
+//! the words its full-text index keeps (stemmed, stop words out), and the embeddings' cosine similarity, fused by reciprocal rank
 //! ([`crate::search::RRF_K`]). The router is then shown the best 60, in their own order. Situations learned from
 //! runs and compiled skills compete on the one list. Ranking adds no model call: the question is embedded once,
 //! as a search's is, and the lines' vectors are kept by their text (the search's tail cache), so a library is
@@ -37,7 +36,7 @@ use serde::Serialize;
 /// Routing lines above which the router is shown only the ones that rank best for the question, and how many it is
 /// then shown.
 pub const SHORTLIST: usize = 60;
-/// Decisions requests one routing call has in flight at once: the 150 kinds of task [`kinds_cap`] allows are four.
+/// Decisions requests one routing call has in flight at once: the 150 kinds of task [`DECIDE_KINDS`] allows are four.
 const ROUTING_REQUESTS_AT_ONCE: usize = 4;
 /// A routing call notes nothing of its answers on the decisions request's span.
 fn no_notes(_: &HashMap<String, crate::decide::Answer>) -> Vec<(&'static str, serde_json::Value)> {
@@ -66,15 +65,11 @@ type LinesByText = (HashMap<String, Arc<Vec<f32>>>, usize);
 /// it passes STEMS_MAX lines or [`line_vector_bytes`].
 static LINE_VECTORS: LazyLock<Mutex<LinesByText>> = LazyLock::new(Default::default);
 
-/// The most bytes [`LINE_VECTORS`] takes (`AMPUP_MEMORY_ADVICE_LINE_VECTORS_BYTES`): STEMS_MAX lines at 6 KB each (1536
+/// The most bytes [`LINE_VECTORS`] takes: STEMS_MAX lines at 6 KB each (1536
 /// dimensions), or a fiftieth of the container's memory if that is less.
 fn line_vector_bytes() -> usize {
-    static BYTES: LazyLock<usize> = LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_ADVICE_LINE_VECTORS_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| crate::metrics::sized(STEMS_MAX * (6 << 10), 0.02))
-    });
+    static BYTES: LazyLock<usize> =
+        LazyLock::new(|| crate::metrics::sized(STEMS_MAX * (6 << 10), 0.02));
     *BYTES
 }
 
@@ -90,15 +85,6 @@ pub fn memory_report() -> String {
         bytes >> 20,
         STEMS.lock().unwrap().len()
     )
-}
-
-/// `AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST`: shortlist above this many lines, to this many (default [`SHORTLIST`]); `0`
-/// never shortlists.
-pub fn shortlist_size() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(SHORTLIST)
 }
 
 /// How a routing call was shortlisted: the lines it had, how many the router was shown, and what ranked them.
@@ -203,25 +189,18 @@ pub async fn ranked(question: &str, texts: &[String]) -> (Vec<usize>, &'static s
 /// Lines a decisions model is asked about: the best ranked.
 pub const DECIDE_LINES: usize = 20;
 
-/// Kinds of task learned from runs a decisions model is asked about at once (`AMPUP_MEMORY_ADVICE_DECIDE_KINDS`, default
-/// 150), weighed on their own before any compiled skill (`crate::advice`'s `advice_skills`): every one, where a scope
+/// Kinds of task learned from runs a decisions model is asked about at once, weighed on their own before any compiled skill (`crate::advice`'s `advice_skills`): every one, where a scope
 /// has no more, else the best ranked. A scope learns a few hundred kinds of task at most (one production org: 131), and asking about
 /// all 131 took 0.36 s at the median against 0.31 s for 20 (ten calls each), at about $0.0004 a call. Ranked
 /// first, the right kind of task can miss the cut: on that org, with 621 compiled skills on the same list, the 20 lines
 /// weighed held 4 kinds of task on average, and none at all in about half the lookups.
-pub fn kinds_cap() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_DECIDE_KINDS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(150)
-}
-/// Longest a routing call waits for the decisions model (`AMPUP_MEMORY_ADVICE_DECIDE_WAIT_SECS`, else 5 s or more
-/// for a model that answers slower: [`wait_for`]): an agent waits on it, so a slow model gives way to the chat router
+pub const DECIDE_KINDS: usize = 150;
+/// Longest a routing call waits for the decisions model (5 s, or more for a model that answers slower:
+/// [`wait_for`]): an agent waits on it, so a slow model gives way to the chat router
 /// rather than stall the turn.
 fn decide_wait(model: &str) -> Duration {
     // Unknown yet, it waits the default: the chat router routes where it gives way.
-    wait_for("AMPUP_MEMORY_ADVICE_DECIDE_WAIT_SECS", 5.0, None, model)
+    wait_for(Duration::from_secs(5), None, model)
 }
 
 /// The most a wait that follows its model's latency grows to ([`wait_for`]).
@@ -248,24 +227,15 @@ pub fn heard(model: &str, took: Duration) {
     }
 }
 
-/// How long a routing call waits on `model` for a check: `var` in seconds where it is set (fractions allowed), as
-/// given; else `default`, or twice the slowest of the model's recent calls ([`heard`]) where that is longer, at most
+/// How long a routing call waits on `model` for a check: `default`, or twice the slowest of the model's recent calls ([`heard`]) where that is longer, at most
 /// [`WAIT_MAX`]. A check given up on serves nothing, after the routing call found the line: with the routing model
 /// behind a slower transport than an API (a CLI such as `claude -p`, about 12 s a call), every check timed out at
 /// the fixed 8 s and a note was found for every question and served for none. The routing call itself, on the
 /// same model, has no such wait, so the check after it waits as long as that model takes. A check given up on counts
 /// as a call that took the whole wait, so the next waits twice as long. An agent's hook never waits on this: its own
-/// wait (`AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS`) hands on what comes later. Where nothing the model answered was timed
+/// wait (`HOOK_ADVICE_WAIT` in `crate::server`) hands on what comes later. Where nothing the model answered was timed
 /// yet in this process, the wait is `unknown` where given, else `default`.
-fn wait_for(var: &str, default: f64, unknown: Option<Duration>, model: &str) -> Duration {
-    if let Some(secs) = std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|s| s.is_finite() && *s > 0.0)
-    {
-        return Duration::from_secs_f64(secs);
-    }
-    let default = Duration::from_secs_f64(default);
+fn wait_for(default: Duration, unknown: Option<Duration>, model: &str) -> Duration {
     let slowest = LATENCY
         .lock()
         .unwrap()
@@ -277,14 +247,8 @@ fn wait_for(var: &str, default: f64, unknown: Option<Duration>, model: &str) -> 
     }
 }
 
-/// `AMPUP_MEMORY_ADVICE_ROUTE_MIN`: how likely the decisions model must find the best line for it to be served (default
-/// 0.6).
-pub fn decide_min() -> f64 {
-    std::env::var("AMPUP_MEMORY_ADVICE_ROUTE_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0.6)
-}
+/// How likely the decisions model must find the best line for it to be served.
+pub const DECIDE_MIN: f64 = 0.6;
 
 /// What the decisions model is asked of each line, followed by the line's text.
 pub const ROUTE_ASK: &str = "The state is what a user asked an AI agent to do. How likely is it that doing it is this \
@@ -331,8 +295,8 @@ pub fn request_in_words(question: &str) -> String {
 }
 
 /// Which of the lines (by their `texts`) `question` is, as a decisions model judges it ([`crate::decide`]): of the
-/// best `shown` ranked ([`DECIDE_LINES`], or [`kinds_cap`] for kinds of task), every one it finds at least
-/// [`decide_min`] likely, the likeliest first (the better ranked first on a tie). One request, a few hundred
+/// best `shown` ranked ([`DECIDE_LINES`], or [`DECIDE_KINDS`] for kinds of task), every one it finds at least
+/// [`DECIDE_MIN`] likely, the likeliest first (the better ranked first on a tie). One request, a few hundred
 /// milliseconds, where a chat model reads every line and writes a key. The question is the request's state (data);
 /// the instructions are the lines.
 pub async fn decide(
@@ -403,7 +367,7 @@ pub async fn decide(
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
     let best = scored.first().copied();
-    let min = decide_min();
+    let min = DECIDE_MIN;
     crate::advice_lookups::scored(best.map_or(0.0, |(_, p)| p));
     match best {
         Some((i, p)) if p >= min => {
@@ -430,41 +394,21 @@ pub async fn decide(
     }
 }
 
-/// `AMPUP_MEMORY_ADVICE_FIT_MIN`: how likely the decisions model must find routed advice to be for the very task asked
-/// for it to be served ([`fits`], default 0.5).
-pub fn fit_min() -> f64 {
-    std::env::var("AMPUP_MEMORY_ADVICE_FIT_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0.5)
-}
+/// How likely the decisions model must find routed advice to be for the very task asked for it to be served
+/// ([`fits`]).
+pub const FIT_MIN: f64 = 0.5;
 
-/// `AMPUP_MEMORY_ADVICE_WHEN_MIN`: how likely the decisions model must find the request to be in the situation a routed
-/// note's `When` describes for the note to be served ([`fits`], default 0.5).
-pub fn when_min() -> f64 {
-    std::env::var("AMPUP_MEMORY_ADVICE_WHEN_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0.5)
-}
+/// How likely the decisions model must find the request to be in the situation a routed note's `When` describes for
+/// the note to be served ([`fits`]).
+pub const WHEN_MIN: f64 = 0.5;
 
-/// `AMPUP_MEMORY_ADVICE_WITHHOLD_MIN`: how likely the decisions model must find one of a routed note's `Withhold when`
-/// cases to describe the request for the note to be withheld ([`fits`], default 0.5).
-pub fn withhold_min() -> f64 {
-    std::env::var("AMPUP_MEMORY_ADVICE_WITHHOLD_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0.5)
-}
+/// How likely the decisions model must find one of a routed note's `Withhold when` cases to describe the request for
+/// the note to be withheld ([`fits`]).
+pub const WITHHOLD_MIN: f64 = 0.5;
 
-/// `AMPUP_MEMORY_ADVICE_ARRIVAL_MIN`: how likely the decisions model must find a note's `When` to be the moment a message
-/// from the user arrives for the note to be withheld where no such message comes ([`ARRIVAL_ASK`], default 0.6).
-pub fn arrival_min() -> f64 {
-    std::env::var("AMPUP_MEMORY_ADVICE_ARRIVAL_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0.6)
-}
+/// How likely the decisions model must find a note's `When` to be the moment a message from the user arrives for the
+/// note to be withheld where no such message comes ([`ARRIVAL_ASK`]).
+pub const ARRIVAL_MIN: f64 = 0.6;
 
 /// What a note says of when it applies: its `## When` and, if it has one, its `## Withhold when`. Read from the
 /// note itself, not the text served: that is cut to 3,000 characters for the fit check and fitted to a hook's cap
@@ -806,16 +750,6 @@ pub const FIT_ORDERS: [[&str; 6]; 4] = [
     ],
 ];
 
-/// `AMPUP_MEMORY_ADVICE_FIT_ORDERS`: how many of [`FIT_ORDERS`] the fit check asks in, at once (default all 4).
-/// `1` sends the one request it sent before: the state as an object, its fields in sorted order.
-pub fn fit_orders() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_FIT_ORDERS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| (1..=FIT_ORDERS.len()).contains(n))
-        .unwrap_or(FIT_ORDERS.len())
-}
-
 /// The fit check's state (`fields`, each a name and its text) as the text it is sent as, its fields in `order`: one
 /// field a line, indented one space, as the orders were measured in ([`FIT_ORDERS`]).
 pub fn fit_state(fields: &[(&str, String)], order: &[&str]) -> String {
@@ -849,9 +783,8 @@ pub struct FitLikely {
 }
 
 /// The fit check's questions of routed `advice` for `question`, asked where `asked` says, and the decisions model's
-/// answers ([`fits`], which applies the bars). On the OpenRouter route, one request for each of [`fit_orders`] of
-/// [`FIT_ORDERS`], all at once, each question's answer the mean over the requests answered within [`decide_wait`];
-/// elsewhere, or with `AMPUP_MEMORY_ADVICE_FIT_ORDERS=1`, one request with the state as an object.
+/// answers ([`fits`], which applies the bars). On the OpenRouter route, one request for each of [`FIT_ORDERS`], all at once, each question's answer the mean over the requests answered within [`decide_wait`];
+/// elsewhere, one request with the state as an object.
 pub async fn fit_likely(
     d: &crate::decide::Decider,
     question: &str,
@@ -881,15 +814,14 @@ pub async fn fit_likely(
         }
     }
     fields.push(("advice", head));
-    let orders = if d.on_openrouter() { fit_orders() } else { 1 };
-    let states: Vec<serde_json::Value> = if orders == 1 {
+    let states: Vec<serde_json::Value> = if !d.on_openrouter() {
         let object: serde_json::Map<String, serde_json::Value> = fields
             .iter()
             .map(|(k, v)| (k.to_string(), serde_json::Value::from(v.as_str())))
             .collect();
         vec![serde_json::Value::Object(object)]
     } else {
-        FIT_ORDERS[..orders]
+        FIT_ORDERS
             .iter()
             .map(|o| serde_json::Value::String(fit_state(&fields, o)))
             .collect()
@@ -1005,7 +937,7 @@ pub async fn fits(
     let likely = |k: &str| a.get(k).copied().unwrap_or(0.0);
     let p = likely("fits");
     crate::advice_lookups::fitted(p);
-    let (min, when_min, withhold_min) = (fit_min(), when_min(), withhold_min());
+    let (min, when_min, withhold_min) = (FIT_MIN, WHEN_MIN, WITHHOLD_MIN);
     let fit = match when {
         Some(w) => {
             let (pw, ph, pa) = (
@@ -1014,7 +946,7 @@ pub async fn fits(
                 no_user_message.then(|| likely("arrival")),
             );
             crate::advice_lookups::when_fitted(pw, ph);
-            let arrival_min = arrival_min();
+            let arrival_min = ARRIVAL_MIN;
             eprintln!(
                 "advice: the routed advice fits the request {p:.2} (bar {min}), its When {pw:.2} (bar {when_min}){}{}{asked_of}",
                 ph.map(|h| format!(", its Withhold when {h:.2} (bar {withhold_min})"))
@@ -1048,19 +980,8 @@ a pitfall to avoid or a check to run that applies to what the request asks? It d
 of the work, another case or a situation the request isn't in, or only says what any capable agent would do anyway. \
 The item:";
 
-/// The bar an item of a served note must reach to be served ([`useful_items`]): `AMPUP_MEMORY_ADVICE_ITEM_MIN`,
-/// default 0.3. None, every item served as before, where `AMPUP_MEMORY_ADVICE_ITEM_FILTER=off`.
-pub fn item_min() -> Option<f64> {
-    if std::env::var("AMPUP_MEMORY_ADVICE_ITEM_FILTER").is_ok_and(|v| v.trim() == "off") {
-        return None;
-    }
-    Some(
-        std::env::var("AMPUP_MEMORY_ADVICE_ITEM_MIN")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0.3),
-    )
-}
+/// The bar an item of a served note must reach to be served ([`useful_items`]).
+pub const ITEM_MIN: f64 = 0.3;
 
 /// How likely each of `items` (a served note's Steps, Pitfalls and Verification items, in order) is to help with
 /// `question`, by the decisions model: the request, where it was asked and the whole note are its state, so each item
@@ -1121,20 +1042,15 @@ pub async fn useful_items(
     }
 }
 
-/// How long the chat router has to say whether routed advice fits ([`fits_chat`]): `AMPUP_MEMORY_ADVICE_FIT_WAIT_SECS`,
-/// else 8 s, or twice the router's slowest recent call where that is longer ([`wait_for`]): a router reached through
+/// How long the chat router has to say whether routed advice fits ([`fits_chat`]):
+/// 8 s, or twice the router's slowest recent call where that is longer ([`wait_for`]): a router reached through
 /// a slower transport than an API (a CLI, a queue shared with learning calls) is given the time it takes, where at a
 /// fixed 8 s every fit check timed out and nothing was served. Before the router has answered anything in this
 /// process (a server just started, whose routing reply came from the model-call cache), its latency is unknown and the
 /// check waits up to [`WAIT_MAX`]: cut at 8 s, the first lookup after a start through a 12 s router served nothing.
 /// A slow decisions model gives way to the chat router; a fit check has nothing to give way to.
 fn fit_chat_wait(model: &str) -> Duration {
-    wait_for(
-        "AMPUP_MEMORY_ADVICE_FIT_WAIT_SECS",
-        8.0,
-        Some(WAIT_MAX),
-        model,
-    )
+    wait_for(Duration::from_secs(8), Some(WAIT_MAX), model)
 }
 
 /// Room for the chat router's reply to the fit question ([`fits_chat`]): one word is asked for, but a model that

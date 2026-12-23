@@ -1,5 +1,5 @@
-//! What an agent is told memory is for, where its scope asks (`Settings::instructions` `purpose`, else the server's
-//! `AMPUP_MEMORY_INSTRUCTIONS=purpose`): the `initialize` instructions and the descriptions of `start_session`,
+//! What an agent is told memory is for, where its scope asks (`Settings::instructions` `purpose`): the
+//! `initialize` instructions and the descriptions of `start_session`,
 //! `get_advice`, `end_session` and `remember_memory` say what memory carries and when it helps, with no fixed
 //! procedure (no call order, no "in that turn", no list of what to record), and leave the judgment to the agent.
 //! The tools offered, their names, arguments, annotations and permissions are the default's; only the wording
@@ -12,14 +12,13 @@ use crate::{Scope, Store};
 
 /// Whether `app` (the request's [`super::advice_calls::app_of`]) is served the purpose-only wording: as its scope's
 /// team or org set it; else always for ChatGPT (`openai-mcp`), which warns its users of a "Suspicious Instruction"
-/// before the first call to a tool whose description prescribes a procedure ("call first", "follow the advice");
-/// else as the server's `AMPUP_MEMORY_INSTRUCTIONS` says.
+/// before the first call to a tool whose description prescribes a procedure ("call first", "follow the advice").
 pub(super) async fn serves(store: &Store, scope: &Scope, app: &str) -> bool {
     let set = match store.directory_behind().await {
         Ok(d) => d.dir.purpose_set(scope),
         Err(_) => None,
     };
-    set.unwrap_or_else(|| app == "openai-mcp" || crate::people::directory::purpose_from_env())
+    set.unwrap_or(app == "openai-mcp")
 }
 
 /// What memory is for, where sessions are kept (the purpose-only [`super::lifecycle_instructions`]). `advised`:
