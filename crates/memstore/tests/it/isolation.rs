@@ -12951,11 +12951,13 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     assert_eq!(record(&ended).await, None);
 
     // Text sent to a server that hasn't read the forget yet: one of the whole conversation (a stop, an ask by either
-    // route, an end), and a wider part of a conversation a part of which was forgotten.
+    // route, a hook's ask, an end), and a wider part of a conversation a part of which was forgotten.
     let mut lagged: Vec<String> = vec![];
     let mut last = (wide.clone(), "xbackwide".to_string());
     let mut taken = vec![];
-    for n in ["lagstop", "lagask", "lagtool", "lagend", "lagpart"] {
+    for n in [
+        "lagstop", "lagask", "lagtool", "laghook", "lagend", "lagpart",
+    ] {
         let part = (n == "lagpart").then_some((0, 2));
         // It may have built its next state meanwhile: then once more, with another session.
         let mut tries = 0;
@@ -12979,6 +12981,14 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
             "lagtool" => {
                 let (_, raw) = mcp_call(two, "?org=acme", &carol, "get_advice", ask_with).await;
                 tool_text(&raw).0.contains("was not kept")
+            }
+            // Answered within the hook's wait, with or without what it found: what matters is what was read.
+            "laghook" => {
+                let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                  "params": {"name": "get_advice", "arguments": ask_with}});
+                let (code, raw) = post(&format!("{two}/mcp/hook?org=acme"), &carol, &call).await;
+                assert!(code == 200 && !tool_text(&raw).1, "{n}: {code} {raw}");
+                true
             }
             "lagend" => {
                 let end = json!({"session_id": id, "transcript": whole(n), "outcome": "sent it"});
@@ -13102,6 +13112,7 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         "xagainlagstop",
         "xagainlagask",
         "xagainlagtool",
+        "xagainlaghook",
         "xagainlagend",
         "xagainlagpart",
     ] {
