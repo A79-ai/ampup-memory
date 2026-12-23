@@ -1054,6 +1054,8 @@ pub async fn serve_with(
                         break;
                     }
                     round.step(format!("sessions {scope}"));
+                    // The retired recurrence counts, deleted once a process: a paused org's too, no model is asked.
+                    crate::advice_recur::sweep(&store, &scope).await;
                     // An org past its model allowance or its expiry: its sessions are judged, its profiles folded
                     // and its advice learned once it may ask a model again (`crate::limits`), not before.
                     if crate::limits::paused(scope.org_name()) {

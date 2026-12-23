@@ -1521,6 +1521,79 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
     assert!(!body.contains("scheduled purge"), "{body}");
 }
 
+/// The retired counts of how often a lesson was said again (`memstore::advice_recur`) name the sessions they counted,
+/// and a store may still hold them, a version per round. Retired, no version is left to the engine and a purge takes
+/// each from every file. Where they aren't retired yet, forgetting anyone takes them, whoever's sessions they name,
+/// and nothing of anyone else's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_retired_recurrence_counts_go_with_a_purge_and_with_any_forget() {
+    // Its index location is set in the environment (below), which no other test may see.
+    if !crate::own_process(
+        "retention::the_retired_recurrence_counts_go_with_a_purge_and_with_any_forget",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (warehouse, index_dir) = (dir.path().join("warehouse"), dir.path().join("index"));
+    std::fs::create_dir_all(&warehouse).unwrap();
+    unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir) };
+    let in_files = |tag: &str| -> Vec<PathBuf> { files_with(&warehouse, tag) };
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog);
+    let (acme, globex) = (Scope::org("acme").unwrap(), Scope::org("globex").unwrap());
+    let mut ids = vec![];
+    for (scope, org) in [(&acme, "acme"), (&globex, "globex")] {
+        store.ensure_scope(scope).await.unwrap();
+        seed(&store, scope, "slack:C1:1.0", &format!("xqkept{org}"), DAY).await;
+        for round in ["one", "two"] {
+            let body = json!({"checked": {format!("xqsession{org}{round}"): 1}, "notes": {}});
+            let counts = Episode::sourced(
+                memstore::RECURRENCE_SOURCE,
+                body.to_string().as_bytes(),
+                &["user:advice-recurrence@memstore.invalid"],
+            )
+            .version_of(memstore::advice_recur::DOC)
+            .without_text_index();
+            ids.push(counts.episode_id.clone());
+            store
+                .commit(scope, memstore::RECURRENCE_SOURCE, &[counts], &[])
+                .await
+                .unwrap();
+        }
+    }
+    let of = |org: &str| ["one", "two"].map(|round| format!("xqsession{org}{round}"));
+    for t in of("acme").iter().chain(&of("globex")).chain(&ids) {
+        assert!(!in_files(t).is_empty(), "{t} never stored");
+    }
+
+    // Acme's are retired once, every version, and a purge deletes them for good.
+    let retire = memstore::advice_recur::retire;
+    assert_eq!(retire(&store, &acme).await.unwrap(), 2);
+    assert_eq!(retire(&store, &acme).await.unwrap(), 0);
+    let purged = store.purge_retracted_in(&acme.namespace()).await.unwrap();
+    assert_eq!(purged.episodes, 2);
+    // Globex's go with a person forgotten there who wrote nothing.
+    store
+        .forget_in(&globex.namespace(), "carol@globex.com")
+        .await
+        .unwrap();
+    for t in of("acme").iter().chain(&of("globex")) {
+        assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t}");
+    }
+    for id in &ids {
+        let rows: Vec<PathBuf> = in_files(id)
+            .into_iter()
+            .filter(|f| f.to_string_lossy().contains("/episodes/"))
+            .collect();
+        assert_eq!(rows, Vec::<PathBuf>::new(), "episode {id}");
+    }
+    for t in ["xqkeptacme", "xqkeptglobex"] {
+        assert!(!in_files(t).is_empty(), "{t} went with the counts");
+    }
+}
+
 /// The nightly window's scheduled purge takes every version of a person's profile (`memstore::profile`) that names
 /// a note it purges. Carol's profile in acme (which folds profiles and asked for the purge) is folded from six notes
 /// of hers, one of them 100 days old. Then her oldest ages out (acme keeps notes 30 days) and her source deletes
