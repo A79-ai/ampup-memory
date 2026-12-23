@@ -19,14 +19,15 @@
 //! attributes), and whether it is an agent's run. A column added after the first spans were stored: a row from
 //! before has none, and a table no span was written to since is read without it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use futures::TryStreamExt;
 use iceberg::spec::PrimitiveType;
 
-use crate::{Scope, Store, longs, now_micros, strings, timestamps};
+use crate::{Scope, SharedStr, Store, longs, now_micros, strings, timestamps};
 
 /// The table of a scope's spans.
 pub const OTEL_SPANS: &str = "otel_spans";
@@ -84,40 +85,42 @@ pub(crate) fn otel_spans_schema() -> Result<iceberg::spec::Schema> {
 /// One span.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpanRow {
-    pub trace_id: String,
-    pub span_id: String,
-    pub parent_span_id: String,
-    pub episode: String,
-    pub writer: String,
+    pub trace_id: SharedStr,
+    pub span_id: SharedStr,
+    pub parent_span_id: SharedStr,
+    pub episode: SharedStr,
+    pub writer: SharedStr,
     pub listed: bool,
-    pub service: String,
-    pub name: String,
+    pub service: SharedStr,
+    pub name: SharedStr,
     pub kind: i64,
     pub status_code: i64,
     /// µs since the epoch.
     pub started_at: i64,
     pub duration_ns: i64,
     /// OTLP JSON; empty where the rows were read without them ([`Store::otel_span_heads`]).
-    pub span: String,
-    pub resource: String,
-    pub scope: String,
+    pub span: SharedStr,
+    pub resource: SharedStr,
+    pub scope: SharedStr,
     /// What a list of traces says of its trace, as a JSON object (the span's `ampup.*` attributes, and `agent` where
     /// it is an agent's run); empty where it says nothing, and for a row stored before the column was.
-    pub listed_attrs: String,
+    pub listed_attrs: SharedStr,
 }
 
-fn rows_of(batches: &[RecordBatch], bodies: bool) -> Vec<SpanRow> {
-    let mut newest: HashMap<(String, String, String, String), (i64, SpanRow)> = HashMap::new();
+/// The rows of one file's `batches` read through an episode `reads` allows, each with when it was recorded: a value
+/// the file repeats (its spans' trace, episode, service, ...) is held once.
+fn rows_of(
+    batches: &[RecordBatch],
+    bodies: bool,
+    reads: impl Fn(&str) -> bool,
+) -> Vec<(i64, SpanRow)> {
+    let mut held = crate::Interner::default();
+    let mut rows = vec![];
     for b in batches {
-        let (writer, listed) = (strings(b, "writer"), longs(b, "listed"));
-        let (trace, span, parent, eps, service, name) = (
-            strings(b, "trace_id"),
-            strings(b, "span_id"),
-            strings(b, "parent_span_id"),
-            strings(b, "episodes"),
-            strings(b, "service"),
-            strings(b, "name"),
-        );
+        let col = |c: &str| crate::string_column(b, c);
+        let (writer, listed) = (col("writer"), longs(b, "listed"));
+        let (trace, span, parent) = (col("trace_id"), col("span_id"), col("parent_span_id"));
+        let (eps, service, name) = (col("episodes"), col("service"), col("name"));
         let (kind, status, duration) = (
             longs(b, "kind"),
             longs(b, "status_code"),
@@ -125,44 +128,49 @@ fn rows_of(batches: &[RecordBatch], bodies: bool) -> Vec<SpanRow> {
         );
         let (started, recorded) = (timestamps(b, "started_at"), timestamps(b, "recorded_at"));
         // Missing from a table no span was written to since the column came, null in a row from before.
-        let listed_attrs = crate::optional_strings(b, LISTED_ATTRS);
-        let body = |c: &str| bodies.then(|| strings(b, c));
+        let listed_attrs = crate::text(b, LISTED_ATTRS);
+        let body = |c: &str| bodies.then(|| col(c));
         let (json, resource, scope) = (body("span"), body("resource"), body("scope"));
-        for i in 0..b.num_rows() {
-            let at = recorded[i].unwrap_or_default();
-            let key = (
-                trace[i].clone(),
-                span[i].clone(),
-                eps[i].clone(),
-                writer[i].clone(),
-            );
-            if newest.get(&key).is_some_and(|(t, _)| *t > at) {
-                continue;
-            }
-            let pick =
-                |c: &Option<Vec<String>>| c.as_ref().map(|c| c[i].clone()).unwrap_or_default();
+        for i in (0..b.num_rows()).filter(|&i| reads(eps.value(i))) {
             let row = SpanRow {
-                trace_id: trace[i].clone(),
-                span_id: span[i].clone(),
-                parent_span_id: parent[i].clone(),
-                episode: eps[i].clone(),
-                writer: writer[i].clone(),
+                trace_id: held.at(trace, i),
+                span_id: span.value(i).into(),
+                parent_span_id: held.at(parent, i),
+                episode: held.at(eps, i),
+                writer: held.at(writer, i),
                 listed: listed[i].unwrap_or_default() == 1,
-                service: service[i].clone(),
-                name: name[i].clone(),
+                service: held.at(service, i),
+                name: held.at(name, i),
                 kind: kind[i].unwrap_or_default(),
                 status_code: status[i].unwrap_or_default(),
                 started_at: started[i].unwrap_or_default(),
                 duration_ns: duration[i].unwrap_or_default(),
-                span: pick(&json),
-                resource: pick(&resource),
-                scope: pick(&scope),
-                listed_attrs: listed_attrs[i].clone().unwrap_or_default(),
+                span: json.map(|c| c.value(i).into()).unwrap_or_default(),
+                resource: resource.map(|c| held.at(c, i)).unwrap_or_default(),
+                scope: scope.map(|c| held.at(c, i)).unwrap_or_default(),
+                listed_attrs: listed_attrs.map(|c| held.at(c, i)).unwrap_or_default(),
             };
-            newest.insert(key, (at, row));
+            rows.push((recorded[i].unwrap_or_default(), row));
         }
     }
-    let mut all: Vec<SpanRow> = newest.into_values().map(|(_, r)| r).collect();
+    rows
+}
+
+/// One row per span, episode and writer of `rows`, the newest (of those recorded at once, the last), oldest span
+/// first.
+fn newest(mut rows: Vec<(i64, SpanRow)>) -> Vec<SpanRow> {
+    fn key(r: &SpanRow) -> [&str; 4] {
+        [&r.trace_id, &r.span_id, &r.episode, &r.writer]
+    }
+    rows.sort_by(|(a_at, a), (b_at, b)| (key(a), a_at).cmp(&(key(b), b_at)));
+    rows.dedup_by(|later, kept| {
+        let same = key(&later.1) == key(&kept.1);
+        if same {
+            std::mem::swap(later, kept);
+        }
+        same
+    });
+    let mut all: Vec<SpanRow> = rows.into_iter().map(|(_, r)| r).collect();
     all.sort_by(|a, b| (a.started_at, &a.span_id).cmp(&(b.started_at, &b.span_id)));
     all
 }
@@ -206,9 +214,17 @@ impl Store {
         }
     }
 
-    /// The spans of `scope` that started at or after `since` (µs), without their bodies: one per span and episode
-    /// it is read through (the newest row of each), oldest first.
-    pub async fn otel_span_heads(&self, scope: &Scope, since: i64) -> Result<Vec<SpanRow>> {
+    /// The spans of `scope` that started at or after `since` (µs) and are read through an episode `reads` allows, by
+    /// trace, without their bodies: one per span and episode it is read through (the newest row of each), oldest
+    /// first. Read a few files at a time, each dropped once its rows are taken: a large org's window is over a
+    /// million spans in hundreds of files, and held all at once they took several GB.
+    pub async fn otel_span_heads(
+        &self,
+        scope: &Scope,
+        since: i64,
+        reads: impl Fn(&str) -> bool,
+    ) -> Result<BTreeMap<SharedStr, Vec<SpanRow>>> {
+        let reads = &reads;
         self.spans_read(scope, |table| async move {
             let after = iceberg::expr::Reference::new("started_at")
                 .greater_than_or_equal_to(iceberg::spec::Datum::timestamptz_micros(since));
@@ -218,10 +234,24 @@ impl Store {
                 .into_iter()
                 .filter(|c| schema.field_by_name(c).is_some())
                 .collect();
-            let batches = crate::scan_rows(&table, Some(&heads), Some(after)).await?;
-            Ok(rows_of(&batches, false)
+            let mut by_trace: BTreeMap<SharedStr, Vec<(i64, SpanRow)>> = BTreeMap::new();
+            let mut files = crate::scan_files(&table, Some(&heads), Some(after)).await?;
+            while let Some(batches) = files.try_next().await? {
+                for row in rows_of(&batches, false, reads) {
+                    by_trace
+                        .entry(row.1.trace_id.clone())
+                        .or_default()
+                        .push(row);
+                }
+            }
+            Ok(by_trace
                 .into_iter()
-                .filter(|s| s.started_at >= since)
+                .map(|(trace, rows)| {
+                    let mut spans = newest(rows);
+                    spans.retain(|s| s.started_at >= since);
+                    (trace, spans)
+                })
+                .filter(|(_, spans)| !spans.is_empty())
                 .collect())
         })
         .await
@@ -245,7 +275,7 @@ impl Store {
             let is = iceberg::expr::Reference::new("trace_id")
                 .equal_to(iceberg::spec::Datum::string(trace_id));
             let batches = crate::scan_rows(&table, None, Some(is)).await?;
-            Ok(rows_of(&batches, true)
+            Ok(newest(rows_of(&batches, true, |_| true))
                 .into_iter()
                 .filter(|s| s.trace_id == trace_id)
                 .collect())
@@ -269,7 +299,7 @@ impl Store {
             let is = iceberg::expr::Reference::new("trace_id")
                 .is_in(traces.iter().map(iceberg::spec::Datum::string));
             let batches = crate::scan_rows(&table, None, Some(is)).await?;
-            Ok(rows_of(&batches, true)
+            Ok(newest(rows_of(&batches, true, |_| true))
                 .into_iter()
                 .filter(|s| wanted.contains(s.trace_id.as_str()))
                 .collect())

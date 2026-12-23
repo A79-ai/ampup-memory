@@ -835,8 +835,8 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     assert!(!in_files("xqscriptold").is_empty() && !in_files("xqscriptyoung").is_empty());
     // A traced call's numbers (`memstore::otel_calls`) go with the trace they are rendered in, as its words do.
     let call = |id: &str, episode: &String| memstore::otel_calls::CallRow {
-        call_id: id.to_string(),
-        episode: episode.to_string(),
+        call_id: id.into(),
+        episode: episode.into(),
         service: "shop-bot".into(),
         conversation: "c1".into(),
         kind: "model".into(),
@@ -860,15 +860,15 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     // A span (`memstore::otel_spans`) goes with the episode it is read through, its whole body with it.
     let span = |id: &str, episode: &String| {
         memstore::otel_spans::SpanRow {
-        trace_id: "ab".repeat(16),
-        span_id: id.to_string(),
-        episode: episode.to_string(),
+        trace_id: "ab".repeat(16).into(),
+        span_id: id.into(),
+        episode: episode.into(),
         service: "shop-bot".into(),
         name: "chat mock".into(),
         kind: 3,
         started_at: memstore::now_micros(),
         duration_ns: 20_000_000,
-        span: format!(r#"{{"spanId":"{id}","name":"chat mock","attributes":[{{"key":"gen_ai.prompt","value":{{"stringValue":"{id} body"}}}}]}}"#),
+        span: format!(r#"{{"spanId":"{id}","name":"chat mock","attributes":[{{"key":"gen_ai.prompt","value":{{"stringValue":"{id} body"}}}}]}}"#).into(),
         resource: r#"{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"shop-bot"}}]}}"#.into(),
         scope: "{}".into(),
         ..Default::default()

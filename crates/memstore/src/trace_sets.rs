@@ -399,7 +399,7 @@ pub(crate) fn resolved(spans: &[&SpanRow], span_id: &str) -> Option<Value> {
 /// The spans of `rows` an item's row is read through: its trace's, in the episodes it cites.
 pub(crate) fn spans_of<'a>(rows: &'a [SpanRow], item: &ListRow) -> Vec<&'a SpanRow> {
     rows.iter()
-        .filter(|s| s.trace_id == item.trace_id && item.episodes.contains(&s.episode))
+        .filter(|s| s.trace_id == item.trace_id && item.episodes.iter().any(|e| s.episode == e))
         .collect()
 }
 

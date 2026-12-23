@@ -7146,7 +7146,7 @@ async fn ingest_traces(
                 .calls
                 .iter()
                 .map(|(i, row)| crate::otel_calls::CallRow {
-                    episode: ids[*i].to_string(),
+                    episode: ids[*i].into(),
                     ..row.clone()
                 })
                 .collect(),
@@ -7157,7 +7157,7 @@ async fn ingest_traces(
                 .span_rows
                 .iter()
                 .map(|(i, row)| crate::otel_spans::SpanRow {
-                    episode: ids[*i].to_string(),
+                    episode: ids[*i].into(),
                     ..row.clone()
                 })
                 .collect(),

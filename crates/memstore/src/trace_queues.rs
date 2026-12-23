@@ -32,6 +32,7 @@ use anyhow::Result;
 use memstore_core::genai_trace::{JUDGE_OUTCOME, KIND_AGENT, KIND_GENERIC, TRACE_KIND};
 use serde_json::{Value, json};
 
+use crate::SharedStr;
 use crate::otel_feedback::FeedbackRow;
 use crate::otel_lists::ListRow;
 use crate::otel_spans::SpanRow;
@@ -179,7 +180,7 @@ impl Rule {
                     && under.is_none_or(|u| said[JUDGE_CONFIDENCE].as_f64().is_some_and(|c| c < u))
                     && (said.get(JUDGE_OUTCOME).is_some() || said.get(JUDGE_CONFIDENCE).is_some())
             })
-            .map(|s| (s.span_id.clone(), s.started_at))
+            .map(|s| (s.span_id.to_string(), s.started_at))
             .collect();
         out.sort();
         out.dedup_by(|a, b| a.0 == b.0);
@@ -279,7 +280,7 @@ impl Item {
 /// What a reader reads of a scope's traces, to read its queues from: the heads of the spans of the window that
 /// are theirs, by trace, the feedback that stands for them, and every row of the lists.
 struct Read {
-    by_trace: BTreeMap<String, Vec<SpanRow>>,
+    by_trace: BTreeMap<SharedStr, Vec<SpanRow>>,
     /// The traces the rows kept of whose calls say model calls and tool runs both.
     acts: HashSet<String>,
     feedback: Vec<FeedbackRow>,
@@ -293,15 +294,11 @@ impl Read {
         let now = crate::now_micros();
         let vis = store.visibility(scope, MAIN).await?;
         let since = now - days as i64 * 86_400_000_000;
-        let mut by_trace: BTreeMap<String, Vec<SpanRow>> = BTreeMap::new();
-        for s in store.otel_span_heads(scope, since).await? {
-            if vis.can_see_episode(&s.episode, who) {
-                by_trace.entry(s.trace_id.clone()).or_default().push(s);
-            }
-        }
+        let reads = |e: &str| vis.can_see_episode(e, who);
+        let by_trace = store.otel_span_heads(scope, since, reads).await?;
         let (mut models, mut tools) = (HashSet::new(), HashSet::new());
-        for c in store.otel_calls(scope).await? {
-            if c.started_at >= since && vis.can_see_episode(&c.episode, who) {
+        for c in store.otel_calls(scope, reads).await? {
+            if c.started_at >= since {
                 let trace = c.call_id.split(':').next().unwrap_or_default().to_string();
                 match c.kind.as_str() {
                     "model" => models.insert(trace),
@@ -333,11 +330,11 @@ impl Read {
         if let Some(rule) = Rule::stored(&queue.rule) {
             for (trace, spans) in &self.by_trace {
                 let spans: Vec<&SpanRow> = spans.iter().collect();
-                for (span_id, entered) in rule.lets_in(&spans, self.acts.contains(trace)) {
+                for (span_id, entered) in rule.lets_in(&spans, self.acts.contains(trace.as_str())) {
                     items.insert(
-                        (trace.clone(), span_id.clone()),
+                        (trace.to_string(), span_id.clone()),
                         Item {
-                            trace_id: trace.clone(),
+                            trace_id: trace.to_string(),
                             span_id,
                             entered,
                             added: None,
