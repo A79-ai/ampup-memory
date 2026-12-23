@@ -10284,6 +10284,7 @@ impl Store {
         let episodes: Vec<&Episode> = rows.iter().map(|(_, e)| *e).collect();
         if !episodes.is_empty() {
             let table = self.write_target(ns, EPISODES).await?;
+            let put = std::time::SystemTime::now();
             write_bodies(&table, &episodes).await?;
             let col = |f: fn(&Episode) -> String| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(episodes.iter().map(|e| f(e))))
@@ -10327,16 +10328,23 @@ impl Store {
                 .await?;
             #[cfg(debug_assertions)]
             pause_here("pause_after_rows").await?;
-            self.check_bodies(ns, &table, rows).await?;
+            self.check_bodies(ns, &table, rows, put).await?;
         }
         Ok(())
     }
 
     /// The bodies of `rows`, just appended to the episodes of `ns`, are there before their commit is: an erasure of a
     /// record deletes the body, which the same record written again shares. One that isn't is written again, if its row
-    /// is still there. Fails, so nothing is answered as saved without its body, when a row was erased meanwhile or a
-    /// body can't be kept.
-    async fn check_bodies(&self, ns: &str, table: &Table, rows: &[(&str, &Episode)]) -> Result<()> {
+    /// is still there, and so is every body when they were `put` longer than [`BODIES_FRESH`] ago: whoever judges a
+    /// body by its age finds one a commit counts on fresh. Fails, so nothing is answered as saved without its body,
+    /// when a row was erased meanwhile or a body can't be kept.
+    async fn check_bodies(
+        &self,
+        ns: &str,
+        table: &Table,
+        rows: &[(&str, &Episode)],
+        put: std::time::SystemTime,
+    ) -> Result<()> {
         let missing = async |of: &[(&str, &Episode)]| -> Result<Vec<usize>> {
             let looks: Vec<_> = of
                 .iter()
@@ -10355,8 +10363,16 @@ impl Store {
                 .await?;
             Ok(looked.into_iter().flatten().collect())
         };
-        let again: Vec<(&str, &Episode)> =
-            missing(rows).await?.into_iter().map(|i| rows[i]).collect();
+        let fresh = BODIES_FRESH;
+        #[cfg(debug_assertions)]
+        let fresh = settings::test("bodies_fresh_secs")
+            .map_or(fresh, |s| Duration::from_secs(s.parse().unwrap()));
+        // By the wall clock, which goes on while the machine sleeps; one set back since can't tell, so not fresh.
+        let old = put.elapsed().map_or(true, |age| age >= fresh);
+        let again: Vec<(&str, &Episode)> = match old {
+            true => rows.to_vec(),
+            false => missing(rows).await?.into_iter().map(|i| rows[i]).collect(),
+        };
         if again.is_empty() {
             return Ok(());
         }
@@ -10405,7 +10421,7 @@ impl Store {
             anyhow::bail!(ERASED);
         }
         eprintln!(
-            "episodes of {ns}: {} bodies of a commit were gone before it landed and were written again",
+            "episodes of {ns}: {} bodies of a commit were gone or old before it landed and were written again",
             again.len()
         );
         let left = missing(&again).await?.len();
@@ -18985,6 +19001,9 @@ async fn pause_here(key: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// How long after a commit put its bodies they still count as just written ([`Store::check_bodies`]).
+const BODIES_FRESH: Duration = Duration::from_secs(30 * 60);
 
 /// Write the bodies of `episodes` beside the episodes `table`. Same body, same path: rewriting it is idempotent. Bounded
 /// concurrency: a large batch must not open thousands of connections to the object store at once.
