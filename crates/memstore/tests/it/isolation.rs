@@ -13228,12 +13228,15 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
-        // A hook's step: the lines of the note are judged against how the conversation ends.
+        // A hook's step, on the hooks' own route: the lines of the note are judged against how the conversation ends.
         let before = seen.lock().unwrap().len();
         let mut step = args("an xtriage alert fired again");
         step["moment"] = json!("next");
         step["decide"] = json!(true);
-        ask(one, "/advice", step).await;
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "get_advice", "arguments": step}});
+        let (_, raw) = post(&format!("{one}/mcp/hook?org=acme"), &carol, &call).await;
+        assert!(!tool_text(&raw).1, "{raw}");
         let judged: Vec<String> = (seen.lock().unwrap()[before..].iter())
             .filter(|p| p.starts_with('{') && p.contains("\"task\":"))
             .cloned()

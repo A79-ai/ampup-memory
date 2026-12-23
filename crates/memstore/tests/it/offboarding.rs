@@ -6016,7 +6016,9 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
     let ended = async |tag: &str| -> String {
         let v = ask("/sessions", json!({"task": "draft the renewal"})).await;
         let id = v["session_id"].as_str().unwrap().to_string();
-        let said = format!("User: always check {tag} first\n\nClaude: done\n\nUser: no, again");
+        // Its words are its own: a rule most of whose words a kept one has is taken for a repeat of it.
+        let rule = format!("always {tag}open {tag}read {tag}close");
+        let said = format!("User: {rule}\n\nClaude: done\n\nUser: no, again");
         let part = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": 0,
                           "conversation_to": 3, "conversation_so_far": said});
         ask("/advice", part).await;
@@ -6091,7 +6093,8 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
         forget(&late).await;
         go.send(()).unwrap();
     };
-    tokio::join!(sweep(&stale), lands);
+    let before = now();
+    tokio::join!(sweep(&before), lands);
     // One graded after it, whose note is kept after any of its own would be.
     ended("xrulelast").await;
     let go_on = async {
@@ -6109,7 +6112,7 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
 }
 
 /// The reviser's answer: a rule for each session it is shown whose conversation has a word starting `xback`, saying
-/// the rest of that word after `xlearned`.
+/// the rest of that word after `xlearned`; and one for the newest shown without its task, saying how many are.
 fn learned(prompt: &str) -> String {
     if !prompt.starts_with("You maintain the rule ledger") {
         return "noted".into();
@@ -6126,7 +6129,12 @@ fn learned(prompt: &str) -> String {
         )
     };
     // Each session is an object of its own in the evidence.
-    let ops: Vec<Value> = prompt.split("\n    {\n").filter_map(rule).collect();
+    let mut ops: Vec<Value> = prompt.split("\n    {\n").filter_map(rule).collect();
+    let bare = |of: &&str| of.contains("\"session\": \"") && of.contains("\"task\": \"\"");
+    let shown: Vec<&str> = prompt.split("\n    {\n").filter(bare).collect();
+    if let Some(of) = shown.first() {
+        ops.extend(rule(&format!("{of} xbackbare{}", shown.len())));
+    }
     json!({"summary": "rules", "ops": ops}).to_string()
 }
 
@@ -6219,7 +6227,7 @@ async fn a_skills_revision_never_says_what_was_forgotten() {
         let (store, who) = (now(), memstore::skill_dream::engine());
         memstore::skill_dream::revise(&store, &scope, &who, &reviser, &skill, true, false).await
     };
-    let second = "0000000002-0000000004";
+    let (first, second) = ("0000000000-0000000002", "0000000002-0000000004");
     // The revision as its readers are given it.
     let read = async || -> Option<String> {
         let store = now();
@@ -6264,6 +6272,24 @@ async fn a_skills_revision_never_says_what_was_forgotten() {
         said.contains("xlearnedone") && !said.contains("xlearnedthree"),
         "{said}"
     );
+
+    // One whose record isn't kept, some of it forgotten as it ended: its revision rests on each part that is left.
+    let bare = begun("bare", "draft the renewal").await;
+    ask(
+        "/sessions/end",
+        json!({"session_id": bare, "outcome": "sent"}),
+    )
+    .await;
+    forget(&bare, second).await;
+    memstore::sessions::flush().await.unwrap();
+    let all = memstore::sessions::list(&now(), &scope).await.unwrap();
+    let row = all.iter().find(|l| l.answer_id == bare).expect("listed");
+    assert!(row.episodes.is_empty(), "{:?}", row.episodes);
+    revise().await.unwrap();
+    let said = read().await.expect("a revision");
+    assert!(said.contains("xlearnedbare3"), "the control: {said}");
+    forget(&bare, first).await;
+    assert_eq!(read().await, None, "an earlier part of it was forgotten");
 }
 
 /// Forgetting a part of a session's conversation takes its author's own records of that session with it, every one
@@ -6365,6 +6391,12 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         .unwrap_or_else(|| panic!("{body}"))
         .to_string();
     let scope = Scope::org(&org).unwrap();
+    // Its model calls are logged, from before any is made.
+    let change = json!({"op": "set_settings", "org": org, "settings": {"train_log": true}});
+    let (status, said) = post(&format!("{s}/admin"), ADMIN_KEY, &change).await;
+    assert_eq!(status, 200, "{said}");
+    let logs = memstore::people::directory::Directory::fresh(&store).await;
+    memstore::extract::train_log::follow(logs.unwrap());
     // The kinds of task a session may be labelled with.
     let map = json!({"categories": {"deals": {"description": "deals", "situations": {
             "renewal": {"when": "a renewal is drafted", "skills": []}}}},
@@ -6446,10 +6478,10 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         let l = list.unwrap().into_iter().find(|l| l.answer_id == id);
         l.expect("listed").episodes.to_vec()
     };
-    let sweep_held = async |judge: &memstore::extract::Extractor| {
+    let sweep_by = async |by: &Store, judge: &memstore::extract::Extractor| {
         let hour = Duration::from_secs(3600);
         let signed = |a: &str| format!("mcp:remember_memory:{a}:");
-        let swept = memstore::sessions::sweep(&stale, &scope, Some(judge), true, hour, signed);
+        let swept = memstore::sessions::sweep(by, &scope, Some(judge), true, hour, signed);
         Store::refreshing_after(hour, swept).await.unwrap();
         memstore::sessions::flush().await.unwrap();
     };
@@ -6571,12 +6603,7 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     // server whose tables are from before the forget too, which lists the session with the record that went.
     assert!(row(&sessions[0]).await.episodes.is_empty());
     assert_eq!(held(&sessions[0]).await, [first.episode_id.as_str()]);
-    let change = json!({"op": "set_settings", "org": org, "settings": {"train_log": true}});
-    let (status, said) = post(&format!("{s}/admin"), ADMIN_KEY, &change).await;
-    assert_eq!(status, 200, "{said}");
-    let logs = || memstore::people::directory::Directory::fresh(&store);
-    memstore::extract::train_log::follow(logs().await.unwrap());
-    sweep_held(&judge).await;
+    sweep_by(&stale, &judge).await;
     let read = seen.lock().unwrap().join("\n");
     assert!(
         !read.contains("xendbackone") && !read.contains("xendbacklive"),
@@ -6602,10 +6629,14 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let logged = |tag: &str| !files_with(log.path(), tag).is_empty();
-    assert!(
-        read.contains("xendstaysone") && logged("xendstaysone") && logged("xendbacktwo"),
-        "the control: {read}"
-    );
+    for tag in ["xendstaysone", "xendbacktwo"] {
+        assert!(
+            read.contains(tag) && logged(tag),
+            "the control, {tag}: {read}"
+        );
+    }
+    // Each ended by now is judged, so the judge is next asked of the one below alone.
+    sweep_by(&now(), &judge).await;
 
     // One forgotten while the judge reads it: nothing is kept of what the judge said, nor of what it was asked.
     let id = start("draft the renewal").await;
@@ -6628,7 +6659,9 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         .await;
         go.send(()).unwrap();
     };
-    tokio::join!(sweep_held(&slow), forgets);
+    // Its tables are read before the forget, and list the session.
+    let before = now();
+    tokio::join!(sweep_by(&before, &slow), forgets);
     let read = seen.lock().unwrap().join("\n");
     assert!(read.contains("xendbackthree"), "the control: {read}");
     let l = row(&id).await;
@@ -6638,7 +6671,7 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     );
     assert!(!logged("xendbackthree") && logged("xendbacktwo"));
     // Judged later on what is left; what the log keeps of that goes as more of it is forgotten.
-    sweep_held(&judge).await;
+    sweep_by(&now(), &judge).await;
     assert!(row(&id).await.session.as_ref().unwrap().verdicts.is_some());
     assert!(logged("xendstaysthree"), "the control");
     ask(
