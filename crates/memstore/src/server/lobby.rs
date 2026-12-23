@@ -32,8 +32,9 @@ impl Lobby {
 
 /// This server's public URL, as clients name it.
 fn public_url() -> String {
-    std::env::var("AMPUP_MEMORY_PUBLIC_URL")
-        .unwrap_or_else(|_| "https://<this AmpUp Memory server>".into())
+    crate::settings::PUBLIC_URL
+        .given()
+        .unwrap_or_else(|| "https://<this AmpUp Memory server>".into())
         .trim_end_matches('/')
         .to_string()
 }

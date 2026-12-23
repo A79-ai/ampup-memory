@@ -4422,7 +4422,7 @@ async fn serve_local(
     memstore::service::refuse_if_taken(port, &dir).await?;
     // Every request reads as the one local caller, with no sign-in: never reachable from another machine.
     // The bind is fixed below whatever the environment says; a different one asked for is a mistake to report.
-    if let Ok(bind) = std::env::var("AMPUP_MEMORY_SERVE_BIND") {
+    if let Some(bind) = memstore::settings::SERVE_BIND.given() {
         anyhow::ensure!(
             bind == "127.0.0.1",
             "--local serves without sign-in, so it binds to 127.0.0.1 only (AMPUP_MEMORY_SERVE_BIND={bind})"

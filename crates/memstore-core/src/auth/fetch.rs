@@ -133,7 +133,7 @@ impl PrivateIssuers {
         let ca = match ca_pem {
             Some(pem) => {
                 let certs = reqwest::Certificate::from_pem_bundle(pem)
-                    .context("AMPUP_MEMORY_PRIVATE_ISSUER_CA")?;
+                    .context(crate::settings::PRIVATE_ISSUER_CA.name)?;
                 anyhow::ensure!(
                     !certs.is_empty(),
                     "AMPUP_MEMORY_PRIVATE_ISSUER_CA holds no certificate"

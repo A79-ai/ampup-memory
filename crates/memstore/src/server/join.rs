@@ -70,9 +70,7 @@ fn from_url(t: &str) -> String {
 /// The link that lets `admin` approve `user` joining `org`, if this server can make one.
 fn approve_link(state: &State, org: &str, user: &str, at: i64, admin: &str) -> Option<String> {
     let key = state.secret_key.as_ref()?;
-    let base = std::env::var("AMPUP_MEMORY_PUBLIC_URL")
-        .ok()
-        .filter(|u| !u.trim().is_empty())?;
+    let base = crate::settings::PUBLIC_URL.given()?;
     let a = Approval {
         org: org.to_string(),
         user: user.to_string(),
@@ -162,7 +160,9 @@ pub(super) async fn notify(state: Arc<State>, org: String, user: String) {
         );
         return;
     };
-    let server = std::env::var("AMPUP_MEMORY_PUBLIC_URL").unwrap_or_else(|_| "AmpUp Memory".into());
+    let server = crate::settings::PUBLIC_URL
+        .given()
+        .unwrap_or_else(|| "AmpUp Memory".into());
     let subject = format!("{user} asked to join {org} on AmpUp Memory");
     // The terminal way, one command a step, each on its own so it copies whole: sign in as an admin, then
     // invite (or decline).

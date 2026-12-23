@@ -49,7 +49,7 @@ enum Cmd {
         #[arg(long)]
         create_org: bool,
         /// Sign in with your personal API key (msk_…) instead of a browser: a cloud agent's machine, CI
-        #[arg(long, env = "AMPUP_MEMORY_API_KEY", hide_env_values = true)]
+        #[arg(long, env = memstore_client::settings::API_KEY.name(), hide_env_values = true)]
         api_key: Option<String>,
     },
     /// Register AmpUp Memory's hooks and MCP server in a coding agent's user config: `hooks install --harness

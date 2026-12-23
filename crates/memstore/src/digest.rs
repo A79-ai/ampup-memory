@@ -1275,9 +1275,8 @@ impl Sender {
         let mailer = mail::from_env().ok_or(
             "no mail is configured (AMPUP_MEMORY_MAIL_FROM with RESEND_API_KEY or MAILERSEND_API_KEY)",
         )?;
-        let public_url = std::env::var("AMPUP_MEMORY_PUBLIC_URL")
-            .ok()
-            .filter(|u| !u.trim().is_empty())
+        let public_url = crate::settings::PUBLIC_URL
+            .given()
             .ok_or("no AMPUP_MEMORY_PUBLIC_URL for the unsubscribe link to open")?;
         let key = SecretKey::from_env()
             .map_err(|e| format!("AMPUP_MEMORY_SECRET_KEY: {e:#}"))?
@@ -1716,13 +1715,8 @@ pub async fn preview(
         i += 1;
         readable.contains(&(i - 1))
     });
-    let unsubscribe = match (
-        SecretKey::from_env(),
-        std::env::var("AMPUP_MEMORY_PUBLIC_URL"),
-    ) {
-        (Ok(Some(key)), Ok(base)) if !base.trim().is_empty() => {
-            Some(unsubscribe_link(&key, &base, org, &person))
-        }
+    let unsubscribe = match (SecretKey::from_env(), crate::settings::PUBLIC_URL.given()) {
+        (Ok(Some(key)), Some(base)) => Some(unsubscribe_link(&key, &base, org, &person)),
         _ => None,
     };
     preview_in(

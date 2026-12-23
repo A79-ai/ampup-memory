@@ -2319,8 +2319,7 @@ pub fn readers_through_directory() {
 /// a scope to callers the directory never sees (a keys file, a fixed or gateway identity, `?scope=`): they read
 /// it with only the groups they bring.
 pub(crate) fn readers_hold_org_wide() -> bool {
-    DIRECTORY_READERS.load(std::sync::atomic::Ordering::Relaxed)
-        || std::env::var("AMPUP_MEMORY_DIRECTORY").is_ok_and(|v| v == "required")
+    DIRECTORY_READERS.load(std::sync::atomic::Ordering::Relaxed) || settings::DIRECTORY.get()
 }
 
 /// The text extraction reads of `ep`: its body, but for a session's ([`session_source`]) only the turns that are the

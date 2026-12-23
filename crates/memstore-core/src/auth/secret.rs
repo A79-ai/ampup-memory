@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 
 /// The server's key for sealing secrets: 32 bytes, base64 or hex.
-pub const KEY_ENV: &str = "AMPUP_MEMORY_SECRET_KEY";
+pub const KEY_ENV: &str = crate::settings::SECRET_KEY.name;
 const SEALED: &str = "sealed:";
 const ENV: &str = "env:";
 const NONCE: usize = 12;
@@ -50,10 +50,10 @@ impl SecretKey {
 
     /// `AMPUP_MEMORY_SECRET_KEY`, if set.
     pub fn from_env() -> Result<Option<Self>> {
-        match std::env::var(KEY_ENV).ok().filter(|v| !v.trim().is_empty()) {
-            None => Ok(None),
-            Some(v) => Self::parse(&v).map(Some),
-        }
+        crate::settings::SECRET_KEY
+            .given()
+            .map(|v| Self::parse(&v))
+            .transpose()
     }
 
     /// `sealed:<base64 nonce+ciphertext>`, bound to `context` (the org): it opens for that org only.
