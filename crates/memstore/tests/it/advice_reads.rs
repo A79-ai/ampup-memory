@@ -28,7 +28,7 @@ const WORDS: [&str; 5] = ["xdeadlock", "xonboard", "xsecret", "xtriage", "xcarol
 
 /// A routing model (OpenAI-compatible) that answers with the key of the line whose text holds the word the question
 /// asks by, or `none`, and records every prompt.
-async fn router(seen: Arc<Mutex<Vec<String>>>) -> u16 {
+pub(crate) async fn router(seen: Arc<Mutex<Vec<String>>>) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -117,7 +117,7 @@ fn doc(source: &str, key: &str, body: &str, acl: &[&str]) -> Episode {
 }
 
 /// A compiled skill whose own steps (no AIP graph) carry `text`.
-fn skill(slug: &str, text: &str, acl: &[&str]) -> Episode {
+pub(crate) fn skill(slug: &str, text: &str, acl: &[&str]) -> Episode {
     let meta = json!({"slug": slug, "acl": acl, "sources": [], "compiler": "test"});
     doc(
         "compile:skills",
@@ -129,7 +129,7 @@ fn skill(slug: &str, text: &str, acl: &[&str]) -> Episode {
     )
 }
 
-fn index(name: &str, lines: &[(&str, &str)], acl: &[&str]) -> Episode {
+pub(crate) fn index(name: &str, lines: &[(&str, &str)], acl: &[&str]) -> Episode {
     let body: String = lines
         .iter()
         .map(|(slug, when)| format!("- `{slug}`: {when} (`aip/{slug}`)\n"))
