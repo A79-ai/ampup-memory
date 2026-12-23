@@ -122,7 +122,6 @@ manifest and the steps to make it are in [self-hosting](self-hosting.md#sources-
 | `ampup-memory compile <scope> [--sources kb:,…] [--branch b] [--limit N] [--local DIR]` | Compile skills and AIP graphs. |
 | `ampup-memory extract [scope] [--limit N] [--dry-run] [--branch b] [--local DIR]` | Extract facts once. |
 | `ampup-memory backfill <scope> [--dry-run] [--max-episodes N] [--max-usd X] [--local DIR]` | Read history with the current schema. |
-| `ampup-memory aggregate [scope] [--now] [--subject s] [--dry-run] [--local DIR]` | Summarise subjects. |
 | `ampup-memory dream [scope] [--dry-run] [--calls N] [--local DIR]` | Run a dream pass. |
 | `ampup-memory digest preview --person <email> [--org o] [--week last\|this\|2026-W46\|<day>] [--html file] [--json] [--server url \| --local DIR]` | Print a person's weekly digest (subject and text; `--html` writes its HTML part), sending nothing. `--server` asks a running server: a `serve --local` one previews anyone's, another the caller's own or, for an org admin, a member's ([configuration.md](configuration.md#mail-and-the-weekly-digest)). |
 | `ampup-memory digest send [--org o] [--week w] [--person email] [--local DIR]` | Send a week's digests now, as the server does on Mondays, once per person and week. Needs mail configured. |

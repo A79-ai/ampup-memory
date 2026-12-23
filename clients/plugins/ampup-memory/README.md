@@ -20,8 +20,7 @@ The skills:
   corrections, decisions and procedures, for them alone, without being asked (AmpUp Memory shares one with the team
   once at least three people have said the same); never ephemeral chat or secrets. Forget with confirmation.
 
-As with mem0's and Zep's plugins, the skills are about using memory, not about one domain: which subjects get a
-summary, and what it scores, is the team's schema's choice.
+As with mem0's and Zep's plugins, the skills are about using memory, not about one domain.
 
 ## In Claude Code
 
@@ -106,6 +105,12 @@ the plugin itself, in Claude Code's managed settings:
   "env": { "AMPUP_MEMORY_URL": "https://memory.example.com", "AMPUP_MEMORY_ORG": "acme" }
 }
 ```
+
+Once signed in, `/ampup-memory:login` asks two things, where they apply, and does only what you say yes to: whether to send
+Claude Code's own OpenTelemetry to the same org (each call's timings, tokens and cost; it carries your prompts, tool inputs
+and outputs and Claude's answers, read by you and the org's admins, and is set in Claude Code's `settings.json`), and, where
+the memory has none of your sessions yet, whether to index your last 30 days of them. `ampup-memory-client telemetry on|off`
+switches the first at any time, and `/ampup-memory:index` does the second.
 
 While nobody is signed in on a machine, a session's start tells Claude to say once that `/ampup-memory:login` turns
 memory on. `/ampup-memory:status` (`ampup-memory-client doctor` in a terminal) checks it all.

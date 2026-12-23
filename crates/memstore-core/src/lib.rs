@@ -29,6 +29,7 @@ pub mod coded;
 pub mod conflicts;
 pub mod corroboration;
 pub mod cpu;
+pub mod crash;
 pub mod episode_types;
 pub mod fact_id;
 pub mod fact_rows;
@@ -59,6 +60,7 @@ pub mod otel_spans;
 pub mod retention;
 pub mod retry;
 pub mod reuse;
+pub mod rounds;
 pub mod running;
 pub mod scripts;
 pub mod search;
@@ -269,8 +271,9 @@ static ONCE_JUDGED: std::sync::LazyLock<Mutex<HashMap<String, bool>>> =
 /// Most pairs [`ONCE_JUDGED`] holds before it starts again.
 const ONCE_JUDGED_MAX: usize = 100_000;
 
-/// What the summariser derived per subject (GM4, [`aggregate`]): item statuses, element scores, flags.
-/// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
+/// Per-subject summaries an earlier version of the engine wrote (item statuses, element scores, flags) and the
+/// audiences it was asked for: nothing writes or serves them now, and they are deleted as the episodes, people and
+/// orgs they rest on are.
 pub const AGGREGATES: &str = "aggregates";
 pub const AGG_REQUESTS: &str = "aggregate_requests";
 pub const QA_LOG: &str = "qa_log";
@@ -290,8 +293,7 @@ const DIRECTORY_SNAPSHOT: &str = "directory_snapshot";
 /// When service keys were last used (`memory_system.key_usage`): one row per key per flush, written by
 /// servers at most once per key per hour, kept apart from the directory so its log stays small.
 const KEY_USAGE: &str = "key_usage";
-/// The usage book (`crate::usage`): each hour's counters as a server last wrote them, a row per hour per
-/// write (every few minutes while it changes); the newest row of an hour holds.
+/// The usage book an older engine kept: nothing reads or writes it now, but the table may still stand.
 const USAGE_HOURS: &str = "usage_hours";
 
 /// A scope is a physical namespace, so the catalog's own grants enforce it in every engine.
@@ -393,7 +395,7 @@ impl std::fmt::Display for Scope {
 
 pub use fact_id::FactId;
 pub use fact_rows::{DecodedFact, FactRows};
-pub use memstore_client::{check_name, naming};
+pub use memstore_client::{check_name, naming, settings};
 pub(crate) use retry::with_retries;
 pub use retry::{is_transient, wait_hint};
 pub use shared_str::SharedStr;
@@ -1414,11 +1416,6 @@ impl Ledger {
     /// [`Ledger::reachable`] as a walk of [`Ledger::graph`].
     pub(crate) fn reach(&self, from: &[String]) -> Reach {
         self.graph().reach(from)
-    }
-
-    /// Every branch with a commit.
-    fn branches(&self) -> BTreeSet<&str> {
-        self.rows.iter().map(|r| r.branch.as_str()).collect()
     }
 
     fn visible(&self, branch: &str) -> HashSet<String> {
@@ -2532,52 +2529,6 @@ fn only_uncommitted_rows(was: &[RecordBatch], now: &[RecordBatch], ledger: &[Rec
         })
 }
 
-/// [`Store::scope_ledger_label`] of `ns`'s rows in `batches`: `<rows>:<sha256>`, the SHA-256 over each row's own
-/// SHA-256 (every column, each length-prefixed, a null marked apart from any value), sorted.
-fn scope_ledger_label(batches: &[RecordBatch], ns: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut rows: Vec<[u8; 32]> = vec![];
-    for batch in batches {
-        let text = |c: &str| text_of(batch, c);
-        let Some(scope) = text("scope") else {
-            continue;
-        };
-        let columns = ["commit_id", "branch", "actor", "parents"].map(text);
-        let at = batch
-            .column_by_name("recorded_at")
-            .map(|c| c.as_primitive::<TimestampMicrosecondType>());
-        for i in 0..batch.num_rows() {
-            if scope.is_null(i) || scope.value(i) != ns {
-                continue;
-            }
-            let mut h = Sha256::new();
-            let mut field = |v: Option<&[u8]>| match v {
-                None => h.update([0u8]),
-                Some(v) => {
-                    h.update([1u8]);
-                    h.update((v.len() as u64).to_le_bytes());
-                    h.update(v);
-                }
-            };
-            for c in &columns {
-                field(c.filter(|c| !c.is_null(i)).map(|c| c.value(i).as_bytes()));
-            }
-            let at = at
-                .filter(|a| !a.is_null(i))
-                .map(|a| a.value(i).to_le_bytes());
-            field(at.as_ref().map(|a| &a[..]));
-            rows.push(h.finalize().into());
-        }
-    }
-    rows.sort_unstable();
-    let mut all = Sha256::new();
-    for r in &rows {
-        all.update(r);
-    }
-    let hex: String = all.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    format!("{}:{hex}", rows.len())
-}
-
 /// This scope's rows of the ledger, order-blind: how many, and two independent sums of their hashes.
 type LedgerPrint = (usize, u64, u64);
 
@@ -2670,8 +2621,8 @@ type OnLoss = fn(&str, bool);
 static ON_LOSS: Mutex<Vec<OnLoss>> = Mutex::new(Vec::new());
 
 /// Have `f` told of every loss this process counts from now on ([`LOSSES`]): the namespace, and whether every
-/// namespace under it (`<ns>__…`) lost too. What keeps copies of memory outside this crate (the answers shared
-/// between servers, what the sources' index holds of the facts table) purges them there, so every path that counts
+/// namespace under it (`<ns>__…`) lost too. What keeps copies of memory outside this crate (what the
+/// sources' index holds of the facts table) purges them there, so every path that counts
 /// a loss also purges. Each `f` once: a second call with the same one is ignored.
 pub fn on_loss(f: OnLoss) {
     let mut told = ON_LOSS.lock().unwrap();
@@ -2858,13 +2809,6 @@ impl Vis {
     /// ([`Vis::extended`]) go back to. Two states with the same time were made with no full build between them.
     pub fn full_build_at(&self) -> Instant {
         self.full_at
-    }
-
-    /// When the next episode this state holds ages out under the scope's retention policy (µs since the epoch): no
-    /// table is written when it does, so anything worked out from this state holds only until then. None: nothing
-    /// ages out.
-    pub fn fresh_until(&self) -> Option<i64> {
-        self.fresh_until
     }
 
     /// Why this main state, built from the tables `built_from`, must be built again before a read of the tables
@@ -4602,13 +4546,6 @@ impl Vis {
         b
     }
 
-    /// What of the reader this state reads: their ACL tokens that grant an episode here, and whether they read
-    /// everything ([`auth::AclIndex::matched`]). Every read of a state that turns on its reader goes through
-    /// [`Vis::seen`], the episodes these grant, so two readers with the same ones read the same of this state.
-    pub fn reader_entries(&self, who: &Principal) -> Vec<String> {
-        self.index.matched(&who.tokens)
-    }
-
     /// Every episode the reader may see, when there are at most `max`: a narrow reader's whole visible set,
     /// which search hands to the index as a prefilter instead of ranking everyone's and filtering after.
     /// `None` for a wide reader, who is filtered after ranking.
@@ -4632,7 +4569,7 @@ impl Vis {
     /// Who said what an episode holds ([`origin::sayer`]), as a number only this state compares; None for one this
     /// state doesn't hold, or one of the engine's own documents.
     /// Whether a reader is kept from `f`: retracted by id, or a copy of a sentence its sayer forgot
-    /// ([`Vis::quotes_forgotten`]). For the readers that check facts without [`Vis::allows`] (summaries, dreams).
+    /// ([`Vis::quotes_forgotten`]). For the readers that check facts without [`Vis::allows`] (sharing, dreams).
     pub fn withheld(&self, f: &Fact) -> bool {
         self.retracted_facts.contains(&f.fact_id) || self.quotes_forgotten(f)
     }
@@ -6353,11 +6290,10 @@ struct Group {
     leading: bool,
 }
 
-/// Where a group commit's time went ([`Store::commit_batch`]): the adds-only check, the tables' appends (all, then
-/// the slowest scope's for episodes, facts, extractions and closures), and the ledger's compare-and-set.
+/// Where a group commit's time went ([`Store::commit_batch`]): the tables' appends (all, then the slowest scope's
+/// for episodes, facts, extractions and closures), and the ledger's compare-and-set.
 #[derive(Default)]
 struct CommitTimes {
-    adds_only: Duration,
     appends: Duration,
     tables: [Duration; 4],
     ledger: Duration,
@@ -6390,8 +6326,8 @@ impl CommitTimes {
         let scopes: BTreeSet<String> = batch.iter().map(|p| p.scope.namespace()).collect();
         eprintln!(
             "group commit {} in {} ms: {} commits ({} episodes, {} facts, {} extractions, {} closures) to {} \
-             scopes, the longest queued {} ms before it; adds-only check {} ms, appends {} ms (episodes {}, \
-             facts {}, extractions {}, closures {}), ledger {} ms",
+             scopes, the longest queued {} ms before it; appends {} ms (episodes {}, facts {}, \
+             extractions {}, closures {}), ledger {} ms",
             if ok { "landed" } else { "failed" },
             ms(took),
             batch.len(),
@@ -6401,7 +6337,6 @@ impl CommitTimes {
             n(|p| p.closures.len()),
             scopes.len(),
             ms(waited),
-            ms(self.adds_only),
             ms(self.appends),
             ms(self.tables[0]),
             ms(self.tables[1]),
@@ -6610,7 +6545,7 @@ impl Store {
         Store {
             catalog: Arc::new(std::sync::RwLock::new(catalog)),
             cache: Arc::default(),
-            max_staleness: env_millis("AMPUP_MEMORY_MAX_STALENESS_MS", 1000),
+            max_staleness: Duration::from_millis(settings::MAX_STALENESS_MS.get()),
             hard_staleness: env_millis("AMPUP_MEMORY_HARD_STALENESS_MS", 60_000),
             plans: Arc::default(),
             plan_generation: Arc::default(),
@@ -7626,16 +7561,6 @@ impl Store {
         Ok(id)
     }
 
-    /// Step 1 of [`Store::close_facts`] on main: the episodes and closure rows under a commit id
-    /// with no ledger row, so none of it is visible yet.
-    pub async fn write_pending_closures(
-        &self,
-        scope: &Scope,
-        closures: &[(&FactId, i64, &Episode)],
-    ) -> Result<String> {
-        self.write_closures(scope, MAIN, closures).await
-    }
-
     async fn write_closures(
         &self,
         scope: &Scope,
@@ -8432,32 +8357,7 @@ impl Store {
         Ok(done)
     }
 
-    /// Committed episodes on main that `extractor` hasn't read, oldest first, at most `limit`, with their
-    /// bodies, and apart the ids of those whose body couldn't be read. For the engine's own extraction,
-    /// which reads every episode whatever its ACL; the facts it writes cite them, so readers still see only
-    /// what the episodes allow.
-    pub async fn to_extract(
-        &self,
-        scope: &Scope,
-        extractor: &str,
-        limit: usize,
-    ) -> Result<(Vec<Episode>, Vec<String>)> {
-        self.to_extract_on(scope, MAIN, extractor, limit).await
-    }
-
-    /// [`Store::to_extract`] on `branch`. Each episode carries its document key, if it is a version of one.
-    pub async fn to_extract_on(
-        &self,
-        scope: &Scope,
-        branch: &str,
-        extractor: &str,
-        limit: usize,
-    ) -> Result<(Vec<Episode>, Vec<String>)> {
-        self.to_extract_where_on(scope, branch, extractor, limit, &|_| true)
-            .await
-    }
-
-    /// [`Store::to_extract_on`] for a reader whose output a record's newer version overwrites (the compiler's
+    /// [`Store::to_extract_where_on`] for a reader whose output a record's newer version overwrites (the compiler's
     /// library, which the newest version it read updated): a version a newer one superseded and that was written
     /// again since reads as unread, as a new episode does, so what it says is read back in. Facts need no such
     /// read: the ones an episode supports come back with it.
@@ -8473,7 +8373,10 @@ impl Store {
             .await
     }
 
-    /// [`Store::to_extract`], of the episodes `keep` takes (judged on their source, time and subjects,
+    /// Committed episodes on main that `extractor` hasn't read, oldest first, at most `limit`, with their
+    /// bodies, and apart the ids of those whose body couldn't be read. For the engine's own extraction,
+    /// which reads every episode whatever its ACL; the facts it writes cite them, so readers still see only
+    /// what the episodes allow. Only the episodes `keep` takes (judged on their source, time and subjects,
     /// before any body is read): each extraction path picks its own episodes before the limit applies, so
     /// one path never starves on episodes another owns.
     pub async fn to_extract_where(
@@ -8487,7 +8390,7 @@ impl Store {
             .await
     }
 
-    /// [`Store::to_extract_where`] on `branch`.
+    /// [`Store::to_extract_where`] on `branch`. Each episode carries its document key, if it is a version of one.
     pub async fn to_extract_where_on(
         &self,
         scope: &Scope,
@@ -8499,21 +8402,6 @@ impl Store {
         let done = self.read_by_any_model(scope, branch, extractor).await?;
         self.unread(scope, branch, &done, limit, keep, false, None)
             .await
-    }
-
-    /// The newest `limit` episodes on main that `keep` takes, with their bodies, whether or not anything has
-    /// read them.
-    pub async fn newest_where(
-        &self,
-        scope: &Scope,
-        limit: usize,
-        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
-    ) -> Result<Vec<Episode>> {
-        // Nothing counts as read.
-        Ok(self
-            .unread(scope, MAIN, &HashSet::new(), limit, keep, true, None)
-            .await?
-            .0)
     }
 
     /// [`Store::to_extract_where`], newest first: a backfill reads recent history before old.
@@ -8792,29 +8680,6 @@ impl Store {
                 .map(|(id, _)| id)
                 .collect()
         }))
-    }
-
-    /// How far `extractor` has read the episodes `keep` takes on `branch`: how many it has read, and how many
-    /// are still to read. Counted from the episodes' heads alone, no body is read.
-    pub async fn extraction_progress_on(
-        &self,
-        scope: &Scope,
-        branch: &str,
-        extractor: &str,
-        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
-    ) -> Result<(usize, usize)> {
-        let done = self.extracted_on(scope, branch, extractor).await?;
-        let (heads, _) = self.episode_heads(scope, branch).await?;
-        Ok(heads
-            .iter()
-            .filter(|e| keep(e))
-            .fold((0, 0), |(read, left), e| {
-                if done.contains(&e.episode_id) {
-                    (read + 1, left)
-                } else {
-                    (read, left + 1)
-                }
-            }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9096,7 +8961,9 @@ impl Store {
         let added = {
             let (last, ns, built_from, now) =
                 (last.clone(), ns.clone(), built_from.clone(), now.clone());
-            tokio::task::spawn_blocking(move || last.only_added(&ns, &built_from, &now)).await?
+            tokio::task::spawn_blocking(move || last.only_added(&ns, &built_from, &now))
+                .await
+                .map_err(crate::crash::stopped)?
         };
         let added = match added {
             Ok(added) => added,
@@ -9246,7 +9113,8 @@ impl Store {
             }
             ok
         })
-        .await?)
+        .await
+        .map_err(crate::crash::stopped)?)
     }
 
     /// [`Store::held_as_is`], or, `any_time`, [`Store::held_but_time`].
@@ -9374,7 +9242,8 @@ impl Store {
             }
             HeldAsIs { same, current }
         })
-        .await?)
+        .await
+        .map_err(crate::crash::stopped)?)
     }
 
     /// Commit whatever is queued, batch after batch, until the queue is empty.
@@ -9533,43 +9402,18 @@ impl Store {
             e.2.extend(p.extractions.iter().map(|x| (id.as_str(), x)));
             e.3.extend(p.closures.iter().map(|x| (id.as_str(), x)));
         }
-        // Each scope's appends say whether its commits here only add ([`Store::adds_only_tag`]).
-        let mut tags: HashMap<String, String> = HashMap::new();
-        if adds_only_checked() {
-            let mut of_ns: BTreeMap<String, Vec<(&PendingCommit, &str)>> = BTreeMap::new();
-            for (p, id) in batch.iter().zip(ids) {
-                of_ns
-                    .entry(p.scope.namespace())
-                    .or_default()
-                    .push((p, id.as_str()));
-            }
-            let at = Instant::now();
-            for (ns, commits) in &of_ns {
-                if let Some(tag) = self.adds_only_tag(ns, commits).await {
-                    tags.insert(ns.clone(), tag);
-                }
-            }
-            took.adds_only = at.elapsed();
-        }
         // Each table's append, timed: the slowest of the scopes' for each table.
         let slowest = std::sync::Mutex::new([Duration::ZERO; 4]);
         let at = Instant::now();
         futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| {
-            let tag = tags.get(ns).cloned();
             let slowest = &slowest;
             async move {
-                let writes = async {
-                    tokio::try_join!(
-                        timed(slowest, 0, self.write_episodes(ns, eps)),
-                        timed(slowest, 1, self.write_facts(ns, fs)),
-                        timed(slowest, 2, self.write_extractions(ns, xs)),
-                        timed(slowest, 3, self.write_closure_rows(ns, cs))
-                    )
-                };
-                match tag {
-                    Some(tag) => adds_only(ns, &[EPISODES, FACTS, EXTRACTIONS], tag, writes).await,
-                    None => writes.await,
-                }
+                tokio::try_join!(
+                    timed(slowest, 0, self.write_episodes(ns, eps)),
+                    timed(slowest, 1, self.write_facts(ns, fs)),
+                    timed(slowest, 2, self.write_extractions(ns, xs)),
+                    timed(slowest, 3, self.write_closure_rows(ns, cs))
+                )
             }
         }))
         .await?;
@@ -9595,74 +9439,6 @@ impl Store {
         let r = self.append_ledger_rows(&entries).await;
         took.ledger = at.elapsed();
         r
-    }
-
-    /// [`ADDS_ONLY_PROP`]'s value for this batch's `commits` (with their ids, in the batch's order) to namespace
-    /// `ns`, when every one only adds to what main's readers may read; none otherwise, and their appends carry none.
-    /// Each must be on main, end no fact (no closure), and write only:
-    /// - episodes new to the scope: no row of the episodes table has its id, read after main's heads (so every
-    ///   commit those heads hold is in it), and none twice here. An id written again is a forget, a narrowed ACL or
-    ///   a change of what it says; a row of a commit not yet landed counts too. Not a version of a document (a new
-    ///   version hides the old one from who reads it), nor one of the engine's own records (a dream's decision or a
-    ///   review, a conflict's record: each changes what others show);
-    /// - the note facts of those episodes (`note:<episode>`, `note:<episode>@<entity>`: each a new id, of a
-    ///   predicate kept many-valued wherever a note is kept): a fact extraction writes may be an old fact written
-    ///   again under its id, or a newer value of a one-valued predicate, hiding the older;
-    /// - the extraction records of those episodes (one of an episode read before may stand for facts retired).
-    ///
-    /// The value names main's heads as read: a reader takes the commits for additions only when the first one's
-    /// ledger row names them as its parents. An error reading either refuses.
-    async fn adds_only_tag(&self, ns: &str, commits: &[(&PendingCommit, &str)]) -> Option<String> {
-        let mut ids: HashSet<&str> = HashSet::new();
-        for (p, _) in commits {
-            if p.branch != MAIN || !p.closures.is_empty() {
-                return None;
-            }
-            let own: HashSet<&str> = p.episodes.iter().map(|e| e.episode_id.as_str()).collect();
-            for e in p.episodes.iter() {
-                if e.document.is_some()
-                    || episode_types::engine_source(&e.source)
-                    || !ids.insert(e.episode_id.as_str())
-                {
-                    return None;
-                }
-            }
-            // A note's own fact ([`is_note_fact`]: its id, entity, predicate and one source all the note's), of one
-            // of these episodes: never a fact under a note's id about some other thing, whose value may hide another.
-            let notes = p.facts.iter().all(|f| {
-                is_note_fact(f) && f.source_episodes.iter().all(|e| own.contains(e.as_str()))
-            });
-            if !notes
-                || !p
-                    .extractions
-                    .iter()
-                    .all(|x| own.contains(x.episode_id.as_str()))
-            {
-                return None;
-            }
-        }
-        // No episode: nothing either written to the tables marked, or only a fact or a record of none.
-        if ids.is_empty() {
-            return None;
-        }
-        let order: Vec<&str> = commits.iter().map(|(_, id)| *id).collect();
-        let ledger = self.ledger_now().await.ok()?;
-        let mut heads = self.ledger_at(ns, &ledger.rows).await.heads(MAIN);
-        heads.sort();
-        let episodes = {
-            let loading = self.cache.loading(&format!("{ns}.{EPISODES}"));
-            let _turn = loading.lock().await;
-            refresh(&*self.catalog(), &self.cache, ns, EPISODES)
-                .await
-                .ok()?
-        };
-        for b in episodes.rows.iter() {
-            let col = b.column_by_name("episode_id")?.as_string::<i32>();
-            if (0..b.num_rows()).any(|i| !col.is_null(i) && ids.contains(col.value(i))) {
-                return None;
-            }
-        }
-        Some(adds_only_value(Some(&heads), &order))
     }
 
     /// Append several commits' ledger rows in one compare-and-set. Within the batch, each
@@ -10934,7 +10710,8 @@ impl Store {
                 tokio::task::spawn_blocking(move || {
                     of.branch_unchanged(&on, &b, &built_from, &stamp).is_ok()
                 })
-                .await?
+                .await
+                .map_err(crate::crash::stopped)?
             });
         Ok(same.then(|| Session {
             scope: scope.clone(),
@@ -10994,7 +10771,8 @@ impl Store {
         let added = match tokio::task::spawn_blocking(move || {
             of.only_added_past(&on, &built_from, &now, true)
         })
-        .await?
+        .await
+        .map_err(crate::crash::stopped)?
         {
             Ok(added) if added.fresh_until.is_none_or(|t| now_micros() < t) => added,
             Ok(_) => return Ok(Err("main's state aged out")),
@@ -11549,13 +11327,6 @@ impl Store {
             Some((at, Some(was), f)) if was == sid || at >= t0 => Ok(Probe::Unchanged(f)),
             _ => Ok(Probe::Unknown),
         }
-    }
-
-    /// Where the catalog keeps the system tables (`memory_system`): the ledger's location without its last
-    /// segment, e.g. `gs://bucket/warehouse/memory_system`. Small objects the servers on this catalog share
-    /// (the background writer's lease) live under it.
-    pub async fn system_location(&self) -> Result<String> {
-        Ok(self.system_storage().await?.system)
     }
 
     /// Where the system tables are kept, and how the catalog reaches them: the ledger's own location and
@@ -12136,82 +11907,6 @@ impl Store {
         Ok(out)
     }
 
-    /// The usage book as last written (`crate::usage`): each hour's newest row, by the hour's start.
-    pub async fn usage_hours(&self) -> Result<Vec<(chrono::DateTime<chrono::Utc>, usage::Bucket)>> {
-        let batches = self.side_rows(SYSTEM_NS, USAGE_HOURS).await?;
-        let mut newest: HashMap<i64, (i64, String)> = HashMap::new();
-        for b in batches.iter() {
-            let (hour, written, record) = (
-                timestamps(b, "hour"),
-                timestamps(b, "written_at"),
-                strings(b, "record"),
-            );
-            for i in 0..b.num_rows() {
-                let (Some(h), w) = (hour[i], written[i].unwrap_or_default()) else {
-                    continue;
-                };
-                if newest.get(&h).is_none_or(|(at, _)| w >= *at) {
-                    newest.insert(h, (w, record[i].clone()));
-                }
-            }
-        }
-        let mut out = vec![];
-        for (h, (_, record)) in newest {
-            let Some(hour) = chrono::DateTime::from_timestamp_micros(h) else {
-                continue;
-            };
-            match serde_json::from_str(&record) {
-                Ok(b) => out.push((hour, b)),
-                Err(e) => eprintln!("usage: the {hour} row doesn't read ({e}); skipped"),
-            }
-        }
-        out.sort_by_key(|(h, _)| *h);
-        Ok(out)
-    }
-
-    /// Write hours of the usage book, one append for all.
-    pub async fn append_usage_hours(
-        &self,
-        hours: &[(chrono::DateTime<chrono::Utc>, usage::Bucket)],
-    ) -> Result<()> {
-        if hours.is_empty() {
-            return Ok(());
-        }
-        self.ensure_table(SYSTEM_NS, USAGE_HOURS, usage_hours_schema()?)
-            .await?;
-        self.no_side_table
-            .lock()
-            .unwrap()
-            .remove(&format!("{SYSTEM_NS}.{USAGE_HOURS}"));
-        let now = now_micros();
-        let records = hours
-            .iter()
-            .map(|(_, b)| serde_json::to_string(b))
-            .collect::<Result<Vec<_>, _>>()?;
-        let table = self.table(SYSTEM_NS, USAGE_HOURS).await?;
-        append(
-            &*self.catalog(),
-            &table,
-            vec![
-                (
-                    "hour",
-                    ts(hours.iter().map(|(h, _)| Some(h.timestamp_micros()))),
-                ),
-                ("written_at", ts(hours.iter().map(|_| Some(now)))),
-                (
-                    "record",
-                    Arc::new(StringArray::from(
-                        records.iter().map(|r| Some(r.as_str())).collect::<Vec<_>>(),
-                    )) as ArrayRef,
-                ),
-            ],
-            OnConflict::Recommit,
-        )
-        .await?;
-        self.invalidate(SYSTEM_NS, USAGE_HOURS);
-        Ok(())
-    }
-
     /// Record that keys were used: `(sha256, org, name, µs since the epoch)`, one append for all. The uses of a
     /// key the directory, read now, no longer has in that org (the org deleted, or created again since) are left
     /// out ([`audit::key_use_stays`]); any whose org's delete committed while they were written are taken out
@@ -12567,7 +12262,8 @@ impl Store {
                     let (of, on, from, now) =
                         (last.clone(), ns.clone(), built_from.clone(), stamp.clone());
                     tokio::task::spawn_blocking(move || of.only_added(&on, &from, &now))
-                        .await?
+                        .await
+                        .map_err(crate::crash::stopped)?
                         .map(|a| (Arc::new(a), false))
                 }
             };
@@ -12583,7 +12279,8 @@ impl Store {
                     let (of, on, from, now) =
                         (last.clone(), ns.clone(), built_from.clone(), stamp.clone());
                     tokio::task::spawn_blocking(move || of.only_added_past(&on, &from, &now, true))
-                        .await?
+                        .await
+                        .map_err(crate::crash::stopped)?
                         .map(|a| (Arc::new(a), true))
                 }
                 found => found,
@@ -12672,8 +12369,9 @@ impl Store {
                 if vis_oracle() {
                     // It was built from a ledger holding at least every row of this scope the reader's did.
                     let (rows, of) = (ledger.rows.clone(), ns.clone());
-                    let mine =
-                        tokio::task::spawn_blocking(move || ledger_print(&rows, &of)).await?;
+                    let mine = tokio::task::spawn_blocking(move || ledger_print(&rows, &of))
+                        .await
+                        .map_err(crate::crash::stopped)?;
                     if v.ledger_print.0 < mine.0 {
                         metrics::VIS_ORACLE_DIVERGENCE.inc();
                         eprintln!(
@@ -12708,7 +12406,8 @@ impl Store {
                 let (of, on, now) = (last.clone(), ns.clone(), stamp.clone());
                 let found =
                     tokio::task::spawn_blocking(move || of.only_added(&on, &built_from, &now))
-                        .await?;
+                        .await
+                        .map_err(crate::crash::stopped)?;
                 if let Ok(added) = found {
                     drop((building, held));
                     let added = Arc::new(added);
@@ -12769,8 +12468,10 @@ impl Store {
                 .await
         };
         match VIS_BACKGROUND.try_with(|_| ()).is_ok() {
-            true => tokio::spawn(VIS_BACKGROUND.scope((), build)).await?,
-            false => tokio::spawn(build).await?,
+            true => tokio::spawn(VIS_BACKGROUND.scope((), build))
+                .await
+                .map_err(crate::crash::stopped)?,
+            false => tokio::spawn(build).await.map_err(crate::crash::stopped)?,
         }
     }
 
@@ -12803,7 +12504,10 @@ impl Store {
             let _turn = priority::heavy_turn().await;
             let _running = running::running(format!("visibility full build {} {}", key.0, key.1));
             let started = Instant::now();
-            let (fresh, steps) = match tokio::task::spawn_blocking(full).await {
+            let (fresh, steps) = match tokio::task::spawn_blocking(full)
+                .await
+                .map_err(crate::crash::stopped)
+            {
                 Ok(Ok(built)) => built,
                 Ok(Err(e)) => {
                     eprintln!(
@@ -12896,6 +12600,7 @@ impl Store {
                     f.extended(&ns, &from, &to, print, at, false)
                 })
                 .await
+                .map_err(crate::crash::stopped)
                 {
                     Ok(Ok((next, _))) => Arc::new(next),
                     Ok(Err(why)) => {
@@ -13008,7 +12713,9 @@ impl Store {
         // is a commit of this scope or a change to one of its own tables, so it is never kept past one.
         let print = {
             let (rows, ns) = (ledger.rows.clone(), ns.clone());
-            tokio::task::spawn_blocking(move || ledger_print(&rows, &ns)).await?
+            tokio::task::spawn_blocking(move || ledger_print(&rows, &ns))
+                .await
+                .map_err(crate::crash::stopped)?
         };
         // The state and the stamp it was built from, read together: a build that finished meanwhile must not
         // lend its stamp to an older state.
@@ -13078,7 +12785,8 @@ impl Store {
                         .branch_unchanged(&ns, &on, &built_from, &stamp)
                         .map(|()| (p, "kept", vec![])),
                 })
-                .await?
+                .await
+                .map_err(crate::crash::stopped)?
             }
             Some(_) => Err("pinned, past its freshness, or its periodic full build overdue"),
             None => Err("none cached"),
@@ -13372,7 +13080,9 @@ impl Store {
                     // A build of the same tables: the state made from the last one must be the same, nothing more
                     // nor less.
                     let prev = prev.clone();
-                    let (fresh, _) = tokio::task::spawn_blocking(move || full(prev)).await??;
+                    let (fresh, _) = tokio::task::spawn_blocking(move || full(prev))
+                        .await
+                        .map_err(crate::crash::stopped)??;
                     // A branch's kept state keeps the print it was built with: the scope's ledger moved, so
                     // the next read checks the branch again ([`Vis::branch_unchanged`]) instead of keeping
                     // it on the print alone.
@@ -13423,7 +13133,9 @@ impl Store {
             Err(why) => {
                 metrics::VIS_BUILDS.with_label_values(&["full"]).inc();
                 let prev = prev.clone();
-                let (vis, steps) = tokio::task::spawn_blocking(move || full(prev)).await??;
+                let (vis, steps) = tokio::task::spawn_blocking(move || full(prev))
+                    .await
+                    .map_err(crate::crash::stopped)??;
                 (vis, steps, format!("full: {why}"))
             }
         };
@@ -13474,7 +13186,7 @@ impl Store {
             query::drop_lasting(&scope_ns, vis.removals);
             // A first build (none before it here: a process just started, or its state let go) can't tell a loss
             // from none: counted, so nothing this process kept is answered past it, but not told ([`on_loss`]),
-            // or every server started would purge the answers shared between servers. A loss made on a server is
+            // or every server started would work its readers' answers out again. A loss made on a server is
             // told there as it is made; one this build found against the state before it is told here.
             count_loss(&scope_ns, false, prev_removals.is_some());
         }
@@ -13686,90 +13398,6 @@ impl Store {
             seq,
             query::facts_generation(&scope.namespace(), seq, files, kept_since),
         ))
-    }
-
-    /// The Iceberg snapshot id of table `name` in namespace `ns`, as this server's next read would read it: the
-    /// snapshot it holds and would serve (for the facts table, the older of its plan's and its cached rows', where
-    /// both are; for the directory, the one its fold read), else the table's current one, read from the catalog's
-    /// metadata alone (no data file is read). What is held but would not be served is not taken: rows or a plan an
-    /// own write made stale (an own forget's retraction, say, until its rows are read), or past the hard staleness
-    /// limit; the next read reads the table again, so its id is the catalog's. None: the table doesn't exist or has no
-    /// snapshot yet (nothing written). A snapshot id is the same on every server, so it names a table's content
-    /// durably: read before an answer is worked out, the answer holds at least what it names, and an answer found
-    /// under the ids read now never predates this server's own removals.
-    pub async fn snapshot_id(&self, ns: &str, name: &str) -> Result<Option<i64>> {
-        let key = format!("{ns}.{name}");
-        // The directory is read through this server's fold of it ([`Store::directory_behind`]), not the table cache:
-        // the snapshot that fold read.
-        if ns == SYSTEM_NS
-            && name == DIRECTORY
-            && let Some((_, sid, _)) = &*self.dir.latest.lock().unwrap()
-        {
-            return Ok(*sid);
-        }
-        // (sequence number, snapshot id) of what is held: the lower sequence number is the older snapshot.
-        let mut held: Option<(i64, Option<i64>)> = None;
-        let mut hold = |snap: Option<&iceberg::spec::SnapshotRef>| {
-            let s = snap.map_or((0, None), |s| (s.sequence_number(), Some(s.snapshot_id())));
-            if held.is_none_or(|h| s.0 < h.0) {
-                held = Some(s);
-            }
-        };
-        let hard = self.hard_staleness;
-        if let Some(e) = self.cache.entries.lock().unwrap().get(&key)
-            && e.fetched.is_some_and(|f| f.elapsed() < hard)
-        {
-            hold(e.snap.table.metadata().current_snapshot());
-        }
-        if name == FACTS
-            && let Some(p) = self.plans.lock().unwrap().get(ns)
-            && p.at.is_some_and(|at| at.elapsed() < hard)
-        {
-            hold(p.snapshot());
-        }
-        if let Some((_, id)) = held {
-            return Ok(id);
-        }
-        if self
-            .no_side_table
-            .lock()
-            .unwrap()
-            .get(&key)
-            .is_some_and(|at| at.elapsed() < self.refresh_after())
-        {
-            return Ok(None);
-        }
-        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
-        match with_retries(|| async { Ok(self.catalog().load_table(&ident).await?) }).await {
-            Ok(t) => Ok(t.metadata().current_snapshot().map(|s| s.snapshot_id())),
-            Err(_) if !self.has_table(&ident).await? => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("load table {key}")),
-        }
-    }
-
-    /// A label of namespace `ns`'s own rows in the ledger, as this server's next read of the ledger serves them
-    /// ([`Store::rows`], as a visibility state is built from): the SHA-256 of every column of each of its rows, in
-    /// no order, and how many. The ledger is one table for every scope, so its snapshot id moves with any scope's
-    /// commit; this moves only with `ns`'s own rows: any commit of it, and any of its rows rewritten or dropped. The
-    /// same on every server for the same rows. Worked out once per ledger read (a few ms over a large ledger).
-    pub async fn scope_ledger_label(&self, ns: &str) -> Result<String> {
-        type Labels = HashMap<String, (std::sync::Weak<Vec<RecordBatch>>, String)>;
-        static LABELS: std::sync::LazyLock<Mutex<Labels>> =
-            std::sync::LazyLock::new(Default::default);
-        let rows = self.rows(SYSTEM_NS, LEDGER).await?.rows;
-        if let Some((of, label)) = LABELS.lock().unwrap().get(ns)
-            && of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, &rows))
-        {
-            return Ok(label.clone());
-        }
-        let label = {
-            let (rows, ns) = (rows.clone(), ns.to_string());
-            tokio::task::spawn_blocking(move || scope_ledger_label(&rows, &ns)).await?
-        };
-        let mut labels = LABELS.lock().unwrap();
-        labels.retain(|_, (of, _)| of.strong_count() > 0);
-        labels.insert(ns.to_string(), (Arc::downgrade(&rows), label.clone()));
-        Ok(label)
     }
 
     /// The facts table's data files for `scope` by file key, with the sequence number of the snapshot
@@ -16625,7 +16253,7 @@ fn retention_schema() -> Result<Schema> {
     ])
 }
 
-/// Audiences a brief found no summary for over all the episodes they may read: the next aggregation builds one.
+/// Audiences a summary was asked for ([`AGG_REQUESTS`]).
 fn agg_requests_schema() -> Result<Schema> {
     schema(&[
         ("commit_id", true, PrimitiveType::String),
@@ -16797,14 +16425,6 @@ fn installations_schema() -> Result<Schema> {
         ("provider", false, PrimitiveType::String),
         ("group_ref", false, PrimitiveType::String),
         ("on_behalf_of", false, PrimitiveType::String),
-    ])
-}
-
-fn usage_hours_schema() -> Result<Schema> {
-    schema(&[
-        ("hour", true, PrimitiveType::Timestamptz),
-        ("written_at", true, PrimitiveType::Timestamptz),
-        ("record", true, PrimitiveType::String),
     ])
 }
 
@@ -17033,10 +16653,7 @@ async fn commit_files(
     // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
     // the table still has (not only the current one: a rewrite may have replaced it since).
     let append_id = uuid::Uuid::new_v4().to_string();
-    let mut props = HashMap::from([(APPEND_ID_PROP.to_string(), append_id.clone())]);
-    if let Some(v) = adds_only_for(table) {
-        props.insert(ADDS_ONLY_PROP.to_string(), v);
-    }
+    let props = HashMap::from([(APPEND_ID_PROP.to_string(), append_id.clone())]);
     let mut table = table.clone();
     for attempt in 0u32.. {
         // A manifest path of this try's own: refused for sure, it is deleted (its column bounds hold our values).
@@ -17173,12 +16790,6 @@ pub async fn append_together(
         }
         false => table,
     };
-    // An append marked as only adding ([`adds_only`]) carries its own mark: committed alone.
-    if adds_only_for(table).is_some() {
-        return appended(&*catalog, table, columns, OnConflict::Recommit)
-            .await
-            .map(|_| ());
-    }
     let files = write_data_files(table, columns, None).await?;
     // Grouped only with appends to this very table (not another catalog's, or an earlier one of the same name) written
     // under the same schema.
@@ -17248,71 +16859,6 @@ impl iceberg::writer::file_writer::location_generator::LocationGenerator for Dat
 
 /// The snapshot summary property naming the append that made it ([`append`]).
 const APPEND_ID_PROP: &str = "memstore.append-id";
-
-/// The snapshot summary property an append carries when the commit it writes for only adds to what readers of its
-/// scope may read ([`adds_only`]): nothing it writes hides, narrows or ends anything already readable. A snapshot
-/// without it may have taken something away. Its value ([`adds_only_value`]) names the commits and, for a commit
-/// that adds episodes, main's heads it was checked against: the commit adds only if its ledger row's parents are
-/// those heads (nothing else landed on main between the check and the commit).
-pub const ADDS_ONLY_PROP: &str = "memstore.adds-only";
-
-tokio::task_local! {
-    /// Set ([`adds_only`]) while a commit that only adds is written: the namespace, the tables it covers, the value.
-    static ADDS_ONLY: (String, &'static [&'static str], String);
-}
-
-/// `fut`, whose appends ([`append`], [`appended`]) to tables `tables` of namespace `ns` carry [`ADDS_ONLY_PROP`]
-/// with `value` ([`adds_only_value`]). Only for a write its caller knows takes nothing away: any other append
-/// carries none, and a reader then takes the table for one that may have lost something.
-pub async fn adds_only<F: std::future::Future>(
-    ns: &str,
-    tables: &'static [&'static str],
-    value: String,
-    fut: F,
-) -> F::Output {
-    ADDS_ONLY.scope((ns.to_string(), tables, value), fut).await
-}
-
-/// [`ADDS_ONLY_PROP`]'s value: the rule's version ([`ADDS_ONLY_RULE`]), main's `heads` (sorted) the commits were checked against (none for an
-/// answer-log commit: where it lands among main's commits doesn't change what it adds), and the commits, in the
-/// order their ledger rows chain.
-pub fn adds_only_value(heads: Option<&[String]>, commits: &[&str]) -> String {
-    serde_json::json!({"v": ADDS_ONLY_RULE, "heads": heads, "commits": commits}).to_string()
-}
-
-/// The version of the rule that decides what is marked as only adding ([`Store::adds_only_tag`], and the answer
-/// log's `write_qa_rows_as` in the server crate), written in every mark ([`adds_only_value`]). A reader trusts only
-/// marks of this version, so a mark another build wrote under another rule is no mark. **Raise it whenever the rule
-/// changes**: above all when it marks more (a widened rule's marks read by a build of the narrower one would vouch
-/// for what that build doesn't take as only adding). 1: the first rule; 2: answer-log rows only where each starts
-/// its entry, note facts checked whole ([`is_note_fact`]).
-pub const ADDS_ONLY_RULE: u32 = 2;
-
-/// [`ADDS_ONLY_PROP`]'s value for an append to `table`, when one is set for it ([`adds_only`]).
-fn adds_only_for(table: &Table) -> Option<String> {
-    let ident = table.identifier();
-    ADDS_ONLY
-        .try_with(|(ns, tables, value)| {
-            (ident.namespace().as_ref() == &vec![ns.clone()] && tables.contains(&ident.name()))
-                .then(|| value.clone())
-        })
-        .ok()
-        .flatten()
-}
-
-/// Whether commits are checked for [`ADDS_ONLY_PROP`] ([`Store::adds_only_tag`]): only where answers are shared
-/// (`AMPUP_MEMORY_SHARED_ANSWERS` set to `memory` or `object`), as the check reads main's heads and the episodes
-/// table on each commit.
-fn adds_only_checked() -> bool {
-    matches!(
-        std::env::var("AMPUP_MEMORY_SHARED_ANSWERS")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "memory" | "object"
-    )
-}
 
 /// Whether a snapshot `table` still has carries `key` = `id` in its summary.
 pub(crate) fn tagged(table: &Table, key: &str, id: &str) -> bool {
@@ -18582,6 +18128,7 @@ async fn planned(scan: iceberg::scan::TableScan) -> Result<Vec<FileScanTask>> {
     let tasks = scan.plan_files().await?.try_collect().await?;
     tokio::spawn(async {})
         .await
+        .map_err(crate::crash::stopped)
         .context("the runtime is shutting down: a plan made now may be missing files")?;
     Ok(tasks)
 }

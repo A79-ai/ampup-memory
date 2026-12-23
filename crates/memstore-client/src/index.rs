@@ -71,6 +71,9 @@ pub struct Options {
     pub notes_with: NotesWith,
     /// Say what it would read, send and spend, and do nothing.
     pub estimate: bool,
+    /// With `estimate`: the sessions and tokens alone, telling and asking the server nothing (a sign-in's offer to
+    /// index, before the person has said yes).
+    pub local: bool,
     /// The person's own skills (`~/.claude/skills`) to import, by folder name (`all`: every one listed): none unless
     /// named.
     pub personal_skills: Vec<String>,
@@ -98,35 +101,6 @@ const KINDS: [(&str, &str); 6] = [
     ("lookup", "Lookups re-done"),
     ("search", "Searches re-run"),
     ("agent", "Sub-agents re-asked"),
-];
-
-/// The fact table each kind's repeats would fill, and what it holds.
-const TABLES: [(&str, &[&str], &str); 5] = [
-    (
-        "file",
-        &["read"],
-        "A source file sessions keep re-reading: what it is for, the symbols they go looking for, its traps.",
-    ),
-    (
-        "command",
-        &["run"],
-        "A build, test, deploy or query command: what it checks, how long it takes, when it fails, a cheaper variant.",
-    ),
-    (
-        "error",
-        &["err"],
-        "A failure, by its message: its cause and the fix that worked.",
-    ),
-    (
-        "lookup",
-        &["lookup", "agent"],
-        "An expensive outside read (docs, an API, an MCP tool, a sub-agent's research) whose answer holds for a while.",
-    ),
-    (
-        "codebase_map",
-        &["search"],
-        "Where something lives: the answer to a search sessions keep running again.",
-    ),
 ];
 
 /// Commands too cheap to count as a repeat: looking around, not learning.
@@ -240,12 +214,12 @@ const SHORT_TRACE: usize = 400;
 /// A one-ask session that called no tool, at least this many characters to be kept.
 const SHORT_ASK: usize = 1_500;
 
-/// One thing repeated across sessions: per session (in start order) its tokens and first sample.
+/// One thing repeated across sessions: per session (in start order) its tokens.
 struct Repeat<'a> {
     kind: &'static str,
     key: &'a str,
     repo: &'a str,
-    sessions: Vec<(usize, u64, &'a str)>,
+    sessions: Vec<(usize, u64)>,
     /// What the later sessions spent on the steps after it, for an error: how much it cost, beyond itself.
     after: u64,
 }
@@ -256,7 +230,7 @@ impl Repeat<'_> {
         self.sessions.iter().skip(1).map(|s| s.1).sum()
     }
 
-    /// How much it is worth a note: what was paid for it again, and for an error the steps after it too.
+    /// How much it ranks by: what was paid for it again, and for an error the steps after it too.
     fn weight(&self) -> u64 {
         self.respent() + self.after
     }
@@ -309,6 +283,10 @@ pub async fn run(opts: Options) -> Result<()> {
         repeats.len()
     );
 
+    if opts.estimate && opts.local {
+        say_estimate(&sessions, &opts);
+        return Ok(());
+    }
     let mut console = Console::of(&client).await;
     if opts.estimate {
         console.run = say_estimate(&sessions, &opts);
@@ -362,19 +340,7 @@ pub async fn run(opts: Options) -> Result<()> {
         _ => None,
     };
 
-    // The repeats' notes are no longer written: the page shows connectors, their fact tables and advice instead.
-    let (items, written, _) = notes(
-        &client,
-        &sessions,
-        &repeats,
-        0,
-        &opts.model,
-        opts.notes_with,
-    )
-    .await;
-    let mut data = report(
-        &sessions, &repeats, items, &written, &indexed, opts.days, now,
-    );
+    let mut data = report(&sessions, &repeats, &indexed, opts.days, now);
     data["holds"] = held.clone();
     // The page is written where it is asked for (`--open`) or is all there is (`--report-only`): a person who indexes
     // sees what it found in the org's console, never sent off to a local file.
@@ -1485,8 +1451,8 @@ fn signature(out: &str) -> String {
 
 /// What was repeated across sessions of the same repository, the costliest first.
 fn repeats(sessions: &[Session]) -> Vec<Repeat<'_>> {
-    // By (repo, kind, key): each session that went for it, its tokens and its first sample.
-    type Seen<'a> = (Vec<(usize, u64, &'a str)>, u64);
+    // By (repo, kind, key): each session that went for it, and its tokens.
+    type Seen = (Vec<(usize, u64)>, u64);
     let mut by: BTreeMap<(&str, &str, &str), Seen> = BTreeMap::new();
     for (i, s) in sessions.iter().enumerate() {
         for c in &s.calls {
@@ -1496,7 +1462,7 @@ fn repeats(sessions: &[Session]) -> Vec<Repeat<'_>> {
                 .or_default();
             match seen.0.last_mut() {
                 Some(last) if last.0 == i => last.1 += c.tok,
-                _ => seen.0.push((i, c.tok, c.sample.as_str())),
+                _ => seen.0.push((i, c.tok)),
             }
             // The steps after an error, in the sessions after the first that hit it.
             if seen.0.first().is_some_and(|f| f.0 != i) {
@@ -2187,232 +2153,15 @@ fn say_holdings(held: &Value, days: u64) {
     }
 }
 
-/// Notes for the costliest repeats, written by Claude through the person's Claude Code; where it can't, each says
-/// what was repeated, and the second value says why it wasn't written.
-/// The repeats the notes are asked for (`top`) as the model gets them.
-fn asked_of(top: &[&Repeat]) -> Vec<Value> {
-    top.iter()
-        .enumerate()
-        .map(|(i, r)| {
-            json!({"id": i, "kind": r.kind, "repo": r.repo, "key": redact(r.key), "sessions": r.sessions.len(),
-                   "tokens_spent_again": r.respent(), "steps_after_it": r.after, "first_time": redact(r.sessions[0].2)})
-        })
-        .collect()
-}
-
-/// What a repeat must have cost again, in tokens, to be worth a note. Under it there is nothing to spare a later
+/// What a repeat must have cost again, in tokens, to count. Under it there is nothing to spare a later
 /// session: a tool that answers a line (a task list ticked, a status) was called again to do something, not to
-/// learn what it said, and a note about it is noise.
+/// learn what it said.
 const NOTE_WORTH: u64 = 200;
 
-/// The repeats worth a note, the most first, at most `max`.
-fn top_of<'a>(repeats: &'a [Repeat<'a>], max: usize) -> Vec<&'a Repeat<'a>> {
-    repeats
-        .iter()
-        .filter(|r| r.weight() >= NOTE_WORTH)
-        .take(max)
-        .collect()
-}
-
-/// The page's items, one a repeat, with the notes written where `max` asks for them; what was written, and the tokens
-/// that took (`{in, out, cost_usd}`, null where nothing was asked).
-async fn notes(
-    client: &Client,
-    sessions: &[Session],
-    repeats: &[Repeat<'_>],
-    max: usize,
-    model: &str,
-    with: NotesWith,
-) -> (Vec<Value>, String, Value) {
-    // With none to write, the page still shows what was repeated most.
-    let top = top_of(repeats, if max == 0 { 12 } else { max });
-    let mut items: Vec<Value> = top
-        .iter()
-        .map(|r| {
-            let days: Vec<String> = r.sessions.iter().map(|s| day_label(sessions[s.0].start)).collect();
-            let label = KINDS.iter().find(|k| k.0 == r.kind).map_or(r.kind, |k| k.1);
-            json!({
-                "type": if r.kind == "err" { "advice" } else { "fact" },
-                "table": TABLES.iter().find(|t| t.1.contains(&r.kind)).map(|t| t.0),
-                "title": format!("{label}: {}", clip(r.key, 80)),
-                "text": format!("{} sessions in {} went back for this.", r.sessions.len(), r.repo),
-                "would_have_helped": format!("The {} later sessions, which read it again.", r.sessions.len() - 1),
-                "saves_tokens_estimate": r.weight(),
-                "repo": r.repo,
-                "kind": r.kind,
-                "key": r.key,
-                "sessions": r.sessions.len(),
-                "respent_tok": r.respent(),
-                "status": if r.sessions.len() >= 3 { "ready" } else { "candidate" },
-                "first_day": days[0],
-                "later_days": days[1..],
-            })
-        })
-        .collect();
-    if max == 0 {
-        return (
-            items,
-            "not written by Claude (--notes 0).".into(),
-            Value::Null,
-        );
-    }
-    if top.is_empty() {
-        return (
-            items,
-            "nothing repeated, so none to write.".into(),
-            Value::Null,
-        );
-    }
-    let asked = asked_of(&top);
-    let (got, by) = match with {
-        NotesWith::Claude => {
-            eprintln!(
-                "Writing {} notes with Claude ({model}) through Claude Code",
-                top.len()
-            );
-            (
-                write_notes(&asked, model),
-                format!("Claude ({model}) through your Claude Code sign-in"),
-            )
-        }
-        NotesWith::Memory => {
-            eprintln!(
-                "Writing {} notes with Claude ({model}) on the memory's server",
-                top.len()
-            );
-            (
-                notes_on_server(client, &asked, model).await,
-                format!("Claude ({model}) on the memory's server"),
-            )
-        }
-    };
-    match got {
-        Ok((written, used)) => {
-            let mut n = 0;
-            for w in written {
-                let Some(item) = w["id"].as_u64().and_then(|i| items.get_mut(i as usize)) else {
-                    continue;
-                };
-                for k in ["type", "title", "text", "would_have_helped", "confidence"] {
-                    if let Some(v) = w[k].as_str().filter(|v| !v.trim().is_empty()) {
-                        item[k] = json!(v);
-                    }
-                }
-                if let Some(t) = w["saves_tokens_estimate"].as_u64() {
-                    item["saves_tokens_estimate"] = json!(t);
-                }
-                item["written"] = json!(true);
-                n += 1;
-            }
-            (items, format!("{n} written by {by}."), used)
-        }
-        Err(e) => {
-            eprintln!("The notes weren't written: {e:#}");
-            let why = clip(&format!("{e:#}"), 200);
-            let fix = match with {
-                NotesWith::Claude => {
-                    "Sign in with `claude`, or make a token with `claude setup-token` and set \
-                     CLAUDE_CODE_OAUTH_TOKEN to it, then run this again, or write them on the memory's server \
-                     (--notes-with memory)."
-                }
-                NotesWith::Memory => {
-                    "Run this again later, or write them through your own Claude Code (--notes-with claude)."
-                }
-            };
-            (
-                items,
-                format!("not written: {by} couldn't ({why}). {fix}"),
-                Value::Null,
-            )
-        }
-    }
-}
-
-/// The notes, written on the memory's server (`POST /index/notes`): it holds the prompt and runs it on its own model
-/// account, taking only the repeats. Answers them and what they took (`{in, out, cost_usd}`).
-async fn notes_on_server(
-    client: &Client,
-    asked: &[Value],
-    model: &str,
-) -> Result<(Vec<Value>, Value)> {
-    if client.unsigned_remote() {
-        bail!("nobody is signed in to {}", client.url);
-    }
-    // Its own wait: writing a dozen notes takes longer than a read.
-    let client = Client::from_env(NOTES_WAIT);
-    let v = client
-        .post("/index/notes", &json!({"items": asked, "model": model}))
-        .await?;
-    if let Some(e) = v["error"].as_str() {
-        bail!("{e}");
-    }
-    let notes = v["notes"]
-        .as_array()
-        .cloned()
-        .context("the server's answer has no notes")?;
-    Ok((
-        notes,
-        json!({"in": v["tokens"]["in"], "out": v["tokens"]["out"], "cost_usd": v["cost_usd"]}),
-    ))
-}
-
-/// The notes' shape: one a repeat, by its id.
-pub fn notes_schema() -> Value {
-    json!({
-        "type": "object",
-        "required": ["notes"],
-        "properties": {"notes": {"type": "array", "items": {
-            "type": "object",
-            "required": ["id", "type", "title", "text", "would_have_helped", "saves_tokens_estimate", "confidence"],
-            "properties": {
-                "id": {"type": "integer"},
-                "type": {"type": "string", "enum": ["advice", "skill", "note", "fact"]},
-                "title": {"type": "string"},
-                "text": {"type": "string"},
-                "would_have_helped": {"type": "string"},
-                "saves_tokens_estimate": {"type": "integer"},
-                "confidence": {"type": "string", "enum": ["high", "medium", "low"]}
-            }
-        }}}
-    })
-}
-
-/// What the model is asked, to write the notes from `asked` (the repeats, each with its id and first sample): the
-/// same through Claude Code or the memory's server, which holds this text itself and takes only the repeats.
-pub fn notes_prompt(asked: &[Value]) -> Result<String> {
-    Ok(format!(
-        "These are things a person's coding agent sessions went back for again: a later session of the same \
-         repository re-read the same file, re-ran the same command, hit the same error, re-did the same lookup or \
-         search, or asked a sub-agent the same thing, after an earlier session already had the answer. Each comes with \
-         what the first session saw (its tool call and the start of what it returned; for an error, the steps after it).\n\n\
-         For each, write the short note a memory should have kept from the first session so the later ones needn't \
-         have paid again: the answer itself where the sample shows it (what the file is for and where to look in it, \
-         what the command checks and what its passing output says, the error's cause and the fix that worked, what \
-         the lookup said), not advice to remember. `type`: advice (how to do a kind of task, or avoid a trap), skill \
-         (a procedure of several steps), fact (one thing true of the code or a tool), note (anything else). `title`: \
-         one line. `text`: at most 3 sentences, concrete, naming the file, command or error. `would_have_helped`: one \
-         sentence on what the later sessions did that the note would have spared them. `saves_tokens_estimate`: \
-         tokens it would have saved them, at most tokens_spent_again plus steps_after_it (for an error, what the later sessions spent getting past it). `confidence`: how sure the sample makes you. \
-         Write nothing you can't see in the sample; never repeat a secret. Answer with one note per id.\n\n{}",
-        serde_json::to_string_pretty(asked)?
-    ))
-}
-
-/// The notes, from `claude -p`: no tools, and none of the person's customizations (`--safe-mode`: their CLAUDE.md,
-/// skills, plugins, hooks, MCP servers and commands, AmpUp Memory's own among them), and no session kept. It needs
-/// none of them: the sample is in the prompt and the notes come back as structured output. Answers them and what they
-/// took (`{in, out, cost_usd}`).
-fn write_notes(asked: &[Value], model: &str) -> Result<(Vec<Value>, Value)> {
-    let (v, used) = claude_json(&notes_prompt(asked)?, &notes_schema(), model)?;
-    let notes = v["notes"]
-        .as_array()
-        .cloned()
-        .context("claude's answer has no notes")?;
-    Ok((notes, used))
-}
-
-/// `prompt` answered by `claude -p` as JSON of `schema` (see [`write_notes`] for how it is run): the answer, and what
-/// it took (`{in, out, cost_usd}`).
+/// `prompt` answered by `claude -p` as JSON of `schema`: the answer, and what it took (`{in, out, cost_usd}`). Run with
+/// no tools, and none of the person's customizations (`--safe-mode`: their CLAUDE.md, skills, plugins, hooks, MCP
+/// servers and commands, AmpUp Memory's own among them), and no session kept. It needs none of them: what it reads is
+/// in the prompt and the answer comes back as structured output.
 fn claude_json(prompt: &str, schema: &Value, model: &str) -> Result<(Value, Value)> {
     let mut child = std::process::Command::new("claude")
         .args([
@@ -3591,8 +3340,6 @@ fn say_questions(q: &Value) {
 fn report(
     sessions: &[Session],
     repeats: &[Repeat],
-    items: Vec<Value>,
-    written: &str,
     indexed: &Indexed,
     days: u64,
     now: f64,
@@ -3613,12 +3360,10 @@ fn report(
         .collect();
     by_kind.sort_by_key(|k| std::cmp::Reverse(k["tok"].as_u64()));
     let respent: u64 = repeats.iter().map(Repeat::respent).sum();
-    let mut by_day: BTreeMap<String, u64> = BTreeMap::new();
     let mut arcs = vec![];
     for r in repeats {
         let first = r.sessions[0].0;
-        for &(i, tok, _) in &r.sessions[1..] {
-            *by_day.entry(day_key(sessions[i].start)).or_default() += tok;
+        for &(i, tok) in &r.sessions[1..] {
             if arcs.len() < ARCS_MAX {
                 arcs.push(json!({"from": short_id(&sessions[first].id), "to": short_id(&sessions[i].id), "kind": r.kind, "tok": tok}));
             }
@@ -3636,55 +3381,25 @@ fn report(
             top.insert(k.into(), json!(t));
         }
     }
-    let fact_tables: Vec<Value> = TABLES
-        .iter()
-        .map(|(table, kinds, description)| {
-            let mine: Vec<&Repeat> = repeats.iter().filter(|r| kinds.contains(&r.kind)).collect();
-            json!({
-                "table": table,
-                "description": description,
-                "keys": mine.len(),
-                "tokens_absorbed": mine.iter().map(|r| r.respent()).sum::<u64>(),
-                "repeats": mine.iter().map(|r| r.sessions.len() - 1).sum::<usize>(),
-                "examples": mine.iter().take(6).map(|r| redact(r.key)).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
     let mut repos: HashMap<&str, usize> = HashMap::new();
     for s in sessions {
         *repos.entry(s.repo.as_str()).or_default() += 1;
     }
     let mut repos: Vec<(&str, usize)> = repos.into_iter().collect();
     repos.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|mut i| {
-            for k in ["title", "text", "would_have_helped", "key"] {
-                if let Some(t) = i[k].as_str() {
-                    i[k] = json!(redact(t));
-                }
-            }
-            i
-        })
-        .collect();
     json!({
         "usage": connectors(sessions),
         "generated": time_label(now),
         "days": days,
         "sessions": sessions.len(),
-        "by_harness": {"claude-code": sessions.len()},
         "repos": repos.iter().take(6).map(|(r, n)| json!([r, n])).collect::<Vec<_>>(),
         "prompts": sessions.iter().map(|s| s.prompts).sum::<usize>(),
         "calls": calls,
         "tool_tokens": tool_tokens,
         "respent_tokens": respent,
         "by_kind": by_kind,
-        "by_day": by_day,
         "timeline": sessions.iter().map(|s| json!({"id": short_id(&s.id), "t": s.start, "h": "claude-code", "repo": s.repo, "calls": s.calls.len()})).collect::<Vec<_>>(),
         "arcs": arcs,
-        "items": items,
-        "notes_written": written,
-        "fact_tables": fact_tables,
         "top": top,
         "indexed": {
             "server": indexed.server,
@@ -3806,12 +3521,6 @@ const MONTHS: [&str; 12] = [
 fn day_label(t: f64) -> String {
     let (_, m, d) = civil_from_days((t as i64).div_euclid(86_400));
     format!("{} {d}", MONTHS[(m - 1) as usize])
-}
-
-/// `11-12` (UTC), for the cost by day.
-fn day_key(t: f64) -> String {
-    let (_, m, d) = civil_from_days((t as i64).div_euclid(86_400));
-    format!("{m:02}-{d:02}")
 }
 
 /// `2026-11-23 14:05` (UTC).

@@ -4,7 +4,7 @@
 // (learned.css). The scorecard (`Card`) is the same row drawn as a card, for the looks that list traces as cards.
 import "./looks.css";
 import "./trace-table.css";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { when } from "../memory/format";
 import { otelId, otelSessionId, type OtelListed } from "./otelSteps";
 import { badgeOf, type FeedbackCounts } from "./traceFeedback";
@@ -644,56 +644,5 @@ export function ColumnsList({ view }: { view: TableView }) {
         </label>
       ))}
     </>
-  );
-}
-
-/** The Columns menu: each column a reader can show or hide, and Reset. */
-export function ColumnsMenu({ view }: { view: TableView }) {
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: MouseEvent) => !box.current?.contains(e.target as Node) && setOpen(false);
-    const esc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", away);
-    document.addEventListener("keydown", esc, true);
-    return () => {
-      document.removeEventListener("mousedown", away);
-      document.removeEventListener("keydown", esc, true);
-    };
-  }, [open]);
-  return (
-    <div className="tt-cols" ref={box}>
-      <button type="button" className="ap-btn2 tt-cols-btn" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden>
-          <path d="M2 3h12M2 8h12M2 13h12" stroke="currentColor" strokeWidth="1.4" fill="none" strokeLinecap="round" />
-          <circle cx="5" cy="3" r="1.6" fill="var(--bg, #000)" stroke="currentColor" strokeWidth="1.4" />
-          <circle cx="11" cy="8" r="1.6" fill="var(--bg, #000)" stroke="currentColor" strokeWidth="1.4" />
-          <circle cx="7" cy="13" r="1.6" fill="var(--bg, #000)" stroke="currentColor" strokeWidth="1.4" />
-        </svg>
-        Columns
-      </button>
-      {open && (
-        <div className="tt-cols-menu" role="menu" aria-label="Columns">
-          <div className="tt-cols-top">
-            <span>Columns</span>
-            <button type="button" className="ap-link" onClick={view.reset}>
-              Reset
-            </button>
-          </div>
-          {view.menu.map(({ c, on }) => (
-            <label key={c.id} className="tt-cols-item" role="menuitemcheckbox" aria-checked={on}>
-              <input type="checkbox" checked={on} onChange={() => view.toggle(c.id)} />
-              {c.label}
-            </label>
-          ))}
-        </div>
-      )}
-    </div>
   );
 }

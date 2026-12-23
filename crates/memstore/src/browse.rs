@@ -111,7 +111,7 @@ pub struct Reader<'a> {
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home`, `scopes`, `context`, `context_history`, `live`, `open_traces` and
 /// `open_trace` the server answers itself; the rest [`run`] does.
-const OPS: [&str; 36] = [
+const OPS: [&str; 35] = [
     "home",
     "live",
     "open_traces",
@@ -135,7 +135,6 @@ const OPS: [&str; 36] = [
     "landing",
     "connector_answers",
     "agent_sessions",
-    "otel_calls",
     "otel_traces",
     "otel_trace",
     "otel_feedback",
@@ -277,9 +276,7 @@ pub async fn run(
         "agent_sessions" => crate::agent_sessions::run(store, session, reader, req).await,
         // What it learned, lesson by lesson, with where each came from and where it was served (`/lessons`).
         "lessons" => crate::lessons::run(store, session, reader, req).await,
-        // What an application's agents cost and how they behaved, from the traces it sent over OTLP
-        // (`crate::otel::insights`): only the calls of traces the reader may read.
-        "otel_calls" => crate::otel::insights(store, session.scope(), reader.who, req).await,
+        // The traces an application sent over OTLP: only those the reader may read.
         // Each with the prompt versions its model calls say (`crate::trace_prompts`), of the calls the reader reads.
         "otel_traces" => {
             let listed = crate::otel::traces(store, session.scope(), reader.who, req).await?;
@@ -1722,10 +1719,6 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
             } else {
                 None
             };
-            // Counts from an earlier state: shown, never shared as this state's.
-            if !current && answer.is_some() {
-                crate::kept_answers::not_sharable();
-            }
             let refresh = !c.refreshing && !(current && c.counts.is_some());
             if refresh {
                 c.refreshing = true;

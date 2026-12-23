@@ -56,7 +56,6 @@ pub mod audit_sink;
 pub mod auto_review;
 #[cfg(feature = "cloud")]
 pub mod aws;
-pub mod brief;
 pub mod browse;
 #[cfg(feature = "control-plane")]
 #[rustfmt::skip] // its files aren't in the public repository, where rustfmt would look for them and fail
@@ -104,7 +103,6 @@ pub mod agent_sessions;
 pub mod connector_answers;
 pub mod contributors;
 pub mod fact_reuse;
-pub mod jev_rank;
 pub mod otel;
 pub mod otel_logs;
 pub mod otlp;
@@ -117,7 +115,6 @@ pub mod provision;
 pub mod prune;
 pub mod public_capabilities;
 pub mod qa_log;
-pub mod recall_judge;
 pub mod repeat_rules;
 pub mod report;
 pub mod retract_cli;
@@ -132,7 +129,6 @@ pub mod session_prs;
 pub mod session_topics;
 pub mod session_usage;
 pub mod sessions;
-pub mod shared_answers;
 pub mod skill_dream;
 pub mod skill_review;
 pub mod sources;

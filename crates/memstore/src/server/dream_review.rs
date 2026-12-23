@@ -300,8 +300,7 @@ static LISTED: LazyLock<crate::kept_answers::Kept<Listed>> = LazyLock::new(|| {
 /// Warm-up's: the decisions list of `who` (signed in by `via`) on `scope` of org `org`, as `dream_decisions` works it out
 /// for them, kept on this server for their first Review page. Only for one of the org's admins as the directory says
 /// now (`dream_decisions` lists for no one else), and kept by the same reader key a request keeps it by: their own
-/// answer, nobody else's. Home's dream part may answer from what another server shared rather than through
-/// [`LISTED`], so a primed Home doesn't prime it. Whether it was worked out (false: not an admin).
+/// answer, nobody else's. Whether it was worked out (false: not an admin).
 pub(super) async fn prime(
     store: &Store,
     scope: &Scope,
@@ -1269,21 +1268,6 @@ fn dreaming(scope: &Scope, here: Option<(i64, Value)>) -> Value {
     })
 }
 
-/// A decisions list `list` worked out by another server ([`crate::shared_answers`]) as this one would answer it:
-/// its `dreaming` this process's, and its last run this process's last pass where that is newer.
-pub(super) fn as_here(scope: &Scope, list: &mut Value) {
-    if !list.is_object() {
-        return;
-    }
-    let here = dream::last_pass(scope);
-    if let Some((t, _)) = &here
-        && list["last_run"]["at"].as_i64().is_none_or(|at| *t > at)
-    {
-        list["last_run"] = json!({"at": t, "pass": null});
-    }
-    list["dreaming"] = dreaming(scope, here);
-}
-
 /// Apply, undo or dismiss one decision: its record's ACL to its audience or to no one, and a review recorded beside
 /// it (in the order below, so a failure between the two leaves the decision as it was).
 async fn review(
@@ -1557,6 +1541,7 @@ async fn now(state: &Arc<State>, store: &Store, scope: &Scope, who: &Principal) 
     state.background("dream", async move {
         let _running = crate::running::running(format!("dream now {scope}"));
         let pass = dream::pass(&store, &scope, &ex, &budget, false);
+        let pass = crate::rounds::tried("dream", &scope, pass);
         match crate::log_org::with(scope.org_name(), pass).await {
             Ok(r) => eprintln!("dream now over {scope}: {}", r.counts()),
             Err(e) => {

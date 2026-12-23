@@ -8,37 +8,34 @@
 //! extraction records, summary requests and feedback, [`watch_scopes`]), past `AMPUP_MEMORY_DAY_COMPACT_FILES` (200).
 //!
 //! Every commit appends a data file and a manifest to each table it writes, and a cold read reads them all: the
-//! ledger at each server's start (thousands of files made a start take minutes), a scope's summaries at every brief
-//! read (one org's grew to 4,800 files, and a cold brief read took 90 s), a scope's facts and episodes at every
+//! ledger at each server's start (thousands of files made a start take minutes), a scope's facts and episodes at every
 //! first read of the scope. A compaction ([`crate::Store::compact_in`], as `memstore compact-ledger` does the
 //! ledger) rewrites a table into as few files as it takes (512 MB each) in one compare-and-set swap, writers'
 //! commits landing meanwhile carried over, the rows counted and checksummed as read, carried over and written,
-//! then the replaced snapshots expired and their files deleted. It keeps every row, but a scope's summaries' older
-//! runs no reader is served (a branch's newest, a workspace snapshot's and the last hour's, for cursors, are kept).
+//! then the replaced snapshots expired and their files deleted. It keeps every row.
 //!
 //! - only the writer lease's holder, through its fenced store, so two servers never compact at once and one that
 //!   lost the lease commits nothing; the system tables once a night by the default cell, a scope's in its turn;
-//! - when a table holds more data files than its threshold, or (the ledger and the summaries) its last compaction
+//! - when a table holds more data files than its threshold, or (the ledger) its last compaction
 //!   is older than a day (read as of the window's close) and there are files to merge:
 //!   - the ledger: `AMPUP_MEMORY_LEDGER_COMPACT_FILES` (500), `_EVERY` (24h), up to `_MAX_FILES` (100,000) and
 //!     `_MAX_BYTES` (256 MiB, [`MAX_BYTES`]);
-//!   - each scope's summaries: `AMPUP_MEMORY_AGGREGATES_COMPACT_FILES` (200), `_EVERY` (24h), up to `_MAX_FILES` (20,000);
 //!   - every other table (facts, episodes, quotes, closures, extractions, schemas, retention, retractions, the
-//!     answer log, feedback, summary requests, workspace snapshots; the directory and its snapshots, installations,
-//!     key usage, the audit log and the usage book): `AMPUP_MEMORY_COMPACT_FILES` (200), by files alone unless
-//!     `AMPUP_MEMORY_COMPACT_EVERY` is set, up to `AMPUP_MEMORY_COMPACT_MAX_FILES` (20,000) and `AMPUP_MEMORY_COMPACT_MAX_BYTES`
-//!     (256 MiB of data files, [`MAX_BYTES`]: a rewrite's time grows with them). The audit log's rows are
-//!     kept whole: merged, never dropped;
+//!     answer log, feedback, summaries and their requests, workspace snapshots; the directory and its snapshots,
+//!     installations, key usage, the audit log and the usage book): `AMPUP_MEMORY_COMPACT_FILES` (200), by files
+//!     alone unless `AMPUP_MEMORY_COMPACT_EVERY` is set, up to `AMPUP_MEMORY_COMPACT_MAX_FILES` (20,000) and
+//!     `AMPUP_MEMORY_COMPACT_MAX_BYTES` (256 MiB of data files, [`MAX_BYTES`]: a rewrite's time grows with them). The
+//!     audit log's rows are kept whole: merged, never dropped;
 //!   - past a ceiling it is left alone and logged (`"result":"needs_cli"`; the ledger's sets
-//!     `memstore_ledger_compaction_cli_needed`): `memstore compact-ledger [--aggregates <scope>]` once;
+//!     `memstore_ledger_compaction_cli_needed`): `memstore compact-ledger` once;
 //! - a run interrupted (the server killed, the lease lost) after its swap is finished by the next night's look at
 //!   the table (`"result":"swept"`), and one killed before it committed nothing (its files go with a sweep an hour
 //!   later);
-//! - `AMPUP_MEMORY_LEDGER_COMPACT=off`, `AMPUP_MEMORY_AGGREGATES_COMPACT=off` and `AMPUP_MEMORY_COMPACT=off` turn each off (the
+//! - `AMPUP_MEMORY_LEDGER_COMPACT=off` and `AMPUP_MEMORY_COMPACT=off` turn each off (the
 //!   ledger's metrics are still kept, every maintenance round).
 //!
-//! Each run logs one line, counts only (`ledger compaction: {...}`, `aggregates compaction: {...}` and `table
-//! compaction: {...}`, the last two with the scope and the table), and appends an audit row of kind `maintenance`
+//! Each run logs one line, counts only (`ledger compaction: {...}` and `table
+//! compaction: {...}`, the last with the scope and the table), and appends an audit row of kind `maintenance`
 //! (the operator's view).
 
 use std::sync::Arc;
@@ -52,8 +49,8 @@ use crate::{Scope, Store};
 
 use super::State;
 
-/// When the window compacts a table: `AMPUP_MEMORY_LEDGER_COMPACT*` (the ledger), `AMPUP_MEMORY_AGGREGATES_COMPACT*` (each
-/// scope's summaries), `AMPUP_MEMORY_COMPACT*` (every other table).
+/// When the window compacts a table: `AMPUP_MEMORY_LEDGER_COMPACT*` (the ledger), `AMPUP_MEMORY_COMPACT*`
+/// (every other table).
 #[derive(Clone, Debug)]
 pub struct Config {
     pub on: bool,
@@ -86,19 +83,6 @@ impl Config {
             Some(24 * 3600),
             100_000,
             Some(MAX_BYTES),
-        )
-    }
-
-    /// Each scope's summaries': `AMPUP_MEMORY_AGGREGATES_COMPACT*`. Fewer files before a compaction than the
-    /// ledger's (a brief read loads them all, and the table is small), and a higher ceiling: one org's had
-    /// 4,800 files and 1.2 GB, which one run in the window merges in minutes.
-    pub fn aggregates_from_env() -> Result<Self> {
-        Self::read(
-            "AMPUP_MEMORY_AGGREGATES_COMPACT",
-            200,
-            Some(24 * 3600),
-            20_000,
-            None,
         )
     }
 
@@ -289,7 +273,8 @@ pub(super) fn watch_directory(st: &Arc<State>, c: Config) -> Result<()> {
             let _round = crate::running::running("directory_compaction round");
             let store = st.writing_store();
             if !exists {
-                match store.has_table(&ident).await {
+                let there = store.has_table(&ident);
+                match crate::rounds::tried("directory_compaction", table, there).await {
                     Ok(true) => exists = true,
                     Ok(false) => continue,
                     Err(e) => {
@@ -301,7 +286,8 @@ pub(super) fn watch_directory(st: &Arc<State>, c: Config) -> Result<()> {
             let t = Target { scope: None, table };
             let now = chrono::Utc::now().timestamp_millis();
             // A run logs its own line and audit row; not due, it says nothing.
-            if let Err(e) = run(&store, t, &c, now, None).await {
+            let ran = run(&store, t, &c, now, None);
+            if let Err(e) = crate::rounds::tried("directory_compaction", table, ran).await {
                 eprintln!("directory compaction: {}", super::writer::redacted(&e));
             }
         }
@@ -351,7 +337,8 @@ pub(super) fn watch_ledger_tail(
             let _round = crate::running::running("ledger_tail_compaction round");
             let store = st.writing_store();
             // A run logs its own line and audit row; not due, it says nothing.
-            let _ = tail(&store, None, crate::LEDGER, files, base_bytes).await;
+            let merged = tail(&store, None, crate::LEDGER, files, base_bytes);
+            let _ = crate::rounds::tried("ledger_tail_compaction", crate::LEDGER, merged).await;
         }
     });
     Ok(())
@@ -441,7 +428,11 @@ pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Wind
                 for table in TAIL_TABLES {
                     let r = crate::log_org::with(
                         scope.org_name(),
-                        tail(&store, Some(&scope), table, files, base_bytes),
+                        crate::rounds::tried(
+                            "facts_tail_compaction",
+                            &scope,
+                            tail(&store, Some(&scope), table, files, base_bytes),
+                        ),
                     )
                     .await;
                     match r {
@@ -644,8 +635,7 @@ impl Config {
 /// - the episodes, quotes, schemas, closures, retractions, retention and decisions: each server builds the scope's
 ///   visibility from them again, in full;
 /// - the answer log: an answer kept past a write that read the log ([`crate::kept_answers::Log`]) is worked out
-///   again before it is served, as after a removal;
-/// - the summaries: their compaction drops the older runs.
+///   again before it is served, as after a removal.
 const DAY_TABLES: [&str; 3] = [crate::EXTRACTIONS, crate::AGG_REQUESTS, crate::FEEDBACK];
 
 /// The tables `AMPUP_MEMORY_DAY_COMPACT_TABLES` names (comma-separated, `none` for none), or [`DAY_TABLES`]; only those.
@@ -717,9 +707,10 @@ pub(super) fn watch_scopes(
                     break;
                 }
                 round.step(format!("day_compaction {scope}"));
-                let (settled, throttled) =
-                    crate::log_org::with(scope.org_name(), day_turn(&store, &scope, &c, &tables))
-                        .await;
+                let ran = day_turn(&store, &scope, &c, &tables);
+                let ran = crate::rounds::caught("day_compaction", &scope, ran);
+                let ran = crate::log_org::with(scope.org_name(), ran).await;
+                let (settled, throttled) = ran.unwrap_or((false, false));
                 if settled {
                     walk.settled(&scope);
                 }
@@ -804,16 +795,10 @@ impl Target<'_> {
         self.scope.is_none() && self.table == crate::offboard::LEDGER_TABLE
     }
 
-    fn is_aggregates(&self) -> bool {
-        self.scope.is_some() && self.table == crate::AGGREGATES
-    }
-
-    /// What its log lines start with and its audit rows are of: the ledger's and the summaries' as before.
+    /// What its log lines start with and its audit rows are of: the ledger's as before.
     fn kind(&self) -> (&'static str, &'static str) {
         if self.is_ledger() {
             ("ledger compaction", "ledger_compaction")
-        } else if self.is_aggregates() {
-            ("aggregates compaction", "aggregates_compaction")
         } else {
             ("table compaction", "table_compaction")
         }
@@ -844,9 +829,6 @@ impl Target<'_> {
                 "run `ampup-memory compact-ledger` once; the window keeps it small from then on"
                     .into()
             }
-            (false, Some(s)) if self.is_aggregates() => {
-                format!("run `ampup-memory compact-ledger --aggregates {s}` once")
-            }
             _ => format!(
                 "left as it is: over AMPUP_MEMORY_COMPACT_MAX_FILES or AMPUP_MEMORY_COMPACT_MAX_BYTES (raise them for a \
                  night to compact {} once)",
@@ -858,9 +840,9 @@ impl Target<'_> {
 
 /// The nightly window's look at a table that exists (`maintenance`): swept or compacted as [`plan`] says, with the age trigger
 /// read as of `as_of_ms` (the window's close, so a table compacted at this hour last night is due again tonight).
-/// Each run logs its own line (`ledger compaction: {...}`, `aggregates compaction: {...}` with the scope, `table
-/// compaction: {...}` with the table) and appends an audit row; this returns what the window's line says of it. An
-/// error is a status that couldn't be read or a run that failed.
+/// Each run logs its own line (`ledger compaction: {...}`, `table compaction: {...}` with the table) and appends an
+/// audit row; this returns what the window's line says of it. An error is a status that couldn't be read or a run
+/// that failed.
 pub(super) async fn run(
     store: &Store,
     t: Target<'_>,

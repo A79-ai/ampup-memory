@@ -23,7 +23,7 @@ pub fn init() -> Option<sentry::ClientInitGuard> {
     options.release = sentry::release_name!();
     options.send_default_pii = false;
     options.before_send = Some(std::sync::Arc::new(|e| {
-        (!torn_down(&e, STOPPING.load(Ordering::Acquire))).then(|| trim(e))
+        (!torn_down(&e, STOPPING.load(Ordering::Acquire))).then(|| trim(unquoted(e)))
     }));
     Some(sentry::init(options))
 }
@@ -48,6 +48,16 @@ fn torn_down(e: &sentry::protocol::Event<'static>, stopping: bool) -> bool {
                         || v.contains("JoinError::Cancelled")
                 })
         })
+}
+
+/// Takes a panic's message out of `e`: it can quote what was being read. Its location and stack are still sent.
+fn unquoted(mut e: sentry::protocol::Event<'static>) -> sentry::protocol::Event<'static> {
+    for x in &mut e.exception.values {
+        if x.mechanism.as_ref().is_some_and(|m| m.ty == "panic") {
+            x.value = Some("a panic: see its stack".into());
+        }
+    }
+    e
 }
 
 /// The longest exception message sent: an error's chain can quote what a model or an upstream API answered, or the

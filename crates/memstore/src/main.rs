@@ -141,16 +141,6 @@ enum Cmd {
         /// transcript: "User: ...\nClaude: ..."}`; other fields are passed through
         cases: PathBuf,
     },
-    /// Replay a person's answered questions through `crate::answer`'s decider, in time order, each with only the
-    /// earlier ones as their past answers: one JSON line a case, then a summary by threshold (`crate::answer::replay`)
-    #[command(hide = true)]
-    AnswerReplay {
-        /// JSON lines, each `{at, kind: ask|offer, answer: {questions|message, tail}, chosen, recommended}`
-        cases: PathBuf,
-        /// The person's notes, one a line (what they asked to be remembered)
-        #[arg(long)]
-        notes: Option<PathBuf>,
-    },
     /// Answer a corpus's gold questions through the fact-key API
     Eval {
         dir: PathBuf,
@@ -553,73 +543,6 @@ doesn't ask)."
         #[arg(long)]
         local: Option<PathBuf>,
     },
-    /// Run a team's lenses over the org (docs/PLAN_TEAM_LENSES.md): each reads the org episodes it selects with the
-    /// team schema and writes its facts into the org scope, tagged `lens-<team>`, read only through the team.
-    /// Lenses run in the file's order; an episode an earlier one read is not read again. A lens reads all it selects,
-    /// unless named with --judge-lens: then an episode its filter doesn't keep is read only if the relevance judge
-    /// (the decisions model on extraction's route) finds it relevant; one it skips is recorded, one it doesn't answer
-    /// for stays undecided. Resumable; a second run reads
-    /// nothing. Uses AMPUP_MEMORY_EXTRACT; AMPUP_MEMORY_EXTRACT_PRICE turns tokens into dollars
-    LensRun {
-        /// The org scope the lenses read (`org:<org>`)
-        scope: String,
-        /// The team the lenses are for
-        #[arg(long)]
-        team: String,
-        /// A JSON file of lenses: one, a list, or the console's team (`GET /orgs/:org/teams/:team`)
-        #[arg(long)]
-        lenses: PathBuf,
-        /// The team schema: a built-in's name or a JSON file. Default: the team scope's schema
-        #[arg(long)]
-        schema: Option<String>,
-        /// At most this many episodes per lens this run
-        #[arg(long, default_value_t = 100)]
-        max_episodes: usize,
-        /// Stop a lens once this many dollars are spent (needs AMPUP_MEMORY_EXTRACT_PRICE)
-        #[arg(long)]
-        max_usd: Option<f64>,
-        /// Judge relevance for this lens (its id; repeatable). Judge only where most of what a lens selects is
-        /// off-team: a wrong skip loses facts (docs/PLAN_TEAM_LENSES.md, step 3)
-        #[arg(long = "judge-lens")]
-        judge_lens: Vec<String>,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
-        local: Option<PathBuf>,
-    },
-    /// Count what a team's lenses would read in the org (docs/PLAN_TEAM_LENSES.md): the org episodes each lens's
-    /// connector names, those its team schema reads, those already decided under the lens's key, those its filter
-    /// keeps and those left to judge, with tokens and dollars estimated from a sample of bodies. Reads and writes
-    /// nothing else. Uses AMPUP_MEMORY_EXTRACT (for the prompts) and AMPUP_MEMORY_EXTRACT_PRICE
-    LensDryRun {
-        /// The org scope the lenses read (`org:<org>`)
-        scope: String,
-        /// The team the lenses are for
-        #[arg(long)]
-        team: String,
-        /// A JSON file of lenses: one, a list, or the console's team (`GET /orgs/:org/teams/:team`)
-        #[arg(long)]
-        lenses: PathBuf,
-        /// The team schema: a built-in's name or a JSON file. Default: the team scope's schema
-        #[arg(long)]
-        schema: Option<String>,
-        /// Bodies read per lens to estimate tokens
-        #[arg(long, default_value_t = 200)]
-        sample: usize,
-        /// Ask the relevance judge about this many of each --judge-lens lens's episodes left to judge (writes nothing
-        /// to the store)
-        #[arg(long, default_value_t = 0, requires = "judge_lens")]
-        judge: usize,
-        /// A lens to judge a sample of (its id; repeatable)
-        #[arg(long = "judge-lens")]
-        judge_lens: Vec<String>,
-        /// With --judge: a directory for each lens's judged episodes, `<lens>.label.jsonl` (id, source, the text the
-        /// judge read: to label blind) and `<lens>.scores.jsonl` (id, likelihood)
-        #[arg(long, requires = "judge")]
-        judge_out: Option<PathBuf>,
-        /// A `serve --local` directory, instead of the catalog the environment names
-        #[arg(long)]
-        local: Option<PathBuf>,
-    },
     /// Read the history the scope schema's `extract` section names with what the schema offers now: episodes
     /// no version of it read are read whole, those an earlier version read are asked only what was added since.
     /// Newest first, resumable; a second run reads nothing. Uses AMPUP_MEMORY_EXTRACT;
@@ -653,16 +576,6 @@ doesn't ask)."
         #[arg(long)]
         local: Option<PathBuf>,
     },
-    /// A dry run of aggressive advice merging over an export of a map's situations (a JSON list of
-    /// `{key, when, note?, seeded?, pinned?, conversation?, runs?, repo?}`): the candidate pairs, the confirming
-    /// model's verdicts, the groups and each merged note's items, printed as JSON; nothing is written anywhere. For a
-    /// deployment that doesn't run this engine yet; one that does answers `/admin {op: "merge_advice"}`
-    AdviceMergePlan {
-        input: PathBuf,
-        /// Ask no model: the candidate pairs alone
-        #[arg(long)]
-        no_ask: bool,
-    },
     /// Runs for advice to learn from: `runs load` records a file of them, scored or not, in one batch
     #[command(subcommand)]
     Runs(RunsCmd),
@@ -684,9 +597,8 @@ doesn't ask)."
     },
     /// Take back facts, for every reader: one by id, or every commit an extractor made so far (an actor prefix
     /// from the ledger, such as extract:<model>@g1/schema:<name>@v2, or a dreamer's, dream:<model>@s2). A withdrawn
-    /// extractor's episodes are read again by the next extraction, summaries citing its facts are redone by the next
-    /// aggregation, and a withdrawn dreamer's endings, links and aliases are gone. Many facts by id: --facts-file,
-    /// one id a line
+    /// extractor's episodes are read again by the next extraction, and a withdrawn dreamer's endings, links and
+    /// aliases are gone. Many facts by id: --facts-file, one id a line
     RetractFacts {
         scope: String,
         #[arg(
@@ -722,24 +634,6 @@ doesn't ask)."
         /// A file of `from<TAB>into` lines, merged in order
         #[arg(long)]
         plan: Option<PathBuf>,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
-        local: Option<PathBuf>,
-    },
-    /// Summarise what the schema's extracted facts add up to, per subject (item statuses, element scores,
-    /// flags), as its `extract.aggregates` says
-    Aggregate {
-        #[arg(default_value = "org")]
-        scope: String,
-        /// Every subject now, not only those with a full batch or a long wait
-        #[arg(long)]
-        now: bool,
-        /// Only this subject (deal:hs-1234567890)
-        #[arg(long)]
-        subject: Option<String>,
-        /// Print what the run would write, one JSON line per subject, and commit nothing
-        #[arg(long)]
-        dry_run: bool,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -987,7 +881,7 @@ struct AgentArgs {
     #[arg(long, env = "AMPUP_MEMORY_AGENT_TOFU", action = clap::ArgAction::SetTrue,
           value_parser = clap::builder::BoolishValueParser::new())]
     trust_control_plane_key_on_first_use: bool,
-    /// Where the engine runs: kubernetes (cloud-run and snowflake are not built yet)
+    /// Where the engine runs: kubernetes
     #[arg(long, env = "AMPUP_MEMORY_AGENT_TARGET", default_value = "kubernetes")]
     target: String,
     /// The image repository the engine runs from; the control plane names only a tag and a digest
@@ -1699,6 +1593,13 @@ fn main() -> Result<()> {
     unsafe { memstore::naming::startup() };
     // An agent's hooks and MCP server run by this binary run the client beside it, which keeps itself current.
     client_runs_agents();
+    // Before anything reads a setting. Not for what an agent or a person's machine runs, which reads none of these.
+    if !matches!(
+        std::env::args().nth(1).as_deref(),
+        None | Some("hook" | "mcp" | "doctor" | "help" | "--help" | "-h" | "--version" | "-V")
+    ) {
+        memstore::settings::check().map_err(anyhow::Error::msg)?;
+    }
     // A slim build asked to reach cloud storage runs the cloud build in its place (src/cloud_build.rs).
     #[cfg(not(feature = "cloud"))]
     memstore::cloud_build::exec_if_needed();
@@ -1730,6 +1631,10 @@ fn main() -> Result<()> {
     if let Some(c) = &cli.context {
         memstore::people::client::override_context(c);
     }
+    // A crash says where, never what was being read. Before error reporting's hook, which runs the one set before it.
+    if matches!(cli.command, Cmd::Serve { .. } | Cmd::Agent(_)) {
+        memstore::crash::quiet();
+    }
     // Errors to Sentry from the long-running processes, when the environment says so (src/report.rs); kept for the
     // process's life, flushing on the way out.
     let _sentry = match cli.command {
@@ -1759,14 +1664,7 @@ fn main() -> Result<()> {
         std::thread::Builder::new()
             .name("main".into())
             .stack_size(64 << 20)
-            .spawn_scoped(s, || {
-                rt.block_on(Box::pin(async {
-                    let done = run(cli.command, cli.direct).await;
-                    // The answers servers share, purged for what the command removed (done or not), before exiting.
-                    memstore::shared_answers::settled(std::time::Duration::from_secs(60)).await;
-                    done
-                }))
-            })
+            .spawn_scoped(s, || rt.block_on(Box::pin(run(cli.command, cli.direct))))
             .map(|t| t.join())
     });
     let done = match done {
@@ -1830,7 +1728,10 @@ fn serve_port(cmd: &mut Cmd) -> Result<()> {
 /// command is handed back.
 fn front_command(cli: Cli) -> std::result::Result<Cli, Result<()>> {
     let done = match cli.command {
-        Cmd::Front(f) => memstore_front::front(f),
+        Cmd::Front(f) => {
+            memstore::crash::quiet();
+            memstore_front::front(f)
+        }
         Cmd::Connect(a) => memstore_front::connect(a),
         Cmd::Devices(d) => memstore_front::devices(d),
         Cmd::Ca(c) => memstore_front::ca(c),
@@ -1846,7 +1747,7 @@ fn front_command(cli: Cli) -> std::result::Result<Cli, Result<()>> {
     })
 }
 
-/// What to say when no model is configured for extraction (and, through it, aggregation and compiling).
+/// What to say when no model is configured for extraction (and, through it, compiling).
 const NO_MODEL: &str = "set OPENROUTER_API_KEY for the default, OpenRouter with Claude Haiku 5.5 (or the model \
 AMPUP_MEMORY_EXTRACT_MODEL names), AMPUP_MEMORY_LLM=ollama for a local Ollama, or AMPUP_MEMORY_EXTRACT (openrouter, \
 openrouter-batch, openai, ollama, anthropic, bedrock, vertex or cortex)";
@@ -2496,56 +2397,6 @@ async fn merge_subjects(
     Ok(())
 }
 
-/// `memstore aggregate`: summarise due subjects (all with `now`), or with `dry_run` what a run would write.
-async fn aggregate(
-    store: &Store,
-    scope: &str,
-    now: bool,
-    subject: Option<&str>,
-    dry_run: bool,
-) -> Result<()> {
-    let scope = Scope::parse(scope)?;
-    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
-    let ex = match std::env::var("AMPUP_MEMORY_AGGREGATE_MODEL")
-        .ok()
-        .filter(|m| !m.is_empty())
-    {
-        Some(m) => ex.with_model(&m),
-        None => ex,
-    };
-    store.ensure_scope(&scope).await?;
-    let when = match now {
-        true => memstore::aggregate::When::All,
-        false => memstore::aggregate::When::Due,
-    };
-    if dry_run {
-        let mut report = vec![];
-        let r =
-            memstore::aggregate::run(store, &scope, &ex, when, subject, Some(&mut report)).await?;
-        for line in report {
-            println!("{line}");
-        }
-        eprintln!(
-            "{}: dry run, nothing committed: {} subjects, {} rows",
-            ex.model(),
-            r.subjects,
-            r.rows
-        );
-        return Ok(());
-    }
-    let r = memstore::aggregate::run(store, &scope, &ex, when, subject, None).await?;
-    println!(
-        "{}: {} subjects summarised, {} rows, {} waiting for a fuller batch, {} failed; {}",
-        ex.model(),
-        r.subjects,
-        r.rows,
-        r.waiting,
-        r.failed,
-        ex.calls()
-    );
-    Ok(())
-}
-
 /// `memstore extract`: one run, or with `dry_run` what a run would do.
 async fn extract(
     store: &Store,
@@ -2812,7 +2663,6 @@ fn builds(cmd: &Cmd) -> bool {
             | Cmd::Extract { .. }
             | Cmd::Dream { .. }
             | Cmd::Advice { .. }
-            | Cmd::Aggregate { .. }
             | Cmd::Load { .. }
             | Cmd::Serve { local: Some(_), .. }
     )
@@ -2824,27 +2674,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
     }
     // Commands that need no catalog.
     match &cmd {
-        Cmd::AdviceMergePlan { input, no_ask } => {
-            let sits: Vec<memstore::advice_merge::Sit> =
-                serde_json::from_slice(&std::fs::read(input)?)?;
-            let d = memstore::decide::Decider::from_env()?;
-            let cx = match no_ask {
-                true => None,
-                false => memstore::extract::Extractor::advice_from_env()?,
-            };
-            let scope = Scope::org("export")?;
-            let plan = memstore::advice_merge::plan(
-                &sits,
-                |_, _| false,
-                d.as_ref().filter(|_| !no_ask).map(|d| (d, None)),
-                cx.as_ref(),
-                &scope,
-                !no_ask,
-            )
-            .await?;
-            println!("{}", serde_json::to_string_pretty(&plan)?);
-            return Ok(());
-        }
         // Brings its own: everything under one directory.
         Cmd::Serve {
             scope,
@@ -3062,54 +2891,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             };
             return schema_set(&store, scope, schema, branch, how).await;
         }
-        Cmd::LensRun {
-            scope,
-            team,
-            lenses,
-            schema,
-            max_episodes,
-            max_usd,
-            judge_lens,
-            local: Some(dir),
-        } => {
-            let store = local_store(dir).await?;
-            return lens_run(
-                &store,
-                scope,
-                team,
-                lenses,
-                schema.as_deref(),
-                *max_episodes,
-                *max_usd,
-                judge_lens,
-            )
-            .await;
-        }
-        Cmd::LensDryRun {
-            scope,
-            team,
-            lenses,
-            schema,
-            sample,
-            judge,
-            judge_out,
-            judge_lens,
-            local: Some(dir),
-        } => {
-            let store = local_store(dir).await?;
-            return lens_dry_run(
-                &store,
-                scope,
-                team,
-                lenses,
-                schema.as_deref(),
-                *sample,
-                *judge,
-                judge_out.as_deref(),
-                judge_lens,
-            )
-            .await;
-        }
         Cmd::Backfill {
             scope,
             dry_run,
@@ -3192,16 +2973,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let store = local_store(dir).await?;
             return maintain(&store, scope, *keep).await;
         }
-        Cmd::Aggregate {
-            scope,
-            now,
-            subject,
-            dry_run,
-            local: Some(dir),
-        } => {
-            let store = local_store(dir).await?;
-            return aggregate(&store, scope, *now, subject.as_deref(), *dry_run).await;
-        }
         Cmd::Skills {
             action,
             app,
@@ -3259,7 +3030,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::Export { what } => return memstore::hook::obsidian::run(what).await,
         Cmd::Doctor => return memstore::hook::doctor().await,
         Cmd::FactChecksEval { cases } => return fact_checks_eval(cases).await,
-        Cmd::AnswerReplay { cases, notes } => return answer_replay(cases, notes.as_deref()).await,
         Cmd::SupportBundle {
             engine,
             admin_key_file,
@@ -3486,9 +3256,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                     }
                     .with_also(a.also_deployments.clone())?,
                 ),
-                "cloud-run" => Box::new(agent::CloudRun),
-                "snowflake" => Box::new(agent::Snowflake),
-                t => anyhow::bail!("--target is kubernetes, cloud-run or snowflake, not {t}"),
+                t => anyhow::bail!("--target is kubernetes, not {t}"),
             };
             let namespace = match &a.namespace {
                 Some(n) => n.clone(),
@@ -3648,7 +3416,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             ..
         } => {
             let store = local_store(dir).await?;
-            memstore::shared_answers::install_object_for(&store);
             if let Some(file) = facts_file {
                 return retract_fact_file(&store, scope, file).await;
             }
@@ -3659,7 +3426,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
-            memstore::shared_answers::install_object_for(&store);
             return compact_ledger(&store, *dry_run).await;
         }
         Cmd::MergeSubjects {
@@ -3670,7 +3436,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
-            memstore::shared_answers::install_object_for(&store);
             return merge_subjects(
                 &store,
                 scope,
@@ -3686,11 +3451,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
     }
     let catalog = platform::catalog_from_env().await?;
     let store = Store::new(catalog.clone());
-    // What a command removes purges the answers servers share (`AMPUP_MEMORY_SHARED_ANSWERS=object`), as a
-    // server's removals do. A server installs its own.
-    if !matches!(cmd, Cmd::Serve { .. }) {
-        memstore::shared_answers::install_object_for(&store);
-    }
     match cmd {
         Cmd::DreamSchedule {
             scope,
@@ -3864,52 +3624,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             };
             compile(&store, &scope, sources.as_deref(), &branch, limit, how).await?
         }
-        Cmd::LensRun {
-            scope,
-            team,
-            lenses,
-            schema,
-            max_episodes,
-            max_usd,
-            judge_lens,
-            ..
-        } => {
-            lens_run(
-                &store,
-                &scope,
-                &team,
-                &lenses,
-                schema.as_deref(),
-                max_episodes,
-                max_usd,
-                &judge_lens,
-            )
-            .await?
-        }
-        Cmd::LensDryRun {
-            scope,
-            team,
-            lenses,
-            schema,
-            sample,
-            judge,
-            judge_out,
-            judge_lens,
-            ..
-        } => {
-            lens_dry_run(
-                &store,
-                &scope,
-                &team,
-                &lenses,
-                schema.as_deref(),
-                sample,
-                judge,
-                judge_out.as_deref(),
-                &judge_lens,
-            )
-            .await?
-        }
         Cmd::Backfill {
             scope,
             dry_run,
@@ -4072,13 +3786,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             calls,
             ..
         } => dream(&store, &scope, dry_run, calls).await?,
-        Cmd::Aggregate {
-            scope,
-            now,
-            subject,
-            dry_run,
-            ..
-        } => aggregate(&store, &scope, now, subject.as_deref(), dry_run).await?,
         Cmd::BackfillQuotes { scope, redo } => {
             println!(
                 "{}",
@@ -4128,7 +3835,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::People(p) => memstore::people::cli::run(&p, Some(&store)).await?,
         Cmd::VerifyCorpus { .. }
         | Cmd::FactChecksEval { .. }
-        | Cmd::AnswerReplay { .. }
         | Cmd::Hook { .. }
         | Cmd::Mcp { .. }
         | Cmd::Aider { .. }
@@ -4155,7 +3861,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::EpisodeType(_)
         | Cmd::Telemetry(_)
         | Cmd::Deployment(_)
-        | Cmd::AdviceMergePlan { .. }
         | Cmd::Agent(_) => {
             unreachable!("handled before the catalog")
         }
@@ -4248,235 +3953,6 @@ fn episode_type(cmd: &EpisodeTypeCmd) -> Result<()> {
             }
         }
     }
-    Ok(())
-}
-
-/// The schema a team's lenses read with: `named` (a built-in's name or a JSON file) at its own version, else the
-/// team scope's schema at its version on main.
-async fn team_schema(
-    store: &Store,
-    org: &Scope,
-    team: &str,
-    schema: Option<&str>,
-) -> Result<(memstore::query::schema::Schema, u32)> {
-    Ok(match schema {
-        Some(s) => {
-            let text = match memstore::query::schema::builtin(s) {
-                Some(t) => t.to_string(),
-                None => std::fs::read_to_string(s)
-                    .map_err(|e| anyhow::anyhow!("schema {s}: not a built-in, and {e}"))?,
-            };
-            let parsed = memstore::query::schema::Schema::parse(&text)?;
-            let v = parsed.version;
-            (parsed, v)
-        }
-        None => {
-            let team_scope = Scope::team(org.org_name().unwrap_or_default(), team)?;
-            // A team nothing was written to has no tables yet, so no schema either.
-            let history = store
-                .schema_history(&team_scope, memstore::MAIN)
-                .await
-                .unwrap_or_default();
-            let Some(s) = history.last() else {
-                anyhow::bail!("{team_scope} has no schema: name one with --schema")
-            };
-            ((**s).clone(), history.len() as u32)
-        }
-    })
-}
-
-/// `memstore lens-run`: each lens, in the file's order, over what it hasn't decided.
-#[allow(clippy::too_many_arguments)]
-async fn lens_run(
-    store: &Store,
-    scope: &str,
-    team: &str,
-    lenses: &std::path::Path,
-    schema: Option<&str>,
-    max_episodes: usize,
-    max_usd: Option<f64>,
-    judge_lens: &[String],
-) -> Result<()> {
-    use memstore::extract::goals::lens;
-    let org = Scope::parse(scope)?;
-    anyhow::ensure!(
-        org.team_name().is_none(),
-        "{org} is a team: a lens reads its org's scope (org:<org>)"
-    );
-    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
-    let opts = lens::RunOpts {
-        max_episodes,
-        max_usd,
-        price: extract_price()?,
-    };
-    let all = lens::parse_lenses(&std::fs::read_to_string(lenses)?)?;
-    judged_lenses_exist(&all, judge_lens)?;
-    let judge = match judge_lens.is_empty() {
-        true => None,
-        false => Some(lens::Judge::from_env()?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "--judge-lens: no decisions model on extraction's route to judge relevance (AMPUP_MEMORY_DECIDE)"
-            )
-        })?),
-    };
-    let (schema, version) = team_schema(store, &org, team, schema).await?;
-    // Notes pinned to no team, routed among the org's teams with lenses as the server routes them.
-    let dir = memstore::people::directory::Directory::load(store).await?;
-    let router = lens::Router::for_org(&dir, org.org_name().unwrap_or_default())?;
-    match &router {
-        Some(r) => eprintln!("note router {}", r.version()),
-        None => eprintln!("no note router: every notes lens reads every note"),
-    }
-    let mut earlier: Vec<String> = vec![];
-    let mut runs = vec![];
-    for l in all {
-        let judged = judge.as_ref().filter(|_| judge_lens.contains(&l.id));
-        let ready = lens::Ready::new(team, l, schema.clone(), version)?;
-        let r = lens::run(
-            store,
-            &org,
-            team,
-            &ready,
-            &earlier,
-            &ex,
-            judged,
-            router.as_ref(),
-            &opts,
-        )
-        .await?;
-        eprintln!(
-            "lens {}: {} read, {} facts, {} skipped by the judge, {} unjudged, {} engine-read, {} read by an \
-             earlier lens, {} failed, notes {} routed here, {} away, {} unanswered{}",
-            r.lens,
-            r.read,
-            r.facts,
-            r.skipped,
-            r.unjudged,
-            r.engine_read,
-            r.read_by_earlier_lens,
-            r.failed,
-            r.routed_here,
-            r.routed_away,
-            r.unrouted,
-            r.stopped
-                .as_deref()
-                .map(|w| format!("; stopped: {w}"))
-                .unwrap_or_default()
-        );
-        earlier.push(ready.key.clone());
-        runs.push(r);
-    }
-    println!("{}", serde_json::to_string_pretty(&runs)?);
-    Ok(())
-}
-
-/// Every --judge-lens names a lens of the file.
-fn judged_lenses_exist(
-    lenses: &[memstore::extract::goals::lens::Lens],
-    judge_lens: &[String],
-) -> Result<()> {
-    for id in judge_lens {
-        anyhow::ensure!(
-            lenses.iter().any(|l| &l.id == id),
-            "--judge-lens {id}: no such lens in the file"
-        );
-    }
-    Ok(())
-}
-
-/// `memstore lens-dry-run`: what each lens would read in the org, counted; nothing read or written.
-#[allow(clippy::too_many_arguments)]
-async fn lens_dry_run(
-    store: &Store,
-    scope: &str,
-    team: &str,
-    lenses: &std::path::Path,
-    schema: Option<&str>,
-    sample: usize,
-    judge_sample: usize,
-    judge_out: Option<&std::path::Path>,
-    judge_lens: &[String],
-) -> Result<()> {
-    use memstore::extract::goals::lens;
-    let org = Scope::parse(scope)?;
-    anyhow::ensure!(
-        org.team_name().is_none(),
-        "{org} is a team: a lens reads its org's scope (org:<org>)"
-    );
-    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
-    let price = extract_price()?;
-    let (schema, version) = team_schema(store, &org, team, schema).await?;
-    let all = lens::parse_lenses(&std::fs::read_to_string(lenses)?)?;
-    judged_lenses_exist(&all, judge_lens)?;
-    let judge = lens::Judge::from_env()?;
-    anyhow::ensure!(
-        judge_sample == 0 || judge.is_some(),
-        "--judge: no decisions model on extraction's route (AMPUP_MEMORY_DECIDE)"
-    );
-    if let Some(d) = judge_out {
-        std::fs::create_dir_all(d)?;
-    }
-    let mut runs = vec![];
-    for l in all {
-        let judged = judge.as_ref().filter(|_| judge_lens.contains(&l.id));
-        let ready = lens::Ready::new(team, l, schema.clone(), version)?;
-        let r = lens::dry_run(
-            store,
-            &org,
-            &ready,
-            &ex,
-            judged,
-            sample,
-            judge_sample,
-            price,
-        )
-        .await?;
-        if let Some(d) = judge_out {
-            let (mut label, mut scores) = (String::new(), String::new());
-            for (id, source, text, p) in &r.judged_episodes {
-                label.push_str(
-                    &serde_json::json!({"id": id, "source": source, "text": text}).to_string(),
-                );
-                label.push('\n');
-                scores.push_str(&serde_json::json!({"id": id, "p": p}).to_string());
-                scores.push('\n');
-            }
-            std::fs::write(d.join(format!("{}.label.jsonl", r.lens)), label)?;
-            std::fs::write(d.join(format!("{}.scores.jsonl", r.lens)), scores)?;
-        }
-        eprintln!(
-            "lens {} ({}, {}): {} selected = {} decided + {} kept by filter + {} to judge{}",
-            r.lens,
-            r.name,
-            r.connector,
-            r.selected,
-            r.decided,
-            r.kept_by_filter,
-            r.to_judge,
-            if r.sums { "" } else { "  (DOES NOT SUM)" }
-        );
-        runs.push(r);
-    }
-    // An episode two of the team's lenses select is read twice, and the team gets each fact twice.
-    let mut by: std::collections::HashMap<&str, Vec<&str>> = Default::default();
-    for r in &runs {
-        for id in &r.selected_ids {
-            by.entry(id).or_default().push(&r.lens);
-        }
-    }
-    let mut overlaps: std::collections::BTreeMap<String, usize> = Default::default();
-    for lenses in by.values().filter(|l| l.len() > 1) {
-        let mut l = lenses.clone();
-        l.sort();
-        *overlaps.entry(l.join(" + ")).or_default() += 1;
-    }
-    for (pair, n) in &overlaps {
-        eprintln!("{n} episodes selected by more than one lens: {pair}");
-    }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "lenses": runs, "overlaps": overlaps }))?
-    );
     Ok(())
 }
 
@@ -5025,36 +4501,6 @@ async fn serve_local(
 }
 
 /// `fact-checks-eval`: each case's facts put to the decisions model as the served-fact checks put them.
-async fn answer_replay(
-    cases: &std::path::Path,
-    notes: Option<&std::path::Path>,
-) -> anyhow::Result<()> {
-    let mut all = vec![];
-    for line in std::fs::read_to_string(cases)?
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-    {
-        let c: serde_json::Value = serde_json::from_str(line)?;
-        all.push(memstore::answer::Case {
-            at: c["at"].as_str().unwrap_or_default().to_string(),
-            kind: c["kind"].as_str().unwrap_or("ask").to_string(),
-            answer: c["answer"].clone(),
-            chosen: c["chosen"].as_str().unwrap_or_default().to_string(),
-            recommended: c["recommended"].as_str().map(str::to_string),
-        });
-    }
-    let notes: Vec<String> = match notes {
-        Some(p) => std::fs::read_to_string(p)?
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect(),
-        None => vec![],
-    };
-    memstore::answer::replay(all, &notes).await
-}
-
 async fn fact_checks_eval(cases: &std::path::Path) -> anyhow::Result<()> {
     use memstore::served_checks::{Shown, conversation, judge};
     let d = memstore::decide::Decider::from_env()?.ok_or_else(|| {

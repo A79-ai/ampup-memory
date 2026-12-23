@@ -5,23 +5,16 @@ import { useEffect, useState, type ReactNode } from "react";
 
 export type Tone = "bad" | "warn" | "plain";
 
-/** One insight, as every look draws it. */
+/** One insight. */
 export interface Worth {
   key: string;
   tone: Tone;
-  kind: string;
-  topic: string;
   title: string;
   line: string;
   /** The figure that says it: "13×", "0%", "1 in 5", "100". */
   big: string;
   /** What the figure is, under it. */
   bigSay: string;
-  /** This kind and all sessions, each with its share of the scale (0 to 1). */
-  a: { label: string; value: string; share: number };
-  b: { label: string; value: string; share: number };
-  /** For the dot fields: how many dots, how many lit, what a dot is. */
-  units: { n: number; lit: number; each: string; more?: number };
   go?: () => void;
   /** Its sessions are the ones the table shows: clicking it again clears that. */
   on?: boolean;

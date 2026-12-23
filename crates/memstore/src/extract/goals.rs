@@ -1,9 +1,8 @@
 //! Goal-oriented extraction (GM2) from the scope schema's `extract` section: an episode its sources name is read
 //! with the schema and what its episode type can say (the type's catalog) offered, and each fact is one simple,
 //! typed statement that cites the moment it comes from. The section is a [`Contract`]: its sources, its facts per
-//! episode, how its facts are summarised (`crate::aggregate`), and what the memory is for (the schema's
-//! description). Goals used to carry it; on τ²-bench, ORCA-bench and SWE-ContextBench a goal's statement added
-//! nothing the rewards didn't, so the schema is the contract.
+//! episode, and what the memory is for (the schema's description). Goals used to carry it; on τ²-bench, ORCA-bench
+//! and SWE-ContextBench a goal's statement added nothing the rewards didn't, so the schema is the contract.
 //!
 //! For each episode, the episode type ([`crate::episode_types`]) gives its units (a call's turns, a thread's
 //! messages), how a citation points into them, the item types it opens and the facts the engine knows without
@@ -31,14 +30,14 @@
 //! Before it reads, the model is shown the subjects the scope already holds that the text names and every reader
 //! of the episode may read ([`Listing`]), so one entity keeps one id from one episode to the next.
 //!
-//! Status is never extracted: aggregation derives it. The prompt asks for no outcomes either, unless
-//! `extract.outcomes` asks for what the text reports happened (a result, a decision, a change, dated); never the
-//! progress of what is pending. Other repeats and supersession are left to aggregation too, so nothing else a model
-//! reads is reconciled: nothing is ended and no repeat dropped, unless `extract.reconcile` asks for it (a memory
-//! no aggregation summarises, whose texts restate what changed): then each episode's facts are reconciled with what
-//! memory holds as goal-blind reads are, oldest episode first, a repeat dropped and what a fact replaces ended. A record no model reads (a CRM row, sent again on
-//! every change) is a version of what its source said before: a value it gives again isn't written again, and a
-//! changed one ends the older at the version's time ([`record_versions`]). Only where the scope records conflicts
+//! Status is never extracted. The prompt asks for no outcomes either, unless `extract.outcomes` asks for what the
+//! text reports happened (a result, a decision, a change, dated); never the progress of what is pending. Other
+//! repeats and supersession are left as they are, so nothing else a model reads is reconciled: nothing is ended and
+//! no repeat dropped, unless `extract.reconcile` asks for it (a memory whose texts restate what changed): then each
+//! episode's facts are reconciled with what memory holds as goal-blind reads are, oldest episode first, a repeat
+//! dropped and what a fact replaces ended. A record no model reads (a CRM row, sent again on every change) is a
+//! version of what its source said before: a value it gives again isn't written again, and a changed one ends the
+//! older at the version's time ([`record_versions`]). Only where the scope records conflicts
 //! ([`crate::conflicts`]) are an episode's facts checked, on main, against the open facts of the same things and
 //! attributes from other sources, and what disagrees recorded beside both ([`Acts::Conflicts`]). An episode is read once (`extractions` under `schema`, and under `schema@v<n>` for the version of
 //! the schema that read it, the n-th set on the branch): a new version reads new episodes with what it now offers,
@@ -57,7 +56,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Acts, Extractor, PARALLEL, Refused, Run, train_log};
 use crate::episode_types::{self, EpisodeType, Unit};
-use crate::query::schema::{self, Aggregates, Schema, Sources, ValueType, overlay};
+use crate::query::schema::{self, Schema, Sources, ValueType, overlay};
 use crate::{Episode, Extraction, FAILED_TRY, Fact, FactId, MAIN, Scope, SharedStr, Store};
 
 /// Bumped whenever the prompt below changes meaning: it is part of every such extractor's name, the actor its
@@ -81,10 +80,6 @@ const MAX_WORDS: usize = 20;
 /// The model's reply may run long: a long call states many facts.
 const MAX_REPLY_TOKENS: u32 = 16_000;
 
-/// The id the schema's contract's summaries are kept under (an aggregate row's `goal`, a request's): a name no
-/// goal ever had (a goal's id started with a letter), so rows from before goals were retired stay apart.
-pub const SCHEMA: &str = "(schema)";
-
 /// What `extractions` records an episode as read under: once, whatever version of the schema read it.
 pub const KEY: &str = "schema";
 
@@ -95,7 +90,7 @@ pub fn version_key(version: u32) -> String {
 }
 
 /// The scope schema's `extract` section at one version, as goal-oriented extraction reads it: which episodes, how
-/// many facts each may write, how they are summarised, and what the memory is for.
+/// many facts each may write, and what the memory is for.
 #[derive(Clone, Debug)]
 pub struct Contract {
     /// Version n is the n-th schema set on the branch (0 for what goal-blind extraction offers a strict scope).
@@ -106,7 +101,6 @@ pub struct Contract {
     pub facts_per_episode: Option<u32>,
     /// More facts for a longer text: this many per 1,000 characters the model reads, where that is more.
     pub facts_per_1000_chars: Option<u32>,
-    pub aggregates: Option<Aggregates>,
     /// Which episodes it writes what the text reports happened for (`extract.outcomes`).
     pub outcomes: schema::Outcomes,
     /// How its facts are written (`extract.style`): `statements` ([`super::statements`]), else the catalog's.
@@ -157,7 +151,6 @@ pub fn schema_contract(schema: &Schema, version: u32) -> Option<Contract> {
         sources: x.sources.clone(),
         facts_per_episode: x.facts_per_episode,
         facts_per_1000_chars: x.facts_per_1000_chars,
-        aggregates: x.aggregates.clone(),
         outcomes: x.outcomes.clone(),
         style: x.style.clone(),
         writer: x.writer.clone(),
@@ -364,7 +357,6 @@ impl Offer {
             sources: Default::default(),
             facts_per_episode: x.and_then(|x| x.facts_per_episode),
             facts_per_1000_chars: x.and_then(|x| x.facts_per_1000_chars),
-            aggregates: None,
             outcomes: Default::default(),
             style: x.and_then(|x| x.style.clone()),
             writer: None,
@@ -2179,7 +2171,8 @@ pub(super) async fn run(
                 .collect();
             let results: Vec<(Episode, Arc<Offer>, Result<Found>)> = futures::stream::iter(jobs)
                 .map(|(ep, o)| async move {
-                    let r = ex.extract_offer(&o, &ep, listing).await;
+                    let r = ex.extract_offer(&o, &ep, listing);
+                    let r = crate::rounds::tried("extract", &ep.episode_id, r).await;
                     (ep, o, r)
                 })
                 .buffer_unordered(ex.parallel(*PARALLEL))
@@ -2332,7 +2325,7 @@ pub(super) async fn run(
                             e.3.extend(closures.remove(&ep.episode_id).unwrap_or_default());
                             e.3.extend(ends);
                         }
-                        Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                        Err(e) if super::costs_a_try(&e) => {
                             eprintln!("extract {} with {as_said}: {e:#}", ep.episode_id);
                             failed.push(try_failed(ep.episode_id));
                         }
@@ -2484,7 +2477,11 @@ async fn disputes(
     let log = train_log::Ctx::episode("reconcile", scope, &ep);
     let facts = std::mem::take(&mut found.facts);
     let read = log
-        .run(ex.reconcile(store, scope, &ep, facts, vec![], engine, acts))
+        .run(crate::rounds::tried(
+            "extract",
+            &ep.episode_id,
+            ex.reconcile(store, scope, &ep, facts, vec![], engine, acts),
+        ))
         .await;
     log.verdict(match &read {
         Ok(r) => json!({"facts_kept": r.facts.len(), "conflicts": r.records.len(),
@@ -3082,7 +3079,8 @@ pub async fn backfill(
         }
         let mut results: Vec<(Episode, Arc<Offer>, Result<Found>)> = futures::stream::iter(jobs)
             .map(|(ep, o)| async move {
-                let r = ex.extract_offer(&o, &ep, listing).await;
+                let r = ex.extract_offer(&o, &ep, listing);
+                let r = crate::rounds::tried("extract", &ep.episode_id, r).await;
                 (ep, o, r)
             })
             .buffer_unordered(ex.parallel(*PARALLEL))
@@ -3121,7 +3119,7 @@ pub async fn backfill(
                     e.0.extend(found.facts);
                     e.2.extend(closures.remove(&ep.episode_id).unwrap_or_default());
                 }
-                Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                Err(e) if super::costs_a_try(&e) => {
                     eprintln!("backfill {} with {as_said}: {e:#}", ep.episode_id);
                     out.failed += 1;
                     reads.push(Extraction {

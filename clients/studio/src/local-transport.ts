@@ -15,7 +15,7 @@ import {
  * and refuses a request naming an org (`?org=`, `x-memstore-org`): none is ever sent, and the selection's org is
  * only the pages' name for it. The branch read goes as `?branch=`.
  *
- * Admin reads (People, Branches, traces) and owner review are probed once (the server's `/me` says): they appear
+ * Admin reads (Not answered, Owners, traces) and owner review are probed once (the server's `/me` says): they appear
  * when the server lets its caller administer its own memory.
  */
 export class LocalTransport implements Transport {
@@ -58,7 +58,7 @@ export class LocalTransport implements Transport {
         return this.send<T>("POST", "/browse", sel, body);
       case "search": {
         // One search for everything, answered as the route answers it
-        // (`{named, hits, passages, groups, counts, judged, cursor}`; memstore's `/search` takes a batch of calls).
+        // (`{named, hits, passages, groups, counts, cursor}`; memstore's `/search` takes a batch of calls).
         const r = await this.send<{ replies?: unknown[] }>("POST", "/search", sel, {
           calls: [[body.query, 30, -1, null, body.cursor ?? null, body.options ?? null]],
         });

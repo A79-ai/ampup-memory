@@ -68,7 +68,7 @@ const BYTES_PER_TOKEN: usize = 3;
 const LOCAL_INPUT_BYTES: usize = 1_500;
 /// A piece of at most this many bytes isn't cut again when the API refuses it as too long ([`embed_batch`]); also the
 /// least `AMPUP_MEMORY_EMBED_INPUT_BYTES` takes.
-const MIN_INPUT_BYTES: usize = 3_000;
+const MIN_INPUT_BYTES: usize = crate::settings::MIN_EMBED_INPUT_BYTES;
 /// Qwen3's embedding models were trained with a one-line task before each query and nothing before a document;
 /// their makers measure 1-5% worse retrieval without it. Only queries get it ([`query_text`]).
 const QWEN3_QUERY_TASK: &str = "Given a question about a team's work, retrieve the messages, documents and records that answer it";
@@ -238,12 +238,8 @@ impl Provider {
     /// whole one-hour meeting, about 54,000 characters, is one input to Qwen3 Embedding, and about three to
     /// text-embedding-3-small), else [`MAX_INPUT_BYTES`]. A local model's is [`LOCAL_INPUT_BYTES`].
     pub fn input_bytes(&self) -> usize {
-        static SET: LazyLock<Option<usize>> = LazyLock::new(|| {
-            std::env::var("AMPUP_MEMORY_EMBED_INPUT_BYTES")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .filter(|&n| n >= MIN_INPUT_BYTES)
-        });
+        static SET: LazyLock<Option<usize>> =
+            LazyLock::new(|| crate::settings::EMBED_INPUT_BYTES.given());
         if let Some(n) = *SET {
             return n;
         }
@@ -455,7 +451,8 @@ async fn embed_local(provider: &Provider, texts: Vec<String>) -> Result<Vec<Vec<
         v.iter_mut().for_each(|e| normalize(e));
         Ok(fold_pieces(&counts, v))
     })
-    .await?
+    .await
+    .map_err(crate::crash::stopped)?
 }
 
 /// Each text as [`pieces`] of at most `max_bytes`, all in one list, and how many pieces each text became:

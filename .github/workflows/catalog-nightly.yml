@@ -64,8 +64,7 @@ jobs:
           set -o pipefail
           source crates/memstore/tests/fixtures/rest-catalog/env.sh
           # One flow at a time: they share the catalog's system tables, and one flow's directory changes (a person
-          # disabled, a closure pushed) and erasures (every shared answer purged) would land in another's checks of
-          # what changed since.
+          # disabled, a closure pushed) and erasures would land in another's checks of what changed since.
           cargo test --locked --test it rest_catalog:: -- --nocapture --test-threads=1 2>&1 | tee rest-catalog.log
           # A flow that skips (its settings not set) passes without running: here that is a failure.
           if grep -q "^SKIPPED " rest-catalog.log; then

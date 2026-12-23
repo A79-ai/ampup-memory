@@ -106,10 +106,6 @@ pub struct Rank {
     /// hits); when the query names one, its facts come first, then those one link from it, then the rest. `classic`
     /// wins over it. Passages ignore it.
     pub graph: bool,
-    /// Once a fact search holds this many hits, it ranks a deeper pool for the rest of its `k` only before this
-    /// instant. A judged search asks for more hits than it shows, so the recall judge can move some up, and the
-    /// judge skips a search that took longer than this. None: deeper pools until `k`, however long it takes.
-    pub widen_until: Option<(usize, std::time::Instant)>,
 }
 
 impl Rank {
@@ -121,7 +117,6 @@ impl Rank {
             group: 0,
             classic: false,
             graph: false,
-            widen_until: None,
         }
     }
     /// Match alone.
@@ -132,7 +127,6 @@ impl Rank {
             group: 0,
             classic: false,
             graph: false,
-            widen_until: None,
         }
     }
 }
@@ -199,7 +193,7 @@ impl std::fmt::Display for VecKind {
 /// ([`rerank`]).
 pub fn vec_kind() -> VecKind {
     static KIND: std::sync::LazyLock<VecKind> =
-        std::sync::LazyLock::new(|| match index_knob("RQ_BITS", 0) {
+        std::sync::LazyLock::new(|| match crate::settings::INDEX_RQ_BITS.get() {
             0 => VecKind::Sq,
             bits => VecKind::Rq(bits.clamp(
                 lance_index::vector::bq::RABIT_MIN_NUM_BITS as usize,
@@ -416,12 +410,7 @@ pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
 /// (default 1,000), two tries at most ([`embed::quick`]). It is also how long a search waits, twice over, for the
 /// unindexed tail's vectors ([`embed_tail_for_search`]).
 fn query_embed_try() -> std::time::Duration {
-    std::time::Duration::from_millis(
-        std::env::var("AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1_000),
-    )
+    std::time::Duration::from_millis(crate::settings::EMBED_QUERY_TIMEOUT_MS.get())
 }
 
 /// When a search last ranked by keyword alone for want of vectors, to say so once a [`embed::LOAD_REST`].
@@ -1863,7 +1852,9 @@ fn cache_hot() -> f64 {
 /// (`crate::metrics::sized`).
 pub fn session_budget() -> (usize, usize) {
     (
-        index_knob("CACHE_BYTES", crate::metrics::sized(1 << 30, 0.1)),
+        crate::settings::INDEX_CACHE_BYTES
+            .given()
+            .unwrap_or_else(|| crate::metrics::sized(1 << 30, 0.1)),
         index_knob("METADATA_BYTES", crate::metrics::sized(256 << 20, 0.025)),
     )
 }
@@ -5266,9 +5257,6 @@ pub struct Parts {
     /// What the distance rerank added to its score to keep the groups apart when scopes' hits are merged by score
     /// (see [`graph`]): `score - lift` is its merged score.
     pub lift: f32,
-    /// How directly the decisions model judged the fact answers the query (0 to 1), where it ordered the search
-    /// (`Settings::judged_ranking`); None where it didn't.
-    pub judged: Option<f32>,
 }
 
 /// A fact the search found and the caller may read that isn't among the hits, and why ([`search_why`]). A fact the
@@ -5715,7 +5703,6 @@ pub async fn search(
         group: 0,
         classic: false,
         graph: false,
-        widen_until: None,
     };
     session.search(store, who, query, k, valid_at, rank).await
 }
@@ -6096,13 +6083,6 @@ async fn search_why_once(
             out.push(h);
         }
         if out.len() >= k || !deeper || pool >= MAX_FETCH {
-            break;
-        }
-        // Enough hits for what is shown, and too late for the rest to be judged (`Rank::widen_until`).
-        if let Some((enough, until)) = rank.widen_until
-            && out.len() >= enough
-            && std::time::Instant::now() >= until
-        {
             break;
         }
         pool = (pool * 4).min(MAX_FETCH);

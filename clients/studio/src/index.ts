@@ -1,6 +1,5 @@
 // AmpUp Memory's pages, as one package: Home, the memory's Explorer, Graph, Search and Ask, its Review and Owners,
-// the Sessions it answered, its Advice, Learned, Not answered and People, and the Schema, Skills, Branches and Tools
-// that build it. A host renders
+// the Sessions it answered, its Advice and Not answered, and the Schema, Skills and Tools that build it. A host renders
 // `<MemoryStudio transport={…} org=… />` with a `Transport` that reaches the memory (`LocalTransport` for the
 // server that serves the pages), adds its own sections in the `goals` and `handover` slots, and imports
 // `ampup-memory-studio/style.css` once. The type is Atkinson Hyperlegible where no NeuMontreal or Inter is

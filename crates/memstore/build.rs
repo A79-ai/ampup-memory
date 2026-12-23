@@ -14,7 +14,6 @@ fn repo_root() -> PathBuf {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     studio();
-    build_id();
     // The target, as the release names its archives: a slim build fetches the cloud build's (src/cloud_build.rs).
     println!(
         "cargo:rustc-env=AMPUP_MEMORY_TARGET={}",
@@ -45,93 +44,6 @@ fn release_link_args() {
         && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
     {
         println!("cargo:rustc-link-arg-bins=-Wl,-no_exported_symbols");
-    }
-}
-
-/// `AMPUP_MEMORY_BUILD_ID`: a hash of the sources this binary is built from (every crate under `crates`, the
-/// workspace's manifest and the lock file: paths and contents). Two binaries built from different code differ, so
-/// what one worked out and stored for others (a shared Home answer, `memstore::shared_answers::Last`) is never taken
-/// by the other: a deploy that changes what readers may see doesn't serve the answers of the build before it.
-/// Without git, which an image build may not have. This crate's `tests` aren't in it, so editing a test doesn't
-/// rebuild the server.
-fn build_id() {
-    use std::hash::{Hash, Hasher};
-    let root = repo_root();
-    let mut tops: Vec<PathBuf> = std::fs::read_dir(root.join("crates"))
-        .map(|d| d.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
-    tops.sort();
-    // This crate is watched as its parts, `tests` left out; the others whole.
-    let this = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let this = this.canonicalize().unwrap_or(this);
-    let mut watched = Vec::new();
-    for top in tops {
-        if top
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-        {
-            continue;
-        }
-        if top.canonicalize().is_ok_and(|t| t == this) {
-            watched.extend(["src", "schemas", "build.rs", "Cargo.toml"].map(|f| top.join(f)));
-        } else {
-            watched.push(top);
-        }
-    }
-    watched.extend(["Cargo.toml", "Cargo.lock"].map(|f| root.join(f)));
-    let mut files = Vec::new();
-    for path in watched {
-        if path.is_dir() {
-            println!("cargo:rerun-if-changed={}", path.display());
-            sources(&path, &mut files);
-        } else if path.is_file() {
-            println!("cargo:rerun-if-changed={}", path.display());
-            files.push(path);
-        }
-    }
-    files.sort();
-    // Two hashers keyed apart: 128 bits.
-    let (mut a, mut b) = (
-        std::collections::hash_map::DefaultHasher::new(),
-        std::collections::hash_map::DefaultHasher::new(),
-    );
-    b.write_u8(1);
-    for f in &files {
-        let rel = f
-            .strip_prefix(&root)
-            .unwrap_or(f)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let bytes = std::fs::read(f).unwrap_or_default();
-        for h in [&mut a, &mut b] {
-            rel.hash(h);
-            bytes.hash(h);
-        }
-    }
-    println!(
-        "cargo:rustc-env=AMPUP_MEMORY_BUILD_ID={:016x}{:016x}",
-        a.finish(),
-        b.finish()
-    );
-}
-
-/// Every file under `dir` but build output (`target`) and dotfiles.
-fn sources(dir: &Path, files: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let path = e.path();
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with('.') || name == "target" || name == "node_modules" {
-            continue;
-        }
-        if path.is_dir() {
-            sources(&path, files);
-        } else {
-            files.push(path);
-        }
     }
 }
 

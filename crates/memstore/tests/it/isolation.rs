@@ -2187,17 +2187,6 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 );
                 checked += 1;
             }
-            // The numbers of applications' traces (`otel_calls`): only those of a trace the caller reads. Carol's
-            // trace's service is named by its tag, so a row of it reaching anyone else is a leak.
-            let (status, answer) =
-                post(&format!("{s}/browse{sel}"), &c.bearer, &json!({"op": "otel_calls"})).await;
-            let w = what("/browse otel_calls");
-            assert_clean(&w, &answer, &foreign_browse, &[]);
-            if is_carol(c) && reads_browse.is_some_and(|s| s.to_string() == "org:acme") {
-                assert_eq!(status, 200, "{w}: {answer}");
-                assert_sees(&w, &answer, std::slice::from_ref(&TRACE.to_string()));
-            }
-            checked += 1;
             // Its spans, whole (`otel_spans`): listed, and read by trace, only where the caller reads the
             // episode each is read through; the span of no conversation too.
             let (status, answer) = post(
@@ -9539,6 +9528,9 @@ async fn a_claim_of_absence_counts_only_what_its_reader_may_read() {
     }
     // An agent's search of everything, asked the same and as of the same day: the claims' message and each reader's
     // own tickets and note, and not a row, a count or a word of what only the other may read, nor of another org's.
+    // The query says what the tickets say ("broke"), so they are rows above the step the search cuts its rows at
+    // (`universal::cut`): a ticket only the meaning ranking found would be cut for everyone, and then not showing the
+    // other's would prove nothing.
     let tomorrow = tomorrow.format("%Y-%m-%d").to_string();
     for (who, own, others) in [
         (
@@ -9573,7 +9565,7 @@ async fn a_claim_of_absence_counts_only_what_its_reader_may_read() {
             "?org=acme",
             &id_token(&issuer, who),
             "search_memory",
-            json!({"query": "linear tickets memory ingestion", "format": "json", "k": 50, "as_of": tomorrow}),
+            json!({"query": "linear tickets broke memory ingestion", "format": "json", "k": 50, "as_of": tomorrow}),
         )
         .await;
         assert_eq!(status, 200, "{raw}");

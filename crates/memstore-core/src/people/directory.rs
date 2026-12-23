@@ -1450,25 +1450,17 @@ pub struct Settings {
     /// `AMPUP_MEMORY_RANK_GRAPH` decides (on unless set to 0); `classic_ranking` wins over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_ranking: Option<bool>,
-    /// Whether fact search in the scope is ordered by the decisions model (`crate::jev_rank` in the server): the
-    /// graph ranking's candidates, every scope's gathered into one pool, sorted by how directly the model judges
-    /// each answers the query, a pull request or ticket the query names exactly first. Where the model can't answer
-    /// in time, the graph ranking's own order. Only with the graph
-    /// ranking on and the classic one off. Unset, the server's `AMPUP_MEMORY_RANK_JUDGED` decides (on unless set
-    /// to 0).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub judged_ranking: Option<bool>,
     /// Whether the scope's reads mark what its schema says has gone stale (`crate::freshness`): a value not
     /// stated again within its predicate's `freshness_days` reads "as of <date>, not confirmed since", and a plan
-    /// date that has passed while its entity is still pending reads overdue, in `search_memory`, `/search`,
-    /// `query_memory`'s entity cards and facts, and the brief. Nothing is dropped or ranked differently. Unset,
+    /// date that has passed while its entity is still pending reads overdue, in `search_memory`, `/search`
+    /// and `query_memory`'s entity cards and facts. Nothing is dropped or ranked differently. Unset,
     /// the server's `AMPUP_MEMORY_FRESHNESS` decides (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freshness: Option<bool>,
     /// Whether the scope keeps facts that disagree apart (`crate::conflicts`): write-time reconcile may record a
     /// new fact as in conflict with a known one instead of ending it, and a value another fact disagrees with reads
-    /// `conflict: "<other value>" (<source>, <date>)` beside it, in `search_memory`, `/search`, `query_memory`'s
-    /// entity cards and facts, and the brief. Unset, the server's `AMPUP_MEMORY_CONFLICTS` decides (off by default).
+    /// `conflict: "<other value>" (<source>, <date>)` beside it, in `search_memory`, `/search` and `query_memory`'s
+    /// entity cards and facts. Unset, the server's `AMPUP_MEMORY_CONFLICTS` decides (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflicts: Option<bool>,
     /// Whether the scope's learned advice is curated as it is learned (`crate::advice`'s curation): a note whose
@@ -1769,7 +1761,6 @@ impl Settings {
             && self.advice_traces.is_none()
             && self.classic_ranking.is_none()
             && self.graph_ranking.is_none()
-            && self.judged_ranking.is_none()
             && self.freshness.is_none()
             && self.conflicts.is_none()
             && self.advice_curation.is_none()
@@ -1926,9 +1917,6 @@ impl Settings {
         }
         if other.graph_ranking.is_some() {
             self.graph_ranking = other.graph_ranking;
-        }
-        if other.judged_ranking.is_some() {
-            self.judged_ranking = other.judged_ranking;
         }
         if other.freshness.is_some() {
             self.freshness = other.freshness;
@@ -3596,14 +3584,6 @@ impl Directory {
         self.setting(scope, |s| s.graph_ranking, crate::search::graph::from_env())
     }
 
-    /// Whether fact search in `scope` is ordered by the decisions model (`Settings::judged_ranking`): its team's
-    /// setting, else its org's, else the server's `AMPUP_MEMORY_RANK_JUDGED` (on unless set to 0), which a scope
-    /// the directory doesn't hold also gets.
-    pub fn ranks_judged(&self, scope: &crate::Scope) -> bool {
-        let env = std::env::var("AMPUP_MEMORY_RANK_JUDGED").map_or(true, |v| v.trim() != "0");
-        self.setting(scope, |s| s.judged_ranking, env)
-    }
-
     /// Whether reads in `scope` mark stale facts and passed plans (`Settings::freshness`): its team's setting,
     /// else its org's, else the server's `AMPUP_MEMORY_FRESHNESS` (off unless set), which a scope the directory
     /// doesn't hold also gets.
@@ -3656,13 +3636,7 @@ impl Directory {
     /// else its org's, else the server's `AMPUP_MEMORY_TRANSCRIPTS` (on unless set to `0`, `false`, `off` or `no`),
     /// which a scope the directory doesn't hold also gets.
     pub fn keeps_transcripts(&self, scope: &crate::Scope) -> bool {
-        let env = std::env::var("AMPUP_MEMORY_TRANSCRIPTS").map_or(true, |v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        });
-        self.setting(scope, |s| s.transcripts, env)
+        self.setting(scope, |s| s.transcripts, crate::settings::TRANSCRIPTS.get())
     }
 
     /// Whether `org`'s admins may read its members' session transcripts (`Settings::transcripts_admins`): on unless
@@ -5588,7 +5562,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"judged_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"live_feed\": true|false, \"open_traces\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"transcripts_admins\": true|false, \"notes_admins\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"live_feed\": true|false, \"open_traces\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"transcripts_admins\": true|false, \"notes_admins\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
                 );
             }
             check_values(settings)?;
@@ -6397,12 +6371,7 @@ pub fn evals_from_env() -> bool {
 /// Whether the server's `AMPUP_MEMORY_PROFILE` (`1`, `true`, `on` or `yes`) turns profiles on where no team or org
 /// setting says (`Settings::profile`).
 pub fn profiles_from_env() -> bool {
-    std::env::var("AMPUP_MEMORY_PROFILE").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
+    crate::settings::PROFILE.get()
 }
 
 /// Whether the server's `AMPUP_MEMORY_INSTRUCTIONS=purpose` tells agents what memory is for rather than when to call

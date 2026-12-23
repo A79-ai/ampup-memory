@@ -44,7 +44,7 @@ export function retryable(e: unknown): boolean {
  *             branches, the schema, advice usage).
  * - `search`  `{query, options, cursor?}`: one search for everything, answered as memstore's `/search` answers
  *             it (`{calls: [[query, 30, -1, null, cursor, options]]}`): `{named, hits, passages, groups, counts,
- *             judged, cursor}`. There is no search of the facts alone: `/search` answers this with options or
+ *             cursor}`. There is no search of the facts alone: `/search` answers this with options or
  *             without.
  * - `me`      `{}`: who the memory says the caller is (memstore's `GET /me`).
  * - `lessons` `{space?, person?, key?, since?, limit?}`: what the memory learned (memstore's `/lessons`).
@@ -112,8 +112,8 @@ export type Capability = boolean | "probe";
 
 export interface Capabilities {
   /**
-   * The org admins' reads (`admin`): People, Not answered, Branches and Owners, each conversation's trace, the
-   * advice trail and its ratification, and Search's "by person" facet.
+   * The org admins' reads (`admin`): Not answered and Owners, each conversation's trace, advice's
+   * ratification, and Search's "by person" facet.
    */
   admin?: Capability;
   /** Owner review and the entity graph (`review`): Review, Graph, and an entity's owner on its page. */

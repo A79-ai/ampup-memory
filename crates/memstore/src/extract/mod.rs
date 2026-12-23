@@ -242,7 +242,8 @@ async fn google_token() -> Result<String> {
         return Ok(t.clone());
     }
     let t = tokio::task::spawn_blocking(crate::platform::google_token)
-        .await?
+        .await
+        .map_err(crate::crash::stopped)?
         .context("a Google access token for Vertex AI")?;
     *HELD.lock().unwrap() = Some((t.clone(), std::time::Instant::now()));
     Ok(t)
@@ -253,6 +254,13 @@ async fn google_token() -> Result<String> {
 /// name) is the API being down, and costs none.
 #[derive(Debug)]
 pub(crate) struct Refused(pub(crate) String);
+
+/// Whether `e` is a failure on the episode itself, which costs it one of its [`crate::EXTRACT_TRIES`]: a [`Refused`],
+/// or a panic while it was read ([`crate::rounds`]), so an episode the code can't read is given up on rather than read
+/// again at every round.
+pub(super) fn costs_a_try(e: &anyhow::Error) -> bool {
+    e.is::<Refused>() || e.is::<crate::rounds::Panicked>()
+}
 
 /// A gateway's refusal because a key, team or user spent its budget: LiteLLM answers 400 with `ExceededBudget` or
 /// "Budget has been exceeded". Out of credit like a 402, so the API is down for us until someone raises it, not the
@@ -274,7 +282,7 @@ pub(crate) fn model_gate() -> Result<()> {
 }
 
 /// Tokens the extraction model read (`in`, and of those `in_cached`, read from the provider's prompt cache) and
-/// wrote (`out`) since the server started, from each reply's `usage` (extraction and aggregation, and `ask_memory`'s
+/// wrote (`out`) since the server started, from each reply's `usage` (extraction and team sharing, and `ask_memory`'s
 /// answers on `AMPUP_MEMORY_ANSWER`'s model; not those through Vertex). Served on `/metrics` as
 /// `memstore_model_tokens_total`.
 pub static MODEL_TOKENS: std::sync::LazyLock<prometheus::IntCounterVec> =
@@ -461,23 +469,13 @@ impl std::error::Error for Refused {}
 const MAX_TEXT: usize = 60_000;
 /// Requests in flight at once (`AMPUP_MEMORY_EXTRACT_PARALLEL`, default 8): a backlog of thousands of episodes goes
 /// faster with more, as far as the provider's rate limit allows.
-pub(crate) static PARALLEL: LazyLock<usize> = LazyLock::new(|| {
-    match std::env::var("AMPUP_MEMORY_EXTRACT_PARALLEL") {
-        Err(_) => 8,
-        Ok(v) => v.trim().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| {
-            eprintln!("AMPUP_MEMORY_EXTRACT_PARALLEL is a whole number above 0, not {v:?}: 8 requests in flight");
-            8
-        }),
-    }
-});
+pub(crate) static PARALLEL: LazyLock<usize> =
+    LazyLock::new(|| crate::settings::EXTRACT_PARALLEL.get());
 
 /// The longest one model request may take, reply included (`AMPUP_MEMORY_MODEL_TIMEOUT_SECS`, default 600): a compile
 /// batch's reply runs to 16,000 tokens and takes minutes; at 120 s one τ²-bench batch was cut off every time.
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    let secs = std::env::var("AMPUP_MEMORY_MODEL_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(600);
+    let secs = crate::settings::MODEL_TIMEOUT_SECS.get();
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(secs))
         .build()
@@ -657,7 +655,7 @@ impl Extractor {
         }
     }
 
-    /// The same API and credentials with another model (a stronger one to summarise, say).
+    /// The same API and credentials with another model (a stronger one to share with, say).
     pub fn with_model(&self, model: &str) -> Self {
         Extractor {
             model: model.to_string(),
@@ -2466,7 +2464,7 @@ pub(super) enum Acts {
     /// scope keeps facts that disagree apart, [`crate::conflicts`]), record a new fact in conflict with a known one.
     All { conflicts: bool },
     /// Keep every fact and only record conflicts: for the facts a schema's `extract` section reads ([`goals`]),
-    /// whose repeats and supersession aggregation derives. A known fact from the episode's own source is left out
+    /// whose repeats and supersession are left as they are. A known fact from the episode's own source is left out
     /// (one source saying otherwise later revises itself), nothing is ended, and a fact that gives the value a
     /// known one gives is in conflict with what that one is in conflict with.
     Conflicts,
@@ -3060,7 +3058,7 @@ impl Extractor {
             };
             let verdict = match verdicts.get(&label) {
                 Some((v, id)) if v == "same" => pick(id).map_or(Verdict::New, Verdict::Same),
-                // Where only conflicts are recorded, aggregation tells what replaced what.
+                // Where only conflicts are recorded, nothing is ended.
                 Some((v, id)) if v == "supersedes" && !only_conflicts => {
                     pick(id).map_or(Verdict::New, Verdict::Ends)
                 }
@@ -4276,12 +4274,16 @@ async fn run_with(
                 );
                 // Told what memory holds where it helps most: what records of what happened go under, and a
                 // session's record, which says again what its sessions were told and served.
-                let known = match offer {
-                    None if what_happened() || ended_record(&ep, arrived) => {
-                        known(store, scope, &ep).await
-                    }
-                    _ => Known::default(),
-                };
+                // A panic, here or in the read, is this episode's failure, not the round's.
+                let known = crate::rounds::tried("extract", &ep.episode_id, async {
+                    Ok(match offer {
+                        None if what_happened() || ended_record(&ep, arrived) => {
+                            known(store, scope, &ep).await
+                        }
+                        _ => Known::default(),
+                    })
+                })
+                .await;
                 // Its trace is one record read into what is written down from it: the kind its root says, with
                 // what a list of traces says of it ([`memstore_core::genai_trace`]).
                 let r = log
@@ -4295,7 +4297,10 @@ async fn run_with(
                         // check of what it found is caused by.
                         trace::caused_by(&format!("episode:{}", ep.episode_id));
                         trace::makes(&format!("extract:{}", ep.episode_id));
-                        let r = ex.found(schema, offer, listing, &ep, &known).await;
+                        let r = crate::rounds::tried("extract", &ep.episode_id, async {
+                            ex.found(schema, offer, listing, &ep, &known?).await
+                        })
+                        .await;
                         if let Ok(found) = &r {
                             trace::note("ampup.trace.facts", found.0.len());
                         }
@@ -4403,7 +4408,7 @@ async fn run_with(
                     }
                     ok.push((ep, facts, codes))
                 }
-                Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                Err(e) if costs_a_try(&e) => {
                     eprintln!("extract {}: {e:#}", ep.episode_id);
                     failed.push(try_failed(ep.episode_id));
                 }
@@ -4451,7 +4456,11 @@ async fn run_with(
                 .map(|(ep, facts, refused)| async move {
                     let log = train_log::Ctx::episode("reconcile", scope, &ep);
                     let r = log
-                        .run(ex.reconcile(store, scope, &ep, facts, refused, known, Acts::All { conflicts }))
+                        .run(crate::rounds::tried(
+                            "extract",
+                            &ep.episode_id,
+                            ex.reconcile(store, scope, &ep, facts, refused, known, Acts::All { conflicts }),
+                        ))
                         .await;
                     log.verdict(match &r {
                         Ok(r) => json!({"facts_kept": r.facts.len(), "repeats": r.repeats,
@@ -4508,7 +4517,7 @@ async fn run_with(
                         records.extend(r.records);
                         records.extend(r.restated);
                     }
-                    Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                    Err(e) if costs_a_try(&e) => {
                         eprintln!("extract {}: {e:#}", ep.episode_id);
                         failed.push(try_failed(ep.episode_id));
                     }

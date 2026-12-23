@@ -326,6 +326,11 @@ pub fn config_view(env: &[(String, Option<String>)]) -> Value {
         SECRETS.iter().map(|s| (s.to_string(), "unset")).collect();
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     let mut other = 0u64;
+    let removed: Vec<String> = env
+        .iter()
+        .filter(|(_, v)| v.as_deref().is_none_or(|v| !v.trim().is_empty()))
+        .filter_map(|(name, _)| crate::settings::removed_note(&current(name)))
+        .collect();
     for (name, value) in env {
         if !var_name(name) {
             other += 1;
@@ -347,7 +352,7 @@ pub fn config_view(env: &[(String, Option<String>)]) -> Value {
     }
     let mut out: Map<String, Value> = vars.into_iter().map(|(k, v)| (k, json!(v))).collect();
     out.extend(values.into_iter().map(|(k, v)| (k, json!(v))));
-    json!({"variables": out, "unnamed_variables": other})
+    json!({"variables": out, "unnamed_variables": other, "removed_settings": removed})
 }
 
 /// What a diagnostic read from the engine, or the code it failed or was refused with.

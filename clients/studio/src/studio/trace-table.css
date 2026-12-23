@@ -5,26 +5,8 @@
   --tt-gutter: var(--lv-x, 44px);
 }
 
-/* The tick box: always shown, in the margin left of the row's words, so the names line up with the page's title. */
-.lv-cols-trace-table .tt-tick {
-  left: max(8px, calc(var(--lv-x, 44px) - 28px));
-  width: 14px;
-  height: 14px;
-  opacity: 0.55;
-  accent-color: var(--ink);
-  cursor: pointer;
-}
-.lv-cols-trace-table .trs-tickable:hover > .tt-tick,
-.lv-cols-trace-table .trs-ticked > .tt-tick,
-.lv-cols-trace-table .tt-head > .tt-tick:checked,
-.lv-cols-trace-table .tt-head > .tt-tick:indeterminate {
-  opacity: 1;
-}
 .lv-cols-trace-table .tt-row > .lv-item {
   padding-left: var(--tt-gutter);
-}
-.lv-cols-trace-table .tt-row.trs-ticked > .lv-item {
-  background: color-mix(in srgb, var(--ink) 5%, transparent);
 }
 
 .lv-cols-trace-table .tt-head {
@@ -77,10 +59,6 @@
   }
   .lv-cols-trace-table .lv-item-title > .tt-flag {
     flex: none;
-  }
-  .lv-cols-trace-table .trs-otel-tag {
-    font-weight: 400;
-    text-overflow: ellipsis;
   }
 }
 
@@ -171,33 +149,7 @@
   }
 }
 
-.tt-usage {
-  font-size: 12.5px;
-  color: var(--muted);
-}
-
-/* The Columns menu. */
-.tt-cols {
-  position: relative;
-  flex: none;
-}
-.tt-cols-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.tt-cols-menu {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
-  z-index: 20;
-  min-width: 200px;
-  padding: 6px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--sheet, var(--bg));
-  box-shadow: var(--shadow-lg);
-}
+/* The choice of columns. */
 .tt-cols-top {
   display: flex;
   justify-content: space-between;
@@ -221,90 +173,6 @@
 .tt-cols-item > input {
   margin: 0;
   accent-color: var(--ink);
-}
-
-/* What is ticked: a pill at the foot of the list, and the form an action opens above it. */
-.tt-bar-wrap {
-  position: fixed;
-  left: 50%;
-  bottom: 20px;
-  z-index: 30;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  transform: translateX(-50%);
-  max-width: calc(100vw - 32px);
-}
-.tt-bar {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 5px 6px 5px 14px;
-  border: 1px solid var(--line-strong, var(--line));
-  border-radius: 10px;
-  background: var(--sheet, var(--bg));
-  box-shadow: var(--shadow-lg);
-  font-size: 13px;
-  white-space: nowrap;
-}
-.tt-bar-n {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-variant-numeric: tabular-nums;
-}
-.tt-bar-x {
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 0;
-  border-radius: 4px;
-  background: none;
-  color: var(--muted);
-  font-size: 15px;
-  line-height: 1;
-  cursor: pointer;
-}
-.tt-bar-x:hover {
-  color: var(--ink);
-  background: color-mix(in srgb, var(--ink) 8%, transparent);
-}
-.tt-bar-sep {
-  width: 1px;
-  height: 18px;
-  margin: 0 6px;
-  background: var(--line);
-}
-.tt-bar-b {
-  padding: 5px 10px;
-  border: 0;
-  border-radius: 6px;
-  background: none;
-  color: var(--ink);
-  font: inherit;
-  cursor: pointer;
-}
-.tt-bar-b:hover:not(:disabled),
-.tt-bar-b[aria-pressed="true"] {
-  background: color-mix(in srgb, var(--ink) 8%, transparent);
-}
-.tt-bar-b:disabled {
-  color: var(--faint);
-  cursor: default;
-}
-.tt-bar-said {
-  padding: 0 8px;
-  color: var(--muted);
-  font-size: 12px;
-}
-.tt-bar-panel {
-  width: min(440px, calc(100vw - 32px));
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--sheet, var(--bg));
-  box-shadow: var(--shadow-lg);
 }
 
 /* The page the table is on: as wide as the pane allows (a host that draws the page wide already has no cap), and
@@ -370,8 +238,7 @@
   background: color-mix(in srgb, var(--watch) 16%, transparent);
   color: color-mix(in srgb, var(--watch) 85%, var(--ink));
 }
-.tt-unit,
-.tt-more {
+.tt-unit {
   color: var(--faint);
   font-family: var(--sans);
   font-size: 11px;
@@ -392,14 +259,8 @@
 .lv-cols-trace-table .lv-c-num {
   font-variant-numeric: tabular-nums;
 }
-.lv-cols-trace-table .tt-unit,
-.lv-cols-trace-table .tt-more {
+.lv-cols-trace-table .tt-unit {
   font-size: 12px;
-}
-
-/* Send to agent leads what can be done with ticked rows. */
-.tt-bar-b.tt-bar-send {
-  font-weight: 600;
 }
 
 /* Beside an open trace, a row is its name and when, then one line of what a reader debugging picks the next trace by:
@@ -434,9 +295,6 @@
   content: "·";
   margin: 0 6px;
   color: var(--faint);
-}
-.tt-s-model {
-  color: var(--ink-2, var(--ink));
 }
 .tt-s-cost {
   color: var(--ink-2, var(--ink));

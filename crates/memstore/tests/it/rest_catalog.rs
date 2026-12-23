@@ -11,9 +11,8 @@
 //! - Isolation: every caller reads only the scope they are entitled to, through either process.
 //! - The catalog can rewrite a table (`Store::check_rewrites`), which forget and org delete need; one throttled
 //!   while they check (BigLake's 429) has them answered busy (503, the catalog's `Retry-After`), nothing changed.
-//! - Home's answers shared between servers (`AMPUP_MEMORY_SHARED_ANSWERS=object`): an episode forgotten through
-//!   one process (sharing or not), or aged out under a retention policy, is in no Home either process or a new
-//!   one answers, and in no shared answer left in the bucket.
+//! - Home as each server keeps it for its reader: an episode forgotten or hidden through one process, or aged out under
+//!   a retention policy, is in no Home either process or a new one answers.
 //!
 //! - Home worked out at start for who read it lately: a server process started after another wrote its readers
 //!   down answers each one's first Home at once, as they stand when it starts, and to them alone; one who left
@@ -29,8 +28,8 @@
 //!
 //! Without `AMPUP_MEMORY_TEST_REST_URI` each test prints that it was skipped and passes without running. Every
 //! test makes orgs and tags of its own, so tests (and runs) share one fixture, one test at a time: they share the
-//! catalog's system tables, and one's directory changes (a person disabled, a closure pushed) and erasures (every
-//! shared answer purged) land in another's checks of what changed since.
+//! catalog's system tables, and one's directory changes (a person disabled, a closure pushed) and erasures land in
+//! another's checks of what changed since.
 //!
 //! With `AMPUP_MEMORY_TEST_CATALOG=glue` the same flows run on the AWS catalog instead (`AMPUP_MEMORY_PLATFORM=aws`:
 //! Glue over S3), against a stand-in for AWS that answers both at `AMPUP_MEMORY_TEST_REST_URI`, such as moto
@@ -1400,6 +1399,11 @@ fn sources_count(home: &str) -> Option<u64> {
     serde_json::from_str::<Value>(home).ok()?["counts"]["sources"].as_u64()
 }
 
+/// Whether a Home was answered from the one its server keeps for the reader.
+fn kept(home: &str) -> bool {
+    serde_json::from_str::<Value>(home).is_ok_and(|h| h["kept"].is_object())
+}
+
 /// Waits, at most `within`, until `check` holds of what `get` answers: what it last answered, and whether it did.
 async fn wait_until<T, F: std::future::Future<Output = T>>(
     within: Duration,
@@ -1418,39 +1422,21 @@ async fn wait_until<T, F: std::future::Future<Output = T>>(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
-    let Some(rest) = Rest::from_env("a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer")
-    else {
+async fn a_forgotten_or_aged_out_episode_leaves_every_home() {
+    let Some(rest) = Rest::from_env("a_forgotten_or_aged_out_episode_leaves_every_home") else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
     let issuer = start_idp().await;
-    // This process's store marks its commits as the servers do (`memstore_core`'s `adds_only_tag` runs only where
-    // answers are shared): a commit it makes below is unmarked because of what it writes, not because it never
-    // checks.
-    unsafe { std::env::set_var("AMPUP_MEMORY_SHARED_ANSWERS", "object") };
     let store = Store::new(rest.catalog().await);
-    // Every server shares Home's answers in the bucket, beside the catalog's system tables, and reads what another
-    // server wrote at most 2 s late, and commits its sessions' rows every second.
-    let sharing = [
-        ("AMPUP_MEMORY_SHARED_ANSWERS", "object"),
+    // Every server reads what another server wrote at most 2 s late, and commits its sessions' rows every second.
+    let env = [
         ("AMPUP_MEMORY_HARD_STALENESS_MS", "2000"),
         ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "1"),
     ];
-    let sa = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
+    let sa = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env).await;
     let a = sa.url.as_str();
-    // Beside the system tables: `<warehouse>/memory_system` on the REST fixture, `<warehouse>/memory_system.db` on Glue.
-    let ledger = store
-        .catalog()
-        .load_table(&iceberg::TableIdent::new(
-            iceberg::NamespaceIdent::new("memory_system".into()),
-            "ledger".into(),
-        ))
-        .await
-        .unwrap();
-    let system = ledger.metadata().location().rsplit_once('/').unwrap().0;
-    let answers = [rest.key_of(&format!("{system}/_answers"))];
-    let org = fresh("shared");
+    let org = fresh("homes");
     admin(
         a,
         json!({"op": "create_org", "org": org, "admin": "alice@acme.com"}),
@@ -1492,11 +1478,10 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
             store.commit(&scope, "test", &[ep], &[]).await.unwrap();
         }
     };
-    // The reader's first Home through `s`, once `s` reads the episode, shows `tag`, and an answer in the bucket
-    // holds it.
-    let shown_and_shared = |s: String, tag: String, bob: String| {
-        let (sel, answers) = (sel.clone(), answers.clone());
-        let rest = &rest;
+    // The reader's Home through `s`, once `s` reads the episode, shows `tag`, and is kept there for them (`kept`:
+    // answered from their last answer).
+    let shown_and_kept = |s: String, tag: String, bob: String| {
+        let sel = sel.clone();
         async move {
             let ls = json!({"op": "ls", "path": ["sources"]});
             let url = format!("{s}/browse{sel}");
@@ -1521,17 +1506,17 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
             )
             .await;
             assert!(ok, "{s}'s Home never counted {tag}'s source: {h}");
-            let (_, ok) = wait_until(
+            let (h, ok) = wait_until(
                 Duration::from_secs(30),
-                || rest.objects_with(&answers, &tag),
-                |o| !o.is_empty(),
+                || home(&s, &sel, &bob),
+                |h| h.contains(&tag) && sources_count(h) == Some(1) && kept(h),
             )
             .await;
-            assert!(ok, "no shared answer of {s}'s holds {tag}");
+            assert!(ok, "{s} keeps no Home holding {tag}: {h}");
         }
     };
 
-    // An episode only `acl` reads, ingested through server `s`: a commit marked as only adding.
+    // An episode only `acl` reads, ingested through server `s`.
     let ingest = |s: String, source: String, acl: String| {
         let sel = sel.clone();
         async move {
@@ -1549,110 +1534,11 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
             assert_eq!(status, 200, "{body}");
         }
     };
-    // A positive control: with only an answer logged and an episode its reader can't read ingested since its
-    // answers were put, a new server's first Home is answered from them, whole. Without it, every check below could
-    // pass with nothing ever read from the store.
-    let tag = format!("xq{run}control");
-    let bob = reader("control").await;
-    write(tag.clone(), None).await;
-    shown_and_shared(a.to_string(), tag.clone(), bob.clone()).await;
-    // Every part's answer put: A's first Home worked each out, and puts land in the background.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let (status, body) = post(
-        &format!("{a}/log_answer{sel}"),
-        &bob,
-        &json!({"question": format!("what is {tag}?"), "cited": []}),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    ingest(
-        a.to_string(),
-        format!("note:{tag}after"),
-        "user:alice@acme.com".into(),
-    )
-    .await;
-    // And another org changed since: made, and someone invited there. The directory is one table for every org, so
-    // its snapshot moved; nothing this org's answers read of it did.
-    let elsewhere = fresh("elsewhere");
-    admin(
-        a,
-        json!({"op": "create_org", "org": elsewhere, "admin": "alice@acme.com"}),
-    )
-    .await;
-    admin(
-        a,
-        json!({"op": "invite", "org": elsewhere, "members": [{"user": "zed@acme.com"}]}),
-    )
-    .await;
-    // Its every request's steps logged (`home shared refused: <why>`, `<table>`): the log printed on a failure says
-    // what refused the stored answers.
-    let mut c_env = sharing.to_vec();
-    c_env.push(("AMPUP_MEMORY_SLOW_REQUEST_MS", "0"));
-    let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &c_env).await;
-    let h = home(&sc.url, &sel, &bob).await;
-    let shared = serde_json::from_str::<Value>(&h)
-        .ok()
-        .map(|v| v["shared"] == true);
-    assert!(
-        shared == Some(true) && h.contains(&tag),
-        "a new server's first Home wasn't the stored answers, with only an answer logged, an episode ingested and \
-         another org changed since: {h}"
-    );
-    drop(sc);
-    // A change to this org's directory (someone invited here) refuses them. The answers as stored before it, put back
-    // after it (as a put that raced it would leave them): a new server's first Home isn't them, and says the directory
-    // refused them.
-    let op = rest.s3();
-    let mut held = vec![];
-    for key in rest.objects_with(&answers, &scope.namespace()).await {
-        held.push((key.clone(), op.read(&key).await.unwrap().to_vec()));
-    }
-    assert!(!held.is_empty(), "no shared answer of this org's stored");
-    reader("controlinvited").await;
-    for (key, bytes) in &held {
-        op.write(key, bytes.clone()).await.unwrap();
-    }
-    let sd = serve_env(&rest, &rest.uri, dir.path(), &issuer, &c_env).await;
-    let h = home(&sd.url, &sel, &bob).await;
-    let log = std::fs::read_to_string(&sd.log).unwrap_or_default();
-    assert!(
-        serde_json::from_str::<Value>(&h)
-            .ok()
-            .map(|v| v["shared"] == true)
-            != Some(true)
-            && log.contains("refused a stored answer at the directory"),
-        "a new server's first Home was the answers stored before this org's directory changed: {h}"
-    );
-    drop(sd);
-    // Gone before the cases below, each of whose readers must read its own episode alone.
-    let (status, body) = post(
-        &format!("{a}/retract{sel}"),
-        ADMIN_KEY,
-        &json!({"source": format!("{tag}:note")}),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-
-    // Forgotten (retracted) through server B, once with B sharing nothing (A finds the loss on its next build and
-    // purges) and once with B sharing too (B purges as it forgets); then hidden from its reader by a narrower ACL,
-    // through B sharing; by a merge alone (a branch wrote the episode again under a narrower ACL before the answers
-    // were put, so the merge moves only the ledger); and by the same episode written again under a narrower ACL on
-    // main (an append, not marked as only adding).
-    for (variant, b_shares) in [
-        ("off", false),
-        ("on", true),
-        ("acl", true),
-        ("merge", true),
-        ("reingest", true),
-    ] {
-        let b_env = [
-            (
-                "AMPUP_MEMORY_SHARED_ANSWERS",
-                if b_shares { "object" } else { "off" },
-            ),
-            ("AMPUP_MEMORY_HARD_STALENESS_MS", "2000"),
-        ];
-        let sb = serve_env(&rest, &rest.uri, dir.path(), &issuer, &b_env).await;
+    // Forgotten (retracted) through server B; hidden from its reader by a narrower ACL, through B; by a merge alone (a
+    // branch wrote the episode again under a narrower ACL before A kept its Home, so the merge moves only the ledger);
+    // and by the same episode written again under a narrower ACL on main.
+    for variant in ["retract", "acl", "merge", "reingest"] {
+        let sb = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env).await;
         let tag = format!("xq{run}forget{variant}");
         let bob = reader(&format!("forget{variant}")).await;
         write(tag.clone(), None).await;
@@ -1669,16 +1555,7 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
                 .await
                 .unwrap();
         }
-        shown_and_shared(a.to_string(), tag.clone(), bob.clone()).await;
-        // The answers that hold it, as they were before it was lost: put back once purged, they must not be
-        // answered.
-        let op = rest.s3();
-        let mut held = vec![];
-        for key in rest.objects_with(&answers, &tag).await {
-            let bytes = op.read(&key).await.unwrap().to_vec();
-            held.push((key, bytes));
-        }
-        assert!(!held.is_empty(), "B {variant}: no shared answer held {tag}");
+        shown_and_kept(a.to_string(), tag.clone(), bob.clone()).await;
         let (status, body) = match variant {
             "merge" => {
                 store.merge(&scope, &branch, "test").await.unwrap();
@@ -1731,23 +1608,7 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
             Some(1),
             "B {variant}: A counts {tag}'s source after B forgot it: {h}"
         );
-        // No shared answer holds it once A's purge (B's too, when it shares) is done.
-        let (left, ok) = wait_until(
-            Duration::from_secs(30),
-            || rest.objects_with(&answers, &tag),
-            |o| o.is_empty(),
-        )
-        .await;
-        assert!(
-            ok,
-            "B {variant}: shared answers outlived the forget of {tag}: {left:?}"
-        );
-        // The answers from before the loss put back, as a put that lost its race with the purge would leave them,
-        // and since, an answer logged and an episode its reader can't read ingested: commits marked as only adding,
-        // so only the loss's own unmarked write refuses them.
-        for (key, bytes) in &held {
-            op.write(key, bytes.clone()).await.unwrap();
-        }
+        // Since, an answer logged and an episode its reader can't read ingested: neither brings it back.
         let (status, body) = post(
             &format!("{a}/log_answer{sel}"),
             &bob,
@@ -1761,8 +1622,8 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
             "user:alice@acme.com".into(),
         )
         .await;
-        // A new server's first Home (from the shared answers, or worked out) doesn't show it, nor A's next ones.
-        let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
+        // A new server's first Home doesn't show it, nor A's next ones.
+        let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env).await;
         for s in [sc.url.as_str(), a, sc.url.as_str(), a] {
             let h = home(s, &sel, &bob).await;
             assert!(
@@ -1770,20 +1631,11 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
                 "B {variant}: {s} showed or counted {tag} after it was forgotten: {h}"
             );
         }
-        for (key, _) in &held {
-            op.delete(key).await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let left = rest.objects_with(&answers, &tag).await;
-        assert!(
-            left.is_empty(),
-            "B {variant}: a shared answer holding {tag} was put after its forget: {left:?}"
-        );
     }
 
-    // A session ended discarded: its person's activity no longer counts it, though nothing is forgotten and nothing
-    // purged. Admin's Home stored while it counted must not be answered after (a session's rows are never marked as
-    // only adding). In an org of its own, where the session is the only activity.
+    // A session ended discarded: its person's activity no longer counts it, though nothing is forgotten. Admin's
+    // Home kept while it counted must not be answered after. In an org of its own, where the session is the only
+    // activity.
     let org2 = fresh("discard");
     admin(
         a,
@@ -1826,41 +1678,10 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
     let (h, ok) = wait_until(
         Duration::from_secs(90),
         || home(a, &sel2, &alice),
-        |h| sessions_of(h) == Some(1),
+        |h| sessions_of(h) == Some(1) && kept(h),
     )
     .await;
-    assert!(ok, "A's Home never counted dan's session: {h}");
-    // The answers as stored once the session's rows settle, and their control: a new server answers admin's Home
-    // from them, counting the session. Tried again while the session's rows still move (each refuses the answers
-    // stored before it), and A puts the same answer again at most every 10 s.
-    let op = rest.s3();
-    let mut held = vec![];
-    let mut h = String::new();
-    let until = Instant::now() + Duration::from_secs(90);
-    while Instant::now() < until {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        home(a, &sel2, &alice).await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        held.clear();
-        for key in rest.objects_with(&answers, &scope2.namespace()).await {
-            held.push((key.clone(), op.read(&key).await.unwrap().to_vec()));
-        }
-        let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
-        h = home(&sc.url, &sel2, &alice).await;
-        if serde_json::from_str::<Value>(&h)
-            .ok()
-            .map(|v| v["shared"] == true)
-            == Some(true)
-            && sessions_of(&h) == Some(1)
-        {
-            break;
-        }
-        h.clear();
-    }
-    assert!(
-        !h.is_empty() && !held.is_empty(),
-        "a new server's first Home was never the stored answers counting dan's session"
-    );
+    assert!(ok, "A keeps no Home counting dan's session: {h}");
     let (status, body) = post(
         &format!("{a}/sessions/end{sel2}"),
         &dan,
@@ -1875,11 +1696,8 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
     )
     .await;
     assert!(ok, "A's Home still counts dan's discarded session: {h}");
-    // The answers stored while it counted, as they were: a new server must not answer them, nor A after.
-    for (key, bytes) in &held {
-        op.write(key, bytes.clone()).await.unwrap();
-    }
-    let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
+    // Nor does a new server, nor A after.
+    let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env).await;
     for s in [sc.url.as_str(), a] {
         let h = home(s, &sel2, &alice).await;
         assert!(
@@ -1890,7 +1708,7 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
     drop(sc);
 
     // Aged out: a policy keeps the tag's source a day, and its episode turns a day old shortly. No table is written
-    // when it does, so the answers' key doesn't move: only their expiry keeps it from being answered.
+    // when it does.
     let tag = format!("xq{run}ages");
     let bob = reader("ages").await;
     admin(
@@ -1901,15 +1719,15 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
     let day = 86_400_000_000_i64;
     let ages_out = chrono::Utc::now().timestamp_micros() + 40_000_000;
     write(tag.clone(), Some(ages_out - day)).await;
-    shown_and_shared(a.to_string(), tag.clone(), bob.clone()).await;
+    shown_and_kept(a.to_string(), tag.clone(), bob.clone()).await;
     let left = ages_out - chrono::Utc::now().timestamp_micros();
     assert!(
         left > 0,
         "seeding took past the episode's ageing out: make it age out later"
     );
     tokio::time::sleep(Duration::from_micros(left as u64 + 200_000)).await;
-    // Answered at once (A's own kept answer, or the shared answers) and by a new server alike: not shown.
-    let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
+    // By A, which kept a Home holding it, and by a new server alike: not shown.
+    let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env).await;
     for s in [a, sc.url.as_str(), a, sc.url.as_str()] {
         let h = home(s, &sel, &bob).await;
         assert!(

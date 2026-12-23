@@ -14,7 +14,6 @@ import {
   outputs,
   roots,
   summary,
-  tokensOf,
   taskOf,
   toolOf,
   type OtelStep,
@@ -824,6 +823,3 @@ export function spent(m: TraceModel) {
     .sort((a, b) => b.cost - a.cost);
   return { model, tool, slowest, costly };
 }
-
-/** A span's tokens in and out, where it says any. */
-export const tokens = (s: Span) => tokensOf(s);

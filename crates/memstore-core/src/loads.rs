@@ -164,10 +164,8 @@ impl Rate {
 }
 
 static RATE: LazyLock<Mutex<Rate>> = LazyLock::new(|| {
-    let per_min = std::env::var("AMPUP_MEMORY_BACKGROUND_CATALOG_READS_PER_MIN")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.0)
+    let per_min = crate::settings::BACKGROUND_CATALOG_READS_PER_MIN
+        .get()
         .max(0.0);
     let per_sec = per_min / 60.0;
     if per_sec > 0.0 {

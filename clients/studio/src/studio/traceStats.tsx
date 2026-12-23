@@ -1,7 +1,6 @@
 // The reader's own sessions with an agent as numbers (Traces.tsx's `mine` view, from `/browse {op:
-// "agent_sessions"}`): tiles over the window, each with its days as bars, then the sessions as a list, each opening
-// its trace beside it (Traces.tsx). A figure nothing has said yet reads "—" with why,
-// never 0: a new memory has sessions before it has outcomes, usage or a holdout to compare.
+// "agent_sessions"}`): the shapes that read answers in, how its
+// figures are written, and the kinds of task worth a look.
 import { WorthALook, type Tone, type Worth } from "./worthLook";
 import "./traces.css";
 
@@ -131,188 +130,6 @@ export function since(us: number): string {
   return `${Math.round(m / 10080)}w`;
 }
 
-const perDay = (n: number, days: number) => {
-  const x = n / days;
-  return x >= 10 || x === 0 ? Math.round(x).toLocaleString() : x.toFixed(1);
-};
-
-/** A day's bars; a day with nothing to say is a stub, the last day is the one lit. */
-function Bars({ values, label }: { values: (number | null)[]; label: string }) {
-  const max = Math.max(0, ...values.map((v) => v ?? 0));
-  return (
-    <span className="trs-bars" role="img" aria-label={label}>
-      {values.map((v, i) => (
-        <span
-          key={i}
-          className={
-            v === null
-              ? "trs-bar trs-bar-none"
-              : i === values.length - 1
-                ? "trs-bar trs-bar-last"
-                : "trs-bar"
-          }
-          style={{
-            height:
-              v === null || max === 0
-                ? undefined
-                : `${Math.max(6, (100 * v) / max)}%`,
-          }}
-        />
-      ))}
-    </span>
-  );
-}
-
-type Tile = {
-  label: string;
-  value: string;
-  small: string;
-  /** What the small line reads as: better, worse, or neither. */
-  tone?: "ok" | "bad";
-  bars?: React.ReactNode;
-  title?: string;
-};
-
-/** The tiles over the window: sessions a day, how many went well, spend a session, tool calls a session, and sessions
- * given advice against those held out (once there are enough of each). */
-export function StatTiles({
-  totals: t,
-  days,
-  byDay,
-}: {
-  totals: Totals;
-  days: number;
-  byDay: Day[];
-}) {
-  const withOutcome = t.with_outcome ?? 0;
-  const withUsage = t.with_usage ?? 0;
-  const priced = t.priced ?? 0;
-  // The window's days, oldest first, at most 30 bars: a 90-day window shows its last 30.
-  const shown = byDay.slice(-30);
-  const tiles: (Tile | null)[] = [
-    {
-      label: "Sessions / day",
-      value: perDay(t.sessions, days),
-      small: `${t.sessions.toLocaleString()} in ${days} days`,
-      bars: (
-        <Bars values={shown.map((d) => d.sessions)} label="Sessions each day" />
-      ),
-    },
-    withOutcome
-      ? {
-          label: "Went well",
-          value: pct(t.went_well ?? 0, withOutcome),
-          small: `of ${withOutcome.toLocaleString()} with an outcome`,
-          bars: (
-            <Bars
-              values={shown.map((d) =>
-                d.with_outcome ? d.went_well / d.with_outcome : null,
-              )}
-              label="Share that went well each day"
-            />
-          ),
-          title:
-            "Settled by what became of its pull requests, the person's rating, or how they answered its requests.",
-        }
-      : { label: "Went well", value: "—", small: "no outcome settled yet" },
-    // A session's spend, over the sessions priced: a day's average would spread a few priced sessions over the whole
-    // window (most sessions send no usage), and read far below what one session costs.
-    priced && t.cost_usd != null
-      ? {
-          label: "Spend / session",
-          value: money(t.cost_usd / priced),
-          small: `${money(t.cost_usd)} over ${priced.toLocaleString()} priced ${priced === 1 ? "session" : "sessions"}`,
-          bars: (
-            <Bars
-              values={shown.map((d) =>
-                d.priced && d.cost_usd != null ? d.cost_usd / d.priced : null,
-              )}
-              label="Spend a session each day"
-            />
-          ),
-          title: `At list price, over the ${priced.toLocaleString()} sessions whose usage was sent and priced.`,
-        }
-      : {
-          label: "Spend / session",
-          value: "—",
-          small: withUsage ? "no model with a list price" : "no usage sent yet",
-        },
-    t.tool_calls_checked
-      ? {
-          label: "Tool calls failed",
-          value: `${((100 * (t.tool_errors ?? 0)) / t.tool_calls_checked).toFixed(1)}%`,
-          small: `${(t.tool_errors ?? 0).toLocaleString()} of ${t.tool_calls_checked.toLocaleString()} calls`,
-          bars: (
-            <Bars
-              values={shown.map((d) =>
-                d.tool_calls_checked
-                  ? (d.tool_errors ?? 0) / d.tool_calls_checked
-                  : null,
-              )}
-              label="Share of tool calls that failed each day"
-            />
-          ),
-          title: "Over the sessions whose hook client counted failed calls.",
-        }
-      : withUsage
-        ? {
-            label: "Tool calls / session",
-            value: perDay(t.tool_calls ?? 0, withUsage),
-            small: `${count(Math.round((t.tokens ?? 0) / withUsage))} tokens a session`,
-            bars: (
-              <Bars
-                values={shown.map((d) =>
-                  d.with_usage ? d.tool_calls / d.with_usage : null,
-                )}
-                label="Tool calls a session each day"
-              />
-            ),
-          }
-        : {
-            label: "Tool calls / session",
-            value: "—",
-            small: "no usage sent yet",
-          },
-    compare(t.advice, t.holdout),
-  ];
-  return (
-    <dl className="trs-tiles">
-      {tiles
-        .flatMap((x) => (x ? [x] : []))
-        .map((x) => (
-          <div key={x.label} title={x.title}>
-            <dt>{x.label}</dt>
-            <dd>
-              <span className="trs-fig">
-                <span className="trs-value">{x.value}</span>
-                <small className={x.tone ? `trs-${x.tone}` : undefined}>
-                  {x.small}
-                </small>
-              </span>
-              {x.bars}
-            </dd>
-          </div>
-        ))}
-    </dl>
-  );
-}
-
-/** Sessions given advice against those held out: how many of each went well, once each arm has enough. Until then, no
- * tile: a dash would say only that there is nothing to compare yet. */
-function compare(a: Arm, h: Arm): Tile | null {
-  const label = "Advice vs held out";
-  if (a.with_outcome < COMPARE_MIN || h.with_outcome < COMPARE_MIN) return null;
-  const ra = a.went_well / a.with_outcome;
-  const rh = h.went_well / h.with_outcome;
-  return {
-    label,
-    value: `${Math.round(100 * ra)}% vs ${Math.round(100 * rh)}%`,
-    small: "went well",
-    tone: ra > rh ? "ok" : ra < rh ? "bad" : undefined,
-    title: `Given advice: ${a.went_well} of ${a.with_outcome} went well. Held out: ${h.went_well} of ${h.with_outcome}.`,
-  };
-}
-
 const topicName = (k: Named) => k.situation || k.category || k.key;
 
 /** A tool as a person reads it: an MCP tool by its own name (`mcp__plugin_x_y__search_memory`: search_memory). */
@@ -345,13 +162,12 @@ export type Insight =
 function said(
   i: Insight,
   everyone = false,
-): { tag: string; tone: string; title: string; line: string } {
+): { tone: Tone; title: string; line: string } {
   const topic = "kind" in i ? topicName(i.kind) : "";
   switch (i.type) {
     case "cost": {
       const x = i.median_usd / i.overall_median_usd;
       return {
-        tag: "Cost",
         tone: "warn",
         title: `${topic} costs ${x >= 10 ? Math.round(x) : x.toFixed(1)}× the median session`,
         line: `${money(i.median_usd)} at the median over ${i.priced} sessions, against ${money(i.overall_median_usd)} for all of them.`,
@@ -359,21 +175,18 @@ function said(
     }
     case "went_wrong":
       return {
-        tag: "Goes wrong",
         tone: "bad",
         title: `${topic} goes wrong more often`,
         line: `${i.went_well} of ${i.with_outcome} went well, against ${pct(i.overall.went_well, i.overall.with_outcome)} of all ${everyone ? "" : "your "}sessions with an outcome.`,
       };
     case "tool":
       return {
-        tag: "Tools",
         tone: "bad",
         title: `${toolName(i.tool)} fails 1 call in ${Math.max(1, Math.round(i.calls / i.errors))}`,
         line: `${i.errors} of its ${i.calls} calls failed, against ${pct(i.overall.errors, i.overall.calls)} of all tool calls.`,
       };
     case "no_advice":
       return {
-        tag: "No advice",
         tone: "plain",
         title: `${topic} gets no advice yet`,
         line: `None of its ${i.sessions} sessions was handed a note: there may be something worth teaching here.`,
@@ -387,87 +200,43 @@ const goes = (key: string, on: string, onTopic: (key: string | null) => void) =>
   go: () => onTopic(key === on ? null : key),
 });
 
-/** An insight as the section's looks draw it: its figure, and this kind against all sessions. */
+/** An insight as the section draws it, led by its figure. */
 function worthOf(i: Insight, everyone: boolean, onTopic: (key: string | null) => void, on: string): Worth {
   const s = said(i, everyone);
-  const base = { tone: s.tone as Tone, kind: s.tag, title: s.title, line: s.line };
-  const all = everyone ? "All sessions" : "All yours";
-  const cap = (n: number) => Math.min(n, 60);
   switch (i.type) {
     case "cost": {
       const x = i.median_usd / i.overall_median_usd;
-      const top = Math.max(i.median_usd, i.overall_median_usd);
       return {
-        ...base,
+        ...s,
         key: "cost",
-        topic: topicName(i.kind),
         big: `${x >= 10 ? Math.round(x) : x.toFixed(1)}×`,
         bigSay: "the median session's cost",
-        a: { label: "This kind", value: money(i.median_usd), share: i.median_usd / top },
-        b: { label: all, value: money(i.overall_median_usd), share: i.overall_median_usd / top },
-        units: {
-          n: cap(Math.max(1, Math.round(x))),
-          lit: cap(Math.max(1, Math.round(x))),
-          each: `Each dot ${money(i.overall_median_usd)}, the median session`,
-          more: Math.round(x) > 60 ? Math.round(x) - 60 : undefined,
-        },
         ...goes(i.kind.key, on, onTopic),
       };
     }
     case "went_wrong": {
       const r = i.with_outcome ? i.went_well / i.with_outcome : 0;
-      const ro = i.overall.with_outcome ? i.overall.went_well / i.overall.with_outcome : 0;
       return {
-        ...base,
+        ...s,
         key: "went_wrong",
-        topic: topicName(i.kind),
         big: `${Math.round(100 * r)}%`,
         bigSay: "went well",
-        a: { label: "This kind", value: `${i.went_well} of ${i.with_outcome}`, share: r },
-        b: { label: all, value: pct(i.overall.went_well, i.overall.with_outcome), share: ro },
-        units: {
-          n: cap(i.with_outcome),
-          lit: cap(i.with_outcome - i.went_well),
-          each: "Each dot a session with an outcome; lit, it went wrong",
-          more: i.with_outcome > 60 ? i.with_outcome - 60 : undefined,
-        },
         ...goes(i.kind.key, on, onTopic),
       };
     }
-    case "tool": {
-      const r = i.calls ? i.errors / i.calls : 0;
-      const ro = i.overall.calls ? i.overall.errors / i.overall.calls : 0;
+    case "tool":
       return {
-        ...base,
+        ...s,
         key: "tool",
-        topic: toolName(i.tool),
         big: `1 in ${Math.max(1, Math.round(i.calls / Math.max(1, i.errors)))}`,
         bigSay: "calls fail",
-        a: { label: "This tool", value: pct(i.errors, i.calls), share: r },
-        b: { label: "All tools", value: pct(i.overall.errors, i.overall.calls), share: ro },
-        units: {
-          n: cap(i.calls),
-          lit: cap(i.errors),
-          each: "Each dot a call; lit, it failed",
-          more: i.calls > 60 ? i.calls - 60 : undefined,
-        },
       };
-    }
     case "no_advice":
       return {
-        ...base,
+        ...s,
         key: "no_advice",
-        topic: topicName(i.kind),
         big: `${i.sessions}`,
         bigSay: "sessions, none given advice",
-        a: { label: "Given advice", value: "0", share: 0 },
-        b: { label: "Its sessions", value: `${i.sessions}`, share: 1 },
-        units: {
-          n: cap(i.sessions),
-          lit: 0,
-          each: "Each dot a session; none was handed a note",
-          more: i.sessions > 60 ? i.sessions - 60 : undefined,
-        },
         ...goes(i.kind.key, on, onTopic),
       };
   }

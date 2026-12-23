@@ -692,7 +692,7 @@ fn thread_sessions(log: &[Arc<Logged>], l: &Logged) -> Vec<Value> {
 /// The episode holding `l`'s conversation: an open session's conversation so far, else the transcript an ended
 /// session or a run kept, added after the episodes its cited facts come from (`sessions::end`,
 /// `qa_log::log_runs`). Only ever an episode id (64 hex digits), never a source's.
-fn transcript_of(l: &Logged) -> Option<&str> {
+pub(crate) fn transcript_of(l: &Logged) -> Option<&str> {
     l.session
         .as_ref()
         .and_then(|s| s.conversation.as_deref())

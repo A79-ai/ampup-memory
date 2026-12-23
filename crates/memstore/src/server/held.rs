@@ -104,12 +104,7 @@ pub(super) struct Item {
 
 /// How long a held write waits for approval before it is dropped: `AMPUP_MEMORY_HELD_DAYS` (default 14), in µs.
 fn ttl_us() -> i64 {
-    let days = std::env::var("AMPUP_MEMORY_HELD_DAYS")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .unwrap_or(14.0);
-    (days * 86_400_000_000.0) as i64
+    (crate::settings::HELD_DAYS.get() * 86_400_000_000.0) as i64
 }
 
 /// The days [`ttl_us`] is, for answers.
@@ -152,10 +147,7 @@ impl Item {
 /// The most items one app may have waiting: `AMPUP_MEMORY_HELD_MAX` (default 200). An app paired from elsewhere can't
 /// fill the disk.
 fn max_per_app() -> usize {
-    std::env::var("AMPUP_MEMORY_HELD_MAX")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(200)
+    crate::settings::HELD_MAX.get()
 }
 
 /// The longest text `held_check` takes, in bytes.

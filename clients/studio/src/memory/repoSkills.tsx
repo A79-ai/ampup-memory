@@ -270,10 +270,6 @@ export const groupOrder = (a: string, b: string) => {
   const rank = (g: string) => (g === COMPILED ? 2 : g === IMPORTED ? 1 : 0);
   return rank(a) - rank(b) || a.localeCompare(b);
 };
-/** The origin of a group's skills. */
-export const groupOrigin = (g: string): Summary["origin"] =>
-  g === COMPILED ? "compiled" : g === IMPORTED ? "imported" : "repo";
-
 /** The Skills list's type filter (`type` in the link): where a skill comes from, in the words the page uses. */
 const TYPES: { id: Summary["origin"]; label: string }[] = [
   { id: "repo", label: "Repository" },

@@ -37,9 +37,6 @@ struct Rig {
     prompts: Arc<Mutex<Vec<String>>>,
 }
 
-const SYNTHESIS: &str = "selected-refund-guide";
-const UNSELECTED: &str = "unselected-secret";
-
 impl Rig {
     async fn start() -> Rig {
         let dir = tempfile::tempdir().unwrap();
@@ -255,18 +252,32 @@ impl Rig {
             .unwrap();
     }
 
-    /// A guide alice may read and a document only bob may read, for synthesis to select from.
-    async fn seed_sources(&self) {
-        let ep = Episode::sourced(
-            "docs:refunds",
-            SYNTHESIS.as_bytes(),
-            &["user:alice@acme.com"],
-        )
-        .without_text_index();
-        let other = Episode::sourced("docs:other", UNSELECTED.as_bytes(), &["user:bob@acme.com"])
+    /// A synthesis job an earlier engine recorded for alice, over one document she alone may read: its record as
+    /// that engine wrote it, read as a stored one is.
+    async fn seed_synthesis(&self, id: &str, status: &str, candidate: &str) {
+        let acme = Scope::org("acme").unwrap();
+        let source = Episode::sourced("docs:refunds", b"refunds", &["user:alice@acme.com"])
             .without_text_index();
         self.store
-            .commit(&Scope::org("acme").unwrap(), "test", &[ep, other], &[])
+            .commit(&acme, "test", std::slice::from_ref(&source), &[])
+            .await
+            .unwrap();
+        let record = json!({
+            "id": id, "scope": acme.to_string(), "creator": "alice@acme.com",
+            "prompt_version": "synthesis-v1", "model": "test",
+            "request": {"mode": "synthesis", "inputs": {"episode_ids": [], "source_prefixes": ["docs:"],
+                "document_prefixes": [], "run_ids": [], "session_ids": [], "about": [], "since": null, "until": null},
+                "instructions": "Keep refunds", "compact": true, "budget_seconds": 30},
+            "inputs": [{"episode_id": source.episode_id, "source": "docs:refunds", "document": null,
+                "occurred_at": 1, "content_sha256": "00"}],
+            "status": status, "phase": "finished", "created_at": 1, "updated_at": 2, "ended_at": 2,
+            "outputs": [{"path": "/refunds.md", "content": candidate, "source_episode_ids": [source.episode_id]}],
+            "usage": {"input_tokens": 41, "output_tokens": 5, "calls": 1, "cached_calls": 0},
+            "maintenance": null, "error": null, "attempts": 1, "step": "candidates_saved",
+            "timeline": [{"at": 1, "status": "running", "step": "synthesizing", "attempt": 1, "execution": null}],
+        });
+        let job: Job = serde_json::from_value(record).unwrap();
+        memstore::dream_jobs::write(&self.store, &acme, &job)
             .await
             .unwrap();
     }
@@ -400,14 +411,8 @@ async fn model(prompts: Arc<Mutex<Vec<String>>>) -> String {
                             } else {
                                 let prompt =
                                     body["messages"][0]["content"].as_str().unwrap().to_string();
-                                let output = if prompt.contains("You are tidying a team's memory.")
-                                {
-                                    "{\"ends\":[],\"same\":[]}"
-                                } else {
-                                    "{\"memories\":[]}"
-                                };
                                 prompts.lock().unwrap().push(prompt);
-                                json!({"choices":[{"message":{"content":output},"finish_reason":"stop"}],
+                                json!({"choices":[{"message":{"content":"{\"ends\":[],\"same\":[]}"},"finish_reason":"stop"}],
                                     "usage":{"prompt_tokens":41,"completion_tokens":5}})
                             };
                             Ok::<_, hyper::Error>(
@@ -437,7 +442,7 @@ async fn an_admin_starts_a_fact_pass_that_runs_in_its_own_job() {
     }
     let r = Rig::start().await;
     r.seed_facts("acme", "acme-reconciliation-fixture").await;
-    let request = json!({"mode":"reconcile","budget_seconds":30});
+    let request = json!({"mode":"reconcile","compact":true,"budget_seconds":30});
     let (status, _) = r
         .call(
             &r.bob,
@@ -492,7 +497,15 @@ async fn an_admin_starts_a_fact_pass_that_runs_in_its_own_job() {
         .await;
     assert_eq!(view["status"], "completed");
     assert_eq!(view["observation"]["state"], "record_only");
-    for step in ["queued", "reconciling", "reconciled", "finished"] {
+    assert_eq!(view["maintenance"]["status"], "completed");
+    for step in [
+        "queued",
+        "reconciling",
+        "reconciled",
+        "indexing_facts",
+        "compacting_facts",
+        "finished",
+    ] {
         assert!(
             steps(&view).contains(&json!(step)),
             "missing {step}: {view}"
@@ -504,6 +517,13 @@ async fn an_admin_starts_a_fact_pass_that_runs_in_its_own_job() {
             .await
             .0,
         403
+    );
+    assert_eq!(
+        r.call(&r.alice, "acme", json!({"op":"run_dream","id":run["id"]}))
+            .await
+            .0,
+        403,
+        "a completed job never runs again"
     );
 }
 
@@ -595,73 +615,82 @@ async fn a_scheduled_tick_launches_one_worker_and_holds_the_gate() {
     );
 }
 
-/// Synthesis over selected sources: the inputs are frozen at creation and read with the creator's permissions, the
-/// worker writes candidate memories and then maintains the indexes, and a finished job never runs again.
+/// Synthesis jobs an earlier engine recorded: their creator still reads them, whoever may not read their sources
+/// doesn't (another org admin neither), they never hide the fact passes beside them, and none is created or run.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_synthesis_job_reads_only_its_selected_sources() {
-    if !crate::own_process("dream_jobs::a_synthesis_job_reads_only_its_selected_sources") {
+async fn a_stored_synthesis_job_stays_its_creators_and_never_runs() {
+    if !crate::own_process("dream_jobs::a_stored_synthesis_job_stays_its_creators_and_never_runs") {
         return;
     }
+    const CANDIDATE: &str = "alices-refund-candidate";
     let r = Rig::start().await;
-    r.seed_sources().await;
-    let request =
-        json!({"inputs":{"source_prefixes":["docs:"]}, "compact":true, "budget_seconds":30});
-    assert_eq!(
-        r.call(
-            &r.bob,
-            "acme",
-            json!({"op":"create_dream","request":request})
-        )
-        .await
-        .0,
-        403
-    );
-    let run = r.create(&r.alice, "acme", request).await;
-    assert_eq!(
-        run["inputs"].as_array().unwrap().len(),
-        1,
-        "only what alice may read is selected: {run}"
-    );
-    let done = r.work_view("acme", &run).await;
-    assert_eq!(done.status, Status::Completed, "{done:?}");
-    {
-        let prompts = r.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 1);
-        assert!(prompts[0].contains(SYNTHESIS));
-        assert!(!prompts[0].contains(UNSELECTED));
-    }
-    let view = r
-        .ok(&r.alice, "acme", json!({"op":"get_dream","id":run["id"]}))
+    r.seed_facts("acme", "acme-reconciliation-fixture").await;
+    r.seed_synthesis("drm_old_done", "completed", CANDIDATE)
         .await;
-    assert_eq!(view["status"], "completed");
-    assert_eq!(view["maintenance"]["status"], "completed");
-    assert_eq!(view["usage"]["input_tokens"], 41);
-    for step in [
-        "queued",
-        "synthesizing",
-        "candidates_saved",
-        "indexing_facts",
-        "compacting_facts",
-        "finished",
+    r.seed_synthesis("drm_old_failed", "failed", CANDIDATE)
+        .await;
+    let pass = r
+        .create(
+            &r.alice,
+            "acme",
+            json!({"mode":"reconcile","budget_seconds":30}),
+        )
+        .await;
+    let launched = r.launched();
+
+    let view = r
+        .ok(
+            &r.alice,
+            "acme",
+            json!({"op":"get_dream","id":"drm_old_done"}),
+        )
+        .await;
+    assert_eq!(view["outputs"][0]["content"], CANDIDATE, "{view}");
+    let ids = |list: &Value| -> Vec<String> {
+        list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let hers = r.ok(&r.alice, "acme", json!({"op":"list_dreams"})).await;
+    assert_eq!(ids(&hers).len(), 3, "{hers}");
+
+    // Bob, a member, then an admin like her: her synthesis jobs stay hers, the fact pass is every admin's.
+    let get = json!({"op":"get_dream","id":"drm_old_done"});
+    assert_eq!(r.call(&r.bob, "acme", get.clone()).await.0, 403);
+    r.ok(
+        &r.alice,
+        "acme",
+        json!({"op":"add_member","user":"bob@acme.com","role":"admin"}),
+    )
+    .await;
+    let (status, body) = r.call(&r.bob, "acme", get).await;
+    assert_ne!(status, 200, "{body}");
+    assert!(!body.to_string().contains(CANDIDATE), "{body}");
+    let his = r.ok(&r.bob, "acme", json!({"op":"list_dreams"})).await;
+    assert_eq!(ids(&his), [pass["id"].as_str().unwrap()], "{his}");
+    assert!(!his.to_string().contains(CANDIDATE), "{his}");
+
+    // Neither a request for one, nor one naming no mode (which meant synthesis), records anything; a stored one
+    // isn't resumed.
+    for refused in [
+        json!({"op":"create_dream","request":{"mode":"synthesis","inputs":{"source_prefixes":["docs:"]}}}),
+        json!({"op":"create_dream","request":{"inputs":{"source_prefixes":["docs:"]}}}),
+        json!({"op":"run_dream","id":"drm_old_failed"}),
     ] {
+        let (status, body) = r.call(&r.alice, "acme", refused.clone()).await;
+        assert_ne!(status, 200, "{refused}: {body}");
         assert!(
-            steps(&view).contains(&json!(step)),
-            "missing {step}: {view}"
+            body.to_string().contains("no longer run"),
+            "{refused}: {body}"
         );
     }
-    assert_eq!(
-        r.call(&r.bob, "acme", json!({"op":"get_dream","id":run["id"]}))
-            .await
-            .0,
-        403
-    );
-    assert_eq!(
-        r.call(&r.alice, "acme", json!({"op":"run_dream","id":run["id"]}))
-            .await
-            .0,
-        403,
-        "a completed job never runs again"
-    );
+    let after = r.ok(&r.alice, "acme", json!({"op":"list_dreams"})).await;
+    assert_eq!(ids(&after), ids(&hers), "{after}");
+    assert_eq!(r.launched(), launched, "no worker is launched");
+    assert_eq!(r.calls(), 0, "no model is asked");
 }
 
 /// Cancelling: a pending run never starts work, and a launched one is cancelled durably even while Kubernetes is
@@ -901,14 +930,7 @@ async fn admins_page_through_count_only_history() {
         return;
     }
     let r = Rig::start().await;
-    r.seed_sources().await;
-    let first = r
-        .create(
-            &r.alice,
-            "acme",
-            json!({"inputs":{"source_prefixes":["docs:"]}, "budget_seconds":30}),
-        )
-        .await;
+    r.seed_synthesis("drm_old", "completed", "candidate").await;
     let second = r
         .create(
             &r.alice,
@@ -944,7 +966,7 @@ async fn admins_page_through_count_only_history() {
             json!({"op":"list_dreams","limit":1,"summary":true,"after":second["id"]}),
         )
         .await;
-    assert_eq!(next["data"][0]["id"], first["id"]);
+    assert_eq!(next["data"][0]["id"], "drm_old");
     assert_eq!(next["data"][0]["input_count"], 1);
     assert!(next["next_page"].is_null(), "{next}");
     let full = r.ok(&r.alice, "acme", json!({"op":"list_dreams"})).await;

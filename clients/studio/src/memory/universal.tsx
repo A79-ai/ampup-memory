@@ -31,7 +31,6 @@ export type Item = {
   title: string;
   text: string;
   score?: number;
-  judged?: number;
   named?: boolean;
   /** The document it is a version of (`skills/<slug>`, `repo-skills/OWNER/REPO/<path>`), where it is one. */
   document?: string;
@@ -42,7 +41,6 @@ export type Item = {
 /** A fact as the search answers it: its kind, and its first episode's source. */
 type FactHit = Fact & {
   kind?: "fact";
-  judged?: number;
   source_kind?: string;
   source?: { episode_id: string; source: string; occurred_at: number };
   facts?: Fact[];
@@ -54,7 +52,6 @@ export type Answer = {
   passages?: Item[];
   groups?: string[];
   counts?: Record<string, number>;
-  judged?: boolean;
   cursor?: string | null;
   partial?: { part: string; reason: string }[];
 };
@@ -104,9 +101,6 @@ const ITEMS = 20;
 const SHOWN = 20;
 /** A row of the results: a fact, or an item. */
 type Row = { fact: FactHit } | { item: Item };
-/** A row's rating by the decisions model, from 0 to 1: -1 where it wasn't rated. */
-const ratingOf = (r: Row) =>
-  ("fact" in r ? r.fact.judged : r.item.judged) ?? -1;
 /** Each kind's colour (the design system's `k-*`) and icon, so a list reads by kind at a glance. */
 const LOOK: Record<string, [string, string]> = {
   fact: ["k-crm", "entity"],
@@ -429,7 +423,6 @@ const onlyFacts = (s: State<Answer>): State<Answer> =>
         data: {
           hits: s.data.hits,
           cursor: s.data.cursor,
-          judged: s.data.judged,
           groups: ["fact"],
         },
       }
@@ -697,14 +690,12 @@ function Results({
         ...first.items,
       ]
     : first.items;
-  // Every row in one list, a badge on each saying what it is. On All, best first: by the decisions model's rating
-  // where it rated them, facts and items alike, so a weak row of one kind never sits above a strong row of another;
-  // else facts first, then items as the search found them. A tab's rows stay in the order the search ranked them.
+  // Every row in one list, a badge on each saying what it is, in the search's order: the items as the hybrid search
+  // ranked them, then the facts the graph walk reached from them.
   const rows: Row[] = [
-    ...facts.map((fact) => ({ fact })),
     ...items.map((item) => ({ item })),
+    ...facts.map((fact) => ({ fact })),
   ];
-  if (!tab && answer.judged) rows.sort((a, b) => ratingOf(b) - ratingOf(a));
   // All shows the first SHOWN rows, and SHOWN more on each "Show more".
   const [limit, setLimit] = useState(SHOWN);
   const visible = tab ? rows : rows.slice(0, limit);
