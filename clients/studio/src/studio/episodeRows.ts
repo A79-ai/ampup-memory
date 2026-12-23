@@ -301,7 +301,8 @@ export function markOf(t: Pick<Thing, "source" | "state">): MarkOf {
 /** A page of the list, and how many each further read adds. */
 export const PAGE = 50;
 export const NO_LIST: EpisodeList = { episodes: [], count: 0, week: 0, latest: null, kinds: [], groups: [], cursor: null };
-export type Got = { key: string; list?: EpisodeList; rows: EpisodeRow[]; more?: boolean; error?: unknown };
+/** `stuck`: the next page could not be read. */
+export type Got = { key: string; list?: EpisodeList; rows: EpisodeRow[]; more?: boolean; stuck?: boolean; error?: unknown };
 
 /**
  * The records `req` asks for, a page at a time, read again when `key` changes: null until they are read. `held` is
@@ -337,7 +338,7 @@ export function useEpisodeList(
   const showMore = () => {
     if (!cur?.list?.cursor || cur.more) return;
     const at = cur.list.cursor;
-    setGot({ ...cur, more: true });
+    setGot({ ...cur, more: true, stuck: false });
     browse<EpisodeList>({ ...req, cursor: at }, sel).then(
       (next) =>
         setGot((g) =>
@@ -345,7 +346,7 @@ export function useEpisodeList(
             ? { ...g, more: false, rows: [...g.rows, ...(next.episodes ?? [])], list: { ...g.list, cursor: next.cursor } }
             : g,
         ),
-      () => setGot((g) => (g?.key === key ? { ...g, more: false } : g)),
+      () => setGot((g) => (g?.key === key ? { ...g, more: false, stuck: true } : g)),
     );
   };
   return { cur, showMore };

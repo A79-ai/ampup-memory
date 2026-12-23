@@ -174,8 +174,8 @@ export function EpisodesPage({
     return () => clearTimeout(t);
   }, [query]);
 
-  // What is worth a look, from the whole memory rather than what the filters leave: read once, before the list shows,
-  // so nothing moves when it comes.
+  // What is worth a look, from the whole memory rather than what the filters leave: read once, its place
+  // held meanwhile so the list doesn't move when it comes.
   const [tiles, setTiles] = useState<Tile[] | null>(null);
   // The memory with nothing narrowing it: the tabs' counts and what there is to filter by stay its own.
   const [whole, setWhole] = useState<EpisodeList | null>(null);
@@ -228,11 +228,11 @@ export function EpisodesPage({
   const list = cur?.list;
   const rows = cur?.rows ?? [];
 
-  // Reaching the last row reads the next page.
+  // Reaching the last row reads the next page: not a search's last row, nor again by itself once a read has failed.
   const column = useRef<HTMLElement>(null);
   const end = useRef<HTMLLIElement>(null);
   useEffect(() => {
-    if (!end.current || !cur?.list?.cursor || cur.more) return;
+    if (q || !end.current || !cur?.list?.cursor || cur.more || cur.stuck) return;
     const seen = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && showMore(), {
       root: column.current,
       rootMargin: "400px",
@@ -514,7 +514,7 @@ export function EpisodesPage({
   // Nothing at all, with nothing narrowing it: a memory no source has reached yet.
   const empty = !q && !narrowed && !tab && !!list && list.count === 0 && kinds.length === 0;
   const failed = q ? hits?.error : cur?.error;
-  const reading = q ? !hits : !cur || !tiles;
+  const reading = q ? !hits : !cur;
 
   const kindTabs = (
     <div className="lv-tabs ep-tabs" role="tablist" aria-label="Type">
@@ -649,6 +649,11 @@ export function EpisodesPage({
             panel.beside ? null : (
               <>
                 {kindTabs}
+                {!tab && !tiles && (
+                  <div className="ep-hold" aria-hidden>
+                    <WorthALook list={HOLD} />
+                  </div>
+                )}
                 {!tab && !!tiles?.length && (
                   <WorthALook
                     what="these episodes"
@@ -756,7 +761,15 @@ export function EpisodesPage({
                 ))}
                 <li ref={end} aria-hidden />
               </ul>
-              {cur?.more && <p className="ep-note">Reading more…</p>}
+              {!q && cur?.more && <p className="ep-note">Reading more…</p>}
+              {!q && cur?.stuck && (
+                <p className="ep-note ap-error" role="alert">
+                  Couldn’t load more.{" "}
+                  <button className="ap-btn2" onClick={showMore}>
+                    Try again
+                  </button>
+                </p>
+              )}
             </>
           ) : (
             <div className="ep-none" role="status">
@@ -842,6 +855,17 @@ const nounOf = (t: Thing): [string, string] => {
   };
   return nouns[kindMark(t.source).tone] ?? ["document", "documents"];
 };
+
+/** Unseen tiles as tall as the real ones, in their place until those are read. */
+const HOLD: Worth[] = ["a", "b", "c"].map((key) => ({
+  key,
+  tone: "plain",
+  big: "0",
+  bigSay: "reports waiting",
+  title: "Customer reports in triage",
+  line: "2 from one company, 1 from another. The oldest one has waited 2 days.",
+  go: () => undefined,
+}));
 
 /**
  * What is worth a look in the whole memory: customers' reports nobody picked up, the company the week was about, a feed
