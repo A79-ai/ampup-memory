@@ -152,8 +152,8 @@ a person's own notes or the memory's own documents; narrowed by `kind` (what a s
 `ticket` (`{"state", "priority"}`, the tickets whose text says so);
 `"order": "oldest"` reverses it and `"by": "recorded"` orders by when each reached memory; a page of `limit` (50, at
 most 200) rows from `cursor`, each with its `title`, first `line`, `about`, how many `facts` cite it and what its text
-`says` of it (`title`, `people`, `state`, `priority`, `minutes`, `amount`, each where it does),
-(with `"grouped": true`, a pull request once, its reviews and review threads as its `parts`: their ids), beside the
+`says` of it (`title`, `customer`, `people`, `state`, `priority`, `minutes`, `amount`, each where it does),
+(with `"grouped": true`, a pull request once, its reviews and review threads as its `parts`: their ids, and `about` whom they name), beside the
 `count` matched, the `week`'s, the `latest`, the week's `busiest` account, and how many there are of each of the `kinds`
 and in the `groups` of sources holding the most), `branches`, `schema`, `facts`, `advice`, `scopes`, and `home` (what Studio's Home shows, in one request:
 the root's counts, the week's facts, lessons and advice served, the reviews waiting and the dream's last pass, as

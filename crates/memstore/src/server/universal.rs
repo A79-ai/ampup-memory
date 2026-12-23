@@ -867,8 +867,7 @@ fn title_of(text: &str) -> String {
         .lines()
         .next()
         .filter(|l| l.starts_with("# "))
-        .and_then(|l| l.trim_end().strip_suffix(')'))
-        .and_then(|l| l.rsplit_once(" ("))
+        .and_then(crate::arrivals::heading)
         .map(|(head, _)| head)
         .filter(|head| !head.trim_start_matches('#').trim().is_empty());
     let t = crate::browse::title(heading.unwrap_or(text));
@@ -882,17 +881,11 @@ fn title_of(text: &str) -> String {
 /// A pull request's state, from its record's first line: `# <title> (pr OWNER/REPO#N, merged 2026-12-10)` (or `open`,
 /// `closed`; `mr` for a GitLab merge request). None for any other record, or a first line that says none of them.
 fn pr_state(text: &str) -> Option<&'static str> {
-    let first = readable(text).lines().next()?.trim_end();
-    let (_, tail) = first.strip_suffix(')')?.rsplit_once(" (")?;
+    let (_, tail) = crate::arrivals::heading(readable(text).lines().next()?)?;
     if !(tail.starts_with("pr ") || tail.starts_with("mr ")) {
         return None;
     }
-    match tail.rsplit_once(", ")?.1.split_whitespace().next()? {
-        "merged" => Some("merged"),
-        "open" | "opened" => Some("open"),
-        "closed" => Some("closed"),
-        _ => None,
-    }
+    crate::arrivals::code_state(tail)
 }
 
 /// A search's hybrid list: the items source text finds for `query`, by keyword and by meaning in one search
@@ -1050,15 +1043,8 @@ pub(super) async fn source_text(
                 if let Some(state) = pr_state(&body) {
                     i.state = Some(state);
                     // Its first line less the tail, so a long title is cut at its own end, not mid-tail.
-                    let first = readable(&body)
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .trim_end();
-                    let head = first
-                        .strip_suffix(')')
-                        .and_then(|f| f.rsplit_once(" ("))
-                        .map_or(first, |(h, _)| h);
+                    let first = readable(&body).lines().next().unwrap_or_default();
+                    let head = crate::arrivals::heading(first).map_or(first, |(h, _)| h);
                     i.title = title_of(head);
                 }
             }

@@ -513,6 +513,11 @@ async fn a_pull_requests_parts_and_tickets_are_only_those_a_caller_may_read() {
     let hidden = json!({"about": "kim"});
     assert_eq!(episodes(&store, &alice, hidden.clone()).await["count"], 1);
     assert_eq!(episodes(&store, &bob, hidden).await["count"], 0);
+    // Whom only a thread names is found by the pull request it is a part of, by who may read that thread.
+    let hidden = json!({"about": "kim", "grouped": true});
+    let hers = episodes(&store, &alice, hidden.clone()).await;
+    assert_eq!(sources(&hers), ["github:acme/api#12"]);
+    assert_eq!(episodes(&store, &bob, hidden).await["count"], 0);
 }
 
 #[tokio::test]

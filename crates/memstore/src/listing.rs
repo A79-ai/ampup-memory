@@ -37,12 +37,12 @@
 //! - `occurred`: `{gte, gt, lte, lt}` on when it happened, each as `valid_from`'s are;
 //! - `ids`: record ids (a string or a list): these alone, of those the caller may read (what a search found);
 //! - `ticket`: `{state, priority}`, each a string or a list: the tickets whose text says so (`Triage`, `Urgent`);
-//! - `grouped: true`: a pull request is one record: its reviews and review threads, each filed under its source, are
-//!   its `parts` (their ids, oldest first), those the caller may read;
+//! - `grouped: true`: a pull or merge request is one record: its reviews and review threads, each filed under its
+//!   source, are its `parts` (their ids, oldest first), those the caller may read, and it is about whom they are;
 //!
 //! newest `occurred_at` first (`order: "oldest"` reverses it; `by: "recorded"` orders by when each reached memory
 //! instead of when it happened). Each record says its source and
-//! kind, its title and first line, what its text `says` of it ([`crate::arrivals::Says`]: its people, state,
+//! kind, its title and first line, what its text `says` of it ([`crate::arrivals::Says`]: its people, customer, state,
 //! length), the entities it is about, and how many facts the caller may read that cite it. With the page come `count` (every record the filters take), `week`
 //! (those of the last seven days), `latest` (the newest's time), `kinds` (how many of each kind, before `kind`
 //! narrows them, so a page's tabs keep their counts) and `groups` (the sources holding the most of them, a source
@@ -441,22 +441,25 @@ struct EpisodePage {
     next: Option<String>,
 }
 
-/// The pull request or issue a GitHub source is filed under: `github:acme/api#12` of `github:acme/api#12/thread/9`.
-fn pull_of(source: &str) -> Option<&str> {
-    let at = source.strip_prefix("github:")?.find('#')? + "github:".len() + 1;
-    let end = source[at..].find('/').map_or(source.len(), |i| at + i);
-    Some(&source[..end])
-}
-
-/// `eps` with each pull request once, and the ids of its further parts by the id of the one kept: the request
+/// `eps` with each pull or merge request once, and its further parts by the id of the one kept: the request
 /// itself (its newest text), else a review thread (whose heading carries the request's title), else what there is.
-fn one_each(eps: Vec<crate::browse::Ep>) -> (Vec<crate::browse::Ep>, HashMap<String, Vec<String>>) {
+fn one_each(
+    eps: Vec<crate::browse::Ep>,
+) -> (
+    Vec<crate::browse::Ep>,
+    HashMap<String, Vec<crate::browse::Ep>>,
+) {
     let mut out = vec![];
     let mut pulls: BTreeMap<String, Vec<crate::browse::Ep>> = BTreeMap::new();
     for e in eps {
-        match pull_of(&e.source).map(str::to_string) {
-            Some(p) => pulls.entry(p).or_default().push(e),
-            None => out.push(e),
+        // Code's alone: a `#` in another source is a channel's name or a key's.
+        let code = e.source.starts_with("github:") || e.source.starts_with("gitlab:");
+        match code && e.source.contains('#') {
+            true => {
+                let pull = crate::compile::record(&e.source).to_string();
+                pulls.entry(pull).or_default().push(e);
+            }
+            false => out.push(e),
         }
     }
     let mut parts = HashMap::new();
@@ -464,17 +467,30 @@ fn one_each(eps: Vec<crate::browse::Ep>) -> (Vec<crate::browse::Ep>, HashMap<Str
         of.sort_by(|a, b| {
             (a.occurred_at, &a.source, &a.id).cmp(&(b.occurred_at, &b.source, &b.id))
         });
-        let best = |e: &crate::browse::Ep| (e.source == pull, e.source.contains("/thread/"));
+        let best = |e: &crate::browse::Ep| {
+            (
+                e.source == pull,
+                e.source[pull.len()..].starts_with("/thread/"),
+            )
+        };
         let Some(kept) = (0..of.len()).max_by_key(|i| best(&of[*i])) else {
             continue;
         };
         let kept = of.remove(kept);
         if !of.is_empty() {
-            parts.insert(kept.id.clone(), of.into_iter().map(|e| e.id).collect());
+            parts.insert(kept.id.clone(), of);
         }
         out.push(kept);
     }
     (out, parts)
+}
+
+/// A record and its parts: a pull request is about whom any of them is.
+fn whole<'a>(
+    e: &'a crate::browse::Ep,
+    parts: &'a HashMap<String, Vec<crate::browse::Ep>>,
+) -> impl Iterator<Item = &'a crate::browse::Ep> {
+    std::iter::once(e).chain(parts.get(&e.id).into_iter().flatten())
 }
 
 /// `episodes`: see the module's description.
@@ -530,77 +546,77 @@ pub async fn episodes(
     let after = cursor(req)?;
     // Every episode row the caller may read is passed over, as a listing of every source is: it waits its turn as
     // those do ([`crate::browse::whole_listing_turn`]).
-    let _turn = crate::browse::whole_listing_turn().await?;
+    let mut turn = Some(crate::browse::whole_listing_turn().await?);
     let files = store.episode_files(session.scope()).await?;
     crate::phases::mark("episode files read");
     let now = crate::now_micros();
-    // A ticket's state and priority are in its text: the tickets the caller may read, by what theirs say.
-    let tickets: Option<HashSet<String>> = if states.is_empty() && priorities.is_empty() {
-        None
-    } else {
-        let ask: Vec<(String, String)> =
-            crate::running::cpu(crate::browse::many_rows(&files), || {
-                crate::browse::episodes_in_sourced(&files, session, who, |s| {
-                    source_record(s) && crate::arrivals::kind_of(s) == "linear"
-                })
-            })
-            .into_iter()
-            .map(|e| (e.id, e.source))
-            .collect();
-        let says = |asked: &[String], said: &Option<String>| {
-            asked.is_empty() || said.as_ref().is_some_and(|s| asked.contains(s))
-        };
-        let held = crate::arrivals::titled(store, session, who, &ask).await?;
-        Some(
-            held.into_iter()
-                .filter(|(_, t)| says(&states, &t.says.state))
-                .filter(|(_, t)| says(&priorities, &t.says.priority))
-                .map(|(id, _)| id)
-                .collect(),
-        )
-    };
-    // Those kinds say who is in them in their text alone; a call or an email is about its people by id.
-    let naming: HashSet<String> = if names.is_empty() {
-        HashSet::new()
-    } else {
-        let ask: Vec<(String, String)> =
-            crate::running::cpu(crate::browse::many_rows(&files), || {
-                crate::browse::episodes_in_sourced(&files, session, who, |s| {
-                    source_record(s)
-                        && ["github", "linear", "slack"]
-                            .contains(&crate::arrivals::kind_of(s).as_str())
-                        && (prefixes.is_empty() || prefixes.iter().any(|p| s.starts_with(p)))
-                })
-            })
-            .into_iter()
-            .filter(|e| holds(e.occurred_at, &occurred))
-            .map(|e| (e.id, e.source))
-            .collect();
-        crate::arrivals::titled(store, session, who, &ask)
-            .await?
-            .into_iter()
-            .filter(|(_, t)| {
-                let mut people = t.says.people.iter();
-                people.any(|p| names.contains(&p.name.to_lowercase()))
-            })
-            .map(|(id, _)| id)
-            .collect()
-    };
-    let (read, parts) = crate::running::cpu(crate::browse::many_rows(&files), || {
+    let mut taken = crate::running::cpu(crate::browse::many_rows(&files), || {
         // Tested as each row lies in the table: only the records the filters take are copied out.
         let mut taken = crate::browse::episodes_in_sourced(&files, session, who, |s| {
             source_record(s) && (prefixes.is_empty() || prefixes.iter().any(|p| s.starts_with(p)))
         });
-        taken.retain(|e| tickets.as_ref().is_none_or(|t| t.contains(&e.id)));
         taken.retain(|e| ids.is_empty() || ids.contains(&e.id));
-        let (taken, parts) = match grouped {
+        taken
+    });
+    // A ticket's state and a person's name are in records' text, which may be every ticket's: not read while other
+    // listings wait for this one's turn.
+    let of_tickets = !states.is_empty() || !priorities.is_empty();
+    let reads_text = of_tickets || !names.is_empty();
+    if reads_text {
+        turn = None;
+    }
+    let ask = |of: &mut dyn Iterator<Item = &crate::browse::Ep>| -> Vec<(String, String)> {
+        of.map(|e| (e.id.clone(), e.source.clone())).collect()
+    };
+    if of_tickets {
+        taken.retain(|e| {
+            crate::arrivals::kind_of(&e.source) == "linear" && holds(e.occurred_at, &occurred)
+        });
+        let says = |asked: &[String], said: &Option<String>| {
+            asked.is_empty() || said.as_ref().is_some_and(|s| asked.contains(s))
+        };
+        let read = crate::arrivals::titled(store, session, who, &ask(&mut taken.iter())).await?;
+        taken.retain(|e| {
+            read.get(&e.id).is_some_and(|t| {
+                says(&states, &t.says.state) && says(&priorities, &t.says.priority)
+            })
+        });
+    }
+    let (mut taken, parts) = crate::running::cpu(crate::browse::many_rows(&files), || {
+        let (mut taken, parts) = match grouped {
             true => one_each(taken),
             false => (taken, HashMap::new()),
         };
-        let page = episode_page(
-            taken, &kinds, &about, &naming, &occurred, order, &after, limit, now,
-        );
-        (page, parts)
+        taken.retain(|e| holds(e.occurred_at, &occurred));
+        (taken, parts)
+    });
+    if !about.is_empty() {
+        // Those kinds say who is in them in their text alone; a call or an email is about its people by id.
+        let named = match names.is_empty() {
+            true => HashMap::new(),
+            false => {
+                let mut of = taken.iter().flat_map(|e| whole(e, &parts)).filter(|e| {
+                    ["github", "gitlab", "linear", "slack"]
+                        .contains(&crate::arrivals::kind_of(&e.source).as_str())
+                });
+                crate::arrivals::titled(store, session, who, &ask(&mut of)).await?
+            }
+        };
+        let names_one = |e: &crate::browse::Ep| {
+            named.get(&e.id).is_some_and(|t| {
+                let mut people = t.says.people.iter();
+                people.any(|p| names.contains(&p.name.to_lowercase()))
+            })
+        };
+        taken.retain(|e| {
+            whole(e, &parts).any(|e| names_one(e) || e.about.iter().any(|a| about.contains(a)))
+        });
+    }
+    if reads_text {
+        turn = Some(crate::browse::whole_listing_turn().await?);
+    }
+    let read = crate::running::cpu(crate::browse::many_rows(&files), || {
+        episode_page(taken, &kinds, order, &after, limit, now)
     });
     crate::phases::mark("episodes listed");
     // The page's titles (held once per server: only one not read before has its body read) and the facts citing
@@ -647,7 +663,7 @@ pub async fn episodes(
                 .map(|t| t.title.clone())
                 .filter(|l| title.as_ref() != Some(l));
             json!({"episode_id": e.id, "source": e.source, "kind": crate::arrivals::kind_of(&e.source),
-                   "title": title, "line": line, "says": t.map(|t| &t.says), "parts": parts.get(&e.id), "occurred_at": e.occurred_at, "recorded_at": e.recorded_at,
+                   "title": title, "line": line, "says": t.map(|t| &t.says), "parts": parts.get(&e.id).map(|of| of.iter().map(|p| &p.id).collect::<Vec<_>>()), "occurred_at": e.occurred_at, "recorded_at": e.recorded_at,
                    "about": e.about, "facts": cited.get(e.id.as_str()).copied().unwrap_or(0)})
         })
         .collect();
@@ -655,17 +671,15 @@ pub async fn episodes(
                      "kinds": read.kinds, "groups": read.groups, "cursor": read.next,
                      "busiest": read.busiest.map(|(id, n)| json!({"about": [id], "count": n}))});
     // An entity a record is about is named by its `_name` fact, else by a record of it on this page.
-    crate::names::attach(store, session, who, out, &read.page).await
+    let out = crate::names::attach(store, session, who, out, &read.page).await;
+    drop(turn);
+    out
 }
 
-/// [`episodes`]' page of `taken` (the source records of the sources asked for), on this thread.
-#[allow(clippy::too_many_arguments)]
+/// [`episodes`]' page of `taken` (the source records its other filters take), on this thread.
 fn episode_page(
     taken: Vec<crate::browse::Ep>,
     kinds: &[String],
-    about: &[String],
-    naming: &HashSet<String>,
-    occurred: &[(Op, i64)],
     order: EpisodeOrder,
     after: &Option<(i64, String)>,
     limit: usize,
@@ -673,10 +687,6 @@ fn episode_page(
 ) -> EpisodePage {
     let mut eps: Vec<(String, crate::browse::Ep)> = taken
         .into_iter()
-        .filter(|e| {
-            about.is_empty() || naming.contains(&e.id) || e.about.iter().any(|a| about.contains(a))
-        })
-        .filter(|e| holds(e.occurred_at, occurred))
         .map(|e| (crate::arrivals::kind_of(&e.source), e))
         .collect();
     // How many of each kind, before `kind` narrows them: most first, ties by name.

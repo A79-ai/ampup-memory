@@ -284,7 +284,7 @@ pub const CANDIDATES: &str = "skill-candidates/";
 /// The record a source name is a part of, so its parts and versions count once: a pull request's reviews and review
 /// threads (`github:acme/app#12/reviews`, `…#12/thread/34`) are the pull request (`github:acme/app#12`); every
 /// version of a ticket already has the ticket's name.
-fn record(name: &str) -> &str {
+pub(crate) fn record(name: &str) -> &str {
     match name.find('#') {
         Some(h) => name[h..].find('/').map_or(name, |s| &name[..h + s]),
         None => name,

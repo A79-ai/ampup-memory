@@ -392,7 +392,10 @@ pub struct Says {
     /// Its name alone: a heading without its reference and state, an email's subject, a thread's first message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Who wrote it or took part, its author first.
+    /// The company a ticket reports for, where its name says so (`Product Bug / Acme: …`; its title leaves that out).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub customer: Option<String>,
+    /// Who wrote it or took part, its author first; of a customer's report, the customer.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<Said>,
     /// A pull request's (`open`, `merged`), a ticket's (`Triage`) or a CRM record's stage.
@@ -431,8 +434,13 @@ impl Titled {
 
 /// Titles read once per server, by episode id: an episode's id is its text's hash, so its title never changes.
 static TITLES: LazyLock<Mutex<HashMap<String, Titled>>> = LazyLock::new(Default::default);
-/// Titles held at most; past it, they are read again.
+/// Titles held at most: past it, some are let go at random ([`hold`]) and read again when next asked for.
 const MAX_TITLES: usize = 30_000;
+/// More bodies than this at once (the largest page's) wait their turn at [`WHOLE_READS`].
+const PAGE_BODIES: usize = 1_000;
+/// Reads of more bodies than a page's, by a filter on what records say, worked out at once: apart from the listings'
+/// own turns ([`crate::browse::whole_listing_turn`]), so a listing never waits for one.
+static WHOLE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// A title's characters at most.
 const TITLE_CHARS: usize = 120;
 
@@ -456,6 +464,21 @@ pub async fn titles(
     Ok(())
 }
 
+/// Hold what was read, at most [`MAX_TITLES`]. Any are let go, not the oldest: a scope with more records than are held
+/// asks for all of them each time, and would find each one just gone.
+fn hold(held: &mut HashMap<String, Titled>, read: Vec<(String, Titled)>) {
+    use std::hash::BuildHasher;
+    held.extend(read);
+    let n = held.len();
+    if n > MAX_TITLES {
+        // A tenth more than is over, so the next few don't each pass over them all.
+        let over = (n - MAX_TITLES / 10 * 9) as u64;
+        let salt = std::hash::RandomState::new();
+        held.retain(|id, _| salt.hash_one(id) % n as u64 >= over);
+        held.shrink_to(MAX_TITLES);
+    }
+}
+
 /// What each of these episodes (id, source) is called, for those the reader may read in `session`'s scope: held
 /// once per server, so only an episode not read before has its body read.
 pub async fn titled(
@@ -468,18 +491,33 @@ pub async fn titled(
         .iter()
         .filter(|(id, _)| session.vis().can_see_episode(id, who))
         .collect();
-    let mut out: HashMap<String, Titled> = {
+    let mut out: HashMap<String, Titled> = HashMap::new();
+    // Those not held, by id: the rest are taken into `out`.
+    let missing = |out: &mut HashMap<String, Titled>| -> HashMap<&str, &str> {
         let held = TITLES.lock().unwrap();
         readable
             .iter()
-            .filter_map(|(id, _)| Some((id.clone(), held.get(id)?.clone())))
+            .filter(|(id, _)| match held.get(id) {
+                Some(t) => {
+                    out.insert(id.clone(), t.clone());
+                    false
+                }
+                None => true,
+            })
+            .map(|(id, source)| (id.as_str(), source.as_str()))
             .collect()
     };
-    let sources: HashMap<&str, &str> = readable
-        .iter()
-        .filter(|(id, _)| !out.contains_key(id))
-        .map(|(id, source)| (id.as_str(), source.as_str()))
-        .collect();
+    let mut sources = missing(&mut out);
+    let _turn = match sources.len() > PAGE_BODIES {
+        true => {
+            // Never closed, so acquire can't fail. What the wait was for may be held by now.
+            let turn = WHOLE_READS.acquire().await.unwrap();
+            crate::phases::mark("text read turn waited");
+            sources = missing(&mut out);
+            Some(turn)
+        }
+        false => None,
+    };
     let missing: Vec<String> = sources.keys().map(|id| id.to_string()).collect();
     if !missing.is_empty() {
         // Each body is dropped once read: a filter by what the text says may ask for every record of a kind.
@@ -495,12 +533,8 @@ pub async fn titled(
             })
             .collect()
             .await;
-        let mut held = TITLES.lock().unwrap();
-        if held.len() + read.len() > MAX_TITLES {
-            held.clear();
-        }
-        held.extend(read.iter().cloned());
-        out.extend(read);
+        out.extend(read.iter().cloned());
+        hold(&mut TITLES.lock().unwrap(), read);
     }
     Ok(out)
 }
@@ -510,11 +544,15 @@ pub async fn titled(
 fn title(source: &str, body: &[u8]) -> Titled {
     let text = String::from_utf8_lossy(body);
     let (mut named, mut subject) = (None, None);
-    let mut says = says_in_text(source, &text);
-    let first = match text.trim_start().starts_with('{') {
+    let episode = || {
+        let mut ep = Episode::new(source, body, &[]);
+        ep.source = source.to_string();
+        ep
+    };
+    let (mut says, first);
+    match text.trim_start().starts_with('{') {
         true => {
-            let mut ep = Episode::new(source, body, &[]);
-            ep.source = source.to_string();
+            let ep = episode();
             let typed = crate::episode_types::of(&ep);
             let header = typed.map(|t| t.header(&ep)).unwrap_or_default();
             named = header
@@ -525,7 +563,7 @@ fn title(source: &str, body: &[u8]) -> Titled {
             subject = header.subject.clone();
             let units = typed.and_then(|t| t.units(&ep).ok()).unwrap_or_default();
             says = says_in_record(&text, &header, &units);
-            header
+            first = header
                 .title
                 .or(header.subject)
                 .filter(|t| !t.trim().is_empty())
@@ -535,14 +573,19 @@ fn title(source: &str, body: &[u8]) -> Titled {
                         .map(|u| u.text)
                         .find(|t| !t.trim().is_empty())
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
         }
-        false => text
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or_default()
-            .to_string(),
-    };
+        false => {
+            says = says_in_text(source, &text);
+            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+            first = lines.next().unwrap_or_default().to_string();
+        }
+    }
+    if ["email", "gmail", "outlook"].contains(&kind_of(source).as_str()) {
+        let (subject, people) = crate::episode_types::email::envelope(&episode());
+        says.title = subject.map(|s| clip(&s));
+        says.people = once(people.into_iter().map(|(id, name)| (Some(id), name)));
+    }
     Titled {
         title: clip(&first),
         named,
@@ -604,6 +647,7 @@ fn says_in_record(
         title: changed(&["name", "dealname", "Name"])
             .or_else(|| message.map(|u| u.text.clone()))
             .map(|t| clip(&t)),
+        customer: None,
         people,
         state: changed(&["stage", "dealstage", "StageName"]),
         priority: None,
@@ -619,33 +663,41 @@ fn says_in_record(
     }
 }
 
-/// [`Says`] of a record kept as text, as its connector lays it out: a pull request, a ticket, an email, a thread.
+/// A connector's heading as its name and its reference: `# Retry webhooks (pr acme/api#12, merged 2026-12-21)` is
+/// `# Retry webhooks` and `pr acme/api#12, merged 2026-12-21`. None for a line without one.
+pub(crate) fn heading(first: &str) -> Option<(&str, &str)> {
+    first.trim_end().strip_suffix(')')?.rsplit_once(" (")
+}
+
+/// The state a pull or merge request's reference ends in ([`heading`]).
+pub(crate) fn code_state(reference: &str) -> Option<&'static str> {
+    match reference.rsplit_once(", ")?.1.split_whitespace().next()? {
+        "merged" => Some("merged"),
+        "open" | "opened" => Some("open"),
+        "closed" => Some("closed"),
+        _ => None,
+    }
+}
+
+/// [`Says`] of a record kept as text, as its connector lays it out: a pull request, a ticket, a thread.
 fn says_in_text(source: &str, text: &str) -> Says {
     let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let heading = lines().next().unwrap_or_default();
-    let heading = heading.trim_start_matches('#').trim();
-    // `Retry webhooks (pr acme/api#12, merged 2026-12-21)`, `ENG-12 Retry webhooks (linear acme, In Review)`.
-    let (name, tail) = heading
-        .strip_suffix(')')
-        .and_then(|h| h.rsplit_once(" ("))
-        .unwrap_or((heading, ""));
-    let state = tail.rsplit_once(", ").map(|(_, s)| s.to_string());
+    let first = lines().next().unwrap_or_default();
+    let first = first.trim_start_matches('#').trim();
+    let (name, tail) = heading(first).unwrap_or((first, ""));
     let mut out = Says::default();
     match kind_of(source).as_str() {
-        "github" => {
+        "github" | "gitlab" => {
             // Its reviews and threads are written once it is merged, each under a heading of its own.
-            let thread = heading
+            let thread = first
                 .strip_prefix("Review thread on ")
-                .and_then(|h| h.split_once(" in pr "))
+                .and_then(|h| h.split_once(" in pr ").or_else(|| h.split_once(" in mr ")))
                 .and_then(|(_, h)| h.split_once(" ("))
                 .map(|(_, t)| t.strip_suffix(')').unwrap_or(t));
             (out.title, out.state) = match thread {
                 Some(t) => (Some(clip(t)), Some("merged".into())),
-                None if heading.starts_with("Reviews of pr ") => (None, Some("merged".into())),
-                None => (
-                    Some(clip(name)),
-                    state.and_then(|s| Some(s.split(' ').next()?.to_string())),
-                ),
+                None if first.starts_with("Reviews of pr ") => (None, Some("merged".into())),
+                None => (Some(clip(name)), code_state(tail).map(str::to_string)),
             };
             let author = lines()
                 .nth(1)
@@ -670,49 +722,33 @@ fn says_in_text(source: &str, text: &str) -> Says {
             );
         }
         "linear" => {
-            out.title = Some(clip(name));
-            out.state = state;
+            // A customer's report (`ENG-12 🟡 Product Bug / Acme: …`) is theirs, whoever filed it.
+            let report = name
+                .split_once("Product Bug / ")
+                .and_then(|(before, r)| Some((before, r.split_once(':')?)));
+            out.customer = report.map(|(_, (who, _))| who.trim().to_string());
+            out.title = Some(match report {
+                Some((before, (_, what))) => {
+                    let key = before.split(' ').next().unwrap_or_default();
+                    clip(&format!("{key} {what}"))
+                }
+                None => clip(name),
+            });
+            out.state = tail.rsplit_once(", ").map(|(_, s)| s.to_string());
             let about = || lines().nth(1).unwrap_or_default().split(" · ");
             out.priority = about()
                 .find_map(|p| p.strip_prefix("Priority: "))
                 .filter(|p| *p != "No priority")
                 .map(str::to_string);
-            // A customer's report (`Product Bug / Acme: …`) is theirs, whoever filed it.
-            let customer = name
-                .split_once("Product Bug / ")
-                .and_then(|(_, r)| r.split_once(':'))
-                .map(|(who, _)| who);
             let by = about()
                 .find_map(|p| p.strip_prefix("Created ")?.split_once(" by "))
                 .map(|(_, who)| who);
             out.people = once(
-                customer
+                out.customer
+                    .as_deref()
                     .or(by)
                     .map(|who| (None, who.to_string()))
                     .into_iter(),
-            );
-        }
-        "email" | "gmail" | "outlook" => {
-            let header = |name: &str| {
-                text.trim_start()
-                    .lines()
-                    .take_while(|l| !l.trim().is_empty())
-                    .find_map(|l| l.strip_prefix(name))
-            };
-            out.title = header("Subject:").map(clip).filter(|t| !t.is_empty());
-            out.people = once(
-                ["From:", "To:", "Cc:"]
-                    .iter()
-                    .filter_map(|h| header(h))
-                    .flat_map(|v| v.split(','))
-                    .filter_map(|p| {
-                        let (name, at) = p.split_once('<').unwrap_or(("", p));
-                        let at = at.trim().trim_end_matches('>').to_lowercase();
-                        at.contains('@').then(|| {
-                            let name = name.trim().trim_matches('"').to_string();
-                            (Some(format!("person:{at}")), name)
-                        })
-                    }),
             );
         }
         "slack" => {
