@@ -5652,9 +5652,22 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     ) {
         return;
     }
+    // The model that judges a session, for this test's own sweep alone: the server runs with none.
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let url = crate::advice_versions::model(seen.clone()).await;
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+    }
+    let judge = memstore::extract::Extractor::from_env().unwrap().unwrap();
+    // SAFETY: as above.
+    unsafe {
         std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+        std::env::set_var("AMPUP_MEMORY_GRADE", "off");
+        std::env::set_var("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0");
         // What is held is written when this says so.
         std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600");
     }
@@ -5668,12 +5681,14 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         assert_eq!(status, 200, "{path}: {said}");
         serde_json::from_str(&said).unwrap()
     };
+    // Each request says what it replaces, which only the server does: it changes nothing.
     let start = async |task: &str| -> String {
-        let v = ask("/sessions", json!({"task": task, "context": task})).await;
+        let new = json!({"task": task, "context": task, "replaces": ["xcrafted"]});
+        let v = ask("/sessions", new).await;
         v["session_id"].as_str().unwrap().to_string()
     };
     let stop = async |id: &str, from: u64, said: &str| {
-        let part = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": from,
+        let part = json!({"session_id": id, "event": {"kind": "stop"}, "replaces": ["xcrafted"], "conversation_from": from,
                           "conversation_to": from + 2, "conversation_so_far": format!("User: {said}")});
         ask("/advice", part).await;
         memstore::sessions::flush().await.unwrap();
@@ -5681,7 +5696,7 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     let end = async |id: &str, outcome: &str| {
         ask(
             "/sessions/end",
-            json!({"session_id": id, "outcome": outcome}),
+            json!({"session_id": id, "outcome": outcome, "replaces": ["xcrafted"]}),
         )
         .await;
         memstore::sessions::flush().await.unwrap();
@@ -5827,6 +5842,47 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         assert_eq!(record.contains(tag), there, "{tag}: {record}");
     }
     assert!(l.episodes[0] != idle && !page(&live).await.contains("xendback"));
+
+    // The sweep judges the sessions that ended, and writes the record of the one that has none from what is left.
+    assert!(row(&sessions[0]).await.episodes.is_empty());
+    memstore::sessions::sweep(
+        &store,
+        &scope,
+        Some(&judge),
+        true,
+        Duration::from_secs(3600),
+        |a| format!("mcp:remember_memory:{a}:"),
+    )
+    .await
+    .unwrap();
+    memstore::sessions::flush().await.unwrap();
+    let l = row(&sessions[0]).await;
+    assert!(l.session.as_ref().unwrap().verdicts.is_some(), "{l:?}");
+    let bodies = now().episode_bodies(&scope, l.episodes.to_vec()).await;
+    let record = String::from_utf8(bodies.unwrap().remove(&l.episodes[0]).unwrap()).unwrap();
+    assert!(
+        record.contains("xendstaysone") && !record.contains("xendback"),
+        "{record}"
+    );
+    assert!(!page(&sessions[0]).await.contains("xendback"));
+    let read = seen.lock().unwrap().join("\n");
+    assert!(
+        read.contains("xendstaysone") && read.contains("xendbacktwo"),
+        "the control: {read}"
+    );
+    assert!(
+        !read.contains("xendbackone") && !read.contains("xendbacklive"),
+        "{read}"
+    );
+    // No request said what a row replaces.
+    for (id, some) in [(&sessions[0], true), (&live, true), (&sessions[1], false)] {
+        let l = row(id).await;
+        let replaces = &l.session.as_ref().unwrap().replaces;
+        assert!(
+            !replaces.is_empty() == some && !replaces.iter().any(|e| e == "xcrafted"),
+            "{l:?}"
+        );
+    }
 
     // Rows as a server might write them. Only one of the session's own, that replaces every record taken, is read.
     let craft = async |id: &str, asker: &str, says: &str, of: &str, replaces: &str| {
