@@ -132,8 +132,8 @@ pub struct Decision {
     /// Decided by an org admin who isn't one of its required owners: it decides for all of them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub admin: bool,
-    /// An approval's end, µs since the epoch ([`Approval`]): the decision log shows it expired after. Nothing
-    /// un-publishes or re-reviews the facts on their own yet.
+    /// An approval's end, µs since the epoch ([`Approval`]). Nothing un-publishes or re-reviews the facts on their
+    /// own yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
 }
@@ -3196,15 +3196,6 @@ impl Store {
         self.governance_event(scope, who, event, None)
             .await
             .context("recording the decision")
-    }
-
-    /// Every decision that published facts to main ([`Approval`]), oldest first: approved proposals once
-    /// published, and what admins stated with no review. A proposal published on a decisions model's approval
-    /// alone isn't one. Ids and times only, so it is the org admin's to read whole; the caller reads the facts.
-    pub async fn approvals(&self, scope: &Scope) -> Result<Vec<Approval>> {
-        let ledger = self.governance_ledger(scope).await?;
-        let state = self.governance_state(scope, &ledger).await?;
-        approvals_in(&ledger, &state)
     }
 
     /// Publishes what the decisions model approved but didn't reach main (its merge failed after the decision was

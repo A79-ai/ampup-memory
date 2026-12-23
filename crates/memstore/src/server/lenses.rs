@@ -1,7 +1,6 @@
 //! Team lenses, live: each team's lenses (`Settings::lenses`) read the org's episodes they haven't decided, a few at a
 //! time, into facts in the org's scope tagged for the team (`crate::extract::goals::lens::run`), so an episode that
-//! arrives is read by every lens within a round or two of its org extraction. The lenses' keys are those a backfill
-//! (`ampup-memory lens-run`) decides under, so a backfilled lens reads only what came in since.
+//! arrives is read by every lens within a round or two of its org extraction.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -114,10 +113,6 @@ pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
                     Some(m) => ex.with_model(&m),
                     None => ex.clone(),
                 };
-                let opts = lens::RunOpts {
-                    max_episodes: per_round,
-                    ..Default::default()
-                };
                 let mut earlier: Vec<String> = vec![];
                 for l in &set.lenses {
                     // Asked before each lens: the lease lost (another server writes now), or the org past its model
@@ -145,7 +140,6 @@ pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
                             }
                         };
                     let t0 = Instant::now();
-                    // No relevance judge: every episode a lens selects is read (its bar wasn't met, so none is judged).
                     let run = lens::run(
                         &store,
                         &org,
@@ -153,9 +147,8 @@ pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
                         &ready,
                         &earlier,
                         &ex,
-                        None,
                         router.as_ref(),
-                        &opts,
+                        per_round,
                     );
                     match crate::log_org::with(Some(&org_name), run).await {
                         Ok(r) => {
