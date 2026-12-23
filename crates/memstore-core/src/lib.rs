@@ -18109,14 +18109,69 @@ const LOAD_CONCURRENCY: usize = 64;
 
 /// Every scan task of the table's current snapshot.
 async fn plan_all(table: &Table) -> Result<Vec<FileScanTask>> {
-    planned(
-        table
+    planned_whole(table, || {
+        Ok(table
             .scan()
             .select_all()
             .with_concurrency_limit(LOAD_CONCURRENCY)
-            .build()?,
-    )
+            .build()?)
+    })
     .await
+}
+
+/// [`planned`] for a scan with no filter, which plans every data file of the current snapshot: planned again where it
+/// came back short of them, and an error where it still does. The planner has answered no file at all, and no error,
+/// for a table that held six, on a runtime that wasn't shutting down (why isn't known); its caller would serve that
+/// as an empty table. Checked against the snapshot's own count, and a shortfall against its manifest list, so a
+/// summary that miscounts fails no read.
+pub(crate) async fn planned_whole(
+    table: &Table,
+    scan: impl Fn() -> Result<iceberg::scan::TableScan>,
+) -> Result<Vec<FileScanTask>> {
+    let Some(current) = table.metadata().current_snapshot() else {
+        return Ok(vec![]);
+    };
+    let said: Option<usize> = current
+        .summary()
+        .additional_properties
+        .get("total-data-files")
+        .and_then(|n| n.parse().ok());
+    let mut short = (0, 0);
+    for _ in 0..3 {
+        let tasks = planned(scan()?).await?;
+        if said.is_some_and(|n| tasks.len() >= n) {
+            return Ok(tasks);
+        }
+        match live_files(table, current).await? {
+            Some(live) if tasks.len() < live => short = (tasks.len(), live),
+            _ => return Ok(tasks),
+        }
+        eprintln!(
+            "memstore: a plan of {} came back with {} of its {} files: planned again",
+            table.identifier(),
+            short.0,
+            short.1
+        );
+    }
+    anyhow::bail!(
+        "a plan of {} came back with {} of its {} files, three times over",
+        table.identifier(),
+        short.0,
+        short.1
+    )
+}
+
+/// The data files `snapshot` holds, as its manifest list counts them; none where it doesn't say.
+async fn live_files(table: &Table, snapshot: &iceberg::spec::SnapshotRef) -> Result<Option<usize>> {
+    let Some(list) = manifest_list(table, snapshot).await? else {
+        return Ok(None);
+    };
+    Ok(list
+        .entries()
+        .iter()
+        .filter(|m| m.content == iceberg::spec::ManifestContentType::Data)
+        .map(|m| Some(m.added_files_count? as usize + m.existing_files_count? as usize))
+        .sum())
 }
 
 /// Every scan task `scan` plans, or an error, never part of them. The planner reads the manifests in tasks it
@@ -18944,7 +18999,7 @@ async fn live_rows(table: &Table) -> Result<Option<u64>> {
     {
         return Ok(Some(n));
     }
-    let tasks = planned(table.scan().select_all().build()?).await?;
+    let tasks = planned_whole(table, || Ok(table.scan().select_all().build()?)).await?;
     if tasks.iter().any(|t| !t.deletes.is_empty()) {
         return Ok(None);
     }
