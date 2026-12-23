@@ -239,10 +239,7 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Passes a checked address on: to the HubSpot form `AMPUP_MEMORY_WRAPPED_HUBSPOT` names, else to the log.
 async fn keep(email: &str) {
-    let form = std::env::var("AMPUP_MEMORY_WRAPPED_HUBSPOT")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
+    let form = crate::settings::WRAPPED_HUBSPOT.given();
     let Some((portal, form)) = form.as_deref().and_then(|v| v.split_once('/')) else {
         eprintln!(
             "wrapped email: verified {email} (no AMPUP_MEMORY_WRAPPED_HUBSPOT: kept in the log only)"

@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::github::github_token;
+use super::github::{api, check_repo, github_token};
 use super::{Progress, Source, Version, http};
 
 /// Most `SKILL.md` files read from one repository.
@@ -24,17 +24,10 @@ const MAX_BYTES: usize = 256 * 1024;
 
 /// `sources add skills OWNER/REPO`.
 pub fn source(repo: &str) -> Result<Source> {
-    super::github::check_repo(repo)?;
+    check_repo(repo)?;
     Ok(Source::Skills {
         repo: repo.to_string(),
     })
-}
-
-fn api() -> String {
-    std::env::var("AMPUP_MEMORY_GITHUB_API")
-        .unwrap_or_else(|_| "https://api.github.com".into())
-        .trim_end_matches('/')
-        .to_string()
 }
 
 async fn get(url: &str, token: Option<&str>, accept: &str) -> Result<reqwest::Response> {
@@ -209,8 +202,9 @@ const READS_AT_ONCE: usize = 8;
 
 /// Where a public repository's files are read from: `AMPUP_MEMORY_GITHUB_RAW`, else GitHub's raw host.
 fn raw() -> String {
-    std::env::var("AMPUP_MEMORY_GITHUB_RAW")
-        .unwrap_or_else(|_| "https://raw.githubusercontent.com".into())
+    crate::settings::GITHUB_RAW
+        .given()
+        .unwrap_or_else(|| "https://raw.githubusercontent.com".into())
         .trim_end_matches('/')
         .to_string()
 }
@@ -273,7 +267,7 @@ pub fn parse_public(spec: &str) -> Result<(String, Option<String>, String)> {
         bail!("name a repository as OWNER/REPO, or its https://github.com/OWNER/REPO link");
     };
     let repo = format!("{owner}/{}", name.trim_end_matches(".git"));
-    super::github::check_repo(&repo)?;
+    check_repo(&repo)?;
     let rest: Vec<&str> = parts.collect();
     let (git_ref, folder) = match rest.as_slice() {
         [] => (None, String::new()),

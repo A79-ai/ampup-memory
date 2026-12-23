@@ -74,7 +74,7 @@ own `get_advice` question and its account of a session are its words, not the pe
 does a recorder key's session. Only a caller with a `user:` entry of their own has anything kept, so
 `serve --local` and service keys keep nothing this way. `AMPUP_MEMORY_KEEP=off` turns it off. The record of a session that ended is
 read for facts once (within a week of it ending), for its author, told what memory already holds so that what every session says again adds nothing;
-its conversation so far is read only with `AMPUP_MEMORY_EXTRACT_SESSIONS=all`, and `off` reads neither.
+`AMPUP_MEMORY_EXTRACT_SESSIONS=off` reads none. Its conversation so far is never read for facts.
 
 **Filed in a map.** Each kept note is filed under a category and a topic, picked from the person's own map so far
 (a new one only when none fits), as `keep:<category>:<topic>` after their signature, so a person's notes read as

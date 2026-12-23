@@ -132,8 +132,9 @@ impl Api {
                  your workspace: see the self-hosting guide)"
             );
         }
-        let base = std::env::var("AMPUP_MEMORY_SLACK_API")
-            .unwrap_or_else(|_| "https://slack.com".into())
+        let base = crate::settings::SLACK_API
+            .given()
+            .unwrap_or_else(|| "https://slack.com".into())
             .trim_end_matches('/')
             .to_string();
         Ok(Api { base, token })

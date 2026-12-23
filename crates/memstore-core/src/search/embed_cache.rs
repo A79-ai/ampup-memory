@@ -95,10 +95,9 @@ pub fn default_to(location: impl Into<String>) {
 }
 
 static CACHE: LazyLock<Option<Cache>> = LazyLock::new(|| {
-    let location = match std::env::var("AMPUP_MEMORY_EMBED_CACHE") {
-        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
-        _ => DEFAULT.get()?.clone(),
-    };
+    let location = crate::settings::EMBED_CACHE
+        .given()
+        .or_else(|| DEFAULT.get().cloned())?;
     if location.eq_ignore_ascii_case("off") {
         return None;
     }

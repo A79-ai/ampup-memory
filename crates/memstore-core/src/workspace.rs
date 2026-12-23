@@ -561,9 +561,10 @@ impl Drop for CapReservation {
     }
 }
 
-/// Refuse a write that would take the deployment past `AMPUP_MEMORY_MAX_EPISODES`; else reserve its room.
+/// Refuse a write that would take the deployment past `AMPUP_MEMORY_MAX_EPISODES` (the most episodes it holds, across
+/// every org and team; a trial's is 1,000); else reserve its room.
 pub async fn reserve(store: &Store, episodes: usize) -> Result<Option<CapReservation>> {
-    let Some(cap) = deployment_cap()? else {
+    let Some(cap) = crate::settings::MAX_EPISODES.given() else {
         return Ok(None);
     };
     if episodes == 0 {
@@ -595,23 +596,6 @@ pub async fn reserve(store: &Store, episodes: usize) -> Result<Option<CapReserva
         episodes: episodes as u64,
         landed: false,
     }))
-}
-
-/// The most episodes this deployment holds, across every org and team (`AMPUP_MEMORY_MAX_EPISODES`; unset:
-/// no cap). A trial deployment is capped at 1,000.
-pub fn deployment_cap() -> Result<Option<u64>> {
-    match std::env::var("AMPUP_MEMORY_MAX_EPISODES") {
-        Err(_) => Ok(None),
-        Ok(v) => v
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|n| *n > 0)
-            .map(Some)
-            .ok_or_else(|| {
-                anyhow::anyhow!("AMPUP_MEMORY_MAX_EPISODES is a whole number above 0, not {v:?}")
-            }),
-    }
 }
 
 impl Store {

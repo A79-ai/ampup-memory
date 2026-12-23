@@ -80,6 +80,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::client::{Gone, SignedOut, Unreached, sent_error};
+use crate::settings;
 
 /// Longest session body sent, under the server's `/remember` limit: the whole conversation, all but the longest
 /// (one in a hundred ran past 600,000 characters over three days of one person's sessions); past it, its start
@@ -401,15 +402,17 @@ impl Client {
         let ctx = config.as_ref().map(|c| c.context());
         // An org the person named at sign-in sets aside the memory the environment names.
         let chosen = ctx.as_ref().is_some_and(crate::client::chosen_over_env);
-        let var = |k: &str| match chosen && crate::client::MEMORY_VARS.contains(&k) {
+        let var = |s: &settings::ClientSetting<String>| match chosen
+            && crate::client::MEMORY_VARS.contains(&s.name())
+        {
             true => None,
-            false => std::env::var(k).ok().filter(|v| !v.trim().is_empty()),
+            false => s.given(),
         };
         let ctx_get = |k: &str| ctx.as_ref().and_then(|c| c.get(k)).map(str::to_string);
         let ctx_server = ctx_get("server").map(|s| s.trim_end_matches('/').to_string());
         // Nothing named and nobody signed in: a local server answering on this machine, else the plugin's own
         // server (in personal mode, the local one); with none, no server, and every call says to sign in.
-        let named = var("AMPUP_MEMORY_URL").or_else(|| ctx_server.clone());
+        let named = var(&settings::URL).or_else(|| ctx_server.clone());
         let found = match named.is_none() && !personal {
             true => crate::local::found(),
             false => None,
@@ -423,10 +426,10 @@ impl Client {
         // `AMPUP_MEMORY_ORG` (and `AMPUP_MEMORY_TEAM`) name them with `AMPUP_MEMORY_URL`; the context's select only on the
         // context's own server. Named, a request goes straight to the org's own servers.
         let (org, team) = match (
-            var("AMPUP_MEMORY_ORG"),
+            var(&settings::ORG),
             ctx_server.as_deref() == Some(url.as_str()),
         ) {
-            (Some(org), _) => (Some(org), var("AMPUP_MEMORY_TEAM")),
+            (Some(org), _) => (Some(org), var(&settings::TEAM)),
             (None, true) => (ctx_get("org"), ctx_get("team")),
             (None, false) => (None, None),
         };
@@ -436,13 +439,13 @@ impl Client {
         // this machine sends in a memory of its own beside the org's, which nothing else here reads. So is a local
         // server found answering where nothing named one: what the environment names was meant for a team's server.
         // A server elsewhere keeps all three.
-        let own_server = var("AMPUP_MEMORY_URL").is_none_or(|u| crate::local::loopback(&u));
+        let own_server = var(&settings::URL).is_none_or(|u| crate::local::loopback(&u));
         let (org, team, scope) = match (personal && own_server) || found.is_some() {
             true => (None, None, None),
-            false => (org, team, var("AMPUP_MEMORY_SCOPE")),
+            false => (org, team, var(&settings::SCOPE)),
         };
-        let from = match var("AMPUP_MEMORY_URL") {
-            Some(_) => "AMPUP_MEMORY_URL".to_string(),
+        let from = match var(&settings::URL) {
+            Some(_) => settings::URL.name().to_string(),
             None if ctx_server.is_some() => format!(
                 "context {}{} in {}",
                 config
@@ -469,13 +472,13 @@ impl Client {
             None if url.is_empty() => "nothing (no AMPUP_MEMORY_URL, no sign-in)".into(),
             None => "the plugin's own server (no AMPUP_MEMORY_URL, no sign-in)".into(),
         };
-        let given = var("AMPUP_MEMORY_TOKEN");
-        if given.is_some() && var("AMPUP_MEMORY_URL").is_none() {
+        let given = var(&settings::TOKEN);
+        if given.is_some() && var(&settings::URL).is_none() {
             eprintln!(
                 "ampup-memory-client: AMPUP_MEMORY_TOKEN is ignored without AMPUP_MEMORY_URL; using the CLI's sign-in to {url}"
             );
         }
-        let auth = match given.filter(|_| var("AMPUP_MEMORY_URL").is_some()) {
+        let auth = match given.filter(|_| var(&settings::URL).is_some()) {
             Some(t) => Auth::Fixed(Some(t)),
             None => match crate::client::Credentials::load_for(&url, org.as_deref()) {
                 Ok(Some(c)) => Auth::SignedIn(Box::new(tokio::sync::Mutex::new(c))),
@@ -492,7 +495,9 @@ impl Client {
             org,
             team,
             scope,
-            hooks: var(crate::settings::HOOKS.name()),
+            hooks: std::env::var(settings::HOOKS.name())
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
             from,
             http: std::sync::OnceLock::new(),
             timeout,
@@ -904,10 +909,9 @@ impl Client {
     /// `AMPUP_MEMORY_URL` it was given with.
     fn pinned(item: &Value, timeout: Duration) -> Self {
         let field = |k: &str| item[k].as_str().map(str::to_string);
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let url = field("url").unwrap_or_default();
         let org = field("org");
-        let auth = match (var("AMPUP_MEMORY_URL"), var("AMPUP_MEMORY_TOKEN")) {
+        let auth = match (settings::URL.given(), settings::TOKEN.given()) {
             (Some(u), Some(t)) if u.trim_end_matches('/') == url => Auth::Fixed(Some(t)),
             _ => match crate::client::Credentials::load_for(&url, org.as_deref()) {
                 Ok(Some(c)) => Auth::SignedIn(Box::new(tokio::sync::Mutex::new(c))),
@@ -3115,9 +3119,9 @@ fn day_of(micros: i64) -> String {
 /// is (`/doctor`'s `console`, else `AMPUP_MEMORY_CONSOLE_URL` here) and an org is selected.
 async fn console_link(client: &Client, page: &str) -> Option<String> {
     let org = client.org.as_deref()?;
-    let base = match std::env::var("AMPUP_MEMORY_CONSOLE_URL") {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ => client.get("/doctor").await.ok()?["console"]
+    let base = match settings::CONSOLE_URL.readable() {
+        Some(v) => v,
+        None => client.get("/doctor").await.ok()?["console"]
             .as_str()?
             .to_string(),
     };
@@ -3406,8 +3410,7 @@ pub async fn doctor() -> Result<()> {
 /// The org the CLI's current sign-in is for, on its server, when it differs from what this process uses:
 /// a terminal whose environment names another server or org keeps using that one after a sign-in.
 fn pinned_elsewhere(client: &Client) -> Option<(String, String)> {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    var("AMPUP_MEMORY_URL")?;
+    settings::URL.given()?;
     let config = crate::client::Config::load().ok()?;
     let ctx = config.context();
     let server = ctx.get("server")?.trim_end_matches('/').to_string();

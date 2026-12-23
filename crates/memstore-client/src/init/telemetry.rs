@@ -7,7 +7,7 @@
 //! helper ([`managed_headers`]) makes each person's key once they have signed in.
 
 use super::*;
-use crate::settings::TELEMETRY_MANAGED;
+use crate::settings::{self, TELEMETRY_MANAGED};
 
 /// Kept beside the sign-in once a person turns the export down, so the next sign-in doesn't ask again.
 const DECLINED_FILE: &str = "telemetry-declined";
@@ -200,7 +200,7 @@ pub fn managed_settings(export: bool) -> Result<()> {
             "source": {"source": "github", "repo": "A79-ai/ampup-memory"}, "autoUpdate": true,
         }},
         "enabledPlugins": {"ampup-memory@ampup-memory": true},
-        "env": {"AMPUP_MEMORY_URL": p.server, "AMPUP_MEMORY_ORG": p.org},
+        "env": {settings::URL.name(): p.server, settings::ORG.name(): p.org},
     });
     if export {
         let env = doc["env"].as_object_mut().expect("an object above");

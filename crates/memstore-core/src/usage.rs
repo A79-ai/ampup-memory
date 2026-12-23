@@ -43,9 +43,7 @@ pub static METER: LazyLock<Meter> = LazyLock::new(Meter::default);
 /// Whether the deployment's model calls run on the customer's own model key (`AMPUP_MEMORY_BYOK=on`): their
 /// tokens are counted as `model_tokens_byok`, not `extraction_tokens`, and their asks as `asks_byok`.
 pub fn byok() -> bool {
-    static BYOK: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("AMPUP_MEMORY_BYOK").as_deref() == Ok("on"));
-    *BYOK
+    crate::settings::BYOK.get()
 }
 
 /// The org a count goes to: `org`, else [`SYSTEM`].

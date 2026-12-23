@@ -139,13 +139,9 @@ pub fn find(name: &str) -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
 }
 
-/// How many runs at once, across every role (`AMPUP_MEMORY_LLM_PARALLEL`, default 2).
+/// How many runs at once, across every role.
 pub fn parallel() -> usize {
-    std::env::var("AMPUP_MEMORY_LLM_PARALLEL")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(2)
+    crate::settings::LLM_PARALLEL.get()
 }
 
 static SLOTS: LazyLock<tokio::sync::Semaphore> =

@@ -8,7 +8,7 @@
 //! - **later**: restated afterwards with other figures: a newer current fact of the same entity says the same thing
 //!   in the same words with different numbers ("later on <date>: <its value>"). It says what replaced a value and
 //!   when, which neither the dates beside each value nor a `stale` mark do. A word match, not an understanding;
-//! - **stale** (only where [`KINDS_ENV`] names it): not stated again within the predicate's `freshness_days` ("as
+//! - **stale** (only where [`kinds`] names it): not stated again within the predicate's `freshness_days` ("as
 //!   of <date>, not confirmed since"); a status with `pending` values ages only while pending. Stated again means by
 //!   a source independent of the ones that stated it ([`Stated`]): the same source or an agent saying it again,
 //!   or an echo of it, confirms nothing;
@@ -30,17 +30,9 @@ use std::collections::{BTreeSet, HashMap};
 use serde_json::{Value, json};
 
 use crate::query::schema::{Schema, ValueType, parse_time};
-use crate::{Fact, FactId};
+use crate::{Fact, FactId, settings};
 
 const DAY_US: i64 = 86_400_000_000;
-
-/// The environment variable that turns marks on for every scope that doesn't set `freshness` itself.
-pub const ENV: &str = "AMPUP_MEMORY_FRESHNESS";
-
-/// Which kinds of mark reads give where marks are on (`AMPUP_MEMORY_FRESHNESS_MARKS=later,overdue,stale`): `later` and
-/// `overdue` unless it says. `stale` is asked for by name: on LongMemEval it
-/// marked most facts a reader sees, said nothing their dates don't, and cost answers.
-pub const KINDS_ENV: &str = "AMPUP_MEMORY_FRESHNESS_MARKS";
 
 /// How much of a newer value a `later` mark quotes.
 const LATER_CHARS: usize = 160;
@@ -188,16 +180,17 @@ impl Mark {
     }
 }
 
-/// The kinds of mark reads give ([`KINDS_ENV`]): `later` and `overdue`, unless the environment names others.
+/// The kinds of mark reads give where marks are on (`AMPUP_MEMORY_FRESHNESS_MARKS=later,overdue,stale`): `later` and
+/// `overdue` unless it says. `stale` is asked for by name: on LongMemEval it marked most facts a reader sees, said
+/// nothing their dates don't, and cost answers.
 fn kinds() -> BTreeSet<String> {
-    match std::env::var(KINDS_ENV) {
-        Ok(v) if !v.trim().is_empty() => v
-            .split(',')
-            .map(|k| k.trim().to_ascii_lowercase())
-            .filter(|k| !k.is_empty())
-            .collect(),
-        _ => ["later", "overdue"].into_iter().map(String::from).collect(),
-    }
+    settings::FRESHNESS_MARKS
+        .given()
+        .unwrap_or_else(|| "later,overdue".into())
+        .split(',')
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect()
 }
 
 /// `2026-04-15`, UTC.
@@ -228,20 +221,10 @@ pub fn minute(us: i64) -> String {
         .unwrap_or_else(|| us.to_string())
 }
 
-/// Whether the environment turns marks on (`AMPUP_MEMORY_FRESHNESS=1`, `true` or `on`) where no setting says.
-pub fn from_env() -> bool {
-    std::env::var(ENV).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
-}
-
-/// Whether reads in `scope` mark freshness: its team's `freshness` setting, else its org's, else [`ENV`]. Off
-/// unless one of them turns it on, until an A/B shows it helps. A directory that can't be read now answers as this
-/// server last read it, and off before it ever has: never [`ENV`] alone, which a scope's own setting may
-/// contradict, so an error can't turn the setting over for one read.
+/// Whether reads in `scope` mark freshness: its team's `freshness` setting, else its org's, else
+/// `AMPUP_MEMORY_FRESHNESS`. Off unless one of them turns it on, until an A/B shows it helps. A directory that can't be
+/// read now answers as this server last read it, and off before it ever has: never the variable alone, which a scope's
+/// own setting may contradict, so an error can't turn the setting over for one read.
 pub async fn on(store: &crate::Store, scope: &crate::Scope) -> bool {
     match store.directory().await {
         Ok(d) => d.dir.marks_freshness(scope),
@@ -372,7 +355,7 @@ pub trait Stated {
 }
 
 /// The marks on `facts` (current facts, each entity's plans and statuses among them) as of `at`, by fact id, of
-/// the kinds reads give ([`KINDS_ENV`]). A fact later and stale is later; stale and overdue, overdue. `stated` says
+/// the kinds reads give ([`kinds`]). A fact later and stale is later; stale and overdue, overdue. `stated` says
 /// what states a value again.
 pub fn marks(
     schemas: &[&Schema],

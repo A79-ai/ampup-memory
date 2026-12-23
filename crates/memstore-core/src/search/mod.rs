@@ -362,18 +362,6 @@ pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
         .clone();
     let v = cell
         .get_or_init(|| async {
-            // `AMPUP_MEMORY_EMBED_DELAY_MS`: a wait before each embedding of a query, so a measurement with the
-            // local embedder waits about as long as a remote one does (0.3-1 s), and what a search reads meanwhile
-            // overlaps it as it would. A query found in the cache waits none, as it calls no API.
-            static DELAY: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-                std::env::var("AMPUP_MEMORY_EMBED_DELAY_MS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0)
-            });
-            if *DELAY > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(*DELAY)).await;
-            }
             // As the model embeds a query (Qwen3's with its task line); the cache keeps it by the text as asked.
             let v = embed(vec![embed::provider().query_text(text).into_owned()])
                 .await

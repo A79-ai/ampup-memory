@@ -542,7 +542,7 @@ impl Limiter {
         let spec = given
             .or_else(|| crate::settings::RATE_LIMIT.given())
             .unwrap_or_default();
-        let default = Limit::parse(&spec).context("AMPUP_MEMORY_RATE_LIMIT")?;
+        let default = Limit::parse(&spec).context(crate::settings::RATE_LIMIT.name)?;
         let ingest = default.map(|d| d.times(10.0));
         if let Some(d) = default {
             eprintln!(

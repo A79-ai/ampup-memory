@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use memstore_client::settings;
 
 use crate::files::{ENGINE_LOCK, START_LOCK};
 
@@ -32,14 +33,14 @@ pub fn passed(name: &str) -> bool {
             | "TMPDIR"
             | "CODEX_HOME"
             | "CLAUDE_CONFIG_DIR"
-            | "AMPUP_MEMORY_EXTRACT_GOAL_BLIND"
-    ) || name.starts_with("LC_")
+    ) || name == settings::EXTRACT_GOAL_BLIND.name
+        || name.starts_with("LC_")
 }
 
 /// Set on every engine run from here: embeddings computed on this machine, no telemetry.
 pub const ENGINE_SETTINGS: &[(&str, &str)] = &[
-    ("AMPUP_MEMORY_EMBED", "local"),
-    ("AMPUP_MEMORY_TELEMETRY", "off"),
+    (settings::EMBED.name, "local"),
+    (settings::TELEMETRY.name, "off"),
 ];
 
 /// `cmd` with an empty environment but HOME, PATH, the locale and [`ENGINE_SETTINGS`]: no SENTRY_DSN, no

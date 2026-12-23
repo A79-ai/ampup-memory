@@ -165,7 +165,7 @@ entry, so a membership change touches one caller, never the episodes. See [secur
 
 | Work | Command | Timer |
 |---|---|---|
-| Extract facts | `ampup-memory extract` | `AMPUP_MEMORY_EXTRACT_SECS` (5 s) |
+| Extract facts | `ampup-memory extract` | every 5 s |
 | Compile skills and AIP graphs | `ampup-memory compile` | every 60 s |
 | Learn advice | `ampup-memory advice` | `AMPUP_MEMORY_ADVICE_SECS` (600 s) |
 | End idle sessions, judge ended ones | | `AMPUP_MEMORY_SESSION_SWEEP_SECS` (60 s) |

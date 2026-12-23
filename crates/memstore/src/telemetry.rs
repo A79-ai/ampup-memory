@@ -21,6 +21,7 @@
 //! what this server would send now.
 
 use crate::browse::StoreBrowse as _;
+use crate::settings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -75,9 +76,9 @@ impl DeploymentId {
 
     /// The id in `AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL` (what `memstore deployment enroll` wrote), else `unenrolled`.
     pub fn from_env() -> anyhow::Result<Self> {
-        match std::env::var("AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL") {
-            Ok(path) => Ok(crate::deployment::Credential::load(path.as_ref())?.deployment),
-            Err(_) => Ok(Self(Self::UNENROLLED.into())),
+        match settings::DEPLOYMENT_CREDENTIAL.given() {
+            Some(path) => Ok(crate::deployment::Credential::load(path.as_ref())?.deployment),
+            None => Ok(Self(Self::UNENROLLED.into())),
         }
     }
 }
@@ -1116,8 +1117,8 @@ impl NoteId {
     /// else one of this process's alone (a server that isn't enrolled sends nothing).
     pub fn salt() -> [u8; 32] {
         static OWN: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-        std::env::var("AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL")
-            .ok()
+        settings::DEPLOYMENT_CREDENTIAL
+            .given()
             .and_then(|p| crate::deployment::Credential::load(p.as_ref()).ok())
             .and_then(|c| c.salt("advice note ids").ok())
             .unwrap_or_else(|| {
@@ -1534,19 +1535,12 @@ pub const CLAIM_STALE: std::time::Duration = std::time::Duration::from_secs(60 *
 impl Outbox {
     /// Exporting: on when `AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL` is set, unless `AMPUP_MEMORY_TELEMETRY=off`.
     /// The mirror is `AMPUP_MEMORY_TELEMETRY_MIRROR`, else `telemetry.jsonl` beside the credential.
-    pub fn from_env() -> anyhow::Result<Option<Self>> {
-        let Ok(credential) = std::env::var("AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL") else {
-            return Ok(None);
-        };
-        match std::env::var("AMPUP_MEMORY_TELEMETRY").as_deref() {
-            Ok("off") => return Ok(None),
-            Ok("on") | Err(_) => {}
-            Ok(v) => anyhow::bail!("AMPUP_MEMORY_TELEMETRY is on or off, not {v}"),
-        }
-        let mirror = std::env::var("AMPUP_MEMORY_TELEMETRY_MIRROR")
-            .ok()
-            .map(Into::into);
-        Ok(Some(Self::at(credential.into(), mirror)))
+    pub fn from_env() -> Option<Self> {
+        let credential = settings::DEPLOYMENT_CREDENTIAL.given()?;
+        let mirror = settings::TELEMETRY_MIRROR.given().map(Into::into);
+        settings::TELEMETRY
+            .get()
+            .then(|| Self::at(credential.into(), mirror))
     }
 
     /// The outbox for `credential`. The mirror is `mirror`, else `telemetry.jsonl` beside the credential,

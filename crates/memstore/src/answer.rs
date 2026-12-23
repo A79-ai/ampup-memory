@@ -34,16 +34,9 @@ const PAST: usize = 8;
 const NOTES: usize = 24;
 
 /// How sure the decisions model must be of an option (its probability) for it to be the answer, beside a note of the
-/// person's that settles the question ([`NOTE_AT`]): `AMPUP_MEMORY_ANSWER_AT`, else this. Not set by replay: over
+/// person's that settles the question ([`NOTE_AT`]). Not set by replay: over
 /// one person's 269 answered questions, the choice alone was never right more than about 70% of the
 /// time at any threshold, so it answers only where a note of theirs settles the question too.
-pub fn answer_at() -> f64 {
-    std::env::var("AMPUP_MEMORY_ANSWER_AT")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .filter(|v: &f64| (0.0..=1.0).contains(v))
-        .unwrap_or(ANSWER_AT)
-}
 const ANSWER_AT: f64 = 0.85;
 
 /// How likely a note must be to say how the person wants exactly this kind of question decided ([`SETTLES`]) for the
@@ -712,7 +705,7 @@ pub async fn respond(
         ));
     }
     Ok((
-        decide(decider.as_ref(), &asked, &notes, answer_at()).await,
+        decide(decider.as_ref(), &asked, &notes, ANSWER_AT).await,
         team,
     ))
 }

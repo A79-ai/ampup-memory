@@ -670,7 +670,7 @@ pub async fn serve_with(
     );
     let limiter = ratelimit::Limiter::configured(options.rate_limit)?;
     crate::telemetry::DeploymentId::from_env()?;
-    if let Some(cap) = crate::workspace::deployment_cap()? {
+    if let Some(cap) = crate::settings::MAX_EPISODES.given() {
         eprintln!("memstore: capped at {cap} episodes (AMPUP_MEMORY_MAX_EPISODES)");
     }
     let metrics = Arc::new(metrics::Metrics::new());
@@ -790,7 +790,7 @@ pub async fn serve_with(
         inventory: Default::default(),
         per_org: Default::default(),
         limits: Default::default(),
-        byok: byok_from_env()?,
+        byok: crate::settings::BYOK.get(),
         ready: tokio::sync::watch::channel(false).0,
         writer: writer_lease(role),
         file_keys: Default::default(),
@@ -850,7 +850,7 @@ pub async fn serve_with(
     }));
     // Another cell's orgs can't be opened by the sender: such a cell measures what they hold itself, for its reports.
     if !cell::is_default() {
-        let (st, every) = (state.clone(), inventory_every()?);
+        let (st, every) = (state.clone(), inventory_every());
         tokio::spawn(crate::rounds::restarted("measure_cell", move || {
             reports::measure_cell(st.clone(), every)
         }));
@@ -880,7 +880,7 @@ pub async fn serve_with(
             crate::rounds::restarted("held", move || held::sweep_every(st.clone())),
         );
     }
-    if let Some(outbox) = crate::telemetry::Outbox::from_env()? {
+    if let Some(outbox) = crate::telemetry::Outbox::from_env() {
         // The last limits answered hold until the control plane answers again.
         if let Some(l) = outbox.saved_limits() {
             if l != crate::telemetry::Limits::default() {
@@ -888,15 +888,8 @@ pub async fn serve_with(
             }
             *state.limits.write().unwrap() = l;
         }
-        let every = match std::env::var("AMPUP_MEMORY_TELEMETRY_INTERVAL_SECS") {
-            Ok(v) => Duration::from_secs(
-                v.parse::<u64>()
-                    .context("AMPUP_MEMORY_TELEMETRY_INTERVAL_SECS")?
-                    .max(5),
-            ),
-            Err(_) => Duration::from_secs(60),
-        };
-        let inventory_every = inventory_every()?;
+        let every = Duration::from_secs(crate::settings::TELEMETRY_INTERVAL_SECS.get().max(5));
+        let inventory_every = inventory_every();
         let alerts_every = Duration::from_secs(crate::alerts::EVAL_SECS);
         eprintln!(
             "telemetry: state every {}s, inventory every {}s and alerts evaluated every {}s, to the control plane; a copy of each payload in {}",
@@ -909,7 +902,7 @@ pub async fn serve_with(
         // addresses).
         if let Ok(url) = std::env::var("AMPUP_MEMORY_PUBLIC_URL")
             && url.starts_with("https://")
-            && let Ok(credential) = std::env::var("AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL")
+            && let Some(credential) = crate::settings::DEPLOYMENT_CREDENTIAL.given()
         {
             tokio::spawn(crate::deployment::report_endpoint(credential.into(), url));
         }
@@ -1221,10 +1214,7 @@ pub async fn serve_with(
     }
     if let Some(ex) = extractor {
         let st = state.clone();
-        let every = std::env::var("AMPUP_MEMORY_EXTRACT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map_or(Duration::from_secs(5), Duration::from_secs);
+        let every = Duration::from_secs(5);
         eprintln!(
             "extracting facts with {}{} {}",
             ex.id(),
@@ -1249,9 +1239,9 @@ pub async fn serve_with(
                 }
             }
         );
-        let call_settle = crate::extract::calls::settle().as_secs() / 60;
+        let call_settle = crate::extract::calls::SETTLE.as_secs() / 60;
         eprintln!(
-            "recorded calls: read once settled {call_settle} min (AMPUP_MEMORY_CALL_SETTLE_MINUTES), once per meeting, \
+            "recorded calls: read once settled {call_settle} min, once per meeting, \
              without thinking{}",
             if ex.for_calls().is_some() {
                 ", in a round of their own through the API's batches (AMPUP_MEMORY_CALL_BATCH=off: with the rest)"
@@ -17230,17 +17220,8 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
 
 /// How often the inventory is counted (`AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS`, at least 60, default 3600), and
 /// another cell's orgs' storage measured ([`reports::measure_cell`]).
-fn inventory_every() -> Result<Duration> {
-    Ok(
-        match std::env::var("AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS") {
-            Ok(v) => Duration::from_secs(
-                v.parse::<u64>()
-                    .context("AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS")?
-                    .max(60),
-            ),
-            Err(_) => Duration::from_secs(3600),
-        },
-    )
+fn inventory_every() -> Duration {
+    Duration::from_secs(crate::settings::TELEMETRY_INVENTORY_SECS.get().max(60))
 }
 
 /// Send this server's state to its control plane: every `every`, and as soon as its conditions change;
@@ -17530,16 +17511,6 @@ async fn export_telemetry(
             }
         }
         tokio::time::sleep(tick).await;
-    }
-}
-
-/// `AMPUP_MEMORY_BYOK`: `on` when `ask_memory`'s model runs on the customer's own key (its asks cost less),
-/// `off` (the default) otherwise.
-fn byok_from_env() -> Result<bool> {
-    match std::env::var("AMPUP_MEMORY_BYOK").as_deref() {
-        Err(_) | Ok("off") | Ok("") => Ok(false),
-        Ok("on") => Ok(true),
-        Ok(v) => anyhow::bail!("AMPUP_MEMORY_BYOK is on or off, not {v}"),
     }
 }
 

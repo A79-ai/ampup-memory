@@ -110,7 +110,7 @@ characters, occurs in the text.
 - `"style": "statements"` writes each fact as one self-contained sentence under one subject, its predicate a kind
   (`decision`, `commitment`, `plan`, `fix`, …).
 - Each episode is read once per schema version. `ampup-memory backfill <scope>` reads the history with the schema as it
-  stands (`--dry-run` estimates tokens and dollars with `AMPUP_MEMORY_EXTRACT_PRICE`; `--max-episodes`, `--max-usd`).
+  stands (`--dry-run` estimates tokens, and dollars with `--price <in>,<out>` per million; `--max-episodes`, `--max-usd`).
 - `ampup-memory extract [scope] [--limit N] [--dry-run] [--branch b] [--local DIR]` runs once. `--dry-run` prints what
   it would add and end, one JSON line per episode: audit it before turning extraction on over real data.
 
@@ -179,8 +179,8 @@ Queries are JSON, the same over `POST /query`, MCP `query_memory` and `ampup-mem
 ```
 
 - With `AMPUP_MEMORY_CHUNKING=off` each episode is one passage: its whole text is scored by keyword once and
-  embedded as one vector. Otherwise (deprecated) bodies are cut into chunks of about 1,500 bytes
-  (`AMPUP_MEMORY_CHUNK_BYTES`, `AMPUP_MEMORY_CHUNK_OVERLAP` 150) at paragraph or sentence boundaries, and each episode
+  embedded as one vector. Otherwise (deprecated) bodies are cut into chunks of about 1,500 bytes,
+  150 of them shared with the next, at paragraph or sentence boundaries, and each episode
   ranks by its best chunk, so one long transcript can't fill the page. A page spreads over kinds of
   source (`"diverse": false` turns that off). Newer sources win near-ties (`"recency": false` turns that off).
 - `{"find": "passages", "id": [...]}` reads up to ten passages or episodes by id.

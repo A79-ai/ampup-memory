@@ -33,7 +33,8 @@ struct Root {
 }
 
 fn root() -> Result<Root> {
-    let r = std::env::var("AMPUP_MEMORY_DATASETS")
+    let r = crate::settings::DATASETS
+        .given()
         .context("set AMPUP_MEMORY_DATASETS to the datasets root, gs://bucket/prefix")?;
     let rest = r
         .strip_prefix("gs://")

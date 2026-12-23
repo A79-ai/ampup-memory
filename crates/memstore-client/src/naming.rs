@@ -264,7 +264,7 @@ pub unsafe fn startup() {
     unsafe { crate::settings::adopt_removed() };
     crate::settings::say_unreadable();
     // A state directory named outright is used as it is.
-    if std::env::var_os("AMPUP_MEMORY_CONFIG_DIR").is_some_and(|d| !d.is_empty()) {
+    if crate::settings::CONFIG_DIR.given().is_some() {
         return;
     }
     match migrate_state_dir(&home()) {

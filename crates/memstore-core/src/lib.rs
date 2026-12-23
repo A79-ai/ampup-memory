@@ -6463,8 +6463,8 @@ pub struct Store {
     no_side_table: Arc<Mutex<HashMap<String, Instant>>>,
     clock_offset_us: i64,
     index_base: String,
-    /// How passages are chunked, as (bytes, overlap): `AMPUP_MEMORY_CHUNK_BYTES` and `AMPUP_MEMORY_CHUNK_OVERLAP`
-    /// (default 1500 and 150). Another chunking is another passage index ([`search::passages`]).
+    /// How passages are chunked, as (bytes, overlap): [`search::passages::default_chunking`]. Another chunking is
+    /// another passage index ([`search::passages`]).
     chunking: (usize, usize),
     /// Shared by this store's clones: one group commit per store, whichever clone writes.
     group: Arc<Mutex<Group>>,

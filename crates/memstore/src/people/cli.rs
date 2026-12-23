@@ -615,7 +615,7 @@ pub enum TeamCmd {
         /// The server, e.g. http://127.0.0.1:8080
         url: String,
         /// An admin API key (or AMPUP_MEMORY_ADMIN_KEY)
-        #[arg(long, env = "AMPUP_MEMORY_ADMIN_KEY")]
+        #[arg(long, env = crate::settings::ADMIN_KEY.name)]
         key: String,
     },
 }
@@ -680,14 +680,14 @@ pub enum UsersCmd {
         args: Vec<String>,
         /// The server's admin API key (or AMPUP_MEMORY_ADMIN_KEY); else the sign-in kept for the server, which
         /// must be that key's (`auth login --api-key`)
-        #[arg(long, env = "AMPUP_MEMORY_ADMIN_KEY", hide_env_values = true)]
+        #[arg(long, env = crate::settings::ADMIN_KEY.name, hide_env_values = true)]
         key: Option<String>,
     },
     /// Let a disabled user back in
     Enable {
         #[arg(num_args = 1..=2, required = true, value_names = ["SERVER", "USER"])]
         args: Vec<String>,
-        #[arg(long, env = "AMPUP_MEMORY_ADMIN_KEY", hide_env_values = true)]
+        #[arg(long, env = crate::settings::ADMIN_KEY.name, hide_env_values = true)]
         key: Option<String>,
     },
     /// Forget a person: remove them from the org and its teams, and delete what they wrote there
@@ -718,7 +718,7 @@ pub enum AclCmd {
         /// One episode
         #[arg(long)]
         episode: Option<String>,
-        #[arg(long, env = "AMPUP_MEMORY_ADMIN_KEY", hide_env_values = true)]
+        #[arg(long, env = crate::settings::ADMIN_KEY.name, hide_env_values = true)]
         key: String,
     },
 }

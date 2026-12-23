@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::Result;
+use memstore_client::settings;
 
 use crate::engine::{self, State};
 use crate::{files, front, origins};
@@ -271,23 +272,23 @@ fn expected_var(name: &str) -> bool {
     engine::passed(name)
         || matches!(
             name,
-            "AMPUP_MEMORY_EMBED"
-            | "AMPUP_MEMORY_TELEMETRY"
             // The browser origins the person allowed (`origins`).
-            | origins::ENV
-            // The engine's own: its log, its I/O pool.
-            | "AMPUP_MEMORY_LOG_FILE"
+            origins::ENV
+            // The engine's own: its I/O pool.
             | "LANCE_IO_CORE_RESERVATION"
             // macOS adds it to every process.
             | "__CF_USER_TEXT_ENCODING"
         )
+        || name == settings::EMBED.name
+        || name == settings::TELEMETRY.name
+        || name == settings::LOG_FILE.name
 }
 
 /// Variables that make the engine send something somewhere.
 fn phones_home(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     n == "SENTRY_DSN"
-        || n == "AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL"
+        || n == settings::DEPLOYMENT_CREDENTIAL.name
         || n.ends_with("_API_KEY")
         || n.ends_with("_TOKEN")
         || n.ends_with("_SECRET")
@@ -795,8 +796,8 @@ fn check_env(c: &mut Checks, pid: u32) {
         .iter()
         .filter(|n| !expected_var(n) && !phones_home(n))
         .collect();
-    let telemetry_on = !names.iter().any(|n| n == "AMPUP_MEMORY_TELEMETRY");
-    let embed_unpinned = !names.iter().any(|n| n == "AMPUP_MEMORY_EMBED");
+    let telemetry_on = !names.iter().any(|n| *n == settings::TELEMETRY.name);
+    let embed_unpinned = !names.iter().any(|n| *n == settings::EMBED.name);
     let restart = "it was started some other way (a session's autostart, or by hand): stop it (`kill <pid>`) \
                    and run `ampup-memory personal init`, which starts it with a clean environment"
         .to_string();

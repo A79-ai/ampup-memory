@@ -3607,7 +3607,7 @@ impl Directory {
     /// else its org's, else the server's `AMPUP_MEMORY_FRESHNESS` (off unless set), which a scope the directory
     /// doesn't hold also gets.
     pub fn marks_freshness(&self, scope: &crate::Scope) -> bool {
-        self.setting(scope, |s| s.freshness, crate::freshness::from_env())
+        self.setting(scope, |s| s.freshness, crate::settings::FRESHNESS.get())
     }
 
     /// Whether `scope` keeps facts that disagree apart and its reads mark them (`Settings::conflicts`): its team's

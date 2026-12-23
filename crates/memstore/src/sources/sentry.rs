@@ -103,7 +103,7 @@ fn sentry_token() -> Result<Option<String>> {
     if let Some(t) = env("SENTRY_AUTH_TOKEN") {
         return Ok(Some(t));
     }
-    if let Some(f) = env("AMPUP_MEMORY_SENTRY_TOKEN_FILE") {
+    if let Some(f) = crate::settings::SENTRY_TOKEN_FILE.given() {
         let t = std::fs::read_to_string(&f)
             .with_context(|| format!("reading AMPUP_MEMORY_SENTRY_TOKEN_FILE ({f})"))?;
         return Ok(Some(t.trim().to_string()).filter(|t| !t.is_empty()));
@@ -113,7 +113,7 @@ fn sentry_token() -> Result<Option<String>> {
 
 fn sentry_url() -> String {
     env("SENTRY_URL")
-        .or_else(|| env("AMPUP_MEMORY_SENTRY_URL"))
+        .or_else(|| crate::settings::SENTRY_URL.given())
         .or_else(|| sentryclirc("defaults", "url"))
         .unwrap_or_else(|| "https://sentry.io".into())
         .trim_end_matches('/')

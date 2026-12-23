@@ -1187,8 +1187,8 @@ static EXPORT: LazyLock<Option<Export>> = LazyLock::new(|| {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())?;
     let headers = headers(&std::env::var("OTEL_EXPORTER_OTLP_TRACES_HEADERS").unwrap_or_default());
-    let orgs = std::env::var("AMPUP_MEMORY_TRACE_ORGS")
-        .ok()
+    let orgs = crate::settings::TRACE_ORGS
+        .given()
         .map(|v| {
             v.split(',')
                 .map(|o| o.trim().to_string())

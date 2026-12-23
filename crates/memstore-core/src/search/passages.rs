@@ -270,29 +270,16 @@ pub fn is_whole(chunking: (usize, usize)) -> bool {
 }
 
 /// The chunking a store starts with, as (bytes, overlap): [`WHOLE`] with `AMPUP_MEMORY_CHUNKING=off`, else
-/// `AMPUP_MEMORY_CHUNK_BYTES` and `AMPUP_MEMORY_CHUNK_OVERLAP`, else [`CHUNK_BYTES`] and [`OVERLAP_BYTES`].
+/// [`CHUNK_BYTES`] and [`OVERLAP_BYTES`].
 ///
 /// Chunking is deprecated: an episode indexed whole is found by every word in it, and a thread's question and its
 /// answer are one row. Until a deployment's whole-episode index is built (a rebuild beside the chunked one, see
 /// `docs/guide/configuration.md`), the chunked index stays the default, and is what it reads.
 pub fn default_chunking() -> (usize, usize) {
-    if !crate::settings::CHUNKING.get() {
-        return WHOLE;
+    match crate::settings::CHUNKING.get() {
+        true => (CHUNK_BYTES, OVERLAP_BYTES),
+        false => WHOLE,
     }
-    let var = |k: &str, d: usize| {
-        std::env::var(k)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&n: &usize| n > 0)
-            .unwrap_or(d)
-    };
-    let bytes = var("AMPUP_MEMORY_CHUNK_BYTES", CHUNK_BYTES).max(100);
-    let overlap = std::env::var("AMPUP_MEMORY_CHUNK_OVERLAP")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(OVERLAP_BYTES)
-        .min(bytes / 2);
-    (bytes, overlap)
 }
 
 /// Split text into chunks of about [`CHUNK_BYTES`], preferring paragraph, then sentence, then

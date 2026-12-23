@@ -187,19 +187,9 @@ fn question(kind: Kind) -> String {
     )
 }
 
-/// Whether judging is on (`AMPUP_MEMORY_EXTRACT_JUDGE` isn't off).
-fn judging() -> bool {
-    !std::env::var("AMPUP_MEMORY_EXTRACT_JUDGE").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "off" | "0" | "false" | "no"
-        )
-    })
-}
-
 /// The decisions model that judges, if there is one and judging isn't off.
 fn decider() -> Option<Decider> {
-    if !judging() {
+    if !crate::settings::EXTRACT_JUDGE.get() {
         return None;
     }
     match Decider::on_extraction_route() {
@@ -221,7 +211,7 @@ enum Judge {
 }
 
 fn judge(ex: &Extractor) -> Option<Judge> {
-    if !judging() {
+    if !crate::settings::EXTRACT_JUDGE.get() {
         return None;
     }
     match Decider::on_extraction_route() {

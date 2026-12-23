@@ -26,8 +26,6 @@ pub const SOURCE: &str = "reconcile:";
 /// The ACL of a conflict record: an entry no reader holds (no sign-in names an address under `.invalid`). Reads
 /// serve what it records only to readers of both its facts.
 pub const ACL: &str = "user:conflicts@memstore.invalid";
-/// The environment variable that turns conflicts on for every scope that doesn't set `conflicts` itself.
-pub const ENV: &str = "AMPUP_MEMORY_CONFLICTS";
 
 /// How much of the other value a mark quotes.
 const VALUE_CHARS: usize = 160;
@@ -66,25 +64,15 @@ impl Conflict {
     }
 }
 
-/// Whether the environment turns conflicts on (`AMPUP_MEMORY_CONFLICTS=1`, `true` or `on`) where no setting says.
-pub fn from_env() -> bool {
-    std::env::var(ENV).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
-}
-
 /// Whether `scope` records conflicts and its reads mark them: its team's `conflicts` setting, else its org's, else
-/// [`ENV`] or its schema's `extract.conflicts` (a memory with no directory to hold the setting, such as a personal
-/// one a local server keeps, turns it on there). Off unless one of them turns it on, as the directory requests are
-/// signed in by has it ([`Store::directory_behind`]). A directory that can't be read now answers as this server
-/// last read it, and off before it ever has: never [`ENV`] or the schema alone, which a scope's own setting may
-/// contradict, so an error can't turn the setting over for one run.
+/// `AMPUP_MEMORY_CONFLICTS` or its schema's `extract.conflicts` (a memory with no directory to hold the setting, such
+/// as a personal one a local server keeps, turns it on there). Off unless one of them turns it on, as the directory
+/// requests are signed in by has it ([`Store::directory_behind`]). A directory that can't be read now answers as this
+/// server last read it, and off before it ever has: never the variable or the schema alone, which a scope's own
+/// setting may contradict, so an error can't turn the setting over for one run.
 pub async fn on(store: &Store, scope: &crate::Scope) -> bool {
     let default = || async {
-        from_env()
+        crate::settings::CONFLICTS.get()
             || store
                 .write_schema(scope, crate::MAIN)
                 .await

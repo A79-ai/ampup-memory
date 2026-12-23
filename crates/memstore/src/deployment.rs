@@ -47,7 +47,7 @@ pub struct Credential {
 impl Credential {
     /// `AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL`, else `~/.ampup-memory/deployment.json`.
     pub fn default_path() -> PathBuf {
-        if let Ok(p) = std::env::var("AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL") {
+        if let Some(p) = crate::settings::DEPLOYMENT_CREDENTIAL.given() {
             return p.into();
         }
         crate::naming::current_state_dir().join("deployment.json")
