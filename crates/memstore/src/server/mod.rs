@@ -25448,7 +25448,7 @@ async fn forget(
     let asked = episode_id;
     // Whether it is a note (not a record AmpUp Memory keeps of a session): records of their sessions may quote it.
     let note = std::sync::Mutex::new(false);
-    let (parts, records, (copies, mixed), overlapping, ended, episode_id) = {
+    let (parts, records, (copies, mixed), overlapping, (ended, sessions), episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
         let session = store.pin(scope, MAIN).await?;
@@ -25527,6 +25527,15 @@ async fn forget(
         .await?
     {
         crate::phases::mark("forget: committed");
+        // The session whose record went stays listed, without what the record said.
+        let gone: Vec<String> = (ended.iter())
+            .zip(&forgot[also.len() - ended.len()..])
+            .filter(|(_, f)| **f)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if let Err(e) = crate::sessions::keep_without(store, scope, me, &sessions, &gone).await {
+            eprintln!("sessions {scope}: one whose record was forgotten is listed no more: {e:#}");
+        }
         let more = forgot[..parts.len()].iter().filter(|f| **f).count();
         // The calls the training log kept that read it go with it, not at the next sweep.
         if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", episode_id).await {
