@@ -6313,7 +6313,7 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
 
 /// What of a session had arrived before a delete by its source, and is written after it, is taken by it: the first time
 /// the source is deleted and when it is deleted again with nothing of it there. A commit that waits with it lands. What
-/// arrives after a delete is kept, though that delete was timed by a clock an hour ahead.
+/// arrives after a delete is kept, though the first was timed by a clock an hour ahead and the second by one behind it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_by_source_takes_a_part_on_its_way() {
     let dir = tempfile::tempdir().unwrap();
@@ -6322,8 +6322,9 @@ async fn a_delete_by_source_takes_a_part_on_its_way() {
     for scope in [&Scope::Org, &acme] {
         store.ensure_scope(scope).await.unwrap();
     }
-    // Another server, its clock an hour ahead of this one's.
-    let other = Store::new(store.catalog()).with_clock_offset(Duration::from_secs(3600), true);
+    // Two other servers: one whose clock is an hour ahead, which deletes first, and one whose clock isn't.
+    let ahead = Store::new(store.catalog()).with_clock_offset(Duration::from_secs(3600), true);
+    let behind = Store::new(store.catalog());
     let of = "mcp:remember_memory:amy@acme.com:memstore:transcript:claude-code:launch:";
     let (source, beside) = (format!("{of}s-way"), format!("{of}s-beside"));
     let part = |source: &str, said: &str| {
@@ -6338,7 +6339,7 @@ async fn a_delete_by_source_takes_a_part_on_its_way() {
         found.map(|(said, _)| said.clone()).collect()
     };
     let mut sent = vec![];
-    for round in ["first", "again"] {
+    for (round, other) in [("first", &ahead), ("again", &behind)] {
         let arrived = store.arrival(&acme, |s| s == source).await.unwrap();
         let target = AclTarget::Source(source.clone());
         other
