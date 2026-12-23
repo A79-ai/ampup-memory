@@ -94,10 +94,15 @@ pub(crate) async fn model(seen: Arc<Mutex<Vec<String>>>) -> String {
                         .skip(1)
                         .filter_map(|r| r.split_once(']').map(|(id, _)| id))
                         .collect();
-                    json!({"outcome": "succeeded", "reason": "done", "notes": {"work/do-it": {
-                        "applied": true, "helped": true, "why": "w",
-                        "items": {ids[0]: "helped", ids[1]: "harmed", "0badc0de": "helped"}}}})
-                    .to_string()
+                    let notes = match ids[..] {
+                        [a, b, ..] => {
+                            json!({"work/do-it": {"applied": true, "helped": true, "why": "w",
+                            "items": {a: "helped", b: "harmed", "0badc0de": "helped"}}})
+                        }
+                        // A session served no such note.
+                        _ => json!({}),
+                    };
+                    json!({"outcome": "succeeded", "reason": "done", "notes": notes}).to_string()
                 } else if prompt.starts_with("You keep an advice note") {
                     let ids = shown_ids(&prompt);
                     // Every run cited, so the lessons rest on both people's; one resting on a single run, or

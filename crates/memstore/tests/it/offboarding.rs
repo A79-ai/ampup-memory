@@ -5909,7 +5909,7 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     // The sweep judges the sessions that ended, and writes the record of the one that has none from what is left.
     assert!(row(&sessions[0]).await.episodes.is_empty());
     memstore::sessions::sweep(
-        &store,
+        &now(),
         &scope,
         Some(&judge),
         true,
