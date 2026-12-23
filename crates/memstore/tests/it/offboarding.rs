@@ -6984,6 +6984,61 @@ async fn a_body_written_back_goes_with_its_erased_record() {
     }
 }
 
+/// A commit held up between putting its bodies and landing puts them again once they are old, though they are there, and
+/// leaves them alone while they are fresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_puts_its_bodies_again_once_they_are_old() {
+    if !crate::own_process("offboarding::a_commit_puts_its_bodies_again_once_they_are_old") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let rows = dir.path().join("rows");
+    for (tag, fresh, put_again) in [("xqfresh", 3600, false), ("xqold", 0, true)] {
+        // SAFETY: this test runs in a process of its own (`own_process`), and no commit is under way here.
+        unsafe {
+            let set = format!(
+                "pause_after_rows={};bodies_fresh_secs={fresh}",
+                rows.display()
+            );
+            std::env::set_var("AMPUP_MEMORY_TEST", set);
+        }
+        let store = crate::local_store(dir.path()).await;
+        let acme = Scope::org("acme").unwrap();
+        for scope in [&Scope::Org, &acme] {
+            store.ensure_scope(scope).await.unwrap();
+        }
+        let record = Episode::new(&format!("note:{tag}"), tag.as_bytes(), &["*"]);
+        let table = store.write_target(&acme.namespace(), "episodes").await;
+        let table = table.unwrap();
+        let body = format!(
+            "{}/bodies/{}",
+            table.metadata().location(),
+            record.episode_id
+        );
+        let _ = std::fs::remove_file(rows.with_extension("reached"));
+        std::fs::write(&rows, "").unwrap();
+        let (writer, scope, sent) = (store.clone(), acme.clone(), record.clone());
+        let writes = tokio::spawn(async move { writer.commit(&scope, "test", &[sent], &[]).await });
+        let began = Instant::now();
+        while !rows.with_extension("reached").exists() {
+            assert!(
+                !writes.is_finished() && began.elapsed() < Duration::from_secs(10),
+                "{tag}: the commit never got to {}",
+                rows.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Stands for the body as it was put, so a second put shows.
+        let marked = table.file_io().new_output(&body).unwrap();
+        marked.write(Bytes::from("as it was")).await.unwrap();
+        std::fs::remove_file(&rows).unwrap();
+        writes.await.unwrap().unwrap();
+        let now = table.file_io().new_input(&body).unwrap();
+        let want = if put_again { tag } else { "as it was" };
+        assert_eq!(now.read().await.unwrap(), Bytes::from(want), "{tag}");
+    }
+}
+
 /// A server on each of `catalogs`, up, all sharing `store`'s index: their addresses.
 async fn servers(store: &Store, issuer: &str, catalogs: Vec<Arc<dyn Catalog>>) -> Vec<String> {
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
