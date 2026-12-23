@@ -1,9 +1,5 @@
 /* The Episodes page (EpisodesPage.tsx): Facts' and Advice's list, with a row per source record. */
 
-/* Episode, Source, About, When. */
-.lv-cols-episodes {
-  --lv-cols: minmax(0, 3.4fr) minmax(0, 1.5fr) minmax(0, 2fr) 96px;
-}
 /* The tabs by kind sit between the tiles and the list. */
 .ep-tabs {
   margin: 14px 0 0;
@@ -14,92 +10,6 @@
   gap: 18px;
   margin: 0;
   padding: 0 16px;
-}
-/* A row's title: the kind's mark, then what it is called over its first line. */
-.ep-title {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  min-width: 0;
-}
-.ep-kind {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 24px;
-  height: 24px;
-  margin-top: 1px;
-  border-radius: 6px;
-  color: var(--kc, var(--k-doc));
-  background: color-mix(in srgb, var(--kc, var(--k-doc)) 13%, transparent);
-}
-.ep-k-chat {
-  --kc: var(--k-chat);
-}
-.ep-k-call {
-  --kc: var(--k-call);
-}
-.ep-k-crm {
-  --kc: var(--k-crm);
-}
-.ep-k-code {
-  --kc: var(--k-code);
-}
-.ep-k-notes {
-  --kc: var(--k-notes);
-}
-.ep-k-doc {
-  --kc: var(--k-doc);
-}
-.ep-name,
-.ep-line {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ep-line {
-  margin-top: 2px;
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 400;
-}
-.ep-list .lv-item {
-  padding-top: 10px;
-  padding-bottom: 10px;
-}
-/* Who a record is about: each a small label with its type before its name. */
-.ep-about {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.ep-chip {
-  flex: 0 1 auto;
-  min-width: 0;
-  padding: 1px 8px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--ink);
-  font-size: 12px;
-}
-.ep-chip-type {
-  margin-right: 5px;
-  color: var(--muted);
-}
-.ep-more {
-  flex: none;
-  color: var(--muted);
-  font-size: 12px;
-}
-@container lv-list (min-width: 820px) {
-  .lv-list .lv-item-meta > .lv-c.ep-about {
-    display: flex;
-  }
 }
 
 /* A memory no source has reached yet. */

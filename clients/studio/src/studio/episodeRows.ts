@@ -304,17 +304,17 @@ export type Got = { key: string; list?: EpisodeList; rows: EpisodeRow[]; more?: 
 
 /**
  * The records `req` asks for, a page at a time, read again when `key` changes: null until they are read. `held` is
- * the answer where it is known already; nothing is read while `on` is false.
+ * the answer where it is known already.
  */
 export function useEpisodeList(
   key: string,
   req: { [field: string]: unknown },
   sel: Selection,
-  { on = true, held, onRead }: { on?: boolean; held?: EpisodeList; onRead: (list: EpisodeList) => void },
+  { held, onRead }: { held?: EpisodeList; onRead: (list: EpisodeList) => void },
 ): { cur: Got | null; showMore: () => void } {
   const [got, setGot] = useState<Got | null>(null);
   useEffect(() => {
-    if (!on || got?.key === key) return;
+    if (got?.key === key) return;
     if (held) {
       setGot({ key, list: held, rows: held.episodes });
       return;
@@ -331,7 +331,7 @@ export function useEpisodeList(
     return () => {
       live = false;
     };
-  }, [key, on]);
+  }, [key]);
   const cur = got?.key === key ? got : null;
   const showMore = () => {
     if (!cur?.list?.cursor || cur.more) return;

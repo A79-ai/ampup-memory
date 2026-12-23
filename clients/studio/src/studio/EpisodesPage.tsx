@@ -6,13 +6,12 @@ import "./episodes-table.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../transport";
 import { browse, searchAll } from "../memory/api";
-import { day, displayName, plain, when } from "../memory/format";
+import { day, displayName, plain, sourceKind, sourceTitle, when } from "../memory/format";
 import { initials, Inspector } from "../memory/inspector";
-import { groupOf } from "../memory/sourceLinks";
+import { groupOf, refOf } from "../memory/sourceLinks";
 import type { EpisodeList, EpisodeRow, Focus, Listing, OrgType, Selection } from "../memory/types";
 import { Icon } from "../memory/ui";
 import type { Answer, Item } from "../memory/universal";
-import { groupName, useEpisodesBeside } from "./EpisodesBeside";
 import {
   appOf,
   fold,
@@ -36,12 +35,16 @@ import {
   type Who,
 } from "./episodeRows";
 import {
+  FilterSection,
   ListBar,
   ListHead,
   ListSplit,
+  Pick,
   SearchBox,
+  Seg,
   SidePanel,
   SidePanelBar,
+  SortFilter,
   useSidePanel,
   type HeadCol,
 } from "./listKit";
@@ -95,6 +98,24 @@ const rangeSaid = (f: Filters) =>
       : f.until
         ? `Up to ${niceDay(f.until)}`
         : "";
+/** How far back the list goes: a number of days, or all of it. */
+const WINDOWS: [string, string][] = [
+  ["", "Any time"],
+  ["7", "7 days"],
+  ["30", "30 days"],
+  ["90", "90 days"],
+];
+
+/** The entities the About filter offers, at most: those the rows read so far are about, most common first. */
+const ABOUT = 30;
+/** A group of sources (a channel, a repository) as the filter and the tile name it. */
+function groupName(group: string): string {
+  // A whole app, as the table's Source picks one.
+  if (/^[^:]+:$/.test(group)) return sourceKind(group).label;
+  const said = refOf(`${group}:`).ref.replace(/^slack · /, "").replace(/[:/#]+$/, "");
+  const kind = sourceKind(group).label;
+  return said && said.length <= 48 && !said.includes("://") ? `${kind} · ${said}` : sourceTitle(group);
+}
 /** What a source to filter by is called: an app, a channel, or the repository or place the Filter offers. */
 function placeName(from: string, channels: Known["channels"]): string {
   const app = appOf(from, channels);
@@ -110,7 +131,7 @@ const within = (at: number, w: ReturnType<typeof windowOf>) => !w || (at >= (w.g
 /** 1,418 as "1.4k", so the tabs stay in a line. */
 const few = (n: number) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`);
 
-type Found = { key: string; items?: EpisodeRow[]; said?: Item[]; error?: unknown };
+type Found = { key: string; items?: EpisodeRow[]; error?: unknown };
 /** What is worth a look: a click shows its episodes, those already read (`rows`) or all of a kind. */
 type Tile = Omit<Worth, "go" | "on"> & {
   token: string;
@@ -157,8 +178,6 @@ export function EpisodesPage({
   const [pop, setPop] = useState<PopAt | null>(null);
   const [n, setN] = useState(0);
   const panel = useSidePanel(episode);
-  const [near, setNear] = useState(false);
-  const [want, setWant] = useState<string | null>(null);
   const narrow = (change: Partial<Filters>) => setF((was) => ({ ...was, ...change }));
   const pickTab = (id: string) => {
     setTab(id);
@@ -280,7 +299,7 @@ export function EpisodesPage({
           ? await browse<EpisodeList>({ op: "episodes", ids, limit: 200 }, sel).catch(() => null)
           : null;
         const rows = new Map((listed?.episodes ?? []).map((e) => [e.episode_id, e]));
-        if (live) setFound({ key: searchKey, said: items, items: items.map((i) => rows.get(i.episode_id!) ?? asRow(i)) });
+        if (live) setFound({ key: searchKey, items: items.map((i) => rows.get(i.episode_id!) ?? asRow(i)) });
       },
       (error) => live && setFound({ key: searchKey, error }),
     );
@@ -335,7 +354,10 @@ export function EpisodesPage({
   }, [q, matched, tab, rows, known, sorted]);
   const shown = things.flatMap((t) => (t.bumps && grown ? [t, ...t.bumps] : [t]));
 
-  const open = (t: Thing) => setWant(t.ids[0]!);
+  const open = (t: Thing) => {
+    panel.show();
+    onPick(t.ids[0]!);
+  };
 
   /* ---------- What the headings, the cells and the Filter offer ---------- */
 
@@ -534,43 +556,53 @@ export function EpisodesPage({
     </div>
   );
 
-  // The list beside an open record, read as soon as the pointer is over the table so that opening one waits for nothing.
-  const beside = useEpisodesBeside({
-    sel,
-    on: near || !!want || panel.beside,
-    episode: want ?? episode,
-    search: {
-      query,
-      setQuery,
-      q,
-      hits: hits && { items: hits.said, error: hits.error },
-      retry: () => {
-        setFound(null);
-        setAsked((x) => x + 1);
-      },
-    },
-    tab,
-    setTab: pickTab,
-    place: f.from,
-    setPlace: (from) => narrow({ from }),
-    days: rangeSaid(f) ? null : f.days,
-    setDays: (days) => narrow({ days, since: "", until: "" }),
-    about: f.about,
-    aboutName: f.aboutName,
-    setAbout: (about) => narrow({ about, aboutName: about && displayName(about) }),
-    occurred,
-    narrow: { ...(f.priority ? { ticket: { priority: f.priority } } : {}), ...(lit?.kind ? { kind: lit.kind } : {}) },
-    only: lit?.rows && rows,
-    narrowed,
-    onClear: clear,
-    table: { list, rows, kinds },
-    show: panel.show,
-    onPick,
-    onFocus,
-  });
+  // The Filter: when, where and about whom, as main's; of what the rows read so far are about, most common first.
+  const abouts = useMemo(() => {
+    const count = new Map<string, number>();
+    for (const r of rows) for (const a of r.about) count.set(a, (count.get(a) ?? 0) + 1);
+    const top = [...count.entries()].sort((a, b) => b[1] - a[1]).slice(0, ABOUT).map(([a]) => a);
+    return f.about && !top.includes(f.about) ? [f.about, ...top] : top;
+  }, [rows, f.about]);
+  const groups = list?.groups ?? [];
+  const places = f.from && !groups.some((g) => g.source === f.from) ? [{ source: f.from, count: list?.count ?? 0 }, ...groups] : groups;
+  const filter = (
+    <SortFilter narrowed={narrowed} onClear={clear}>
+      <FilterSection title="When it happened">
+        <Seg<string | null>
+          label="When it happened"
+          items={WINDOWS}
+          on={range ? null : f.days}
+          set={(d) => narrow({ days: d ?? "", since: "", until: "" })}
+        />
+      </FilterSection>
+      {places.length > 1 || f.from ? (
+        <FilterSection title="Channel, repository or place">
+          <Pick
+            label="Channel, repository or place"
+            items={[
+              ["", "Everywhere"],
+              ...places.map((g): [string, string] => [g.source, `${groupName(g.source)} (${g.count.toLocaleString()})`]),
+            ]}
+            on={f.from}
+            set={(from) => narrow({ from })}
+          />
+        </FilterSection>
+      ) : null}
+      {abouts.length ? (
+        <FilterSection title="About">
+          <Pick
+            label="About"
+            items={[["", "Anyone or anything"], ...abouts.map((a): [string, string] => [a, a === f.about ? f.aboutName : displayName(a)])]}
+            on={f.about}
+            set={(about) => narrow({ about, aboutName: about && displayName(about) })}
+          />
+        </FilterSection>
+      ) : null}
+    </SortFilter>
+  );
 
   const bar = (
-    <ListBar>
+    <ListBar title="Episodes">
       <SearchBox
         value={query}
         onChange={setQuery}
@@ -586,24 +618,12 @@ export function EpisodesPage({
           </button>
         ))}
       </SearchBox>
-      {beside.filter}
+      {filter}
     </ListBar>
   );
 
-  // A row clicked opens once the list it opens into is read, so it stays where it was; not later than this, though.
-  useEffect(() => {
-    if (!want) return;
-    const go = () => {
-      setWant(null);
-      panel.show();
-      onPick(want);
-    };
-    const t = setTimeout(go, beside.ready ? 0 : 400);
-    return () => clearTimeout(t);
-  }, [want, beside.ready]);
-
   return (
-    // The table's look is the table's alone: beside an open record the page is as it was.
+    // The page's own look is the table's: beside an open record its rows are the lists' cards.
     <div className={`studio ap lr ad${panel.beside ? "" : " ep-page"}`}>
       <header className="lv-top ep-top">
         <div>
@@ -644,7 +664,7 @@ export function EpisodesPage({
       ) : (
         <ListSplit
           state={panel}
-          bar={panel.beside ? beside.bar : null}
+          bar={panel.beside ? bar : null}
           above={
             panel.beside ? null : (
               <>
@@ -667,12 +687,8 @@ export function EpisodesPage({
           list={{
             label: "Episodes",
             ref: column,
-            onPointerEnter: () => setNear(true),
-            onPointerLeave: () => setNear(false),
-            onFocus: () => setNear(true),
-            ...(panel.beside
-              ? { className: "lv-cols-episodes ep-list" }
-              : { className: "ep-table", style: { "--lv-cols": widths } as React.CSSProperties }),
+            className: "ep-table",
+            style: { "--lv-cols": widths } as React.CSSProperties,
           }}
           panel={
             episode ? (
@@ -696,13 +712,7 @@ export function EpisodesPage({
             ) : null
           }
         >
-          {panel.beside ? (
-            <>
-              {beside.tabs}
-              {beside.list}
-            </>
-          ) : (
-            <>
+          {panel.beside && kindTabs}
           <ListHead cols={heads} sort={{ by: sorted?.by ?? "", desc: sorted?.desc ?? true, sortBy: () => undefined }} />
           {failed ? (
             <p className="ep-note ap-error" role="alert">
@@ -796,8 +806,6 @@ export function EpisodesPage({
                 {!q ? "Clear the filters" : narrowed ? "Clear everything" : "Clear the search"}
               </button>
             </div>
-          )}
-            </>
           )}
         </ListSplit>
       )}
