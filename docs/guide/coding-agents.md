@@ -206,8 +206,24 @@ elsewhere, in the settings or your shell, and prints how to send to both through
 administrator's managed settings decide telemetry, it says what they must set. Codex's own OpenTelemetry isn't set
 up: the server doesn't merge it with the hooks' record of a session yet.
 
+**For everyone in a company.** Claude Code's managed settings do it: an Owner of a Claude Team or Enterprise plan pastes them
+at claude.ai (**Organization settings > Claude Code > Managed settings**; per group on Enterprise), or MDM puts them in
+`managed-settings.json` on each machine. Signed in to the org, print them with:
+
+```bash
+ampup-memory-client managed-settings                  # --no-telemetry: the plugin and the org alone
+```
+
+They install the plugin, name the server and org, and turn the export on. Claude Code installs the plugin in the background of
+the first session that has the settings, so each person restarts it once, then runs `/ampup-memory:login` once:
+their first session after it makes their own ingest key, so what they send is read by them and the org's admins, as when
+they turn it on themselves, and no key is in the settings. Until they sign in, nothing is sent. `/ampup-memory:login` doesn't
+ask them about telemetry then; it says that the organization sends it and what it carries. A person can't turn it off, and
+their own OpenTelemetry endpoint and headers are set aside: an org that sends Claude Code's telemetry to another backend
+too points the endpoints at a collector that sends to both. Take the settings out to turn it off for everyone.
+
 By hand: make an ingest key for the org (`ampup-memory apikey create --name claude_code --role ingest --org <org>`), then
-set these in the environment Claude Code starts in (an org sets them for everyone in managed settings' `env`):
+set these in the environment Claude Code starts in:
 
 ```json
 {

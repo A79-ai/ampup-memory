@@ -209,6 +209,7 @@ SETTINGS_LEFT = {
     "crates/memstore-client/src/hook_install.rs": "ORG SCOPE TEAM TOKEN URL",
     "crates/memstore-client/src/index.rs": "CAPTURE CONSOLE_URL INDEX_DUMP INDEX_DUMP_ONLY",
     "crates/memstore-client/src/init.rs": "MANAGED_SETTINGS OTEL_INIT",
+    "crates/memstore-client/src/init/telemetry.rs": "ORG TELEMETRY_MANAGED URL",
     "crates/memstore-client/src/local.rs":
         "AUTOSTART CLIENT_UPDATE CONFIG_DIR CONTEXT DEFAULT_SERVER EMBED INSTALL INSTALL_DIR LLM LLM_COMMAND "
         "LLM_KEY LLM_MODEL LLM_URL LOCAL_PORT LOG_FILE ORG PERSONAL REPO SCOPE TEAM TELEMETRY TOKEN URL VERSION",

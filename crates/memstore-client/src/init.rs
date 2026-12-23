@@ -516,6 +516,12 @@ fn otel_remove(settings: &Path, server: Option<&str>, dry: bool) -> Result<Optio
 /// already goes elsewhere (in the settings or this shell's environment). Said with what to do instead.
 fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
     let server = server.trim_end_matches('/');
+    if telemetry::managed() {
+        return Ok(Some(
+            "  your organization's administrator already sends it to AmpUp Memory for everyone."
+                .into(),
+        ));
+    }
     if let Some(path) = managed_settings()
         && let Ok(doc) = hook_install::read_json(&path)
     {

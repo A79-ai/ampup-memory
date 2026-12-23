@@ -1,7 +1,7 @@
 {
   "name": "ampup-memory",
   "displayName": "AmpUp Memory",
-  "version": "0.6.18",
+  "version": "0.6.19",
   "description": "AmpUp Memory, team memory for Cursor: what the org's memory knows recalled at a session's start, each session recorded as a run to learn from, and skills to search the memory, follow its advice, see where things stand and remember what lasts.",
   "author": { "name": "AmpUp" },
   "homepage": "https://github.com/A79-ai/ampup-memory/tree/main/clients/plugins/ampup-memory",
