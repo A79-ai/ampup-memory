@@ -19,8 +19,9 @@ const mem = await AmpUpMemory.fromProfile(); // the CLI's current context; or Am
 
 const ep = await mem.remember("note:acme", "The Acme renewal is owned by Priya.");
 console.log(await mem.episode(ep.episode_id));
-console.log(await mem.search("who owns the Acme renewal", 5)); // facts: extracted by the server's model
-console.log((await mem.search("Acme renewal", 10, { passages: true })).passages); // the source text itself, with or without a model
+const found = await mem.search("who owns the Acme renewal", 5);
+console.log(found.named, found.passages); // what the query names, and the source text that matches
+console.log(found.hits); // facts reached from them: extracted by the server's model, so none without one
 console.log((await mem.query({ find: "passages", text: "Acme renewal" })).results);
 await mem.ingest([{ source: "email:1", body: "...", occurred_at: micros(new Date()), acl: ["group:sales"] }]);
 ```
@@ -182,7 +183,7 @@ those.
 | `ingest(episodes)` | `POST /ingest` | every episode id; sent in batches of 500; needs an ingest or admin key |
 | `remember(source, body, {acl, document})` | `POST /remember` | `{episode_id, scope, readers}`, or `{queued, message}` |
 | `forget(episodeId)` | `POST /forget` | the forgotten id |
-| `search(query, k = 10, {passages})` | `POST /search` | a list of fact hits; with `{passages: true}`, `{hits, passages, cursor}`: the source text that matches too |
+| `search(query, k = 10)` | `POST /search` | `{named, passages, hits, cursor, ...}`: what the query names and the source text that matches, then facts reached from them |
 | `query(q)` | `POST /query` | a query-language result (`find`: entities, facts, count, changes, passages, schema, metrics) |
 | `episode(episodeId)` | `POST /episode` | the episode's text, or `null` |
 | `session({task, harness})` | `POST /sessions` | a `Session`: `id`, `task`, `opening` (the advice served at its start) |

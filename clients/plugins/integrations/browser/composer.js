@@ -123,9 +123,11 @@
     return (el.tagName === "TEXTAREA" ? el.value : el.innerText || "").trim();
   }
 
+  // Source text first, then the facts linked to it, as the search ranks them.
+  const linesOf = (found) => [...found.passages, ...found.facts];
+
   function block(found) {
-    const lines = found.facts.length ? found.facts : found.passages;
-    const quoted = lines.slice(0, MAX_LINES).map((l) => {
+    const quoted = linesOf(found).slice(0, MAX_LINES).map((l) => {
       const text = String(l.text).replace(/\s+/g, " ").trim();
       return `> ${text}${l.date ? ` (${l.date})` : ""}`;
     });
@@ -205,7 +207,7 @@
       }
       const now = find();
       if (!now) return place();
-      const n = Math.min(MAX_LINES, (found.facts.length ? found.facts : found.passages).length);
+      const n = Math.min(MAX_LINES, linesOf(found).length);
       if (insert(now.composer, block(found))) {
         say(`Added ${n} from your memory. Read it over before you send.`);
       } else {

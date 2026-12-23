@@ -4529,6 +4529,7 @@ async fn index_scope(store: &Store, scope: &Scope) -> Result<()> {
         "indexed {passages} passages ({embedded} embedded, {reused} from the embedding cache, the rest kept their vectors) from {files} new episodes files in {:.1}s",
         t.elapsed().as_secs_f64()
     );
+    memstore::turns::sync_now(store, scope).await?;
     Ok(())
 }
 

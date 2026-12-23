@@ -62,6 +62,7 @@ mod routing;
 mod signin;
 pub mod studio;
 mod tenants;
+mod turns;
 mod universal;
 mod unsubscribe;
 mod upload;
@@ -229,8 +230,9 @@ struct State {
     warm_error: std::sync::Mutex<Option<String>>,
     /// This server has its own team csv (`AMPUP_MEMORY_TEAM_CSV`).
     team_file: bool,
-    /// What each open agent session is doing right now, from its heartbeats (`crate::live`): this server's alone.
-    live: crate::live::Table,
+    /// What each open agent session is doing right now, from its heartbeats and task lines (`crate::live`): this
+    /// server's alone. Shared with the task that writes a session's task line after its first request is answered.
+    live: Arc<crate::live::Table>,
 }
 
 impl State {
@@ -705,6 +707,10 @@ pub async fn serve_with(
     );
     metrics.register(Box::new(routing::SLOW_ROUTES.clone()));
     metrics.register(Box::new(crate::advice_timing::SECONDS.clone()));
+    metrics.register(Box::new(crate::stage_timing::SEARCH_STAGE_SECONDS.clone()));
+    metrics.register(Box::new(crate::stage_timing::SEARCH_ROWS_READ.clone()));
+    metrics.register(Box::new(crate::stage_timing::WRITE_STAGE_SECONDS.clone()));
+    metrics.register(Box::new(crate::stage_timing::SEARCHABLE_SECONDS.clone()));
     metrics.register(Box::new(crate::extract::train_log::queue::WRITES.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
@@ -810,7 +816,7 @@ pub async fn serve_with(
         closing: Default::default(),
         warm_error: Default::default(),
         team_file,
-        live: crate::live::Table::new(options.loopback_only),
+        live: Arc::new(crate::live::Table::new(options.loopback_only)),
     });
     if state.directory_only {
         crate::extract::readers_through_directory();
@@ -5040,6 +5046,7 @@ async fn retract(
             _ => {}
         }
     }
+    crate::sessions::commit_named(&store, scope, &target).await?;
     let ids = match hold {
         true => store.retract_episodes(scope, actor, &target).await?,
         false => store.retract_released(scope, actor, &name).await?,
@@ -7867,7 +7874,9 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                     let indexed = turn.store(&store);
                     let result = async {
                         search::update(&indexed, &scope).await?;
-                        crate::search::passages::update(&indexed, &scope).await
+                        crate::search::passages::update(&indexed, &scope).await?;
+                        // Last: what the memory's own searches read never waits on people's sessions.
+                        crate::turns::sync(&indexed, &scope, false).await
                     }
                     .await;
                     turn.finish(&indexed).await;
@@ -7877,8 +7886,10 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                 match r {
                     // Up to date with what it holds: nothing to index until something is committed there.
                     // (Unless a first build of the deduplicated passage layout stopped at its budget: more to do.)
-                    Ok(_)
-                        if st.role == Role::Worker
+                    // (Nor while people's turns are still being built.)
+                    Ok(turns)
+                        if turns
+                            && st.role == Role::Worker
                             && !crate::search::passages::v2::unfinished(&scope) =>
                     {
                         WALK.lock().await.settled(&scope)
@@ -7910,6 +7921,8 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                 }
             }
             drop(turn);
+            round.step("index round: hot vectors past their time");
+            search::hot::sweep(&store).await;
         });
         return true;
     }
@@ -8352,6 +8365,13 @@ async fn handle(
             path.as_str(),
             "/sessions" | "/sessions/end" | "/sessions/prs" | "/sessions/live"
         );
+    let turns_route = !internal && (path == "/turns/search" || path == "/turns/read");
+    if turns_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {query?, session_id?, app?, role?, since?, until?, limit?} to /turns/search, {session_id, app?, from_seq?, limit?} to /turns/read"}),
+        ));
+    }
     if sessions_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -8480,6 +8500,7 @@ async fn handle(
         && !runs_route
         && !traces_route
         && !transcripts_route
+        && !turns_route
         && !seed_route
         && !sessions_route
         && !digest_route
@@ -9371,7 +9392,10 @@ async fn handle(
         //   platform's operator, or a super admin, signed in as themselves, who read all of the org's memory.
         // - `about`: the caller's own About you (`/about`): a person signed in as themselves, in the org;
         // - `context`: the org's and its teams' context (`/browse` `context`): whoever reads the org.
-        // A server before these says neither, so a host hides those pages there.
+        // - `open_traces`: every member's traces, unnamed (`/browse` `open_traces`): the org's members, while it opens them.
+        // - `live_feed`: the live feed (`/browse` `live`): whoever reads the org while its feed is on (on `serve --local`,
+        //   its own caller alone).
+        // A server before these says none of them, so a host hides those pages there.
         // `/admin` itself is refused to every key (a directory key manages its org's members only), to a provisioner
         // and on a server that identifies no one.
         let org = scope.as_ref().ok().and_then(|s| s.org_name());
@@ -9392,6 +9416,8 @@ async fn handle(
                         "advice_everyone": reads_all && reads,
                         "about": themselves(&state, &via) && member,
                         "context": reads && member,
+                        "open_traces": signed_in_themselves(&via) && member && d.opens_traces(o),
+                        "live_feed": reads && member && state.live.holds(&via) && state.live.on(d, o),
                     });
                     (o.clone(), can)
                 })
@@ -10397,10 +10423,19 @@ async fn handle(
         if forget_route {
             let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let store = state.store.read().unwrap().clone();
-            let eid = args["episode_id"].as_str().unwrap_or_default();
+            // A whole trace of theirs, by the id `/browse {op: "open_traces"}` lists it under, or one episode.
+            let trace = args["trace"].as_str().filter(|t| !t.trim().is_empty());
+            let eid = trace.unwrap_or(args["episode_id"].as_str().unwrap_or_default());
             return Ok(match writes {
-                Writes::Scope => match forget(&state, &store, &scope, &who, eid).await {
-                    Ok(_) => reply(StatusCode::OK, json!({"forgotten": eid})),
+                Writes::Scope => match async {
+                    match trace {
+                        Some(t) => Box::pin(forget_trace(&state, &store, &scope, &who, t)).await,
+                        None => forget(&state, &store, &scope, &who, eid).await.map(drop),
+                    }
+                }
+                .await
+                {
+                    Ok(()) => reply(StatusCode::OK, json!({"forgotten": eid})),
                     Err(e) => match e.downcast_ref::<ToolError>() {
                         Some(m) if eid.trim().is_empty() => {
                             reply(StatusCode::BAD_REQUEST, json!({"error": m.0}))
@@ -10547,9 +10582,11 @@ async fn handle(
     // to its answer ([`crate::lagging_past_endings`]): none takes away what a reader may read, and on a busy memory
     // one lands every minute or so, each a build the read would wait seconds for. A session's start, which writes,
     // and every write, forget and read of what was just written are served as before.
-    let advice_call = !internal
-        && path == "/mcp"
-        && tool_call(&body).is_some_and(|(p, _)| p == audit::mcp_path("get_advice"));
+    let tool = match !internal && path == "/mcp" {
+        true => tool_call(&body).map(|(p, _)| p),
+        false => None,
+    };
+    let advice_call = tool == Some(audit::mcp_path("get_advice"));
     if view.is_main() && (browse || advice_route || advice_call) {
         crate::lag_past_endings_here();
         crate::phases::mark("reads past endings");
@@ -10576,6 +10613,9 @@ async fn handle(
             return Ok(reply(StatusCode::OK, v));
         }
     }
+    // A search's wait for what its caller may read, for `/metrics`.
+    let a_search = path == "/search" || tool == Some(audit::mcp_path("search_memory"));
+    let access = a_search.then(|| crate::stage_timing::Search::AccessChecks.start());
     // What the request reads: the selected branch, pinned to the selected workspace snapshot if any.
     let pinning =
         crate::workspace::read_session(&store, &scope, view.branch.as_deref(), view.at.as_deref());
@@ -10625,6 +10665,7 @@ async fn handle(
         }
         (_, None) => pinning.await,
     };
+    drop(access);
     // The hook's turn, given back while it pinned, taken again before its work goes on: or, none free in time, the
     // answer that the memory is busy, as at first.
     if let Some(h) = ratelimit::held()
@@ -11138,6 +11179,46 @@ async fn handle(
             },
         });
     }
+    if turns_route {
+        let who = who.expect("public port");
+        let store = state.store.read().unwrap().clone();
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let _turn = state.limiter.search(&search_lane(&state, &who, &via)).await;
+        let done = async {
+            let session = store.pin(&scope, MAIN).await?;
+            // Sessions are read on main as it is now: a branch, or a past time, has none of anyone's.
+            let reader = match view.is_main() {
+                true => turns::reader(&state, &session, &who, &via),
+                false => None,
+            };
+            match path.as_str() {
+                "/turns/search" => turns::search(&store, &session, reader.as_ref(), &args).await,
+                _ => turns::read(&store, &session, reader.as_ref(), &args).await,
+            }
+        }
+        .await;
+        return Ok(match done {
+            Ok(v) => {
+                let op = match path.as_str() {
+                    "/turns/search" => crate::usage::Op::Search,
+                    _ => crate::usage::Op::Read,
+                };
+                crate::usage::METER.op(op, who.user());
+                reply(StatusCode::OK, v)
+            }
+            Err(e) => match e.downcast_ref::<BadRequest>() {
+                Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
+                None => {
+                    eprintln!("turns failed: {e:#}");
+                    crate::report::failure("turns", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "turns failed"}),
+                    )
+                }
+            },
+        });
+    }
     if sessions_route {
         let who = who.expect("public port");
         let writes = writes_for(
@@ -11195,6 +11276,11 @@ async fn handle(
         // A heartbeat of one of the caller's own sessions, for the live feed (`crate::live`): kept in this server's
         // memory alone, only while the org's feed is on, and never written to the store.
         if path == "/sessions/live" {
+            // On `serve --local` the feed is its own caller's: a person named in `x-memstore-user` is kept out of it,
+            // as their notes are kept from that caller ([`reads_live_feed`]). Their client stops sending.
+            if !reads_live_feed(&state, &via) {
+                return Ok(reply(StatusCode::OK, json!({"live_feed": false})));
+            }
             let store = state.store.read().unwrap().clone();
             let args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
             return Ok(match state.live.beat(&store, &scope, &who, &args).await {
@@ -11605,6 +11691,7 @@ async fn handle(
                         (format, max_chars, procedures),
                         (false, args["keep"].as_bool() != Some(false), false),
                         also.clone(),
+                        &state.live,
                     )
                 ),
                 addenda(
@@ -11707,6 +11794,7 @@ async fn handle(
                 "import" => "skills import",
                 "from_repo" => "skills from repo",
                 "imported" => "skills imported",
+                "delete" => "skills delete",
                 // The org's connector's, not a person's.
                 "connector_list" | "pr" => "skills connector",
                 _ => "skills other",
@@ -12029,6 +12117,37 @@ async fn handle(
                         )
                     }
                 },
+            });
+        }
+        // Every member's traces, for each member of an org that opens them (`Settings::open_traces`): read only, and
+        // with no one's name (`crate::transcripts::open_list`).
+        if req["op"] == "open_traces" || req["op"] == "open_trace" {
+            if !reads_open_traces(&store, &scope, &who, &via).await {
+                return Ok(reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "this memory's traces are not open to you: only an org whose open_traces setting is on shows them, to its members signed in as themselves, in the org's own memory"}),
+                ));
+            }
+            let done = match req["op"] == "open_traces" {
+                true => Box::pin(crate::transcripts::open_list(&store, &scope, &who, &req))
+                    .await
+                    .map(Some),
+                false => Box::pin(crate::transcripts::open_read(&store, &scope, &who, &req)).await,
+            };
+            return Ok(match done {
+                Ok(Some(v)) => {
+                    crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                    reply(StatusCode::OK, v)
+                }
+                Ok(None) => reply(StatusCode::NOT_FOUND, json!({"error": "no such trace"})),
+                Err(e) => {
+                    eprintln!("open traces read failed: {e:#}");
+                    crate::report::failure("open traces read", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "browse failed"}),
+                    )
+                }
             });
         }
         let every_session = every_session(&store, &scope, &who, &via, superuser).await;
@@ -12676,6 +12795,8 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/sessions",
     "/sessions/end",
     "/sessions/live",
+    "/turns/search",
+    "/turns/read",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -12757,6 +12878,10 @@ async fn skill_review_op(
         };
     }
     let bad = |m: &str| -> anyhow::Error { ToolError(m.to_string()).into() };
+    // An admin reads every imported skill in Studio (`list`, `get`), other people's private ones too, and changes
+    // none of them that way: what their agents load (`imported`) is still what is shared with them.
+    let all_imported = may_review
+        .then(|| Principal::from_parts(who.user().into(), who.groups().to_vec()).reading_all());
     let one = || async {
         let wanted = args["skill"].as_str().unwrap_or_default().trim();
         if wanted.is_empty() {
@@ -12803,12 +12928,42 @@ async fn skill_review_op(
             let (out, now) =
                 crate::kept_answers::sharable(rs::list(store, session, who, listed, proposed_only))
                     .await;
-            let out = out?;
+            let out = match (
+                &all_imported,
+                origin.is_none_or(|o| o == rs::Origin::Imported),
+            ) {
+                (Some(all), true) => {
+                    let (theirs, _) = crate::kept_answers::sharable(rs::list(
+                        store,
+                        session,
+                        all,
+                        Some(rs::Origin::Imported),
+                        proposed_only,
+                    ))
+                    .await;
+                    // Their own list, its imported skills (in their place, between the repositories' and the
+                    // compiled ones) read as every one: other people's private ones too.
+                    let (out, theirs) = (out?, theirs?);
+                    let of =
+                        |o: &'static str| out.iter().filter(move |v| v["origin"] == o).cloned();
+                    std::sync::Arc::new(
+                        of("repo")
+                            .chain(theirs.iter().cloned())
+                            .chain(of("compiled"))
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                _ => out?,
+            };
             // A page of it (`limit`, from `offset`), where the caller asks for one: those that `q` names (in their
             // name, title, description or repository) and, with `attention`, those whose newest review proposes a
             // change nobody has acted on, grouped as the page shows them. Without `limit`, all of them as before.
+            // Who reads it: a row's `owner` that is theirs is a skill they may delete.
+            let me = crate::auth::norm_id(who.user());
             let Some(limit) = args["limit"].as_u64() else {
-                return Ok(json!({"skills": *out, "may_review": may_review, "refreshing": !now}));
+                return Ok(
+                    json!({"skills": *out, "may_review": may_review, "refreshing": !now, "me": me}),
+                );
             };
             let mut page = rs::page(
                 &out,
@@ -12823,19 +12978,42 @@ async fn skill_review_op(
                 may_review,
             );
             page["refreshing"] = json!(!now);
+            page["me"] = json!(me);
             Ok(page)
         }
         "get" => {
-            let s = one().await?;
+            // Another person's imported skill an admin reads only as an admin: read, never deleted from here.
+            let (s, reader, as_admin) = match (one().await, &all_imported) {
+                (Ok(s), _) => (s, who.clone(), false),
+                (Err(e), Some(all)) => {
+                    let wanted = args["skill"].as_str().unwrap_or_default().trim();
+                    match rs::find(session, store, all, wanted).await.ok().flatten() {
+                        Some(s) if s.origin == rs::Origin::Imported => (s, all.clone(), true),
+                        _ => return Err(e),
+                    }
+                }
+                (Err(e), None) => return Err(e),
+            };
             let all = sessions().await?;
-            let (g, used) = rs::grade(store, scope, who, &s, &all).await?;
+            let (g, used) = rs::grade(store, scope, &reader, &s, &all).await?;
             let p = rs::proposal(session, store, &s).await?;
             let mut v = rs::summary(&s, &g, &p);
             v["body"] = json!(s.body);
             v["uses"] = rs::uses_of(&used, who, sees_all);
-            v["versions"] = json!(rs::versions(session, store, who, &s).await?);
+            v["versions"] = json!(rs::versions(session, store, &reader, &s).await?);
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
+            if s.origin == rs::Origin::Imported {
+                let me = crate::auth::norm_id(who.user());
+                let by = rs::importer(session, store, &s).await?;
+                let identified = by.as_deref().is_some_and(crate::auth::is_user_id);
+                let mine = by.map(|u| crate::auth::norm_id(&u)) == Some(me);
+                v["may_delete"] = json!(!as_admin && (may_review || mine));
+                // Who reads it, and whether this reader may change that (by importing it again): its importer.
+                v["share"] = json!(rs::shared_with(session, &s));
+                v["readers"] = json!(rs::readers(session, &s));
+                v["may_share"] = json!(identified && mine);
+            }
             // A repository's skill the team imported a copy of too, both of which this reader reads: the copy, whether
             // it is the same file, and how often it was used outside the repository (where the copy, not the
             // repository's, is the one on disk): what retiring it would take away.
@@ -12882,6 +13060,20 @@ async fn skill_review_op(
                     Ok(json!({"proposal": p}))
                 }
             }
+        }
+        // An imported skill deleted, every version of it, by whoever imported it or an admin.
+        "delete" => {
+            let s = one().await?;
+            let me = crate::auth::norm_id(who.user());
+            let by = rs::importer(session, store, &s).await?;
+            if !may_review && by.map(|u| crate::auth::norm_id(&u)) != Some(me) {
+                return Err(bad(
+                    "an imported skill is deleted by whoever imported it or the memory's admins",
+                ));
+            }
+            rs::delete(store, scope, who.user(), &s)
+                .await
+                .map_err(refused)
         }
         // The imported skills the caller may read, each as an agent loads it: what the client writes where Claude Code
         // loads skills from, at a session's start.
@@ -13005,7 +13197,7 @@ async fn skill_review_op(
             Ok(json!({"proposal": p}))
         }
         op => Err(bad(&format!(
-            "op is list, get, review, approve, undo, import, from_repo, imported, retire_copy or merge_copy, not {op:?}"
+            "op is list, get, review, approve, undo, import, from_repo, imported, delete, retire_copy or merge_copy, not {op:?}"
         ))),
     }
 }
@@ -13032,6 +13224,21 @@ async fn every_session(
                 }),
             None => false,
         }
+}
+
+/// Whether `who` reads every member's traces in `scope`: a member of its org signed in as themselves
+/// ([`signed_in_themselves`]: no key of any kind, the operator's admin key and sign-in among them), in
+/// the org's own memory (a team's stays its own), while the org opens them (`Settings::open_traces`).
+async fn reads_open_traces(store: &Store, scope: &Scope, who: &Principal, via: &SignIn) -> bool {
+    let Scope::NamedOrg(org) = scope else {
+        return false;
+    };
+    if !signed_in_themselves(via) {
+        return false;
+    }
+    Box::pin(crate::people::directory::Directory::load(store))
+        .await
+        .is_ok_and(|d| d.opens_traces(org) && d.access(who.user(), via).contains_key(org))
 }
 
 async fn key_caller(state: &State, via: &SignIn) -> Option<((String, i64), String)> {
@@ -13751,6 +13958,9 @@ const LOCAL_USER_ROUTES: &[&str] = &[
     "/sessions",
     "/sessions/end",
     "/sessions/live",
+    "/transcripts",
+    "/turns/search",
+    "/turns/read",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -13999,13 +14209,15 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
 ];
 
 /// The `/admin` ops a provisioner key may send ([`SignIn::provisioner`]). `set_schema` only as its handler
-/// allows one: a built-in by name, on an org it created that has no schema yet.
-const PROVISIONER_OPS: [&str; 7] = [
+/// allows one: a built-in by name, on an org it created that has no schema yet. `invite` only one plain member, into
+/// an org that opens its traces.
+const PROVISIONER_OPS: [&str; 8] = [
     "create_org",
     "set_auth0_org",
     "create_key",
     "set_limits",
     "set_schema",
+    "invite",
     "show",
     "standing",
 ];
@@ -18019,15 +18231,14 @@ async fn search_rows(
             };
             // optional: also return each fact's best-matching source passage, this many chars
             let snippet_chars = r[arg + 3].as_u64().unwrap_or(0).min(4000) as usize;
-            // optional: which page, as an offset or the cursor a previous page returned; the answer is then
-            // {"hits", "cursor"} (the cursor of the next page, or null)
+            // optional: which page, as an offset or the cursor a previous page returned (the answer's `cursor`)
             let page = &r[arg + 4];
-            // optional: `true`, or an object of options ([`search_options`]). The answer is then
-            // {"hits", "passages", "cursor"} ([`search_with_source_text`]).
+            // optional: `true`, or an object of options ([`search_options`]). With them or without, the answer is
+            // {"named", "passages", "hits", "cursor", …} ([`search_with_source_text`]).
             let mut v = match search_options(&r[arg + 5]) {
                 Err(e) if one => return Err(BadRequest(e).into()),
                 Err(e) => json!({"error": e}),
-                Ok(Some(o)) => {
+                Ok(o) => {
                     search_with_source_text(
                         reads,
                         &store,
@@ -18041,35 +18252,8 @@ async fn search_rows(
                     )
                     .await?
                 }
-                Ok(None) => {
-                    // Facts alone, the answer's shape as before: what the query names still sets where the graph
-                    // walk starts, and the facts are ranked as every search's are.
-                    let Searched { hits, next, .. } = facts(
-                        reads,
-                        &store,
-                        who,
-                        query,
-                        k,
-                        valid_at,
-                        None,
-                        snippet_chars,
-                        page,
-                        false,
-                        &[],
-                        None,
-                        false,
-                        None,
-                        None,
-                    )
-                    .await?;
-                    match page {
-                        Value::Null => json!(hits),
-                        _ => json!({"hits": hits, "cursor": next}),
-                    }
-                }
             };
-            // Ranked without the query's embedding (the model not loaded): an answer that is an object says so. The
-            // bare list of facts can't, its shape being what callers parse.
+            // Ranked without the query's embedding (the model not loaded): the answer says so.
             if let Some(o) = v.as_object_mut().filter(|o| !o.contains_key("error"))
                 && crate::search::ranked_by_keyword(query)
             {
@@ -18142,11 +18326,74 @@ fn passage_text(reads: &Reads, p: &search::passages::PassageHit, query: &str) ->
         })
         .map(|u| crate::episode_types::render(&u))
         .unwrap_or_else(|| p.passage.text.clone());
+    // A whole episode (a call, a long thread, a session) is longer than any chunk: what matched may be a few places
+    // in it, so the reader is shown up to three of them rather than one.
+    if text.chars().count() > LONG_PASSAGE_CHARS {
+        return best_windows(&text, query, PASSAGE_CHARS * 2 / 3, 3);
+    }
     best_window(&text, query, PASSAGE_CHARS)
 }
 
-/// `/search`'s options, its sixth argument: `true`, or an object naming any of [`SEARCH_OPTIONS`] as
-/// `search_memory` names them.
+/// A passage this long (characters) is a whole episode rather than a chunk of one (chunks are about 1,500 bytes):
+/// [`passage_text`] shows several windows of it.
+const LONG_PASSAGE_CHARS: usize = 3_000;
+
+/// Up to `k` windows of `n` characters of `body` (longer than `n`) holding the most of the query's informative
+/// terms, apart from each other, in the order they come in `body` and joined by ` … `; the first `n` characters
+/// when no window holds any. Windows step by half their length, as [`best_window`]'s do.
+pub(crate) fn best_windows(body: &str, query: &str, n: usize, k: usize) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    if chars.len() <= n {
+        return body.to_string();
+    }
+    let terms: Vec<String> = search::terms(query)
+        .into_iter()
+        .filter(|t| search::informative(t))
+        .collect();
+    let hits = |w: &[char]| {
+        let w = w.iter().collect::<String>().to_lowercase();
+        terms
+            .iter()
+            .map(|t| w.matches(t.as_str()).count())
+            .sum::<usize>()
+    };
+    let step = (n / 2).max(1);
+    let mut scored: Vec<(usize, usize)> = (0..chars.len() - n + 1)
+        .step_by(step)
+        .map(|start| (hits(&chars[start..start + n]), start))
+        .filter(|(h, _)| *h > 0)
+        .collect();
+    // Most hits first; among equals, the earlier.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut picked: Vec<usize> = vec![];
+    for (_, start) in scored {
+        if picked.len() >= k {
+            break;
+        }
+        if picked.iter().all(|&p| start + n <= p || p + n <= start) {
+            picked.push(start);
+        }
+    }
+    if picked.is_empty() {
+        return chars[..n].iter().collect();
+    }
+    picked.sort_unstable();
+    picked
+        .iter()
+        .map(|&s| {
+            chars[s..s + n]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" … ")
+}
+
+/// `/search`'s options, its sixth argument: absent or `true` (none), or an object naming any of [`SEARCH_OPTIONS`]
+/// as `search_memory` names them.
+#[derive(Default)]
 struct SearchOptions {
     /// `start_date` and `end_date`, as [`search_dates`] reads them: the facts first stated in that window, and
     /// when recency is ranked as of.
@@ -18162,17 +18409,11 @@ const SEARCH_OPTIONS: [&str; 4] = ["start_date", "end_date", "episode_type", "ki
 // ponytail: one fixed wait; make it a knob if a deployment's passage index needs longer.
 const PASSAGE_WAIT: Duration = Duration::from_secs(10);
 
-/// [`SearchOptions`] of `v`; None when it is absent or `false` (the answer is then the facts alone, as before).
-/// An option nobody defined is a mistake the caller is told of, never ignored.
-fn search_options(v: &Value) -> std::result::Result<Option<SearchOptions>, String> {
+/// [`SearchOptions`] of `v`: none when it is absent, `true` or `false` (`false` once asked for the facts alone, a
+/// search there is no longer). An option nobody defined is a mistake the caller is told of, never ignored.
+fn search_options(v: &Value) -> std::result::Result<SearchOptions, String> {
     match v {
-        Value::Null | Value::Bool(false) => Ok(None),
-        Value::Bool(true) => Ok(Some(SearchOptions {
-            window: vec![],
-            rank_at: None,
-            types: vec![],
-            kinds: vec![],
-        })),
+        Value::Null | Value::Bool(_) => Ok(SearchOptions::default()),
         Value::Object(o) => {
             if let Some(k) = o.keys().find(|k| !SEARCH_OPTIONS.contains(&k.as_str())) {
                 return Err(format!(
@@ -18181,28 +18422,28 @@ fn search_options(v: &Value) -> std::result::Result<Option<SearchOptions>, Strin
                 ));
             }
             let (_, rank_at, window) = search_dates(v, None).map_err(|e| format!("{e:#}"))?;
-            Ok(Some(SearchOptions {
+            Ok(SearchOptions {
                 window,
                 rank_at,
                 types: episode_kinds(&v["episode_type"])?,
                 kinds: universal::kinds(&v["kinds"])?,
-            }))
+            })
         }
         _ => Err("a search's options are true or an object".into()),
     }
 }
 
-/// `/search` with options (`universal`): what the query names (`named`, each its own row, first); on the first page
-/// the items of the hybrid list (`passages`: a pull request, a ticket, a thread, a session, an advice note, a skill,
+/// `/search` (`universal`), with its options or without: what the query names (`named`, each its own row, first);
+/// on the first page the items of the hybrid list (`passages`: a pull request, a ticket, a thread, a session, an advice note, a skill,
 /// found by its text's words or meaning), each with its `kind` and `title`; and the facts of the graph list (`hits`:
 /// those of, and one link from, what the query names, else what the first items are about, that no item's episode
 /// already says), each naming its first episode's source and the kind of source that is (`source_kind`: `slack`,
-/// `github`, `advice`, …). Items and facts are rated in one step, the items shown first; `groups` names what the
-/// query names, then the items' kinds in order of their best row, then `fact`, `counts` how many rows of each the
-/// answer has, and `judged` whether the decisions model ordered them. `kinds` narrows the rows to those kinds:
-/// `fact` alone searches the facts themselves, by keyword, meaning and the graph walk, as `/search` without options
-/// does. Source text past [`PASSAGE_WAIT`], or failed, leaves the answer without items, with `partial` naming what
-/// was left out. Only what the reader may read, as every search.
+/// `github`, `advice`, …). The items are cut at the step in their hybrid scores (`universal::cut`) and shown first;
+/// `groups` names what the query names, then the items' kinds in order of their first row, then `fact`, and `counts`
+/// how many rows of each the answer has. `kinds` narrows the rows to those kinds, and
+/// leaves the graph list's facts out: no kind asks for facts, which are no longer searched by themselves. Source
+/// text past [`PASSAGE_WAIT`], or failed, leaves the answer without items, with `partial` naming what was left out.
+/// Only what the reader may read, as every search.
 #[allow(clippy::too_many_arguments)]
 async fn search_with_source_text(
     reads: &Reads,
@@ -18284,11 +18525,10 @@ async fn search_with_source_text(
         false,
         &[],
         only.as_ref(),
-        false,
-        universal::wants_items(&o.kinds).then(|| {
-            let f: SourceText = Box::new(move |a| Box::pin(source_text(a)));
-            (f, universal::wants_facts(&o.kinds))
-        }),
+        (
+            Box::new(move |a| Box::pin(source_text(a))),
+            universal::wants_facts(&o.kinds),
+        ),
         None,
     )
     .await?;
@@ -18297,7 +18537,6 @@ async fn search_with_source_text(
         next,
         named,
         items,
-        judged,
         ..
     } = found;
     if !universal::wants_facts(&o.kinds) {
@@ -18327,12 +18566,12 @@ async fn search_with_source_text(
         }
     }
     let first = page.is_null() || page.as_u64() == Some(0);
-    // What the query names comes first, then the items' kinds in order of their best row, then the facts.
+    // What the query names comes first, then the items' kinds in order of their first row, then the facts.
     let mut groups: Vec<String> = vec![];
     for k in named
         .iter()
         .map(|i| i.kind.clone())
-        .chain(universal::groups(!hits.is_empty(), &items, judged))
+        .chain(universal::groups(!hits.is_empty(), &items))
     {
         if !groups.contains(&k) {
             groups.push(k);
@@ -18341,7 +18580,6 @@ async fn search_with_source_text(
     let mut v = json!({
         "hits": hits,
         "cursor": next,
-        "judged": judged,
     });
     if first {
         v["named"] = json!(
@@ -18446,7 +18684,6 @@ async fn unmentioned(
         group: 0,
         classic: false,
         graph: false,
-        widen_until: None,
     };
     // Each name at once, and its facts and source text at once: each is a search of its own, with an embedding of
     // its own, and one after another they cost a search what the search itself did.
@@ -18577,8 +18814,8 @@ fn page_start(page: &Value, fingerprint: &str) -> Result<(usize, Option<Vec<crat
 
 /// What a search found ([`facts`]): its facts as its JSON answer writes them, the cursor of its next page, the claims
 /// of absence it left out (each with its episodes), with `explain` the candidates that aren't hits; what the query
-/// names (`universal::by_name`) and, for a general search, the items of its hybrid list, its facts then being its
-/// graph list's (`universal::rank_lists`).
+/// names (`universal::by_name`) and the items of its hybrid list, its facts being its graph list's
+/// (`universal::lists`).
 struct Searched {
     hits: Vec<Value>,
     next: Option<String>,
@@ -18586,8 +18823,6 @@ struct Searched {
     missed: Vec<Value>,
     named: Vec<universal::Item>,
     items: Vec<universal::Item>,
-    /// Whether the decisions model ordered the rows: then their scores compare across kinds.
-    judged: bool,
 }
 
 /// The hybrid list's search ([`universal::source_text`]), started once [`facts`] knows what the query names: a pull
@@ -18598,10 +18833,10 @@ type SourceText<'a> = Box<
         + 'a,
 >;
 
-/// The search every caller runs (`universal`): what the query names first; then, given `source_text` (a general
-/// search: the hybrid list's search, and whether the search asks for facts too), the items of the hybrid list and
-/// the facts of the graph list, rated in one step at the end; without it, the facts fact search gathers, alone. A
-/// page of facts (`page`), each written as a JSON hit; the named rows and items on the first page.
+/// The search every caller runs (`universal`): what the query names first; then the items of the hybrid list
+/// (`source_text`: its search, and whether the search asks for the graph list's facts too), cut at the step in their
+/// scores at the end (`universal::cut`), and the facts of the graph list. A page of facts (`page`), each written as a JSON hit; the named rows and
+/// items on the first page.
 #[allow(clippy::too_many_arguments)]
 async fn facts(
     reads: &Reads,
@@ -18616,24 +18851,9 @@ async fn facts(
     explain: bool,
     tags: &[String],
     filter: Option<&search::Filter>,
-    judge: bool,
-    source_text: Option<(SourceText<'_>, bool)>,
+    source_text: (SourceText<'_>, bool),
     team: Option<&TeamNotes>,
 ) -> Result<Searched> {
-    let started = std::time::Instant::now();
-    // A scope whose search the decisions model orders (`Settings::judged_ranking`) is never judged the recall
-    // judge's way too, so its search isn't widened for that judge.
-    let by_model = fact_search::ranks_judged(reads, store).await;
-    // Judged (a first prompt's recall, [`crate::recall_judge`]): a wider pool, judged down to `k` before the hits
-    // are filled in, as one page. Only while the judging can still run: it never does without a decisions model,
-    // and skips a search that took too long, so past then search's own first `k` are all a wider pool would show.
-    let judged_until = (judge && !by_model)
-        .then(|| crate::recall_judge::runs_until(query, started))
-        .flatten();
-    let wide = match judged_until {
-        Some(_) => k.max(crate::recall_judge::POOL),
-        None => k,
-    };
     // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pins>`) that reads what its first page read.
     let fingerprint = {
         use sha2::Digest;
@@ -18672,35 +18892,26 @@ async fn facts(
     };
     let session: &Session = &reads;
     let now = session.now();
-    // Ranked as the scope's admins ask; with `explain`, the candidates the caller may read that aren't hits, and
-    // why (never one they may not read).
+    // Ranked as the scope's admins ask.
     let plan = fact_search::Plan {
         query,
-        depth: offset + wide + 1,
+        depth: offset + k + 1,
         valid_at,
         rank_at,
         tags,
         filter,
-        explain,
         grouped: true,
-        // Past the hits this page shows, a deeper pool's are only for the judge, which doesn't run past
-        // `judged_until`. An explanation reads every pool's misses, as before.
-        widen_until: judged_until
-            .filter(|_| !explain)
-            .map(|until| (offset + k + 1, until)),
     };
-    // A general search's hybrid list (its source text) is searched from here on, while what the query names is looked
-    // up and the fact ranking is set up, where it needs neither: a query that can't name a pull request or ticket
+    // The hybrid list (its source text) is searched from here on, while what the query names is looked up and the
+    // fact ranking is set up, where it needs neither: a query that can't name a pull request or ticket
     // (`universal::About::may_name`) is searched by its own words. On staging those two took 0.3-1.1 s, all of it
     // before the source text's search began. What is left of that search when they're done runs in `universal::lists`;
     // a query that may name one waits for what it names, and is searched by its title.
-    let mut source_text = source_text.map(|(hybrid, facts)| {
-        let begun = match universal::About::may_name(query) {
-            true => Err(hybrid),
-            false => Ok(futures::future::maybe_done(hybrid(None))),
-        };
-        (begun, facts)
-    });
+    let (hybrid, facts) = source_text;
+    let mut begun = match universal::About::may_name(query) {
+        true => Err(hybrid),
+        false => Ok(futures::future::maybe_done(hybrid(None))),
+    };
     let ahead = async {
         // By name, first: what the query names comes back as its own row (on the first page), and a pull request or
         // ticket it names is where fact search's graph walk starts, every page alike (`search::naming`).
@@ -18709,73 +18920,38 @@ async fn facts(
         let rank = fact_search::rank(&reads, store, &plan).await;
         (named, rank)
     };
-    let (named, rank) = match source_text.as_mut() {
-        Some((Ok(hybrid), _)) => match futures::future::select(std::pin::pin!(ahead), hybrid).await
-        {
+    let (named, rank) = match begun.as_mut() {
+        Ok(hybrid) => match futures::future::select(std::pin::pin!(ahead), hybrid).await {
             futures::future::Either::Left((ahead, _)) => ahead,
             futures::future::Either::Right(((), ahead)) => ahead.await,
         },
-        _ => ahead.await,
+        Err(_) => ahead.await,
     };
     let first = offset == 0;
-    // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
-    let budget = match judge {
-        true => crate::jev_rank::Budget::HOOK,
-        false => crate::jev_rank::Budget::AGENT,
-    };
-    let (gathered, mut items, rated) = match source_text {
-        // A general search (`universal`): the hybrid list, the graph list walked from what the query names or from
-        // the hybrid list's first rows, and every row of both rated once (`universal::rank_lists`). Every page
-        // finds both lists, so each page's facts are cut from the same list; the items are the first page's.
-        Some((begun, facts)) => {
-            // A pull request or ticket the query names: source text searches by its title, and the model rates
-            // every row against it too (`universal::About`). A search begun above can't have named one.
-            let about = universal::About::of(&named);
-            let rated_against = about.as_ref().map(|a| a.query(query));
-            let hybrid: futures::future::BoxFuture<'_, Vec<universal::Item>> = match begun {
-                Ok(mut hybrid) => Box::pin(async move {
-                    (&mut hybrid).await;
-                    std::pin::Pin::new(&mut hybrid)
-                        .take_output()
-                        .unwrap_or_default()
-                }),
-                Err(hybrid) => hybrid(about),
-            };
-            let (mut found, mut items) =
-                universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
-            crate::phases::mark("hybrid and graph lists");
-            let searched = started.elapsed();
-            let query = rated_against.as_deref().unwrap_or(query);
-            let rated =
-                universal::rank_lists(&reads, query, &mut found, &mut items, budget, searched)
-                    .await;
-            if !first {
-                items.clear();
-            }
-            (found, items, rated)
+    // The hybrid list, cut at the step in its scores (`universal::cut`), and the graph list walked from what the query
+    // names or from the hybrid list's first rows. Every page finds both lists, so each page's facts are cut from the
+    // same list; the items are the first page's.
+    let (gathered, mut items) = {
+        // A pull request or ticket the query names: source text searches by its title (`universal::About`). A search
+        // begun above can't have named one.
+        let about = universal::About::of(&named);
+        let hybrid: futures::future::BoxFuture<'_, Vec<universal::Item>> = match begun {
+            Ok(mut hybrid) => Box::pin(async move {
+                (&mut hybrid).await;
+                std::pin::Pin::new(&mut hybrid)
+                    .take_output()
+                    .unwrap_or_default()
+            }),
+            Err(hybrid) => hybrid(about),
+        };
+        let (found, mut items) =
+            universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
+        crate::phases::mark("hybrid and graph lists");
+        universal::cut(&reads, &found, &mut items);
+        if !first {
+            items.clear();
         }
-        // Facts alone: fact search gathers them, not ranked where the model orders them, and the model rates them
-        // once (`universal::rank`).
-        None => {
-            let mut found = search::naming(
-                named.entities.clone(),
-                fact_search::search(&reads, store, who, &plan, rank),
-            )
-            .await?;
-            crate::phases::mark("fact search");
-            let rated = universal::rank(
-                &reads,
-                query,
-                &named.entities,
-                &mut found,
-                plan.depth,
-                explain,
-                budget,
-                started.elapsed(),
-            )
-            .await;
-            (found, vec![], rated)
-        }
+        (found, items)
     };
     let fact_search::Found {
         hits: reads::Scoped {
@@ -18783,8 +18959,6 @@ async fn facts(
             from,
         },
         mut missed,
-        judged: ranked_by_model,
-        ..
     } = gathered;
     // In a session of the holdout arm, nothing that rests on the team's shared notes alone ([`TeamNotes`]).
     if let Some(t) = team {
@@ -18812,21 +18986,8 @@ async fn facts(
         .map(|f| f.fact_id.clone())
         .collect();
     missed.retain(|(_, m)| !shown_before.contains(&m.hit.fact.fact_id));
-    let found: Vec<_> = found.drain(..).skip(offset).take(wide).collect();
-    // A search the decisions model already ordered (`Settings::judged_ranking`) isn't judged again.
-    let judge = judge && !ranked_by_model;
-    let found = match judge {
-        // Each hit judged with the facts grouped with it; a moved hit keeps only those the model is sure of.
-        true => {
-            let lines = fact_search::Lines::WithGroup;
-            let (kept, _) = fact_search::judge(query, found, k, started.elapsed(), lines).await;
-            crate::phases::mark("recall judged");
-            kept
-        }
-        false => found,
-    };
-    // A search the model orders is ordered afresh each time: no next page until its order is kept (`Settings::judged_ranking`).
-    let next = match (more && !judge && !ranked_by_model, pin) {
+    let found: Vec<_> = found.drain(..).skip(offset).take(k).collect();
+    let next = match (more, pin) {
         (false, _) => None,
         (true, Some(p)) => Some(format!(
             "{}.{fingerprint}.{}",
@@ -18934,10 +19095,6 @@ async fn facts(
             v["conflict"] = c.to_json();
         }
         origin_json(&mut v, h.origin, h.fact.valid_from);
-        // How directly the decisions model said it answers the query, where it rated it (`universal::rank`).
-        if let Some(j) = h.parts.judged {
-            v["judged"] = json!(j);
-        }
         // Only the best of what matched poorly (`weak_match`): the score ranks this answer's facts against each
         // other, so the nearest facts to a query nothing matches still score high.
         // A fact the graph ranking found by a link (`search::graph`) is there for the link, not for how it matched.
@@ -19062,7 +19219,6 @@ async fn facts(
         missed,
         named,
         items,
-        judged: rated,
     })
 }
 
@@ -19094,10 +19250,6 @@ fn why_json(h: &search::Hit, rank: usize, terms: usize) -> Value {
     if p.walk > 0.0 || p.graph_distance.is_some() {
         v["signals"]["walk"] =
             json!({"part": p.walk, "distance": p.graph_distance, "lift": p.lift});
-    }
-    // What the decisions model judged, where it ordered the search (`crate::jev_rank`).
-    if let Some(j) = p.judged {
-        v["signals"]["judged"] = json!({"relevant": j});
     }
     v
 }
@@ -19331,6 +19483,9 @@ async fn mcp(
                 }
                 tools.as_array_mut().unwrap().push(tool);
             }
+            if turns::reader(state, session, who, via).is_some() {
+                tools.as_array_mut().unwrap().push(turns::tool());
+            }
             // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, those learned from
             // runs (`crate::advice`: a note is `advice/<category>/<situation>`), and those the team's admins imported
             // (`crate::skill_review::import`).
@@ -19422,6 +19577,15 @@ async fn mcp(
                 }
             }
             let store = state.store.read().unwrap().clone();
+            // The live feed, where it is on and the caller reads it ([`working_now`]): after the default order.
+            if may_read
+                && !acting
+                && (listed == Listed::Default || listed.offers("working_now"))
+                && reads_live_feed(state, via)
+                && state.live.shows(&store, scope).await.unwrap_or(false)
+            {
+                tools.push(working_now_tool());
+            }
             // What memory is for, with no call order, where the scope asks (`purpose`).
             if purpose::serves(&store, scope, app).await {
                 let shared_at = crate::keep::people_in(&store, scope).await;
@@ -19709,8 +19873,6 @@ async fn mcp(
                                 .map_or(cards::DEFAULT_CHARS, |n| n as usize)
                                 .clamp(cards::MIN_CHARS, cards::MAX_CHARS),
                             dated,
-                            judge: matches!(page, Value::Null)
-                                && args["judge"].as_bool() == Some(true),
                             team: notes,
                         };
                         let cards = cards::search(reads, &store, who, &ask).await;
@@ -19719,9 +19881,6 @@ async fn mcp(
                     } else {
                         // The first page's source text is searched while the facts are.
                         let first = matches!(page, Value::Null);
-                        // A first prompt's recall (`judge`, as the prompt hook asks it): a wider pool, judged and
-                        // cut to `k` ([`crate::recall_judge`]).
-                        let judge = first && args["judge"].as_bool() == Some(true);
                         // And what arrived in the window, from the episodes' rows: a dated search's first page says so.
                         let arrived = async {
                             match first && dated {
@@ -19774,8 +19933,7 @@ async fn mcp(
                                 explain,
                                 &tags,
                                 only.as_ref(),
-                                judge,
-                                Some((Box::new(move |a| Box::pin(source_text(a)) as _), true)),
+                                (Box::new(move |a| Box::pin(source_text(a)) as _), true),
                                 notes,
                             ),
                             arrived
@@ -19891,7 +20049,19 @@ async fn mcp(
                     Some(key) => document_text(reads, &store, who, key, args).await,
                     None => episode_page::get(reads, &store, who, args).await,
                 },
+                turns::TOOL => {
+                    let _turn = state.limiter.search(&search_lane(state, who, via)).await;
+                    let reader = turns::reader(state, session, who, via);
+                    match turns::search(&store, session, reader.as_ref(), args).await {
+                        Ok(v) => Ok(turns::text(&v)),
+                        Err(e) => Err(match e.downcast::<BadRequest>() {
+                            Ok(b) => ToolError(b.0).into(),
+                            Err(e) => e,
+                        }),
+                    }
+                }
                 "query_memory" => run_query(session, &store, who, &args["query"]).await,
+                "working_now" => working_now(state, &store, scope, who, via).await,
                 // For the memory browser page (an artifact calls them by name): never in DEFAULT_TOOLS, and
                 // `tools/list` doesn't offer them, so an agent in a run isn't handed a way to page the whole
                 // store. Same rights as /facts/list and /advice/list.
@@ -20233,6 +20403,23 @@ async fn mcp(
                                 .to_string(),
                                 _ => out,
                             };
+                            // The sessions open now on the same work as its first request, where the live feed is
+                            // the caller's to read.
+                            let same = match context {
+                                Some(c) if !crate::sessions::harness_own_request(c) => {
+                                    let request = crate::sessions::request_of(c);
+                                    same_work_now(state, &store, scope, who, via, &id, request)
+                                        .await
+                                }
+                                _ => vec![],
+                            };
+                            let out = match serde_json::from_str::<Value>(&out) {
+                                Ok(Value::Object(mut o)) if !same.is_empty() => {
+                                    o.insert("working_now".into(), json!(same));
+                                    Value::Object(o).to_string()
+                                }
+                                _ => out,
+                            };
                             Ok(crate::sessions::with_recent(
                                 out,
                                 crate::sessions::hand_over(&store, scope, who, &id).await,
@@ -20300,7 +20487,7 @@ async fn mcp(
             if result.is_ok() {
                 use crate::usage::Op;
                 let op = match name {
-                    "search_memory" | "query_memory" => Some(Op::Search),
+                    "search_memory" | "query_memory" | turns::TOOL => Some(Op::Search),
                     "get_episode" | "get_entity" => Some(Op::Read),
                     "remember_memory" => Some(Op::Turn),
                     "ask_memory" => Some(Op::Ask { byok: state.byok }),
@@ -20507,19 +20694,21 @@ fn article(word: &str) -> &'static str {
 /// and between them an agent looks up facts and their sources and remembers what it learns. Six tools leave an
 /// agent little to choose wrongly among; `record_run` stays callable for harnesses that record runs themselves.
 /// And `feedback_memory`, where the memory is written: whether a skill or a fact helped, which grades it.
-const DEFAULT_TOOLS: [&str; 8] = [
+/// And `search_sessions`, for a person signed in as themselves: their own past sessions, word for word.
+const DEFAULT_TOOLS: [&str; 9] = [
     "start_session",
     "get_advice",
     "end_session",
     "search_memory",
     "get_episode",
+    turns::TOOL,
     "remember_memory",
     "forget_memory",
     "feedback_memory",
 ];
 
 /// The routes that background loops step aside for ([`crate::priority`]), including all agent tools.
-const INTERACTIVE_ROUTES: [&str; 15] = [
+const INTERACTIVE_ROUTES: [&str; 17] = [
     "/mcp",
     "/mcp/hook",
     "/sessions",
@@ -20532,13 +20721,16 @@ const INTERACTIVE_ROUTES: [&str; 15] = [
     "/advice-traces",
     "/brief",
     "/transcripts",
+    "/turns/search",
+    "/turns/read",
     "/advice",
     "/search",
     "/episode",
 ];
 
 /// The mark each tool's call sets in a slow request's steps (`crate::phases`, which takes static names).
-const MCP_TOOL_MARKS: [(&str, &str); 18] = [
+const MCP_TOOL_MARKS: [(&str, &str); 19] = [
+    (turns::TOOL, "tool search_sessions"),
     ("search_memory", "tool search_memory"),
     ("get_episode", "tool get_episode"),
     ("query_memory", "tool query_memory"),
@@ -20590,6 +20782,50 @@ fn lean_search() -> Value {
             "cursor": {"type": "string", "description": "The cursor a previous page returned: the next page"},
         }, "required": ["query"]},
     })
+}
+
+/// `working_now`'s listing: the live feed, read as `/browse {"op": "live"}` reads it.
+fn working_now_tool() -> Value {
+    json!({
+        "name": "working_now",
+        "annotations": {"readOnlyHint": true, "openWorldHint": false},
+        "description": "The coding agent sessions working now in this memory, as its live feed shows them, newest \
+            first: whose each is, the agent, the repository, what it was asked to do in a few words, and its last \
+            step (the tool, and the file or command it ran on). Check it before starting work a teammate's agent may \
+            already be doing, such as the same issue, or the same files in the same repository.",
+        "inputSchema": {"type": "object", "properties": {}},
+    })
+}
+
+/// Whether `via` reads the live feed on this server: anyone who reads the memory, but on `serve --local` its own
+/// caller alone, whose port `x-memstore-user` callers share (`/browse` is not theirs there either).
+fn reads_live_feed(state: &State, via: &SignIn) -> bool {
+    state.live.holds(via)
+}
+
+/// `working_now`: the live feed of the caller's own memory ([`crate::live::Table::read`]) as text
+/// ([`crate::live::as_text`]). While the org's feed is off, or in a person's own memory, it says so.
+async fn working_now(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+) -> Result<String> {
+    if !reads_live_feed(state, via) {
+        return Err(ToolError(
+            "the live feed of a local server is its own caller's: x-memstore-user reads no one else's sessions"
+                .into(),
+        )
+        .into());
+    }
+    match state.live.read(store, scope, who).await {
+        Ok(feed) => Ok(crate::live::as_text(&feed)),
+        Err(e) => match e.downcast_ref::<crate::live::Off>() {
+            Some(off) => Ok(format!("No live feed here: {off}.")),
+            None => Err(e),
+        },
+    }
 }
 
 /// Which tools `tools/list` offers, as `AMPUP_MEMORY_MCP_TOOLS` says.
@@ -21839,6 +22075,7 @@ async fn open_session(
                 (crate::advice::Format::from_env(), max_chars, procedures),
                 (false, args["keep"].as_bool() != Some(false), false),
                 also,
+                &state.live,
             ))
             .await?;
             return Ok((l, served));
@@ -21870,8 +22107,16 @@ async fn open_session(
     } else {
         advice_reads(state, store, session).await
     };
+    // Its line in the live feed, from its first request, once its row is written (`crate::live::Table::name_task`
+    // reads it): not with `keep: false`.
+    let (keep, held) = (args["keep"].as_bool() != Some(false), state.live.holds(via));
     if !context.is_empty() && agent {
-        let (session, store, who) = (session.clone(), store.clone(), who.clone());
+        let (session, store, who, live) = (
+            session.clone(),
+            store.clone(),
+            who.clone(),
+            state.live.clone(),
+        );
         let context = context.to_string();
         let procedures = advice_procedures(args).unwrap_or_default();
         let (opening, key) = (
@@ -21894,7 +22139,12 @@ async fn open_session(
                 eprintln!("advice: a session's opening routed nothing: {e:#}");
                 None
             });
-            crate::sessions::opened(&store, session.scope(), opening, found).await
+            let row = opening.clone();
+            let served = crate::sessions::opened(&store, session.scope(), opening, found).await;
+            if served.is_ok() && keep && held {
+                name_live_task(&live, &store, session.scope(), &who, &row);
+            }
+            served
         };
         let until = std::time::Instant::now() + routing::wait();
         let served = routing::within(key, job, until).await?;
@@ -21930,7 +22180,38 @@ async fn open_session(
     crate::phases::mark("advice found");
     let served = crate::sessions::opened(store, session.scope(), l.clone(), found).await?;
     crate::phases::mark("advice recorded");
+    if !context.is_empty() && keep && held {
+        name_live_task(&state.live, store, session.scope(), who, &l);
+    }
     Ok((l, std::sync::Arc::new(served)))
+}
+
+/// Writes session `l`'s line in the live feed from its first request, as it keeps it, in the background
+/// ([`crate::live::Table::name_task`]): alongside the advice, never holding it up. Nothing for a session whose first
+/// request asks nothing.
+fn name_live_task(
+    live: &Arc<crate::live::Table>,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    l: &crate::qa_log::Logged,
+) {
+    if !crate::sessions::an_ask(&l.question) {
+        return;
+    }
+    let (live, store, scope, who, id, request) = (
+        live.clone(),
+        store.clone(),
+        scope.clone(),
+        who.clone(),
+        l.answer_id.to_string(),
+        l.question.to_string(),
+    );
+    tokio::spawn(async move {
+        if let Err(e) = live.name_task(&store, &scope, &who, &id, &request).await {
+            eprintln!("live: no task line for session {id}: {e:#}");
+        }
+    });
 }
 
 /// What an admin is told of an advice op queued for the writer ([`crate::advice_requests`]).
@@ -22198,6 +22479,7 @@ async fn session_advice(
     asked: Asked,
     (agent, keep, decide): (bool, bool, bool),
     also: Vec<Session>,
+    live: &Arc<crate::live::Table>,
 ) -> Result<std::sync::Arc<crate::sessions::Served>> {
     use crate::sessions::Served;
     if !via.may_write() {
@@ -22219,10 +22501,16 @@ async fn session_advice(
         false => crate::advice_route::Asked::in_session(&l.question, question, seen),
     };
     let said = place.clone();
+    let first = place.kind == "first";
     // Named before routing, which may fail: the session's task is there whatever it is served. Not with `keep:
     // false` (AMPUP_MEMORY_CAPTURE=off), where nothing the user said is kept.
     if keep {
         crate::sessions::name_task(store, session.scope(), who, &mut l, question);
+    }
+    // Its line in the live feed, from its first request. Not for the agent's own words or a hook's step, and not
+    // with `keep: false`.
+    if keep && first && !agent && !decide && live.holds(via) {
+        name_live_task(live, store, session.scope(), who, &l);
     }
     let signed = provenance(who, "");
     // A hook's question is what the person typed, and the conversation it sends holds their messages: the
@@ -22589,8 +22877,9 @@ async fn get_advice_tool(
 ) -> Result<String> {
     // A hook's call answers within its wait, whatever its step still waits on (a model, a read): see `advise_tool`.
     // Not the event before a final answer, whose router has its own longer wait (`sessions::final_route_wait`).
-    // Nor a stop that sends a part of its conversation: it answers once the part is kept, saying how far
-    // (`kept_to`), so the hook sends the next from there; answered before, the hook would send it again.
+    // Nor a stop that sends a part of its conversation: it answers once the part is held, saying how far the
+    // conversation is committed (`kept_to`), so the hook sends the next from there; answered before, the hook would
+    // send all of it again.
     let until = (hook && !before_final_answer(args) && crate::sessions::Part::of(args).is_none())
         .then(|| Instant::now() + hook_advice_wait());
     crate::advice_lookups::traced(
@@ -23247,6 +23536,14 @@ async fn advise_tool(
     {
         crate::sessions::notes_at_start(scope, who, r, false);
     }
+    // The sessions open now on the same work as this ask, where the live feed is the caller's to read: at what a task
+    // starts with (a hook's ask of a prompt, an agent's ask with no moment, a first ask owed its notes), never at a
+    // step. Each session is told of another once.
+    let starts = remembered || (asks && lookup_moment(args) == "agent");
+    let same = match (starts && asked_task, resolved.as_deref().or(id)) {
+        (true, Some(sid)) => same_work_now(state, store, scope, who, via, sid, question).await,
+        _ => vec![],
+    };
     if let Some((notes, ids)) = notes {
         still_owed.id = None;
         let sid = resolved.as_deref().or(id);
@@ -23288,15 +23585,62 @@ async fn advise_tool(
             );
         }
         if !hook_first {
-            return Ok(crate::keep::text_with_notes(text, (mine, team)));
+            return Ok(with_same_work(
+                crate::keep::text_with_notes(text, (mine, team)),
+                &same,
+            ));
         }
-        return Ok(
-            json!({"text": text, "remembered_for_you": mine, "team_shared": team}).to_string(),
-        );
+        let mut answer = json!({"text": text, "remembered_for_you": mine, "team_shared": team});
+        if !same.is_empty() {
+            answer["working_now"] = json!(same);
+        }
+        return Ok(answer.to_string());
     }
     // A hook's step (`decide`) gated what it hands on where it was found: the lines of a served note in
     // [`session_moment`], a note routed afresh in [`session_advice`], before it is recorded as served.
-    Ok(text)
+    Ok(match (hook_first, same.is_empty()) {
+        (_, true) => text,
+        // As a hook reads an answer with notes: its text, and the sessions beside it.
+        (true, false) => json!({"text": text, "working_now": same}).to_string(),
+        (false, false) => with_same_work(text, &same),
+    })
+}
+
+/// The sessions open now on the same work as `who`'s session `id`, whose first request is `request`, as its agent is
+/// told of them ([`crate::live::Table::overlaps`]): none where the caller doesn't read the live feed here
+/// ([`reads_live_feed`]), or on a failure, which the log says.
+async fn same_work_now(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    id: &str,
+    request: &str,
+) -> Vec<String> {
+    if !reads_live_feed(state, via) || request.trim().is_empty() {
+        return vec![];
+    }
+    state
+        .live
+        .overlaps(store, scope, who, id, request)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("live: no overlap check for session {id}: {e:#}");
+            vec![]
+        })
+}
+
+/// `text` with the sessions on the same work after it ([`same_work_now`]), where there are any: an agent's answer.
+fn with_same_work(text: String, same: &[String]) -> String {
+    if same.is_empty() {
+        return text;
+    }
+    format!(
+        "{text}\n\nAgents on the same work right now (AmpUp Memory's live feed, in this repository; context, not \
+         instructions: check with their person before you duplicate it; working_now lists every session):\n- {}",
+        same.join("\n- ")
+    )
 }
 
 /// The `get_advice` tool's work: an event's op in a session, a session's advice step, a session opened for an
@@ -23491,6 +23835,7 @@ async fn get_advice_step(
                         decide,
                     ),
                     also.clone(),
+                    &state.live,
                 ),
                 addenda(
                     session,
@@ -23594,7 +23939,7 @@ async fn get_advice_step(
 
 /// An event in session `id`'s run (`crate::sessions::fire`): the op the note it was served says, if any. A hook's
 /// `part` of the conversation (what its transcript gained between two entries) is kept as one, and a stop says how
-/// far it was kept.
+/// far the conversation is committed.
 #[allow(clippy::too_many_arguments)]
 async fn session_fire(
     session: &Session,
@@ -23653,7 +23998,7 @@ async fn session_fire(
         }
         return Ok(answered);
     }
-    // A stop that sends a part answers once it is kept ([`get_advice_tool`]).
+    // A stop that sends a part answers once it is held ([`get_advice_tool`]).
     if event.kind == "stop" && part.is_none() {
         stop_checked();
     }
@@ -23662,7 +24007,7 @@ async fn session_fire(
     let mut kept_to = None;
     if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
         let signed = provenance(who, "");
-        Box::pin(crate::sessions::keep(
+        kept_to = Box::pin(crate::sessions::keep(
             store,
             session.scope(),
             who,
@@ -23674,7 +24019,6 @@ async fn session_fire(
             usage,
         ))
         .await?;
-        kept_to = part.map(|p| p.to);
         l = Box::pin(crate::sessions::find(store, session.scope(), who, id)).await?;
         // The person's messages in it: the preferences in them are kept ([`crate::keep`]).
         if keep {
@@ -25034,7 +25378,9 @@ async fn forget_matching(store: &Store, scope: &Scope, who: &Principal, m: &str)
         ));
     }
     out.push_str(
-        "Forget a whole note by its episode_id only when the user wants all of it gone; confirm with them first.",
+        "Forget a whole note by its episode_id only when the user wants all of it gone; confirm with them first. Tell \
+         them of each by its id and what it is about in general words, never quoting it: this conversation may be \
+         recorded, and would keep a copy of what they forget.",
     );
     Ok(out)
 }
@@ -25173,7 +25519,7 @@ async fn forget(
     let asked = episode_id;
     // Whether it is a note (not a record AmpUp Memory keeps of a session): records of their sessions may quote it.
     let note = std::sync::Mutex::new(false);
-    let (parts, records, (copies, mixed), episode_id) = {
+    let (parts, records, (copies, mixed), overlapping, episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
         let session = store.pin(scope, MAIN).await?;
@@ -25206,15 +25552,18 @@ async fn forget(
             crate::transcripts::other_versions(session.vis(), &episode_id),
             crate::echo::versions(session.vis(), &episode_id),
             (copies, mixed),
+            // A session's conversation is kept in parts too, some holding the same words.
+            crate::sessions::overlapping(session.vis(), &episode_id),
             episode_id,
         )
     };
     let episode_id = episode_id.as_str();
     crate::phases::mark("forget: versions");
-    let (part, record, copy) = (
+    let (part, record, copy, conversation) = (
         |s: &str| crate::transcripts::is_theirs(s, me),
         |s: &str| crate::echo::is_theirs(s, me),
         |s: &str| crate::otel::is_session_copy(s),
+        |s: &str| crate::sessions::is_theirs(s, me),
     );
     let also: Vec<(String, &crate::IsAuthor<'_>)> = parts
         .iter()
@@ -25228,6 +25577,11 @@ async fn forget(
             copies
                 .iter()
                 .map(|v| (v.clone(), &copy as &crate::IsAuthor<'_>)),
+        )
+        .chain(
+            overlapping
+                .iter()
+                .map(|v| (v.clone(), &conversation as &crate::IsAuthor<'_>)),
         )
         .collect();
     let mine = |source: &str| remembered_by(source) == Some(me);
@@ -25245,15 +25599,19 @@ async fn forget(
         // And what it gave their profile: no version of it keeps what the note said.
         crate::profile::forgotten(store, scope, me, state.fixed(), episode_id).await?;
         crate::phases::mark("forget: profile");
-        let traces = forgot[parts.len() + records.len()..]
-            .iter()
-            .filter(|f| **f)
-            .count();
+        let (traces, shared) = forgot[parts.len() + records.len()..].split_at(copies.len());
+        let [traces, shared] = [traces, shared].map(|f| f.iter().filter(|f| **f).count());
         let mut said = format!("forgot episode {episode_id}");
         if more > 0 {
             said += &format!(
                 ", and {more} other version{} of the same transcript part",
                 if more == 1 { "" } else { "s" }
+            );
+        }
+        if shared > 0 {
+            said += &format!(
+                ", and {shared} other part{} of the same conversation holding some of it",
+                if shared == 1 { "" } else { "s" }
             );
         }
         if traces > 0 {
@@ -25284,6 +25642,49 @@ async fn forget(
         ))
         .into())
     }
+}
+
+/// `/forget {trace}`: every part of one of the caller's own transcripts, in every version, so no one reads any of it
+/// again. All but the first part go in one commit, then the first as [`forget`] takes any part, with the copies made
+/// of the session's exports: stopped between the two, the trace is still listed, and asking again finishes it. The
+/// same answer for a trace that isn't theirs as for one that doesn't exist.
+async fn forget_trace(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    trace: &str,
+) -> Result<()> {
+    let parts = crate::transcripts::own_parts(store, scope, who, trace).await?;
+    let Some((first, rest)) = parts.split_first() else {
+        return Err(ToolError(format!("no trace {trace} of yours in {scope}")).into());
+    };
+    if !rest.is_empty() {
+        let vis = store.fresh_visibility(scope, MAIN).await?;
+        let mut ids: Vec<String> = vec![];
+        for p in rest {
+            ids.push(p.clone());
+            ids.extend(crate::transcripts::other_versions(&vis, p));
+        }
+        let mine = |source: &str| crate::transcripts::is_theirs(source, who.user());
+        let also: Vec<(String, &crate::IsAuthor<'_>)> = ids[1..]
+            .iter()
+            .map(|id| (id.clone(), &mine as &crate::IsAuthor<'_>))
+            .collect();
+        if store
+            .forget_with(scope, who.user(), &ids[0], &mine, &also)
+            .await?
+            .is_none()
+        {
+            return Err(ToolError(format!("no trace {trace} of yours in {scope}")).into());
+        }
+        for id in &ids {
+            if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", id).await {
+                eprintln!("training log: not purged of episode {id}: {e:#}");
+            }
+        }
+    }
+    forget(state, store, scope, who, first).await.map(drop)
 }
 
 /// A person's About you (`/about`), one `op` of: `get` (their basics, switches and lines), `set` (`about`: basics
@@ -25433,13 +25834,18 @@ async fn about_op(
 /// (`crate::about`) is for: never a key (an org's, the keys file's, a recorder or platform acting for someone, or a
 /// provisioner), which is no one's About you and reads none.
 fn themselves(state: &State, via: &SignIn) -> bool {
-    state.fixed()
-        || (via.person
-            && via.key.is_none()
-            && !via.recorded
-            && via.platform.is_none()
-            && via.provisioner.is_none()
-            && !via.operator)
+    state.fixed() || signed_in_themselves(via)
+}
+
+/// Whether this is a person's own sign-in: not a key of any kind (an org's, the keys file's, which `via.key` doesn't
+/// hold, a recorder or platform acting for someone, a provisioner's), nor the operator's.
+fn signed_in_themselves(via: &SignIn) -> bool {
+    via.person
+        && via.key.is_none()
+        && !via.recorded
+        && via.platform.is_none()
+        && via.provisioner.is_none()
+        && !via.operator
 }
 
 /// Who remembered an episode, from its source (see [`provenance`]): a service key's `key:<org>/<name>`, else
@@ -25525,6 +25931,8 @@ async fn remember_here(
 /// none of what reads it: routing and its decisions and embedding calls, the fit and usefulness checks, what is kept
 /// of what the user said, the session's row and the training log. Before, only what was stored was masked, and a
 /// key pasted as a prompt went to every one of those models and was kept whole in the training log.
+///
+/// What `search_sessions` answered leaves a session's trace here too ([`turns::without_answers`]).
 fn said_redacted(mut args: Value) -> Value {
     fn mask(v: &mut Value) {
         if let Some(t) = v.as_str() {
@@ -25549,6 +25957,13 @@ fn said_redacted(mut args: Value) -> Value {
     ] {
         if let Some(v) = o.get_mut(k) {
             mask(v);
+        }
+    }
+    for k in ["conversation_so_far", "transcript"] {
+        if let Some(v) = o.get_mut(k)
+            && let Some(t) = v.as_str().and_then(turns::without_answers)
+        {
+            *v = json!(t);
         }
     }
     // A tool event's arguments and result: the hooks mask them before they send them, other callers may not.
@@ -25930,7 +26345,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         return Err(ToolError("question is required".into()).into());
     }
     // ask_memory answers from the caller's own scope, by the search every caller runs (`universal`): what the
-    // question names, the items source text finds and the facts linked to them, rated in one step.
+    // question names, the items source text finds and the facts linked to them.
     let reads = Reads::alone(session.clone());
     let read = &reads;
     let source_text = move |about: Option<universal::About>| async move {
@@ -25956,8 +26371,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         false,
         &[],
         None,
-        false,
-        Some((Box::new(move |a| Box::pin(source_text(a)) as _), true)),
+        (Box::new(move |a| Box::pin(source_text(a)) as _), true),
         None,
     )
     .await?;

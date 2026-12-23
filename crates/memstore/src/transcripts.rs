@@ -34,7 +34,16 @@
 //! it as any of their episodes, and the operator's export leaves out what was forgotten; forgetting one version of a
 //! part forgets every version of it ([`forgotten`]), and a part its author forgot, or that aged out, is never kept
 //! again: sent again from the same entry it is refused, and a hook that lost its marker sends only what comes after
-//! it ([`held`]). An org whose `pii` setting is on has personal identifiers replaced in it, as in all it stores.
+//! it ([`held`]). A part whose sender says how far it goes (`to`, the entry after its last) ends with a line saying so
+//! ([`ending`]), and one that comes late (a hook's retry), reaching no further than the one kept from the same entry,
+//! doesn't replace it: the answer's `to` says how far the memory has it.
+//!
+//! An org made for people to publish their traces in (`Settings::open_traces`, the operator's to turn on) also lets
+//! each of its members read every member's: [`open_list`] and [`open_read`], through `/browse`. Read only, without
+//! whose each is, and with email addresses and home directories' names masked ([`unnamed`]). What a trace says may
+//! still tell who wrote it. Its author takes a whole one back with `/forget {trace}` ([`own_parts`]).
+//!
+//! An org whose `pii` setting is on has personal identifiers replaced in it, as in all it stores.
 
 use std::collections::HashSet;
 
@@ -162,6 +171,41 @@ fn repo_ok(s: &str) -> bool {
         && !s.chars().any(char::is_control)
 }
 
+/// What a part from entry `from` to entry `to` ends with, a paragraph of its own. Kept in the body, which needs no
+/// column of its own, and not in the source: what reads a source takes the session from its end.
+fn ending(from: u64, to: u64) -> String {
+    format!("\n\nEntries {from} to {to} of the session's transcript.")
+}
+
+/// A kept part's text without its [`ending`], and the entry that says it goes to (None: kept from a sender that
+/// didn't say).
+pub(crate) fn ended(body: &str, from: u64) -> (&str, Option<u64>) {
+    let to = body.rsplit_once("\n\n").and_then(|(text, last)| {
+        let to = last
+            .strip_prefix(&format!("Entries {from} to "))?
+            .strip_suffix(" of the session's transcript.")?;
+        Some((text, to.parse().ok()?))
+    });
+    match to {
+        Some((text, to)) => (text, Some(to)),
+        None => (body, None),
+    }
+}
+
+/// Whether the part `kept` holds every turn of `sent`, one from the same entry: its turns begin with them. Their
+/// first paragraphs, which say what the part is, aren't compared: a hook of another version words them differently.
+fn holds(kept: &str, sent: &str) -> bool {
+    let turns = |t: &str| {
+        t.split_once("\n\n")
+            .map_or(t, |(_, t)| t)
+            .trim()
+            .to_string()
+    };
+    turns(kept)
+        .strip_prefix(&turns(sent))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("\n\n"))
+}
+
 /// `{check: true}` where the scope keeps them: given `harness` and `session_id`, also where the caller's parts of
 /// that session stand, `from` the entry its last part starts at and `bytes` what the parts before it hold. A hook
 /// that lost its marker sends again from there, replacing that part, instead of sending the session twice. Where
@@ -221,7 +265,8 @@ pub async fn kept_in(store: &Store, scope: &Scope) -> Result<bool> {
 }
 
 /// `POST /transcripts`: keeps part of the caller's session transcript `args` as their own episode, signed `signed`
-/// and readable by `acl`. Answers what was kept; `{kept: false, off: true}` where the scope doesn't keep them.
+/// and readable by `acl`. Answers what was kept, and how far the memory has the transcript from there (`to`, where
+/// the part's sender said); `{kept: false, off: true}` where the scope doesn't keep them.
 pub async fn keep(
     store: &Store,
     scope: &Scope,
@@ -262,6 +307,8 @@ pub async fn keep(
             "from is the transcript entry the part starts at, 0 or more",
         ));
     };
+    // The entry after its last. A hook from before it said so sends none.
+    let to = args["to"].as_u64().filter(|to| *to > from);
     let part = text("text");
     if part.trim().is_empty() || part.len() > MAX_TEXT {
         return Err(refuse(format!(
@@ -276,37 +323,92 @@ pub async fn keep(
         true => crate::pii::redact(&body).0,
         false => body,
     };
+    let ends = to.map(|to| ending(from, to)).unwrap_or_default();
     let source = format!("{signed}{SOURCE}{harness}:{repo}:{session}");
     let doc = document(harness, session, from);
     let acl: Vec<&str> = acl.iter().map(String::as_str).collect();
-    let ep = Episode::sourced(&source, body.as_bytes(), &acl)
+    let ep = Episode::sourced(&source, format!("{body}{ends}").as_bytes(), &acl)
         .version_of(&doc)
         .without_text_index();
+    // One at a time, a late part and the hook's next one at once: each is read against what the other kept.
+    let _turn = crate::sessions::one_write(scope, &format!("{}:{doc}", who.user())).await;
+    let kept = |id: &str, to: Option<u64>| {
+        let mut v = json!({"kept": true, "episode_id": id, "document": doc});
+        if let Some(to) = to {
+            v["to"] = json!(to);
+        }
+        v
+    };
+    let forgotten = || json!({"kept": false, "off": false, "forgotten": true, "document": doc});
     // The same part sent again (its answer lost) is no new version: the same source and body are the same id, so
     // no body is read to tell.
     let pinned = store.pin(scope, MAIN).await?;
-    match pinned.vis().version_at(&doc, who, None) {
-        Some((_, id)) if id == ep.episode_id => {
-            return Ok(json!({"kept": true, "episode_id": id, "document": doc}));
+    let vis = pinned.vis();
+    match vis.version_at(&doc, who, None) {
+        Some((_, id)) if id == ep.episode_id => return Ok(kept(id, to)),
+        // One that goes no further than the part kept (a retry that comes late) doesn't replace it. A shorter one
+        // whose turns aren't the kept one's is of a transcript written anew, which does.
+        Some((_, id)) => {
+            if let Some(to) = to
+                && let Some(b) = store
+                    .episode_bodies(scope, vec![id.to_string()])
+                    .await?
+                    .remove(id)
+            {
+                let b = String::from_utf8_lossy(&b);
+                let (text, reaches) = ended(&b, from);
+                let has_it = match reaches {
+                    Some(r) => to == r || (to < r && holds(text, &body)),
+                    None => holds(text, &body),
+                };
+                if has_it {
+                    return Ok(kept(id, reaches));
+                }
+            }
         }
-        Some(_) => {}
         // A part they forgot (or that aged out) isn't kept again.
         None => {
-            if !theirs(store, &pinned, who.user(), &versions(pinned.vis(), &doc))
+            if !theirs(store, &pinned, who.user(), &versions(vis, &doc))
                 .await?
                 .is_empty()
             {
-                return Ok(
-                    json!({"kept": false, "off": false, "forgotten": true, "document": doc}),
-                );
+                return Ok(forgotten());
             }
         }
+    }
+    // Nor one that reaches over a part they forgot, sent then from an entry of its own, or starts within one.
+    let gone: Vec<(u64, Vec<&str>)> = vis
+        .document_versions(&format!("{PREFIX}{harness}/{session}/"))
+        .into_iter()
+        .filter(|(k, _)| vis.version_at(k, who, None).is_none())
+        .filter_map(|(k, v)| Some((parsed(k)?.2, v)))
+        .collect();
+    let mut over: Vec<&str> = gone
+        .iter()
+        .filter(|(at, _)| from < *at && to.is_some_and(|to| *at < to))
+        .flat_map(|(_, v)| v.iter().copied())
+        .collect();
+    let before: std::collections::HashMap<&str, u64> = gone
+        .iter()
+        .filter(|(at, _)| *at < from)
+        .flat_map(|(at, v)| v.iter().map(|id| (*id, *at)))
+        .collect();
+    if !before.is_empty() {
+        let ids = before.keys().map(|id| id.to_string()).collect();
+        let bodies = store.episode_bodies(scope, ids).await?;
+        over.extend(before.iter().filter_map(|(id, at)| {
+            let b = String::from_utf8_lossy(bodies.get(*id)?);
+            ended(&b, *at).1.is_some_and(|to| from < to).then_some(*id)
+        }));
+    }
+    if !theirs(store, &pinned, who.user(), &over).await?.is_empty() {
+        return Ok(forgotten());
     }
     crate::episode_types::check(&ep).map_err(|e| refuse(format!("{e:#}")))?;
     store
         .commit(scope, who.user(), std::slice::from_ref(&ep), &[])
         .await?;
-    Ok(json!({"kept": true, "episode_id": ep.episode_id, "document": doc}))
+    Ok(kept(&ep.episode_id, to))
 }
 
 /// Most bytes of parts' text one admin read hands out ([`read`]): a session keeps up to 32 MB, read a page at a time.
@@ -314,16 +416,16 @@ const PAGE_BYTES: usize = 8 << 20;
 
 /// One person's transcript of one session as its admins read it ([`kept`]): each part's version its author reads
 /// now, in order, as (the entry it starts at, its episode id, when it was sent in µs).
-struct Kept {
-    author: String,
-    harness: String,
-    session: String,
-    repo: String,
-    parts: Vec<(u64, String, i64)>,
+pub(crate) struct Kept {
+    pub author: String,
+    pub harness: String,
+    pub session: String,
+    pub repo: String,
+    pub parts: Vec<(u64, String, i64)>,
 }
 
 /// A part's document's harness, session and entry it starts at.
-fn parsed(doc: &str) -> Option<(&str, &str, u64)> {
+pub(crate) fn parsed(doc: &str) -> Option<(&str, &str, u64)> {
     let mut it = doc.strip_prefix(PREFIX)?.split('/');
     let (harness, session, from) = (it.next()?, it.next()?, it.next()?);
     Some((harness, session, from.parse().ok()?))
@@ -335,8 +437,13 @@ fn parsed(doc: &str) -> Option<(&str, &str, u64)> {
 /// a moment ago through any server is not handed out: for the `/admin` reads alone, which check who may first.
 async fn kept(store: &Store, scope: &Scope) -> Result<Vec<Kept>> {
     let vis = store.fresh_visibility(scope, MAIN).await?;
+    kept_at(store, scope, &vis).await
+}
+
+/// [`kept`], as `vis` holds them: for the index of their turns ([`crate::turns::sync`]), which answers no one.
+pub(crate) async fn kept_at(store: &Store, scope: &Scope, vis: &crate::Vis) -> Result<Vec<Kept>> {
     let rows = store
-        .current_episodes_seen_where(scope, &vis, |source, doc| {
+        .current_episodes_seen_where(scope, vis, |source, doc| {
             doc.is_some_and(|d| d.starts_with(PREFIX)) && is_transcript(source)
         })
         .await?;
@@ -566,4 +673,309 @@ pub async fn read(
         episodes,
         author: Some(k.author),
     }))
+}
+
+/// Rows of [`open_list`] on a page, unless the request asks for fewer or more, and the most it holds.
+const OPEN_PAGE: usize = 50;
+const OPEN_PAGE_MAX: usize = 200;
+/// The longest title an open trace is listed with, in characters.
+const OPEN_TITLE: usize = 200;
+
+/// The most titles held ([`titles`]).
+const OPEN_TITLES: usize = 20_000;
+
+/// A trace of an org whose members read each other's.
+struct Open {
+    kept: Kept,
+}
+
+impl Open {
+    fn first_at(&self) -> i64 {
+        self.kept
+            .parts
+            .iter()
+            .map(|p| p.2)
+            .min()
+            .unwrap_or_default()
+    }
+
+    fn last_at(&self) -> i64 {
+        self.kept
+            .parts
+            .iter()
+            .map(|p| p.2)
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Names it apart from another person's of the same session id, saying nothing of whose it is.
+    fn id(&self) -> String {
+        format!(
+            "{}/{}/{}",
+            self.kept.harness,
+            self.kept.session,
+            self.first_at()
+        )
+    }
+
+    fn json(&self, me: &str, title: Option<String>) -> Value {
+        json!({
+            "id": self.id(),
+            "title": title,
+            "harness": self.kept.harness,
+            "repo": unnamed(&self.kept.repo),
+            "parts": self.kept.parts.len(),
+            "first_at": at(self.first_at()),
+            "last_at": at(self.last_at()),
+            "mine": crate::people::directory::user_id(&self.kept.author) == me,
+        })
+    }
+}
+
+/// The traces of `scope` its members may read, newest first: every transcript kept, but one whose every logged
+/// session its person ended discarded.
+async fn open(store: &Store, scope: &Scope) -> Result<Vec<Open>> {
+    let log = crate::sessions::list(store, scope).await?;
+    let mut ran: std::collections::HashMap<(String, &str, &str), Vec<&crate::qa_log::Logged>> =
+        Default::default();
+    for l in log.iter().map(|l| &**l) {
+        if let Some((h, s)) = of_session(l) {
+            ran.entry((crate::people::directory::user_id(&l.asker), h, s))
+                .or_default()
+                .push(l);
+        }
+    }
+    let mut out: Vec<Open> = kept(store, scope)
+        .await?
+        .into_iter()
+        .filter(|k| !k.parts.is_empty())
+        .filter_map(|k| {
+            let key = (
+                crate::people::directory::user_id(&k.author),
+                k.harness.as_str(),
+                k.session.as_str(),
+            );
+            let sessions = ran.get(&key).map(Vec::as_slice).unwrap_or_default();
+            if !sessions.is_empty() && sessions.iter().all(|l| crate::sessions::discarded(l)) {
+                return None;
+            }
+            Some(Open { kept: k })
+        })
+        .collect();
+    out.sort_by_cached_key(|o| (std::cmp::Reverse(o.last_at()), o.id()));
+    Ok(out)
+}
+
+/// What each of `traces` is listed under: the first thing its person asked in the first part still kept, masked as its
+/// text is. Never from the session's record, which keeps what was asked after the part that says it is forgotten or
+/// aged out. None where that part asks nothing. Held by the part's episode, whose text never changes.
+async fn titles(store: &Store, scope: &Scope, traces: &[&Open]) -> Result<Vec<Option<String>>> {
+    static HELD: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let firsts: Vec<&str> = traces
+        .iter()
+        .filter_map(|o| o.kept.parts.first().map(|p| p.1.as_str()))
+        .collect();
+    let mut out: std::collections::HashMap<String, Option<String>> = {
+        let held = HELD.lock().unwrap();
+        firsts
+            .iter()
+            .filter_map(|id| Some((id.to_string(), held.get(*id)?.clone())))
+            .collect()
+    };
+    let missing: Vec<String> = firsts
+        .iter()
+        .filter(|id| !out.contains_key(**id))
+        .map(|id| id.to_string())
+        .collect();
+    // A few at a time: a part is up to a few MB.
+    for ids in missing.chunks(8) {
+        let read: Vec<(String, Option<String>)> = store
+            .episode_bodies(scope, ids.to_vec())
+            .await?
+            .into_iter()
+            .map(|(id, body)| (id, asked_first(&String::from_utf8_lossy(&body))))
+            .collect();
+        let mut held = HELD.lock().unwrap();
+        if held.len() + read.len() > OPEN_TITLES {
+            held.clear();
+        }
+        held.extend(read.iter().cloned());
+        out.extend(read);
+    }
+    Ok(traces
+        .iter()
+        .map(|o| out.get(&o.kept.parts.first()?.1).cloned().flatten())
+        .collect())
+}
+
+/// The first line of the first thing the person asked in a part's text (its `User:` turns, each line of one indented),
+/// past what the harness said for them.
+fn asked_first(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    while let Some(l) = lines.next() {
+        if l != "User:" {
+            continue;
+        }
+        let said = lines
+            .by_ref()
+            .take_while(|l| l.starts_with("  "))
+            .map(str::trim)
+            .find(|l| !l.is_empty());
+        if let Some(t) = said.filter(|t| crate::sessions::an_ask(t)) {
+            // Masked before it is cut: half an address is no address to the mask.
+            return Some(unnamed(t).chars().take(OPEN_TITLE).collect());
+        }
+    }
+    None
+}
+
+/// The one of `all` that `id` names ([`Open::id`]), exactly: never another of the same session id, which may be
+/// someone else's. A session's first part sent again while it runs is dated again, so its trace is listed anew.
+fn named(all: Vec<Open>, id: &str) -> Option<Open> {
+    all.into_iter().find(|o| o.id() == id)
+}
+
+/// `/browse {op: "open_traces"}`: the traces every member of the org may read, newest first, from `offset`, at most
+/// `limit`; with `mine`, the reader's own alone. The caller has checked that the org opens them to `who`.
+pub async fn open_list(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    req: &Value,
+) -> Result<Value> {
+    let me = crate::people::directory::user_id(who.user());
+    let offset = req["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = req["limit"]
+        .as_u64()
+        .map_or(OPEN_PAGE, |n| n as usize)
+        .clamp(1, OPEN_PAGE_MAX);
+    let mut all = open(store, scope).await?;
+    if req["mine"] == true {
+        all.retain(|o| crate::people::directory::user_id(&o.kept.author) == me);
+    }
+    let page: Vec<&Open> = all.iter().skip(offset).take(limit).collect();
+    let traces: Vec<Value> = page
+        .iter()
+        .zip(titles(store, scope, &page).await?)
+        .map(|(o, title)| o.json(&me, title))
+        .collect();
+    let next = offset.saturating_add(traces.len());
+    Ok(json!({
+        "traces": traces,
+        "total": all.len(),
+        "next_offset": (next < all.len()).then_some(next),
+    }))
+}
+
+/// `/browse {op: "open_trace", id, from?}`: one of [`open_list`]'s with its text, a page of parts at a time as
+/// [`read`] gives it. None where none is named so (any more).
+pub async fn open_read(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    req: &Value,
+) -> Result<Option<Value>> {
+    let id = req["id"].as_str().unwrap_or_default();
+    let Some(o) = named(open(store, scope).await?, id) else {
+        return Ok(None);
+    };
+    let from = req["from"].as_u64().unwrap_or(0);
+    let k = &o.kept;
+    let Some(page) = read(store, scope, Some(&k.author), &k.harness, &k.session, from).await?
+    else {
+        return Ok(None);
+    };
+    let title = titles(store, scope, &[&o]).await?.pop().flatten();
+    let mut v = o.json(&crate::people::directory::user_id(who.user()), title);
+    v["text"] = json!(unnamed(page.value["text"].as_str().unwrap_or_default()));
+    v["next_from"] = page.value["next_from"].clone();
+    Ok(Some(v))
+}
+
+/// The parts of `who`'s own trace `id` ([`Open::id`]), for `/forget {trace}`: never another person's, which reads as
+/// none. Theirs whether or not the org opens traces.
+pub async fn own_parts(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+) -> Result<Vec<String>> {
+    let me = crate::people::directory::user_id(who.user());
+    let mine: Vec<Open> = kept(store, scope)
+        .await?
+        .into_iter()
+        .filter(|k| crate::people::directory::user_id(&k.author) == me)
+        .map(|kept| Open { kept })
+        .collect();
+    Ok(named(mine, id)
+        .map(|o| o.kept.parts.into_iter().map(|p| p.1).collect())
+        .unwrap_or_default())
+}
+
+/// `text` without the two things in a trace that name a person by their form: email addresses (`[email]`), and the
+/// name of a home directory (`/Users/<name>`, `/home/<name>`, `\\Users\\<name>`, and `-Users-<name>`, as Claude Code
+/// names a project's folder), which becomes `user`. A name written any other way stays.
+fn unnamed(text: &str) -> String {
+    let mut out = text.to_string();
+    for home in ["/Users/", "/home/", "\\Users\\", "-Users-", "-home-"] {
+        out = homes(&out, home);
+    }
+    emails(&out)
+}
+
+fn homes(text: &str, home: &str) -> String {
+    let dashed = home.starts_with('-');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(home) {
+        let (before, after) = rest.split_at(i + home.len());
+        out.push_str(before);
+        // Quoted in JSON, a Windows path has each separator more than once.
+        let name = after.trim_start_matches('\\');
+        out.push_str(&after[..after.len() - name.len()]);
+        let end = name
+            .find(|c: char| {
+                !(c.is_alphanumeric() || matches!(c, '_' | '.') || (c == '-' && !dashed))
+            })
+            .unwrap_or(name.len());
+        if end > 0 {
+            out.push_str("user");
+        }
+        rest = &name[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn emails(text: &str) -> String {
+    let local = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('@') {
+        let (before, after) = (&rest[..i], &rest[i + 1..]);
+        let user = &before[before.trim_end_matches(local).len()..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
+            .unwrap_or(after.len());
+        let domain = after[..end].trim_end_matches(['.', '-']);
+        let address = !user.is_empty()
+            // A git remote's (`git@host:owner/repo`) names no one.
+            && user != "git"
+            && domain.rsplit_once('.').is_some_and(|(host, tld)| {
+                !host.is_empty() && tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+            });
+        if address {
+            out.push_str(&before[..before.len() - user.len()]);
+            out.push_str("[email]");
+            rest = &after[domain.len()..];
+        } else {
+            out.push_str(before);
+            out.push('@');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }

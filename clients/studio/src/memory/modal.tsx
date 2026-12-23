@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Icon } from "./ui";
 
 /** A dialog over the page: closed by its ×, Escape, or a click outside it. */
@@ -59,4 +59,46 @@ export function Modal({
       </div>
     </div>
   );
+}
+
+type Ask = { title: string; body: React.ReactNode; action: string; danger?: boolean };
+
+/** A confirmation in Studio's own dialog: `ask` resolves true on its action, false on Cancel, ×, Escape or a click
+ * outside. Render `dialog` anywhere in the component. */
+export function useConfirm() {
+  const [q, setQ] = useState<(Ask & { done: (ok: boolean) => void }) | null>(null);
+  const ask = (a: Ask) =>
+    new Promise<boolean>((resolve) =>
+      setQ({
+        ...a,
+        done: (ok) => {
+          setQ(null);
+          resolve(ok);
+        },
+      }),
+    );
+  const dialog = q && (
+    <Modal
+      title={q.title}
+      onClose={() => q.done(false)}
+      footer={
+        <>
+          <button type="button" className="btn rs-confirm-cancel" onClick={() => q.done(false)}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className={q.danger ? "btn rs-btn-danger" : "btn btn-primary"}
+            autoFocus
+            onClick={() => q.done(true)}
+          >
+            {q.action}
+          </button>
+        </>
+      }
+    >
+      <p className="rs-confirm-body">{q.body}</p>
+    </Modal>
+  );
+  return [ask, dialog] as const;
 }

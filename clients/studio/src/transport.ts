@@ -42,11 +42,10 @@ export function retryable(e: unknown): boolean {
  *
  * - `browse`  `{op, path?, id?, limit?, after?, days?}`: memstore's `/browse` (the tree, an episode, the
  *             branches, the schema, advice usage).
- * - `search`  `{query}`: the 30 best-matching facts, answered as `{facts}` (memstore's `/search` answers
- *             `{replies: [[...facts]]}` to `{calls: [[query, 30, -1]]}`). With `{query, options, cursor?}`:
- *             one search for everything, answered as memstore's `/search` answers its sixth argument
- *             (`{calls: [[query, 30, -1, null, cursor, options]]}`): `{named, hits, passages, groups, counts,
- *             judged, cursor}`. A host that doesn't pass `options` on answers `{facts}`, and the page shows those.
+ * - `search`  `{query, options, cursor?}`: one search for everything, answered as memstore's `/search` answers
+ *             it (`{calls: [[query, 30, -1, null, cursor, options]]}`): `{named, hits, passages, groups, counts,
+ *             cursor}`. There is no search of the facts alone: `/search` answers this with options or
+ *             without.
  * - `me`      `{}`: who the memory says the caller is (memstore's `GET /me`).
  * - `lessons` `{space?, person?, key?, since?, limit?}`: what the memory learned (memstore's `/lessons`).
  * - `mcp`     `{method: "tools/list" | "tools/call", params?}`: one JSON-RPC call to memstore's `/mcp`, answered
@@ -80,6 +79,7 @@ export function retryable(e: unknown): boolean {
  * - `trace_replay`  `{op: "open", trace_id, span_id}`, `{op: "run", trace_id, span_id, messages?, model?, params?:
  *             {temperature?, max_tokens?}}`: a model call from a trace the caller reads, opened as its span carries it
  *             and asked again on a model the engine offers (memstore's `/traces/replay`). Nothing is kept.
+ * - `forget`  `{trace}`: deletes one of the reader's own transcripts whole, for everyone (memstore's `/forget`).
  *
  * The selection's team and branch go along (`?team=`, `?branch=`); its org is the transport's to place (a
  * console names it in its own path; the local server serves one memory and names none).
@@ -100,7 +100,8 @@ export type Area =
   | "trace_sets"
   | "trace_queues"
   | "trace_monitors"
-  | "trace_replay";
+  | "trace_replay"
+  | "forget";
 
 /**
  * Whether a transport reaches what a group of sections needs: `true`, `false` (the sections are hidden), or
@@ -144,6 +145,18 @@ export interface Capabilities {
    * `held_approve` and `held_reject`. A local server's own caller's alone, on its local port; a console has none.
    */
   held?: Capability;
+  /**
+   * Every member's traces (`browse` `open_traces` and `open_trace`) and deleting one's own (`forget`): Traces
+   * shows them. `"probe"`: where `/me` says the caller reads them (`open_traces`: the org opens its members' traces to each
+   * other). A server before them says nothing, and Traces is as it was.
+   */
+  openTraces?: Capability;
+  /**
+   * The live feed (`browse` `{op: "live"}`): Feed, the memory's open agent sessions right now. `"probe"`: where
+   * `/me` says the caller reads it (`live_feed`: the org's feed is on; on `serve --local`, its own caller), so the
+   * page appears once an admin turns it on. A server before the feed says nothing, and the page is hidden there.
+   */
+  live?: Capability;
   /**
    * Removing one fact for every reader (`admin`'s `retract_facts`), only that fact: an entity page's "Remove this
    * fact". A local server's own caller's alone, on its local port; a console has none.
@@ -383,6 +396,10 @@ export type Resolved = {
   about: boolean;
   /** Context: unless given as false, or probed and `/me` doesn't say the org has it. */
   context: boolean;
+  /** Traces shows every member's: given, or `/me` says the caller reads them. */
+  openTraces: boolean;
+  /** Feed: given, or `/me` says the caller reads the org's live feed. */
+  live: boolean;
 };
 
 /**
@@ -402,6 +419,8 @@ interface MeCapabilities {
       advice_everyone?: boolean;
       about?: boolean;
       context?: boolean;
+      open_traces?: boolean;
+      live_feed?: boolean;
     }
   >;
 }
@@ -424,6 +443,8 @@ async function told(
       /** The pages `/me` says the org has; none where it doesn't say. */
       about: boolean;
       context: boolean;
+      openTraces: boolean;
+      live: boolean;
     }
   | undefined
 > {
@@ -440,11 +461,13 @@ async function told(
   const write = inOrg(me?.memberships)?.role !== "viewer";
   const c = inOrg(me?.capabilities);
   if (!me?.capabilities || typeof me.capabilities !== "object")
-    return { write, everyone: false, about: false, context: false };
+    return { write, everyone: false, about: false, context: false, openTraces: false, live: false };
   return {
     everyone: c?.advice_everyone === true,
     about: c?.about === true,
     context: c?.context === true,
+    openTraces: c?.open_traces === true,
+    live: c?.live_feed === true,
     can: {
       admin: c?.admin === true && c.activity !== false,
       review: c?.review === true,
@@ -466,7 +489,9 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
     write === "probe" ||
     keys.some((k) => caps[k] === "probe") ||
     caps.about === "probe" ||
-    caps.context === "probe"
+    caps.context === "probe" ||
+    caps.openTraces === "probe" ||
+    caps.live === "probe"
       ? await told(t, sel)
       : undefined;
   const one = async (k: keyof typeof PROBES): Promise<boolean> => {
@@ -507,6 +532,8 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
     about: caps.about === "probe" ? (said?.about ?? false) : caps.about === true,
     context:
       caps.context === "probe" ? (said?.context ?? false) : caps.context !== false,
+    openTraces: caps.openTraces === "probe" ? (said?.openTraces ?? false) : caps.openTraces === true,
+    live: caps.live === "probe" ? (said?.live ?? false) : caps.live === true,
   };
 }
 
@@ -526,6 +553,8 @@ export function given(t: Transport): Resolved {
     write: c.write !== false,
     about: c.about === true,
     context: c.context === undefined || c.context === true,
+    openTraces: c.openTraces === true,
+    live: c.live === true,
   };
 }
 

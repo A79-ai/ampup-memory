@@ -1369,6 +1369,9 @@ async fn list_now(
         .zip(&proposals)
         .map(|((s, (g, _)), p)| {
             let mut v = row(s, g, p);
+            if s.origin == Origin::Imported {
+                v["share"] = json!(shared_with(session, s));
+            }
             if s.origin == Origin::Repo
                 && let Some(h) = hidden.iter().find(|h| {
                     twin_key(&h.name) == twin_key(&s.name)
@@ -2526,6 +2529,75 @@ pub async fn retire_copy(store: &Store, scope: &Scope, by: &str, t: &Twins) -> R
     Ok(json!({
         "retired": t.imported.key, "kept": t.repo.key, "versions": retracted.len(), "votes_moved": moved,
     }))
+}
+
+/// Who imported `s`, an imported skill: its own key's owner, else the importer of its first version
+/// (`skill-import:<who>:<name>`), as [`import`] decides whose a shared skill is.
+pub async fn importer(session: &Session, store: &Store, s: &Skill) -> Result<Option<String>> {
+    if s.owner.is_some() {
+        return Ok(s.owner.clone());
+    }
+    let Some(first) = versions_of(session, &s.key).into_iter().next() else {
+        return Ok(None);
+    };
+    let everything = Principal::from_parts("skill-import".into(), vec![]).reading_all();
+    let source = session
+        .episode_sources(store, &everything, std::slice::from_ref(&first))
+        .await?
+        .remove(&first)
+        .map(|(src, _)| src)
+        .unwrap_or_default();
+    Ok(source
+        .strip_prefix(IMPORT_SOURCE)
+        .and_then(|rest| rest.rsplit_once(':'))
+        .map(|(user, _)| user.to_string()))
+}
+
+/// Who reads a skill: its version's ACL.
+pub fn readers(session: &Session, s: &Skill) -> Vec<String> {
+    session
+        .vis()
+        .acls
+        .get(s.episode_id.as_str())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Who reads an imported skill, as an import says it (`me`, `group:<g>` or `org`): its version's ACL.
+pub fn shared_with(session: &Session, s: &Skill) -> String {
+    let acl = readers(session, s);
+    if acl.iter().any(|a| a == "*") {
+        return Share::Org.said();
+    }
+    match acl.iter().find_map(|a| a.strip_prefix("group:")) {
+        Some(g) => Share::Group(g.to_string()).said(),
+        None => Share::Me.said(),
+    }
+}
+
+/// Deletes an imported skill, every version of it, for every reader. Released, not deleted for good: the same
+/// SKILL.md imported again later is a skill again (its versions' ids are their source and text).
+pub async fn delete(store: &Store, scope: &Scope, by: &str, s: &Skill) -> Result<Value> {
+    if s.origin != Origin::Imported {
+        return Err(Refused(format!(
+            "{} isn't an imported skill: a repository's skill is removed from its repository",
+            s.key
+        ))
+        .into());
+    }
+    let session = store.pin(scope, crate::MAIN).await?;
+    let versions: Vec<crate::AclTarget> = versions_of(&session, &s.key)
+        .into_iter()
+        .map(crate::AclTarget::Episode)
+        .collect();
+    let deleted = store.release_all(scope, by, &versions).await?;
+    crate::kept_answers::changed(&scope.namespace(), "an imported skill deleted");
+    eprintln!(
+        "skills {scope}: {} deleted by {by}: {} versions",
+        s.key,
+        deleted.len()
+    );
+    Ok(json!({"deleted": s.key, "versions": deleted.len()}))
 }
 
 /// Merges an imported copy's text into its repository: a revision of the repository's skill whose text is the copy's,

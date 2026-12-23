@@ -47,8 +47,20 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   path or a command's first word). Only the session's owner sends one (anyone else's gets 404), and who started it,
   its harness and its repository come from the session's own record. It is kept in the server's memory alone, for
   2 minutes after the last one, and goes at once when the session ends or its person is forgotten. Readers of the
-  memory it runs in read it with `/browse {"op": "live"}`, while the org's `live_feed` setting is on (403 while off;
-  always on for `serve --local`, whose one caller reads it).
+  memory it runs in read it with `/browse {"op": "live"}` (and agents with the MCP tool `working_now`), while the
+  org's `live_feed` setting is on (403 while off; always on for `serve --local`, whose one caller alone reads it and
+  whose sessions alone it holds: a person named in `x-memstore-user` is told `{"live_feed": false}`). Each session
+  there has a `task`, what it was asked to do in a few words, once the routing model has written it from the
+  session's first request (null before, and where the server has no routing model); readers see that line, never the
+  request. Its `last` step is null until its first heartbeat. A session on the same work as others of the same read
+  (the same repository, and task lines that name the same issue or say most of the same) lists them in `same_work`,
+  each `{key, why}`. The Studio's Feed page shows this read, listed while `/me` says `live_feed`.
+- `/browse {"op": "open_traces", "mine"?, "limit"?, "offset"?}` lists every member's session transcripts, newest first,
+  to each member of an org whose `open_traces` setting is on (403 otherwise, to every key, and in a team's memory):
+  `{traces: [{id, title, harness, repo, parts, first_at, last_at, mine}], total, next_offset}`. `{"op": "open_trace",
+  "id", "from"?}` reads one's `text`, a page at a time (`next_from`). Neither says whose a trace is, and email
+  addresses and home directories' names are masked; what the text itself says may still tell. `/me`'s
+  `capabilities.open_traces` says whether the caller reads them.
 - `/sessions/prs` reports what became of a pull request a session opened or pushed to (`merged`, `closed`,
   `reverted`, `regression`). A revert or a regression marks its sessions failed; a merge marks them succeeded
   (0.5, then 1 once it has stood 14 days).
@@ -59,17 +71,19 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 
 | Route | Body | What it reads |
 |---|---|---|
-| `POST /search` | `{"data": [[row, query, k?, valid_at_µs?, snippet_chars?, page?, options?]]}` | Facts, ranked by keyword and meaning (`k` default 10; a negative `valid_at` searches all history). With `options` (`true`, or an object of `start_date`, `end_date`, `episode_type`, `kinds`, as `search_memory` names them), every kind of thing at once ([below](#one-search-for-everything)). When the source text can't be searched in time, the facts still answer and `partial` names what was left out |
+| `POST /search` | `{"data": [[row, query, k?, valid_at_µs?, snippet_chars?, page?, options?]]}` | Every kind of thing at once ([below](#one-search-for-everything)): what the query names, the episodes whose text matches, and the facts one link from them (`k` default 10; a negative `valid_at` searches all history). `options` (`true`, or an object of `start_date`, `end_date`, `episode_type`, `kinds`, as `search_memory` names them) narrows it; without them the answer is the same object. When the source text can't be searched in time, the facts still answer and `partial` names what was left out |
 | `POST /query` | `{"data": [[row, <query JSON>]]}` | Typed queries, passages, metrics ([schemas-and-queries.md](schemas-and-queries.md)) |
 | `POST /episode` | `{"data": [[row, episode_id, near_text?, max_chars?]]}` | An episode's text; `episode_id` may be a passage id a search showed (`9b26c2aadfb65ce3#0`) |
 | `POST /document` | `{"data": [[row, key, at_µs?, max?]]}` | A document's version at a time; a key ending in `/` lists |
+| `POST /turns/search` | `{query?, session_id?, app?, role?, since?, until?, limit?}` | The caller's own past sessions, by keyword ([below](#your-own-sessions)) |
+| `POST /turns/read` | `{session_id, app?, from_seq?, limit?}` | One of the caller's own sessions, its turns in order |
 | `POST /browse` | `{op, path?, …}` | Memory as file trees: `sources/`, `entities/`, `skills/` |
 | `POST /facts/list` | `{entity?, entity_type?, predicate?, source?, tags?, status?, text?, limit?, cursor?}` | Facts the caller may read, newest first |
 | `POST /advice/list` | `{space?, category?, situation?, text?, …}` | Situations whose advice the caller may read, with evidence tallies |
 | `POST /lessons` | `{space?, person?, key?, since?, limit?, days?, as_usage?}` | What it learned: each lesson with the runs it came from and the sessions it was served in, and how each went |
 | `POST /brief` | `{subject, refresh?}` | Where a subject stands (needs `extract.aggregates`) |
 | `POST /pin` | `{ttl_secs?}`, `{renew}`, `{release}` | A leased pin; read through it with `x-memstore-at: pin_…` or `?at=` |
-| `GET /me` | | The caller, their groups, selected scope and its `org`, memberships, the org's memory profile, and `capabilities`: for each org they belong to, `{admin, activity, review, lessons, advice_everyone}`, what the `/admin` reads of its admins, owner review, `/lessons` and `advice_usage` with `"person": "*"` would answer them (from the directory, so an org whose cell is down still says) |
+| `GET /me` | | The caller, their groups, selected scope and its `org`, memberships, the org's memory profile, and `capabilities`: for each org they belong to, `{admin, activity, review, lessons, advice_everyone, about, context, live_feed}`, what the `/admin` reads of its admins, owner review, `/lessons`, `advice_usage` with `"person": "*"`, `/about`, the context and the live feed (`/browse {"op": "live"}`) would answer them (from the directory, so an org whose cell is down still says) |
 | `GET /doctor` | | What the memory runs for this caller: extraction, compiling, advice and its evidence bar |
 | `GET /ready` | | 503 during startup, shutdown, or blocked directory or writer state. 200 when ready to receive traffic |
 
@@ -102,29 +116,27 @@ answers with three lists, in this order:
   entities the hybrid list's first 5 rows are about: at most 20, less every fact that cites an episode the hybrid
   list already holds. Facts that only match the query's words or meaning are not part of this answer.
 
-Where the scope is ranked by the decisions model, it rates the rows of both lists together, once. The hybrid rows
-are sorted by that score and cut at its one steep step, if there is one: the rows above the step are kept and the
-rest dropped. A step is steep when the scores above and below it differ by `AMPUP_MEMORY_RANK_STEP_HEIGHT` (0.3) on
-average and fall by `AMPUP_MEMORY_RANK_STEP_STEEP` (0.5) of that within three rows. With no steep step every hybrid
-row is kept, unless the best scores under `AMPUP_MEMORY_RANK_STEP_EMPTY_BELOW` (0.2), which keeps none. The graph
-rows follow, sorted by their score and never cut. When the model fails or is late, the hybrid rows come as found
-and the graph rows are left out; where no model ranks the scope, both lists come as found. With `options`,
-`/search` answers:
+No model rates the rows. The hybrid rows come in the hybrid search's order and are cut at the one steep drop in
+their scores, if there is one. A row's score is the hybrid search's own: the reciprocal-rank fusion of its keyword
+and meaning rankings, scaled so that a row first in both scores 1, a row first in one alone 1/2, and a row 50th in
+one alone about 0.27. The rows that score at least the lowest one above the drop are kept and the rest dropped. A
+drop is steep when the scores above and below it differ by `AMPUP_MEMORY_RANK_STEP_HEIGHT` (0.3) on average and fall
+by `AMPUP_MEMORY_RANK_STEP_STEEP` (0.5) of that within three rows. With no steep drop, every hybrid row is kept. The
+graph rows follow in the walk's order, never cut. With `options` or without, `/search` answers:
 
 ```json
 {"named": [{"kind": "pr", "title": "…", "episode_id": "…", "source": "github:acme/app#413", "named": true, …}],
- "hits": [{"kind": "fact", "source_kind": "github", "judged": 0.91, …}],
- "passages": [{"kind": "advice", "title": "…", "text": "…", "judged": 0.84, …}],
- "groups": ["advice", "pr", "fact"], "counts": {"fact": 12, "advice": 1, "pr": 2}, "judged": true,
+ "hits": [{"kind": "fact", "source_kind": "github", …}],
+ "passages": [{"kind": "advice", "title": "…", "text": "…", "score": 0.0328, …}],
+ "groups": ["advice", "pr", "fact"], "counts": {"fact": 12, "advice": 1, "pr": 2},
  "cursor": "…"}
 ```
 
-`groups` names the kinds, those named first, then the hybrid list's in order of their best row, then `fact`, for a
+`groups` names the kinds, those named first, then the hybrid list's in order of their first row, then `fact`, for a
 page to show a group per kind; `counts` how many rows of each this page answers with. `named`, `passages`, `groups`
-and `counts` come on the first page only. `"kinds": ["pr", "ticket"]` narrows the lists to those kinds (`"fact"`
-among them keeps the graph list). A caller that passes no options, or asks for `"kinds": ["fact"]` alone, gets a
-search of the facts themselves, by keyword, meaning and the graph, as before: there the decisions model's ratings
-keep the facts that score at least `AMPUP_MEMORY_RANK_JUDGED_MIN` (0.6).
+and `counts` come on the first page only. `"kinds": ["pr", "ticket"]` narrows the rows to those kinds and leaves the
+graph list out. `fact` is not a kind to ask for: facts are no longer searched by themselves, only reached by the
+graph walk. Before this, a caller that passed no options got a bare list of facts; it now gets this object.
 
 `/browse` operations: `ls` (a folder's children, paged with `limit` and `after`), `episode` (text and the facts
 citing it, with when it reached memory, `recorded_at`, and who may read it, `readers`), `episodes` (the source
@@ -152,6 +164,25 @@ lists nothing for a note the caller may not read; with `"person": "*"`, each per
 curl -s localhost:8080/browse -d '{"op": "ls", "path": ["sources"]}'
 curl -s localhost:8080/browse -d '{"op": "ls", "path": ["entities", "deal", "42"]}'
 ```
+
+### Your own sessions
+
+`/turns/search` and `/turns/read` answer from the transcripts the coding-agent hooks keep
+([coding-agents.md](coding-agents.md)), to the person whose sessions they are and to nobody else. Another member, an
+admin, the operator and every service key get the answer an unknown session gets. `/search` and `/advice` never return a
+turn.
+
+- `/turns/search` with a `query` answers `{turns: [{session_id, app, repo, seq, role, at, episode_id, unit, snippet}],
+  partial}`, best match first. `role` is `user`, `assistant` or `tool` (a tool's call or its result). `since` and `until`
+  are dates or RFC 3339 times. `limit` is 10 by default, 50 at most. `partial: true` says that so much was sent lately
+  that some of it wasn't searched yet. The first 8 KB of a turn are searched.
+- With no `query` it answers `{sessions: [{session_id, app, repo, title, first_at, last_at}], more}`, newest first.
+- `/turns/read` answers `{session_id, turns: [{…, text}], next_seq}`, from turn `from_seq` on, 20 turns by default, 200 or
+  about 1 MB at most. `next_seq` is where the next page starts, or null.
+
+`seq` orders a session's turns and stays the same when a part of the transcript is sent again. It has gaps: it is the
+transcript entry the turn's part starts at times 1,000,000, plus the turn's paragraph in that part (`unit`, which
+`get_episode` takes as `around: "p<unit>"` with the `episode_id`). `at` is when the part was sent.
 
 ### What it learned: `/lessons`
 
@@ -213,7 +244,7 @@ as if it didn't exist.
 | `POST /ingest` | an org's `ingest` key, the operator, or `serve --local`'s caller on its own port | `{episodes: [{source, occurred_at (µs), acl, about?, index_text?, document?, replaces_source?, body}]}`, 1 to 500, up to 8 MiB, one commit |
 | `POST /facts` | a caller who may read and write | `{facts: [{entity, predicate, value, quote, source_episodes, valid_from?}]}`, 1 to 500 |
 | `POST /close` | a caller who may write | `{fact_id, reason, when?, acl?}` |
-| `POST /forget` | the note's author | `{episode_id}` |
+| `POST /forget` | the note's author | `{episode_id}`, or `{trace}`: one of your own transcripts whole, by its `/browse {"op": "open_traces"}` id |
 | `POST /retract` | the operator, an org admin, or an ingest key for its own records | `{source_prefix \| source \| episode_id, except?, hold?}` |
 | `POST /acl` | admin key | `{source_prefix \| source \| episode_id, acl}` |
 | `POST /feedback` | a person who may read the fact | `{fact_id, signal: positive \| negative \| very_negative, reason?}` |

@@ -7,8 +7,10 @@ import { forgeName, GITLAB_MARK, repoOfKey } from "../studio/forge";
 import { usePoll } from "./poll";
 import { Icon, Logo } from "./ui";
 import { useOrgLabel } from "./orgLabel";
-import { Modal } from "./modal";
+import { Modal, useConfirm } from "./modal";
 import { ImportSkills } from "./importSkills";
+import { audience } from "./entity";
+import "./playground.css";
 import { useOption } from "./hashOptions";
 import { SessionTable, WentChip } from "../studio/sessionTable";
 import {
@@ -82,6 +84,8 @@ type Summary = {
   title?: string | null;
   repo: string | null;
   path: string | null;
+  /** An imported skill kept as its importer's own: who imported it. */
+  owner?: string | null;
   /** When the version read was written (µs). */
   at?: number;
   graded: Graded;
@@ -96,6 +100,7 @@ type Row = Pick<
   Summary,
   | "key"
   | "name"
+  | "owner"
   | "origin"
   | "title"
   | "repo"
@@ -108,6 +113,8 @@ type Row = Pick<
     "uses" | "succeeded" | "failed" | "last_used" | "recent"
   >;
   proposal: Pick<Proposal, "verdict" | "stale" | "pr" | "approved"> | null;
+  /** An imported skill's readers: "me" (its importer), "org" or "group:<g>". */
+  share?: string;
 };
 /** A session that used a skill. Who ran it and its task are absent where the reader may not see them. */
 type Use = {
@@ -126,6 +133,13 @@ type Detail = Omit<Summary, "proposal"> & {
   body: string;
   proposal: Proposal | null;
   may_review: boolean;
+  /** An imported skill this reader may delete: they imported it, or they are an admin. */
+  may_delete?: boolean;
+  /** An imported skill's readers (its ACL), and who reads it as an import says it: `me`, `group:<g>` or `org`. */
+  readers?: string[];
+  share?: string;
+  /** Whether this reader may change who reads it (by importing it again): they imported it. */
+  may_share?: boolean;
   /** A repository's skill the team imported a copy of too (both read by this reader): the copy, and whether it is the
    * same file. The repository's comes first: the copy is hidden from this reader's list. */
   imported_copy?: {
@@ -144,6 +158,8 @@ type Detail = Omit<Summary, "proposal"> & {
 type Paged = {
   skills: Row[];
   may_review?: boolean;
+  /** Who reads it, as a row's `owner` names them. */
+  me?: string;
   total?: number;
   attention_total?: number;
   repo_total?: number;
@@ -1302,12 +1318,18 @@ function Sessions({ d, onTrace }: { d: Detail; onTrace: (id: string) => void }) 
 function SkillPage({
   sel,
   skill,
+  me,
   onBack,
   onClose,
   onTrace,
+  onDeleted,
 }: {
   sel: Selection;
   skill: string;
+  /** Who reads the memory, as a skill's readers name them. */
+  me?: string;
+  /** Deleted: the list read again, the skill closed. */
+  onDeleted: () => void;
   /** Narrow, back to the list. */
   onBack: () => void;
   /** Closes the skill, back to the list alone. */
@@ -1383,6 +1405,73 @@ function SkillPage({
       .catch((e: Error) => setError(e.message))
       .finally(() => setCopyBusy(false));
   };
+  // Who reads it changed (imported again for other readers, with the same text): every version of it, from then on.
+  const [sharing, setSharing] = useState(false);
+  const [ask, askDialog] = useConfirm();
+  const reshare = async (share: string) => {
+    if (!d || share === d.share) return;
+    const others = Math.max(d.graded.people - 1, 0);
+    if (
+      share === "org" &&
+      !(await ask({
+        title: `Share ${d.title ?? d.name} with everyone?`,
+        body: "Every person in this memory will see it, and their agents load it from their next session. You can make it private again later.",
+        action: "Share with everyone",
+      }))
+    )
+      return;
+    if (
+      share === "me" &&
+      !(await ask({
+        title: `Make ${d.title ?? d.name} private?`,
+        body: `Only the person who imported it will use it. It is removed from everyone else's agents at their next session.${
+          others ? ` ${others} other ${others === 1 ? "person has" : "people have"} used it.` : ""
+        }`,
+        action: "Make private",
+      }))
+    )
+      return;
+    setSharing(true);
+    setError(null);
+    reshareSkill(sel, skill, share)
+      .then(() => call<Detail>(sel, "skills", { op: "get", skill }).then(setD))
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setSharing(false));
+  };
+  const [deleting, setDeleting] = useState(false);
+  const [more, setMore] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!more) return;
+    const away = (e: Event) => {
+      if (!(e.target instanceof Node && moreRef.current?.contains(e.target))) setMore(false);
+    };
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setMore(false);
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [more]);
+  const remove = async () => {
+    if (
+      !d ||
+      !(await ask({
+        title: `Delete ${d.title ?? d.name}?`,
+        body: "Every version of it is gone, for everyone who reads it. This can't be undone.",
+        action: "Delete",
+        danger: true,
+      }))
+    )
+      return;
+    setDeleting(true);
+    setError(null);
+    call(sel, "skills", { op: "delete", skill })
+      .then(onDeleted)
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setDeleting(false));
+  };
   const review = () => {
     setReviewing(true);
     setError(null);
@@ -1413,6 +1502,7 @@ function SkillPage({
   const sessions = d.uses ? yoursToRead(d).length : d.graded.uses;
   return (
     <div className="rs-page">
+      {askDialog}
       <BackLink what="skills" onBack={onBack} />
       <SidePanelHead className="rs-head" onClose={onClose}>
         <div className="rs-head-main">
@@ -1442,6 +1532,12 @@ function SkillPage({
             ) : null}
           </div>
           {d.description && <p className="rs-desc">{d.description}</p>}
+          {d.origin === "imported" && d.readers && (
+            <div className="rs-readers">
+              <Icon name={audience(d.readers, me, sel).open ? "user" : "lock"} size={12} />
+              <span>Read by {audience(d.readers, me, sel).label.replace(/^Only you$/, "only you")}</span>
+            </div>
+          )}
         </div>
         {d.may_review && (d.graded.uses > 0 || p) && (
           <button
@@ -1453,6 +1549,67 @@ function SkillPage({
             <Icon name="refresh" size={13} />{" "}
             {reviewing ? "Reviewing…" : p ? "Review again" : "Review now"}
           </button>
+        )}
+        {(d.may_share || d.may_delete) && (
+          <div className="pg-menu-root rs-more" ref={moreRef}>
+            <button
+              type="button"
+              className="btn"
+              aria-haspopup="menu"
+              aria-expanded={more}
+              aria-label="More actions"
+              disabled={sharing || deleting}
+              onClick={() => setMore((o) => !o)}
+            >
+              <Icon name="more" size={20} />
+            </button>
+            {more && (
+              <div className="pg-menu" role="menu">
+                {d.may_share && (
+                  <>
+                    <div className="pg-menu-label">Who reads it</div>
+                    {([
+                      ["me", d.share === "me" ? "Only you" : "Only the person who imported it"],
+                      ...(d.share?.startsWith("group:") ? [[d.share, audience(d.readers ?? [], me, sel).label]] : []),
+                      ["org", "Everyone in this memory"],
+                    ] as [string, string][]).map(([v, label]) => (
+                      <button
+                        key={v}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={d.share === v}
+                        className="pg-menu-item"
+                        onClick={() => {
+                          setMore(false);
+                          reshare(v);
+                        }}
+                      >
+                        <span>
+                          {label}
+                          {v === "org" && <span className="pg-menu-sub">Every person's agents load it</span>}
+                        </span>
+                        {d.share === v && <Icon name="check" size={13} />}
+                      </button>
+                    ))}
+                  </>
+                )}
+                {d.may_share && d.may_delete && <div className="pg-menu-sep" />}
+                {d.may_delete && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="pg-menu-item rs-more-del"
+                    onClick={() => {
+                      setMore(false);
+                      remove();
+                    }}
+                  >
+                    Delete
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         )}
       </SidePanelHead>
       {reviewing && (
@@ -1559,6 +1716,10 @@ export function RepoSkills({
     | "failed_total"
   > | null>(null);
   const [mayReview, setMayReview] = useState(false);
+  const [me, setMe] = useState<string | null>(null);
+  // The skills picked to delete, by key.
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
   // What the engine pages through (`limit`), and its counts: every skill `q` names, those needing attention, and
@@ -1620,6 +1781,7 @@ export function RepoSkills({
           offset === 0 ? r.skills : [...(was ?? []), ...r.skills],
         );
         setMayReview(r.may_review === true);
+        setMe(r.me ?? null);
         setCounts(
           typeof r.total === "number"
             ? {
@@ -1739,7 +1901,14 @@ export function RepoSkills({
   const attention = paged
     ? []
     : named.filter((s) => needsAttention(s.proposal));
+  // An admin deletes any imported skill, a person their own. One a person shared with the org shows its Delete on
+  // its page, which asks the engine who imported it.
+  // An admin reads another person's private skill, and leaves it be: only its importer deletes that one.
+  const mayDelete = (s: Row) =>
+    s.origin === "imported" && (!!me && s.owner === me ? true : mayReview && s.share !== "me");
   const shown = paged ? all : proposed ? attention : named;
+  const deletable = shown.filter(mayDelete);
+  const allPicked = deletable.length > 0 && deletable.every((s) => picked.has(s.key));
   const allCount = paged ? counts.total : named.length;
   const attentionCount = paged ? counts.attention : attention.length;
   const repoSkills = paged
@@ -1773,6 +1942,77 @@ export function RepoSkills({
     byType ? (byType[o] ?? 0) : all.filter((s) => s.origin === o).length;
   const shut = () =>
     onOpen(proposed ? { kind: "skill-proposals" } : { kind: "repo-skills" });
+  // ponytail: one request a skill; a bulk op on the engine if people delete hundreds at once.
+  const [ask, askDialog] = useConfirm();
+  const removePicked = async () => {
+    const n = picked.size;
+    if (
+      !(await ask({
+        title: `Delete ${n} ${n === 1 ? "skill" : "skills"}?`,
+        body: "Every version of each is gone, for everyone who reads it. This can't be undone.",
+        action: "Delete",
+        danger: true,
+      }))
+    )
+      return;
+    setDeleting(true);
+    setError(null);
+    const failed: string[] = [];
+    for (const key of picked) {
+      await call(sel, "skills", { op: "delete", skill: key }).catch((e: Error) =>
+        failed.push(`${key}: ${e.message}`),
+      );
+    }
+    if (skill && picked.has(skill)) shut();
+    setPicked(new Set());
+    setDeleting(false);
+    if (failed.length) setError(`Not deleted: ${failed.join("; ")}`);
+    await read(0);
+  };
+  // ponytail: one request a skill, as removePicked.
+  const sharePicked = async (share: "me" | "org") => {
+    const n = picked.size;
+    if (
+      share === "org" &&
+      !(await ask({
+        title: `Share ${n === 1 ? "this skill" : `these ${n} skills`} with everyone?`,
+        body: `Every person in this memory will see ${n === 1 ? "it" : "them"}, and their agents load ${n === 1 ? "it" : "them"} from their next session. You can make ${n === 1 ? "it" : "them"} private again later.`,
+        action: "Share with everyone",
+      }))
+    )
+      return;
+    if (
+      share === "me" &&
+      !(await ask({
+        title: `Make ${n === 1 ? "this skill" : `these ${n} skills`} private?`,
+        body: `Each is used only by the person who imported it. ${n === 1 ? "It is" : "They are"} removed from everyone else's agents at their next session.`,
+        action: "Make private",
+      }))
+    )
+      return;
+    setDeleting(true);
+    setError(null);
+    const failed: string[] = [];
+    for (const key of picked) {
+      await reshareSkill(sel, key, share).catch((e: Error) =>
+        failed.push(`${key}: ${e.message}`),
+      );
+    }
+    setPicked(new Set());
+    setDeleting(false);
+    if (failed.length) setError(`Not changed: ${failed.join("; ")}`);
+    await read(0);
+  };
+  const reads = (s: Row) =>
+    !s.share
+      ? undefined
+      : s.share === "org"
+        ? "Everyone"
+        : s.share.startsWith("group:")
+          ? s.share.slice(6)
+          : !!me && s.owner === me
+            ? "Only you"
+            : "Only its importer";
   // The search and filter: over the tiles, and beside an open skill over the list's column alone.
   const bar = list && (
           <ListBar title="Skills">
@@ -1863,6 +2103,7 @@ export function RepoSkills({
           <Icon name="plus" size={14} /> Add skill
         </button>
       </header>
+      {askDialog}
       {importing && (
         <ImportSkills
           sel={sel}
@@ -1951,9 +2192,14 @@ export function RepoSkills({
                     key={skill}
                     sel={sel}
                     skill={skill}
+                    me={me ?? undefined}
                     onBack={panel.back}
                     onClose={shut}
                     onTrace={(id) => onOpen({ kind: "conversation", id })}
+                    onDeleted={() => {
+                      shut();
+                      void read(0);
+                    }}
                   />
                 </SidePanel>
               )
@@ -1984,24 +2230,81 @@ export function RepoSkills({
                 </p>
               )}
             {shown.length > 0 && (
-              <ListHead cols={SKILL_COLS} />
-            )}
-            {shown.length > 0 && (
-              <ul className="lv-items">
-                {shown.map((s) => (
-                  <SkillItem
-                    key={s.key}
-                    s={s}
-                    on={s.key === skill}
-                    pick={() => {
-                      panel.show();
-                      open(s);
-                    }}
-                  />
-                ))}
-                {/* Reaching it reads the next page. */}
-                <li ref={end} aria-hidden />
-              </ul>
+              <div className={deletable.length ? "rs-pick" : undefined}>
+                {deletable.length > 0 && (
+                  <div className="rs-bulk">
+                    <input
+                      type="checkbox"
+                      aria-label="Select every skill you may delete"
+                      checked={allPicked}
+                      ref={(el) => {
+                        if (el) el.indeterminate = picked.size > 0 && !allPicked;
+                      }}
+                      onChange={() =>
+                        setPicked(allPicked ? new Set() : new Set(deletable.map((s) => s.key)))
+                      }
+                    />
+                    {picked.size ? (
+                      <>
+                        <b>{picked.size} selected</b>
+                        <button
+                          type="button"
+                          className="rs-icon-btn"
+                          aria-label="Clear the selection"
+                          onClick={() => setPicked(new Set())}
+                        >
+                          <Icon name="close" size={13} />
+                        </button>
+                        <span className="rs-bulk-acts">
+                          <span className="ap-muted">Who reads it</span>
+                          <button type="button" className="btn" disabled={deleting} onClick={() => sharePicked("me")}>
+                            <Icon name="lock" size={12} /> Only you
+                          </button>
+                          <button type="button" className="btn" disabled={deleting} onClick={() => sharePicked("org")}>
+                            <Icon name="user" size={12} /> Everyone
+                          </button>
+                          <button
+                            type="button"
+                            className="btn rs-bulk-del"
+                            disabled={deleting}
+                            onClick={removePicked}
+                          >
+                            {deleting ? "Deleting…" : "Delete"}
+                          </button>
+                        </span>
+                      </>
+                    ) : (
+                      <span className="ap-muted">Select all</span>
+                    )}
+                  </div>
+                )}
+                <ListHead cols={SKILL_COLS} />
+                <ul className="lv-items">
+                  {shown.map((s) => (
+                    <SkillItem
+                      key={s.key}
+                      s={s}
+                      on={s.key === skill}
+                      pick={() => {
+                        panel.show();
+                        open(s);
+                      }}
+                      checked={mayDelete(s) ? picked.has(s.key) : undefined}
+                      reads={reads(s)}
+                      onCheck={() =>
+                        setPicked((was) => {
+                          const next = new Set(was);
+                          if (next.has(s.key)) next.delete(s.key);
+                          else next.add(s.key);
+                          return next;
+                        })
+                      }
+                    />
+                  ))}
+                  {/* Reaching it reads the next page. */}
+                  <li ref={end} aria-hidden />
+                </ul>
+              </div>
             )}
             {loading && (
               <p className="ap-muted ap-small lv-pad">Reading more…</p>
@@ -2017,6 +2320,7 @@ export function RepoSkills({
 const SKILL_COLS: HeadCol[] = [
   { label: "Skill" },
   { label: "Source" },
+  { label: "Who reads it" },
   { label: "Used", num: true },
   { label: "Went well", num: true },
   { label: "Status" },
@@ -2027,6 +2331,7 @@ const SKILL_COLS: HeadCol[] = [
 const SKILL_FIELDS: MetaField[] = [
   { id: "desc", label: "Description" },
   { id: "source", label: "Source" },
+  { id: "reads", label: "Who reads it" },
   { id: "used", label: "Used" },
   { id: "ok", label: "Went well" },
   { id: "status", label: "Status" },
@@ -2049,10 +2354,18 @@ function SkillItem({
   s,
   on,
   pick,
+  checked,
+  onCheck,
+  reads,
 }: {
   s: Row;
   on: boolean;
   pick: () => void;
+  /** Whether it is picked to delete; undefined where the reader may not delete it. */
+  checked?: boolean;
+  onCheck: () => void;
+  /** Who reads an imported skill, as its row says. */
+  reads?: string;
 }) {
   const g = s.graded;
   const judged = g.succeeded + g.failed;
@@ -2087,6 +2400,14 @@ function SkillItem({
               {s.origin === "repo" && s.repo ? repoName(s.repo) : typeLabel(s.origin)}
             </span>
           </span>
+          <span className="lv-c ap-muted" data-meta="reads">
+            {reads && (
+              <span className="rs-item-reads" title="Who reads it">
+                <Icon name={s.share === "me" ? "lock" : "user"} size={11} />
+                {reads}
+              </span>
+            )}
+          </span>
           <span className="lv-c lv-c-num ap-muted" data-meta="used">
             <span className="lv-k">used </span>
             {g.uses.toLocaleString()}
@@ -2103,6 +2424,15 @@ function SkillItem({
           <span className="lv-c lv-c-end" data-meta="status">{badge(s.proposal)}</span>
         </span>
       </button>
+      {checked !== undefined && (
+        <input
+          type="checkbox"
+          className="rs-pick-box"
+          aria-label={`Select ${s.title ?? s.name}`}
+          checked={checked}
+          onChange={onCheck}
+        />
+      )}
     </li>
   );
 }
@@ -2211,4 +2541,22 @@ function NoRepos({
       )}
     </div>
   );
+}
+
+/**
+ * Who reads an imported skill, changed by importing its text again with `share`: the engine then sets every version's
+ * readers at once (and refuses a name someone else shared). Only its importer may: an import by anyone else would be
+ * their own copy.
+ */
+async function reshareSkill(sel: Selection, key: string, share: string) {
+  const d = await call<Detail>(sel, "skills", { op: "get", skill: key });
+  if (!d.may_share) throw new Error("only the person who imported it can change who reads it");
+  const r = await call<{ refused: { why: string }[] }>(sel, "skills", {
+    op: "import",
+    skills: [{ path: `${d.name}/SKILL.md`, body: d.body }],
+    share,
+    duplicates: "import",
+  });
+  const no = r.refused[0];
+  if (no) throw new Error(no.why);
 }

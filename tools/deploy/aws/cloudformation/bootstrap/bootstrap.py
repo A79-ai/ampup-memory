@@ -72,6 +72,10 @@ def handler(event, context):
         elif kind == "Custom::ClusterZones":
             data = cluster_zones(request, props, event.get("PhysicalResourceId", ""))
             physical = f"cluster-zones/{data['A']},{data['B']}" if data else physical
+        elif kind == "Custom::FenceKey":
+            # A new pass for the stack's own /admin calls, hidden from the stack's events and API (NoEcho).
+            data = {} if request == "Delete" else {"Key": secrets.token_urlsafe(32)}
+            physical = event.get("PhysicalResourceId") or "fence-key"
         elif kind == "Custom::ModelCheck":
             data = model_check(request, props, deadline)
             physical = f"model-check/{props.get('ModelProvider') or 'bedrock'}"
@@ -84,14 +88,15 @@ def handler(event, context):
             data = kube_engine(request, props, deadline)
         else:
             raise ValueError(f"unknown resource type {kind}")
-        respond(event, "SUCCESS", physical, data, "")
+        respond(event, "SUCCESS", physical, data, "", no_echo=kind == "Custom::FenceKey")
     except Exception as e:  # always answer, or the stack waits out the service timeout
         traceback.print_exc()
         respond(event, "FAILED", physical, {}, f"{type(e).__name__}: {e}"[:2500])
 
 
-def respond(event, status, physical, data, reason):
+def respond(event, status, physical, data, reason, no_echo=False):
     body = json.dumps({
+        **({"NoEcho": True} if no_echo else {}),
         "Status": status,
         "Reason": reason or "see the function's CloudWatch log",
         "PhysicalResourceId": physical,
@@ -1688,19 +1693,21 @@ def kube_engine(request, props, deadline):
 
     org, admin, auth0_org = props["Org"], props["AdminEmail"], props.get("Auth0Org", "")
     done = []
-    status, body = admin_op(url, admin_key, {"op": "create_org", "org": org, "admin": admin}, deadline)
+    fence = props.get("FenceKey", "")
+    status, body = admin_op(url, admin_key, {"op": "create_org", "org": org, "admin": admin}, deadline, fence)
     if status == 200:
         done.append("org created")
     elif "exist" in json.dumps(body).lower():
         status, body = admin_op(url, admin_key, {"op": "add_member", "org": org, "user": admin, "role": "admin"},
-                                deadline)
+                                deadline, fence)
         if status != 200 and "already" not in json.dumps(body).lower():
             raise RuntimeError(f"add_member {admin}: {status} {body}")
         done.append("org existed")
     else:
         raise RuntimeError(f"create_org {org}: {status} {body}")
     if auth0_org:
-        status, body = admin_op(url, admin_key, {"op": "set_auth0_org", "org": org, "auth0_org": auth0_org}, deadline)
+        status, body = admin_op(url, admin_key, {"op": "set_auth0_org", "org": org, "auth0_org": auth0_org}, deadline,
+                                fence)
         if status != 200:
             raise RuntimeError(f"set_auth0_org {org} {auth0_org}: {status} {body}")
         done.append("bound to its Auth0 Organization")
@@ -1881,12 +1888,15 @@ def cloudfront_ingress(props, action):
             raise
 
 
-def admin_op(url, key, op, deadline):
-    """POSTs one /admin op over the engine's public URL, retrying while the load balancer catches up."""
+def admin_op(url, key, op, deadline, fence=""):
+    """POSTs one /admin op over the engine's public URL, retrying while the load balancer catches up. `fence`, with
+    AllowedCidrs: the pass CloudFront's function lets through from outside the allowed networks."""
     data = json.dumps(op).encode()
+    headers = {"authorization": f"Bearer {key}", "content-type": "application/json"}
+    if fence:
+        headers["x-ampup-memory-fence"] = fence
     while True:
-        req = urllib.request.Request(f"{url}/admin", data=data, method="POST", headers={
-            "authorization": f"Bearer {key}", "content-type": "application/json"})
+        req = urllib.request.Request(f"{url}/admin", data=data, method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.status, json.loads(r.read() or b"{}")
@@ -1896,7 +1906,9 @@ def admin_op(url, key, op, deadline):
                 body = json.loads(raw)
             except ValueError:
                 body = raw.decode(errors="replace")[:300]
-            if e.code not in (502, 503, 504) or time.time() > deadline:
+            # A 403 from CloudFront's AllowedCidrs function while a new pass reaches its edges: wait it out.
+            fenced = e.code == 403 and "AllowedCidrs" in json.dumps(body)
+            if (e.code not in (502, 503, 504) and not fenced) or time.time() > deadline:
                 return e.code, body
         except (urllib.error.URLError, TimeoutError) as e:
             if time.time() > deadline:

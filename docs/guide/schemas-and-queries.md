@@ -179,14 +179,18 @@ Queries are JSON, the same over `POST /query`, MCP `query_memory` and `ampup-mem
  "evidence": {"source": ["email", "call"], "occurred": {"gte": "2026-09-01"}}, "limit": 10}
 ```
 
-- Bodies are cut into chunks of about 1,500 bytes (`AMPUP_MEMORY_CHUNK_BYTES`, `AMPUP_MEMORY_CHUNK_OVERLAP` 150) at
-  paragraph or sentence boundaries.
-- Each episode ranks by its best chunk, so one long transcript can't fill the page. A page spreads over kinds of
+- With `AMPUP_MEMORY_CHUNKING=off` each episode is one passage: its whole text is scored by keyword once and
+  embedded as one vector. Otherwise (deprecated) bodies are cut into chunks of about 1,500 bytes
+  (`AMPUP_MEMORY_CHUNK_BYTES`, `AMPUP_MEMORY_CHUNK_OVERLAP` 150) at paragraph or sentence boundaries, and each episode
+  ranks by its best chunk, so one long transcript can't fill the page. A page spreads over kinds of
   source (`"diverse": false` turns that off). Newer sources win near-ties (`"recency": false` turns that off).
 - `{"find": "passages", "id": [...]}` reads up to ten passages or episodes by id.
 - `group_by` a type rolls hits up to the entities they are about.
 
 ## How fact search ranks
+
+`POST /search` and `search_memory` don't run this search on its own: their facts are the graph walk's
+([http-api.md](http-api.md#one-search-for-everything)), ranked against the query this way.
 
 - **Keyword:** BM25F over the fact's value (weight 1), subject (0.6), quote (0.5), predicate and date (0.2).
 - **Meaning:** cosine similarity of embeddings.
@@ -314,6 +318,11 @@ is active.
 `AMPUP_MEMORY_EMBED_CACHE` (a directory, `gs://`, `s3://`, `file://` or `off`) keeps every vector by the SHA-256 of
 its text, so the same text is embedded once wherever it is indexed. `serve --local` keeps it in
 `<dir>/embeddings`; other processes keep none unless it is set.
+
+Vectors of text the index doesn't hold yet are also shared by a deployment's processes for about 20 minutes, by the SHA-256 of
+the text, in each namespace's own index directory (`<index>/<namespace>/hot-*`), so new text is embedded once, not by
+every server that searches it and again by the index update. They are deleted with the namespace's index. Embeddings
+count toward no org's model tokens; `memstore_model_spend_usd_total` has their cost where the API reports one.
 
 ## Loading a corpus
 

@@ -379,10 +379,6 @@ pub enum OrgCmd {
         /// query names, merged by rank (default: the server's AMPUP_MEMORY_RANK_GRAPH, on)
         #[arg(long)]
         graph_ranking: Option<bool>,
-        /// Order fact search by the decisions model, a pull request or ticket the query names first; the graph
-        /// ranking's own order when the model can't answer in time (default: the server's AMPUP_MEMORY_RANK_JUDGED, on)
-        #[arg(long)]
-        judged_ranking: Option<bool>,
         /// Mark what the schema says has gone stale on read: values past their predicate's freshness_days, and
         /// plans whose date has passed while still pending (default: the server's AMPUP_MEMORY_FRESHNESS, off)
         #[arg(long)]
@@ -468,6 +464,10 @@ pub enum OrgCmd {
         /// same work (default false)
         #[arg(long)]
         live_feed: Option<bool>,
+        /// Whether every member reads every member's session transcripts, read only and unnamed: for an org people
+        /// join to publish their traces. Only the operator turns it on (default false)
+        #[arg(long)]
+        open_traces: Option<bool>,
         /// Whether each session that writes gets a branch of its own, merged into main once it ends (default
         /// false)
         #[arg(long)]
@@ -1027,7 +1027,7 @@ pub enum ConfigCmd {
 pub enum RemoteCmd {
     /// Who the server says you are, the memory you selected, and your orgs and teams
     Me,
-    /// Text search over the selected memory's facts
+    /// Search the selected memory: what the query names, the source text that matches, and the facts one link away
     Search {
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
@@ -1367,7 +1367,6 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             advice_traces,
             classic_ranking,
             graph_ranking,
-            judged_ranking,
             freshness,
             conflicts,
             advice_curation,
@@ -1388,6 +1387,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             purge,
             activity,
             live_feed,
+            open_traces,
             session_branches,
             auto_review,
             skill_review,
@@ -1441,7 +1441,6 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 advice_traces: *advice_traces,
                 classic_ranking: *classic_ranking,
                 graph_ranking: *graph_ranking,
-                judged_ranking: *judged_ranking,
                 freshness: *freshness,
                 conflicts: *conflicts,
                 advice_curation: *advice_curation,
@@ -1466,6 +1465,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 purge: *purge,
                 activity: *activity,
                 live_feed: *live_feed,
+                open_traces: *open_traces,
                 session_branches: *session_branches,
                 auto_review: *auto_review,
                 skill_review: *skill_review,

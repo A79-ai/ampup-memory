@@ -858,12 +858,27 @@ struct Map {
     /// note again. Never an admin's note.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     redundant: BTreeSet<String>,
-    /// Items the curb would drop as redundant ([`spent_item`]), checked once each against the rules people set in
-    /// their graded requests ([`crate::advice_generic::corrected_by`]): a note's key → item id → whether rules of
-    /// enough people say the same, which spares it. A lesson several people corrected agents on stays in its note,
-    /// for the standing rules every task is handed to take up ([`crate::keep`]).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Items the curb would drop as redundant ([`spent_item`]), checked against the rules people set in their
+    /// graded requests ([`crate::advice_generic::corrected_by`]): a note's key → item id → whether rules of enough
+    /// people say the same, which spares it, settled at the first yes or the [`CORRECTED_ASKS`]th no
+    /// ([`Map::unsure`]). A lesson several people corrected agents on stays in its note, for the standing rules
+    /// every task is handed to take up ([`crate::keep`]). Kept under a new name: an answer one ask settled, before
+    /// a no had to be said on several days, is asked again.
+    #[serde(
+        rename = "corrected_settled",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     corrected: BTreeMap<String, BTreeMap<String, bool>>,
+    /// Items the check found too few people's rules for, not yet on [`CORRECTED_ASKS`] days: a note's key → item
+    /// id → on how many days it found so, and the last. Spared meanwhile, and asked again on a later day, when the
+    /// learn reads more runs and their rules.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unsure: BTreeMap<String, BTreeMap<String, Unsure>>,
+    /// Items this learn's check couldn't answer (the decisions model failed or was slow): spared by this learn's
+    /// curb, and asked again at the next learn. Not kept.
+    #[serde(skip)]
+    unanswered: BTreeMap<String, BTreeSet<String>>,
     /// Team notes an org admin wrote ([`write_admin`]): a note's key → who wrote it and the label they gave where it
     /// came from. Served as written, ratified by the admin's word, and pinned: no learn writes it again, trims it,
     /// withholds it, merges its situation away or takes it out of the map, whatever runs come in, until an admin
@@ -1386,9 +1401,11 @@ impl Map {
             })
     }
 
-    /// The ids of note `k`'s items the curb spares: rules enough people set say the same ([`Map::corrected`]).
+    /// The ids of note `k`'s items the curb spares: rules enough people set say the same ([`Map::corrected`]), the
+    /// check hasn't settled that too few do ([`Map::unsure`]), or this learn couldn't ask ([`Map::unanswered`]).
     fn spared(&self, k: &str) -> BTreeSet<String> {
-        self.corrected
+        let mut out: BTreeSet<String> = self
+            .corrected
             .get(k)
             .map(|m| {
                 m.iter()
@@ -1396,7 +1413,69 @@ impl Map {
                     .map(|(id, _)| id.clone())
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        out.extend(
+            self.unsure
+                .get(k)
+                .into_iter()
+                .flatten()
+                .map(|(id, _)| id.clone()),
+        );
+        out.extend(self.unanswered.get(k).into_iter().flatten().cloned());
+        out
+    }
+
+    /// Whether [`check_corrected`] asks about item `id` of note `k` (`today`): not once settled ([`Map::corrected`]),
+    /// nor again the day it found too few people's rules for it ([`Map::unsure`]).
+    fn check_due(&self, k: &str, id: &str, today: chrono::NaiveDate) -> bool {
+        let settled = self.corrected.get(k).is_some_and(|m| m.contains_key(id));
+        let asked_today = self
+            .unsure
+            .get(k)
+            .and_then(|m| m.get(id))
+            .is_some_and(|u| u.day >= today);
+        !settled && !asked_today
+    }
+
+    /// Records [`check_corrected`]'s answer on item `id` of note `k` (how many people's rules say the same, none
+    /// where it had no answer): settled at a yes or at the [`CORRECTED_ASKS`]th day with a no, held before it.
+    fn checked(&mut self, k: &str, id: &str, n: Option<usize>, today: chrono::NaiveDate) -> Asked {
+        let Some(n) = n else {
+            self.unanswered
+                .entry(k.to_string())
+                .or_default()
+                .insert(id.to_string());
+            return Asked::Unanswered;
+        };
+        let corrected = n >= crate::advice_generic::CORRECTED_PEOPLE;
+        let noes = match corrected {
+            true => 0,
+            false => {
+                self.unsure
+                    .get(k)
+                    .and_then(|m| m.get(id))
+                    .map_or(0, |u| u.noes)
+                    + 1
+            }
+        };
+        if !corrected && noes < CORRECTED_ASKS {
+            self.unsure
+                .entry(k.to_string())
+                .or_default()
+                .insert(id.to_string(), Unsure { noes, day: today });
+            return Asked::Held(noes);
+        }
+        if let Some(m) = self.unsure.get_mut(k) {
+            m.remove(id);
+        }
+        self.corrected
+            .entry(k.to_string())
+            .or_default()
+            .insert(id.to_string(), corrected);
+        match corrected {
+            true => Asked::Spared,
+            false => Asked::Dropped,
+        }
     }
 
     /// Retires note `k` as redundant where every step of it is ([`Curbed::spent`]), or serves it again where not
@@ -6090,11 +6169,41 @@ async fn ungeneric_edits(
         .collect()
 }
 
+/// On how many days [`check_corrected`] must find too few people's rules saying what an item does before the curb
+/// may drop it. One answer isn't enough: on one org an item one learn found 2 people for (a learn that lost its
+/// writer lease before it saved the yes) was found fewer by the next, and lost its note's line for good. An answer
+/// near the bar moves with the runs and rules a learn reads, and now and then from one ask to the next; asked again
+/// for the same rules the decisions model mostly answers the same, so a later ask waits for a later day.
+const CORRECTED_ASKS: u8 = 3;
+
+/// What [`Map::checked`] made of one answer of [`check_corrected`]'s.
+#[derive(Debug, PartialEq)]
+enum Asked {
+    /// No answer (the decisions model failed or was slow): spared by this learn's curb, asked at the next.
+    Unanswered,
+    /// Rules of enough people say the same: spared for good.
+    Spared,
+    /// Too few, found on this many days: spared until [`CORRECTED_ASKS`].
+    Held(u8),
+    /// Too few, found on [`CORRECTED_ASKS`] days: the curb may drop it.
+    Dropped,
+}
+
+/// An item [`check_corrected`] found too few people's rules for, not yet settled ([`Map::unsure`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Unsure {
+    /// The days it found so.
+    noes: u8,
+    /// The last of them.
+    day: chrono::NaiveDate,
+}
+
 /// Checks each item of `space`'s notes and rewrites on trial the curb would drop as redundant ([`spent_item`]),
-/// and not checked before, against the rules people set in their graded requests
-/// ([`generic::corrected_by`]), and records what it finds ([`Map::corrected`]): an item rules of
-/// [`generic::CORRECTED_PEOPLE`] people say the same as is spared. One the decisions model didn't answer is asked
-/// again at the next learn. Never an admin's or a held note.
+/// and not settled before, against the rules people set in their graded requests ([`generic::corrected_by`]), and
+/// records what it finds ([`Map::corrected`]): an item rules of [`generic::CORRECTED_PEOPLE`] people say the same as
+/// is spared. One found too few for is spared too until that is found on [`CORRECTED_ASKS`] days ([`Map::unsure`]),
+/// and one the decisions model didn't answer until a learn answers ([`Map::unanswered`]). Never an admin's or a held
+/// note.
 async fn check_corrected(
     session: &crate::Session,
     store: &Store,
@@ -6104,6 +6213,7 @@ async fn check_corrected(
     tally: &BTreeMap<(String, String), ItemTally>,
     gate: &generic::Gate<'_>,
 ) -> Result<()> {
+    let today = chrono::Utc::now().date_naive();
     let tag = space.tag();
     let due: BTreeSet<String> = tally
         .iter()
@@ -6119,7 +6229,7 @@ async fn check_corrected(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let (mut spared, mut checked) = (0, 0);
+    let (mut spared, mut held, mut checked) = (0, 0, 0);
     for k in keys {
         let served = format!("{tag}{k}");
         for doc in [space.note(&k), space.trial_note(&k)] {
@@ -6139,33 +6249,38 @@ async fn check_corrected(
                 let eligible = tally
                     .get(&(served.clone(), id.clone()))
                     .is_some_and(|t| spent_item(*t));
-                if !eligible || map.corrected.get(&k).is_some_and(|m| m.contains_key(&id)) {
+                if !eligible || !map.check_due(&k, &id, today) {
                     continue;
                 }
-                let Some(n) =
-                    generic::corrected_by(gate.d, gate.corrections, &asked_item(&item)).await
-                else {
-                    continue;
-                };
-                let corrected = n >= generic::CORRECTED_PEOPLE;
+                let n = generic::corrected_by(gate.d, gate.corrections, &asked_item(&item)).await;
+                match map.checked(&k, &id, n, today) {
+                    Asked::Unanswered => continue,
+                    Asked::Spared => {
+                        spared += 1;
+                        eprintln!(
+                            "advice {served}: item {id} is redundant by the judge's verdicts, kept: rules {} people set \
+                             say the same",
+                            n.unwrap_or_default()
+                        );
+                    }
+                    Asked::Held(noes) => {
+                        held += 1;
+                        eprintln!(
+                            "advice {served}: item {id} is redundant by the judge's verdicts, kept for now: rules {} \
+                             people set say the same, found on {noes} of {CORRECTED_ASKS} days",
+                            n.unwrap_or_default()
+                        );
+                    }
+                    Asked::Dropped => {}
+                }
                 checked += 1;
-                if corrected {
-                    spared += 1;
-                    eprintln!(
-                        "advice {served}: item {id} is redundant by the judge's verdicts, kept: rules {n} people set say \
-                         the same"
-                    );
-                }
-                map.corrected
-                    .entry(k.clone())
-                    .or_default()
-                    .insert(id, corrected);
             }
         }
     }
     if checked > 0 {
         eprintln!(
-            "advice: {checked} items the judge found redundant checked against the rules people set: {spared} spared"
+            "advice: {checked} items the judge found redundant checked against the rules people set: {spared} spared, \
+             {held} kept until too few people's rules are found on {CORRECTED_ASKS} days"
         );
     }
     Ok(())
@@ -6333,7 +6448,7 @@ fn stamp_ids(note: &str, key: &str) -> String {
             });
         }
         let id = (0..)
-            .map(|salt| curate::mint_id(key, item, salt))
+            .map(|nth| curate::mint_id(key, item, nth))
             .find(|id| !taken.contains(id))
             .expect("an id");
         taken.insert(id.clone());
@@ -7602,6 +7717,7 @@ async fn learn_space_with(
     map.trials.retain(|k, _| keep(k));
     map.redundant.retain(|k| keep(k) && !admin.contains_key(k));
     map.corrected.retain(|k, _| keep(k));
+    map.unsure.retain(|k, _| keep(k));
     map.refused_notes.retain(|k, _| keep(k));
     map.needs_backing = needs_backing;
     let notes = &map.notes;

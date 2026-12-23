@@ -23,6 +23,7 @@ The default listing is the loop of a conversation:
 | `end_session {session_id, transcript?, outcome?, reward?, reason?}` | Closes the session with a transcript of at most 300 words and the outcome. |
 | `search_memory {query, k?, start_date?, end_date?, cursor?}` | The source text that matches a question and the facts linked to it, as compact cited text. With dates, also what arrived in the period by kind of source, whatever the query's words, and the newest items no fact has been extracted from yet ([concepts.md](concepts.md#search)). A claim that something didn't happen that what arrived since contradicts is left out, and said how many. |
 | `get_episode {episode_id \| document, offset?, limit?, around?, window?, whole?}` | The source text a fact cites. Episodes over 12 KB come back in pages of their units (turns, messages, paragraphs). |
+| `search_sessions {query?, session_id?, role?, since?, until?, limit?}` | The caller's own past agent sessions, word for word: the turns that match the words, each with its session, turn number, role, time and a snippet, and the episode and paragraph `get_episode` reads around it. With no query, their sessions, newest first. Offered to a person signed in as themselves (or with their own writer key) and reads nobody else's; every other caller gets what an unknown session gets. |
 | `remember_memory {source, body, for?}` | Keeps a note. `for: "me"` (the default for a person; a service key is refused it) is the caller's alone; `for: "team"` is everyone who reads the scope. |
 | `forget_memory {episode_id \| matching}` | Forgets one of the caller's own notes. `matching` lists candidates and forgets nothing until confirmed. |
 | `feedback_memory {fact_id, signal, reason?}` | Whether a fact, or a skill (`skill:<name>`) the agent loaded or advice handed it, helped: `positive`, `negative` or `very_negative`, one vote per person. A skill's votes grade it beside how its sessions went, and its next review reads their reasons. Listed where the memory is written. |
@@ -33,6 +34,17 @@ A caller is offered only the tools it may call: an ingest key gets `remember_mem
 
 `search_memory` also takes `as_of`, `format: "json"`, `predicates`, `episode_type`, `tags`, `order` and
 `max_chars` by name; `AMPUP_MEMORY_MCP_TOOLS=all` lists them.
+
+`working_now {}` is listed after these while the org's `live_feed` setting is on, to whoever reads the memory: the
+agent sessions open in it now, newest first, each with whose it is, its harness and repository, what it was asked to
+do in a few words (its task line) and its last step. It is the same feed `/browse {"op": "live"}` reads
+([http-api.md](http-api.md)). On `serve --local` it is the local caller's alone. While the feed is off it says so.
+
+While the feed is on, a task's start is also checked against the sessions open in the same memory: `start_session`
+with context, and `get_advice` with no `moment`, name the ones in the same repository whose task line names an issue
+the request names (`ENG-142`, `#88`) or whose words the request has, at most three, someone else's first. The start's
+answer carries them as `working_now` (a line each); `get_advice` adds them after its text. A session is told of
+another once.
 
 ## Other tools
 

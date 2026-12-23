@@ -31,7 +31,6 @@ export type Item = {
   title: string;
   text: string;
   score?: number;
-  judged?: number;
   named?: boolean;
   /** The document it is a version of (`skills/<slug>`, `repo-skills/OWNER/REPO/<path>`), where it is one. */
   document?: string;
@@ -42,7 +41,6 @@ export type Item = {
 /** A fact as the search answers it: its kind, and its first episode's source. */
 type FactHit = Fact & {
   kind?: "fact";
-  judged?: number;
   source_kind?: string;
   source?: { episode_id: string; source: string; occurred_at: number };
   facts?: Fact[];
@@ -54,17 +52,15 @@ export type Answer = {
   passages?: Item[];
   groups?: string[];
   counts?: Record<string, number>;
-  judged?: boolean;
   cursor?: string | null;
   partial?: { part: string; reason: string }[];
-  /** From a host that doesn't pass the options on: the facts alone. */
-  facts?: FactHit[];
 };
 
 /** A tab: a label, the group it heads, and the kinds it asks the server for. */
 type Tab = { id: string; label: string; title: string; kinds: string[] };
 const TABS: Tab[] = [
-  // Its id stays "decisions": links saved with ?tab=decisions still open it.
+  // Its id stays "decisions": links saved with ?tab=decisions still open it. No search narrows to facts (they are
+  // what its graph walk reached), so this tab shows All's facts, not an answer of its own.
   { id: "decisions", label: "Facts", title: "Facts", kinds: ["fact"] },
   // What the team learned to do: a section of its own, not rows after every fact, where a preview never reached it.
   { id: "advice", label: "Advice", title: "Advice", kinds: ["advice"] },
@@ -105,9 +101,6 @@ const ITEMS = 20;
 const SHOWN = 20;
 /** A row of the results: a fact, or an item. */
 type Row = { fact: FactHit } | { item: Item };
-/** A row's rating by the decisions model, from 0 to 1: -1 where it wasn't rated. */
-const ratingOf = (r: Row) =>
-  ("fact" in r ? r.fact.judged : r.item.judged) ?? -1;
 /** Each kind's colour (the design system's `k-*`) and icon, so a list reads by kind at a glance. */
 const LOOK: Record<string, [string, string]> = {
   fact: ["k-crm", "entity"],
@@ -327,14 +320,13 @@ export function UniversalSearch({
     ...(narrow.to ? { end_date: dayOf(narrow.to) } : {}),
   };
   const tab = TABS.find((t) => t.id === narrow.tab);
+  // A tab's own search, of its kinds: none for Facts, which shows All's facts.
+  const factsTab = tab?.kinds.includes("fact") ?? false;
+  const ofTab = tab && !factsTab ? { ...dates, kinds: tab.kinds } : null;
   // Every kind (for the tabs), and the tab's own kinds when one is picked. A person narrows the
   // facts alone (memstore reads one person's facts, not their other items), so neither is asked then.
   const all = useAnswer(query, narrow.person ? null : dates, sel);
-  const picked = useAnswer(
-    query,
-    narrow.person || !tab ? null : { ...dates, kinds: tab.kinds },
-    sel,
-  );
+  const picked = useAnswer(query, narrow.person ? null : ofTab, sel);
   const [byPerson, setByPerson] = useState<State<Answer>>({
     status: "loading",
   });
@@ -367,7 +359,13 @@ export function UniversalSearch({
   const people = usePeople(sel, admin);
 
   const base = narrow.person ? byPerson : all;
-  const shown = narrow.person ? byPerson : tab ? picked : all;
+  const shown = narrow.person
+    ? byPerson
+    : factsTab
+      ? onlyFacts(all)
+      : tab
+        ? picked
+        : all;
   // The bar stays while a search loads or fails, on the last answer's tabs: a filter being picked (its popover
   // open) or one that failed can still be changed.
   const lastBase = useRef<Answer>({});
@@ -400,9 +398,7 @@ export function UniversalSearch({
           query={query}
           sel={sel}
           answer={shown.data}
-          options={
-            narrow.person ? null : tab ? { ...dates, kinds: tab.kinds } : dates
-          }
+          options={narrow.person ? null : (ofTab ?? dates)}
           tab={narrow.person ? undefined : tab}
           card={!tab && !narrow.person}
           // The overview is All's; ask_memory answers from all time: none for a search narrowed to dates.
@@ -419,11 +415,24 @@ export function UniversalSearch({
   );
 }
 
+/** An answer's facts alone, for the Facts tab: their next page is All's next page. */
+const onlyFacts = (s: State<Answer>): State<Answer> =>
+  s.status === "ok"
+    ? {
+        status: "ok",
+        data: {
+          hits: s.data.hits,
+          cursor: s.data.cursor,
+          groups: ["fact"],
+        },
+      }
+    : s;
+
 /** The rows of an answer: its facts and its items, the named ones apart. */
 function rowsOf(a: Answer): { named: Item[]; facts: FactHit[]; items: Item[] } {
   return {
     named: a.named ?? [],
-    facts: a.hits ?? a.facts ?? [],
+    facts: a.hits ?? [],
     items: a.passages ?? [],
   };
 }
@@ -681,14 +690,12 @@ function Results({
         ...first.items,
       ]
     : first.items;
-  // Every row in one list, a badge on each saying what it is. On All, best first: by the decisions model's rating
-  // where it rated them, facts and items alike, so a weak row of one kind never sits above a strong row of another;
-  // else facts first, then items as the search found them. A tab's rows stay in the order the search ranked them.
+  // Every row in one list, a badge on each saying what it is, in the search's order: the items as the hybrid search
+  // ranked them, then the facts the graph walk reached from them.
   const rows: Row[] = [
-    ...facts.map((fact) => ({ fact })),
     ...items.map((item) => ({ item })),
+    ...facts.map((fact) => ({ fact })),
   ];
-  if (!tab && answer.judged) rows.sort((a, b) => ratingOf(b) - ratingOf(a));
   // All shows the first SHOWN rows, and SHOWN more on each "Show more".
   const [limit, setLimit] = useState(SHOWN);
   const visible = tab ? rows : rows.slice(0, limit);

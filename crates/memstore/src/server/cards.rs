@@ -74,9 +74,6 @@ pub(super) struct Ask<'a> {
     /// Whether the search names dates (`start_date` or `end_date`): its first page then says what arrived from
     /// `since` to `until` ([`crate::arrivals`]).
     pub dated: bool,
-    /// The first page's results judged ([`crate::recall_judge`], `search_memory`'s `judge`): a result holding a fact
-    /// the answer needs, though it shares no words with the query, moves up after search's best.
-    pub judge: bool,
     /// In a session where a holdout runs, what it does with the team's shared notes ([`super::TeamNotes`]).
     pub team: Option<&'a super::TeamNotes>,
 }
@@ -276,7 +273,6 @@ pub(super) async fn search(
     who: &Principal,
     ask: &Ask<'_>,
 ) -> Result<String> {
-    let started = std::time::Instant::now();
     let fingerprint = {
         use sha2::Digest;
         let mut asked = json!([
@@ -318,9 +314,7 @@ pub(super) async fn search(
         rank_at: ask.rank_at,
         tags: ask.tags,
         filter: ask.only,
-        explain: false,
         grouped: false,
-        widen_until: None,
     };
     let rank = fact_search::rank(&reads, store, &plan).await;
     // Whole records and names as they stood when the search asks about: then, the window's end, or now.
@@ -360,28 +354,17 @@ pub(super) async fn search(
     };
     let (lists, arrived) = tokio::join!(lists, arrived);
     crate::phases::mark("hybrid and graph lists");
-    // How long the search took, as the judge weighs it: past its limit the results are search's own.
-    let searched = started.elapsed();
     // Not counted, the search still answers.
     let arrived = arrived.and_then(|a| {
         a.map_err(|e| eprintln!("search_memory: arrivals: {}", super::writer::redacted(&e)))
             .ok()
     });
-    let (mut found, mut items) = lists?;
-    // Every row rated once, at the end (`universal::rank_lists`): the hybrid rows and the graph rows, in one batch.
-    // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
-    let budget = match ask.judge {
-        true => crate::jev_rank::Budget::HOOK,
-        false => crate::jev_rank::Budget::AGENT,
-    };
-    let rated_against = about.as_ref().map(|a| a.query(ask.query));
-    let query = rated_against.as_deref().unwrap_or(ask.query);
-    let rated =
-        universal::rank_lists(&reads, query, &mut found, &mut items, budget, searched).await;
+    let (found, mut items) = lists?;
+    // The hybrid rows cut at the step in their scores (`universal::cut`); the graph rows all kept, after them.
+    universal::cut(&reads, &found, &mut items);
     if offset > 0 {
         items.clear();
     }
-    let ranked_by_model = found.judged;
     let reads::Scoped {
         items: mut pool,
         from: hit_scope,
@@ -409,19 +392,6 @@ pub(super) async fn search(
         }
     };
 
-    // Judged, the first page only (`judge`): the pool in the judge's order, a fact the answer needs though it shares
-    // no words with the query moved up after search's best.
-    // A search the decisions model already ordered (`Settings::judged_ranking`) isn't judged again.
-    let pool = match ask.judge && offset == 0 && !ranked_by_model {
-        true => {
-            let all = pool.len();
-            let lines = fact_search::Lines::Own;
-            let (judged, _) = fact_search::judge(ask.query, pool, all, searched, lines).await;
-            crate::phases::mark("recall judge");
-            judged
-        }
-        false => pool,
-    };
     // Every fact of the graph list is shown: it is there for its link, whether or not it says the query's words.
     let words = Words::of(ask.query, &pool);
 
@@ -541,23 +511,18 @@ pub(super) async fn search(
     let window: Vec<&Card> = cards.iter().skip(offset).take(slots).collect();
 
     // Each shown result whole: the other current facts about its entity and the items it shows. A one-valued
-    // attribute the search found keeps the version it found; one it didn't find, its newest. Not where the decisions
-    // model rated the search: a result then shows only the facts it kept as answering the query, its entity's others
-    // being ones it left out, or never asked about.
-    let ids: Vec<String> = match rated {
-        true => vec![],
-        false => {
-            let mut seen = HashSet::new();
-            window
-                .iter()
-                .flat_map(|c| {
-                    std::iter::once(c.entity.as_str())
-                        .chain(c.hits.iter().map(|h| h.fact.entity.as_str()))
-                })
-                .filter(|id| seen.insert(*id))
-                .map(String::from)
-                .collect()
-        }
+    // attribute the search found keeps the version it found; one it didn't find, its newest.
+    let ids: Vec<String> = {
+        let mut seen = HashSet::new();
+        window
+            .iter()
+            .flat_map(|c| {
+                std::iter::once(c.entity.as_str())
+                    .chain(c.hits.iter().map(|h| h.fact.entity.as_str()))
+            })
+            .filter(|id| seen.insert(*id))
+            .map(String::from)
+            .collect()
     };
     // Name the shown results by their episodes.
     let mut wanted: Vec<String> = window

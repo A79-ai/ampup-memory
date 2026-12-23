@@ -21,7 +21,8 @@ name: Release
 # pre-release. Run it by hand (workflow_dispatch) on a tag to build and publish that tag again: files already on its
 # release are replaced, except a server release's archives once its wheels are on PyPI (they hold the archives'
 # sha256s, and no build is byte for byte the one before). Only the workflow's own GITHUB_TOKEN is used, and only the
-# publish job may write (and the docker job push the container image, ghcr.io/a79-ai/ampup-memory).
+# publish job may write (and the docker job push the container image, ghcr.io/a79-ai/ampup-memory). The on-prem
+# image's jobs (onprem-image.yml) reach Google Cloud with the job's GitHub OIDC token instead: no key is stored.
 #
 # Each build is checked as it comes off the runner (.github/scripts/release-check.sh: ampup-memory serves a local
 # store, and ampup-memory-client is its client), and once published, installed with install.sh and checked again.
@@ -843,3 +844,16 @@ jobs:
           docker buildx build --platform linux/amd64,linux/arm64 --push "${tags[@]}" "${labels[@]}" \
             -f tools/deploy/docker/release.Dockerfile "$ctx"
           docker buildx imagetools inspect "$image:$GITHUB_REF_NAME"
+
+  # The on-prem image for this release (.github/workflows/onprem-image.yml, which also runs on its own, by hand, for
+  # any release): built from the archives just published, pushed to the private registry, signed, with tarballs.
+  onprem:
+    name: On-prem image
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/onprem-image.yml
+    with:
+      tag: ${{ github.ref_name }}

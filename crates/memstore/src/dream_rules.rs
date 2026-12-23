@@ -63,8 +63,16 @@ const NOTES_PER_RULE: usize = 12;
 const TASK_NOTES_PER_CALL: usize = 10;
 /// Calls in flight at once for the task notes.
 const PARALLEL: usize = 4;
-/// The longest the step takes in one run: no call starts after it.
+/// The time the task notes have, first in a run: no call of theirs starts after it. They go before the merge, whose one
+/// call over a few hundred rules can take minutes: after it, a caller's deadline (the maintenance window's dream step)
+/// left them waiting night after night.
+const TRIM_BUDGET: Duration = Duration::from_secs(300);
+/// The time the rules' merge call has, from when the task notes are done: it doesn't start after it.
 const BUDGET: Duration = Duration::from_secs(300);
+/// The time the merge's second call (its sentences said again in the people's words) has, from when the first one
+/// answered: its own, so a slow first call doesn't leave every sentence refused as unbacked. The step's whole run is
+/// bounded by the three, each call by the model's request timeout, and all by the caller's deadline.
+const REWORD_BUDGET: Duration = Duration::from_secs(300);
 /// Each call's reply cap, where the route sends one: the share pass's ([`crate::keep::SHARE_REPLY_TOKENS`]). The
 /// cap counts the model's thinking: over 39 rules and 300 notes Haiku 5.5 thought 24k tokens before a 1.5k answer,
 /// and 1.8k before rewording one sentence, so 1,500 stopped every call before it wrote a word.
@@ -310,7 +318,8 @@ fn fingerprint(rules: &[Rule], notes: &[crate::advice::TeamNote], people: usize)
 }
 
 /// One run of the step over `scope`, when it is due: at most once since `since` (µs; the dream's night), and only
-/// when what it reads changed since it last ran. `until`: no model call starts after it.
+/// when what it reads changed since it last ran. `until`: no model call starts after it. Within it, the task notes have
+/// [`TRIM_BUDGET`], then the merge [`BUDGET`] and its second call [`REWORD_BUDGET`].
 pub async fn step(
     store: &Store,
     scope: &Scope,
@@ -331,7 +340,11 @@ pub async fn step(
         r.skipped_for = Some("off");
         return done(r);
     }
-    let until = until.map_or(started + BUDGET, |u| u.min(started + BUDGET));
+    let cap = until;
+    let by = |budget: Duration| {
+        let t = Instant::now() + budget;
+        cap.map_or(t, |u| u.min(t))
+    };
     // The standing rules alone for the gate; what was taken back (a scan of the episodes) only once it is due.
     let rules = read_rules(store, scope, false).await?;
     if rules.standing.is_empty() {
@@ -357,7 +370,34 @@ pub async fn step(
     r.people = n;
     r.rules = rules.standing.len();
     let mut wrote = last.map(|s| s.wrote).unwrap_or_default();
-    let standing = match merge(store, scope, ex, &rules, n, until, &mut wrote, &mut r).await {
+    // The task notes first, against the rules as they stand: a few short calls, in parallel.
+    if let Err(e) = trim_notes(
+        store,
+        scope,
+        ex,
+        &rules.standing,
+        notes,
+        by(TRIM_BUDGET),
+        &mut r,
+    )
+    .await
+    {
+        r.failed += 1;
+        eprintln!("dream rules {scope}: trimming the task notes failed: {e:#}");
+    }
+    let standing = match merge(
+        store,
+        scope,
+        ex,
+        &rules,
+        n,
+        by(BUDGET),
+        &by,
+        &mut wrote,
+        &mut r,
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             r.failed += 1;
@@ -365,10 +405,6 @@ pub async fn step(
             rules.standing.clone()
         }
     };
-    if let Err(e) = trim_notes(store, scope, ex, &standing, notes, until, &mut r).await {
-        r.failed += 1;
-        eprintln!("dream rules {scope}: trimming the task notes failed: {e:#}");
-    }
     // What it saw once it was done: what it changed is no change to look at again. Where it left work (a call
     // failed, its time ran out, a learn held the notes), nothing it saw counts as seen: it runs again the next night.
     let after = match r.failed == 0 && r.notes_waiting == 0 {
@@ -454,6 +490,7 @@ async fn merge(
     rules: &Rules,
     n: usize,
     until: Instant,
+    by: &(dyn Fn(Duration) -> Instant + Sync),
     wrote: &mut Vec<String>,
     r: &mut Report,
 ) -> Result<Vec<Rule>> {
@@ -564,6 +601,7 @@ async fn merge(
     };
     let found = proposals(&reply);
     r.proposed = found.len();
+    let reword_until = by(REWORD_BUDGET);
     // The rules no longer standing once each accepted change is applied.
     let mut ended: BTreeSet<usize> = BTreeSet::new();
     let mut written: Vec<Rule> = vec![];
@@ -578,7 +616,7 @@ async fn merge(
             if again.is_empty() {
                 break;
             }
-            if Instant::now() >= until {
+            if Instant::now() >= reword_until {
                 for _ in &again {
                     r.refuse("unbacked");
                 }

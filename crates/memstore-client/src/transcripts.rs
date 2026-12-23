@@ -3,21 +3,27 @@
 //! what actually ran. Sent where the scope keeps them (asked once, then remembered for [`OFF_FOR`] where it doesn't),
 //! never with `AMPUP_MEMORY_CAPTURE=off`, for Claude Code, Codex and Gemini CLI, whose transcripts carry the tool calls.
 //!
-//! Before a compaction, at a Stop (at most every [`super::KEEP_EVERY`]) and at the session's end, the hook sends what
-//! the transcript gained since the last part the memory took (a marker keeps how far that was; without one, the
-//! memory says where its last part starts), in parts of at most [`PART_MAX`]: a part the memory didn't take is sent
-//! again, from the same entry, by the next hook, and replaces any earlier send of it. Each part is running text, one
-//! turn to a paragraph: each prompt, each answer, each tool
-//! call with its input and each tool result, each input or result whole up to [`BLOCK_MAX`] (past that its first and
-//! last [`BLOCK_END`]), a turn longer than [`UNIT_MAX`] going on in the next paragraph, an entry longer than a part
-//! cut to fit one ([`fitted`]). Never thinking, nor a server tool's encrypted content; secret-looking words
+//! Before a compaction, at a Stop (at most every [`SEND_EVERY`]; what the last Stop left goes as long after it,
+//! [`send_trailing`]) and at the session's end, the hook sends what the transcript gained since the last part the
+//! memory took (a marker keeps how far that was; without one, the memory says where its last part starts), in parts of
+//! at most [`PART_MAX`]: a part the memory didn't take is sent again, from the same entry, by the next hook, and
+//! replaces any earlier send of it. Each part is running text, one turn to a paragraph: each prompt, each answer, each
+//! tool call with its input and each tool result, each input or result whole up to [`BLOCK_MAX`] (past that its first
+//! and last [`BLOCK_END`]), a turn longer than [`UNIT_MAX`] going on in the next paragraph, an entry longer than a
+//! part cut to fit one ([`fitted`]). Never thinking, nor a server tool's encrypted content; secret-looking words
 //! redacted. Nor what memstore itself holds ([`left_out`]): its tools' answers and what its hooks added are each a
 //! reference to the episodes and facts they named, so no copy of them outlives the original or its access rules. A
 //! session keeps at most [`SESSION_MAX`]; past that the transcript says it stops there, and the rest isn't sent.
 //!
 //! Where the memory keeps none for this caller (the scope's setting off; a key, a reader or a session's branch where
 //! it is on; a server from before transcripts), the hook marks it and doesn't ask again for [`OFF_FOR`], saying so
-//! once. At the session's end, what the memory couldn't take now waits in the outbox, every part of it.
+//! once.
+//!
+//! What the memory couldn't take now waits in the outbox, one item a part (its session, server and first entry), a
+//! longer one replacing a shorter and never the other way round. The marker says how far the memory took the
+//! transcript whichever way it went: an item it covers is dropped unsent ([`turn`]), one that is taken moves it on
+//! ([`send_queued`]), and both ways hold the session's [`Lock`]. A part queued before the memory could say what it
+//! holds of the session (no marker) asks that first, so nothing the person forgot goes again.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,8 +33,9 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::{
-    Client, Harness, KEEP_EVERY, injected, marker, message_of, normalized, redact, repo_name,
-    said_wait, session_of, transcript_entries, transcript_of, warn, worth_retrying,
+    Client, Gone, Harness, Unreached, cwd_of, ended, injected, marker, message_of, normalized,
+    outbox_file, read_item, redact, repo_name, session_of, signed_out, transcript_entries,
+    transcript_of, tried_soon, warn, worth_retrying,
 };
 
 /// A tool call's input or result kept whole up to this many bytes; past it, its first and last [`BLOCK_END`].
@@ -46,13 +53,19 @@ const SESSION_MAX: usize = 32 << 20;
 const ENTRY_MAX: usize = PART_MAX - (16 << 10);
 /// How long a scope that keeps none is not asked again.
 const OFF_FOR: Duration = Duration::from_secs(6 * 3600);
+/// A send larger than this asks first whether the scope keeps them.
+const CHECK_OVER: usize = 256 << 10;
+/// How often at most Stops send a session's transcript: each send is a commit of its own on the server. Zero sends at
+/// every Stop.
+const SEND_EVERY: Duration = Duration::from_secs(300);
 /// Most episodes, or facts, a reference to what memstore said names.
 const NAMED_MAX: usize = 40;
 
 /// memstore's own tools, by their own names: an MCP host calls them `mcp__<server>__<tool>` (Claude Code, Codex), or
 /// by the name alone (Gemini CLI).
-const MEMORY_TOOLS: [&str; 20] = [
+const MEMORY_TOOLS: [&str; 21] = [
     "search_memory",
+    "search_sessions",
     "get_episode",
     "get_brief",
     "list_briefs",
@@ -91,43 +104,65 @@ const ADDED: &str = "what AmpUp Memory's hooks added";
 /// What a note's own words stand as wherever else a session keeps them: the note holds them, so its forget leaves
 /// no copy.
 const NOTE_WORDS: &str = "what to remember";
+/// What the words a forget finds a note by stand as: a session that forgot a note keeps no copy of it either.
+const FORGET_WORDS: &str = "what to forget";
 
-/// Whether tool `name` writes a note (`remember_memory`, under any server's name).
-fn writes_note(name: &str) -> bool {
-    name == "remember_memory"
-        || name
-            .strip_suffix("remember_memory")
-            .is_some_and(|server| server.ends_with("__"))
+/// The arguments of tool `name` (under any server's name) that hold a note's words, and what they stand as:
+/// `remember_memory`'s note, or the words `forget_memory` finds notes by and the sentence of one it forgets.
+fn note_words_args(name: &str) -> Option<(&'static [&'static str], &'static str)> {
+    let is = |tool: &str| {
+        name == tool
+            || name
+                .strip_suffix(tool)
+                .is_some_and(|server| server.ends_with("__"))
+    };
+    match () {
+        _ if is("remember_memory") => Some((&["body"], NOTE_WORDS)),
+        _ if is("forget_memory") => Some((&["matching", "sentence"], FORGET_WORDS)),
+        _ => None,
+    }
 }
 
-/// Tool `name`'s call `input`, with a note's words left out where it writes one.
+/// Tool `name`'s call `input`, with a note's words left out where it writes or forgets one ([`note_words_args`]).
 pub(super) fn note_input(name: &str, input: &Value) -> Value {
     let mut input = input.clone();
-    if writes_note(name) && input["body"].is_string() {
-        input["body"] = json!(Named::default().reference(NOTE_WORDS).trim());
+    let (args, what) = note_words_args(name).unwrap_or_default();
+    for arg in args {
+        if input[arg].is_string() {
+            input[arg] = json!(Named::default().reference(what).trim());
+        }
     }
     input
 }
 
-/// `text` with the words of a typed `/ampup-memory:remember <words>` (Cursor's `/ampup-memory-remember`) left out.
-pub fn without_note_words(text: &str) -> std::borrow::Cow<'_, str> {
+/// What the words of a typed `/ampup-memory:remember <words>` (Cursor's `/ampup-memory-remember`) or
+/// `/ampup-memory:forget <words>` stand as, with the command as typed; none for other text.
+fn typed_note_words(text: &str) -> Option<(&str, &'static str)> {
     let t = text.trim_start();
     let command = t.split_whitespace().next().unwrap_or_default();
     let name = command.trim_start_matches(['/', '$']);
-    match (name.ends_with("ampup-memory:remember") || name.ends_with("ampup-memory-remember"))
-        && !t[command.len()..].trim().is_empty()
-    {
-        true => format!(
-            "{command} {}",
-            Named::default().reference(NOTE_WORDS).trim()
-        )
-        .into(),
-        false => text.into(),
+    let what = match () {
+        _ if name.ends_with("ampup-memory:remember") || name.ends_with("ampup-memory-remember") => {
+            NOTE_WORDS
+        }
+        _ if name.ends_with("ampup-memory:forget") => FORGET_WORDS,
+        _ => return None,
+    };
+    (!t[command.len()..].trim().is_empty()).then_some((command, what))
+}
+
+/// `text` with the words of a typed remember or forget left out ([`typed_note_words`]).
+pub fn without_note_words(text: &str) -> std::borrow::Cow<'_, str> {
+    match typed_note_words(text) {
+        Some((command, what)) => {
+            format!("{command} {}", Named::default().reference(what).trim()).into()
+        }
+        None => text.into(),
     }
 }
 
 /// A result of one of memstore's tools as a session's trace keeps it: a reference to what it named.
-pub(super) fn memory_answer(text: &str) -> String {
+pub fn memory_answer(text: &str) -> String {
     let mut named = Named::default();
     named.add(text);
     named.reference(ANSWER).trim().to_string()
@@ -143,11 +178,13 @@ pub(super) fn memory_tool(name: &str) -> bool {
     })
 }
 
-/// Whether a turn's heading (`<who> called <tool> (call n)`) is a call that writes a note ([`writes_note`]).
-fn note_call(turn: &str) -> bool {
+/// What a turn's heading (`<who> called <tool> (call n)`) stands as, where it is a call that writes or forgets a note
+/// ([`note_words_args`]).
+fn note_call(turn: &str) -> Option<&'static str> {
     turn.split_once(" called ")
         .and_then(|(_, r)| r.rsplit_once(" (call "))
-        .is_some_and(|(tool, _)| writes_note(tool))
+        .and_then(|(tool, _)| note_words_args(tool))
+        .map(|(_, what)| what)
 }
 
 /// Whether a turn's heading (`Result of <tool> (call n)`, `Error from <tool> (call n)`) is a result of one of
@@ -208,8 +245,12 @@ impl Named {
                 false => shown,
             }
         };
-        let mut s =
-            format!("  [left out: {what}, which stays in AmpUp Memory under its own access rules");
+        // What was to be forgotten stays nowhere.
+        let stays = match what {
+            FORGET_WORDS => "",
+            _ => ", which stays in AmpUp Memory under its own access rules",
+        };
+        let mut s = format!("  [left out: {what}{stays}");
         if !self.episodes.is_empty() {
             s.push_str(&format!("; episodes {}", list(&self.episodes)));
         }
@@ -256,18 +297,21 @@ fn left_out(paragraphs: Vec<String>) -> Vec<String> {
             Some("User") => injected_at(body),
             _ => None,
         };
-        match (turn, added_at) {
-            (Some(t), _) if memory_result(t) => {
+        // A call that writes or forgets a note, or a typed remember or forget: what its words stand as.
+        let words = turn.and_then(|t| match t {
+            "User" => typed_note_words(body).map(|(_, what)| what),
+            _ => note_call(t),
+        });
+        match (turn, added_at, words) {
+            (Some(t), _, _) if memory_result(t) => {
                 let mut named = Named::default();
                 named.add(body);
                 open = Some((t.to_string(), t.to_string(), ANSWER, named));
             }
-            (Some(t), None)
-                if note_call(t) || (t == "User" && without_note_words(body) != body) =>
-            {
-                open = Some((t.to_string(), t.to_string(), NOTE_WORDS, Named::default()));
+            (Some(t), None, Some(what)) => {
+                open = Some((t.to_string(), t.to_string(), what, Named::default()));
             }
-            (_, Some(at)) => {
+            (_, Some(at), _) => {
                 let (typed, added) = body.split_at(at);
                 let typed = without_note_words(typed);
                 if !typed.trim().is_empty() {
@@ -356,12 +400,56 @@ fn mark_off(off: Option<&Path>, refused: Option<&anyhow::Error>) {
     let _ = std::fs::write(m, why);
 }
 
-/// When a hook sends: at once (a compaction, the session's end), or at most every [`KEEP_EVERY`] (a Stop).
+/// When a hook sends: at once (a compaction, the session's end), or at most every [`SEND_EVERY`] (a Stop).
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Due {
     Now,
-    Ending,
     Every,
+}
+
+/// How long until Stops may send again after marker `m` was last written: zero where they may now.
+fn wait_of(m: &Path) -> Duration {
+    std::fs::metadata(m)
+        .and_then(|m| m.modified())
+        .map_or(Duration::ZERO, |t| {
+            SEND_EVERY.saturating_sub(SystemTime::now().duration_since(t).unwrap_or_default())
+        })
+}
+
+/// What a Stop left unsent because the last send was under [`SEND_EVERY`] ago goes [`SEND_EVERY`] after that Stop,
+/// where no later one comes to send it (the person went away): a session at work sends at its Stops alone. A later
+/// Stop that leaves something takes the wait over, and this copy leaves; so it does where nothing is left, or none was
+/// ever taken (the memory keeps none, or it waits in the outbox).
+pub(super) async fn send_trailing(client: &Client, input: &Value, harness: Harness) -> Result<()> {
+    let session = session_of(input);
+    let place = place(&client.url, client.org.as_deref().unwrap_or_default());
+    let (Some(sent), Some(next)) = (
+        marker("transcript", &format!("{session}-{place}")),
+        marker("transcriptnext", session),
+    ) else {
+        return Ok(());
+    };
+    let left = |m: &Path| {
+        sent_of(m)["entries"]
+            .as_u64()
+            .is_some_and(|taken| (transcript_entries(input, harness).len() as u64) > taken)
+    };
+    if !left(&sent) {
+        return Ok(());
+    }
+    let mine = format!("{} {:?}", std::process::id(), SystemTime::now());
+    std::fs::write(&next, &mine)?;
+    loop {
+        let wait = wait_of(&next);
+        if wait.is_zero() {
+            let _ = std::fs::remove_file(&next);
+            return send(client, input, harness, Due::Every).await;
+        }
+        tokio::time::sleep(wait.min(Duration::from_secs(5))).await;
+        if std::fs::read_to_string(&next).ok().as_deref() != Some(mine.as_str()) || ended(input) {
+            return Ok(());
+        }
+    }
 }
 
 /// Whether a marker was written within `d`.
@@ -373,7 +461,14 @@ fn fresh(m: &Path, d: Duration) -> bool {
 
 /// One send at a time per session: a Stop still sending when the session ends would otherwise send the same entries
 /// as the end does, and the older could land last.
-struct Lock(PathBuf);
+pub(super) struct Lock(PathBuf);
+
+impl Lock {
+    /// Still at work: not taken over ([`lock`]).
+    fn renew(&self) {
+        let _ = std::fs::write(&self.0, "");
+    }
+}
 
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -381,7 +476,8 @@ impl Drop for Lock {
     }
 }
 
-/// The session's send lock: waited for up to 20 s when `wait`, taken over from a copy that held it two minutes.
+/// The session's send lock: waited for when `wait`, past the two minutes after which it is taken over from a copy
+/// that never gave it back.
 async fn lock(key: &str, wait: bool) -> Option<Lock> {
     let m = marker("transcriptlock", key)?;
     let started = Instant::now();
@@ -400,7 +496,7 @@ async fn lock(key: &str, wait: bool) -> Option<Lock> {
             let _ = std::fs::remove_file(&m);
             return take().then(|| Lock(m.clone()));
         }
-        if !wait || started.elapsed() > Duration::from_secs(20) {
+        if !wait || started.elapsed() > Duration::from_secs(150) {
             return None;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -733,6 +829,107 @@ async fn check(client: &Client, off: Option<&Path>, ask: &Value) -> Result<Value
     }
 }
 
+/// A server and org as a marker's name has them: one that keeps none says nothing of another.
+fn place(url: &str, org: &str) -> String {
+    format!("{url}-{org}")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+/// How far the memory took a session's transcript, as marker `m` keeps it: entries, bytes, parts, and whether it
+/// reached [`SESSION_MAX`].
+fn sent_of(m: &Path) -> Value {
+    std::fs::read_to_string(m)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// The marker key of the session a waiting part `item` is of, on the server it goes to.
+fn key_of(item: &Value) -> String {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    format!(
+        "{}-{}",
+        text(&item["body"]["session_id"]),
+        place(&text(&item["url"]), &text(&item["org"]))
+    )
+}
+
+/// What to do with a waiting part now ([`turn`]).
+pub(super) enum Turn {
+    /// The session is sending: it is left as it is.
+    Later,
+    /// The memory has it already.
+    Sent,
+    Now(Lock),
+}
+
+/// Whether the part waiting in `file`, read as `item`, is still to be sent, and the session's lock to send it under.
+pub(super) async fn turn(item: &Value, file: &Path) -> Turn {
+    let key = key_of(item);
+    let Some(lock) = lock(&key, false).await else {
+        return Turn::Later;
+    };
+    // Read again now that nothing else writes it: a longer one may have replaced it.
+    let (Some(item), Some(m)) = (read_item(file), marker("transcript", &key)) else {
+        return Turn::Later;
+    };
+    match (sent_of(&m)["entries"].as_u64(), item["body"]["to"].as_u64()) {
+        (Some(taken), Some(to)) if taken >= to => Turn::Sent,
+        _ => Turn::Now(lock),
+    }
+}
+
+/// Sends the waiting part `item`, and moves the session's marker on when the memory took it.
+pub(super) async fn send_queued(client: &Client, item: &Value, lock: Lock) -> Result<Value> {
+    let body = &item["body"];
+    let m = marker("transcript", &key_of(item));
+    let mut sent = m.as_deref().map(sent_of).unwrap_or_else(|| json!({}));
+    let unasked = &item["unasked"];
+    if unasked.is_object() && sent.get("entries").is_none() {
+        let ask =
+            json!({"check": true, "harness": body["harness"], "session_id": body["session_id"]});
+        let v = client.post("/transcripts", &ask).await?;
+        if v["off"] != false {
+            return Ok(v);
+        }
+        if v["from"].is_u64() || v["forgotten"] == true {
+            // The memory holds some of the session (or the person forgot some): only what comes after that goes,
+            // read from the transcript again.
+            drop(lock);
+            let harness = Harness::parse(body["harness"].as_str().unwrap_or_default())?;
+            send(client, unasked, harness, Due::Now).await?;
+            return Ok(v);
+        }
+        if body["from"] == 0 {
+            sent["entries"] = json!(0);
+        }
+    }
+    let v = client.post("/transcripts", body).await?;
+    let kept = v["kept"] == true;
+    // Only on from where the marker stands: a part before this one that still waits isn't passed over.
+    if (kept || v["forgotten"] == true)
+        && let (Some(m), Some(taken)) = (m, sent["entries"].as_u64())
+        && let (Some(from), Some(to)) = (body["from"].as_u64(), body["to"].as_u64())
+        && from <= taken
+        && taken < to
+    {
+        sent["entries"] = json!(to);
+        if kept {
+            let len = body["text"].as_str().map_or(0, str::len) as u64;
+            sent["bytes"] = json!(sent["bytes"].as_u64().unwrap_or(0) + len);
+            sent["parts"] = json!(sent["parts"].as_u64().unwrap_or(0) + 1);
+            if item["full"] == true {
+                sent["full"] = json!(true);
+            }
+        }
+        let _ = std::fs::write(m, sent.to_string());
+    }
+    Ok(v)
+}
+
 /// Sends what the session's transcript gained since the last part the memory took, in parts.
 pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: Due) -> Result<()> {
     if !harness.keeps_transcript()
@@ -744,15 +941,7 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
     if transcript_of(input).is_none_or(|p| !Path::new(p).exists()) || session.is_empty() {
         return Ok(());
     }
-    // Per server and org: one that keeps none says nothing of another.
-    let place: String = format!(
-        "{}-{}",
-        client.url,
-        client.org.as_deref().unwrap_or_default()
-    )
-    .chars()
-    .filter(char::is_ascii_alphanumeric)
-    .collect();
+    let place = place(&client.url, client.org.as_deref().unwrap_or_default());
     let off = marker("transcriptoff", &place);
     if off.as_deref().is_some_and(|m| fresh(m, OFF_FOR)) {
         return Ok(());
@@ -761,18 +950,14 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
     let Some(sent_marker) = marker("transcript", &key) else {
         return Ok(());
     };
-    if due == Due::Every && fresh(&sent_marker, KEEP_EVERY) {
-        return Ok(());
-    }
-    let Some(_lock) = lock(&key, due != Due::Every).await else {
+    let Some(lock) = lock(&key, true).await else {
         return Ok(());
     };
-    // How far the memory took it: entries, bytes, parts, and whether it reached SESSION_MAX.
-    let mut sent: Value = std::fs::read_to_string(&sent_marker)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+    // Looked at under the lock: a Stop that waited for another's send doesn't follow it with its own.
+    if due == Due::Every && !wait_of(&sent_marker).is_zero() {
+        return Ok(());
+    }
+    let mut sent = sent_of(&sent_marker);
     if sent["full"] == true {
         return Ok(());
     }
@@ -785,32 +970,49 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
         return Ok(());
     }
     let n = entries.len();
+    // Why nothing is sent now, but queued: the outbox found the server gone and tries it again within seconds.
+    let mut gone: Option<anyhow::Error> = tried_soon(&client.url).then(|| {
+        Unreached(
+            format!("{} wasn't there a moment ago", client.url),
+            None,
+            Gone::Down,
+        )
+        .into()
+    });
+    let unmarked = sent.get("entries").is_none();
     let mut checked = false;
-    if sent.get("entries").is_none() {
+    if unmarked && gone.is_none() {
         // No marker (a first send, or one pruned after a week or cleaned away): the memory says how far its parts of
         // the session go, and the send starts again at its last part, replacing it. Where the person forgot a part
         // after it (or one aged out), none of what the transcript holds now is sent: only what it gains from here.
         let ask = json!({"check": true, "harness": harness.name(), "session_id": session});
-        let v = check(client, off.as_deref(), &ask).await?;
-        if v["off"] != false {
-            return Ok(());
-        }
-        checked = true;
-        if let Some(f) = v["from"].as_u64() {
-            sent["entries"] = json!(f);
-            sent["bytes"] = v["bytes"].clone();
-        } else if v["forgotten"] == true {
-            sent["entries"] = json!(n);
-            sent["bytes"] = v["bytes"].clone();
-            let _ = std::fs::write(&sent_marker, sent.to_string());
-            return Ok(());
+        match check(client, off.as_deref(), &ask).await {
+            Ok(v) if v["off"] != false => return Ok(()),
+            Ok(v) => {
+                checked = true;
+                if let Some(f) = v["from"].as_u64() {
+                    sent["entries"] = json!(f);
+                    sent["bytes"] = v["bytes"].clone();
+                } else if v["forgotten"] == true {
+                    sent["entries"] = json!(n);
+                    sent["bytes"] = v["bytes"].clone();
+                    let _ = std::fs::write(&sent_marker, sent.to_string());
+                    return Ok(());
+                }
+            }
+            Err(e) if worth_retrying(&e) => gone = Some(e),
+            Err(e) => return Err(e),
         }
     }
+    // Queued unasked: the memory is asked how far its parts go before any of it is sent.
+    let unasked = unmarked && gone.is_some();
     // A transcript shorter than what was sent was written anew: sent again from its start, each part replacing the
     // one sent from the same entry.
     let mut from = (sent["entries"].as_u64().unwrap_or(0) as usize).min(n);
     if (sent["entries"].as_u64().unwrap_or(0) as usize) > n {
         from = 0;
+        sent["entries"] = json!(0);
+        let _ = std::fs::write(&sent_marker, sent.to_string());
     }
     if from >= n {
         return Ok(());
@@ -823,8 +1025,10 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
         .collect();
     if rendered.iter().all(Vec::is_empty) {
         // Nothing to send (lines that aren't turns): past them.
-        sent["entries"] = json!(n);
-        let _ = std::fs::write(&sent_marker, sent.to_string());
+        if !unasked {
+            sent["entries"] = json!(n);
+            let _ = std::fs::write(&sent_marker, sent.to_string());
+        }
         return Ok(());
     }
     let repo: String = repo_name(input)
@@ -902,19 +1106,29 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
         json!({"harness": harness.name(), "repo": repo, "session_id": session, "from": from + p.start,
                "to": from + p.end, "text": p.text})
     };
-    // Unreached at the session's end: every part not yet kept waits in the outbox, each under its own name, for the
-    // next hook that sends what waits there (the next hook sends it again otherwise).
+    let queued_as = |p: &Part| format!("{key}-{:08}", from + p.start);
+    // Unreached: every part not yet kept waits in the outbox, each under its own name, unless one as long does.
     let unreached = |e: anyhow::Error, rest: &[Part]| {
-        if due == Due::Ending {
-            let said = said_wait(&e);
-            for p in rest {
-                let name = format!("{session}-{:08}", from + p.start);
-                client.queue("transcript", &name, "/transcripts", body(p), None, said);
+        for p in rest {
+            let name = queued_as(p);
+            let waiting =
+                read_item(&outbox_file("transcript", &name)).and_then(|w| w["body"]["to"].as_u64());
+            if waiting.is_some_and(|to| to >= (from + p.end) as u64) {
+                continue;
             }
+            let mut item = json!({"path": "/transcripts", "body": body(p), "full": p.full});
+            if unasked {
+                item["unasked"] = json!({"session_id": session, "cwd": cwd_of(input),
+                                         "transcript_path": transcript_of(input)});
+            }
+            client.queue_item("transcript", &name, item, &e);
         }
-        e.context("the session's transcript waits to be sent")
+        e.context("the session's transcript waits in the outbox")
     };
-    if !checked {
+    if let Some(e) = gone {
+        return Err(unreached(e, &parts));
+    }
+    if !checked && parts.iter().map(|p| p.text.len()).sum::<usize>() > CHECK_OVER {
         match check(client, off.as_deref(), &json!({"check": true})).await {
             Ok(v) if v["off"] != false => return Ok(()),
             Ok(_) => {}
@@ -923,6 +1137,7 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
         }
     }
     for (i, p) in parts.iter().enumerate() {
+        lock.renew();
         match client.post("/transcripts", &body(p)).await {
             Ok(v) if v["kept"] == true => {
                 sent["entries"] = json!(from + p.end);
@@ -932,6 +1147,7 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
                     sent["full"] = json!(true);
                 }
                 let _ = std::fs::write(&sent_marker, sent.to_string());
+                let _ = std::fs::remove_file(outbox_file("transcript", &queued_as(p)));
             }
             // A part the person forgot isn't kept again: past it.
             Ok(v) if v["forgotten"] == true => {
@@ -949,6 +1165,15 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
             Err(e) if not_here(&e) => {
                 mark_off(off.as_deref(), Some(&e));
                 return Ok(());
+            }
+            // Signed out, or no answer of the memory's own: sent from here again by the next Stop.
+            Err(e)
+                if signed_out(&e)
+                    || ![": 400", ": 413", ": 422"]
+                        .iter()
+                        .any(|c| format!("{e:#}").contains(c)) =>
+            {
+                return Err(e);
             }
             // Refused: it would be refused again, so it isn't sent again.
             Err(e) => {

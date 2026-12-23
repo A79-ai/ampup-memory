@@ -52,7 +52,11 @@ const newer = (a, b) => {
   return false;
 };
 const stable = (t) => /^client-v\d+(\.\d+)*$/.test(t);
-const newest = (tags) => tags.filter(stable).reduce((a, t) => (!a || newer(t, a) ? t : a), null);
+// Written again from its numbers: a tag read from the network names a folder and the file run from it.
+const newest = (tags) => {
+  const tag = tags.filter(stable).reduce((a, t) => (!a || newer(t, a) ? t : a), null);
+  return tag && `client-v${parts(tag).join(".")}`;
+};
 
 async function get(url, headers = {}) {
   const r = await fetch(url, { headers: { "user-agent": "ampup-memory-npx", ...headers }, signal: AbortSignal.timeout(30_000) });
@@ -120,7 +124,8 @@ function kept() {
 const triple = target();
 if (!triple) fail(`AmpUp Memory's client is built for macOS, Linux (arm64, x86_64) and Windows (x86_64), not ${process.platform} on ${process.arch}`);
 const named = process.env.AMPUP_MEMORY_VERSION;
-if (named && !named.startsWith("client-v")) fail(`AMPUP_MEMORY_VERSION names a client release, such as client-v0.1.57, not ${named}`);
+// It names a folder too: no separators, so it can't lead out of the cache.
+if (named && !/^client-v\d+(\.\d+)*(-[\w.-]+)?$/.test(named)) fail(`AMPUP_MEMORY_VERSION names a client release, such as client-v0.1.57, not ${named}`);
 const tag = named || (await newestRelease());
 const bin = tag ? await client(tag, triple) : kept();
 if (!bin) fail(`couldn't find ${REPO}'s newest client release (its releases feed and GitHub's API both failed), and none is kept here yet. Online? Over GitHub's hourly limit, set GITHUB_TOKEN`);

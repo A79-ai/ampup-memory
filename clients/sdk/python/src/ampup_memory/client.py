@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Literal, TypedDict, cast, overload
+from typing import Any, Literal, TypedDict, cast
 from urllib.parse import quote
 
 import httpx
@@ -42,17 +42,18 @@ class Hit(TypedDict, total=False):
 
 
 class SearchResult(TypedDict, total=False):
-    """`search(..., passages=True)`: the facts, and the source text no fact shown cites (notes, documents, threads,
-    sessions), on the first page."""
+    """What `search` answers: on the first page, what the query names (`named`) and the source text that matches
+    (`passages`: pull requests, tickets, threads, sessions, advice notes, skills, notes), each one item; then the
+    facts a graph walk from them reached (`hits`), few where the server extracts none."""
 
-    hits: list[Hit]
+    named: list[dict[str, Any]]  # what the query names, first; each an item, as `passages` are
     passages: list[dict[str, Any]]  # each with its `episode_id`, `kind`, `title`, `text`, `source` and `score`
+    hits: list[Hit]  # each with `kind: "fact"`, `source_kind` and `source: {episode_id, source, occurred_at}` too
     cursor: Any  # the next page's cursor, or None
     partial: list[dict[str, Any]]  # what was left out, when the source text failed or took too long
-    named: list[dict[str, Any]]  # what the query names, first
     groups: list[str]  # the kinds of row, in order of their best
     counts: dict[str, int]  # how many rows of each kind
-    judged: bool  # whether the decisions model ordered them
+    ranking: str  # "keyword" when ranked without the query's embedding
 
 
 class Advice(TypedDict, total=False):
@@ -215,20 +216,13 @@ class AmpUpMemory:
         """Forget an episode you wrote; its id."""
         return cast(str, self._call("POST", "/forget", {"episode_id": episode_id})["forgotten"])
 
-    @overload
-    def search(self, query: str, k: int = 10, *, passages: Literal[False] = False) -> list[Hit]: ...
-    @overload
-    def search(self, query: str, k: int = 10, *, passages: Literal[True]) -> SearchResult: ...
-    @overload
-    def search(self, query: str, k: int = 10, *, passages: bool) -> list[Hit] | SearchResult: ...
-    def search(self, query: str, k: int = 10, *, passages: bool = False) -> list[Hit] | SearchResult:
-        """The facts that best match `query`, with the episodes they came from. Facts are extracted by the server's
-        model: without one (`serve --local` with no model key), or before extraction catches up, there may be none.
-        `passages=True` also searches the source text itself and returns a `SearchResult`: `{hits, passages,
-        cursor}`, where `passages` are the notes, documents and threads that match."""
-        if passages:
-            return cast(SearchResult, self._row("/search", query, k, None, 0, None, True))
-        return cast(list[Hit], self._row("/search", query, k))
+    def search(self, query: str, k: int = 10, *, passages: bool = True) -> SearchResult:
+        """What best matches `query` (a `SearchResult`): what it names and the source text that matches (`named`,
+        `passages`: pull requests, tickets, threads, notes, ...), then the facts reached from them (`hits`). Facts are
+        extracted by the server's model: without one (`serve --local` with no model key), or before extraction
+        catches up, there may be none. `passages` is still taken and changes nothing: every search searches the
+        source text."""
+        return cast(SearchResult, self._row("/search", query, k))
 
     def query(self, q: dict[str, Any]) -> dict[str, Any]:
         """A query-language request, e.g. {"find": "passages", "text": "renewal"}."""

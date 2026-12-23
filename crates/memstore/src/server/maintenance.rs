@@ -722,6 +722,7 @@ async fn reindex(
     let r = async {
         let facts = crate::search::tidy_night(store, scope).await?;
         let passages = crate::search::passages::tidy_night(store, scope).await?;
+        crate::turns::sync(store, scope, true).await?;
         anyhow::Ok((facts, passages))
     }
     .await;

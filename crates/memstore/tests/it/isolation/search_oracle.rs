@@ -11,9 +11,9 @@
 //! A failure prints its seed and the history up to the step that broke. Run one again with
 //! `AMPUP_MEMORY_TEST_ORACLE_SEED=<seed>` (and `AMPUP_MEMORY_TEST_ORACLE_STEPS=<n>` for a longer walk).
 //! Facts drawn from a note (committed as extraction commits them, citing the note) follow their note: read by
-//! whoever reads it, gone when it is forgotten. The paths that answer with the facts themselves ([`FACTS`]) must
-//! give each one to its readers; a search of everything answers with the note a fact cites, not the fact, so there
-//! a fact is only never given to someone who can't read its note.
+//! whoever reads it, gone when it is forgotten. The path that answers with the facts themselves ([`FACTS`]) must
+//! give each one to its readers; a search answers with the note a fact cites, not the fact, so there a fact is only
+//! never given to someone who can't read its note.
 //!
 //! Not covered: teams, ranking, facts citing several notes, and people joining or leaving mid-walk.
 
@@ -45,8 +45,8 @@ const IN: [[bool; 2]; 7] = [
 ];
 /// A word every note holds: one search for it reaches them all.
 const COMMON: &str = "xqoracle";
-/// The read paths ([`read`]) that answer with the facts themselves, so must give a reader every fact they may read.
-const FACTS: [&str; 2] = ["search (facts)", "list_facts"];
+/// The read path ([`read`]) that answers with the facts themselves, so must give a reader every fact they may read.
+const FACTS: [&str; 1] = ["list_facts"];
 
 struct Note {
     author: usize,
@@ -187,7 +187,7 @@ async fn read(s: &str, org: &str, bearer: &str) -> Option<Vec<(&'static str, Str
     }
     assert_eq!(status, 200, "passages in {org}: {body}");
     out.push(("passages", body));
-    // A search of the facts alone, as the Studio's inspector runs it.
+    // A search as the Studio's Search page runs it (`/search`).
     let (status, body) = post(
         &format!("{s}/search{sel}"),
         bearer,
@@ -197,8 +197,8 @@ async fn read(s: &str, org: &str, bearer: &str) -> Option<Vec<(&'static str, Str
     if status == 403 {
         return None;
     }
-    assert_eq!(status, 200, "search (facts) in {org}: {body}");
-    out.push(("search (facts)", body));
+    assert_eq!(status, 200, "search in {org}: {body}");
+    out.push(("search", body));
     Some(out)
 }
 

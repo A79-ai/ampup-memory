@@ -15,12 +15,14 @@ mod cache;
 pub mod embed;
 pub mod embed_cache;
 pub mod graph;
+pub mod hot;
 pub mod manage;
 #[cfg(feature = "ort-dynamic")]
 pub mod ort_lib;
 pub mod passages;
 pub mod rerank;
 pub mod rows;
+pub mod turns;
 pub mod when;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -43,6 +45,7 @@ use lance_index::scalar::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::stage_timing::Search as Stage;
 use crate::{Fact, FactId, Principal, Scope, Store};
 
 /// The keyword-searched fields of a fact, each with its own inverted index, and the BM25F weight it has in a
@@ -103,10 +106,6 @@ pub struct Rank {
     /// hits); when the query names one, its facts come first, then those one link from it, then the rest. `classic`
     /// wins over it. Passages ignore it.
     pub graph: bool,
-    /// Once a fact search holds this many hits, it ranks a deeper pool for the rest of its `k` only before this
-    /// instant. A judged search asks for more hits than it shows, so the recall judge can move some up, and the
-    /// judge skips a search that took longer than this. None: deeper pools until `k`, however long it takes.
-    pub widen_until: Option<(usize, std::time::Instant)>,
 }
 
 impl Rank {
@@ -118,7 +117,6 @@ impl Rank {
             group: 0,
             classic: false,
             graph: false,
-            widen_until: None,
         }
     }
     /// Match alone.
@@ -129,7 +127,6 @@ impl Rank {
             group: 0,
             classic: false,
             graph: false,
-            widen_until: None,
         }
     }
 }
@@ -292,9 +289,10 @@ pub(crate) fn rows_cap(rows_knob: &str, rows: usize, per_row: usize, share: f64)
 static TAIL_EMBEDDING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Unit-length embeddings of unindexed text (`texts`, in order): from the tail cache, embedding
-/// only what it lacks, once however many searches ask at the same time.
-pub async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
+/// Unit-length embeddings of `scope`'s unindexed text (`texts`, in order): from the tail cache, then from what the
+/// deployment's other processes embedded ([`hot`]), embedding only what both lack, once however many searches ask at
+/// the same time.
+pub async fn embed_tail(store: &Store, scope: &Scope, texts: &[String]) -> Result<Vec<Vec<f32>>> {
     // What's cached now, copied: a search may clear the cache while another embeds.
     let cached = |texts: &[String]| -> (HashMap<String, Vec<f32>>, Vec<String>) {
         let guard = TAIL_CACHE.lock().unwrap();
@@ -318,11 +316,7 @@ pub async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
         // The search ahead may have just embedded them.
         let (now, missing) = cached(texts);
         have = now;
-        let fresh: HashMap<String, Vec<f32>> = missing
-            .iter()
-            .cloned()
-            .zip(embed(missing.clone()).await?)
-            .collect();
+        let fresh = hot::for_search(store, scope, missing).await?;
         let mut guard = TAIL_CACHE.lock().unwrap();
         let (cache, bytes) = &mut *guard;
         let adding: usize = fresh.iter().map(|(t, v)| vector_bytes(t, v)).sum();
@@ -389,7 +383,8 @@ pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
             if *DELAY > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(*DELAY)).await;
             }
-            let v = embed(vec![text.to_string()])
+            // As the model embeds a query (Qwen3's with its task line); the cache keeps it by the text as asked.
+            let v = embed(vec![embed::provider().query_text(text).into_owned()])
                 .await
                 .map_err(|e| (format!("{e:#}"), e.is::<embed::Unavailable>()))?
                 .remove(0);
@@ -596,21 +591,33 @@ static QUERY_EMBED_FAILED: std::sync::Mutex<Option<std::time::Instant>> =
 const QUERY_EMBED_REST: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`embed_tail`], or None where the embedder fails ([`keyword_only`]): the tail is matched by its words.
-pub async fn embed_tail_or_none(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+pub async fn embed_tail_or_none(
+    store: &Store,
+    scope: &Scope,
+    texts: &[String],
+) -> Option<Vec<Vec<f32>>> {
     if !texts.is_empty() && model_coming() {
         return None;
     }
-    embed_tail(texts).await.map_err(|e| keyword_only(&e)).ok()
+    embed_tail(store, scope, texts)
+        .await
+        .map_err(|e| keyword_only(&e))
+        .ok()
 }
 
 /// [`embed_tail_or_none`] for a search, which waits for it as long as for its query's two tries: the embedding runs
 /// on its own task, so one that takes longer is matched by its words now and still fills the tail cache for the
 /// next search.
-pub async fn embed_tail_for_search(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+pub async fn embed_tail_for_search(
+    store: &Store,
+    scope: &Scope,
+    texts: &[String],
+) -> Option<Vec<Vec<f32>>> {
     let wait = query_embed_try() * 2;
-    let texts = texts.to_vec();
+    let (store, scope, texts) = (store.clone(), scope.clone(), texts.to_vec());
     let n = texts.len();
-    let job = crate::log_org::spawn(async move { embed_tail_or_none(&texts).await });
+    let job =
+        crate::log_org::spawn(async move { embed_tail_or_none(&store, &scope, &texts).await });
     match tokio::time::timeout(wait, job).await {
         Ok(v) => v.ok().flatten(),
         Err(_) => {
@@ -1046,7 +1053,13 @@ fn fts_texts(
 /// Facts table rows of one Iceberg data file, as Lance rows, and how many of their texts had a vector to reuse.
 /// `reuse` holds vectors already computed for fact texts; only other texts are embedded (or found in the
 /// embedding cache, `embed_cache`).
-async fn to_lance(data_file: &str, b: &RecordBatch, reuse: &Reuse) -> Result<(RecordBatch, usize)> {
+async fn to_lance(
+    store: &Store,
+    scope: &Scope,
+    data_file: &str,
+    b: &RecordBatch,
+    reuse: &Reuse,
+) -> Result<(RecordBatch, usize)> {
     let col = |n: &str| crate::strings(b, n);
     let (ent, pred, val) = (col("entity"), col("predicate"), col("value"));
     let n = b.num_rows();
@@ -1086,11 +1099,7 @@ async fn to_lance(data_file: &str, b: &RecordBatch, reuse: &Reuse) -> Result<(Re
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let fresh: HashMap<String, Vec<f32>> = missing
-        .iter()
-        .cloned()
-        .zip(embed_cache::embed_cached(missing.clone()).await?)
-        .collect();
+    let fresh = hot::for_index(store, scope, missing.clone()).await?;
     let vecs: Vec<Vec<f32>> = text
         .iter()
         .map(|t| known.get(t).or_else(|| fresh.get(t)).unwrap().clone())
@@ -1267,6 +1276,7 @@ async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Resu
     if let Some(o) = OPEN.lock().unwrap().get(&key).cloned() {
         return Ok(o);
     }
+    let _t = Stage::IndexOpen.start();
     let files = checkout(&dir, c, "files").await?;
     let held = match &files {
         Some(f) => covered(f).await?,
@@ -1525,6 +1535,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
         if RECHECKING.lock().unwrap().insert(uri.clone()) {
             let (base, scope, o) = (base.to_string(), scope.clone(), o.clone());
             tokio::spawn(async move {
+                let _t = Stage::IndexReopenBackground.start();
                 if let Err(e) = recheck(&base, &scope, Some(o), true).await {
                     eprintln!(
                         "memstore: checking the search index of {scope} failed (searching the one open): {e:#}"
@@ -1537,6 +1548,10 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             return Ok(o.clone());
         }
     }
+    let _t = match cached.is_some() {
+        true => Stage::IndexReopen.start(),
+        false => Stage::IndexOpen.start(),
+    };
     recheck(base, scope, cached, false).await
 }
 
@@ -1811,7 +1826,7 @@ pub fn in_list(keys: &[String]) -> String {
 /// OOM-killed once a production deployment's indexes grew. The index cache keeps half its room for what was just read
 /// ([`cache`]).
 pub(crate) fn session() -> Arc<lance::session::Session> {
-    SESSION.read().unwrap().clone()
+    turns::own_session().unwrap_or_else(|| SESSION.read().unwrap().clone())
 }
 
 static SESSION: std::sync::LazyLock<std::sync::RwLock<Arc<lance::session::Session>>> =
@@ -1822,18 +1837,22 @@ static INDEX_CACHE: std::sync::RwLock<Option<Arc<cache::IndexCache>>> =
     std::sync::RwLock::new(None);
 
 fn new_session() -> Arc<lance::session::Session> {
-    let (cache, metadata) = session_budget();
-    let hot = index_knob("CACHE_HOT", 50).min(100) as f64 / 100.0;
-    let index = Arc::new(cache::IndexCache::new(cache, hot));
+    // The turn indexes' part of both is theirs, so neither side's entries push out the other's.
+    let ((cache, metadata), turns) = (session_budget(), turns::budget());
+    let index = Arc::new(cache::IndexCache::new(cache - turns.0, cache_hot()));
     *INDEX_CACHE.write().unwrap() = Some(index.clone());
     Arc::new(lance::session::Session::with_index_cache_backend(
         index,
-        metadata,
+        metadata - turns.1,
         Default::default(),
     ))
 }
 
-/// The shared session's bounds (`AMPUP_MEMORY_INDEX_CACHE_BYTES`, `AMPUP_MEMORY_INDEX_METADATA_BYTES`): 1 GiB of index
+fn cache_hot() -> f64 {
+    index_knob("CACHE_HOT", 50).min(100) as f64 / 100.0
+}
+
+/// The shared session's bounds, the turn indexes' part of them included ([`turns::budget`]) (`AMPUP_MEMORY_INDEX_CACHE_BYTES`, `AMPUP_MEMORY_INDEX_METADATA_BYTES`): 1 GiB of index
 /// cache and 256 MiB of metadata, or a tenth and a fortieth of the container's memory if those are less
 /// (`crate::metrics::sized`).
 pub fn session_budget() -> (usize, usize) {
@@ -1868,24 +1887,7 @@ impl Reuse {
         if !clear.is_empty() {
             for (p, d) in parts.iter().enumerate() {
                 for keys in clear.chunks(500) {
-                    let mut scan = d.scan();
-                    scan.filter(&in_list(keys))?
-                        .project(&["text"])?
-                        .with_row_id();
-                    let mut batches = scan.try_into_stream().await?;
-                    while let Some(b) = batches.try_next().await? {
-                        let t = b
-                            .column_by_name("text")
-                            .context("no text")?
-                            .as_string::<i32>();
-                        let ids = b
-                            .column_by_name("_rowid")
-                            .context("no _rowid")?
-                            .as_primitive::<arrow_array::types::UInt64Type>();
-                        for i in 0..b.num_rows() {
-                            at.entry(text_hash(t.value(i))).or_insert((p, ids.value(i)));
-                        }
-                    }
+                    Self::find(p, d, &in_list(keys), None, &mut at).await?;
                 }
             }
         }
@@ -1894,6 +1896,54 @@ impl Reuse {
             at,
             kept: None,
         })
+    }
+
+    /// Where `part`'s rows matching each of `filters` hold `texts`: nothing is held of the other rows.
+    pub(crate) async fn matching(
+        part: Dataset,
+        filters: &[String],
+        texts: &HashSet<&String>,
+    ) -> Result<Reuse> {
+        let only: HashSet<[u8; 16]> = texts.iter().map(|t| text_hash(t)).collect();
+        let mut at = HashMap::new();
+        for f in filters {
+            Self::find(0, &part, f, Some(&only), &mut at).await?;
+        }
+        Ok(Reuse {
+            parts: vec![part],
+            at,
+            kept: None,
+        })
+    }
+
+    /// Adds to `at` where the texts (of `only`, if given) of the rows of `d`, part `p`, that `filter` matches are.
+    async fn find(
+        p: usize,
+        d: &Dataset,
+        filter: &str,
+        only: Option<&HashSet<[u8; 16]>>,
+        at: &mut HashMap<[u8; 16], (usize, u64)>,
+    ) -> Result<()> {
+        let mut scan = d.scan();
+        scan.filter(filter)?.project(&["text"])?.with_row_id();
+        let mut batches = scan.try_into_stream().await?;
+        while let Some(b) = batches.try_next().await? {
+            let t = b
+                .column_by_name("text")
+                .context("no text")?
+                .as_string::<i32>();
+            let ids = b
+                .column_by_name("_rowid")
+                .context("no _rowid")?
+                .as_primitive::<arrow_array::types::UInt64Type>();
+            for i in 0..b.num_rows() {
+                let h = text_hash(t.value(i));
+                if only.is_none_or(|o| o.contains(&h)) {
+                    at.entry(h).or_insert((p, ids.value(i)));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// And the vectors kept of scope's facts through an erasure ([`keep_fact_vectors`]), for the texts the parts
@@ -2100,12 +2150,14 @@ pub fn memory_report() -> String {
         (t.0.len(), t.1)
     };
     let lance = session().size_bytes() as usize;
+    let (turn_authors, turn_bytes) = turns::held();
     let (fact_vecs, fact_vec_bytes) = (FACT_VECS.len(), FACT_VECS.bytes());
     let (keyed, keyed_bytes) = (KEYED_ROWS.len(), KEYED_ROWS.bytes());
     let (whole_rows, whole_bytes) = KEYED_ROWS.resident();
     crate::metrics::LANCE_CACHE_BYTES.set(lance as i64);
     for (holder, bytes) in [
         ("lance caches", lance),
+        ("turn indexes", turn_bytes),
         ("fact vectors", fact_vec_bytes),
         ("keyed rows", keyed_bytes),
         ("fact rows held whole", whole_bytes),
@@ -2145,11 +2197,12 @@ pub fn memory_report() -> String {
             )
         });
     format!(
-        "lance caches {} MB{index}, open indexes {} fact + {passage_open} passage, index rows {fact_vecs} fact ({} MB) \
+        "lance caches {} MB{index}, turn indexes {turn_authors} people ({} MB), open indexes {} fact + {passage_open} passage, index rows {fact_vecs} fact ({} MB) \
          + {keyed} keyed ({} MB) + {passage_rows} passage ({} MB rows, {} MB texts, {} MB occurrences), held whole \
          {whole_rows} fact rows {} MB, flat vectors {flat_parts} parts {} MB, tail vectors {tail_vecs} ({} MB), tail \
          chunks {tail_eps} episodes ({} MB), tail stems {stems} ({} MB), titles {titles}, query vectors {}",
         lance >> 20,
+        turn_bytes >> 20,
         OPEN.lock().unwrap().len(),
         fact_vec_bytes >> 20,
         keyed_bytes >> 20,
@@ -3991,7 +4044,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             if reuse.is_none() {
                 reuse = Some(reuse_facts(&before, &clear, base, scope).await?);
             }
-            let (l, n) = to_lance(file, &b, reuse.as_ref().unwrap()).await?;
+            let (l, n) = to_lance(store, scope, file, &b, reuse.as_ref().unwrap()).await?;
             reused += n;
             let is_open = arrow_array::BooleanArray::from_iter(
                 (0..l.num_rows()).map(|i| Some(l.column(7).is_null(i))),
@@ -5207,9 +5260,6 @@ pub struct Parts {
     /// What the distance rerank added to its score to keep the groups apart when scopes' hits are merged by score
     /// (see [`graph`]): `score - lift` is its merged score.
     pub lift: f32,
-    /// How directly the decisions model judged the fact answers the query (0 to 1), where it ordered the search
-    /// (`Settings::judged_ranking`); None where it didn't.
-    pub judged: Option<f32>,
 }
 
 /// A fact the search found and the caller may read that isn't among the hits, and why ([`search_why`]). A fact the
@@ -5656,7 +5706,6 @@ pub async fn search(
         group: 0,
         classic: false,
         graph: false,
-        widen_until: None,
     };
     session.search(store, who, query, k, valid_at, rank).await
 }
@@ -5690,11 +5739,20 @@ enum Warm {
 }
 
 impl Warm {
-    async fn tail(self, scope: &Scope, texts: &[String]) -> Result<()> {
+    /// Whether the scope's unindexed text is embedded ahead of a search: as a server starts, with the local model
+    /// (which costs nothing), and while the scope is searched. One that is only written to waits for its index update,
+    /// and a first search embeds what it still lacks.
+    fn wants_tail(self, scope: &Scope) -> bool {
+        self == Self::Serving
+            || matches!(embed::provider(), embed::Provider::Local { .. })
+            || hot::searched_lately(scope)
+    }
+
+    async fn tail(self, store: &Store, scope: &Scope, texts: &[String]) -> Result<()> {
         if self == Self::Serving {
-            crate::log_org::with(scope.org_name(), embed_tail(texts)).await?;
+            crate::log_org::with(scope.org_name(), embed_tail(store, scope, texts)).await?;
         } else {
-            crate::log_org::with(scope.org_name(), embed_tail_or_none(texts)).await;
+            crate::log_org::with(scope.org_name(), embed_tail_or_none(store, scope, texts)).await;
         }
         Ok(())
     }
@@ -5767,7 +5825,7 @@ async fn warm_once(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
     let (_, tail) = store.fact_files(scope, &index.held).await?;
     // And the unindexed tail's embeddings, which a search otherwise computes while its caller waits: 81 tail facts
     // took 4.5 s of a 5.3 s search on one production deployment. Only text the tail cache lacks is embedded.
-    if q.is_some() {
+    if q.is_some() && mode.wants_tail(scope) {
         let texts: Vec<String> = tail
             .iter()
             .flat_map(|(_, rows)| rows.iter())
@@ -5775,7 +5833,7 @@ async fn warm_once(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
             .map(|(_, f)| fact_text(&f.entity, &f.predicate, &f.value))
             .collect();
         if !texts.is_empty() && texts.len() <= TAIL_EMBED_MAX {
-            mode.tail(scope, &texts).await?;
+            mode.tail(store, scope, &texts).await?;
         }
     }
     if mode == Warm::Refresh {
@@ -5877,39 +5935,6 @@ pub async fn search_why(
 ) -> Result<(Vec<Hit>, Vec<Miss>)> {
     let once = || {
         search_why_named(
-            store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
-        )
-    };
-    match once().await {
-        // Handles to versions since dropped are opened again, and the search run once more.
-        Err(e) if pin.is_none() && reload_if_missing(store, scope, &e) => once().await,
-        r => r,
-    }
-}
-
-/// What a search ranked by the graph ([`Rank::graph`], not [`Rank::classic`]) finds, unmerged ([`graph::Candidates`]):
-/// [`search_why`] is these merged by [`graph::merge_by_rank`]. A caller that orders the candidates itself asks for
-/// these; any other ranking has no candidates of its own and is refused.
-#[allow(clippy::too_many_arguments)]
-pub async fn search_candidates(
-    store: &Store,
-    scope: &Scope,
-    vis: &crate::Vis,
-    pin: Option<&IndexPin>,
-    who: &Principal,
-    query: &str,
-    k: usize,
-    valid_at: Option<i64>,
-    filter: Option<&Filter>,
-    rank: Rank,
-    explain: bool,
-) -> Result<graph::Candidates> {
-    anyhow::ensure!(
-        rank.graph && !rank.classic,
-        "only a search ranked by the graph has candidates"
-    );
-    let once = || {
-        graph::candidates(
             store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
         )
     };
@@ -6061,13 +6086,6 @@ async fn search_why_once(
             out.push(h);
         }
         if out.len() >= k || !deeper || pool >= MAX_FETCH {
-            break;
-        }
-        // Enough hits for what is shown, and too late for the rest to be judged (`Rank::widen_until`).
-        if let Some((enough, until)) = rank.widen_until
-            && out.len() >= enough
-            && std::time::Instant::now() >= until
-        {
             break;
         }
         pool = (pool * 4).min(MAX_FETCH);
@@ -6407,6 +6425,10 @@ async fn ranked(
                       q: Option<&Float32Array>|
            -> Result<Vec<(u64, Option<f32>)>> {
         let t = std::time::Instant::now();
+        let _t = match signal {
+            Some(_) => Stage::Keyword.start(),
+            None => Stage::Vector.start(),
+        };
         // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
         // the query, which makes the index return the BM25 top-k; a scanner limit would
         // truncate an unranked match stream instead.
@@ -6467,7 +6489,10 @@ async fn ranked(
     let (vector_side, found) = tokio::join!(
         async {
             // None without an embedder (the local model not fetched, and offline): keyword lists alone.
+            let embedding = Stage::Embed.start();
+            hot::searched(scope);
             let v = embed_query(query).await;
+            drop(embedding);
             if v.is_none() {
                 ranked_unembedded();
             }
@@ -6545,6 +6570,7 @@ async fn ranked(
                     let by_index = by_index[part];
                     async move {
                         let t = std::time::Instant::now();
+                        let _t = Stage::RowReads.start();
                         let asked = ids.len();
                         let (mut rows, taken) = keyed_rows_counted(ds, ids).await?;
                         // Their keyword scores, from their text: those the any-terms query matches are scored by
@@ -6630,7 +6656,7 @@ async fn ranked(
                         .iter()
                         .map(|(_, f)| fact_text(&f.entity, &f.predicate, &f.value))
                         .collect();
-                    let v = embed_tail_for_search(&texts).await;
+                    let v = embed_tail_for_search(store, scope, &texts).await;
                     if v.is_none() {
                         ranked_unembedded();
                     }
@@ -6729,6 +6755,7 @@ async fn ranked(
                     let by_index = by_index[part];
                     async move {
                         let t = std::time::Instant::now();
+                        let _t = Stage::RowReads.start();
                         let asked = ids.len();
                         // Without their embeddings where the part's vector index scores them ([`vectors_by_index`]).
                         let (rows, (taken, vecs)) = match by_index {
@@ -7705,6 +7732,7 @@ fn forget_cached() {
     KEYED_ROWS.clear();
     rows::clear_flat();
     passages::forget_open("");
+    turns::let_go(|_| true);
     new_caches();
 }
 

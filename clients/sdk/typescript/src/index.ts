@@ -53,14 +53,19 @@ export interface EndSessionOptions {
 }
 
 /**
- * `search(query, k, { passages: true })`: the facts, and the source text no fact shown cites (notes, documents,
- * threads, sessions), on the first page.
+ * What `search` answers: on the first page, what the query names (`named`) and the source text that matches
+ * (`passages`: pull requests, tickets, threads, sessions, advice notes, skills, notes), each one item; then the facts
+ * a graph walk from them reached (`hits`), few where the server extracts none.
  */
 export interface SearchResult {
-  hits: Hit[];
+  named?: Json[]; // what the query names, first; each an item, as `passages` are
   passages?: Json[]; // each with its `episode_id`, `kind`, `title`, `text`, `source` and `score`
+  hits: Hit[]; // each with `kind: "fact"`, `source_kind` and `source: {episode_id, source, occurred_at}` too
   cursor: unknown; // the next page's cursor, or null
+  groups?: string[]; // the kinds of row, in order of their best
+  counts?: Record<string, number>; // how many rows of each kind
   partial?: Json[]; // what was left out, when the source text failed or took too long
+  ranking?: string; // "keyword" when ranked without the query's embedding
   [k: string]: unknown;
 }
 
@@ -256,16 +261,13 @@ export class AmpUpMemory {
   }
 
   /**
-   * The facts that best match `query`, with the episodes they came from. Facts are extracted by the server's model:
-   * without one (`serve --local` with no model key), or before extraction catches up, there may be none.
-   * `{ passages: true }` also searches the source text itself and returns a `SearchResult`: `{hits, passages,
-   * cursor}`, where `passages` are the notes, documents and threads that match.
+   * What best matches `query` (a `SearchResult`): what it names and the source text that matches (`named`,
+   * `passages`: pull requests, tickets, threads, notes, ...), then the facts reached from them (`hits`). Facts are
+   * extracted by the server's model: without one (`serve --local` with no model key), or before extraction catches
+   * up, there may be none. `{ passages }` is still taken and changes nothing: every search searches the source text.
    */
-  search(query: string, k?: number, opts?: { passages?: false }): Promise<Hit[]>;
-  search(query: string, k: number | undefined, opts: { passages: true }): Promise<SearchResult>;
-  search(query: string, k?: number, opts?: { passages?: boolean }): Promise<Hit[] | SearchResult>;
-  search(query: string, k = 10, opts: { passages?: boolean } = {}): Promise<Hit[] | SearchResult> {
-    return opts.passages ? this.row("/search", query, k, null, 0, null, true) : this.row("/search", query, k);
+  search(query: string, k = 10, _opts: { passages?: boolean } = {}): Promise<SearchResult> {
+    return this.row("/search", query, k);
   }
 
   /** A query-language request, e.g. {find: "passages", text: "renewal"}. */

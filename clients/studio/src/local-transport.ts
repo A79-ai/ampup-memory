@@ -32,6 +32,10 @@ export class LocalTransport implements Transport {
     about: true,
     // What its paired apps wrote, waiting: the server answers its own caller on its local port only.
     held: "probe",
+    // Every member's traces: a server whose org opens them says so (`/me`); one person's own memory never does.
+    openTraces: "probe",
+    // The live feed: always on here, for the local caller alone (`/me` says so).
+    live: "probe",
     // A fact taken back by id: the server answers its own caller on its local port only.
     removeFacts: true,
     traceFeedback: true,
@@ -53,21 +57,14 @@ export class LocalTransport implements Transport {
       case "browse":
         return this.send<T>("POST", "/browse", sel, body);
       case "search": {
-        // With options: one search for everything, answered as the route answers it
-        // (`{named, hits, passages, groups, counts, judged, cursor}`).
-        if (body.options) {
-          const r = await this.send<{ replies?: unknown[] }>("POST", "/search", sel, {
-            calls: [[body.query, 30, -1, null, body.cursor ?? null, body.options]],
-          });
-          const answer = r.replies?.[0] as { error?: string } | undefined;
-          if (answer?.error) throw new Error(answer.error);
-          return answer as T;
-        }
-        // The best 30 facts, current and past (memstore's `/search` takes a batch of calls).
-        const r = await this.send<{ replies?: unknown[][] }>("POST", "/search", sel, {
-          calls: [[body.query, 30, -1]],
+        // One search for everything, answered as the route answers it
+        // (`{named, hits, passages, groups, counts, cursor}`; memstore's `/search` takes a batch of calls).
+        const r = await this.send<{ replies?: unknown[] }>("POST", "/search", sel, {
+          calls: [[body.query, 30, -1, null, body.cursor ?? null, body.options ?? null]],
         });
-        return { facts: r.replies?.[0] ?? [] } as T;
+        const answer = r.replies?.[0] as { error?: string } | undefined;
+        if (answer?.error) throw new Error(answer.error);
+        return answer as T;
       }
       case "me":
         return this.send<T>("GET", "/me", sel);
@@ -107,6 +104,8 @@ export class LocalTransport implements Transport {
         return this.send<T>("POST", "/traces/monitors", sel, body);
       case "trace_replay":
         return this.send<T>("POST", "/traces/replay", sel, body);
+      case "forget":
+        return this.send<T>("POST", "/forget", sel, body);
     }
   }
 

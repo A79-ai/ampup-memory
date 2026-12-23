@@ -421,7 +421,7 @@ fn through_reads(kind: &Kind, org: Option<&str>, team: Option<&str>) -> Option<S
 struct Tags {
     /// Memory tags per scope: in facts and episodes, or episodes only (written by `remember_memory`).
     memory: BTreeMap<String, Vec<String>>,
-    /// Tags written only as episodes (no fact), so `/search` and facts queries don't return them.
+    /// Tags written only as episodes (no fact), so facts queries don't return them.
     episode_only: Vec<String>,
     /// Each org's memory profile tag.
     profile: HashMap<&'static str, &'static str>,
@@ -487,6 +487,20 @@ fn assert_sees(what: &str, body: &str, want: &[String]) {
 
 /// The other name acme goes by (`set_names`): selecting it is selecting acme, for every caller on every path.
 const ACME_ALIAS: &str = "acme_co";
+
+/// Commits the held session rows. A flush takes every test's in this process, and fails where it wrote none and a
+/// test that ended left rows for a catalog that is gone with its folder: only that is let pass, never a failure on
+/// this test's catalog, in `dir`.
+async fn flush_sessions(dir: &std::path::Path) {
+    if let Err(e) = memstore::sessions::flush().await {
+        let e = format!("{e:#}");
+        let mine = dir.file_name().unwrap().to_str().unwrap();
+        assert!(
+            e.contains("No such file or directory") && !e.contains(mine),
+            "the session rows weren't committed: {e}"
+        );
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
@@ -1101,7 +1115,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     .await;
     assert!(!tool_text(&raw).1, "{raw}");
     // Session rows are held and committed in batches: what the log holds once they are.
-    memstore::sessions::flush().await.unwrap();
+    flush_sessions(dir.path()).await;
     // The server committed them; this test's own store reads them once its cached tables catch up with the
     // server's commit (as any other reader's would), not necessarily at once.
     let start = Instant::now();
@@ -1197,7 +1211,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     )
     .await;
     assert!(!tool_text(&raw).1, "{raw}");
-    memstore::sessions::flush().await.unwrap();
+    flush_sessions(dir.path()).await;
     let listed = |bearer: String| {
         let s = s.to_string();
         async move {
@@ -1434,7 +1448,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
     // Each start keeps on its row what it handed (`handover`, as the log's columns hold it once committed): carol's
     // names her own sessions alone, and no one else's start names any of hers, handed or withheld.
-    memstore::sessions::flush().await.unwrap();
+    flush_sessions(dir.path()).await;
     let start = Instant::now();
     let log = loop {
         let log = memstore::qa_log::list(&store, &Scope::org("acme").unwrap(), None)
@@ -1878,7 +1892,8 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         (Some("default"), None),
     ];
 
-    // The server reads a snapshot up to ~1 s old: wait until each scope's facts reach an entitled reader.
+    // The server reads a snapshot up to ~1 s old: wait until each scope's facts reach an entitled reader (by a query
+    // of the facts: a search shows a fact's episode, which can come before the fact).
     let readers = [
         (ADMIN_KEY, "", "xserved"),
         (callers[3].bearer.as_str(), "", "xorgalpha"),
@@ -1891,9 +1906,9 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         let t = Instant::now();
         loop {
             let (_, body) = post(
-                &format!("{s}/search{sel}"),
+                &format!("{s}/query{sel}"),
                 bearer,
-                &json!({"calls": [["owner", 50]]}),
+                &json!({"calls": [[{"find": "facts", "time": "all", "limit": 500}]]}),
             )
             .await;
             if body.contains(tag) {
@@ -2538,7 +2553,9 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     checked += trace_sessions_and_links_reach_only_readers(s, &carol, &person, &a_ingest).await;
     checked += trace_monitors_reach_only_admins(s, &carol, &person, keys).await;
     checked += transcripts_reach_only_admins(s, &carol, &person, keys).await;
+    checked += open_traces_reach_only_members(s, &carol, &person, keys).await;
     checked += live_feed_reaches_only_readers(s, &carol, &person, keys).await;
+    checked += turns_reach_only_their_author(s, &store, &carol, &person, keys).await;
 
     // Taken out of the org, carol's personal key goes with her: refused on every read, at once.
     admin(
@@ -2671,6 +2688,10 @@ async fn live_feed_reaches_only_readers(
         !body.contains("xliveteam") && !body.contains("xliveforgedrepo"),
         "{body}"
     );
+    assert!(
+        !body.contains("xlivefeed"),
+        "carol's request reached bob: {body}"
+    );
     checked += 1;
     // Carol reads her session in a1, with its id; not the one in acme's memory.
     let (status, body) = live("?org=acme&team=a1", carol).await;
@@ -2680,6 +2701,57 @@ async fn live_feed_reaches_only_readers(
         "{body}"
     );
     checked += 1;
+    // Agents read the same through working_now, as their callers may: listed for Bob while the feed is on; his sees
+    // Carol's session in acme with neither its id nor her request, and not hers in a1; hers in a1 sees her own.
+    let now = |sel: &str, bearer: &str| {
+        let (sel, bearer) = (sel.to_string(), bearer.to_string());
+        async move { tool_text(&mcp_call(s, &sel, &bearer, "working_now", json!({})).await.1) }
+    };
+    let lists = |bearer: &str| {
+        let (url, bearer) = (format!("{s}/mcp?org=acme"), bearer.to_string());
+        async move {
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            post(&url, &bearer, &list)
+                .await
+                .1
+                .contains("\"working_now\"")
+        }
+    };
+    assert!(
+        lists(&bob).await,
+        "working_now not listed while the feed is on"
+    );
+    let (text, failed) = now("?org=acme", &bob).await;
+    assert!(
+        !failed
+            && text.contains("carol@acme.com")
+            && text.contains("launch")
+            && text.contains("src/xliveorg.rs"),
+        "bob's working_now: {text}"
+    );
+    assert!(
+        !text.contains(in_org) && !text.contains("xliveteam") && !text.contains("xlivefeed"),
+        "bob's working_now: {text}"
+    );
+    let (text, _) = now("?org=acme&team=a1", carol).await;
+    assert!(
+        text.contains("You") && text.contains("src/xliveteam.rs") && !text.contains("xliveorg"),
+        "carol's working_now in a1: {text}"
+    );
+    checked += 2;
+    for (who, sel) in [
+        (dan.as_str(), "?org=acme&team=a2"),
+        (gary.as_str(), "?org=globex"),
+        (gary.as_str(), "?org=acme"),
+        (a_ingest, "?org=acme"),
+    ] {
+        let (text, _) = now(sel, who).await;
+        assert!(
+            !text.contains("xlive") && !text.contains("carol"),
+            "{sel}: {text}"
+        );
+        checked += 1;
+    }
     // No one outside the memory reads its feed: refused where they may not read it, and nothing of it elsewhere.
     for (who, sel, refused) in [
         (bob.as_str(), "?org=acme&team=a1", true),
@@ -2733,6 +2805,16 @@ async fn live_feed_reaches_only_readers(
     assert_eq!(status, 200, "{body}");
     let (status, body) = live("?org=acme&team=a1", carol).await;
     assert_eq!(status, 403, "{body}");
+    assert!(
+        !lists(&bob).await,
+        "working_now listed while the feed is off"
+    );
+    let (text, _) = now("?org=acme&team=a1", carol).await;
+    assert!(
+        text.starts_with("No live feed here") && !text.contains("xlive"),
+        "working_now while the feed is off: {text}"
+    );
+    checked += 1;
     let (status, body) = beat("?org=acme&team=a1", carol, in_a1, "src/xliveoffagain.rs").await;
     assert_eq!((status, kept(&body)), (200, json!(false)), "{body}");
     let (status, body) = post(&format!("{s}/admin"), &alice, &set(true)).await;
@@ -2950,6 +3032,490 @@ async fn transcripts_reach_only_admins(
     .await;
     assert!(raw.contains(kept_tag), "{raw}");
     checked + 1
+}
+
+/// The turns of a person's sessions (`/turns/search`, `/turns/read`, `search_sessions`) are theirs alone. Every other
+/// caller, their org's admin and every key among them, is answered about Carol's session word for word as about one
+/// nobody ever had, whatever the request says of whose it is; and Bob, whose session has the id one of hers has, finds
+/// his own turns there and none of hers. Before her parts are indexed and after, and also while the org opens its
+/// members' traces to each other. No turn reaches `search_memory`, hers neither.
+async fn turns_reach_only_their_author(
+    s: &str,
+    store: &Store,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+    [a_ingest, a_reader, b_writer]: [&str; 3],
+) -> usize {
+    let mut checked = 0;
+    let (alice, bob, gary) = (
+        person("alice@acme.com"),
+        person("bob@acme.com"),
+        person("gary@globex.com"),
+    );
+    // One session of hers alone, one whose id Bob has a session of too; and an id nobody has.
+    let (hers, both, nobodys) = ("s-xturnhers", "s-xturnboth", "s-xturnnone");
+    for (who, session, tag) in [
+        (carol, hers, "xturncarola"),
+        (carol, both, "xturncarolb"),
+        (bob.as_str(), both, "xturnbob"),
+    ] {
+        let part = json!({"harness": "claude-code", "repo": "launch", "session_id": session, "from": 0,
+            "text": format!("Claude Code session {session} in launch: its transcript from entry 0.\n\n\
+                             User:\n  {tag} calibrate the gyroscope\n\n\
+                             Claude:\n  {tag} gyroscope calibrated")});
+        let (status, body) = post(&format!("{s}/transcripts?org=acme"), who, &part).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""kept":true"#), "{body}");
+    }
+    let key = |name: &str, role: &str| {
+        let k = format!("msk_{}{name}", uuid::Uuid::new_v4().simple());
+        let change =
+            json!({"op": "create_key", "org": "acme", "name": name, "role": role, "key": k});
+        async move {
+            admin(s, change).await;
+            k
+        }
+    };
+    let (writer, recorder) = (
+        key("turnswriter", "writer").await,
+        key("turnsrecorder", "recorder").await,
+    );
+    let ask = |bearer: &str, path: &str, req: &Value| {
+        let (url, bearer, req) = (
+            format!("{s}{path}?org=acme"),
+            bearer.to_string(),
+            req.clone(),
+        );
+        async move { post(&url, &bearer, &req).await }
+    };
+    // As the recorder key acts for Carol, in the org it is of.
+    let acting = |path: &str, req: &Value| {
+        let r = CLIENT
+            .post(format!("{s}{path}"))
+            .bearer_auth(&recorder)
+            .header("accept", "application/json, text/event-stream")
+            .header("x-memstore-as", "carol@acme.com")
+            .json(req)
+            .send();
+        async move {
+            let r = r.await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    let tool = |name: &str, args: &Value| {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": name, "arguments": args}})
+    };
+    let acme = Scope::org("acme").unwrap();
+    // The same while the org opens its members' traces to each other (`Settings::open_traces`): that is another read.
+    for (indexed, opened) in [(false, false), (false, true), (true, true), (true, false)] {
+        if indexed && opened {
+            store.fresh_visibility(&acme, "main").await.unwrap();
+            memstore::turns::sync_now(store, &acme).await.unwrap();
+        }
+        admin(
+            s,
+            json!({"op": "set_settings", "org": "acme", "settings": {"open_traces": opened}}),
+        )
+        .await;
+        let (status, body) = ask(&bob, "/browse", &json!({"op": "open_traces"})).await;
+        assert_eq!(status == 200 && body.contains(hers), opened, "{body}");
+        if opened {
+            // By the id her trace has there, neither.
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let traces = v["traces"].as_array().unwrap();
+            let ids = traces.iter().filter(|t| t["mine"] == false);
+            for id in ids.filter_map(|t| t["id"].as_str()) {
+                for (path, req) in [
+                    ("/turns/read", json!({"session_id": id})),
+                    (
+                        "/turns/search",
+                        json!({"session_id": id, "query": "gyroscope"}),
+                    ),
+                ] {
+                    let (_, body) = ask(&bob, path, &req).await;
+                    assert!(!body.contains("xturncarol"), "LEAK {path} {req}: {body}");
+                    checked += 1;
+                }
+            }
+        }
+        // What each asks of a session: found by its words, listed, read; and naming Carol as whose it is.
+        let asks = |session: &str| {
+            let whose = json!({"user": "carol@acme.com", "author": "carol@acme.com", "query": "gyroscope",
+                               "session_id": session});
+            [
+                (
+                    "/turns/search",
+                    json!({"query": "gyroscope", "session_id": session}),
+                ),
+                ("/turns/search", json!({"session_id": session})),
+                ("/turns/search", whose.clone()),
+                ("/turns/read", json!({"session_id": session})),
+                ("/turns/read", whose),
+            ]
+        };
+        // She finds and reads her own, hers and not Bob's, and so does he.
+        for (who, session, mine, not) in [
+            (carol, hers, "xturncarola", "xturnbob"),
+            (carol, both, "xturncarolb", "xturnbob"),
+            (bob.as_str(), both, "xturnbob", "xturncarol"),
+        ] {
+            for (path, req) in asks(session) {
+                let (status, body) = ask(who, path, &req).await;
+                assert_eq!(status, 200, "{path} {req}: {body}");
+                assert!(
+                    body.contains(mine) && !body.contains(not),
+                    "indexed {indexed}, opened {opened}: {path} {req}: {body}"
+                );
+                checked += 1;
+            }
+        }
+        // Everyone else, about hers and about one nobody has: one answer.
+        for (who, bearer) in [
+            ("a plain member", bob.as_str()),
+            ("acme's admin", alice.as_str()),
+            ("another org's admin", gary.as_str()),
+            ("acme's ingest key", a_ingest),
+            ("acme's reader key", a_reader),
+            ("acme's writer key", &writer),
+            ("another org's writer key", b_writer),
+            ("the recorder key", &recorder),
+            ("the operator's key", ADMIN_KEY),
+        ] {
+            for ((path, real), (_, none)) in asks(hers).into_iter().zip(asks(nobodys)) {
+                let (status, body) = ask(bearer, path, &real).await;
+                let made_up = ask(bearer, path, &none).await;
+                assert_eq!(
+                    (status, body.replace(hers, nobodys)),
+                    made_up,
+                    "{who} is told of her session (traces opened: {opened}): {path} {real}"
+                );
+                assert!(
+                    !body.contains("xturncarol"),
+                    "LEAK {who} {path}, traces opened: {opened}: {body}"
+                );
+                checked += 2;
+            }
+            for all in [json!({"query": "gyroscope"}), json!({})] {
+                let (_, body) = ask(bearer, "/turns/search", &all).await;
+                assert!(
+                    !body.contains("xturncarol") && !body.contains(hers),
+                    "LEAK {who}: {all}: {body}"
+                );
+                let (_, raw) = mcp_call(s, "?org=acme", bearer, "search_sessions", all).await;
+                assert!(
+                    !raw.contains("xturncarol") && !raw.contains(hers),
+                    "LEAK {who} over MCP: {raw}"
+                );
+                checked += 2;
+            }
+        }
+        // Nor the recorder key when it acts for Carol, whose turns match: the routes and the tool are refused it, by
+        // name, while what it may call for her answers.
+        let (status, raw) = acting(
+            "/mcp",
+            &tool("search_memory", &json!({"query": "gyroscope"})),
+        )
+        .await;
+        assert!(
+            status == 200 && raw.contains(r#""isError":false"#),
+            "the recorder key doesn't act for her: {status} {raw}"
+        );
+        for ((path, real), (_, none)) in asks(hers).into_iter().zip(asks(nobodys)) {
+            for (path, real, none, why) in [
+                (
+                    path,
+                    real.clone(),
+                    none.clone(),
+                    "x-memstore-as is taken on",
+                ),
+                (
+                    "/mcp",
+                    tool("search_sessions", &real),
+                    tool("search_sessions", &none),
+                    "is not a tool a recorder key may call for a member",
+                ),
+            ] {
+                let (status, body) = acting(path, &real).await;
+                assert!(
+                    !body.contains("xturncarol") && body.contains(why),
+                    "LEAK acting for her: {path} {real}: {status} {body}"
+                );
+                assert_eq!(
+                    (status, body.replace(hers, nobodys)),
+                    acting(path, &none).await
+                );
+                checked += 2;
+            }
+        }
+        // The memory's own search holds no turn, for her either.
+        for who in [carol, &bob, &alice] {
+            for query in ["gyroscope", "calibrate the gyroscope"] {
+                let (_, raw) = mcp_call(
+                    s,
+                    "?org=acme",
+                    who,
+                    "search_memory",
+                    json!({"query": query}),
+                )
+                .await;
+                assert!(!raw.contains("xturn"), "a turn in search_memory: {raw}");
+                let (_, raw) = mcp_call(
+                    s,
+                    "?org=acme",
+                    who,
+                    "get_advice",
+                    json!({"question": query}),
+                )
+                .await;
+                assert!(!raw.contains("xturn"), "a turn in get_advice: {raw}");
+                checked += 2;
+            }
+        }
+    }
+    checked
+}
+
+/// An org that opens its traces (`Settings::open_traces`, which only the operator turns on): its members read each
+/// other's transcripts, with no name on them, and nothing more of each other's. No one outside it, no key and no
+/// team's selection reads them; only its author deletes one, and then no one reads it, nor is it kept again.
+async fn open_traces_reach_only_members(
+    s: &str,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+    [a_ingest, a_reader, b_writer]: [&str; 3],
+) -> usize {
+    let mut checked = 0;
+    let (alice, bob, gary) = (
+        person("alice@acme.com"),
+        person("bob@acme.com"),
+        person("gary@globex.com"),
+    );
+    const RECORDER: &str = "msk_xopentracesrecorderkey0123456789abcdef";
+    let (one, two) = ("xopentraceone", "xopentracetwo");
+    let session = "s-xopentrace";
+    let part = |from: u64, said: &str| {
+        json!({"harness": "claude-code", "repo": "launch", "session_id": session, "from": from,
+               "text": format!("Result of Bash (call 1):\n  /Users/carolhome/launch by carol@acme.com {said}")})
+    };
+    let keep = |bearer: &str, part: Value| {
+        let (url, bearer) = (format!("{s}/transcripts?org=acme"), bearer.to_string());
+        async move {
+            let (status, body) = post(&url, &bearer, &part).await;
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()
+        }
+    };
+    for (from, said) in [(0, one), (4, two)] {
+        assert_eq!(keep(carol, part(from, said)).await["kept"], true);
+    }
+    let browse = |sel: &str, bearer: &str, req: Value| {
+        let (url, bearer) = (format!("{s}/browse{sel}"), bearer.to_string());
+        async move { post(&url, &bearer, &req).await }
+    };
+    let list = json!({"op": "open_traces"});
+    let set = |on: bool, team: Option<&str>| json!({"op": "set_settings", "org": "acme", "team": team, "settings": {"open_traces": on}});
+    let admin_url = format!("{s}/admin");
+
+    // Off until the operator turns it on: not its admin, nor for a team.
+    let (status, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = post(&admin_url, &alice, &set(true, None)).await;
+    assert_eq!(
+        status, 403,
+        "an org admin opened its members' traces: {body}"
+    );
+    let (status, body) = post(&admin_url, ADMIN_KEY, &set(true, Some("a1"))).await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert_eq!(status, 403, "{body}");
+    admin(s, set(true, None)).await;
+
+    // Bob reads Carol's, whole, and not whose it is. His own of the same session id is another trace.
+    assert_eq!(keep(&bob, part(0, "xopentracebob")).await["kept"], true);
+    let (status, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("carol"), "whose it is reached bob: {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let ids = |mine: bool| -> Vec<String> {
+        v["traces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["mine"] == mine)
+            .filter_map(|t| t["id"].as_str())
+            .filter(|t| t.contains(session))
+            .map(String::from)
+            .collect()
+    };
+    let (theirs, own) = (ids(false), ids(true));
+    assert!(theirs.len() == 1 && own.len() == 1, "{body}");
+    let open = json!({"op": "open_trace", "id": theirs[0]});
+    let (status, body) = browse("?org=acme", &bob, open.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(one) && body.contains(two) && !body.contains("xopentracebob"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("carol"),
+        "her address or home directory reached bob: {body}"
+    );
+    checked += 2;
+
+    // A key made to record for acme's members, as Bob: a key all the same.
+    let (status, raw) = post(
+        &admin_url,
+        &alice,
+        &json!({"op": "create_key", "org": "acme", "name": "opentraces", "role": "recorder", "key": RECORDER}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let mut said = String::new();
+    for req in [&list, &open] {
+        let res = CLIENT
+            .post(format!("{s}/browse?org=acme"))
+            .bearer_auth(RECORDER)
+            .header("x-memstore-as", "bob@acme.com")
+            .json(req)
+            .send()
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        let body = res.text().await.unwrap();
+        if !matches!(status, 401 | 403) || body.contains(one) {
+            said += &format!("a recorder key as bob: {status} {body}\n");
+        }
+        // The operator's key, which reads what the org's members share, but not what people keep to themselves.
+        let (status, body) = browse("?org=acme", ADMIN_KEY, req.clone()).await;
+        if status != 403 || body.contains(one) {
+            said += &format!("the operator's key: {status} {body}\n");
+        }
+        checked += 2;
+    }
+    assert!(said.is_empty(), "a key read open traces:\n{said}");
+    // No one outside the org, no other key, and no team's selection.
+    for (sel, who, what) in [
+        ("?org=acme", gary.as_str(), "another org's admin"),
+        ("?org=globex", gary.as_str(), "an org that opens none"),
+        ("?org=acme", a_ingest, "acme's ingest key"),
+        ("?org=acme", a_reader, "acme's reader key"),
+        ("?org=acme", b_writer, "a team's writer key"),
+        ("", a_reader, "acme's reader key"),
+        ("?org=acme&team=a1", carol, "a team's reader"),
+    ] {
+        for req in [&list, &open] {
+            let (status, body) = browse(sel, who, req.clone()).await;
+            assert!(
+                matches!(status, 401 | 403),
+                "{what}: {req}: {status} {body}"
+            );
+            assert!(
+                !body.contains(one) && !body.contains(session),
+                "{what}: {body}"
+            );
+            checked += 1;
+        }
+    }
+    // It opens nothing else: the admins' reads, everyone's sessions and the part itself stay refused to Bob.
+    for op in ["transcripts", "activity"] {
+        let (status, body) = post(&admin_url, &bob, &json!({"op": op, "org": "acme"})).await;
+        assert_eq!(status, 403, "{op}: {body}");
+        checked += 1;
+    }
+    let (status, body) = browse(
+        "?org=acme",
+        &bob,
+        json!({"op": "agent_sessions", "whose": "all"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let document = json!({"document": format!("transcripts/claude-code/{session}/00000004")});
+    let (_, raw) = mcp_call(s, "?org=acme", &bob, "get_episode", document).await;
+    assert!(!raw.contains(two), "{raw}");
+    checked += 2;
+
+    // Only she deletes it, whole: not Bob, nor the org's admin through this.
+    let forget = json!({"trace": theirs[0]});
+    let forget_url = format!("{s}/forget?org=acme");
+    for who in [&bob, &alice, &gary] {
+        let (status, body) = post(&forget_url, who, &forget).await;
+        assert!(matches!(status, 403 | 404), "{status} {body}");
+    }
+    // Nor did asking for hers take his own of the same session id.
+    let bobs = json!({"op": "open_trace", "id": own[0]});
+    let (status, body) = browse("?org=acme", &bob, bobs).await;
+    assert!(status == 200 && body.contains("xopentracebob"), "{body}");
+    let (status, body) = browse("?org=acme", &bob, open.clone()).await;
+    assert!(
+        status == 200 && body.contains(one) && body.contains(two),
+        "{body}"
+    );
+    let (status, body) = post(&forget_url, carol, &forget).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = browse("?org=acme", &bob, open.clone()).await;
+    assert_eq!(status, 404, "a deleted trace is read: {body}");
+    let (status, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert!(status == 200 && !body.contains(&theirs[0]), "{body}");
+    // Nor by the admins' own read, once the org lets them again.
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "settings": {"transcripts_admins": true}}),
+    )
+    .await;
+    let (status, body) = post(
+        &admin_url,
+        ADMIN_KEY,
+        &json!({"op": "transcripts", "org": "acme", "session": session, "user": "carol@acme.com"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains(session), "a deleted trace is listed: {body}");
+    for (from, said) in [(0, one), (4, two)] {
+        assert_eq!(keep(carol, part(from, said)).await["kept"], false);
+    }
+    checked += 6;
+
+    // A part she forgets takes what it said out of the trace's title too, though her session's record still has it.
+    let (asked, later) = ("xopentraceasked", "xopentracelater");
+    let named = "s-xopentracetitle";
+    let said = |from: u64, said: &str| {
+        json!({"harness": "claude-code", "repo": "launch", "session_id": named, "from": from,
+               "text": format!("Claude Code session {named} in launch.\n\nUser:\n  {said} plan the launch")})
+    };
+    let first = keep(carol, said(0, asked)).await["episode_id"].clone();
+    keep(carol, said(4, later)).await;
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        carol,
+        "start_session",
+        json!({"context": format!("{asked} plan the launch"), "harness": "claude-code", "thread": named}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    let (_, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert!(body.contains(asked), "the trace has no title: {body}");
+    let (status, body) = post(&forget_url, carol, &json!({"episode_id": first})).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = browse("?org=acme", &bob, list.clone()).await;
+    assert!(status == 200 && body.contains(named), "{body}");
+    assert!(
+        !body.contains(asked),
+        "a forgotten prompt is the trace's title: {body}"
+    );
+    assert!(body.contains(later), "titled by what is still kept: {body}");
+    checked += 2;
+
+    // Its admin turns it off, and Bob reads none.
+    let (status, body) = post(&admin_url, &alice, &set(false, None)).await;
+    assert_eq!(status, 200, "{body}");
+    for req in [list, json!({"op": "open_trace", "id": own[0]})] {
+        let (status, body) = browse("?org=acme", &bob, req).await;
+        assert_eq!(status, 403, "{body}");
+        checked += 1;
+    }
+    checked
 }
 
 /// Trace monitoring (`POST /traces/monitors`: scoring rules, alert rules, the webhook, firings) is the org's
@@ -3251,7 +3817,9 @@ async fn feedback_reaches_only_readers(
         person("erin@globex.com"),
     );
     let (team, org, globex) = ("?org=acme&team=a1", "?org=acme", "?org=globex");
-    // Every hit `bearer` gets from `/search` for `query`: the facts as search returns them.
+    // Every fact `bearer` gets from `/search` for `query` (the facts its graph walk reached) and from the facts listing
+    // (`/browse`'s `facts`, every fact they may read in `sel`), and both answers as one text. A search answers with
+    // the note a fact cites, not the fact, so the listing is where a reader finds a fact's id.
     let hits = |sel: &str, bearer: &str, query: &str| {
         let (sel, bearer, query) = (sel.to_string(), bearer.to_string(), query.to_string());
         async move {
@@ -3263,7 +3831,7 @@ async fn feedback_reaches_only_readers(
                     _ => {}
                 }
             }
-            let (status, raw) = post(
+            let (status, mut raw) = post(
                 &format!("{s}/search{sel}"),
                 &bearer,
                 &json!({"data": [[0, query, 50]]}),
@@ -3272,6 +3840,11 @@ async fn feedback_reaches_only_readers(
             let mut out = vec![];
             if status == 200 {
                 walk(&serde_json::from_str(&raw).unwrap(), &mut out);
+                let listing = json!({"op": "facts", "limit": 500});
+                let (status, listed) = post(&format!("{s}/browse{sel}"), &bearer, &listing).await;
+                assert_eq!(status, 200, "/browse{sel}: {listed}");
+                walk(&serde_json::from_str(&listed).unwrap(), &mut out);
+                raw.push_str(&listed);
             }
             (status, raw, out)
         }
@@ -3347,28 +3920,16 @@ async fn feedback_reaches_only_readers(
         assert_eq!(status, 403, "{who} voted in {sel}: {body}");
         checked += 1;
     }
-    // None of those counts: Carol's tallies hold her vote alone.
-    let one = json!({"positive": 1, "negative": 0, "very_negative": 0});
-    let t = Instant::now();
-    loop {
-        let (_, _, a) = hits(team, carol, "xteamalpha1 owner").await;
-        let (_, _, b) = hits(org, carol, "xfeedbackmine owner note").await;
-        let tally = |hs: &[Value], id: &str| {
-            hs.iter()
-                .find(|h| h["fact_id"] == id)
-                .map(|h| h["feedback"].clone())
-        };
-        let (ta, tb) = (tally(&a, &team_fact), tally(&b, &mine));
-        if ta.as_ref() == Some(&one) && tb.as_ref() == Some(&one) {
-            break;
-        }
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "carol's tallies: {ta:?} {tb:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    // No one who can't read a fact gets its tally (or the fact) from search.
+    // Carol still reads both facts. A fact's tally is served only on a search's graph rows, which these facts never
+    // are (a search answers with the notes they cite), so what reaches whom is checked by the facts themselves.
+    let (_, raw, a) = hits(team, carol, "xteamalpha1 owner").await;
+    let (_, raw_b, b) = hits(org, carol, "xfeedbackmine owner note").await;
+    assert!(
+        a.iter().any(|h| h["fact_id"] == team_fact.as_str())
+            && b.iter().any(|h| h["fact_id"] == mine.as_str()),
+        "carol's facts: {raw} {raw_b}"
+    );
+    // No one who can't read a fact gets its tally (or the fact) from search or the facts listing.
     for (who, bearer, sel, query) in [
         ("bob", &bob, org, "xfeedbackmine owner note"),
         ("alice", &alice, org, "xfeedbackmine owner note"),
@@ -4753,13 +5314,27 @@ async fn cross_scope_reads(
         .await
         .unwrap();
     let carol = person("carol@acme.com");
+    // What `bearer` reads in `sel`, as one text: a search of acme's notes; a search by a thread's words (`gone_thread`,
+    // below), which answers with the facts the graph walk reached from the deals the thread is about; and the facts
+    // listing (`/browse`'s `facts`: the selected scope's own facts they may read, each with its tags). A search
+    // answers with the episodes facts cite rather than the facts, so a lens's fact reaches a reader by that walk alone.
     let search = |bearer: String, sel: &'static str| async move {
-        post(
-            &format!("{s}/search{sel}"),
-            &bearer,
-            &json!({"calls": [["owner", 100]]}),
-        )
-        .await
+        let mut body = String::new();
+        for query in ["owner", "xlensgonethread"] {
+            let (status, found) = post(
+                &format!("{s}/search{sel}"),
+                &bearer,
+                &json!({"calls": [[query, 100]]}),
+            )
+            .await;
+            if status != 200 {
+                return (status, found);
+            }
+            body.push_str(&found);
+        }
+        let listing = json!({"op": "facts", "limit": 500});
+        let (status, listed) = post(&format!("{s}/browse{sel}"), &bearer, &listing).await;
+        (status, format!("{body}{listed}"))
     };
     let t = Instant::now();
     loop {
@@ -4835,10 +5410,25 @@ async fn cross_scope_reads(
         f.tags = ["lens-a1".into()].into();
         f
     };
-    let gone_ep = Episode::new("note:xlensgone", b"xlensgone owner note", &["*"]);
+    // Lens facts' episodes whose text isn't indexed, as a record's isn't: a search reaches their facts only by the
+    // graph walk, from a thread about their deals (and bob's, whose lens fact carol must never get).
+    let mut lens_rec = Episode::new("note:xlensrec", b"a lens's record of the deal", &["*"]);
+    lens_rec.index_text = false;
+    let mut gone_ep = Episode::new("note:xlensgone", b"xlensgone owner note", &["*"]);
+    gone_ep.index_text = false;
+    let mut gone_thread = Episode::sourced(
+        "slack:CXLENSGONE:1.0",
+        b"xlensgonethread the other deals came up",
+        &["*"],
+    );
+    gone_thread.about = vec![
+        "deal:xorgalpha".into(),
+        "deal:xlensgone".into(),
+        "deal:xbobonlyorg".into(),
+    ];
     let lens_facts = [
         tagged("deal:xorgalpha", "xorgalpha", &org_ep),
-        tagged("deal:xorgalpha", "xlensalpha1 owner", &org_ep),
+        tagged("deal:xorgalpha", "xlensalpha1 owner", &lens_rec),
         tagged("deal:xbobonlyorg", "xlensbob owner", &bobs),
         tagged("deal:xlensgone", "xlensgone", &gone_ep),
     ];
@@ -4863,7 +5453,7 @@ async fn cross_scope_reads(
         .commit_lens(
             &acme,
             "a1@v1",
-            &[org_ep.clone(), gone_ep.clone()],
+            &[org_ep.clone(), lens_rec.clone(), gone_ep.clone()],
             &lens_facts,
         )
         .await
@@ -4873,18 +5463,31 @@ async fn cross_scope_reads(
         json!({"op": "set_settings", "org": "acme", "team": "a2", "settings": {"reads": ["org:acme"]}}),
     )
     .await;
+    store
+        .commit(&acme, "test", std::slice::from_ref(&gone_thread), &[])
+        .await
+        .unwrap();
     let lens_ids: Vec<memstore::FactId> = lens_facts.iter().map(|f| f.fact_id.clone()).collect();
+    // `/search` by the thread's words: its row, then the facts the walk reached from the deals it is about.
+    let gone = |bearer: String, sel: &'static str| async move {
+        post(
+            &format!("{s}/search{sel}"),
+            &bearer,
+            &json!({"calls": [["xlensgonethread", 20]]}),
+        )
+        .await
+    };
     let t = Instant::now();
     loop {
-        let (status, body) = search(carol.clone(), "?org=acme&team=a1").await;
+        let (status, body) = gone(carol.clone(), "?org=acme&team=a1").await;
         assert_eq!(status, 200, "carol reading a1: {body}");
-        if body.contains("xlensalpha1") && body.contains("deal:xlensgone") {
+        if body.contains("deal:xlensgone") {
             assert!(
                 body.contains("lens-a1"),
                 "carol's lens fact without its tag: {body}"
             );
             assert!(
-                !body.contains("xlensbob"),
+                !body.contains("xlensbob") && !body.contains("xbobonlyorg"),
                 "carol read a lens fact of bob's episode: {body}"
             );
             break;
@@ -4895,6 +5498,12 @@ async fn cross_scope_reads(
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    let (status, body) = search(carol.clone(), "?org=acme&team=a1").await;
+    assert_eq!(status, 200, "carol reading a1: {body}");
+    assert!(
+        !body.contains("xlensbob"),
+        "carol read a lens fact of bob's episode: {body}"
+    );
     // An agent's search (`search_memory`) answers with the source text that matches, then with the facts linked to
     // what that text is about, less any fact an episode it shows already says: a fact is no row of its own for
     // matching the query's words. So a lens's fact reaches it by that walk alone, and only where the record it
@@ -4954,8 +5563,7 @@ async fn cross_scope_reads(
         text.contains("xplainwalk") && !text.contains("xlensbob"),
         "carol's search_memory in a1, by what the thread is about: {text}"
     );
-    // And asked in the words of a lens fact whose note is indexed: the note it cites answers, which says none of
-    // them, and nothing of bob's does.
+    // And asked in the words of a lens fact: acme's note of the deal answers, and nothing of bob's does.
     let (_, raw) = mcp_call(
         s,
         "?org=acme&team=a1",
@@ -4973,10 +5581,13 @@ async fn cross_scope_reads(
         "carol's search_memory in a1: {raw}"
     );
     // carol, a member of a1, reading acme itself: a1's lens facts too, still none of an episode she can't read.
-    let (status, body) = search(carol.clone(), "?org=acme").await;
+    let (status, body) = gone(carol.clone(), "?org=acme").await;
     assert_eq!(status, 200, "carol reading acme: {body}");
     assert!(
-        body.contains("xlensalpha1") && body.contains("lens-a1") && !body.contains("xlensbob"),
+        body.contains("deal:xlensgone")
+            && body.contains("lens-a1")
+            && !body.contains("xlensbob")
+            && !body.contains("xbobonlyorg"),
         "carol reading acme under her team's lens: {body}"
     );
     let (_, raw) = mcp_call(s, "?org=acme", &carol, "search_memory", linked.clone()).await;
@@ -5010,6 +5621,26 @@ async fn cross_scope_reads(
         let (status, body) = search(person(who), sel).await;
         assert_eq!(status, 200, "{what}: {body}");
         assert!(body.contains("xorgalpha"), "{what} lost acme's own: {body}");
+        // By the walk: acme's own fact of the deal (`xplainwalk`, of the record), in the same answer as no lens fact.
+        let t = Instant::now();
+        let walked = loop {
+            let (status, walked) = gone(person(who), sel).await;
+            assert_eq!(status, 200, "{what}: {walked}");
+            if walked.contains("xplainwalk") {
+                break walked;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "{what} never walks to acme's own fact: {walked}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert!(
+            !walked.contains("deal:xlensgone")
+                && !walked.contains("lens-a1")
+                && !lens_ids.iter().any(|id| walked.contains(&*id.text())),
+            "{what} read a1's lens by the walk: {walked}"
+        );
         assert!(
             !body.contains("lens-a1") && !lens_ids.iter().any(|id| body.contains(&*id.text())),
             "{what} read a1's lens: {body}"
@@ -5053,13 +5684,13 @@ async fn cross_scope_reads(
     // their own team's lens and never the other's, signed in or through a key (a member's personal key, a team's
     // own); acme's readers in neither team read neither.
     let mut a2_fact =
-        Fact::new("deal:xorgalpha", "owner", "xlensalpha2 owner").from_episodes(&[&org_ep]);
+        Fact::new("deal:xorgalpha", "owner", "xlensalpha2 owner").from_episodes(&[&lens_rec]);
     a2_fact.tags = ["lens-a2".into()].into();
     store
         .commit_lens(
             &acme,
             "a2@v1",
-            std::slice::from_ref(&org_ep),
+            std::slice::from_ref(&lens_rec),
             std::slice::from_ref(&a2_fact),
         )
         .await
@@ -5534,13 +6165,10 @@ async fn cross_scope_reads(
     );
     let t = Instant::now();
     loop {
-        let (status, body) = search(carol.clone(), "?org=acme&team=a1").await;
+        let (status, body) = gone(carol.clone(), "?org=acme&team=a1").await;
         assert_eq!(status, 200, "carol reading a1: {body}");
-        if !body.contains("deal:xlensgone") {
-            assert!(
-                body.contains("xlensalpha1"),
-                "carol lost a1's other lens facts: {body}"
-            );
+        // In one answer: the walk ran (a1's other lens fact, of the same thread's deals) and the gone one isn't there.
+        if body.contains("xlensalpha1") && !body.contains("deal:xlensgone") {
             break;
         }
         assert!(
@@ -5706,6 +6334,30 @@ async fn cross_scope_reads(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
+    // Neither wait above needs a1's own facts: acme's xdupsource answers the search, and `get_episode` reads the
+    // episodes, a table refreshed apart from the facts'. Wait until a1 read alone finds both of its new facts.
+    let a1_reader = &callers
+        .iter()
+        .find(|c| c.name == "a1 reader key")
+        .unwrap()
+        .bearer;
+    loop {
+        let (_, body) = post(
+            &format!("{s}/search"),
+            a1_reader,
+            &json!({"calls": [["owner", 50]]}),
+        )
+        .await;
+        if body.contains("xdupsame") && body.contains("xdupsource") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "a1's own facts never showed: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
     let entity_ids: Vec<String> = tags
         .memory
         .values()
@@ -5806,25 +6458,39 @@ async fn cross_scope_reads(
                 );
                 assert_sees(&what(path), &answer, want);
                 if path == "/search" && status == 200 {
-                    let hits: Vec<Value> =
-                        serde_json::from_str::<Value>(&answer).unwrap()["replies"][0]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                    // Each hit names its scope when more than one is read, and only then: as before.
-                    for h in &hits {
-                        // A fact's value is its tag; a note's fact holds the note, its tag first.
-                        let tag = h["value"]
+                    // The answer's rows: what it names, the source text that matches, and the facts the walk reached.
+                    let found = serde_json::from_str::<Value>(&answer).unwrap()["replies"][0].clone();
+                    let hits: Vec<Value> = ["named", "passages", "hits"]
+                        .iter()
+                        .flat_map(|k| found[*k].as_array().cloned().unwrap_or_default())
+                        .collect();
+                    assert!(!hits.is_empty(), "{}: {answer}", what(path));
+                    // A fact's value is its tag; a note's text, and a note's fact, hold the note, its tag first.
+                    let tag_of = |h: &Value| -> String {
+                        h["value"]
                             .as_str()
+                            .or(h["text"].as_str())
                             .unwrap_or_default()
                             .split_whitespace()
                             .next()
-                            .unwrap_or_default();
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    // Each row names its scope when more than one is read, and only then: as before.
+                    for h in &hits {
+                        let tag = tag_of(h);
+                        let tag = tag.as_str();
                         let mut home = tags
                             .memory
                             .iter()
                             .filter(|(_, t)| t.iter().any(|t| t == tag))
                             .map(|(s, _)| s.clone())
+                            .chain(
+                                tags.episodes
+                                    .iter()
+                                    .filter(|(id, _, _)| h["episode_id"] == *id)
+                                    .map(|(_, s, _)| s.to_string()),
+                            )
                             .collect::<Vec<_>>();
                         // Carol's own note, found by her alone (`assert_clean` above): where she wrote it.
                         if tag == PRIVATE {
@@ -5835,6 +6501,10 @@ async fn cross_scope_reads(
                             home.push("org:acme".to_string());
                         }
                         match fans {
+                            // A row whose home the seed doesn't record (a trace's, a session's) names one all the same.
+                            true if home.is_empty() => {
+                                assert!(h.get("scope").is_some(), "{}: {h}", what(path))
+                            }
                             true => assert!(
                                 home.contains(&h["scope"].as_str().unwrap_or_default().to_string()),
                                 "{}: {h} names {home:?}",
@@ -5845,7 +6515,7 @@ async fn cross_scope_reads(
                     }
                     // What acme and a1 both hold is found once.
                     for dup in ["xdupsame", "xdupsource"] {
-                        let n = hits.iter().filter(|h| h["value"] == dup).count();
+                        let n = hits.iter().filter(|h| tag_of(h) == dup).count();
                         let held = mine_facts.iter().any(|t| t == dup);
                         assert_eq!(n, usize::from(held), "{} {dup}: {answer}", what(path));
                     }
@@ -6817,6 +7487,26 @@ async fn asking_to_join_grants_nothing_until_an_admin_approves() {
         assert!(
             !finds(&operator, org, &format!("xgone{org}")).await,
             "the operator read a forgotten episode in {org}"
+        );
+    }
+    // Not the turns of a member's sessions, on their own routes: one of bob's is answered as one nobody ever had.
+    let part = json!({"harness": "claude-code", "repo": "launch", "session_id": "s-xbobsturns", "from": 0,
+        "text": "Claude Code session s-xbobsturns in launch: its transcript from entry 0.\n\n\
+                 User:\n  xbobsturn calibrate the gyroscope"});
+    let (status, body) = post(&format!("{s}/transcripts?org=acme"), &bob_google, &part).await;
+    assert_eq!(status, 200, "{body}");
+    for path in ["/turns/search", "/turns/read"] {
+        let ask = async |t: &str, session: &str| {
+            let req = json!({"query": "gyroscope", "session_id": session});
+            post(&format!("{s}{path}?org=acme"), t, &req).await
+        };
+        let (status, body) = ask(&bob_google, "s-xbobsturns").await;
+        assert!(status == 200 && body.contains("xbobsturn "), "{body}");
+        let (status, body) = ask(&operator, "s-xbobsturns").await;
+        assert_eq!(
+            (status, body.replace("s-xbobsturns", "s-xnobodys")),
+            ask(&operator, "s-xnobodys").await,
+            "the operator is told of bob's session on {path}"
         );
     }
     assert!(
@@ -7905,6 +8595,9 @@ pub(crate) async fn profile_model(
     stand_in(carol_doc, carol_profile, None).await
 }
 
+/// Every task-line prompt the stand-in model was sent ([`stand_in`]), in order.
+static TASK_ASKS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// A fold's model call held until the test lets it answer: how many folds have asked, and whether they may answer.
 pub(crate) type Gate = (
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -7977,6 +8670,17 @@ async fn stand_in(
                     } else {
                         json!({"role": "assistant", "content": results.join("\n")})
                     }
+                } else if let Some(all) = messages
+                    .iter()
+                    .filter_map(|m| m["content"].as_str())
+                    .find(|c| c.contains("live feed of everyone's agents"))
+                {
+                    TASK_ASKS.lock().unwrap().push(all.to_string());
+                    let line = match all.contains("XL-77") {
+                        true => "Fixing the deploy XL-77",
+                        false => "\"Fixing the launch bug XL-42.\"",
+                    };
+                    json!({"role": "assistant", "content": line})
                 } else if prompt.starts_with("You keep one person's profile") {
                     if let Some((asked, mut open)) = gate {
                         asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -8010,6 +8714,417 @@ async fn stand_in(
         }
     });
     url
+}
+
+/// A session's task line in the live feed (`memstore::live`: what it was asked to do in a few words, written by the
+/// routing model from its first request) reaches only those who read the memory the session runs in, and only while
+/// the org's feed is on: never the request itself, never another team's readers or another org. No model is asked
+/// for a line while the feed is off, and an ended session's line goes with it. So does the overlap notice (a session's
+/// first request told of the others open on the same work, `working_now` in its start's and its first ask's answer):
+/// only sessions of its own memory and repository, as the feed shows them to its caller, each told once, never
+/// another's request, and none while the feed is off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_line_reaches_only_the_sessions_readers() {
+    if !crate::own_process("isolation::a_task_line_reaches_only_the_sessions_readers") {
+        return;
+    }
+    let url = profile_model(String::new(), Default::default()).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
+    unsafe {
+        // The routing model is extraction's backend here: the stand-in.
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_KEEP", "off");
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while CLIENT.get(s).send().await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "create_team", "org": "acme", "team": "a1"}),
+        json!({"op": "create_team", "org": "acme", "team": "a2"}),
+        json!({"op": "invite", "org": "acme", "members": [
+            {"user": "bob@acme.com"},
+            {"user": "carol@acme.com", "teams": ["a1"]},
+            {"user": "dan@acme.com", "teams": ["a2"]}]}),
+        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
+    ] {
+        admin(s, change).await;
+    }
+    let person = |email: &str| id_token(&issuer, email);
+    let (alice, bob, carol, dan, gary) = (
+        person("alice@acme.com"),
+        person("bob@acme.com"),
+        person("carol@acme.com"),
+        person("dan@acme.com"),
+        person("gary@globex.com"),
+    );
+    let set = |org: &str, on: bool| json!({"op": "set_settings", "org": org, "settings": {"live_feed": on}});
+    let start = |sel: &str, context: &str| {
+        let (sel, carol, context) = (sel.to_string(), carol.clone(), context.to_string());
+        async move {
+            let args = json!({"harness": "claude-code", "repo": "launch", "context": context});
+            let (_, raw) = mcp_call(s, &sel, &carol, "start_session", args).await;
+            serde_json::from_str::<Value>(&tool_text(&raw).0).unwrap()["session_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no session: {raw}"))
+                .to_string()
+        }
+    };
+    let live = |sel: &str, bearer: &str| {
+        let (url, bearer) = (format!("{s}/browse{sel}"), bearer.to_string());
+        async move { post(&url, &bearer, &json!({"op": "live"})).await }
+    };
+    // The line of the session in `sel` the feed shows `bearer`, once it has one (at most 20 s).
+    let line_of = |sel: &str, bearer: &str| {
+        let (sel, bearer) = (sel.to_string(), bearer.to_string());
+        async move {
+            let t = Instant::now();
+            loop {
+                let (status, body) = live(&sel, &bearer).await;
+                assert_eq!(status, 200, "{body}");
+                let v: Value = serde_json::from_str(&body).unwrap();
+                if let Some(task) = v["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|r| r["task"].as_str())
+                {
+                    return (task.to_string(), body);
+                }
+                assert!(
+                    t.elapsed() < Duration::from_secs(20),
+                    "no task line in {sel}: {body}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+
+    // Off: a session's first request asks no model for a line.
+    start("?org=acme", "xtaskoff fix the launch bug XL-42").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        TASK_ASKS.lock().unwrap().is_empty(),
+        "a task line was asked for while the feed was off"
+    );
+
+    // On: Bob reads the line of Carol's session in acme, and neither her request nor its id.
+    let (status, body) = post(&format!("{s}/admin"), &alice, &set("acme", true)).await;
+    assert_eq!(status, 200, "{body}");
+    let in_org = start(
+        "?org=acme",
+        "xtaskreq fix the launch bug XL-42 before the release",
+    )
+    .await;
+    let (task, body) = line_of("?org=acme", &bob).await;
+    assert_eq!(task, "Fixing the launch bug XL-42", "{body}");
+    assert!(
+        !body.contains("xtaskreq") && !body.contains("xtaskoff") && !body.contains(&in_org),
+        "carol's request or session id reached bob: {body}"
+    );
+    let asked = TASK_ASKS.lock().unwrap().clone();
+    assert!(
+        asked.len() == 1 && asked[0].contains("xtaskreq"),
+        "the line was asked from something other than her request: {asked:?}"
+    );
+    let (text, _) = tool_text(
+        &mcp_call(s, "?org=acme", &bob, "working_now", json!({}))
+            .await
+            .1,
+    );
+    assert!(
+        text.contains("Fixing the launch bug XL-42") && !text.contains("xtaskreq"),
+        "bob's working_now: {text}"
+    );
+
+    // Her session in a1: its line reaches a1's readers, never acme's other members, nor globex.
+    start("?org=acme&team=a1", "xtaskteam fix the deploy XL-77").await;
+    let (task, body) = line_of("?org=acme&team=a1", &carol).await;
+    assert_eq!(task, "Fixing the deploy XL-77", "{body}");
+    assert!(!body.contains("xtaskteam"), "{body}");
+    let (status, body) = post(&format!("{s}/admin"), &gary, &set("globex", true)).await;
+    assert_eq!(status, 200, "{body}");
+    for (who, sel, refused) in [
+        (bob.as_str(), "?org=acme&team=a1", true),
+        (gary.as_str(), "?org=acme", true),
+        (gary.as_str(), "?org=acme&team=a1", true),
+        (bob.as_str(), "?org=acme", false),
+        (gary.as_str(), "?org=globex", false),
+    ] {
+        let (status, body) = live(sel, who).await;
+        assert_eq!(status == 403, refused, "{sel}: {status} {body}");
+        assert!(
+            !body.contains("XL-77") && !body.contains("xtask"),
+            "{sel}: {body}"
+        );
+        let (text, _) = tool_text(&mcp_call(s, sel, who, "working_now", json!({})).await.1);
+        assert!(
+            !text.contains("XL-77") && !text.contains("xtask"),
+            "{sel}: {text}"
+        );
+    }
+    let (_, body) = live("?org=globex", &gary).await;
+    assert!(
+        !body.contains("XL-42"),
+        "acme's line reached globex: {body}"
+    );
+
+    // Ended, its line goes with it.
+    let end = json!({"session_id": in_org, "outcome": "done", "keep": false});
+    let (status, body) = post(&format!("{s}/sessions/end?org=acme"), &carol, &end).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = live("?org=acme", &bob).await;
+    assert!(
+        !body.contains("XL-42"),
+        "an ended session's line in the feed: {body}"
+    );
+
+    // The overlap notice. A start in `sel` as `bearer`, in `repo`: its answer, and its `working_now` as one string.
+    let open_as = |sel: &str, bearer: &str, repo: &str, context: &str| {
+        let (sel, bearer) = (sel.to_string(), bearer.to_string());
+        let args = json!({"harness": "claude-code", "repo": repo, "context": context});
+        async move {
+            let (_, raw) = mcp_call(s, &sel, &bearer, "start_session", args).await;
+            let v: Value = serde_json::from_str(&tool_text(&raw).0)
+                .unwrap_or_else(|e| panic!("no start in {sel}: {e}: {raw}"));
+            (v["working_now"].to_string(), raw)
+        }
+    };
+    // Carol on the launch bug again, in acme's memory. Bob, there and in the same repository, naming her issue: told of
+    // her session, by its line, never by her request or its id, and of nothing in a1.
+    let in_org = start("?org=acme", "xtaskreq fix the launch bug XL-42 once more").await;
+    line_of("?org=acme", &bob).await;
+    let (same, raw) = open_as(
+        "?org=acme",
+        &bob,
+        "launch",
+        "xoverlapbob the launch crash is back, XL-42",
+    )
+    .await;
+    assert!(
+        same.contains("carol@acme.com")
+            && same.contains("Fixing the launch bug XL-42")
+            && same.contains("same issue XL-42"),
+        "bob wasn't told of carol's session on XL-42: {raw}"
+    );
+    assert!(
+        !raw.contains("xtaskreq") && !raw.contains(&in_org) && !raw.contains("XL-77"),
+        "bob's start: {raw}"
+    );
+    // Not for other work, another repository, another team's memory or another org.
+    for (sel, bearer, repo, context) in [
+        (
+            "?org=acme",
+            bob.as_str(),
+            "launch",
+            "xoverlapbob2 tidy the launch readme",
+        ),
+        (
+            "?org=acme",
+            bob.as_str(),
+            "elsewhere",
+            "xoverlapbob3 the crash XL-42 in another repo",
+        ),
+        (
+            "?org=acme&team=a2",
+            dan.as_str(),
+            "launch",
+            "xoverlapdan the deploy XL-77 and the launch bug XL-42",
+        ),
+        (
+            "?org=globex",
+            gary.as_str(),
+            "launch",
+            "xoverlapgary the launch bug XL-42 and the deploy XL-77",
+        ),
+    ] {
+        let (same, raw) = open_as(sel, bearer, repo, context).await;
+        assert_eq!(same, "null", "{sel}: {raw}");
+        assert!(
+            !raw.contains("carol@acme.com") && !raw.contains("xtask"),
+            "{sel}: {raw}"
+        );
+    }
+    // Carol, in a1 again on her deploy: told of her own other session there.
+    let (same, raw) = open_as(
+        "?org=acme&team=a1",
+        &carol,
+        "launch",
+        "xoverlapcarol roll back the deploy XL-77",
+    )
+    .await;
+    assert!(
+        same.contains("You, in another session") && same.contains("Fixing the deploy XL-77"),
+        "{raw}"
+    );
+    // A first ask in a session opened with nothing: the hook's (`/mcp/hook`, with `remembered`) answered with it beside
+    // the advice, and an agent's (`/mcp`) after its text; told once, not at the next ask.
+    let quiet = || {
+        let bob = bob.clone();
+        async move {
+            let (_, raw) = mcp_call(
+                s,
+                "?org=acme",
+                &bob,
+                "start_session",
+                json!({"harness": "claude-code", "repo": "launch"}),
+            )
+            .await;
+            serde_json::from_str::<Value>(&tool_text(&raw).0).unwrap()["session_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let ask = |path: &str, id: &str, question: &str| {
+        let (url, bob) = (format!("{s}{path}?org=acme"), bob.clone());
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_advice",
+            "arguments": {"session_id": id, "question": question, "remembered": true, "max_chars": 7500}}});
+        async move { tool_text(&post(&url, &bob, &call).await.1).0 }
+    };
+    let hooked = quiet().await;
+    let first = ask("/mcp/hook", &hooked, "xoverlapask the launch crash, XL-42").await;
+    let v: Value = serde_json::from_str(&first).unwrap_or_else(|e| panic!("{e}: {first}"));
+    assert!(
+        v["working_now"]
+            .to_string()
+            .contains("Fixing the launch bug XL-42")
+            && v["working_now"].to_string().contains("carol@acme.com")
+            && !first.contains("xtaskreq"),
+        "the hook's first ask: {first}"
+    );
+    let again = ask(
+        "/mcp/hook",
+        &hooked,
+        "xoverlapask2 still the launch crash, XL-42",
+    )
+    .await;
+    assert!(!again.contains("carol@acme.com"), "told twice: {again}");
+    let agent = quiet().await;
+    let first = ask("/mcp", &agent, "xoverlapagent the launch crash, XL-42").await;
+    assert!(
+        first.contains("Agents on the same work right now")
+            && first.contains("carol@acme.com")
+            && !first.contains("xtaskreq"),
+        "the agent's first ask: {first}"
+    );
+    // The Studio's Feed: `/me` says who reads the feed (each reader of the org while it is on: Dan in a2 too, never
+    // Gary), and its read marks the sessions on the same work, only between sessions it shows, in one repository.
+    let live_feed = |bearer: &str| {
+        let bearer = bearer.to_string();
+        async move {
+            let (status, body) = get(&format!("{s}/me"), &bearer).await;
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()["capabilities"].clone()
+        }
+    };
+    for bearer in [&bob, &dan] {
+        let can = live_feed(bearer).await;
+        assert_eq!(can["acme"]["live_feed"], json!(true), "{can}");
+    }
+    let can = live_feed(&gary).await;
+    assert!(
+        can.get("acme").is_none() && can["globex"]["live_feed"] == json!(true),
+        "{can}"
+    );
+    let (status, body) = live("?org=acme", &bob).await;
+    assert_eq!(status, 200, "{body}");
+    let feed: Value = serde_json::from_str(&body).unwrap();
+    let rows = feed["sessions"].as_array().unwrap();
+    let repo_of = |key: &str| {
+        rows.iter()
+            .find(|r| r["key"] == key)
+            .map(|r| r["repo"].clone())
+    };
+    let marks: Vec<(&Value, &Value)> = rows
+        .iter()
+        .flat_map(|r| {
+            r["same_work"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |w| (r, w))
+        })
+        .collect();
+    assert!(
+        marks.iter().any(|(r, _)| r["person"] == "carol@acme.com"),
+        "carol's session isn't marked as bob's work: {body}"
+    );
+    for (r, w) in &marks {
+        assert_eq!(
+            repo_of(w["key"].as_str().unwrap()),
+            Some(r["repo"].clone()),
+            "a mark to a session outside the read or its repository: {body}"
+        );
+    }
+    let (_, a1) = live("?org=acme&team=a1", &carol).await;
+    let a1: Value = serde_json::from_str(&a1).unwrap();
+    for r in a1["sessions"].as_array().unwrap() {
+        assert!(
+            !body.contains(r["key"].as_str().unwrap()),
+            "an a1 session in acme's feed: {body}"
+        );
+    }
+
+    // Off, no one is told, and no one's Studio lists the Feed.
+    let (status, body) = post(&format!("{s}/admin"), &alice, &set("acme", false)).await;
+    assert_eq!(status, 200, "{body}");
+    for bearer in [&alice, &bob, &dan] {
+        let can = live_feed(bearer).await;
+        assert_eq!(can["acme"]["live_feed"], json!(false), "{can}");
+    }
+    let (same, raw) = open_as(
+        "?org=acme",
+        &bob,
+        "launch",
+        "xoverlapoff the launch crash XL-42",
+    )
+    .await;
+    assert_eq!(same, "null", "told while the feed is off: {raw}");
+    let (status, body) = post(&format!("{s}/admin"), &alice, &set("acme", true)).await;
+    assert_eq!(status, 200, "{body}");
 }
 
 /// A value an owner approved outranks a newer statement no one approved on read, but only for readers of the approved
@@ -8147,7 +9262,26 @@ async fn an_approved_value_reaches_only_its_readers() {
         )
         .await
         .unwrap();
+    // The refund days `token` reads now (`/query`'s current facts: a search answers with the note a fact cites, not
+    // the fact). A search never gives the approved value to someone who may not read it either.
     let served = async |token: &str| -> Vec<String> {
+        let (status, body) = post(
+            &format!("{url}/query?org=acme"),
+            token,
+            &json!({"calls":[[{"find": "facts", "time": "now", "limit": 500}]]}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["replies"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["entity"] == "policy:refunds" && f["predicate"] == "refund_days")
+            .map(|f| f["value"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let searched = async |token: &str| -> String {
         let (status, body) = post(
             &format!("{url}/search?org=acme"),
             token,
@@ -8155,15 +9289,7 @@ async fn an_approved_value_reaches_only_its_readers() {
         )
         .await;
         assert_eq!(status, 200, "{body}");
-        let v: Value = serde_json::from_str(&body).unwrap();
-        v["replies"][0]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|h| std::iter::once(h).chain(h["facts"].as_array().into_iter().flatten()))
-            .filter(|f| f["entity"] == "policy:refunds" && f["predicate"] == "refund_days")
-            .map(|f| f["value"].as_str().unwrap().to_string())
-            .collect()
+        body
     };
     // Both facts reach the index before anyone reads.
     let start = Instant::now();
@@ -8181,6 +9307,11 @@ async fn an_approved_value_reaches_only_its_readers() {
         outsider,
         ["thirty"],
         "someone who may not read the approved fact gets the newest they may read"
+    );
+    let found = searched(&dave).await;
+    assert!(
+        !found.contains("forty-five"),
+        "a search gives the approved value to someone who may not read it: {found}"
     );
     // Once the approved value ends, it hides nothing: its readers get the newest that holds, not an empty answer.
     let why = Episode::sourced(
@@ -8356,27 +9487,27 @@ async fn a_claim_of_absence_counts_only_what_its_reader_may_read() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    // What a reader is told of each claim, read as of tomorrow so a contradicted one is kept and marked. By a search
-    // of the facts alone (`/search`): a search of everything answers with the message the claims were drawn from,
-    // not with the claims.
+    // What a reader is told of each claim, read as of tomorrow so a contradicted one is kept and marked. By a query
+    // of the facts (`/query`): a search answers with the message the claims were drawn from, not with the claims.
     let tomorrow = chrono::Utc::now()
         .checked_add_days(chrono::Days::new(1))
         .unwrap();
     let notes = async |user: &str| -> BTreeMap<String, String> {
         let token = id_token(&issuer, user);
+        let asked =
+            json!({"find": "facts", "time": {"as_of": tomorrow.timestamp_micros()}, "limit": 500});
         let (status, raw) = post(
-            &format!("{url}/search?org=acme"),
+            &format!("{url}/query?org=acme"),
             &token,
-            &json!({"data": [[0, "linear tickets memory ingestion", 10, tomorrow.timestamp_micros()]]}),
+            &json!({"data": [[0, asked]]}),
         )
         .await;
         assert_eq!(status, 200, "{raw}");
         let rows: Value = serde_json::from_str(&raw).unwrap();
-        rows["data"][0][1]
+        rows["data"][0][1]["results"]
             .as_array()
             .into_iter()
             .flatten()
-            .flat_map(|h| std::iter::once(h).chain(h["facts"].as_array().into_iter().flatten()))
             .filter(|h| h["predicate"] == "issue")
             .map(|h| {
                 (
@@ -8408,6 +9539,9 @@ async fn a_claim_of_absence_counts_only_what_its_reader_may_read() {
     }
     // An agent's search of everything, asked the same and as of the same day: the claims' message and each reader's
     // own tickets and note, and not a row, a count or a word of what only the other may read, nor of another org's.
+    // The query says what the tickets say ("broke"), so they are rows above the step the search cuts its rows at
+    // (`universal::cut`): a ticket only the meaning ranking found would be cut for everyone, and then not showing the
+    // other's would prove nothing.
     let tomorrow = tomorrow.format("%Y-%m-%d").to_string();
     for (who, own, others) in [
         (
@@ -8442,7 +9576,7 @@ async fn a_claim_of_absence_counts_only_what_its_reader_may_read() {
             "?org=acme",
             &id_token(&issuer, who),
             "search_memory",
-            json!({"query": "linear tickets memory ingestion", "format": "json", "k": 50, "as_of": tomorrow}),
+            json!({"query": "linear tickets broke memory ingestion", "format": "json", "k": 50, "as_of": tomorrow}),
         )
         .await;
         assert_eq!(status, 200, "{raw}");
@@ -10026,9 +11160,16 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
             .filter_map(|r| r["source"].as_str().map(String::from))
             .collect()
     };
-    // From Studio's search, its facts' entities; from an agent's, its rows' sources, its facts' entities, its note
-    // and the whole answer.
-    let ask = async |user: &str| -> (Vec<String>, Vec<String>, Vec<String>, String, String) {
+    // From Studio's search, its rows' sources and the whole answer; from an agent's, its rows' sources, its facts'
+    // entities, its note and the whole answer.
+    let ask = async |user: &str| -> (
+        Vec<String>,
+        String,
+        Vec<String>,
+        Vec<String>,
+        String,
+        String,
+    ) {
         let token = id_token(&issuer, user);
         let (status, raw) = post(
             &format!("{url}/search?org=acme"),
@@ -10038,7 +11179,7 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         .await;
         assert_eq!(status, 200, "{raw}");
         let rows: Value = serde_json::from_str(&raw).unwrap();
-        let studio = entities(&rows["data"][0][1]);
+        let studio = (sources(&rows["data"][0][1]), raw);
         let (status, raw) = mcp_call(
             &url,
             "?org=acme",
@@ -10053,12 +11194,12 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         let v: Value = serde_json::from_str(&text).unwrap();
         let note = v["note"].as_str().unwrap_or_default().to_string();
         let facts = entities(&v.get("hits").cloned().unwrap_or(Value::Null));
-        (studio, sources(&v), facts, note, text)
+        (studio.0, studio.1, sources(&v), facts, note, text)
     };
-    let (studio, rows, _, note, text) = ask("dave@acme.com").await;
+    let (studio, _, rows, _, note, text) = ask("dave@acme.com").await;
     assert_eq!(
         studio.first(),
-        Some(&pr275),
+        Some(&source275),
         "dave's /search for {asked}: #275 first, not a pull request that shares its URL's words: {studio:?}"
     );
     assert_eq!(
@@ -10070,10 +11211,12 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         !note.contains("Nothing in memory mentions"),
         "dave may read #275: {note}"
     );
-    let (studio, rows, facts, note, text) = ask("carol@acme.com").await;
+    let (studio, raw, rows, facts, note, text) = ask("carol@acme.com").await;
     assert!(
-        !studio.contains(&pr275),
-        "carol's /search holds #275, which she may not read: {studio:?}"
+        !studio.contains(&source275)
+            && !raw.contains(&format!("{repo}#275"))
+            && !raw.contains(&episodes[3].episode_id),
+        "carol's /search holds #275, which she may not read: {raw}"
     );
     assert!(
         !studio.is_empty(),
@@ -10555,9 +11698,13 @@ async fn a_note_remembered_over_http_for_me_reaches_no_one_else() {
 /// Ada reaches her alone, and one kept to the local caller's group reaches it alone. What the local caller remembers
 /// for the team reaches both. A named person is no admin of the local server and ingests nothing, names no scope, and a name that is no
 /// email is refused. Before, the header was refused (a platform key's) and a named member read as the local caller.
+/// The live feed (`memstore::live`) is the local caller's alone: a named person's sessions are neither kept in it nor
+/// given a task line (their request goes to no model for one), and they read none of it through `working_now`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_local_server_keeps_each_named_users_notes_from_the_others() {
     let dir = tempfile::tempdir().unwrap();
+    // A routing model, the stand-in, for the feed's task lines: nothing else asks one with `AMPUP_MEMORY_LLM` off.
+    let route = profile_model(String::new(), Default::default()).await;
     // Facts too, as an import would write them: one of Ada's alone, one kept to the local caller's group.
     {
         let store = crate::local_store(dir.path()).await;
@@ -10579,8 +11726,18 @@ async fn a_local_server_keeps_each_named_users_notes_from_the_others() {
         }
     }
     let port = crate::local_serve::free_port();
-    let _server =
-        crate::local_serve::serve_local(dir.path(), port, &[("AMPUP_MEMORY_LLM", "off")]).await;
+    let _server = crate::local_serve::serve_local(
+        dir.path(),
+        port,
+        &[
+            ("AMPUP_MEMORY_LLM", "off"),
+            ("AMPUP_MEMORY_ADVICE_ROUTE", "openai"),
+            ("AMPUP_MEMORY_ADVICE_ROUTE_URL", &route),
+            ("AMPUP_MEMORY_MODEL_CACHE", "off"),
+            ("AMPUP_MEMORY_DECIDE", "off"),
+        ],
+    )
+    .await;
     let http = reqwest::Client::new();
     let post = async |path: &str, user: Option<&str>, body: Value| -> (u16, String) {
         let mut req = http
@@ -10751,4 +11908,143 @@ async fn a_local_server_keeps_each_named_users_notes_from_the_others() {
             "{raw}"
         );
     }
+
+    // The live feed: the local caller's session is in it, with its task line; Ada's is not, by its start or its first
+    // request, and her request goes to no model.
+    let open = async |user: Option<&str>, context: &str| -> String {
+        let start = json!({"harness": "claude-code", "repo": "launch", "context": context});
+        let (status, raw) = post("/sessions", user, start).await;
+        assert_eq!(status, 200, "{raw}");
+        serde_json::from_str::<Value>(&raw).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let beat = async |user: Option<&str>, id: &str, target: &str| -> Value {
+        let body = json!({"session_id": id, "tool": "Edit", "target": target});
+        let (status, raw) = post("/sessions/live", user, body).await;
+        assert_eq!(status, 200, "{raw}");
+        serde_json::from_str::<Value>(&raw).unwrap()["live_feed"].clone()
+    };
+    let mine = open(None, "xlocalfeedmine fix the launch bug XL-42").await;
+    assert_eq!(
+        beat(None, &mine, "src/xlocalfeedmine.rs").await,
+        json!(true)
+    );
+    let hers = open(Some(ada), "xlocalfeedada fix the deploy XL-77").await;
+    assert_eq!(
+        beat(Some(ada), &hers, "src/xlocalfeedada.rs").await,
+        json!(false)
+    );
+    let later = open(Some(ada), "").await;
+    let (status, raw) = post(
+        "/advice",
+        Some(ada),
+        json!({"session_id": later, "question": "xlocalfeedada2 fix the deploy XL-77 again"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "working_now", "arguments": {}}});
+    let up = Instant::now();
+    let feed = loop {
+        let (status, raw) = post("/mcp", None, call.clone()).await;
+        assert_eq!(status, 200, "{raw}");
+        if raw.contains("Fixing the launch bug XL-42") {
+            break raw;
+        }
+        assert!(
+            up.elapsed() < Duration::from_secs(20),
+            "the local caller's task line never showed: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(feed.contains("src/xlocalfeedmine.rs"), "{feed}");
+    let (status, browse) = post("/browse", None, json!({"op": "live"})).await;
+    assert_eq!(status, 200, "{browse}");
+    for (what, text) in [("working_now", &feed), ("/browse", &browse)] {
+        assert!(
+            !text.contains("xlocalfeedada") && !text.contains("XL-77") && !text.contains("ada@"),
+            "ada's session in the local caller's feed ({what}): {text}"
+        );
+    }
+    assert!(
+        !TASK_ASKS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.contains("xlocalfeedada")),
+        "ada's request went to a model for a task line"
+    );
+    // Nor do Ada or Bob read the local caller's: working_now is neither listed for them nor answered.
+    for user in [ada, bob] {
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let (status, raw) = post("/mcp", Some(user), list).await;
+        assert!(
+            status == 200 && raw.contains("search_memory") && !raw.contains("working_now"),
+            "{user}'s tools: {status} {raw}"
+        );
+        let (_, raw) = post("/mcp", Some(user), call.clone()).await;
+        assert!(
+            (raw.contains("\"isError\":true") || raw.contains("\"error\""))
+                && !raw.contains("xlocalfeed")
+                && !raw.contains("XL-42"),
+            "{user}'s working_now: {raw}"
+        );
+        let (status, raw) = post("/browse", Some(user), json!({"op": "live"})).await;
+        assert!(
+            status != 200 && !raw.contains("xlocalfeed"),
+            "{user}'s /browse: {status} {raw}"
+        );
+    }
+    // The overlap notice: the local caller's next start on the same issue is told of its session; Ada's never is.
+    let start = async |user: Option<&str>, context: &str| -> Value {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+            "arguments": {"harness": "claude-code", "repo": "launch", "context": context}}});
+        let (status, raw) = post("/mcp", user, call).await;
+        assert_eq!(status, 200, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        serde_json::from_str(
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("no start: {e}: {raw}"))
+    };
+    let v = start(None, "xlocalfeedmine2 look into XL-42 again").await;
+    assert!(
+        v["working_now"]
+            .to_string()
+            .contains("You, in another session")
+            && v["working_now"]
+                .to_string()
+                .contains("Fixing the launch bug XL-42"),
+        "the local caller wasn't told of its own session: {v}"
+    );
+    // The Studio lists the Feed where `/me` says `live_feed`: the local caller's, never Ada's or Bob's.
+    let live_feed = async |user: Option<&str>| -> Vec<Value> {
+        let mut req = http.get(format!("http://127.0.0.1:{port}/me"));
+        if let Some(u) = user {
+            req = req.header("x-memstore-user", u);
+        }
+        let v: Value = req.send().await.unwrap().json().await.unwrap();
+        v["capabilities"]
+            .as_object()
+            .map(|c| c.values().map(|o| o["live_feed"].clone()).collect())
+            .unwrap_or_default()
+    };
+    let mine = live_feed(None).await;
+    assert!(
+        mine.contains(&json!(true)),
+        "the local caller's /me: {mine:?}"
+    );
+    for user in [ada, bob] {
+        let theirs = live_feed(Some(user)).await;
+        assert!(!theirs.contains(&json!(true)), "{user}'s /me: {theirs:?}");
+    }
+    let v = start(Some(ada), "xlocalfeedada4 look into XL-42 again").await;
+    assert!(
+        v["working_now"].is_null() && !v.to_string().contains("Fixing the launch bug"),
+        "ada was told of the local caller's session: {v}"
+    );
 }

@@ -58,8 +58,11 @@ async function run(query) {
     status("Nothing in your memory matches.");
     return;
   }
-  status(`${out.facts.length} fact${out.facts.length === 1 ? "" : "s"}${out.passages.length ? `, ${out.passages.length} from source text` : ""}.`);
-  results.append(section("Facts", out.facts), section("Source text", out.passages));
+  const found = [];
+  if (out.passages.length) found.push(`${out.passages.length} from source text`);
+  if (out.facts.length) found.push(`${out.facts.length} fact${out.facts.length === 1 ? "" : "s"}`);
+  status(`${found.join(", ")}.`);
+  results.append(section("Source text", out.passages), section("Facts", out.facts));
 }
 
 $("search").addEventListener("submit", (e) => {

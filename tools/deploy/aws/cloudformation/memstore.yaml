@@ -20,6 +20,8 @@ Metadata:
         Parameters: [EngineImage, KubectlImage, BootstrapCodeBucket, BootstrapCodeKey]
       - Label: {default: Network (optional - leave empty for a VPC of the stack's own)}
         Parameters: [VpcId, SubnetIds, AlbSubnetIds, EndpointSubnetIds]
+      - Label: {default: Who can reach it (optional - leave empty for anyone; sign-in is still required)}
+        Parameters: [AllowedCidrs]
 
 Parameters:
   EnrollmentToken:
@@ -168,6 +170,16 @@ Parameters:
     Description: >-
       With VpcId and ModelGatewayEndpointService, optional - subnets for the gateway's PrivateLink endpoint. Empty:
       those of SubnetIds in zones the endpoint service covers (two or more are needed).
+  AllowedCidrs:
+    Type: String
+    Default: ""
+    MaxLength: 2000
+    AllowedPattern: "^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}/(3[0-2]|[12]?[0-9])(,(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}/(3[0-2]|[12]?[0-9]))*)?$"
+    ConstraintDescription: IPv4 ranges (203.0.113.0/24) separated by commas, no spaces
+    Description: >-
+      Optional - the only networks that may reach the stack's address: IPv4 ranges such as your office's or VPN's
+      egress (203.0.113.0/24,198.51.100.7/32). Anyone else gets 403 at CloudFront, before the engine. Empty: anyone on
+      the internet, who still needs to sign in. Change it in a stack update.
 
 Rules:
   OpenRouterHasAKey:
@@ -212,6 +224,8 @@ Conditions:
   OwnVpc: !Not [!Equals [!Ref VpcId, ""]]
   NewVpc: !Equals [!Ref VpcId, ""]
   NewVpcGatewayEndpoint: !And [!Condition NewVpc, !Condition UseGatewayEndpoint]
+  # AllowedCidrs: CloudFront answers only those networks (and the stack's own setup, by FenceKey).
+  Fenced: !Not [!Equals [!Ref AllowedCidrs, ""]]
 
 Resources:
   # --- network: two public subnets for the nodes, no NAT gateway (they reach out through their public addresses);
@@ -921,6 +935,70 @@ Resources:
         HTTPSPort: 443
         OriginProtocolPolicy: http-only
 
+  # A random pass the stack's own setup sends (the bootstrap function's /admin calls come from AWS's addresses, not the
+  # allowed networks). It opens POST /admin only, which still needs the admin key. A new one with each change of
+  # AllowedCidrs and each release (CodeKey); the function never logs it.
+  FenceKey:
+    Type: Custom::FenceKey
+    Condition: Fenced
+    Properties:
+      ServiceToken: !GetAtt BootstrapFunction.Arn
+      ServiceTimeout: 60
+      AllowedCidrs: !Ref AllowedCidrs
+      CodeKey: !Ref BootstrapCodeKey
+
+  # AllowedCidrs, enforced at CloudFront's edge before any request reaches the engine. CloudFront's viewer address is
+  # the client's own (CloudFront is the first hop). With AllowedCidrs the distribution answers IPv4 only (no AAAA
+  # record), so a client on an IPv6 network still connects over IPv4 and is matched by its IPv4 address.
+  # A CloudFront function's name is the account's, so it carries the stack's id like the VPC origin's.
+  Fence:
+    Type: AWS::CloudFront::Function
+    Condition: Fenced
+    Properties:
+      Name: !Sub
+        - ampup-memory-${Tag}-fence
+        - Tag: !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref AWS::StackId]]]]
+      AutoPublish: true
+      FunctionConfig:
+        Comment: !Sub "AmpUp Memory (${AWS::StackName}): only AllowedCidrs"
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub
+        - |
+          var CIDRS = '${AllowedCidrs}'.split(',');
+          var KEY = '${Key}';
+          function ip4(s) {
+            var p = String(s).split('.');
+            if (p.length !== 4) return -1;
+            var n = 0;
+            for (var i = 0; i < 4; i++) {
+              if (!/^[0-9]{1,3}$/.test(p[i])) return -1;
+              var o = parseInt(p[i], 10);
+              if (o > 255) return -1;
+              n = n * 256 + o;
+            }
+            return n;
+          }
+          var RANGES = CIDRS.map(function (c) {
+            var a = c.split('/'), size = Math.pow(2, 32 - parseInt(a[1], 10)), base = ip4(a[0]);
+            return [base - (base % size), size];
+          });
+          function handler(event) {
+            var req = event.request, pass = req.headers['x-ampup-memory-fence'];
+            delete req.headers['x-ampup-memory-fence'];
+            if (pass && pass.value === KEY && req.method === 'POST' && req.uri === '/admin') return req;
+            var ip = ip4(event.viewer.ip);
+            for (var i = 0; ip >= 0 && i < RANGES.length; i++) {
+              if (ip >= RANGES[i][0] && ip < RANGES[i][0] + RANGES[i][1]) return req;
+            }
+            return {
+              statusCode: 403,
+              statusDescription: 'Forbidden',
+              headers: {'content-type': {value: 'text/plain'}},
+              body: {encoding: 'text', data: 'This AmpUp Memory install answers only its allowed networks (the stack\'s AllowedCidrs); ' + event.viewer.ip + ' is not one of them.\n'}
+            };
+          }
+        - Key: !GetAtt FenceKey.Key
+
   Distribution:
     Type: AWS::CloudFront::Distribution
     Properties:
@@ -928,6 +1006,7 @@ Resources:
         Enabled: true
         Comment: !Sub "AmpUp Memory (${AWS::StackName})"
         HttpVersion: http2
+        IPV6Enabled: !If [Fenced, false, !Ref AWS::NoValue]
         PriceClass: PriceClass_100
         Origins:
           - Id: engine
@@ -944,6 +1023,10 @@ Resources:
           Compress: false
           CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
           OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3 # Managed-AllViewer
+          FunctionAssociations: !If
+            - Fenced
+            - [{EventType: viewer-request, FunctionARN: !GetAtt Fence.FunctionARN}]
+            - !Ref AWS::NoValue
 
   KubeEngine:
     Type: Custom::KubeEngine
@@ -990,6 +1073,8 @@ Resources:
       Auth0ClientIds: !Ref Auth0ClientIds
       Auth0CliClientId: !Ref Auth0CliClientId
       Auth0CliCallbackPort: !Ref Auth0CliCallbackPort
+      # With AllowedCidrs: the pass its /admin calls through CloudFront carry. Never logged.
+      FenceKey: !If [Fenced, !GetAtt FenceKey.Key, ""]
       AgentRole: !Ref AgentRole
       StackId: !Ref AWS::StackId
       Partition: !Ref AWS::Partition

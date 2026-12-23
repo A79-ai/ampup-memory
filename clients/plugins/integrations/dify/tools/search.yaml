@@ -5,8 +5,8 @@ identity:
     en_US: "Search"
 description:
   human:
-    en_US: "Search AmpUp Memory for facts and source text."
-  llm: "Search the team memory for facts and saved notes that match a query. Use it before answering a question about what the team knows, decided or does."
+    en_US: "Search AmpUp Memory for source text and facts."
+  llm: "Search the team memory for saved notes, pull requests, tickets, threads and sessions that match a query, and the facts linked to them. Use it before answering a question about what the team knows, decided or does."
 parameters:
   - name: query
     type: string

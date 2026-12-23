@@ -545,7 +545,6 @@ impl Query {
             group: 0,
             classic: false,
             graph: false,
-            widen_until: None,
         }
     }
 

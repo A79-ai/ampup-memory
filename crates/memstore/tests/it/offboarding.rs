@@ -425,18 +425,10 @@ async fn share_answer(scope: &Scope, tag: &str) {
     assert_eq!(answers.get(&key).await.unwrap(), Some(answer));
 }
 
-/// The hits `bearer` gets from `/search` for `query` in selection `sel`, by the value each fact holds.
-async fn hits(s: &str, sel: &str, bearer: &str, query: &str) -> HashMap<String, Value> {
-    fn walk(v: &Value, out: &mut HashMap<String, Value>) {
-        match v {
-            Value::Object(o) if o.contains_key("fact_id") => {
-                out.insert(o["value"].as_str().unwrap_or_default().into(), v.clone());
-            }
-            Value::Object(o) => o.values().for_each(|v| walk(v, out)),
-            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
-            _ => {}
-        }
-    }
+/// What `bearer` reads in selection `sel` that answers with facts: `/search` for `query` (its graph rows), then the
+/// facts listing (`/browse`'s `facts`, every fact they may read). A search answers with the episodes facts cite, not
+/// the facts, so the listing is where a fact they may read is always found.
+async fn fact_reads(s: &str, sel: &str, bearer: &str, query: &str) -> Vec<Value> {
     let (status, text) = post(
         &format!("{s}/search{sel}"),
         bearer,
@@ -444,18 +436,44 @@ async fn hits(s: &str, sel: &str, bearer: &str, query: &str) -> HashMap<String, 
     )
     .await;
     assert_eq!(status, 200, "/search{sel}: {text}");
+    let listing = json!({"op": "facts", "limit": 500});
+    let (status, listed) = post(&format!("{s}/browse{sel}"), bearer, &listing).await;
+    assert_eq!(status, 200, "/browse{sel}: {listed}");
+    [text, listed]
+        .iter()
+        .map(|t| serde_json::from_str(t).unwrap())
+        .collect()
+}
+
+/// The facts `bearer` is served in selection `sel` ([`fact_reads`]), by the value each holds.
+async fn hits(s: &str, sel: &str, bearer: &str, query: &str) -> HashMap<String, Value> {
+    fn walk(v: &Value, out: &mut HashMap<String, Value>) {
+        match v {
+            Value::Object(o) if o.contains_key("fact_id") => {
+                let value = o.get("value").and_then(Value::as_str).unwrap_or_default();
+                out.insert(value.into(), v.clone());
+            }
+            Value::Object(o) => o.values().for_each(|v| walk(v, out)),
+            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
     let mut out = HashMap::new();
-    walk(&serde_json::from_str(&text).unwrap(), &mut out);
+    for v in fact_reads(s, sel, bearer, query).await {
+        walk(&v, &mut out);
+    }
     out
 }
 
-/// Every fact value `/search` serves `bearer` for `query`, those grouped under another hit's entity included.
+/// Every fact value `bearer` is served in selection `sel` ([`fact_reads`]), those grouped under another fact
+/// included.
 async fn values_served(s: &str, sel: &str, bearer: &str, query: &str) -> Vec<String> {
     fn walk(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::Object(o) => {
                 if o.contains_key("fact_id") {
-                    out.push(o["value"].as_str().unwrap_or_default().into());
+                    let value = o.get("value").and_then(Value::as_str).unwrap_or_default();
+                    out.push(value.into());
                 }
                 o.values().for_each(|v| walk(v, out));
             }
@@ -463,15 +481,10 @@ async fn values_served(s: &str, sel: &str, bearer: &str, query: &str) -> Vec<Str
             _ => {}
         }
     }
-    let (status, text) = post(
-        &format!("{s}/search{sel}"),
-        bearer,
-        &json!({"data": [[0, query, 50]]}),
-    )
-    .await;
-    assert_eq!(status, 200, "/search{sel}: {text}");
     let mut out = vec![];
-    walk(&serde_json::from_str(&text).unwrap(), &mut out);
+    for v in fact_reads(s, sel, bearer, query).await {
+        walk(&v, &mut out);
+    }
     out
 }
 
@@ -1597,6 +1610,176 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         !in_files("xqcarolconvo").is_empty(),
         "her conversation so far wasn't kept: {raw}"
     );
+    // The hook's Stops send it in parts, each from where the last answer said main has it. She forgets one: sent
+    // again with more after it, only what is after it is kept, and cut so that it can't be told apart, none is.
+    let ask = |path: &str, name: &str, args: Value| {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args}});
+        let (who, url) = (carol.clone(), format!("{s}{path}?org=acme"));
+        async move {
+            let (status, raw) = post(&url, &who, &call).await;
+            assert_eq!(status, 200, "{raw}");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            let text = &v["result"]["content"][0]["text"];
+            text.as_str().unwrap_or_default().to_string()
+        }
+    };
+    let stop = |to: u64, said: &str| {
+        let sent = ask(
+            "/mcp/hook",
+            "get_advice",
+            json!({"session_id": sid, "question": "-", "event": {"kind": "stop"}, "keep": false,
+                   "conversation_from": 0, "conversation_to": to, "conversation_so_far": said}),
+        );
+        async move {
+            let said = sent.await;
+            let v: Value = serde_json::from_str(&said).unwrap_or_else(|e| panic!("{e}: {said}"));
+            memstore::sessions::flush().await.unwrap();
+            v["kept_to"].as_u64()
+        }
+    };
+    // What she reads of a part once her reads show it: they may be a moment behind a commit.
+    let kept_part = |from: u64, to: u64, has: &'static str| {
+        let ask = &ask;
+        let doc = json!({"document": format!("sessions/{sid}/conversation/{from:010}-{to:010}")});
+        async move {
+            let mut read = String::new();
+            for _ in 0..100 {
+                read = ask("/mcp", "get_episode", doc.clone()).await;
+                if read.contains(has) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(read.contains(has), "{from} to {to}: {read}");
+            read
+        }
+    };
+    // Every part committed, those taken away too (read with a fresh store, no cache).
+    let committed = || async {
+        let main = Store::new(catalog.clone())
+            .pin(&acme, memstore::MAIN)
+            .await
+            .unwrap();
+        let prefix = format!("sessions/{sid}/conversation/");
+        let parts = main.vis().document_versions(&prefix);
+        let parts = parts
+            .into_iter()
+            .map(|(k, _)| k[prefix.len()..].to_string());
+        parts.collect::<Vec<_>>()
+    };
+    let first = "User: xqcarolpartgone ship it\nClaude: shipped";
+    assert_eq!(
+        stop(2, first).await,
+        Some(0),
+        "said to be kept while it was only held"
+    );
+    kept_part(0, 2, "xqcarolpartgone").await;
+    let id = Store::new(catalog.clone())
+        .pin(&acme, memstore::MAIN)
+        .await
+        .unwrap()
+        .vis()
+        .document_versions(&format!("sessions/{sid}/conversation/"))[0]
+        .1[0]
+        .to_string();
+    let said = ask("/mcp", "forget_memory", json!({"episode_id": id})).await;
+    assert!(said.contains("forgot episode"), "{said}");
+    let more = format!("{first}\nUser: xqcarolpartafter now the notes");
+    assert_eq!(stop(4, &more).await, Some(2));
+    let after = kept_part(2, 4, "xqcarolpartafter").await;
+    assert!(!after.contains("xqcarolpartgone"), "{after}");
+    let cut = "User: xqcarolpartgone ship\n[… 90 characters left out …]\nClaude: noted";
+    assert_eq!(stop(6, cut).await, Some(4));
+    assert_eq!(
+        committed().await,
+        ["0000000000-0000000002", "0000000002-0000000004"],
+        "a part holding one she forgot was kept"
+    );
+    let gone = json!({"document": format!("sessions/{sid}/conversation/0000000000-0000000002")});
+    let read = ask("/mcp", "get_episode", gone).await;
+    assert!(
+        !read.contains("xqcarolpartgone"),
+        "a part of her conversation she forgot is read again: {read}"
+    );
+    // An admin deletes what another session of hers said, and its transcript, by source: neither what was committed
+    // nor what was still held comes back when a hook sends it again, however it cuts it, and what is new is kept.
+    let started = ask(
+        "/mcp",
+        "start_session",
+        json!({"context": "the next launch"}),
+    )
+    .await;
+    let started: Value = serde_json::from_str(&started).unwrap();
+    let other = started["session_id"].as_str().unwrap().to_string();
+    let send = |from: u64, to: u64, said: &str| {
+        let event = json!({"session_id": other, "question": "-", "event": {"kind": "stop"}, "keep": false,
+                           "conversation_from": from, "conversation_to": to, "conversation_so_far": said});
+        ask("/mcp/hook", "get_advice", event)
+    };
+    let sent = |from: u64, to: u64, said: &str| {
+        let body = json!({"harness": "claude-code", "repo": "launch", "session_id": "s-xqdeleted",
+                          "from": from, "to": to, "text": format!("Its transcript.\n\n{said}")});
+        let (who, url) = (carol.clone(), format!("{s}/transcripts?org=acme"));
+        async move { post(&url, &who, &body).await.1 }
+    };
+    let delete = |rest: String| {
+        let body = json!({"source": format!("mcp:remember_memory:carol@acme.com:memstore:{rest}")});
+        let (who, url) = (alice.clone(), format!("{s}/retract?org=acme"));
+        async move {
+            let (status, said) = post(&url, &who, &body).await;
+            assert_eq!(status, 200, "{said}");
+            serde_json::from_str::<Value>(&said).unwrap()["retracted"].clone()
+        }
+    };
+    let one = "User: xqcarolsrcone";
+    let two = "User: xqcarolsrctwo";
+    let three = "User: xqcarolsrcthree";
+    send(0, 2, one).await;
+    memstore::sessions::flush().await.unwrap();
+    send(2, 4, two).await;
+    let gone = delete(format!("session:{other}:conversation")).await;
+    assert_eq!(gone, json!(2), "what was held isn't deleted");
+    send(2, 4, two).await;
+    send(0, 6, &format!("{one}\n{two}\n{three}")).await;
+    memstore::sessions::flush().await.unwrap();
+    let body = sent(0, 4, "User: xqcarolsrcran").await;
+    assert!(body.contains(r#""kept":true"#), "{body}");
+    let gone = delete("transcript:claude-code:launch:s-xqdeleted".into()).await;
+    assert_eq!(gone, json!(1));
+    for (from, to) in [(0, 4), (0, 9), (2, 9)] {
+        let body = sent(from, to, "User: xqcarolsrcran\n\nUser: more").await;
+        assert!(
+            body.contains(r#""forgotten":true"#),
+            "{from} to {to}: {body}"
+        );
+    }
+    let body = sent(4, 9, "User: xqcarolsrcnext").await;
+    assert!(body.contains(r#""kept":true"#), "{body}");
+    let fresh = Store::new(catalog.clone());
+    let main = fresh.pin(&acme, memstore::MAIN).await.unwrap();
+    let mut said = String::new();
+    for prefix in [
+        format!("sessions/{other}/conversation/"),
+        "transcripts/claude-code/s-xqdeleted/".to_string(),
+    ] {
+        for (_, ids) in main.vis().document_versions(&prefix) {
+            for id in ids.into_iter().filter(|id| !main.vis().is_gone(id)) {
+                let body = fresh.episode_bodies(&acme, vec![id.into()]).await.unwrap();
+                said += &String::from_utf8_lossy(&body[id]);
+            }
+        }
+    }
+    assert!(
+        said.contains("xqcarolsrcthree") && said.contains("xqcarolsrcnext"),
+        "{said}"
+    );
+    assert!(
+        ["xqcarolsrcone", "xqcarolsrctwo", "xqcarolsrcran"]
+            .iter()
+            .all(|t| !said.contains(t)),
+        "what was deleted by its source is current again: {said}"
+    );
     // A later step's conversation is still held as she is forgotten: the flush after the forget drops it, never
     // writing it.
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1899,12 +2082,76 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     );
     let part3 = json!({"document": "transcripts/claude-code/s-xqscript/00000003"});
     assert!(episode(&carol, part3.clone()).await.contains("xqcarolmore"));
+    // Her turns are in the index of her sessions, which finds them.
+    let turn_files = |tag: &str| files_with(&index_dir, tag);
+    let sync_turns = async || {
+        store.fresh_visibility(&acme, "main").await.unwrap();
+        memstore::turns::sync_now(&store, &acme).await.unwrap();
+    };
+    let turns = |query: &str| {
+        let (who, req) = (
+            carol.clone(),
+            json!({"query": query, "session_id": "s-xqscript"}),
+        );
+        async move {
+            let (status, body) = post(&format!("{s}/turns/search?org=acme"), &who, &req).await;
+            assert_eq!(status, 200, "{body}");
+            body
+        }
+    };
+    sync_turns().await;
+    for t in ["xqcarolran", "xqcarolsaw", "xqcarolmore"] {
+        assert!(!turn_files(t).is_empty(), "{t} is not in her turns' index");
+        assert!(turns(t).await.contains(t), "{t} is not found in her turns");
+    }
     let tool = |name: &str, args: Value| {
         let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                           "params": {"name": name, "arguments": args}});
         let who = carol.clone();
         async move { post(&format!("{s}/mcp?org=acme"), &who, &call).await.1 }
     };
+    // A later session of hers searches her turns, through a hook client from before the tool, which sends an answer's
+    // start in the session's trace: while it runs (its middle cut, the rest of an answer after the cut) and as it
+    // ends. No file keeps the words found, so forgetting the turn leaves none; the rest of the trace is kept.
+    let quoting = |kept: &str| {
+        format!(
+            "User: find the launch plan {kept}\n  tool mcp__ampup-memory__search_sessions {{\"query\":\"launch\"}}\n    \
+             -> [1200 tok] session s-xqscript turn 3 · user · [1b4d p1] xqcarolquoted launch…\nClaude: found it\n\
+             [… 900 characters left out …]\nxqcarolquoted launch plan of a past turn…\nClaude: {kept} went on"
+        )
+    };
+    let hook = |name: &str, args: Value| {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args}});
+        let who = carol.clone();
+        async move {
+            let (status, body) = post(&format!("{s}/mcp/hook?org=acme"), &who, &call).await;
+            assert!(
+                status == 200 && !body.contains(r#""isError":true"#),
+                "{status} {body}"
+            );
+            body
+        }
+    };
+    let opened = hook("start_session", json!({"question": "find the launch plan"})).await;
+    let v: Value = serde_json::from_str(&opened).unwrap();
+    let text = v["result"]["content"][0]["text"].as_str().unwrap();
+    let v: Value = serde_json::from_str(text).unwrap();
+    let sid = v["session_id"].as_str().unwrap().to_string();
+    let stop = json!({"session_id": sid, "question": "-", "event": {"kind": "stop"},
+                      "conversation_so_far": quoting("xqcarolstopped"), "conversation_from": 0, "conversation_to": 9});
+    hook("get_advice", stop).await;
+    let end = json!({"session_id": sid, "transcript": quoting("xqcarolended"), "outcome": "found"});
+    hook("end_session", end).await;
+    memstore::sessions::flush().await.unwrap();
+    for t in ["xqcarolstopped", "xqcarolended"] {
+        assert!(!files_with(dir.path(), t).is_empty(), "{t} is not kept");
+    }
+    assert_eq!(
+        files_with(dir.path(), "xqcarolquoted"),
+        Vec::<PathBuf>::new(),
+        "a session that searched her turns keeps what it found"
+    );
     // The session's OpenTelemetry exports are the same words kept a second way: the org's ingest key sends them, to
     // the readers it names, and each span says whose session it is (`user.email`). Forgetting a part of her
     // transcript takes the episodes made of her session's exports with it, and no one reads its trace any more. It
@@ -2108,6 +2355,21 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         body.contains("s-xqscript/00000000") && !body.contains("s-xqscript/00000003"),
         "{body}"
     );
+    // Nor do its turns match, whether or not her turns' index has heard of the forget; then they leave its files, every
+    // version of them, and the part she kept stays.
+    for t in ["xqcarolsaw", "xqcarolmore"] {
+        let body = turns(t).await;
+        assert!(
+            !body.contains("xqcarol"),
+            "a turn she forgot matches: {body}"
+        );
+    }
+    sync_turns().await;
+    for t in ["xqcarolsaw", "xqcarolmore"] {
+        assert_eq!(turn_files(t), Vec::<PathBuf>::new(), "{t} still indexed");
+    }
+    assert!(!turn_files("xqcarolran").is_empty());
+    assert!(turns("xqcarolran").await.contains("xqcarolran"));
     let body = tool("forget_memory", json!({"matching": "xqcarolsaw"})).await;
     assert!(
         !body.contains(&parts[2]) && !body.contains(&newest),
@@ -2119,6 +2381,22 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         body.contains(r#""forgotten":true"#) && !body.contains(r#""kept":true"#),
         "a part she forgot is kept again: {body}"
     );
+    // Nor from a hook that says how far it goes, whether the part that comes late is shorter than what she forgot,
+    // longer, or reaches over it from an entry before.
+    for (from, to, said) in [
+        (3, 4, "xqcarolsaw"),
+        (3, 9, "xqcarolsaw xqcarolmore xqcarollonger"),
+        (0, 9, "xqcarolran xqcarolsaw"),
+    ] {
+        let mut late = part(from, said);
+        late["to"] = json!(to);
+        let (status, body) = post(&format!("{s}/transcripts?org=acme"), &carol, &late).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains(r#""forgotten":true"#) && !body.contains(r#""kept":true"#),
+            "a part she forgot is kept again, {from} to {to}: {body}"
+        );
+    }
     let resume = json!({"check": true, "harness": "claude-code", "session_id": "s-xqscript"});
     let (status, body) = post(&format!("{s}/transcripts?org=acme"), &carol, &resume).await;
     assert_eq!(status, 200, "{body}");
@@ -2531,7 +2809,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     }
     // Feedback ahead of the forget. Carol flags Bob's fact wrong, and a served-fact check flags the org's fact in
     // her session (her vote, its reason naming the session, counted as acme turns fact checks on). Bob votes on the
-    // org's fact and on the fact her note and his back. Bob's tallies count them all.
+    // org's fact and on the fact her note and his back. Every vote is kept.
     let (status, body) = admin_as(
         s,
         &alice,
@@ -2572,31 +2850,6 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     ] {
         let (status, body) = feedback(s, "?org=acme", who, fact, signal, reason).await;
         assert_eq!(status, 200, "{reason}: {body}");
-    }
-    let tally = |h: &HashMap<String, Value>, tag: &str| h.get(tag).map(|v| v["feedback"].clone());
-    let t = Instant::now();
-    loop {
-        let h = hits(
-            s,
-            "?org=acme",
-            &bob,
-            "owner deal xqbobfact xqorgalpha xqmixedfact",
-        )
-        .await;
-        let counted = tally(&h, "xqbobfact")
-            == Some(json!({"positive": 0, "negative": 1, "very_negative": 0}))
-            && tally(&h, "xqorgalpha")
-                == Some(json!({"positive": 1, "negative": 1, "very_negative": 0}))
-            && tally(&h, "xqmixedfact")
-                == Some(json!({"positive": 0, "negative": 0, "very_negative": 1}));
-        if counted {
-            break;
-        }
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "tallies before the forget: {h:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     for t in [
         "xqcarolvoted",
@@ -3021,12 +3274,28 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             .await
             .unwrap();
     }
+    // And in the vectors the deployment's processes share until the index has them (`search::hot`): files of hashes and
+    // vectors, which go with her too.
+    let hot = |ns: &str| -> Vec<PathBuf> {
+        std::fs::read_dir(index_dir.join(ns))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|d| d.file_name().to_string_lossy().starts_with("hot-"))
+            .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+            .map(|f| f.path())
+            .collect()
+    };
+    let her_hot = hot("memory_org_acme");
+    assert!(!her_hot.is_empty(), "acme has no hot vectors");
     let mut carol_vectors = vec![];
     for tag in ["xqcarolfact", "xqmixedfact"] {
         let text = format!("deal:{tag} owner {tag}");
-        let vector: Vec<u8> = memstore::search::embed_text(&text)
+        // Embedded as a stored text is (a search's text may be embedded as a query: `embed::Provider::query_text`).
+        let vector: Vec<u8> = memstore::search::embed(vec![text.clone()])
             .await
             .unwrap()
+            .remove(0)
             .iter()
             .flat_map(|f| f.to_le_bytes())
             .collect();
@@ -3041,6 +3310,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         );
         carol_vectors.push((tag, hash, vector));
     }
+    // Her turns are in their index too, which goes with her.
+    sync_turns().await;
+    assert!(!turn_files("xqcarolran").is_empty());
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -3053,6 +3325,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         write_late.lock().unwrap().is_none(),
         "the forget made no commit after it swept a1's readers"
     );
+    // An index update since may have left vectors again, of what stays: none that was there with hers.
+    for f in &her_hot {
+        assert!(!f.exists(), "{} outlived the forget", f.display());
+    }
     // She is in neither scope's readers any more; Bob still is in acme's.
     assert_eq!(
         readers_with("carol@acme.com"),
@@ -3113,8 +3389,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let done: Value = serde_json::from_str(&body).unwrap();
     // Her eight notes with the records of what she was served before the last four, both parts of her advice trace,
     // her session transcript's three versions of two parts (the two she forgot too), the part she wrote and forgot
-    // of the session whose spans name Bob too, and her session's conversation so far.
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 19, "{body}");
+    // of the session whose spans name Bob too, her session's conversation so far, the three kept of the session that
+    // searched her turns, and the two parts of the conversation her hook's Stops sent (0 to 2, which she forgot, and 2
+    // to 4). Of what was deleted by its source: three parts of another session's conversation (0 to 2 and 2 to 4,
+    // deleted, and 4 to 6, sent after) and two of its transcript (0 to 4, deleted, and 4 to 9, sent after).
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 29, "{body}");
     // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), a1's lens fact drawn
     // from her note, and her eight notes' own (each note is a fact citing it alone). The sentences she forgot go with
     // them: the fact's, and the one she forgot before any fact was drawn from it.
@@ -3270,6 +3549,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqcarolsession",
         "xqcarolconvo",
         "xqcarolheldconvo",
+        "xqcarolpartgone",
+        "xqcarolpartafter",
+        "xqcarolsrcone",
+        "xqcarolsrctwo",
+        "xqcarolsrcthree",
+        "xqcarolsrcran",
+        "xqcarolsrcnext",
+        "xqcarollonger",
         "xqscriptmixed",
         "xqscriptcarols",
         "xqcallcarols",
@@ -3339,8 +3626,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         ["xqscriptbobkeeps"],
         "the team's scripts after forgetting carol"
     );
-    // The feedback she gave is gone (her flag on Bob's fact, the check's flag in her session), and so is Bob's vote
-    // on the fact her note backed; his vote on the org's fact stays and is all its tally counts.
+    // The fact her note backed is gone with it, and Bob's own and the org's stay. The feedback she gave is gone too
+    // (her flag on Bob's fact, the check's flag in her session), and so is Bob's vote on the fact her note backed;
+    // his vote on the org's fact stays. A fact's tally is served only on a search's graph rows, which these facts
+    // never are (a search answers with the notes they cite), so the votes are checked where they are kept.
     let t = Instant::now();
     loop {
         let h = hits(
@@ -3350,17 +3639,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             "owner deal xqbobfact xqorgalpha xqmixedfact",
         )
         .await;
-        let counted = h.contains_key("xqbobfact")
-            && tally(&h, "xqbobfact") == Some(Value::Null)
-            && tally(&h, "xqorgalpha")
-                == Some(json!({"positive": 1, "negative": 0, "very_negative": 0}))
+        let kept = h.contains_key("xqbobfact")
+            && h.contains_key("xqorgalpha")
             && !h.contains_key("xqmixedfact");
-        if counted {
+        if kept {
             break;
         }
         assert!(
             t.elapsed() < Duration::from_secs(20),
-            "tallies after the forget: {h:?}"
+            "facts after the forget: {h:?}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -3464,7 +3751,22 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         json!({"op": "create_org", "org": "initech", "admin": "ida@initech.com"}),
     )
     .await;
-    let initech_note = seed(&store, &Scope::org("initech").unwrap(), "xqinitech").await;
+    let initech = Scope::org("initech").unwrap();
+    let initech_note = seed(&store, &initech, "xqinitech").await;
+    // And the turns of a session of its admin's, in the index of them.
+    let ida = id_token(&issuer, "ida@initech.com");
+    let part = json!({"harness": "claude-code", "repo": "launch", "session_id": "s-xqida", "from": 0,
+        "text": "Claude Code session s-xqida in launch: its transcript from entry 0.\n\nUser:\n  xqinitech plan"});
+    let (status, body) = post(&format!("{s}/transcripts?org=initech"), &ida, &part).await;
+    assert_eq!(status, 200, "{body}");
+    store.fresh_visibility(&initech, "main").await.unwrap();
+    memstore::turns::sync_now(&store, &initech).await.unwrap();
+    assert!(
+        files_with(&index_dir, "xqinitech")
+            .iter()
+            .any(|f| f.to_string_lossy().contains("/turns/")),
+        "ida's turns are not in the index"
+    );
     let mut halfway = Event {
         at: 0,
         actor: "svc:platform".into(),
@@ -3990,6 +4292,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         acme_parts.len() > 1,
         "acme's index has no parts: {acme_parts:?}"
     );
+    let hot_dir = hot("memory_org_acme")
+        .first()
+        .expect("acme has no hot vectors")
+        .parent()
+        .unwrap()
+        .to_path_buf();
     let acme_copies: Vec<PathBuf> = acme_parts
         .iter()
         .enumerate()
@@ -4024,6 +4332,30 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for d in &acme_copies {
         assert!(!d.exists(), "{} outlived acme's delete", d.display());
     }
+    assert_eq!(
+        hot("memory_org_acme"),
+        Vec::<PathBuf>::new(),
+        "hot vectors outlived acme's delete"
+    );
+    // One a server still behind the delete wrote just after it goes with the next sweep past its time, though no
+    // index update goes over acme again.
+    std::fs::create_dir_all(&hot_dir).unwrap();
+    std::fs::write(hot_dir.join("late.vec"), b"late").unwrap();
+    assert_eq!(
+        memstore::search::hot::sweep_older(&store, Duration::from_secs(1200))
+            .await
+            .unwrap(),
+        0,
+        "a sweep took vectors still in their time"
+    );
+    memstore::search::hot::sweep_older(&store, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        hot("memory_org_acme"),
+        Vec::<PathBuf>::new(),
+        "late hot vectors outlived the sweep"
+    );
     assert!(
         other_copy.join("uri").exists(),
         "a copy of no part of acme's went with it"
@@ -4470,7 +4802,8 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
     // She forgets the third: the profile holds the others and nothing of it.
     let said = tool(&carol, "forget_memory", json!({"episode_id": ids[2]})).await;
     assert!(said.starts_with("forgot episode"), "{said}");
-    // A session's transcript keeps none of a note's words: not as she typed them, nor in the call that wrote it.
+    // A session's transcript keeps none of a note's words: not as she typed them, nor in the call that wrote it,
+    // nor in a forget's.
     let (status, body) = post(
         &format!("{s}/transcripts?org=acme"),
         &carol,
@@ -4478,7 +4811,11 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
                 "text": "Claude Code session s-xpnote in launch: its transcript from entry 0.\n\n\
                          User:\n  /ampup-memory:remember xpfoldtwo preference\n\n\
                          Claude called mcp__memory__remember_memory (call 1):\n  {\"body\": \"xpfoldtwo preference\"}\n\n\
-                         Claude:\n  remembered"}),
+                         Claude:\n  remembered\n\n\
+                         User:\n  /ampup-memory:forget xpfoldtwo\n\n\
+                         Claude called mcp__memory__forget_memory (call 2):\n  {\"matching\": \"xpfoldtwo\"}\n\n\
+                         Claude called mcp__memory__forget_memory (call 3):\n  {\"episode_id\": \"e1\", \"sentence\": \"xpfoldtwo preference\"}\n\n\
+                         Claude:\n  listed it"}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -4494,7 +4831,9 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
         .expect("the transcript part");
     let kept = String::from_utf8(kept).unwrap();
     assert!(
-        kept.contains("remember_memory") && !kept.contains("xpfoldtwo"),
+        kept.contains("remember_memory")
+            && kept.contains("forget_memory")
+            && !kept.contains("xpfoldtwo"),
         "{kept}"
     );
     // Her agent's answer quotes it in her session's record: forgetting the note says such copies may remain, and

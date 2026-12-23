@@ -112,10 +112,32 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 | `HF_ENDPOINT`, `HF_HOME`, `HF_HUB_OFFLINE=1` | Where the local model is fetched from (a mirror), kept instead (over the above), or never fetched. Without it, search ranks by keyword alone. |
 | `AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS` | How long one try at embedding a search's query through an API may take (default `1000`), two tries at most. A search whose query isn't embedded in time ranks by keyword alone; when the API didn't answer, was rate limited or failed on its side, so do the next 10 s of searches, without trying. |
 | `AMPUP_MEMORY_EMBED_CACHE` | Where computed vectors are cached, or `off`. |
-| `AMPUP_MEMORY_CHUNK_BYTES` (1500), `AMPUP_MEMORY_CHUNK_OVERLAP` (150) | Passage chunking. |
+| `AMPUP_MEMORY_CHUNKING=off` | Index each episode whole: one passage per episode, with one keyword document and one vector made from its whole text, in an index of its own (`passages-v1…-whole`). A text longer than the embedding model takes is embedded in pieces whose vectors are averaged by length (`AMPUP_MEMORY_EMBED_INPUT_BYTES`), so pair it with a long-input model (`AMPUP_MEMORY_EMBED_MODEL=qwen/qwen3-embedding-8b` on OpenRouter reads about 32,000 tokens, a two-hour meeting, in one input). Reading a passage by id still returns a part at a time. Chunking is deprecated and will be removed once deployments have switched; see *Switching to whole episodes* below. |
+| `AMPUP_MEMORY_CHUNK_BYTES` (1500), `AMPUP_MEMORY_CHUNK_OVERLAP` (150) | Passage chunking (deprecated), while `AMPUP_MEMORY_CHUNKING` isn't `off`. |
+| `AMPUP_MEMORY_EMBED_INPUT_BYTES` | The most bytes one embedding input holds before it is cut into pieces: by default the model's input limit at 3 bytes a token (24,000 for text-embedding-3, 96,000 for Qwen3 Embedding), 1,500 for a local model. Lower it if a provider refuses or silently cuts long inputs. |
 | `AMPUP_MEMORY_VIEW_FACTS` (200000) | Values and entities typed queries keep in memory; 0 keeps none. |
 | `AMPUP_MEMORY_FRESHNESS=1`, `AMPUP_MEMORY_FRESHNESS_MARKS` | Mark stale and restated values at read time. |
 | `AMPUP_MEMORY_ABSENCE_HOURS` (24) | How long a claim that something didn't happen, which nothing the store receives can check, reads as current; `0` or `off` turns the check of claims of absence off ([concepts.md](concepts.md#search)). |
+
+### Switching to whole episodes
+
+Whole episodes and a new embedding model each make a new index, which is built from the episodes and facts the
+store already holds (nothing is read again from Slack, the meeting recorder or any other source). Build it beside the
+one being read, then switch:
+
+1. Run the new configuration's index build as a separate process (`ampup-memory index <scope>` for each scope, with
+   `AMPUP_MEMORY_CHUNKING=off` and the new `AMPUP_MEMORY_EMBED_MODEL`), while the server keeps reading the old index.
+   It writes the facts and passage indexes under the new configuration's directories, each with its own manifest;
+   the old ones are not touched. `ampup-memory index status <scope>` with the same settings shows how far it got.
+2. When it is done and the search eval is no worse, give the server the same two settings. It reads the new indexes.
+3. To roll back, give the server its old settings: the old indexes are still there.
+
+Switching the server's settings without step 1 also works, but until its own rebuild finishes a search sees only what
+has been rebuilt plus the newest episodes of each scope (`AMPUP_MEMORY_RANK_PASSAGE_TAIL_EPISODES`, 2,000).
+
+A search's query is embedded with Qwen3's task line before it (its makers' format); stored texts are embedded as
+they are. The embedding cache keeps vectors under `v2/` (pieces averaged by length); entries under `v1/` are no
+longer read.
 
 ## Compiling
 

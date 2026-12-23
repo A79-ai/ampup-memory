@@ -143,6 +143,28 @@ function fromJson(lines: string[]): Step[] {
   return out;
 }
 
+/** The label of a step that says part of the conversation was left out of the record. */
+export const CUT = "cut";
+
+/** What the client writes where it left steps or replies out (`fit` in crates/memstore-client/src/hook.rs). */
+const LEFT_OUT = /^\s+tool \[…\] \((\d+ .+ left out)\)\s*$/;
+
+/** How many messages a record needs before holding no reply to any of them says its replies were left out, not that
+ * the agent never answered. */
+const UNANSWERED = 3;
+
+/** Whether the steps `from` up to `to` hold what a person asked and none of what the agent said. A long session's
+ * record was cut so before the client kept part of each reply; such a record says nothing of it itself. */
+export function repliesLost(all: Step[], from = 0, to = all.length): boolean {
+  let asks = 0;
+  for (let i = from; i < to; i++) {
+    const s = all[i]!;
+    if (s.kind === "assistant" && !s.tool) return false;
+    if (s.kind === "user") asks++;
+  }
+  return asks >= UNANSWERED;
+}
+
 /** The label of a turn the harness wrote in the person's place. */
 export const HARNESS = "harness";
 
@@ -274,6 +296,13 @@ export function steps(t: string): Step[] {
       });
       continue;
     }
+    // The client's mark for what it left out to fit the record, in a call's shape: never a tool the agent called.
+    const left = LEFT_OUT.exec(l);
+    if (left) {
+      const said = left[1]!;
+      out.push({ kind: "system", label: CUT, text: `${said[0]!.toUpperCase()}${said.slice(1)} to fit this record.` });
+      continue;
+    }
     const tool = /^\s+tool (\S+)(?: (.*))?$/.exec(l) ?? /^tool (\S+)(?: (\{.*))?$/.exec(l);
     if (tool) {
       out.push(call(tool[1]!, tool[2] ?? ""));
@@ -285,13 +314,13 @@ export function steps(t: string): Step[] {
       continue;
     }
     if (l.trim() === "[…]") {
-      out.push({ kind: "system", label: "cut", text: "The middle of this conversation was cut." });
+      out.push({ kind: "system", label: CUT, text: "The middle of this conversation was cut." });
       continue;
     }
     if (kind === "user" && harnessSaid(m![3] ?? ""))
       out.push({ kind: "system", label: HARNESS, text: m![3] ?? "" });
     else if (kind) out.push({ kind, label: label.trim(), text: m![3] ?? "" });
-    else if (prev && !prev.tool && prev.label !== "cut") prev.text += `\n${l}`;
+    else if (prev && !prev.tool && prev.label !== CUT) prev.text += `\n${l}`;
     else if (l.trim()) out.push({ kind: "text", label: "", text: l });
   }
   return out

@@ -55,7 +55,7 @@ use crate::{Fact, Principal, Session, Store};
 
 const LIMIT: usize = 50;
 const MAX_FACTS: usize = 500;
-const MAX_ADVICE: usize = 200;
+pub(crate) const MAX_ADVICE: usize = 200;
 const MAX_EPISODES: usize = 200;
 /// The sources holding the most records that an `episodes` page names, at most.
 const GROUPS: usize = 20;

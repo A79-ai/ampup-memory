@@ -27,6 +27,7 @@ use lance_index::scalar::{
 };
 
 use crate::search::{self, informative, terms};
+use crate::stage_timing::{SEARCH_ROWS_READ, Search as Stage};
 use crate::{Principal, Scope, Store, Vis};
 
 #[path = "passages_v2.rs"]
@@ -270,9 +271,30 @@ impl PassageFilter {
     }
 }
 
-/// The chunking a store starts with, as (bytes, overlap): `AMPUP_MEMORY_CHUNK_BYTES` and
-/// `AMPUP_MEMORY_CHUNK_OVERLAP`, else [`CHUNK_BYTES`] and [`OVERLAP_BYTES`].
+/// No chunking: each episode is one passage, its whole text, with one keyword document and one vector. Its index is
+/// one of its own (`-whole`), built beside a chunked one.
+pub const WHOLE: (usize, usize) = (0, 0);
+
+/// Whether `chunking` is [`WHOLE`].
+pub fn is_whole(chunking: (usize, usize)) -> bool {
+    chunking.0 == 0
+}
+
+/// The chunking a store starts with, as (bytes, overlap): [`WHOLE`] with `AMPUP_MEMORY_CHUNKING=off`, else
+/// `AMPUP_MEMORY_CHUNK_BYTES` and `AMPUP_MEMORY_CHUNK_OVERLAP`, else [`CHUNK_BYTES`] and [`OVERLAP_BYTES`].
+///
+/// Chunking is deprecated: an episode indexed whole is found by every word in it, and a thread's question and its
+/// answer are one row. Until a deployment's whole-episode index is built (a rebuild beside the chunked one, see
+/// `docs/guide/configuration.md`), the chunked index stays the default, and is what it reads.
 pub fn default_chunking() -> (usize, usize) {
+    if std::env::var("AMPUP_MEMORY_CHUNKING").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "whole" | "0" | "false"
+        )
+    }) {
+        return WHOLE;
+    }
     let var = |k: &str, d: usize| {
         std::env::var(k)
             .ok()
@@ -304,9 +326,13 @@ pub fn chunks_with(body: &str, chunking: (usize, usize)) -> Vec<String> {
         .collect()
 }
 
-/// The byte ranges of `body` that [`chunks_with`] cuts it into (`body` already trimmed).
+/// The byte ranges of `body` that [`chunks_with`] cuts it into (`body` already trimmed): all of it, as one, when
+/// the chunking is [`WHOLE`].
 fn spans_with(body: &str, (chunk_bytes, overlap_bytes): (usize, usize)) -> Vec<(usize, usize)> {
     let n = body.len();
+    if is_whole((chunk_bytes, overlap_bytes)) {
+        return if n == 0 { vec![] } else { vec![(0, n)] };
+    }
     let mut out = vec![];
     let mut start = 0;
     while start < n {
@@ -370,6 +396,8 @@ pub fn dir_name(store: &Store) -> String {
     let (bytes, overlap) = store.chunking();
     let chunk = if (bytes, overlap) == (CHUNK_BYTES, OVERLAP_BYTES) {
         String::new()
+    } else if is_whole((bytes, overlap)) {
+        "-whole".to_string()
     } else {
         format!("-c{bytes}-{overlap}")
     };
@@ -414,8 +442,8 @@ pub fn config(store: &Store) -> search::IndexConfig {
         layout: LAYOUT.into(),
         embedding: crate::search::embed::provider().describe(),
         dims: search::dims(),
-        chunk_bytes: Some(bytes),
-        chunk_overlap: Some(overlap),
+        chunk_bytes: (!is_whole((bytes, overlap))).then_some(bytes),
+        chunk_overlap: (!is_whole((bytes, overlap))).then_some(overlap),
         bm25: search::bm25_settings(),
         dir: dir_name(store),
     }
@@ -1022,9 +1050,111 @@ fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
         .collect()
 }
 
+/// A source with this few texts lacking a vector has them embedded, not looked for in its earlier versions.
+const FEW: usize = 8;
+/// How many earlier versions of each source an update looks through, newest first, and how many of them at a time.
+const EARLIER: usize = 16;
+const EARLIER_AT_ONCE: usize = 4;
+/// The most episodes looked through at a time, over all sources: those lacking most texts first.
+const EARLIER_EPISODES: usize = 2_000;
+
+/// The newest [`EARLIER`] episodes of each source of the files `fresh` that the index holds already (`held`), newest
+/// first.
+fn earlier_versions(
+    files: &HashMap<String, Arc<Vec<RecordBatch>>>,
+    held: &HashSet<String>,
+    fresh: &[(&String, &Arc<Vec<RecordBatch>>)],
+) -> HashMap<String, Vec<String>> {
+    let mut of: HashMap<String, Vec<(i64, String)>> = fresh
+        .iter()
+        .flat_map(|(_, bs)| bs.iter())
+        .flat_map(|b| crate::strings(b, "source"))
+        .map(|s| (s, vec![]))
+        .collect();
+    for b in files
+        .iter()
+        .filter(|(k, _)| held.contains(*k))
+        .flat_map(|(_, bs)| bs.iter())
+    {
+        let (id, source) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
+        let at = crate::timestamps(b, "occurred_at");
+        for (i, id) in id.into_iter().enumerate() {
+            if let Some(v) = of.get_mut(&source[i]) {
+                v.push((at[i].unwrap_or_default(), id));
+            }
+        }
+    }
+    of.into_iter()
+        .map(|(source, mut v)| {
+            v.sort_unstable_by(|a, b| b.cmp(a));
+            v.dedup();
+            v.truncate(EARLIER);
+            (source, v.into_iter().map(|(_, id)| id).collect())
+        })
+        .collect()
+}
+
+/// The vectors `index` holds of the texts of `out` that `known` lacks, from the `earlier` versions of their sources. A
+/// document written again as it grows (an agent's conversation, a page) is mostly the text it was: on one production
+/// deployment 98% and more of a document of 1,280 passages, embedded whole again at each of its hundreds of versions.
+/// A source's older versions are read only while the newer ones gave a quarter or more of what it lacked. A read that
+/// fails leaves its texts out (they are embedded).
+async fn earlier_vectors(
+    index: &Dataset,
+    earlier: &HashMap<String, Vec<String>>,
+    out: &[(String, String, Passage)],
+    known: &HashMap<String, Vec<f32>>,
+) -> HashMap<String, Vec<f32>> {
+    let mut found: HashMap<String, Vec<f32>> = HashMap::new();
+    let mut lacking: HashMap<&str, HashSet<&String>> = HashMap::new();
+    for (_, _, p) in out {
+        if !known.contains_key(&p.text) {
+            lacking.entry(&p.source).or_default().insert(&p.text);
+        }
+    }
+    for from in (0..EARLIER).step_by(EARLIER_AT_ONCE) {
+        lacking.retain(|s, t| t.len() > FEW && earlier.get(*s).is_some_and(|v| v.len() > from));
+        let mut most: Vec<(&str, usize)> = lacking.iter().map(|(s, t)| (*s, t.len())).collect();
+        most.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        most.truncate(EARLIER_EPISODES / EARLIER_AT_ONCE);
+        let read: HashSet<&str> = most.iter().map(|(s, _)| *s).collect();
+        lacking.retain(|s, _| read.contains(s));
+        if lacking.is_empty() {
+            break;
+        }
+        let ids: Vec<String> = most
+            .iter()
+            .flat_map(|(s, _)| earlier[*s].iter().skip(from).take(EARLIER_AT_ONCE))
+            .map(|id| lit(id))
+            .collect();
+        let filters: Vec<String> = ids
+            .chunks(500)
+            .map(|c| format!("`episode_id` IN ({})", c.join(", ")))
+            .collect();
+        let texts: HashSet<&String> = lacking.values().flatten().copied().collect();
+        let more = match search::Reuse::matching(index.clone(), &filters, &texts).await {
+            Ok(r) => r.vectors(texts).await,
+            Err(e) => {
+                eprintln!(
+                    "memstore: {}: earlier versions not read ({e:#}); embedding their texts",
+                    index.uri()
+                );
+                break;
+            }
+        };
+        lacking.retain(|_, t| {
+            let before = t.len();
+            t.retain(|t| !more.contains_key(*t));
+            (before - t.len()) * 4 >= before
+        });
+        found.extend(more);
+    }
+    found
+}
+
 /// Bring a scope's passage index up to date: drop rows of episodes files no longer current,
 /// chunk the episodes of files it doesn't hold and embed the chunks it has no vector for (a
-/// rewritten file keeps its chunks' vectors), a part of the episodes at a time as the facts
+/// rewritten file keeps its chunks' vectors, and a document's new version those of the text it kept), a part of the episodes at a time as the facts
 /// index is written (see `search::Progress`), rebuild the indexes, then mark those files (the
 /// commit point of an update). Returns (passages written, files, chunks embedded).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
@@ -1180,6 +1310,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         .iter()
         .map(|(k, _)| (*k, progress.written(k)))
         .collect();
+    let mut earlier = None;
     // An episode makes a few passages: a chunk is a quarter as many episodes as facts.
     for chunk in search::chunks(
         fresh.iter().map(|(k, b)| (*k, b.as_slice())),
@@ -1236,7 +1367,11 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
                 out.push((file.clone(), r.commit.clone(), passage(r, i as i32, text)));
             }
         }
-        let known = reuse.vectors(out.iter().map(|r| &r.2.text)).await;
+        let mut known = reuse.vectors(out.iter().map(|r| &r.2.text)).await;
+        if let Some(index) = before.first() {
+            let earlier = earlier.get_or_insert_with(|| earlier_versions(&files, &held, &fresh));
+            known.extend(earlier_vectors(index, earlier, &out, &known).await);
+        }
         let missing: Vec<String> = out
             .iter()
             .map(|r| &r.2.text)
@@ -1247,11 +1382,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             .collect();
         let mut embedded: HashMap<String, Vec<f32>> = HashMap::new();
         for part in missing.chunks(4096) {
-            embedded.extend(
-                part.iter()
-                    .cloned()
-                    .zip(search::embed_cache::embed_cached(part.to_vec()).await?),
-            );
+            embedded.extend(search::hot::for_index(store, scope, part.to_vec()).await?);
         }
         let mut batches = vec![];
         for part in out.chunks(4096) {
@@ -1271,7 +1402,8 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         n_missing += missing.len();
         n_episodes += chunk.iter().map(|(_, b)| b.num_rows()).sum::<usize>();
         eprintln!(
-            "memstore: passage index of {}: wrote {} of {total} episodes ({n_out} passages)",
+            "memstore: passage index of {}: wrote {} of {total} episodes ({n_out} passages, {n_missing} without a \
+             vector in it)",
             scope.namespace(),
             resumed + n_episodes
         );
@@ -1503,6 +1635,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             if RECHECKING.lock().unwrap().insert(p_uri.clone()) {
                 let (store, scope, o) = (store.clone(), scope.clone(), o.clone());
                 tokio::spawn(async move {
+                    let _t = Stage::IndexReopenBackground.start();
                     if let Err(e) = recheck(&store, &scope, Some(o), true).await {
                         eprintln!(
                             "memstore: checking the passage index of {scope} failed (searching the one open): {e:#}"
@@ -1517,6 +1650,11 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             return Ok(o.clone());
         }
     }
+    // Opened here before (and dropped since by an update): a reopen, as one past its staleness is.
+    let _t = match OPENED.lock().unwrap().contains(&p_uri) {
+        true => Stage::IndexReopen.start(),
+        false => Stage::IndexOpen.start(),
+    };
     recheck(store, scope, cached, false).await
 }
 
@@ -1744,7 +1882,9 @@ pub async fn keep_current(
         None if !OPENED.lock().unwrap().contains(&p_uri) => return Ok(()),
         _ => {}
     }
+    let reopening = Stage::IndexReopenBackground.start();
     let fresh = recheck(store, scope, cached.clone(), true).await?;
+    drop(reopening);
     if cached.is_some_and(|o| o.loaded == fresh.loaded) {
         return Ok(());
     }
@@ -1790,7 +1930,7 @@ pub(super) async fn warm_with(
     // a search wouldn't embed that tail, and reading it means every body the tail cache lacks, which on a staging
     // org with 25,000 unindexed passages took a warm-up 117 s and, beside searches doing the same, its server's
     // memory past its limit.
-    let files = match q {
+    let files = match q.filter(|_| mode.wants_tail(scope)) {
         Some(_) => store.episode_files(scope).await?,
         None => HashMap::new(),
     };
@@ -1809,7 +1949,7 @@ pub(super) async fn warm_with(
             .map(|p| p.text)
             .collect();
         if !texts.is_empty() && texts.len() <= 4 * search::TAIL_EMBED_MAX {
-            mode.tail(scope, &texts).await?;
+            mode.tail(store, scope, &texts).await?;
         }
     }
     crate::priority::pause_for_reads().await;
@@ -1894,6 +2034,7 @@ async fn index_for(
     if let Some(o) = OPEN.lock().unwrap().get(&key).cloned() {
         return Ok(o);
     }
+    let _t = Stage::IndexOpen.start();
     // The parts are opened at once: none needs another, and each is a storage round trip or more.
     let ((files_version, held), passages, occurrences) = tokio::try_join!(
         async {
@@ -2167,7 +2308,9 @@ async fn search_once(
     let shown = |file: &str, p: &Passage, text: &str| {
         placed(file, p) && !vis.holds_forgotten(&p.source, text)
     };
+    let reading_tail = Stage::Tail.start();
     let tail = tail(store, scope, &files, &index.held, &wanted).await?;
+    drop(reading_tail);
     mark!("tail");
     let tail_len = tail.len();
     let mut sql = filter.to_sql();
@@ -2326,7 +2469,7 @@ async fn search_once(
             n if n > search::TAIL_EMBED_MAX => None,
             _ => {
                 let texts: Vec<String> = tail.iter().map(|p| p.text.clone()).collect();
-                search::embed_tail_for_search(&texts).await
+                search::embed_tail_for_search(store, scope, &texts).await
             }
         }
     };
@@ -2374,6 +2517,7 @@ async fn search_once(
             return anyhow::Ok(None);
         };
         let q_t = std::time::Instant::now();
+        let timer = list_stage(q.is_some()).start();
         let ids = match q {
             Some(q) => match flat(ds, q, fetch).await? {
                 Some(ids) => ids,
@@ -2396,6 +2540,7 @@ async fn search_once(
                 search::rows::ids(scan).await?
             }
         };
+        drop(timer);
         let ms = q_t.elapsed().as_millis();
         let wanted: Vec<u64> = ids.iter().map(|(id, _)| *id).collect();
         let rows_t = std::time::Instant::now();
@@ -2405,7 +2550,10 @@ async fn search_once(
     let embedded_at = std::sync::Mutex::new(None);
     let first_vector = async {
         // None without an embedder (the local model not fetched, and offline): the keyword list alone.
+        let embedding = Stage::Embed.start();
+        search::hot::searched(scope);
         let q_vec = search::embed_query(text).await.map(Float32Array::from);
+        drop(embedding);
         *embedded_at.lock().unwrap() = Some(t0.elapsed().as_secs_f64() * 1000.0);
         let first = match q_vec.as_ref() {
             Some(q) => first_list(Some(q)).await?,
@@ -2471,6 +2619,7 @@ async fn search_once(
                         return anyhow::Ok((by_vector, ids, ms, Some(rows_ms)));
                     }
                     let q_t = std::time::Instant::now();
+                    let _t = list_stage(by_vector).start();
                     // Without a vector index, the embeddings held in memory are searched.
                     let flat = match q_vec.filter(|_| by_vector) {
                         Some(q) => flat(ds, q, fetch).await?,
@@ -2639,6 +2788,14 @@ async fn search_once(
     Ok(out)
 }
 
+/// The stage a ranked list is timed as.
+fn list_stage(by_vector: bool) -> Stage {
+    match by_vector {
+        true => Stage::Vector,
+        false => Stage::Keyword,
+    }
+}
+
 /// What a row of the part searched by keyword and vector stands for: a passage of the first layout (its data
 /// file and the passage), or a text of the deduplicated one with every place it occurs, newest first.
 enum Cand {
@@ -2726,6 +2883,28 @@ impl std::fmt::Display for Taken {
 /// its text's own: a text none of whose places it keeps is [`Cand::Hidden`], its text not read. Either way only
 /// [`Cand::pick`] shows a row.
 async fn candidates(
+    index: &OpenIndex,
+    ds: &Dataset,
+    ids: &[u64],
+    keep: &impl Fn(&str, &Passage) -> bool,
+    reads: Reads,
+) -> Result<(HashMap<u64, Cand>, Taken)> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let _t = Stage::RowReads.start();
+    let (rows, taken) = candidates_read(index, ds, ids, keep, reads).await?;
+    for (part, n) in [
+        ("keys", taken.keys),
+        ("texts", taken.texts),
+        ("occurrences", taken.occurrences),
+    ] {
+        SEARCH_ROWS_READ.with_label_values(&[part]).inc_by(n as u64);
+    }
+    Ok((rows, taken))
+}
+
+async fn candidates_read(
     index: &OpenIndex,
     ds: &Dataset,
     ids: &[u64],
@@ -3300,7 +3479,13 @@ pub async fn read(
         };
         let body = String::from_utf8_lossy(body);
         let body = body.trim();
-        let sp = spans_with(body, store.chunking());
+        // An episode indexed whole is still read a part at a time: its parts are the default chunks', which a read
+        // names as a chunk did (`#3`), so a long one can be read on from where the first part ended.
+        let paging = match is_whole(store.chunking()) {
+            true => (CHUNK_BYTES, OVERLAP_BYTES),
+            false => store.chunking(),
+        };
+        let sp = spans_with(body, paging);
         let n = sp.len().max(1);
         let (text, shown) = if body.len() <= READ_BYTES || sp.is_empty() {
             (body.to_string(), (0, n - 1))

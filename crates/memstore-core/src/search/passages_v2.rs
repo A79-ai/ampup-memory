@@ -822,11 +822,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             .collect();
         let mut embedded: HashMap<String, Vec<f32>> = HashMap::new();
         for part in missing.chunks(4096) {
-            embedded.extend(
-                part.iter()
-                    .cloned()
-                    .zip(search::embed_cache::embed_cached(part.to_vec()).await?),
-            );
+            embedded.extend(search::hot::for_index(store, scope, part.to_vec()).await?);
         }
         let new_rows: Vec<(String, String, Vec<f32>)> = new
             .iter()
