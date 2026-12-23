@@ -166,6 +166,7 @@ OPENROUTER_API_KEY=... ampup-memory service install   # ampup-memory service sta
 | `AMPUP_MEMORY_INSTALL_DIR` | `~/.local/bin` | Where the plugin looks for `ampup-memory-client` and installs it, and for `ampup-memory`, the local server. |
 | `AMPUP_MEMORY_AUTOSTART` | on | `0`: a session's start never starts the local server. |
 | `AMPUP_MEMORY_CLIENT_UPDATE` | on | Once a day a session's start checks, in the background, whether a newer `ampup-memory-client` was released and installs it. `off` keeps the one installed; a set `AMPUP_MEMORY_VERSION` pins it. |
+| `AMPUP_MEMORY_PLUGIN_UPDATE` | on | When a newer version of this plugin is out, a session's start says so once, and 3 days later the client updates it in the background; it is on from the next session. `off` (under `env` in Claude Code's `settings.json`) keeps the one installed. Also off with `AMPUP_MEMORY_CLIENT_UPDATE=off`, a set `AMPUP_MEMORY_VERSION`, Claude Code's `DISABLE_AUTOUPDATER`, or for a marketplace you set auto-update for either way in `/plugin`. |
 
 ## Moving from memstore
 

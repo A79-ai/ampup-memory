@@ -63,6 +63,9 @@ The plugin's launcher (`clients/plugins/ampup-memory/bin/ampup-memory-client`) d
 none is installed, and checks once a day for a newer one. With a client built from source, set
 `AMPUP_MEMORY_CLIENT_UPDATE=off` to keep it.
 
+The client keeps the Claude Code plugin current too: when a newer one is out, a session's start says so in one line,
+once, and 3 days later the client updates it in the background. `AMPUP_MEMORY_PLUGIN_UPDATE=off` turns that off.
+
 ### What the hooks do
 
 - **A session per task.** SessionStart opens an AmpUp Memory session and puts its id in context.
@@ -176,7 +179,8 @@ The prompt hook records a rating command before it expands, so none of them cost
 | `AMPUP_MEMORY_QUICK_RATE` | on | `quiet`: `+` and `-` still rate the session, but Stop never says so. `off`: neither; a bare `+` or `-` goes to Claude. |
 | `AMPUP_MEMORY_INSTALL_DIR` | `~/.local/bin` | Where the plugin looks for `ampup-memory-client`, and a session's start for `ampup-memory`. |
 | `AMPUP_MEMORY_AUTOSTART` | on | `0`: a session's start never starts the local server. |
-| `AMPUP_MEMORY_CLIENT_UPDATE` | on | `off` keeps the installed client. |
+| `AMPUP_MEMORY_CLIENT_UPDATE` | on | `off` keeps the installed client, and plugin. |
+| `AMPUP_MEMORY_PLUGIN_UPDATE` | on | `off` keeps the installed Claude Code plugin. |
 
 An organization can set the plugin, `AMPUP_MEMORY_URL` and `AMPUP_MEMORY_ORG` for everyone in Claude Code's managed
 settings (`enabledPlugins`, `env`).

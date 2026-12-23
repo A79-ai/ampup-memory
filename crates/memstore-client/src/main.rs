@@ -553,6 +553,7 @@ async fn run() -> Result<()> {
         }
         Cmd::Update => {
             update::now(VERSION).await;
+            memstore_client::plugin_update::check().await;
             Ok(())
         }
     }

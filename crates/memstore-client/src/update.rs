@@ -14,6 +14,8 @@
 //! the binary into place whole. A build that isn't a release (`cargo build`), a pinned `AMPUP_MEMORY_VERSION`,
 //! `AMPUP_MEMORY_CLIENT_UPDATE=off`, or personal mode ([`crate::local::personal`]: nothing on the machine calls out
 //! unasked) is left as it is.
+//!
+//! The same hourly check keeps the Claude Code plugin current ([`crate::plugin_update`]).
 
 #[cfg(not(windows))]
 use std::ffi::OsStr;
@@ -70,7 +72,7 @@ fn signed_ok(tag: &str, archive: &[u8], sig: Option<&[u8]>) -> bool {
 }
 
 /// `v1.2.3` (or `1.2.3`) as numbers; None for anything else, a pre-release (`v1.2.3-rc.1`) too.
-fn version(v: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn version(v: &str) -> Option<(u64, u64, u64)> {
     let mut parts = v.strip_prefix('v').unwrap_or(v).split('.');
     let n = |p: Option<&str>| p?.parse::<u64>().ok();
     let got = (n(parts.next())?, n(parts.next())?, n(parts.next())?);
@@ -92,7 +94,7 @@ fn newest_client(releases: &serde_json::Value) -> Option<(String, (u64, u64, u64
 
 /// A release (`v0.1.7`, or a server release's `v0.2.41`, whose client updates as the client release it was built
 /// beside): not a build that isn't one (`v0.1.7-3-g1a2b3c4`, `0.1.0`).
-fn enabled(current: &str) -> bool {
+pub(crate) fn enabled(current: &str) -> bool {
     current.starts_with('v')
         && !current.contains('-')
         && crate::settings::VERSION.given().is_none()
@@ -101,13 +103,18 @@ fn enabled(current: &str) -> bool {
         && !crate::local::personal()
 }
 
-fn stamp() -> PathBuf {
+/// Where the client keeps what its updates need between runs.
+pub(crate) fn cache_dir() -> PathBuf {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".cache")
         });
-    cache.join("memstore").join("update-checked")
+    cache.join("memstore")
+}
+
+fn stamp() -> PathBuf {
+    cache_dir().join("update-checked")
 }
 
 /// The newest client release: its tag (`client-v0.1.7`) and version, from GitHub's list of the repository's releases
