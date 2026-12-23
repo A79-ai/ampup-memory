@@ -1672,14 +1672,7 @@ fn main() -> Result<()> {
         std::thread::Builder::new()
             .name("main".into())
             .stack_size(64 << 20)
-            .spawn_scoped(s, || {
-                rt.block_on(Box::pin(async {
-                    let done = run(cli.command, cli.direct).await;
-                    // The answers servers share, purged for what the command removed (done or not), before exiting.
-                    memstore::shared_answers::settled(std::time::Duration::from_secs(60)).await;
-                    done
-                }))
-            })
+            .spawn_scoped(s, || rt.block_on(Box::pin(run(cli.command, cli.direct))))
             .map(|t| t.join())
     });
     let done = match done {
@@ -3489,7 +3482,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             ..
         } => {
             let store = local_store(dir).await?;
-            memstore::shared_answers::install_object_for(&store);
             if let Some(file) = facts_file {
                 return retract_fact_file(&store, scope, file).await;
             }
@@ -3500,7 +3492,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
-            memstore::shared_answers::install_object_for(&store);
             return compact_ledger(&store, *dry_run).await;
         }
         Cmd::MergeSubjects {
@@ -3511,7 +3502,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
-            memstore::shared_answers::install_object_for(&store);
             return merge_subjects(
                 &store,
                 scope,
@@ -3527,11 +3517,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
     }
     let catalog = platform::catalog_from_env().await?;
     let store = Store::new(catalog.clone());
-    // What a command removes purges the answers servers share (`AMPUP_MEMORY_SHARED_ANSWERS=object`), as a
-    // server's removals do. A server installs its own.
-    if !matches!(cmd, Cmd::Serve { .. }) {
-        memstore::shared_answers::install_object_for(&store);
-    }
     match cmd {
         Cmd::DreamSchedule {
             scope,

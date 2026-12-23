@@ -3,7 +3,7 @@ Marketplace listing or provider approval is needed).
 
 Needs: a Snowflake account on AWS, a role that can create databases, application packages and
 applications (ACCOUNTADMIN is simplest), Docker, and the memstore image (a registry reference you
-can pull, or a `docker save` tarball).
+can pull, such as ghcr.io/a79-ai/ampup-memory:<release tag>, or a `docker save` tarball).
 
     uv run --with snowflake-connector-python python3 tools/deploy/native/install.py \\
         --connection <name in ~/.snowflake/connections.toml> --image <ref or image.tar> [--app MEMORY_APP]

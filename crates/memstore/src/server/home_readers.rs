@@ -1091,7 +1091,7 @@ async fn beside_home(
         governance::waiting_kept(store, scope, &member).await?;
         crate::priority::pause_for_reads().await;
         governance::proposals_kept(store, scope, &member).await?;
-        // Home's dream part may have come from another server's shared answer, so the list itself is made here.
+        // The dream's decisions as their page lists them.
         let admin = signed_in_as(state, who.user(), via);
         crate::priority::pause_for_reads().await;
         dreams = dream_review::prime(store, scope, &admin, via, org).await?;

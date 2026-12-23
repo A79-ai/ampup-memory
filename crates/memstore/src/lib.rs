@@ -130,7 +130,6 @@ pub mod session_prs;
 pub mod session_topics;
 pub mod session_usage;
 pub mod sessions;
-pub mod shared_answers;
 pub mod skill_dream;
 pub mod skill_review;
 pub mod sources;

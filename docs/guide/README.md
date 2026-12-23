@@ -6,7 +6,6 @@
 | [concepts.md](concepts.md) | Scopes, episodes, facts, commits and branches, sessions, advice, what runs in the background. |
 | [advice.md](advice.md) | The learning loop in full: sessions, runs, rewards, judging, notes, the evidence gate, compiled procedures. |
 | [coding-agents.md](coding-agents.md) | The Claude Code plugin and hooks; Codex, Gemini CLI, Cursor, Copilot. |
-| [Dify](../../clients/plugins/integrations/dify/README.md), [Zapier](../../clients/plugins/integrations/zapier/README.md) | Workflows that remember, search and get advice: a Dify tool plugin and a Zapier app. |
 | [mcp.md](mcp.md) | The MCP tools, what each answers, what the server keeps from users' words, and MCP gateways (IBM ContextForge, Composio). |
 | [Voice agents](../../clients/sdk/python/README.md#voice-agents) | Pipecat, LiveKit Agents and Vapi: each call a memory session. |
 | [http-api.md](http-api.md) | Every HTTP route, with bodies and answers. |
