@@ -242,7 +242,8 @@ async fn google_token() -> Result<String> {
         return Ok(t.clone());
     }
     let t = tokio::task::spawn_blocking(crate::platform::google_token)
-        .await?
+        .await
+        .map_err(crate::crash::stopped)?
         .context("a Google access token for Vertex AI")?;
     *HELD.lock().unwrap() = Some((t.clone(), std::time::Instant::now()));
     Ok(t)

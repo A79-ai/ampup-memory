@@ -1651,7 +1651,8 @@ pub(crate) async fn commit_named(
         flush_transcripts(&mut Catalogs::new(), &mut failed, &only).await;
         failed
     })
-    .await?;
+    .await
+    .map_err(crate::crash::stopped)?;
     match (held(), failed) {
         (0, _) => Ok(()),
         (n, e) => Err(e
@@ -4101,7 +4102,8 @@ pub(crate) async fn landed<T: Send + 'static>(
         let _turn = turn;
         crate::limits::watching(commit).await
     }))
-    .await?;
+    .await
+    .map_err(crate::crash::stopped)?;
     crate::request_wrote_to(scope);
     // A limit the commit ran into (an org's episode cap) answers the request as its refusal, not a failure.
     if let Some(l) = limit {

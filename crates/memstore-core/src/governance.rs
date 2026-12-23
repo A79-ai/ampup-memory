@@ -4953,7 +4953,8 @@ impl Store {
             }
             Some(forgotten)
         })
-        .await?;
+        .await
+        .map_err(crate::crash::stopped)?;
         // Each forgotten episode's rows say what one of its rows on main says.
         Ok(verdict.is_some_and(|forgotten| {
             forgotten.iter().all(|(says, earlier)| {

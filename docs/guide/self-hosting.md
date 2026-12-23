@@ -336,7 +336,7 @@ ledger last. A backup holds what was deleted after it: apply forgets and deletes
 - **Slow requests.** A request taking `AMPUP_MEMORY_SLOW_REQUEST_MS` (1000) or longer is logged with its route and time.
   Every advice call and every MCP request is logged once with the caller's app and outcome.
 - **Errors to Sentry.** Set `SENTRY_DSN` (and `SENTRY_ENVIRONMENT` other than `local`) to report 500s and panics.
-  No DSN is compiled in.
+  No DSN is compiled in. Crash reports, there and in the log, carry the location, not the message.
 - `ampup-memory support-bundle --engine <url> [--admin-key-file F] [--logs-file F]` writes a redacted diagnostics
   bundle to a directory and sends nothing.
 
