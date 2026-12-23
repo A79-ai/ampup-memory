@@ -81,7 +81,6 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /facts/list` | `{entity?, entity_type?, predicate?, source?, tags?, status?, text?, limit?, cursor?}` | Facts the caller may read, newest first |
 | `POST /advice/list` | `{space?, category?, situation?, text?, …}` | Situations whose advice the caller may read, with evidence tallies |
 | `POST /lessons` | `{space?, person?, key?, since?, limit?, days?, as_usage?}` | What it learned: each lesson with the runs it came from and the sessions it was served in, and how each went |
-| `POST /brief` | `{subject, refresh?}` | Where a subject stands (needs `extract.aggregates`) |
 | `POST /pin` | `{ttl_secs?}`, `{renew}`, `{release}` | A leased pin; read through it with `x-memstore-at: pin_…` or `?at=` |
 | `GET /me` | | The caller, their groups, selected scope and its `org`, memberships, the org's memory profile, and `capabilities`: for each org they belong to, `{admin, activity, review, lessons, advice_everyone, about, context, live_feed}`, what the `/admin` reads of its admins, owner review, `/lessons`, `advice_usage` with `"person": "*"`, `/about`, the context and the live feed (`/browse {"op": "live"}`) would answer them (from the directory, so an org whose cell is down still says) |
 | `GET /doctor` | | What the memory runs for this caller: extraction, compiling, advice and its evidence bar |

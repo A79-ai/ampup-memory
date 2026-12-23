@@ -1,8 +1,7 @@
 //! A Slack thread. The body is its messages, as JSON (`messages` with `ts`, `user` or `author`, `text`, and
 //! optionally `permalink`, and Slack's `bot_id`, `bot_profile`, `app_id` or `subtype` where a bot or an app posted
 //! it) or as `author: text` lines. Facts cite a message. Follow-ups to a call land here
-//! (the deck was sent, the demo is booked): they are stated as actions taken, and aggregation decides what
-//! they complete.
+//! (the deck was sent, the demo is booked): they are stated as actions taken.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;

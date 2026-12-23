@@ -1,6 +1,6 @@
 //! One switch for every model the engine asks, so a laptop runs on one local model (or one key) without
 //! naming it for each role. `AMPUP_MEMORY_LLM` picks the backend for every role (extracting, compiling, learning
-//! advice, judging, routing, dreaming, summarising) whose own variable (`AMPUP_MEMORY_EXTRACT`,
+//! advice, judging, routing, dreaming, sharing) whose own variable (`AMPUP_MEMORY_EXTRACT`,
 //! `AMPUP_MEMORY_ADVICE`, ...) names none; a role's own variables always win.
 //!
 //! - `AMPUP_MEMORY_LLM`: `ollama` (a local Ollama, through its own chat API), `gemini` (a Gemini API key,

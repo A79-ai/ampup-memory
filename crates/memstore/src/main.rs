@@ -597,9 +597,8 @@ doesn't ask)."
     },
     /// Take back facts, for every reader: one by id, or every commit an extractor made so far (an actor prefix
     /// from the ledger, such as extract:<model>@g1/schema:<name>@v2, or a dreamer's, dream:<model>@s2). A withdrawn
-    /// extractor's episodes are read again by the next extraction, summaries citing its facts are redone by the next
-    /// aggregation, and a withdrawn dreamer's endings, links and aliases are gone. Many facts by id: --facts-file,
-    /// one id a line
+    /// extractor's episodes are read again by the next extraction, and a withdrawn dreamer's endings, links and
+    /// aliases are gone. Many facts by id: --facts-file, one id a line
     RetractFacts {
         scope: String,
         #[arg(
@@ -635,24 +634,6 @@ doesn't ask)."
         /// A file of `from<TAB>into` lines, merged in order
         #[arg(long)]
         plan: Option<PathBuf>,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
-        local: Option<PathBuf>,
-    },
-    /// Summarise what the schema's extracted facts add up to, per subject (item statuses, element scores,
-    /// flags), as its `extract.aggregates` says
-    Aggregate {
-        #[arg(default_value = "org")]
-        scope: String,
-        /// Every subject now, not only those with a full batch or a long wait
-        #[arg(long)]
-        now: bool,
-        /// Only this subject (deal:hs-1234567890)
-        #[arg(long)]
-        subject: Option<String>,
-        /// Print what the run would write, one JSON line per subject, and commit nothing
-        #[arg(long)]
-        dry_run: bool,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -1752,7 +1733,7 @@ fn front_command(cli: Cli) -> std::result::Result<Cli, Result<()>> {
     })
 }
 
-/// What to say when no model is configured for extraction (and, through it, aggregation and compiling).
+/// What to say when no model is configured for extraction (and, through it, compiling).
 const NO_MODEL: &str = "set OPENROUTER_API_KEY for the default, OpenRouter with Claude Haiku 5.5 (or the model \
 AMPUP_MEMORY_EXTRACT_MODEL names), AMPUP_MEMORY_LLM=ollama for a local Ollama, or AMPUP_MEMORY_EXTRACT (openrouter, \
 openrouter-batch, openai, ollama, anthropic, bedrock, vertex or cortex)";
@@ -2402,56 +2383,6 @@ async fn merge_subjects(
     Ok(())
 }
 
-/// `memstore aggregate`: summarise due subjects (all with `now`), or with `dry_run` what a run would write.
-async fn aggregate(
-    store: &Store,
-    scope: &str,
-    now: bool,
-    subject: Option<&str>,
-    dry_run: bool,
-) -> Result<()> {
-    let scope = Scope::parse(scope)?;
-    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
-    let ex = match std::env::var("AMPUP_MEMORY_AGGREGATE_MODEL")
-        .ok()
-        .filter(|m| !m.is_empty())
-    {
-        Some(m) => ex.with_model(&m),
-        None => ex,
-    };
-    store.ensure_scope(&scope).await?;
-    let when = match now {
-        true => memstore::aggregate::When::All,
-        false => memstore::aggregate::When::Due,
-    };
-    if dry_run {
-        let mut report = vec![];
-        let r =
-            memstore::aggregate::run(store, &scope, &ex, when, subject, Some(&mut report)).await?;
-        for line in report {
-            println!("{line}");
-        }
-        eprintln!(
-            "{}: dry run, nothing committed: {} subjects, {} rows",
-            ex.model(),
-            r.subjects,
-            r.rows
-        );
-        return Ok(());
-    }
-    let r = memstore::aggregate::run(store, &scope, &ex, when, subject, None).await?;
-    println!(
-        "{}: {} subjects summarised, {} rows, {} waiting for a fuller batch, {} failed; {}",
-        ex.model(),
-        r.subjects,
-        r.rows,
-        r.waiting,
-        r.failed,
-        ex.calls()
-    );
-    Ok(())
-}
-
 /// `memstore extract`: one run, or with `dry_run` what a run would do.
 async fn extract(
     store: &Store,
@@ -2718,7 +2649,6 @@ fn builds(cmd: &Cmd) -> bool {
             | Cmd::Extract { .. }
             | Cmd::Dream { .. }
             | Cmd::Advice { .. }
-            | Cmd::Aggregate { .. }
             | Cmd::Load { .. }
             | Cmd::Serve { local: Some(_), .. }
     )
@@ -3028,16 +2958,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let store = local_store(dir).await?;
             return maintain(&store, scope, *keep).await;
-        }
-        Cmd::Aggregate {
-            scope,
-            now,
-            subject,
-            dry_run,
-            local: Some(dir),
-        } => {
-            let store = local_store(dir).await?;
-            return aggregate(&store, scope, *now, subject.as_deref(), *dry_run).await;
         }
         Cmd::Skills {
             action,
@@ -3852,13 +3772,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             calls,
             ..
         } => dream(&store, &scope, dry_run, calls).await?,
-        Cmd::Aggregate {
-            scope,
-            now,
-            subject,
-            dry_run,
-            ..
-        } => aggregate(&store, &scope, now, subject.as_deref(), dry_run).await?,
         Cmd::BackfillQuotes { scope, redo } => {
             println!(
                 "{}",

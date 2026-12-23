@@ -257,7 +257,6 @@ pub struct Config {
     /// Snapshots kept of each table by the sweep (`AMPUP_MEMORY_MAINTAIN_KEEP`).
     pub keep: usize,
     pub ledger: compaction::Config,
-    pub aggregates: compaction::Config,
     /// Every other table's (`AMPUP_MEMORY_COMPACT*`).
     pub tables: compaction::Config,
     /// How long what a scheduled purge deletes must have been hidden first (`AMPUP_MEMORY_PURGE_GRACE`).
@@ -286,7 +285,6 @@ impl Config {
                 .unwrap_or(10usize)
                 .max(1),
             ledger: compaction::Config::from_env()?,
-            aggregates: compaction::Config::aggregates_from_env()?,
             tables: compaction::Config::tables_from_env()?,
             purge_grace: span("AMPUP_MEMORY_PURGE_GRACE")?
                 .unwrap_or(Duration::from_secs(7 * 86_400)),
@@ -550,7 +548,6 @@ async fn turn(
         let t = compaction::Target { scope, table };
         let config = match (scope, table) {
             (None, crate::offboard::LEDGER_TABLE) => &c.ledger,
-            (Some(_), crate::AGGREGATES) => &c.aggregates,
             _ => &c.tables,
         };
         let v = match compaction::run(store, t, config, as_of, erasure.as_mut()).await {
