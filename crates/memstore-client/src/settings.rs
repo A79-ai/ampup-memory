@@ -258,6 +258,14 @@ static REMOVED: &[(&str, Gone)] = &[
         "AMPUP_MEMORY_SHARED_ANSWERS_CLASSES",
         Gone::Now("each server keeps its own answers"),
     ),
+    (
+        "AMPUP_MEMORY_ADVICE_RECUR_SESSIONS",
+        Gone::Now("nothing counts a note's lessons said again"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_RECUR_MIN",
+        Gone::Now("nothing counts a note's lessons said again"),
+    ),
 ];
 
 /// What the process's environment holds of [`REMOVED`].

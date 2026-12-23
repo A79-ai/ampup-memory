@@ -65,7 +65,6 @@ SETTINGS_LEFT = {
     "crates/memstore/src/advice_generic.rs": "ADVICE_GENERIC_GATE",
     "crates/memstore/src/advice_loop.rs": "ADVICE_JUDGE ADVICE_JUDGE_AFTER_SECS ADVICE_JUDGE_MAX ADVICE_LEARN",
     "crates/memstore/src/advice_merge.rs": "ADVICE_MERGE",
-    "crates/memstore/src/advice_recur.rs": "ADVICE_RECUR_MIN ADVICE_RECUR_SESSIONS",
     "crates/memstore/src/advice_requests.rs": "ADVICE_REQUESTS_SECS",
     "crates/memstore/src/advice_route.rs":
         "ADVICE_ARRIVAL_MIN ADVICE_DECIDE_KINDS ADVICE_DECIDE_WAIT_SECS ADVICE_FIT_MIN ADVICE_FIT_ORDERS "

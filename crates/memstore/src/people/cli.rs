@@ -293,9 +293,6 @@ pub enum OrgCmd {
         /// Serve a situation's learned note with its linked procedures (default false: the note alone)
         #[arg(long)]
         advice_procedures: Option<bool>,
-        /// Learn runnable scripts from right runs and serve them to tasks on the same API (default false)
-        #[arg(long)]
-        advice_scripts: Option<bool>,
         /// The people a learned note must have helped before it is reported ratified, which is reported only:
         /// every note is served (default: the server's AMPUP_MEMORY_ADVICE_EVIDENCE, else 3)
         #[arg(long)]
@@ -1345,7 +1342,6 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             compile_kinds,
             advice,
             advice_procedures,
-            advice_scripts,
             advice_evidence,
             advice_learn_people,
             advice_personal_runs,
@@ -1413,7 +1409,6 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 }),
                 advice: *advice,
                 advice_procedures: *advice_procedures,
-                advice_scripts: *advice_scripts,
                 advice_evidence: *advice_evidence,
                 advice_learn_people: *advice_learn_people,
                 advice_personal_runs: *advice_personal_runs,

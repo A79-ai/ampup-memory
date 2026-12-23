@@ -1,12 +1,13 @@
-//! The scripts advice learned (`memstore::advice_scripts`): runnable code that agents' right runs proved, each
-//! keyed by the API calls it makes, stored per scope in `<namespace>.advice_scripts`.
+//! The scripts advice once learned: runnable code that agents' right runs proved, stored per scope in
+//! `<namespace>.advice_scripts`. Nothing learns or serves them any more, but a scope may still hold some, so every
+//! erasure still covers the table.
 //!
 //! A script quotes the code of the runs it rests on, so every row names their transcripts' episodes (`episodes`,
 //! comma-joined): an erasure of any of them deletes it ([`crate::offboard::ERASED_TABLES`]), as one of an episode no
 //! longer stored at all does, and forgetting a person deletes the scripts of their own space (`owner`).
 //!
-//! A learn pass writes every script it keeps as one generation (`generation`, the pass's time in µs) and drops the
-//! space's earlier ones, so a space holds one; a pass that keeps none writes one empty row for its generation.
+//! A learn pass wrote every script it kept as one generation (`generation`, the pass's time in µs) and dropped the
+//! space's earlier ones, so a space holds one; a pass that kept none wrote one empty row for its generation.
 
 use std::sync::Arc;
 
@@ -28,7 +29,7 @@ pub(crate) fn scripts_schema() -> Result<iceberg::spec::Schema> {
         ("generation", true, PrimitiveType::Timestamptz),
         // The episodes (run transcripts) it was drawn from, comma-joined: erasing one erases the script.
         ("episodes", true, PrimitiveType::String),
-        // The script itself, as `memstore::advice_scripts` writes it (JSON).
+        // The script itself, as the learn pass wrote it (JSON).
         ("body", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
     ])

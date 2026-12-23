@@ -213,7 +213,6 @@ pub(super) const ADMIN_READS: &[&str] = &[
     "advice_as",
     "contributors",
     "advice_status",
-    "advice_scripts",
     "branch_diff",
     "entity_owners",
     "list_proposals",

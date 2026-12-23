@@ -10,7 +10,7 @@
 //! (the share of sessions in it: its team's or org's `advice_holdout` setting, else the server's
 //! `AMPUP_MEMORY_ADVICE_HOLDOUT`, default 0; never in an org of one person). The holdout arm is handed nothing memory
 //! holds ([`ARM_VERSION`]): no advice (the team's or the person's own), no notes kept for the person or shared by the
-//! team, no recall, error leads, scripts, answers given for the person or recent sessions; what it asks for itself
+//! team, no recall, error leads, answers given for the person or recent sessions; what it asks for itself
 //! (`search_memory`, `get_episode`) still answers, and it is judged and learned from as any session is. Its handover
 //! arm is drawn apart ([`hand_over`]: the recent sessions of its person's it was handed at its start, or in the
 //! handover's holdout those withheld). Then the conversation so far, and once ended its outcome, its transcript (an
@@ -125,7 +125,7 @@ pub const HOLDOUT: &str = "holdout";
 /// What the holdout arm withholds, kept on each session drawn while a holdout runs in its scope (its row's
 /// `arm_version`, in both arms, so a readout compares sessions drawn under the same rule): 2, everything memory pushes
 /// into a session (its advice and the person's own, the notes kept for them and their team's, recall, error leads,
-/// scripts, answers given for the person, recent sessions). A row without it is from before, when the holdout
+/// answers given for the person, recent sessions). A row without it is from before, when the holdout
 /// withheld the team's notes alone, or from a scope where no holdout ran.
 pub const ARM_VERSION: u8 = 2;
 /// The handover arm a session is handed its person's recent sessions in at its start ([`hand_over`]).
@@ -1597,11 +1597,6 @@ async fn hold_record(
             ));
         }
     }
-}
-
-/// The ids of the transcripts this server holds for `scope` until its next flush: not on main yet, and not gone.
-pub(crate) fn held_in(store: &Store, scope: &Scope) -> std::collections::HashSet<String> {
-    held_transcripts(store.server_id(), &scope.namespace())
 }
 
 /// The ids of the transcripts held for `server`'s `ns`.
