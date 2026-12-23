@@ -15,6 +15,7 @@ import { Icon } from "../memory/ui";
 import type { Answer, Item } from "../memory/universal";
 import {
   appOf,
+  channelIn,
   fold,
   kindIn,
   isWith,
@@ -288,17 +289,32 @@ export function EpisodesPage({
     if (sorted && !q && !cur?.stuck) showMore(200);
   }, [sorted, q, cur]);
 
-  // The channels' names, where the host gives their folders one (their sources carry only an id).
+  // The channels' names (their sources carry only an id): from a permalink's newest record, else where the host gives
+  // their folders one.
   const unnamed = [
-    ...new Set((list?.groups ?? []).map((g) => g.source).filter((s) => kindIn(s) === "slack" && !/:#/.test(s)).map(groupOf)),
+    ...new Set(
+      (list?.groups ?? [])
+        .map((g) => g.source)
+        .filter((s) => kindIn(s) === "slack" && !/:#/.test(s))
+        .map((s) => (s.includes("://") ? s : groupOf(s))),
+    ),
   ].sort();
   useEffect(() => {
     if (!unnamed.length) return;
     let live = true;
-    Promise.allSettled(unnamed.map((p) => browse<Listing>({ op: "ls", path: ["sources", ...p.split(":")] }, sel))).then((read) => {
+    const namesIn = async (p: string): Promise<[string, string][]> => {
+      if (p.includes("://")) {
+        if (channels.has(p)) return [];
+        const { episodes } = await browse<EpisodeList>({ op: "episodes", source: p, limit: 1 }, sel);
+        const said = episodes[0] && channelIn(episodes[0]);
+        return said ? [[p, said]] : [];
+      }
+      const { children } = await browse<Listing>({ op: "ls", path: ["sources", ...p.split(":")] }, sel);
+      return (children ?? []).flatMap((c): [string, string][] => (c.title ? [[c.path.slice(1).join(":"), c.title]] : []));
+    };
+    Promise.allSettled(unnamed.map(namesIn)).then((read) => {
       if (!live) return;
-      const folders = read.flatMap((r) => (r.status === "fulfilled" ? (r.value.children ?? []) : []));
-      const said = folders.flatMap((c): [string, string][] => (c.title ? [[c.path.slice(1).join(":"), c.title]] : []));
+      const said = read.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
       if (said.length) setChannels((was) => new Map([...was, ...said]));
     });
     return () => {
@@ -464,7 +480,10 @@ export function EpisodesPage({
   const sources = once([
     ...(f.from ? [bySource(f.from)] : []),
     ...kinds.filter((k) => k.kind !== "slack" && (!tab || tabOf(k.kind).id === tab)).map((k) => bySource(`${k.kind}:`)),
-    ...(whole?.groups ?? []).filter((g) => (!tab || tab === "slack") && kindIn(g.source) === "slack" && appOf(g.source, channels) !== "Slack").map((g) => bySource(g.source)),
+    // The busiest channels; on their own tab, every one whose name is known.
+    ...[...(whole?.groups ?? []).map((g) => g.source), ...(tab === "slack" ? channels.keys() : [])]
+      .filter((s) => (!tab || tab === "slack") && kindIn(s) === "slack" && appOf(s, channels) !== "Slack")
+      .map((s) => bySource(s)),
     ...(kinds.some((k) => k.kind === "slack") && (!tab || tab === "slack") ? [bySource("slack:", "Slack, every channel")] : []),
   ]);
   const people = once([...picked, ...about.flatMap((t) => [...t.who, ...(t.deal && !t.who.some((w) => w.id === t.deal!.id) ? [t.deal] : [])]).filter((w) => w.id)].map((w) => byWho(w)));
