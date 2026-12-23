@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use memstore_client::{client, hook, hook_install, local, naming, skills, update};
+use memstore_client::{admin, client, hook, hook_install, local, naming, skills, update};
 
 /// The release this was built as (`v0.1.35`, from the release workflow), else where a checkout's release build is
 /// since the client's last one (`v0.1.35-2-g1a2b3c4`), else the crate's version: the plugin compares it with the
@@ -250,6 +250,16 @@ enum Cmd {
         /// Accepted from older plugins, and the default now: nothing is opened
         #[arg(long, hide = true)]
         no_open: bool,
+    },
+    /// Administer a self-hosted server with its admin key, no console needed. The console's pages by name
+    /// (`overview`, `advice`, `facts`, `traces`, `review`, ...), with `login`, `status`, `keys`, `settings`, and `api`
+    /// for any other op
+    Admin {
+        /// Print JSON (also whenever the output isn't a terminal)
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        what: admin::AdminCmd,
     },
     /// The facts you may read, newest first, one a line (`/ampup-memory:facts`)
     Facts {
@@ -527,6 +537,7 @@ async fn run() -> Result<()> {
             hook::advice(Some(&t), limit, &space).await
         }
         Cmd::Stats => hook::stats().await,
+        Cmd::Admin { json, what } => std::process::exit(admin::run(what, json).await),
         Cmd::Skills {
             what:
                 SkillsCmd::Push {
