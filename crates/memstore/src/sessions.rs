@@ -3992,17 +3992,25 @@ async fn outdated<'a>(
 
 /// Whether part `p` of session `id`'s conversation may say what was forgotten of the conversation kept whole, which
 /// names no entries. Forgetting it took every part with it ([`overlapping`]), and a hook sends the next from where the
-/// last part on main ends: the whole text may have held more than that, so a part from there or before it is left out,
-/// and one that starts later says only what came after. With no part taken, nothing tells how far the whole text went,
-/// and every part is left out from then on.
+/// last part on main ends: a whole text that arrived after that part may have held more, so a part from there or before
+/// it is left out, and one that starts later says only what came after. One that arrived before it held no more than
+/// the parts, whose entries tell ([`placed`]). With no part taken, nothing tells how far the whole text went, and every
+/// part is left out from then on.
 fn in_forgotten_whole(vis: &crate::Vis, id: &str, asker: &str, p: Part) -> bool {
-    let gone: Vec<Option<Part>> = said_in(vis, id, asker)
-        .into_iter()
-        .filter(|(_, v)| vis.is_forgotten(v))
-        .map(|(part, _)| part)
-        .collect();
-    let furthest = gone.iter().flatten().map(|g| g.to).max();
-    gone.contains(&None) && furthest.is_none_or(|to| p.from <= to)
+    let at = |v: &str| vis.version_occurred(vis.document_of(v)?, v);
+    let (mut whole, mut furthest) = (None, None);
+    for (part, v) in said_in(vis, id, asker) {
+        match part {
+            _ if !vis.is_forgotten(v) => {}
+            None => whole = whole.max(Some(at(v).unwrap_or(i64::MAX))),
+            Some(g) => furthest = furthest.max(Some((g.to, at(v).unwrap_or(i64::MIN)))),
+        }
+    }
+    match (whole, furthest) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(whole), Some((to, at))) => whole >= at && p.from <= to,
+    }
 }
 
 /// `ask`, a session's opening message, as a record of the session may say it: empty where it is in what was forgotten
