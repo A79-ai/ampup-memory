@@ -12737,6 +12737,11 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         assert_eq!(left(&both).await.len(), 2);
         forget(&tag, part).await;
         assert_eq!(left(&both).await, Vec::<String>::new(), "{part}");
+        // That part came after the whole text, so it held all of it: the next one is kept.
+        let next = format!("User: xstaysboth{part} is said");
+        stop(one, &both, Some((2, 4)), &next).await;
+        flush().await;
+        assert_eq!(left(&both).await, [next], "{part}");
     }
 
     // The conversation kept whole reached past the last part written: a part held on another server when it is
@@ -12757,6 +12762,12 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     stop(one, &again, Some((6, 8)), later).await;
     flush().await;
     assert_eq!(left(&again).await, [later]);
+    // That one forgotten too, what was refused before it still is.
+    forget("xstaysagain", true).await;
+    let said = stop(one, &again, Some((2, 6)), more).await;
+    assert_eq!(said["kept_to"], 6, "{said}");
+    flush().await;
+    assert_eq!(left(&again).await, Vec::<String>::new());
 
     // With no part written before the forget, nothing tells how far the whole text went: no part is kept after it.
     let only = start("draft the renewal, only whole").await;
