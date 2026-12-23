@@ -589,16 +589,20 @@ fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
         }
     }
     // Set so the export is off, or so it can't reach an OTLP server over HTTP.
-    let fits: [(&str, fn(&str) -> bool); 4] = [
-        ("CLAUDE_CODE_ENABLE_TELEMETRY", |v| v == "1" || v == "true"),
-        ("OTEL_TRACES_EXPORTER", |v| v.contains("otlp")),
-        ("OTEL_LOGS_EXPORTER", |v| v.contains("otlp")),
-        ("OTEL_EXPORTER_OTLP_PROTOCOL", |v| v.starts_with("http/")),
-    ];
-    for (k, fit) in fits {
+    let fits = |k: &str, v: &str| match k {
+        "CLAUDE_CODE_ENABLE_TELEMETRY" => v == "1" || v == "true",
+        "OTEL_EXPORTER_OTLP_PROTOCOL" => v.starts_with("http/"),
+        _ => v.contains("otlp"),
+    };
+    for k in [
+        "CLAUDE_CODE_ENABLE_TELEMETRY",
+        "OTEL_TRACES_EXPORTER",
+        "OTEL_LOGS_EXPORTER",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+    ] {
         for (v, at) in theirs(k) {
             // The settings' `env` comes before the shell's, so only what the settings leave out is the shell's to say.
-            if !fit(&v) && at == "settings" {
+            if !fits(k, &v) && at == "settings" {
                 elsewhere.push(format!("{k}={v} ({at})"));
             }
         }
