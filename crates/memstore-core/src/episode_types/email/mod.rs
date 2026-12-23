@@ -24,46 +24,6 @@ struct Body {
     body: String,
 }
 
-/// The value of the header `name` among `head`'s lines, whatever its case.
-fn header_of<'a>(mut head: impl Iterator<Item = &'a str>, name: &str) -> Option<String> {
-    head.find_map(|l| {
-        l.split_once(':')
-            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
-    })
-    .map(|(_, v)| v.trim().to_string())
-}
-
-/// An email's subject, and who it is from and to, each by id and name (empty where it gives only the address). Apart
-/// from [`EpisodeType::header`], whose people the extraction is told of.
-pub fn envelope(ep: &Episode) -> (Option<String>, Vec<(String, String)>) {
-    let text = String::from_utf8_lossy(&ep.body);
-    let (subject, parties) = match text.trim_start().starts_with('{') {
-        true => parse(ep).map_or((None, vec![]), |b| (Some(b.subject), vec![b.from])),
-        false => {
-            let head = || {
-                let lines = text.trim_start().lines();
-                lines.take_while(|l| !l.trim().is_empty())
-            };
-            let parties = ["From", "To", "Cc"].iter();
-            (
-                header_of(head(), "Subject"),
-                parties.filter_map(|h| header_of(head(), h)).collect(),
-            )
-        }
-    };
-    let people = parties
-        .iter()
-        .flat_map(|v| v.split(','))
-        .filter_map(|p| {
-            let (name, at) = p.split_once('<').unwrap_or(("", p));
-            let at = at.trim().trim_end_matches('>').to_lowercase();
-            let name = name.trim().trim_matches('"').to_string();
-            at.contains('@').then(|| (format!("person:{at}"), name))
-        })
-        .collect();
-    (subject.filter(|s| !s.trim().is_empty()), people)
-}
-
 /// The message: its JSON, or its headers and the text below them.
 fn parse(ep: &Episode) -> Result<Body> {
     let text = String::from_utf8_lossy(&ep.body);
@@ -71,7 +31,14 @@ fn parse(ep: &Episode) -> Result<Body> {
         return serde_json::from_str::<Body>(&text).context("email body: not a message");
     }
     let (head, body) = text.split_once("\n\n").unwrap_or(("", &text));
-    let header = |name: &str| header_of(head.lines(), name);
+    let header = |name: &str| {
+        head.lines()
+            .find_map(|l| {
+                l.split_once(':')
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            })
+            .map(|(_, v)| v.trim().to_string())
+    };
     Ok(Body {
         message_id: header("Message-ID").unwrap_or_default(),
         from: header("From").unwrap_or_default(),

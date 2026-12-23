@@ -544,15 +544,11 @@ pub async fn titled(
 fn title(source: &str, body: &[u8]) -> Titled {
     let text = String::from_utf8_lossy(body);
     let (mut named, mut subject) = (None, None);
-    let episode = || {
-        let mut ep = Episode::new(source, body, &[]);
-        ep.source = source.to_string();
-        ep
-    };
-    let (mut says, first);
-    match text.trim_start().starts_with('{') {
+    let says;
+    let first = match text.trim_start().starts_with('{') {
         true => {
-            let ep = episode();
+            let mut ep = Episode::new(source, body, &[]);
+            ep.source = source.to_string();
             let typed = crate::episode_types::of(&ep);
             let header = typed.map(|t| t.header(&ep)).unwrap_or_default();
             named = header
@@ -562,8 +558,8 @@ fn title(source: &str, body: &[u8]) -> Titled {
                 .map(|t| clip(&t));
             subject = header.subject.clone();
             let units = typed.and_then(|t| t.units(&ep).ok()).unwrap_or_default();
-            says = says_in_record(&text, &header, &units);
-            first = header
+            says = says_in_record(&header, &units);
+            header
                 .title
                 .or(header.subject)
                 .filter(|t| !t.trim().is_empty())
@@ -573,19 +569,16 @@ fn title(source: &str, body: &[u8]) -> Titled {
                         .map(|u| u.text)
                         .find(|t| !t.trim().is_empty())
                 })
-                .unwrap_or_default();
+                .unwrap_or_default()
         }
         false => {
             says = says_in_text(source, &text);
-            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-            first = lines.next().unwrap_or_default().to_string();
+            text.lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_default()
+                .to_string()
         }
-    }
-    if ["email", "gmail", "outlook"].contains(&kind_of(source).as_str()) {
-        let (subject, people) = crate::episode_types::email::envelope(&episode());
-        says.title = subject.map(|s| clip(&s));
-        says.people = once(people.into_iter().map(|(id, name)| (Some(id), name)));
-    }
+    };
     Titled {
         title: clip(&first),
         named,
@@ -608,22 +601,20 @@ fn once(people: impl Iterator<Item = (Option<String>, String)>) -> Vec<Said> {
         .collect()
 }
 
-/// [`Says`] of a record kept as JSON: a call, a thread's messages, a CRM record's changed fields.
+/// [`Says`] of a record kept as JSON: a call, a thread's messages, a CRM record's fields.
 fn says_in_record(
-    text: &str,
     header: &crate::episode_types::Header,
     units: &[crate::episode_types::Unit],
 ) -> Says {
     use crate::episode_types::Cite;
-    let body: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
-    let changed = |names: &[&str]| {
-        let changes = body["changes"].as_array()?;
-        let c = changes
+    // A unit is `<field> = <value, as JSON>`.
+    let field = |name: &str| {
+        let u = units
             .iter()
-            .rfind(|c| names.contains(&c["field"].as_str().unwrap_or_default()))?;
-        match &c["value"] {
-            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
-            v @ serde_json::Value::Number(_) => Some(v.to_string()),
+            .rfind(|u| matches!(&u.cite, Cite::Field { field, .. } if field == name))?;
+        match serde_json::from_str(u.text.split_once(" = ")?.1).ok()? {
+            serde_json::Value::String(s) => Some(s),
+            serde_json::Value::Number(n) => Some(n.to_string()),
             _ => None,
         }
     };
@@ -638,19 +629,19 @@ fn says_in_record(
                 .map(|(id, n)| (Some(id.clone()), n.clone())),
         ),
         true => once(
+            // Not an email's sender, an address: who it is from and to is what it is about.
             units
                 .iter()
+                .filter(|u| !matches!(u.cite, Cite::Email { .. }))
                 .filter_map(|u| Some((None, u.speaker.clone()?))),
         ),
     };
     Says {
-        title: changed(&["name", "dealname", "Name"])
+        title: field("_name")
             .or_else(|| message.map(|u| u.text.clone()))
             .map(|t| clip(&t)),
-        customer: None,
         people,
-        state: changed(&["stage", "dealstage", "StageName"]),
-        priority: None,
+        state: field("stage"),
         minutes: units
             .iter()
             .filter_map(|u| match u.cite {
@@ -659,7 +650,8 @@ fn says_in_record(
             })
             .max()
             .map(|ms| (ms / 60_000).max(1)),
-        amount: changed(&["amount", "Amount"]).and_then(|a| a.parse().ok()),
+        amount: field("amount").and_then(|a| a.parse().ok()),
+        ..Says::default()
     }
 }
 
@@ -679,7 +671,7 @@ pub(crate) fn code_state(reference: &str) -> Option<&'static str> {
     }
 }
 
-/// [`Says`] of a record kept as text, as its connector lays it out: a pull request, a ticket, a thread.
+/// [`Says`] of a record kept as text, as its connector lays it out: a pull request, a ticket, a thread, an email.
 fn says_in_text(source: &str, text: &str) -> Says {
     let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines().next().unwrap_or_default();
@@ -738,7 +730,6 @@ fn says_in_text(source: &str, text: &str) -> Says {
             let about = || lines().nth(1).unwrap_or_default().split(" · ");
             out.priority = about()
                 .find_map(|p| p.strip_prefix("Priority: "))
-                .filter(|p| *p != "No priority")
                 .map(str::to_string);
             let by = about()
                 .find_map(|p| p.strip_prefix("Created ")?.split_once(" by "))
@@ -758,6 +749,13 @@ fn says_in_text(source: &str, text: &str) -> Says {
             };
             out.title = said().next().map(|(_, t)| clip(t));
             out.people = once(said().map(|(who, _)| (None, who.to_string())));
+        }
+        // Its subject: who it is from and to is what it is about.
+        "email" | "gmail" | "outlook" => {
+            let ep = Episode::new(source, text.as_bytes(), &[]);
+            out.title = crate::episode_types::of(&ep)
+                .and_then(|t| t.header(&ep).title)
+                .map(|t| clip(&t));
         }
         _ => {}
     }

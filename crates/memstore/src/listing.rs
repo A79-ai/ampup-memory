@@ -41,12 +41,13 @@
 //!   source, are its `parts` (their ids, oldest first), those the caller may read, and it is about whom they are;
 //!
 //! newest `occurred_at` first (`order: "oldest"` reverses it; `by: "recorded"` orders by when each reached memory
-//! instead of when it happened). Each record says its source and
-//! kind, its title and first line, what its text `says` of it ([`crate::arrivals::Says`]: its people, customer, state,
-//! length), the entities it is about, and how many facts the caller may read that cite it. With the page come `count` (every record the filters take), `week`
+//! instead of when it happened). Each record says its source and kind, its title and first line, what its text `says`
+//! of it ([`crate::arrivals::Says`]), the entities it is about, and how many facts the caller may read that cite it.
+//! With the page come `count` (every record the filters take), `week`
 //! (those of the last seven days), `latest` (the newest's time), `kinds` (how many of each kind, before `kind`
 //! narrows them, so a page's tabs keep their counts) and `groups` (the sources holding the most of them, a source
-//! without its last segment: a channel, a repository) and `busiest` (the account most of the last seven days' are about). `limit` is 50 by default and at most 200.
+//! without its last segment: a channel, a repository) and `busiest` (the account most of the last seven days' are
+//! about). `limit` is 50 by default and at most 200.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -436,8 +437,8 @@ struct EpisodePage {
     latest: Option<i64>,
     kinds: Vec<Value>,
     groups: Vec<Value>,
-    /// The account most of the last seven days' records are about, and how many.
-    busiest: Option<(String, usize)>,
+    /// The account most of the last seven days' records are about.
+    busiest: Option<String>,
     next: Option<String>,
 }
 
@@ -546,7 +547,7 @@ pub async fn episodes(
     let after = cursor(req)?;
     // Every episode row the caller may read is passed over, as a listing of every source is: it waits its turn as
     // those do ([`crate::browse::whole_listing_turn`]).
-    let mut turn = Some(crate::browse::whole_listing_turn().await?);
+    let mut _turn = Some(crate::browse::whole_listing_turn().await?);
     let files = store.episode_files(session.scope()).await?;
     crate::phases::mark("episode files read");
     let now = crate::now_micros();
@@ -563,7 +564,7 @@ pub async fn episodes(
     let of_tickets = !states.is_empty() || !priorities.is_empty();
     let reads_text = of_tickets || !names.is_empty();
     if reads_text {
-        turn = None;
+        _turn = None;
     }
     let ask = |of: &mut dyn Iterator<Item = &crate::browse::Ep>| -> Vec<(String, String)> {
         of.map(|e| (e.id.clone(), e.source.clone())).collect()
@@ -613,7 +614,7 @@ pub async fn episodes(
         });
     }
     if reads_text {
-        turn = Some(crate::browse::whole_listing_turn().await?);
+        _turn = Some(crate::browse::whole_listing_turn().await?);
     }
     let read = crate::running::cpu(crate::browse::many_rows(&files), || {
         episode_page(taken, &kinds, order, &after, limit, now)
@@ -663,17 +664,17 @@ pub async fn episodes(
                 .map(|t| t.title.clone())
                 .filter(|l| title.as_ref() != Some(l));
             json!({"episode_id": e.id, "source": e.source, "kind": crate::arrivals::kind_of(&e.source),
-                   "title": title, "line": line, "says": t.map(|t| &t.says), "parts": parts.get(&e.id).map(|of| of.iter().map(|p| &p.id).collect::<Vec<_>>()), "occurred_at": e.occurred_at, "recorded_at": e.recorded_at,
+                   "title": title, "line": line, "says": t.map(|t| &t.says),
+                   "parts": parts.get(&e.id).map(|of| of.iter().map(|p| &p.id).collect::<Vec<_>>()),
+                   "occurred_at": e.occurred_at, "recorded_at": e.recorded_at,
                    "about": e.about, "facts": cited.get(e.id.as_str()).copied().unwrap_or(0)})
         })
         .collect();
     let out = json!({"episodes": rows, "count": read.count, "week": read.week, "latest": read.latest,
                      "kinds": read.kinds, "groups": read.groups, "cursor": read.next,
-                     "busiest": read.busiest.map(|(id, n)| json!({"about": [id], "count": n}))});
+                     "busiest": read.busiest.map(|id| json!({"about": [id]}))});
     // An entity a record is about is named by its `_name` fact, else by a record of it on this page.
-    let out = crate::names::attach(store, session, who, out, &read.page).await;
-    drop(turn);
-    out
+    crate::names::attach(store, session, who, out, &read.page).await
 }
 
 /// [`episodes`]' page of `taken` (the source records its other filters take), on this thread.
@@ -720,7 +721,7 @@ fn episode_page(
     let busiest = accounts
         .into_iter()
         .max_by_key(|(a, n)| (*n, Reverse(*a)))
-        .map(|(a, n)| (a.to_string(), n));
+        .map(|(a, _)| a.to_string());
     let latest = eps.iter().map(|(_, e)| e.occurred_at).max();
     let mut by_group: HashMap<&str, usize> = HashMap::new();
     for (_, e) in &eps {
