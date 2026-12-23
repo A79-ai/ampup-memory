@@ -12545,6 +12545,8 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
             ("AMPUP_MEMORY_TRAIN_LOG", log.display().to_string()),
             // What is held is written when this says so.
             ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600".into()),
+            // A server goes on from its last state after a write that only adds: nothing here waits for the next one.
+            ("AMPUP_MEMORY_TEST", "vis_refresh_ms=600000".into()),
         ] {
             std::env::set_var(k, v);
         }
@@ -12706,6 +12708,16 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     };
+    // The other server's state holds the forget of `tag`, so no removal makes it build another, then is from after
+    // session `id` opened and before anything said in it.
+    let settled = async |gone: &str, tag: &str, id: &str| {
+        let up = Instant::now();
+        while page(two, gone).await.contains(tag) {
+            assert!(up.elapsed() < Duration::from_secs(30), "never seen gone");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        page(two, id).await;
+    };
     let whole = |n: &str| {
         format!("User: xstays{n} is said\nUser: xback{n} is said\nUser: xagain{n} is said")
     };
@@ -12798,6 +12810,7 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     assert!(!kept.contains("xback"), "{kept}");
 
     // Forgetting a part takes the conversation kept whole with it, and the other way.
+    let mut last = String::new();
     for part in [true, false] {
         let both = start(&format!("draft the renewal, both {part}")).await;
         let tag = format!("xbackboth{part}");
@@ -12818,14 +12831,18 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         stop(one, &both, Some((2, 4)), &next).await;
         flush().await;
         assert_eq!(left(&both).await, [next], "{part}");
+        last = both;
     }
 
     // The conversation kept whole reached past the last part written: a part held on another server when it is
     // forgotten, and what its hook sends again from there, aren't kept. What it sends next is, whatever it repeats.
     let again = start("draft the renewal, again").await;
+    settled(&last, "xbackboth", &again).await;
     stop(one, &again, Some((0, 2)), "User: xbackfirst is said").await;
     stop(one, &again, None, "User: xbackagain is said\nUser: yes").await;
     flush().await;
+    let behind = page(two, &again).await;
+    assert!(!behind.contains("xbackagain"), "not behind: {behind}");
     let next = "User: xbackagain is said\nClaude: noted";
     stop(two, &again, Some((2, 4)), next).await;
     forget("xbackagain", false).await;
@@ -12844,6 +12861,19 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     assert_eq!(said["kept_to"], 6, "{said}");
     flush().await;
     assert_eq!(left(&again).await, Vec::<String>::new());
+
+    // Nor is a part another server holds that says a part forgotten since again, where nothing was kept whole.
+    let wide = start("draft the renewal, wide").await;
+    settled(&again, "xstaysagain", &wide).await;
+    stop(one, &wide, Some((0, 2)), "User: xbackwide is said").await;
+    flush().await;
+    let behind = page(two, &wide).await;
+    assert!(!behind.contains("xbackwide"), "not behind: {behind}");
+    let wider = "User: xbackwide is said\nUser: xagainwide is said";
+    stop(two, &wide, Some((0, 4)), wider).await;
+    forget("xbackwide", true).await;
+    flush().await;
+    assert_eq!(left(&wide).await, Vec::<String>::new(), "held, wider");
 
     // With no part written before the forget, nothing tells how far the whole text went: no part is kept after it.
     let only = start("draft the renewal, only whole").await;
