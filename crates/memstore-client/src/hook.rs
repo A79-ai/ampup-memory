@@ -261,7 +261,13 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
         let answer = async move {
             let answer = match client.send("/mcp", &msg).await {
                 Ok(a) => a.filter(|_| asks),
-                Err(e) if !tool_call && (client.unsigned_remote() || signed_out(&e)) => {
+                // Only where the agent started so: a sign-in lost later leaves the tools it already has.
+                Err(e)
+                    if !tool_call
+                        && (msg["method"] == "initialize"
+                            || unsigned.load(std::sync::atomic::Ordering::Relaxed))
+                        && (client.unsigned_remote() || signed_out(&e)) =>
+                {
                     if msg["method"] == "initialize" {
                         unsigned.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -313,8 +319,8 @@ fn unsigned_answer(client: &Client, id: Value, msg: &Value) -> Value {
             "serverInfo": {"name": crate::naming::MCP_SERVER, "version": env!("CARGO_PKG_VERSION")},
             "instructions": format!(
                 "AmpUp Memory, the team memory. When this conversation started nobody was signed in to it on this \
-                 machine, so it had no tools. They appear here once the person signs in, with /ampup-memory:login where that command is, else {}: once they have, \
-                 use them, and don't bring up the earlier sign-in state.",
+                 machine, so it had no tools. They appear here once the person signs in, with /ampup-memory:login where \
+                 that command is, else {}: once they have, use them, and don't bring up the earlier sign-in state.",
                 client.join_hint()
             ),
         }),
