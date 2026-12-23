@@ -19,8 +19,8 @@
 //!   operator's view (`memstore audit --operator`).
 //! - `read`: one request that read memory: who, which memory, through which route or tool, how many items
 //!   came back and (up to [`MAX_READ_IDS`]) which episodes they were from, and a personal key's owner. Ids are the
-//!   store's own, never anything the caller typed. A request whose read doesn't go through the shared read path (a query, a
-//!   brief) is a row with no episodes. An admin's read of members' session transcripts ([`TRANSCRIPT_READS`]) is one
+//!   store's own, never anything the caller typed. A request whose read doesn't go through the shared read path (a query)
+//!   is a row with no episodes. An admin's read of members' session transcripts ([`TRANSCRIPT_READS`]) is one
 //!   too, naming whose transcript it was (`of`) instead of a key's owner. So is an admin's ask for advice as a member
 //!   ([`ADVICE_AS`]), naming whose advice it was (`of`) and the question they asked for them: the one row that keeps
 //!   text a caller typed, redacted and cut short ([`Recorder::advice_as`]).

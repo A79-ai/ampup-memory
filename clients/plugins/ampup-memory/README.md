@@ -20,8 +20,7 @@ The skills:
   corrections, decisions and procedures, for them alone, without being asked (AmpUp Memory shares one with the team
   once at least three people have said the same); never ephemeral chat or secrets. Forget with confirmation.
 
-As with mem0's and Zep's plugins, the skills are about using memory, not about one domain: which subjects get a
-summary, and what it scores, is the team's schema's choice.
+As with mem0's and Zep's plugins, the skills are about using memory, not about one domain.
 
 ## In Claude Code
 

@@ -330,14 +330,10 @@ pub(super) async fn run(
             .push(json!({"role": "assistant", "content": msg["content"], "tool_calls": wanted}));
         for c in &wanted {
             let name = c["function"]["name"].as_str().unwrap_or_default();
-            let mut args: Value = c["function"]["arguments"]
+            let args: Value = c["function"]["arguments"]
                 .as_str()
                 .and_then(|a| serde_json::from_str(a).ok())
                 .unwrap_or_else(|| json!({}));
-            // A brief is read as it is: refreshing one runs the summariser and writes it.
-            if let Some(a) = args.as_object_mut() {
-                a.remove("refresh");
-            }
             let t0 = Instant::now();
             tell(json!({"event": "tool", "tool": name, "args": args}));
             let (text, error, ran) = if !offers(name) {

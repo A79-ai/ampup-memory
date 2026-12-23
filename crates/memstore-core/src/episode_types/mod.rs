@@ -11,8 +11,8 @@
 //! - what the model is told about it.
 //!
 //! Every type extracts onto shared subjects (`deal:hs-…`, `deal:sf-…`, `contact:…`) with a shared predicate vocabulary, so
-//! facts from a call and from a Slack follow-up land on the same deal and aggregation can read them together.
-//! Status is never extracted by any type: aggregation derives it.
+//! facts from a call and from a Slack follow-up land on the same deal and are read together.
+//! Status is never extracted by any type.
 
 use std::sync::LazyLock;
 
