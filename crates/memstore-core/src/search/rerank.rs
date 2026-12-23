@@ -20,7 +20,7 @@
 //!
 //! The copies are embeddings of a scope's memory, so they go when it does, in the process that deletes it. Each part's
 //! directory holds its URI (`uri`), so the parts under a location are found without opening anything. When a scope's
-//! index is dropped (its memory deleted or erased, [`super::drop_namespace_index`], or one layout of it dropped) its
+//! index is dropped (its memory deleted or erased, [`super::dropping`], or one layout of it dropped) its
 //! parts' copies go at once ([`forget_under`]); when a part's files are rewritten or dropped (compaction, a delete
 //! that empties a file) the replaced fragments' copies go after the commit ([`drop_stale`]); a part found dropped or
 //! rebuilt from nothing by another process loses all of its ([`forget_part`]). A build under way when a removal runs

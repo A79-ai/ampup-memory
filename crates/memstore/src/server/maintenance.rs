@@ -578,11 +578,17 @@ async fn turn(
             + e.counts.quotes
             + e.counts.closures
             + e.counts.answers;
-        if took > 0 {
+        let failed = o["rewrites"][crate::EPISODES]["result"] == "failed";
+        if took > 0 || failed {
             let detail = format!(
-                "scheduled purge (deleted at the source or past retention for over {}s): {}",
+                "scheduled purge (deleted at the source or past retention for over {}s): {}{}",
                 c.purge_grace.as_secs(),
-                serde_json::to_string(&e.counts).unwrap_or_default()
+                serde_json::to_string(&e.counts).unwrap_or_default(),
+                if failed {
+                    ": unfinished (a later night or index round finishes it)"
+                } else {
+                    ""
+                }
             );
             if let Err(err) = audit_purge(store, scope, p, detail).await {
                 v["audit_error"] = json!(super::writer::redacted(&err));

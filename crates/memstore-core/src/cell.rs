@@ -42,6 +42,15 @@ pub fn me() -> &'static str {
     &CELLS.me
 }
 
+/// The writer lease's directory name: one lease per cell.
+pub fn lease_dir() -> String {
+    if is_default() {
+        "_writer".into()
+    } else {
+        format!("_writer-{}", me())
+    }
+}
+
 pub fn is_default() -> bool {
     me() == DEFAULT
 }
