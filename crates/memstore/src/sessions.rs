@@ -6204,7 +6204,7 @@ pub const SAID: &str = "said at its end: ";
 
 /// What a program says, ending its session over REST (`/sessions/end`), to give its reward as its grade of the run (a
 /// task's own check, a test's result), kept with [`GRADED`], not as the agent's reading of its own work ([`SAID`]).
-/// Asked for, never implied by the route: a tool that posts there for a model (Dify's) doesn't send it. Stripped
+/// Asked for, never implied by the route: a tool that posts there for a model doesn't send it. Stripped
 /// from any end over MCP, which an agent calls.
 pub const BY_PROGRAM: &str = "graded";
 
