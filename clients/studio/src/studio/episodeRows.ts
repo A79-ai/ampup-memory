@@ -128,20 +128,18 @@ export function thingOf(r: Record, known: Known): Thing {
   const kind = kindIn(source);
   const says = r.says ?? {};
   // A heading's own reference and state, where the server doesn't leave them out.
-  let name = (says.title ?? r.title ?? "").replace(/\s\((?:pr|issue|linear) [^)]*\)$/, "").trim();
+  let name = (says.title ?? r.title ?? "").replace(/\s\((?:pr|mr|issue|linear) [^)]*\)$/, "").trim();
   let pre: string | undefined;
-  let org: string | undefined;
+  const org = says.customer && cap(says.customer);
   let deal: string | undefined;
   const companies = about.filter((a) => /^(account|deal):/.test(a) && readable(a));
   const company = companies.find((a) => a.startsWith("account:")) ?? companies[0];
-  if (kind === "github") {
+  if (kind === "github" || kind === "gitlab") {
     const reviews = /^Reviews of pr [^#\s]*?([^/#\s]+)#(\d+)/.exec(name);
     name = reviews ? `Reviews of ${reviews[1]} #${reviews[2]}` : name.replace(TYPE, "");
   } else if (kind === "linear") {
     const id = /^([A-Z][A-Z0-9]*-\d+)\s+(.*)$/s.exec(name);
     if (id) [pre, name] = [id[1], id[2]!];
-    const report = /^[^\p{L}]*Product Bug \/ ([^:]+):\s*/u.exec(name);
-    if (report) [org, name] = [report[1]!.trim(), name.slice(report[0].length)];
   } else if (kind === "slack") {
     name = name
       // What the search finds is titled by its first line, its time and author with it.
@@ -177,11 +175,11 @@ export function thingOf(r: Record, known: Known): Thing {
     who.push({
       name: one,
       // The server finds an entity the record is about, and a name in the text of these kinds.
-      id: p.id && about.includes(p.id) ? p.id : (["github", "linear", "slack"].includes(kind) && p.name) || undefined,
+      id: p.id && about.includes(p.id) ? p.id : (["github", "gitlab", "linear", "slack"].includes(kind) && p.name) || undefined,
       outside: !!p.id?.startsWith("account:") || (!!at && !p.id!.startsWith("rep:") && !known.domains.has(at)),
     });
   }
-  const reported: Who | undefined = org ? { name: cap(org), outside: true, id: company ?? org } : undefined;
+  const reported: Who | undefined = org ? { name: org, outside: true, id: company ?? org } : undefined;
   // Those from outside first: they are who a meeting or an email was with.
   if (deal) who = [{ name: deal, outside: true, id: company ?? about.find((a) => /^(account|deal):/.test(a)) }];
   who = reported ? [reported] : [...who.filter((w) => w.outside), ...who.filter((w) => !w.outside)];

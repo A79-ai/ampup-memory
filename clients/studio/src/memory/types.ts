@@ -140,6 +140,8 @@ export type EpisodeSays = {
   /** A pull request's or ticket's state, a CRM record's stage. */
   state?: string;
   priority?: string;
+  /** The company a ticket reports for. */
+  customer?: string;
   minutes?: number;
   amount?: number;
 };
