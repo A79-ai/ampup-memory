@@ -981,6 +981,11 @@ export function MemoryStudio({
     },
     [wide],
   );
+  /** Moves within a page, whose options stay on the link. */
+  const goIn = (f: Focus) => {
+    const o = optionsOf(location.hash);
+    navigate(`${location.pathname}${location.search}${toHash(f)}${o.size ? `?${o}` : ""}`);
+  };
   // Traces' Whose, in its Filter (an admin's): every session the answer log holds, the reader's own, or the
   // team's person by person.
   const tracesWhose = (w: Whose) => toTraces({ show: w });
@@ -1223,8 +1228,9 @@ export function MemoryStudio({
             schema={schema?.types}
             episode={focus?.kind === "episode" ? focus.id : undefined}
             canImport={learns}
-            onPick={(id) => go({ kind: "episode", id })}
-            onClose={() => go({ kind: "episodes" })}
+            // The list beside it keeps its tab and filters, in the link (`#/episodes?tab=…`).
+            onPick={(id) => goIn({ kind: "episode", id })}
+            onClose={() => goIn({ kind: "episodes" })}
             onFocus={go}
           />
         </section>

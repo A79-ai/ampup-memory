@@ -155,7 +155,7 @@ thread gives it), `ids` (these records alone), `occurred` (`{"gte", "gt", "lte",
 most 200) rows from `cursor`, each with its `title`, first `line`, `about`, how many `facts` cite it and what its text
 `says` of it (`title`, `customer`, `people`, `state`, `priority`, `minutes`, `amount`, each where it does; with `"grouped":
 true`, a pull request once, its reviews and review threads as its `parts`: their ids, and `about` whom they name), beside the
-`count` matched, the `week`'s, the `latest`, the week's `busiest` account, and how many there are of each of the `kinds`
+`count` matched, the `week`'s, the `latest`, the week's `busiest` accounts, and how many there are of each of the `kinds`
 and in the `groups` of sources holding the most), `branches`, `schema`, `facts`, `advice`, `scopes`, and `home` (what Studio's Home shows, in one request:
 the root's counts, the week's facts, lessons and advice served, the reviews waiting and the dream's last pass, as
 counts and short lists, each part null where the caller may not read it; parts not worked out within a second are

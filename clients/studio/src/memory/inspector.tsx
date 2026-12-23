@@ -1205,10 +1205,51 @@ function record(text: string): [string, unknown][] | null {
   }
 }
 
+type Turn = { speaker_id: string; text: string; start_time?: number };
+/** A call's transcript (`{turns: [{speaker_id, text, start_time}]}`), what one person says in a row as one turn. */
+function callTurns(entries: [string, unknown][] | null): Turn[] | null {
+  const turns = entries?.find(([k]) => k === "turns")?.[1];
+  if (!Array.isArray(turns) || !turns.length || !turns.every((t) => typeof t?.speaker_id === "string" && typeof t.text === "string")) return null;
+  const out: Turn[] = [];
+  for (const t of turns as Turn[]) {
+    const last = out[out.length - 1];
+    if (last?.speaker_id === t.speaker_id) last.text += ` ${t.text}`;
+    else out.push({ ...t });
+  }
+  return out;
+}
+/** 75 seconds in as "1:15". */
+const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
 /** An episode's text, laid out by what it is: a record's fields, a conversation's turns, or prose. */
 function Body({ text }: { text: string }) {
   const trimmed = text.trim();
   const entries = record(trimmed);
+  const speakers: string[] = [];
+  const turn = (key: number, who: string, role: string | undefined, said: string) => {
+    if (!speakers.includes(who)) speakers.push(who);
+    return (
+      <div key={key} className={`turn ${speakers.indexOf(who) % 2 ? "turn-alt" : ""}`}>
+        <span className="avatar">{initials(who)}</span>
+        <div>
+          <div className="turn-who">
+            {who} {role && <span className="turn-role">· {role}</span>}
+          </div>
+          <div className="turn-text">{said}</div>
+        </div>
+      </div>
+    );
+  };
+  const call = callTurns(entries);
+  if (call)
+    return (
+      <div className="card-pad turns">
+        {call.map((t, i) => {
+          const at = t.start_time;
+          return turn(i, t.speaker_id, typeof at === "number" ? clock(at) : undefined, t.text);
+        })}
+      </div>
+    );
   if (entries)
     return (
       <div className="kv">
@@ -1229,9 +1270,10 @@ function Body({ text }: { text: string }) {
   const lines = trimmed.split("\n");
   const turns = lines.map((l) => TURN.exec(l.trim()));
   const first = turns.findIndex(Boolean);
-  if (turns.filter(Boolean).length >= 2) {
+  // Someone speaks again in a conversation; a note's fields (`Source: …`, `Date: …`) are each there once.
+  const said = turns.flatMap((m) => (m ? [m[1]] : []));
+  if (new Set(said).size < said.length) {
     const lead = lines.slice(0, first).join("\n").trim();
-    const speakers: string[] = [];
     return (
       <div className="card-pad">
         {lead && <div className="body-lead">{lead}</div>}
@@ -1244,24 +1286,7 @@ function Body({ text }: { text: string }) {
                   {l}
                 </div>
               ) : null;
-            const who = m[1] ?? "";
-            if (!speakers.includes(who)) speakers.push(who);
-            const initials = who
-              .split(" ")
-              .map((w) => w[0])
-              .slice(0, 2)
-              .join("");
-            return (
-              <div key={i} className={`turn ${speakers.indexOf(who) % 2 ? "turn-alt" : ""}`}>
-                <span className="avatar">{initials}</span>
-                <div>
-                  <div className="turn-who">
-                    {m[1]} {m[2] && <span className="turn-role">· {m[2]}</span>}
-                  </div>
-                  <div className="turn-text">{m[3]}</div>
-                </div>
-              </div>
-            );
+            return turn(i, m[1]!, m[2], m[3]!);
           })}
         </div>
       </div>

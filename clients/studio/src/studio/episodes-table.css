@@ -11,6 +11,7 @@
   --ep-line: light-dark(var(--line), #34343a);
   --ep-hair: light-dark(color-mix(in srgb, var(--line) 70%, transparent), #262628);
   --ep-edge: light-dark(var(--line), #45454b);
+  --ep-branch: light-dark(color-mix(in srgb, var(--ink) 28%, transparent), #45454b);
   --ep-table: light-dark(var(--surface), #151517);
   --ep-field: light-dark(var(--surface), #212124);
   --ep-head: light-dark(color-mix(in srgb, var(--line) 30%, var(--surface)), #212124);
@@ -179,13 +180,13 @@ li:has(+ li > .ep-kid) > .ep-kid::after {
   position: absolute;
   top: 0;
   left: 31px;
-  border-left: 1px solid var(--ep-edge);
+  border-left: 1px solid var(--ep-branch);
   pointer-events: none;
 }
 .ep-kid::before {
   width: 13px;
   height: 22px;
-  border-bottom: 1px solid var(--ep-edge);
+  border-bottom: 1px solid var(--ep-branch);
   border-bottom-left-radius: 7px;
 }
 li:has(+ li > .ep-kid) > .ep-kid::after {

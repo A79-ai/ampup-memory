@@ -4,13 +4,35 @@
   display: flex;
   justify-content: flex-end;
   margin-bottom: -30px;
-  position: relative;
-  z-index: 1;
+  /* Its close stays in reach however far down the record is read. */
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  /* It lies over the head's own button: only its close takes a click. */
+  pointer-events: none;
+}
+.fp-detail-bar > * {
+  pointer-events: auto;
+}
+.fp-detail-bar .lv-close {
+  background: var(--bg, var(--surface));
+}
+/* The title has the line to itself, short of the close; its button goes under it. */
+.fp-detail .fp-entity .head {
+  flex-wrap: wrap;
+}
+.fp-detail .fp-entity .head-text {
+  flex-basis: calc(100% - 60px);
+  padding-right: 32px;
+}
+.fp-detail .fp-entity .ep-out {
+  margin-left: 60px;
 }
 @media (max-width: 860px) {
   .fp-detail-bar {
     justify-content: flex-start;
     margin-bottom: 0;
+    position: static;
   }
 }
 /* The entity's page as the Explorer draws it, in Advice's detail column. */

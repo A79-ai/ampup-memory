@@ -229,6 +229,13 @@
   color: var(--ink);
   font-size: 14px;
 }
+/* The ring goes round the box, not the words in it. */
+.lv-search input:focus-visible {
+  outline: none;
+}
+.lv-search:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+}
 /* The popover opens under the list's tools (sticky, so its containing block). */
 .lv-tools {
   z-index: 4;

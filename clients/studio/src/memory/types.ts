@@ -179,7 +179,7 @@ export type EpisodeList = {
   /** The sources holding the most of them, each a source without its last segment. */
   groups: { source: string; count: number }[];
   cursor: string | null;
-  /** The account most of the last seven days' records are about. */
+  /** The accounts most of the last seven days' records are about, most first. */
   busiest?: { about: string[] } | null;
 };
 

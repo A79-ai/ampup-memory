@@ -573,8 +573,9 @@ fn title(source: &str, body: &[u8]) -> Titled {
         }
         false => {
             says = says_in_text(source, &text);
+            // Not the line a file's front matter opens with.
             text.lines()
-                .find(|l| !l.trim().is_empty())
+                .find(|l| !matches!(l.trim(), "" | "---"))
                 .unwrap_or_default()
                 .to_string()
         }
@@ -638,6 +639,7 @@ fn says_in_record(
     };
     Says {
         title: field("_name")
+            .or_else(|| field("name"))
             .or_else(|| message.map(|u| u.text.clone()))
             .map(|t| clip(&t)),
         people,
