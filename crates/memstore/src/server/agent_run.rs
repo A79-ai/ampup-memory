@@ -31,7 +31,8 @@ use bytes::Bytes;
 use hyper::body::{Body, Frame};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use super::{Reads, State, Writes, mcp};
+use super::session_reads::audit_others;
+use super::{Reads, State, Writes, audit, mcp};
 use crate::Principal;
 use crate::extract::Extractor;
 use crate::people::directory::SignIn;
@@ -225,13 +226,14 @@ pub(super) async fn run(
         return Err(super::ToolError("no model is configured on this server".into()).into());
     };
     let cx = cx.with_model(ask.model);
-    let call = |n: u64, method: &str, params: Value| {
+    let call = |reads: &Reads, n: u64, method: &str, params: Value| {
         let body =
             json!({"jsonrpc": "2.0", "id": n, "method": method, "params": params}).to_string();
+        let reads = reads.clone();
         async move {
             mcp(
                 state,
-                reads,
+                &reads,
                 who,
                 (Writes::No, via),
                 (None, true, false),
@@ -243,7 +245,7 @@ pub(super) async fn run(
         }
     };
     // The tools offered: those asked for that this caller is offered too, with the schemas `/mcp` lists.
-    let listed = call(0, "tools/list", json!({})).await;
+    let listed = call(reads, 0, "tools/list", json!({})).await;
     let offered: Vec<Value> = listed["result"]["tools"]
         .as_array()
         .into_iter()
@@ -353,9 +355,11 @@ pub(super) async fn run(
             } else {
                 calls += 1;
                 let left = BUDGET.saturating_sub(started.elapsed());
+                let reads = &reads.apart();
                 let r = tokio::time::timeout(
                     left,
                     call(
+                        reads,
                         calls as u64,
                         "tools/call",
                         json!({"name": name, "arguments": args}),
@@ -365,6 +369,8 @@ pub(super) async fn run(
                 .unwrap_or_else(
                     |_| json!({"error": {"message": "The time budget ran out during this call."}}),
                 );
+                // Before the caller or the model is given any of it: they may hang up.
+                audit_others(state, who, via, audit::mcp_path(name), reads).await;
                 let text = r["result"]["content"]
                     .as_array()
                     .into_iter()

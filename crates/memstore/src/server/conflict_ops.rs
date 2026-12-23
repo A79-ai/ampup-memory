@@ -697,7 +697,8 @@ async fn from_rows(
         }
         Ok(out)
     })
-    .await??;
+    .await
+    .map_err(crate::crash::stopped)??;
     let vis = session.vis();
     let facts = found
         .into_iter()

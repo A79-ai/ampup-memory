@@ -819,7 +819,7 @@ async fn keep_tailscale(dir: PathBuf, t: tailscale::Config, ingress: Arc<proxy::
                 }
             }
             Ok(Err(p)) => say(format!("{} (fix: {})", p.why, p.fix)),
-            Err(e) => say(format!("check failed: {e}")),
+            Err(e) => say(format!("check failed: {}", crate::stopped(&e))),
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }

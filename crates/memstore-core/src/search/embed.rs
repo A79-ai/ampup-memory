@@ -450,7 +450,8 @@ async fn embed_local(provider: &Provider, texts: Vec<String>) -> Result<Vec<Vec<
         v.iter_mut().for_each(|e| normalize(e));
         Ok(fold_pieces(&counts, v))
     })
-    .await?
+    .await
+    .map_err(crate::crash::stopped)?
 }
 
 /// Each text as [`pieces`] of at most `max_bytes`, all in one list, and how many pieces each text became:

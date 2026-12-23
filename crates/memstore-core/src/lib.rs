@@ -29,6 +29,7 @@ pub mod coded;
 pub mod conflicts;
 pub mod corroboration;
 pub mod cpu;
+pub mod crash;
 pub mod episode_types;
 pub mod fact_id;
 pub mod fact_rows;
@@ -59,6 +60,7 @@ pub mod otel_spans;
 pub mod retention;
 pub mod retry;
 pub mod reuse;
+pub mod rounds;
 pub mod running;
 pub mod scripts;
 pub mod search;
@@ -8943,7 +8945,9 @@ impl Store {
         let added = {
             let (last, ns, built_from, now) =
                 (last.clone(), ns.clone(), built_from.clone(), now.clone());
-            tokio::task::spawn_blocking(move || last.only_added(&ns, &built_from, &now)).await?
+            tokio::task::spawn_blocking(move || last.only_added(&ns, &built_from, &now))
+                .await
+                .map_err(crate::crash::stopped)?
         };
         let added = match added {
             Ok(added) => added,
@@ -9093,7 +9097,8 @@ impl Store {
             }
             ok
         })
-        .await?)
+        .await
+        .map_err(crate::crash::stopped)?)
     }
 
     /// [`Store::held_as_is`], or, `any_time`, [`Store::held_but_time`].
@@ -9221,7 +9226,8 @@ impl Store {
             }
             HeldAsIs { same, current }
         })
-        .await?)
+        .await
+        .map_err(crate::crash::stopped)?)
     }
 
     /// Commit whatever is queued, batch after batch, until the queue is empty.
@@ -10688,7 +10694,8 @@ impl Store {
                 tokio::task::spawn_blocking(move || {
                     of.branch_unchanged(&on, &b, &built_from, &stamp).is_ok()
                 })
-                .await?
+                .await
+                .map_err(crate::crash::stopped)?
             });
         Ok(same.then(|| Session {
             scope: scope.clone(),
@@ -10748,7 +10755,8 @@ impl Store {
         let added = match tokio::task::spawn_blocking(move || {
             of.only_added_past(&on, &built_from, &now, true)
         })
-        .await?
+        .await
+        .map_err(crate::crash::stopped)?
         {
             Ok(added) if added.fresh_until.is_none_or(|t| now_micros() < t) => added,
             Ok(_) => return Ok(Err("main's state aged out")),
@@ -12238,7 +12246,8 @@ impl Store {
                     let (of, on, from, now) =
                         (last.clone(), ns.clone(), built_from.clone(), stamp.clone());
                     tokio::task::spawn_blocking(move || of.only_added(&on, &from, &now))
-                        .await?
+                        .await
+                        .map_err(crate::crash::stopped)?
                         .map(|a| (Arc::new(a), false))
                 }
             };
@@ -12254,7 +12263,8 @@ impl Store {
                     let (of, on, from, now) =
                         (last.clone(), ns.clone(), built_from.clone(), stamp.clone());
                     tokio::task::spawn_blocking(move || of.only_added_past(&on, &from, &now, true))
-                        .await?
+                        .await
+                        .map_err(crate::crash::stopped)?
                         .map(|a| (Arc::new(a), true))
                 }
                 found => found,
@@ -12343,8 +12353,9 @@ impl Store {
                 if vis_oracle() {
                     // It was built from a ledger holding at least every row of this scope the reader's did.
                     let (rows, of) = (ledger.rows.clone(), ns.clone());
-                    let mine =
-                        tokio::task::spawn_blocking(move || ledger_print(&rows, &of)).await?;
+                    let mine = tokio::task::spawn_blocking(move || ledger_print(&rows, &of))
+                        .await
+                        .map_err(crate::crash::stopped)?;
                     if v.ledger_print.0 < mine.0 {
                         metrics::VIS_ORACLE_DIVERGENCE.inc();
                         eprintln!(
@@ -12379,7 +12390,8 @@ impl Store {
                 let (of, on, now) = (last.clone(), ns.clone(), stamp.clone());
                 let found =
                     tokio::task::spawn_blocking(move || of.only_added(&on, &built_from, &now))
-                        .await?;
+                        .await
+                        .map_err(crate::crash::stopped)?;
                 if let Ok(added) = found {
                     drop((building, held));
                     let added = Arc::new(added);
@@ -12440,8 +12452,10 @@ impl Store {
                 .await
         };
         match VIS_BACKGROUND.try_with(|_| ()).is_ok() {
-            true => tokio::spawn(VIS_BACKGROUND.scope((), build)).await?,
-            false => tokio::spawn(build).await?,
+            true => tokio::spawn(VIS_BACKGROUND.scope((), build))
+                .await
+                .map_err(crate::crash::stopped)?,
+            false => tokio::spawn(build).await.map_err(crate::crash::stopped)?,
         }
     }
 
@@ -12474,7 +12488,10 @@ impl Store {
             let _turn = priority::heavy_turn().await;
             let _running = running::running(format!("visibility full build {} {}", key.0, key.1));
             let started = Instant::now();
-            let (fresh, steps) = match tokio::task::spawn_blocking(full).await {
+            let (fresh, steps) = match tokio::task::spawn_blocking(full)
+                .await
+                .map_err(crate::crash::stopped)
+            {
                 Ok(Ok(built)) => built,
                 Ok(Err(e)) => {
                     eprintln!(
@@ -12567,6 +12584,7 @@ impl Store {
                     f.extended(&ns, &from, &to, print, at, false)
                 })
                 .await
+                .map_err(crate::crash::stopped)
                 {
                     Ok(Ok((next, _))) => Arc::new(next),
                     Ok(Err(why)) => {
@@ -12679,7 +12697,9 @@ impl Store {
         // is a commit of this scope or a change to one of its own tables, so it is never kept past one.
         let print = {
             let (rows, ns) = (ledger.rows.clone(), ns.clone());
-            tokio::task::spawn_blocking(move || ledger_print(&rows, &ns)).await?
+            tokio::task::spawn_blocking(move || ledger_print(&rows, &ns))
+                .await
+                .map_err(crate::crash::stopped)?
         };
         // The state and the stamp it was built from, read together: a build that finished meanwhile must not
         // lend its stamp to an older state.
@@ -12749,7 +12769,8 @@ impl Store {
                         .branch_unchanged(&ns, &on, &built_from, &stamp)
                         .map(|()| (p, "kept", vec![])),
                 })
-                .await?
+                .await
+                .map_err(crate::crash::stopped)?
             }
             Some(_) => Err("pinned, past its freshness, or its periodic full build overdue"),
             None => Err("none cached"),
@@ -13043,7 +13064,9 @@ impl Store {
                     // A build of the same tables: the state made from the last one must be the same, nothing more
                     // nor less.
                     let prev = prev.clone();
-                    let (fresh, _) = tokio::task::spawn_blocking(move || full(prev)).await??;
+                    let (fresh, _) = tokio::task::spawn_blocking(move || full(prev))
+                        .await
+                        .map_err(crate::crash::stopped)??;
                     // A branch's kept state keeps the print it was built with: the scope's ledger moved, so
                     // the next read checks the branch again ([`Vis::branch_unchanged`]) instead of keeping
                     // it on the print alone.
@@ -13094,7 +13117,9 @@ impl Store {
             Err(why) => {
                 metrics::VIS_BUILDS.with_label_values(&["full"]).inc();
                 let prev = prev.clone();
-                let (vis, steps) = tokio::task::spawn_blocking(move || full(prev)).await??;
+                let (vis, steps) = tokio::task::spawn_blocking(move || full(prev))
+                    .await
+                    .map_err(crate::crash::stopped)??;
                 (vis, steps, format!("full: {why}"))
             }
         };
@@ -18087,6 +18112,7 @@ async fn planned(scan: iceberg::scan::TableScan) -> Result<Vec<FileScanTask>> {
     let tasks = scan.plan_files().await?.try_collect().await?;
     tokio::spawn(async {})
         .await
+        .map_err(crate::crash::stopped)
         .context("the runtime is shutting down: a plan made now may be missing files")?;
     Ok(tasks)
 }

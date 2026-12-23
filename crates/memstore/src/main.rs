@@ -1631,6 +1631,10 @@ fn main() -> Result<()> {
     if let Some(c) = &cli.context {
         memstore::people::client::override_context(c);
     }
+    // A crash says where, never what was being read. Before error reporting's hook, which runs the one set before it.
+    if matches!(cli.command, Cmd::Serve { .. } | Cmd::Agent(_)) {
+        memstore::crash::quiet();
+    }
     // Errors to Sentry from the long-running processes, when the environment says so (src/report.rs); kept for the
     // process's life, flushing on the way out.
     let _sentry = match cli.command {
@@ -1724,7 +1728,10 @@ fn serve_port(cmd: &mut Cmd) -> Result<()> {
 /// command is handed back.
 fn front_command(cli: Cli) -> std::result::Result<Cli, Result<()>> {
     let done = match cli.command {
-        Cmd::Front(f) => memstore_front::front(f),
+        Cmd::Front(f) => {
+            memstore::crash::quiet();
+            memstore_front::front(f)
+        }
         Cmd::Connect(a) => memstore_front::connect(a),
         Cmd::Devices(d) => memstore_front::devices(d),
         Cmd::Ca(c) => memstore_front::ca(c),

@@ -148,7 +148,12 @@ async fn at_once(
                 return Ok(Some(v));
             }
             Ok(_) => start(),
-            Err(e) => return Err(anyhow::anyhow!("contributors' read stopped: {e}")),
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "contributors' read stopped: {}",
+                    crate::crash::stopped(e)
+                ));
+            }
         },
         Some(a) => a,
         None => start(),
@@ -163,7 +168,10 @@ async fn at_once(
             crate::phases::mark("contributors changed since: asked again");
             Ok(None)
         }
-        Ok(Err(e)) => Err(anyhow::anyhow!("contributors' read stopped: {e}")),
+        Ok(Err(e)) => Err(anyhow::anyhow!(
+            "contributors' read stopped: {}",
+            crate::crash::stopped(e)
+        )),
         Err(_) => {
             crate::phases::mark("contributors being worked out: answered working");
             ASKED.lock().unwrap().insert(key, a);

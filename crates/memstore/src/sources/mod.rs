@@ -288,7 +288,8 @@ where
     loop {
         // Named in a memory jump's line while it runs ([`crate::running`]).
         let running = crate::running::running("sources round");
-        if let Err(e) = round(&dir, &acl, &write).await {
+        let read = crate::rounds::tried("sources", "a round", round(&dir, &acl, &write));
+        if let Err(e) = read.await {
             eprintln!("sources: {e:#}");
         }
         drop(running);

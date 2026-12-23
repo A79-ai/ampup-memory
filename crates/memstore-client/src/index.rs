@@ -71,6 +71,9 @@ pub struct Options {
     pub notes_with: NotesWith,
     /// Say what it would read, send and spend, and do nothing.
     pub estimate: bool,
+    /// With `estimate`: the sessions and tokens alone, telling and asking the server nothing (a sign-in's offer to
+    /// index, before the person has said yes).
+    pub local: bool,
     /// The person's own skills (`~/.claude/skills`) to import, by folder name (`all`: every one listed): none unless
     /// named.
     pub personal_skills: Vec<String>,
@@ -280,6 +283,10 @@ pub async fn run(opts: Options) -> Result<()> {
         repeats.len()
     );
 
+    if opts.estimate && opts.local {
+        say_estimate(&sessions, &opts);
+        return Ok(());
+    }
     let mut console = Console::of(&client).await;
     if opts.estimate {
         console.run = say_estimate(&sessions, &opts);
