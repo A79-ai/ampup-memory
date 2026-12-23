@@ -12917,6 +12917,8 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     flush().await;
     let said = stop(two, &held, None, &whole("held")).await;
     assert!(!not_kept(&said), "nothing was forgotten yet: {said}");
+    // It knows the session by now: ending one it doesn't opens a copy of it, under an id of its own.
+    page(two, &ended).await;
     let end = json!({"session_id": ended, "transcript": whole("ended"), "outcome": "sent it"});
     let said = ask(two, "/sessions/end", end).await;
     assert!(said["forgotten"].is_null(), "{said}");
@@ -12938,13 +12940,20 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     let mut last = (wide.clone(), "xbackwide".to_string());
     let mut taken = vec![];
     for n in ["lagstop", "lagask", "lagtool", "lagend", "lagpart"] {
-        let id = &start(&format!("draft the renewal, {n}")).await;
-        settled(&last.0, &last.1, id).await;
         let part = (n == "lagpart").then_some((0, 2));
-        stop(one, id, part, &format!("User: xback{n} is said")).await;
-        flush().await;
-        let behind = page(two, id).await;
-        assert!(!behind.contains("xback"), "{n} not behind: {behind}");
+        // It may have built its next state meanwhile: then once more, with another session.
+        let mut tries = 0;
+        let id = &loop {
+            let id = start(&format!("draft the renewal, {n}")).await;
+            settled(&last.0, &last.1, &id).await;
+            stop(one, &id, part, &format!("User: xback{n} is said")).await;
+            flush().await;
+            if !page(two, &id).await.contains("xback") {
+                break id;
+            }
+            tries += 1;
+            assert!(tries < 5, "{n}: never behind");
+        };
         forget(&format!("xback{n}"), part.is_some()).await;
         let q = "how do I xonboard someone";
         let ask_with = json!({"session_id": id, "question": q, "conversation_so_far": whole(n)});
