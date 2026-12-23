@@ -685,9 +685,11 @@ const OPEN_TITLE: usize = 200;
 /// The most titles held ([`titles`]).
 const OPEN_TITLES: usize = 20_000;
 
-/// A trace of an org whose members read each other's.
+/// A trace of an org whose members read each other's: a transcript the hooks sent, or (`sent`) a Claude Code session
+/// its person's own trace key sent over OpenTelemetry, its parts the episodes its exports made.
 struct Open {
     kept: Kept,
+    sent: bool,
 }
 
 impl Open {
@@ -719,6 +721,15 @@ impl Open {
         )
     }
 
+    /// What its title is held by ([`titles`]).
+    fn held_as(&self) -> String {
+        let ids = self.kept.parts.iter().map(|p| p.1.as_str());
+        match self.sent {
+            true => ids.collect::<Vec<_>>().join(","),
+            false => ids.take(1).collect(),
+        }
+    }
+
     fn json(&self, me: &str, title: Option<String>) -> Value {
         json!({
             "id": self.id(),
@@ -733,7 +744,73 @@ impl Open {
     }
 }
 
-/// The traces of `scope` its members may read, newest first: every transcript kept, but one whose every logged
+/// Every trace of `scope`, whoever may read it: its transcripts, and the Claude Code sessions its members' own trace
+/// keys sent ([`crate::otel::own_session`]), but one the hooks sent a transcript of too: that is its record.
+async fn traces(store: &Store, scope: &Scope) -> Result<Vec<Open>> {
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    let hooks = kept_at(store, scope, &vis).await?;
+    let user = crate::people::directory::user_id;
+    let have: HashSet<(String, String)> = hooks
+        .iter()
+        .filter(|k| k.harness == "claude-code" && !k.parts.is_empty())
+        .map(|k| (user(&k.author), k.session.clone()))
+        .collect();
+    let mut out: Vec<Open> = hooks
+        .into_iter()
+        .filter(|k| !k.parts.is_empty())
+        .map(|kept| Open { kept, sent: false })
+        .collect();
+    let Some(org) = scope.org_name() else {
+        return Ok(out);
+    };
+    let rows = store
+        .current_episodes_seen_where(scope, &vis, |source, doc| {
+            doc.is_some_and(|d| d.starts_with("otel/")) && crate::otel::is_session_copy(source)
+        })
+        .await?;
+    let mut by: std::collections::BTreeMap<(String, String), Vec<(i64, String)>> =
+        Default::default();
+    for (id, e) in &rows {
+        let doc = e.document.as_deref().unwrap_or_default();
+        if vis.is_gone(id) {
+            continue;
+        }
+        if let Some((author, session)) = crate::otel::own_session(org, doc, &e.acl) {
+            let key = (author.to_string(), session.to_string());
+            if !have.contains(&key) {
+                by.entry(key).or_default().push((e.occurred_at, id.clone()));
+            }
+        }
+    }
+    out.extend(by.into_iter().map(|((author, session), mut parts)| {
+        parts.sort();
+        Open {
+            kept: Kept {
+                author,
+                harness: "claude-code".into(),
+                session,
+                repo: String::new(),
+                parts: (0..).zip(parts).map(|(i, (at, id))| (i, id, at)).collect(),
+            },
+            sent: true,
+        }
+    }));
+    Ok(out)
+}
+
+/// What a trace sent over OpenTelemetry says ([`crate::otel::session_text`]), from the spans of its episodes.
+async fn sent_text(store: &Store, scope: &Scope, o: &Open) -> Result<Vec<String>> {
+    let ids: Vec<String> = o.kept.parts.iter().map(|p| p.1.clone()).collect();
+    let spans: Vec<String> = store
+        .otel_spans_citing(scope, &ids)
+        .await?
+        .into_iter()
+        .map(|(_, span)| span)
+        .collect();
+    Ok(crate::otel::session_text(&spans))
+}
+
+/// The traces of `scope` its members may read, newest first: every one kept, but one whose every logged
 /// session its person ended discarded.
 async fn open(store: &Store, scope: &Scope) -> Result<Vec<Open>> {
     let log = crate::sessions::list(store, scope).await?;
@@ -746,21 +823,18 @@ async fn open(store: &Store, scope: &Scope) -> Result<Vec<Open>> {
                 .push(l);
         }
     }
-    let mut out: Vec<Open> = kept(store, scope)
+    let mut out: Vec<Open> = traces(store, scope)
         .await?
         .into_iter()
-        .filter(|k| !k.parts.is_empty())
-        .filter_map(|k| {
+        .filter(|o| {
+            let k = &o.kept;
             let key = (
                 crate::people::directory::user_id(&k.author),
                 k.harness.as_str(),
                 k.session.as_str(),
             );
             let sessions = ran.get(&key).map(Vec::as_slice).unwrap_or_default();
-            if !sessions.is_empty() && sessions.iter().all(|l| crate::sessions::discarded(l)) {
-                return None;
-            }
-            Some(Open { kept: k })
+            sessions.is_empty() || !sessions.iter().all(|l| crate::sessions::discarded(l))
         })
         .collect();
     out.sort_by_cached_key(|o| (std::cmp::Reverse(o.last_at()), o.id()));
@@ -776,6 +850,7 @@ async fn titles(store: &Store, scope: &Scope, traces: &[&Open]) -> Result<Vec<Op
     > = std::sync::LazyLock::new(Default::default);
     let firsts: Vec<&str> = traces
         .iter()
+        .filter(|o| !o.sent)
         .filter_map(|o| o.kept.parts.first().map(|p| p.1.as_str()))
         .collect();
     let mut out: std::collections::HashMap<String, Option<String>> = {
@@ -805,9 +880,28 @@ async fn titles(store: &Store, scope: &Scope, traces: &[&Open]) -> Result<Vec<Op
         held.extend(read.iter().cloned());
         out.extend(read);
     }
+    // One sent over OpenTelemetry: by the episodes it has now, as a later export's may hold its first prompt.
+    for o in traces.iter().filter(|o| o.sent) {
+        let key = o.held_as();
+        if out.contains_key(&key) {
+            continue;
+        }
+        let held = HELD.lock().unwrap().get(&key).cloned();
+        let title = match held {
+            Some(t) => t,
+            None => {
+                let t = asked_first(&sent_text(store, scope, o).await?.join("\n\n"));
+                if t.is_some() {
+                    HELD.lock().unwrap().insert(key.clone(), t.clone());
+                }
+                t
+            }
+        };
+        out.insert(key, title);
+    }
     Ok(traces
         .iter()
-        .map(|o| out.get(&o.kept.parts.first()?.1).cloned().flatten())
+        .map(|o| out.get(&o.held_as()).cloned().flatten())
         .collect())
 }
 
@@ -889,6 +983,29 @@ pub async fn open_read(
     };
     let from = req["from"].as_u64().unwrap_or(0);
     let k = &o.kept;
+    if o.sent {
+        let all = sent_text(store, scope, &o).await?;
+        let (mut text, mut next) = (String::new(), None);
+        for (i, p) in all.iter().enumerate().skip(from as usize) {
+            if !text.is_empty() && text.len() + p.len() > PAGE_BYTES {
+                next = Some(i);
+                break;
+            }
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(p);
+        }
+        let title = asked_first(&all.join("\n\n"));
+        let mut v = o.json(&crate::people::directory::user_id(who.user()), title);
+        v["text"] = json!(unnamed(&text));
+        v["next_from"] = json!(next);
+        return Ok(Some(Read {
+            value: v,
+            episodes: k.parts.iter().map(|p| p.1.clone()).collect(),
+            author: Some(k.author.clone()),
+        }));
+    }
     let Some(page) = read(store, scope, Some(&k.author), &k.harness, &k.session, from).await?
     else {
         return Ok(None);
@@ -900,23 +1017,22 @@ pub async fn open_read(
     Ok(Some(Read { value: v, ..page }))
 }
 
-/// The parts of `who`'s own trace `id` ([`Open::id`]), for `/forget {trace}`: never another person's, which reads as
-/// none. Theirs whether or not the org opens traces.
+/// The parts of `who`'s own trace `id` ([`Open::id`]), for `/forget {trace}`, and whether their trace key sent it:
+/// never another person's, which reads as none. Theirs whether or not the org opens traces.
 pub async fn own_parts(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     id: &str,
-) -> Result<Vec<String>> {
+) -> Result<(bool, Vec<String>)> {
     let me = crate::people::directory::user_id(who.user());
-    let mine: Vec<Open> = kept(store, scope)
+    let mine: Vec<Open> = traces(store, scope)
         .await?
         .into_iter()
-        .filter(|k| crate::people::directory::user_id(&k.author) == me)
-        .map(|kept| Open { kept })
+        .filter(|o| crate::people::directory::user_id(&o.kept.author) == me)
         .collect();
     Ok(named(mine, id)
-        .map(|o| o.kept.parts.into_iter().map(|p| p.1).collect())
+        .map(|o| (o.sent, o.kept.parts.into_iter().map(|p| p.1).collect()))
         .unwrap_or_default())
 }
 

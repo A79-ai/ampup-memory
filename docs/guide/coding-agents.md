@@ -132,6 +132,11 @@ none is installed, and checks once a day for a newer one. With a client built fr
   shared as it is kept, private repositories included: select it only where you mean to
   (`AMPUP_MEMORY_ORG`), and set `AMPUP_MEMORY_CAPTURE=off` where you don't. `POST /forget {"trace": "<id>"}` takes one
   of yours back whole. One still running goes on sharing what it gains after that.
+  A member with no plugin sends theirs with Claude Code's OpenTelemetry alone: the settings under "By hand" below, with a
+  personal ingest key of their own (`/admin {"op": "create_key", "role": "ingest", "personal": true}`) and no
+  `x-memstore-readers`. In the environment one `claude` starts in, they send that session only; in
+  `~/.claude/settings.json`, every session on the machine, private repositories included. Claude Code ignores them in a
+  project's own settings files. Where an administrator's managed settings name another endpoint, nothing is sent here.
 - **Starter memory.** At session start the repo's `CLAUDE.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
   `.claude/rules` and `.cursor/rules`, and your Claude Code memory files for the repo, are imported into your own
   memory (`?scope=mine`), which no teammate reads. At most 40 files of up to 64 KB; a file is sent again only when

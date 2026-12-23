@@ -142,7 +142,7 @@ mod team_skills;
 mod transcripts;
 #[path = "wrapped.rs"]
 pub mod wrapped;
-pub use transcripts::{memory_answer, memory_tool, without_memory};
+pub use transcripts::{memory_answer, memory_tool, paragraphs, without_memory};
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
