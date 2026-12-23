@@ -421,13 +421,7 @@ pub async fn aws() -> Result<Arc<dyn Catalog>> {
 static STORAGE_REQUESTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(*STORAGE_TURNS));
 
 /// [`STORAGE_REQUESTS`]' permits in all.
-static STORAGE_TURNS: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("AMPUP_MEMORY_STORAGE_REQUESTS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&n: &usize| n > 0)
-        .unwrap_or(64)
-});
+static STORAGE_TURNS: LazyLock<usize> = LazyLock::new(|| crate::settings::STORAGE_REQUESTS.get());
 
 async fn turn() -> Turn {
     let who = crate::loads::caller();

@@ -139,8 +139,8 @@ pub type Progress<'a> = &'a (dyn Fn(&str) + Send + Sync);
 /// A [`Progress`] that drops every step.
 pub fn quiet(_: &str) {}
 
-/// A table (the system ledger, a scope's summaries) as its current snapshot lists it
-/// ([`Store::ledger_status`], [`Store::aggregates_status`]): counts only.
+/// A table (the system ledger, say) as its current snapshot lists it
+/// ([`Store::ledger_status`]): counts only.
 #[derive(Clone, Debug, Default)]
 pub struct LedgerStatus {
     /// Live data files: what a cold read reads, one per ledger commit since the last compaction.
@@ -254,7 +254,7 @@ struct Split {
 /// and in the new one (`after`: always `before` plus `late`).
 #[derive(Debug)]
 pub struct Compacted {
-    /// Rows left out (a summaries' compaction drops the runs no reader is served).
+    /// Rows left out (the ledger's compaction drops purged teams').
     pub removed: usize,
     pub files_before: usize,
     pub snapshots_before: usize,
@@ -577,137 +577,10 @@ impl Store {
         }))
     }
 
-    /// Compact a scope's summaries ([`Store::compact_table`]), as [`Store::compact_ledger`] does the ledger: a
-    /// summariser pass commits its runs to `aggregates` as it goes, and every read of a brief plans and loads all
-    /// of the table's files (one production scope's had 4,800, and a cold brief read took 90 s). The older runs no reader
-    /// can be served go on the way ([`Store::aggregates_keep`]). None if the scope has no summaries.
-    pub async fn compact_aggregates(
-        &self,
-        scope: &Scope,
-        progress: Progress<'_>,
-    ) -> Result<Option<Compacted>> {
-        let mut keep = self.aggregates_keep(scope).await?;
-        self.compact_table_keeping(&scope.namespace(), AGGREGATES, &mut keep, progress)
-            .await
-    }
-
-    /// Which rows of a scope's summaries a reader may still be served, as a `keep` for [`Store::rewrite`]. A
-    /// summary run (its rows share a commit) is read only while it is the newest run of its (goal, subject,
-    /// audience) that a reader sees, so a run is kept when it is that for some reader: on any branch now; at any
-    /// of the workspace's snapshots; through any live pin (`crate::pins`); or on a page a cursor will still fetch,
-    /// which, as the index keeps its versions (`AMPUP_MEMORY_INDEX_KEEP_VERSIONS_SECS`), is honoured for
-    /// `AMPUP_MEMORY_AGGREGATES_KEEP_SECS` (an hour): every run recorded since, and the newest before. A row of no commit yet (a pass still writing) is kept.
-    /// The rest are older versions no read reaches.
-    async fn aggregates_keep(
-        &self,
-        scope: &Scope,
-    ) -> Result<impl FnMut(&RecordBatch) -> Result<BooleanArray> + Send + use<>> {
-        // A run's (goal, subject, audience).
-        type Run = (String, String, Option<String>);
-        let ns = scope.namespace();
-        let (ledger, rows) = tokio::try_join!(
-            self.rows(SYSTEM_NS, LEDGER),
-            self.side_rows(&ns, AGGREGATES)
-        )?;
-        let ledger = self.ledger_at(&ns, &ledger.rows).await;
-        let mut views: Vec<HashSet<String>> = ledger
-            .branches()
-            .into_iter()
-            .map(|b| ledger.visible(b))
-            .collect();
-        // A live pin (`crate::pins`), as a snapshot: its runs are kept while it is.
-        for pin in self.live_pins(scope, crate::now_micros()).await? {
-            views.push(ledger.reachable(&pin.heads));
-        }
-        if let Some(ws) = scope.org_name() {
-            for snap in self.snapshots(ws).await? {
-                for heads in snap
-                    .heads
-                    .get(&scope.to_string())
-                    .into_iter()
-                    .flat_map(|b| b.values())
-                {
-                    views.push(ledger.reachable(heads));
-                }
-            }
-        }
-        let secs = std::env::var("AMPUP_MEMORY_AGGREGATES_KEEP_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3_600i64);
-        let cutoff = crate::now_micros() - secs * 1_000_000;
-        let committed: HashSet<String> = views.iter().flatten().cloned().collect();
-        let mut kept: HashSet<(String, Run)> = HashSet::new();
-        for view in &views {
-            // Per (goal, subject, audience): the newest run, and the newest before the cutoff.
-            let mut newest: HashMap<Run, (i64, String)> = HashMap::new();
-            let mut before: HashMap<Run, (i64, String)> = HashMap::new();
-            for b in rows.iter() {
-                let (commit, goal, subject) = (
-                    strings(b, "commit_id"),
-                    strings(b, "goal"),
-                    strings(b, "subject"),
-                );
-                let (audience, at) = (
-                    optional_strings(b, "audience"),
-                    timestamps(b, "recorded_at"),
-                );
-                for i in 0..b.num_rows() {
-                    if !view.contains(&commit[i]) {
-                        continue;
-                    }
-                    let run = (goal[i].clone(), subject[i].clone(), audience[i].clone());
-                    let this = (at[i].unwrap_or_default(), commit[i].clone());
-                    let newer = |m: &mut HashMap<Run, (i64, String)>| {
-                        let e = m.entry(run.clone()).or_insert_with(|| this.clone());
-                        if this > *e {
-                            *e = this.clone();
-                        }
-                    };
-                    newer(&mut newest);
-                    if this.0 < cutoff {
-                        newer(&mut before);
-                    }
-                }
-            }
-            for (run, (_, c)) in newest.into_iter().chain(before) {
-                kept.insert((c, run));
-            }
-        }
-        Ok(move |b: &RecordBatch| {
-            let (commit, goal, subject) = (
-                strings(b, "commit_id"),
-                strings(b, "goal"),
-                strings(b, "subject"),
-            );
-            let (audience, at) = (
-                optional_strings(b, "audience"),
-                timestamps(b, "recorded_at"),
-            );
-            Ok((0..b.num_rows())
-                .map(|i| {
-                    at[i].unwrap_or_default() >= cutoff
-                        || !committed.contains(&commit[i])
-                        || kept.contains(&(
-                            commit[i].clone(),
-                            (goal[i].clone(), subject[i].clone(), audience[i].clone()),
-                        ))
-                })
-                .map(Some)
-                .collect())
-        })
-    }
-
     /// The system ledger's files as its current snapshot lists them ([`Store::table_status`]). None if there is
     /// no ledger.
     pub async fn ledger_status(&self) -> Result<Option<LedgerStatus>> {
         self.table_status(SYSTEM_NS, LEDGER).await
-    }
-
-    /// A scope's summaries' files as their current snapshot lists them ([`Store::table_status`]). None if the
-    /// scope has no summaries.
-    pub async fn aggregates_status(&self, scope: &Scope) -> Result<Option<LedgerStatus>> {
-        self.table_status(&scope.namespace(), AGGREGATES).await
     }
 
     /// [`Store::sweep_ledger`] for any table of `scope` (a system table for None). Returns how many files were
@@ -2923,16 +2796,15 @@ impl Store {
     ) -> Result<Forgotten> {
         let _losing = crate::Losing::of(ns);
         for name in ERASED_TABLES {
-            self.rewrite_ns(ns, None, name, false, Some(&mut erasure), progress)
+            self.rewrite_ns(ns, name, false, Some(&mut erasure), progress)
                 .await?;
         }
         Ok(erasure.counts)
     }
 
     /// One table of `scope` (a system table for None) rewritten in the nightly window: compacted when `compact`
-    /// (every row kept, but a scope's summaries' older runs no reader is served, [`Store::compact_aggregates`]),
-    /// and leaving out what `erasure` deletes. One rewrite does both. None when there was nothing to do: not
-    /// compacted, and nothing of the table's to delete.
+    /// (every row kept), and leaving out what `erasure` deletes. One rewrite does both. None when there was nothing
+    /// to do: not compacted, and nothing of the table's to delete.
     pub async fn rewrite_in(
         &self,
         scope: Option<&Scope>,
@@ -2945,8 +2817,7 @@ impl Store {
             .is_some()
             .then(|| crate::Losing::of(scope.map_or(SYSTEM_NS.to_string(), Scope::namespace)));
         let ns = scope.map_or(SYSTEM_NS.to_string(), Scope::namespace);
-        self.rewrite_ns(&ns, scope, name, compact, erasure, progress)
-            .await
+        self.rewrite_ns(&ns, name, compact, erasure, progress).await
     }
 
     /// Delete the bodies of the episodes `ids` of `ns`, those still there. One gone already, or deleted between a
@@ -2977,11 +2848,10 @@ impl Store {
         Ok(())
     }
 
-    /// [`Store::rewrite_in`] of `ns.name`; `scope` (`ns`'s) only for a compaction of its summaries.
+    /// [`Store::rewrite_in`] of `ns.name`.
     async fn rewrite_ns(
         &self,
         ns: &str,
-        scope: Option<&Scope>,
         name: &str,
         compact: bool,
         mut erasure: Option<&mut Erasure<'_>>,
@@ -3085,10 +2955,6 @@ impl Store {
             self.delete_bodies(ns, &naming).await?;
             e.naming = Some(naming);
         }
-        let mut older_runs = match (compact, scope) {
-            (true, Some(s)) if name == AGGREGATES => Some(self.aggregates_keep(s).await?),
-            _ => None,
-        };
         let mut erased = erasure.as_mut().and_then(|e| e.keep(name));
         if !compact && erased.is_none() {
             return Ok(None);
@@ -3100,9 +2966,6 @@ impl Store {
         };
         let mut keep = |b: &RecordBatch| -> Result<BooleanArray> {
             let mut k = keep_all(b)?;
-            if let Some(f) = older_runs.as_mut() {
-                k = arrow_arith::boolean::and(&k, &f(b)?)?;
-            }
             if let Some(f) = purged_teams.as_mut() {
                 k = arrow_arith::boolean::and(&k, &f(b)?)?;
             }
@@ -3304,8 +3167,7 @@ impl<'a> Erasure<'a> {
                     .map(|e| Some(!gone.contains(e)))
                     .collect())
             })),
-            // Summaries paraphrase every episode of their batch: a row drawn from one of them goes too (the
-            // subject's next summary rebuilds what is left).
+            // Summaries paraphrase every episode of their batch: a row drawn from one of them goes too.
             AGGREGATES => Some(Box::new(move |b| {
                 Ok(strings(b, "episodes")
                     .iter()

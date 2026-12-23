@@ -3,8 +3,8 @@
 // (`otel_sets`, `otel_queues`), which answers only with what the reader may read; writes through the host's
 // `trace_sets` and `trace_queues` (memstore's `/traces/sets`, `/traces/queues`), where the host has them.
 import "./trace-lists.css";
-import { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { browse, call } from "../memory/api";
+import { createContext, useContext, useState } from "react";
+import { call } from "../memory/api";
 import { errorText, transport } from "../transport";
 import type { Selection } from "../memory/types";
 import {
@@ -18,30 +18,10 @@ import {
   type SetsAnswer,
   type TraceSet,
 } from "./traceLists";
+import { useRead } from "./traceMonitorsUi";
 
 /** Whether the host makes and changes sets and queues (`traceLists`): without, they are only read. */
 export const canChangeLists = () => transport().capabilities.traceLists === true;
-
-/** Read once per selection and `days`, again on `reload`: `undefined` while reading, `null` where the server
- * doesn't answer the op (from before sets and queues). */
-function useRead<T>(sel: Selection, body: Record<string, unknown> | null): { a: T | null | undefined; reload: () => void; error: unknown } {
-  const key = JSON.stringify([sel.org, sel.team, sel.branch, body]);
-  const [beat, setBeat] = useState(0);
-  const [got, setGot] = useState<{ key: string; a: T | null; error?: unknown } | null>(null);
-  useEffect(() => {
-    if (!body) return;
-    let live = true;
-    browse<T>(body, sel).then(
-      (a) => live && setGot({ key, a }),
-      (error: unknown) => live && setGot({ key, a: null, error }),
-    );
-    return () => {
-      live = false;
-    };
-  }, [key, beat]);
-  const mine = got?.key === key ? got : null;
-  return { a: mine ? mine.a : undefined, reload: useCallback(() => setBeat((n) => n + 1), []), error: mine?.error };
-}
 
 /** The scope's test sets (`otel_sets`). */
 export const useSets = (sel: Selection, on = true) => useRead<SetsAnswer>(sel, on ? { op: "otel_sets" } : null);
@@ -64,42 +44,6 @@ export function useListsOffered(sel: Selection): boolean | undefined {
 
 /** The selection a trace's page reads, for the Add buttons deep in its parts (a span's drawer). */
 export const ListsSel = createContext<Selection | null>(null);
-
-/** "Add to test set" and "Add to review queue" for a trace or one of its spans: each opens its small form under the
- * buttons. Nothing where the host doesn't change sets and queues, or outside a trace's page. */
-export function AddToLists({ target, what }: { target: ItemTarget; what: "trace" | "span" }) {
-  const sel = useContext(ListsSel);
-  const [open, setOpen] = useState<"set" | "queue" | null>(null);
-  const [said, setSaid] = useState("");
-  if (!sel || !canChangeLists()) return null;
-  const toggle = (w: "set" | "queue") => {
-    setSaid("");
-    setOpen(open === w ? null : w);
-  };
-  const done = (text: string) => {
-    setOpen(null);
-    setSaid(text);
-  };
-  return (
-    <div className="tl-add" data-lists-on={what}>
-      <div className="tf-bar" role="group" aria-label={`Add this ${what} to a list`}>
-        <button type="button" className={`tv-f${open === "set" ? " on" : ""}`} aria-expanded={open === "set"} onClick={() => toggle("set")}>
-          Add to test set
-        </button>
-        <button type="button" className={`tv-f${open === "queue" ? " on" : ""}`} aria-expanded={open === "queue"} onClick={() => toggle("queue")}>
-          Add to review queue
-        </button>
-        {said && (
-          <span className="tr-small tv-ok" role="status">
-            {said}
-          </span>
-        )}
-      </div>
-      {open === "set" && <AddToSet sel={sel} target={target} what={what} onDone={done} onCancel={() => setOpen(null)} />}
-      {open === "queue" && <AddToQueue sel={sel} target={target} what={what} onDone={done} onCancel={() => setOpen(null)} />}
-    </div>
-  );
-}
 
 /** Whether a span's drawer can add to sets and queues: on a trace's page, where the host changes them. */
 export function useCanAddToLists(): boolean {

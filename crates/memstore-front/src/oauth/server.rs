@@ -132,7 +132,8 @@ fn no_host() -> Response {
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    Ok(tokio::task::spawn_blocking(f).await?)
+    let done = tokio::task::spawn_blocking(f).await;
+    done.map_err(|e| anyhow::anyhow!(crate::stopped(&e)))
 }
 
 fn resource_metadata(base: &str, resource: String) -> Response {

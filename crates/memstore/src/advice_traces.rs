@@ -27,7 +27,7 @@
 //! on a server of many it would keep every org's that never set it. A directory that can't be read keeps nothing.
 //! An org whose `pii` setting is on has personal identifiers replaced in what is kept, as in all it stores.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -565,8 +565,14 @@ fn file_examples(
 
 /// `/admin {op: "advice_traces"}`: the examples of `scope`'s traces, every author's, for its admins; the traces
 /// (each session's parts merged, [`merged`]) from `offset` on, at most `limit` of them and about [`PAGE_BYTES`] of
-/// examples (a trace's examples stop there too, so a page holds one trace's at least, never one past reason).
-pub async fn export(store: &Store, scope: &Scope, offset: usize, limit: usize) -> Result<Value> {
+/// examples (a trace's examples stop there too, so a page holds one trace's at least, never one past reason). Beside
+/// it, for the audit, the parts it read by whose they are.
+pub async fn export(
+    store: &Store,
+    scope: &Scope,
+    offset: usize,
+    limit: usize,
+) -> Result<(Value, BTreeMap<String, Vec<String>>)> {
     // Each trace (an author's session: its source, less what a client from before put after the session) with its
     // parts as (sent, episode id), and when it last grew.
     let mut traces: HashMap<String, (i64, Vec<(i64, String)>)> = HashMap::new();
@@ -592,8 +598,9 @@ pub async fn export(store: &Store, scope: &Scope, offset: usize, limit: usize) -
     traces.sort();
     let total = traces.len();
     let mut out = vec![];
+    let mut whose: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let (mut read, mut bytes) = (0, 0);
-    for (_, _, mut parts) in traces.into_iter().skip(offset).take(limit) {
+    for (_, key, mut parts) in traces.into_iter().skip(offset).take(limit) {
         if bytes >= PAGE_BYTES {
             break;
         }
@@ -618,6 +625,10 @@ pub async fn export(store: &Store, scope: &Scope, offset: usize, limit: usize) -
             }
         }
         let ids = used;
+        if let Some((author, _)) = memstore_core::own_source(&key) {
+            let held = whose.entry(author.to_string()).or_default();
+            held.extend(ids.iter().cloned());
+        }
         for mut ex in examples(&merged(&bodies), PAGE_BYTES.saturating_sub(bytes)) {
             ex["episode_ids"] = json!(ids);
             bytes += ex.to_string().len();
@@ -625,9 +636,10 @@ pub async fn export(store: &Store, scope: &Scope, offset: usize, limit: usize) -
         }
     }
     let next = offset + read;
-    Ok(json!({
+    let answer = json!({
         "examples": out,
         "traces": total,
         "next_offset": (next < total).then_some(next),
-    }))
+    });
+    Ok((answer, whose))
 }

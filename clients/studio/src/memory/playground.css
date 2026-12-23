@@ -847,31 +847,6 @@
     justify-content: space-between;
     gap: var(--s2);
   }
-  .pg-facts {
-    display: grid;
-  }
-  .pg-fact {
-    padding: var(--s2) 0;
-    border-top: 1px solid var(--line);
-  }
-  .pg-fact:first-child {
-    border-top: 0;
-    padding-top: 0;
-  }
-  .pg-fact-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--s2);
-    font-size: var(--t-sm);
-  }
-  .pg-fact ul {
-    margin: var(--s1) 0 0;
-    padding-left: var(--s5);
-    display: grid;
-    gap: 3px;
-    font-size: var(--t-sm);
-  }
   .pg-episodes {
     display: flex;
     flex-wrap: wrap;

@@ -1447,15 +1447,15 @@ pub struct Settings {
     pub graph_ranking: Option<bool>,
     /// Whether the scope's reads mark what its schema says has gone stale (`crate::freshness`): a value not
     /// stated again within its predicate's `freshness_days` reads "as of <date>, not confirmed since", and a plan
-    /// date that has passed while its entity is still pending reads overdue, in `search_memory`, `/search`,
-    /// `query_memory`'s entity cards and facts, and the brief. Nothing is dropped or ranked differently. Unset,
+    /// date that has passed while its entity is still pending reads overdue, in `search_memory`, `/search`
+    /// and `query_memory`'s entity cards and facts. Nothing is dropped or ranked differently. Unset,
     /// the server's `AMPUP_MEMORY_FRESHNESS` decides (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freshness: Option<bool>,
     /// Whether the scope keeps facts that disagree apart (`crate::conflicts`): write-time reconcile may record a
     /// new fact as in conflict with a known one instead of ending it, and a value another fact disagrees with reads
-    /// `conflict: "<other value>" (<source>, <date>)` beside it, in `search_memory`, `/search`, `query_memory`'s
-    /// entity cards and facts, and the brief. Unset, the server's `AMPUP_MEMORY_CONFLICTS` decides (off by default).
+    /// `conflict: "<other value>" (<source>, <date>)` beside it, in `search_memory`, `/search` and `query_memory`'s
+    /// entity cards and facts. Unset, the server's `AMPUP_MEMORY_CONFLICTS` decides (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflicts: Option<bool>,
     /// Whether the scope's learned advice is curated as it is learned (`crate::advice`'s curation): a note whose
@@ -3621,13 +3621,7 @@ impl Directory {
     /// else its org's, else the server's `AMPUP_MEMORY_TRANSCRIPTS` (on unless set to `0`, `false`, `off` or `no`),
     /// which a scope the directory doesn't hold also gets.
     pub fn keeps_transcripts(&self, scope: &crate::Scope) -> bool {
-        let env = std::env::var("AMPUP_MEMORY_TRANSCRIPTS").map_or(true, |v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        });
-        self.setting(scope, |s| s.transcripts, env)
+        self.setting(scope, |s| s.transcripts, crate::settings::TRANSCRIPTS.get())
     }
 
     /// Whether `org`'s admins may read its members' session transcripts (`Settings::transcripts_admins`): on unless
@@ -6362,12 +6356,7 @@ pub fn evals_from_env() -> bool {
 /// Whether the server's `AMPUP_MEMORY_PROFILE` (`1`, `true`, `on` or `yes`) turns profiles on where no team or org
 /// setting says (`Settings::profile`).
 pub fn profiles_from_env() -> bool {
-    std::env::var("AMPUP_MEMORY_PROFILE").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
+    crate::settings::PROFILE.get()
 }
 
 /// Whether the server's `AMPUP_MEMORY_INSTRUCTIONS=purpose` tells agents what memory is for rather than when to call

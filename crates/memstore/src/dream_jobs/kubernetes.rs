@@ -628,7 +628,6 @@ pub async fn schedule(
                     compact,
                     budget_seconds,
                 },
-                vec![],
                 Some(tick.into()),
             )
             .await?

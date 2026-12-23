@@ -180,3 +180,11 @@ pub fn ca(cmd: CaCmd) -> Result<bool> {
     }
     .map(|_| true)
 }
+
+/// What to say of a task that ended with no result: fixed words, not a panic's message.
+pub(crate) fn stopped(e: &tokio::task::JoinError) -> &'static str {
+    match e.is_panic() {
+        true => "a task panicked",
+        false => "a task was cancelled",
+    }
+}

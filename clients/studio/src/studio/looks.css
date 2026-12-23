@@ -851,37 +851,7 @@ main:has(.lv-split) .lv-list > .lv-tools.lv-bar {
   font-variant-numeric: tabular-nums;
 }
 
-/* Cost, last: one line, opened for the breakdown. */
-.tr-spend-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 14px;
-  width: 100%;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--ink);
-  font: inherit;
-  font-size: 13.5px;
-  text-align: left;
-  cursor: pointer;
-}
-.tr-spend-line b {
-  font-size: 17px;
-  font-variant-numeric: tabular-nums;
-}
-.tr-spend-more {
-  margin-left: auto;
-  color: var(--muted);
-  font-size: 12.5px;
-}
-.tr-spend-line:hover .tr-spend-more {
-  color: var(--ink);
-}
-.tr-spend-open .tr-tiles {
-  margin-top: 14px;
-}
+/* Cost. */
 .tr-spend .tr-tile-n {
   font-size: 22px;
 }

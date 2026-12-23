@@ -34,8 +34,8 @@ const PAST: usize = 8;
 const NOTES: usize = 24;
 
 /// How sure the decisions model must be of an option (its probability) for it to be the answer, beside a note of the
-/// person's that settles the question ([`NOTE_AT`]): `AMPUP_MEMORY_ANSWER_AT`, else this. Not set by replay: replaying
-/// one person's 269 answered questions (`answer-replay`), the choice alone was never right more than about 70% of the
+/// person's that settles the question ([`NOTE_AT`]): `AMPUP_MEMORY_ANSWER_AT`, else this. Not set by replay: over
+/// one person's 269 answered questions, the choice alone was never right more than about 70% of the
 /// time at any threshold, so it answers only where a note of theirs settles the question too.
 pub fn answer_at() -> f64 {
     std::env::var("AMPUP_MEMORY_ANSWER_AT")
@@ -715,125 +715,4 @@ pub async fn respond(
         decide(decider.as_ref(), &asked, &notes, answer_at()).await,
         team,
     ))
-}
-
-/// One answered question of a replay ([`replay`]): what was asked, as the hook sends it, and what the person chose.
-/// `chosen` for an offer is `yes`, `yes_plus` or `redirect` (how they replied).
-pub struct Case {
-    pub at: String,
-    pub kind: String,
-    pub answer: Value,
-    pub chosen: String,
-    pub recommended: Option<String>,
-}
-
-/// Words of `s`, for picking the past answers most like a question.
-fn words(s: &str) -> BTreeSet<String> {
-    s.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() > 3)
-        .map(str::to_string)
-        .collect()
-}
-
-/// `ampup-memory answer-replay`: each case decided in time order, with only the cases before it as the person's past
-/// answers (the [`PAST`] most like it), and `notes` as theirs (the newest [`NOTES`]). Prints one JSON line a case, then a summary line: for
-/// each threshold, how many it answered and how many of those were what the person chose (an offer's `proceed` is
-/// right when they said yes, with or without more), beside always choosing the recommended option.
-pub async fn replay(cases: Vec<Case>, notes: &[String]) -> Result<()> {
-    let d = Decider::from_env()?.ok_or_else(|| {
-        anyhow::anyhow!("no decisions model: set AMPUP_MEMORY_DECIDE and its key")
-    })?;
-    let mut cases = cases;
-    cases.sort_by(|a, b| a.at.cmp(&b.at));
-    let mut seen: Vec<(String, Value)> = vec![];
-    let mut rows = vec![];
-    for c in &cases {
-        let mut answer = c.answer.clone();
-        let question = match c.kind.as_str() {
-            // An offer's own question, not the recap before it.
-            "offer" => closing(answer["message"].as_str().unwrap_or_default()),
-            _ => answer["questions"][0]["question"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
-        };
-        let mine = words(&question);
-        let mut past: Vec<(usize, usize, &Value)> = seen
-            .iter()
-            .enumerate()
-            .map(|(i, (q, p))| (words(q).intersection(&mine).count(), i, p))
-            .collect();
-        past.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        answer["past"] = json!(
-            past.iter()
-                .take(PAST)
-                .map(|p| p.2.clone())
-                .collect::<Vec<_>>()
-        );
-        let asked = Asked::parse(&c.kind, &answer)?;
-        // At 0: every prediction, and how sure, so each threshold is read from the one pass.
-        let got = decide(Some(&d), &asked, notes, 0.0).await;
-        let predicted = got["predicted"].as_str().map(str::to_string);
-        let right = match (c.kind.as_str(), &predicted) {
-            ("offer", Some(_)) => Some(c.chosen == "yes" || c.chosen == "yes_plus"),
-            // A multi-select's labels come joined with ", ", and a label may hold one itself.
-            (_, Some(p)) => Some(c.chosen == *p || c.chosen.split(", ").any(|x| x == p)),
-            (_, None) => None,
-        };
-        let row = json!({"at": c.at, "kind": c.kind, "question": question.chars().take(160).collect::<String>(),
-            "chosen": c.chosen, "recommended": c.recommended, "predicted": predicted, "right": right,
-            "confidence": got["p_choice"], "answered": got["op"] == "answer", "p_note": got["p_note"],
-            "note": got["note"], "p_settled": got["p_settled"], "why": got["why"]});
-        println!("{row}");
-        rows.push(row);
-        let past_entry = match c.kind.as_str() {
-            "offer" => {
-                json!({"question": question, "options": [], "chosen": c.chosen, "kind": "offer"})
-            }
-            _ => json!({"question": question,
-                "options": c.answer["questions"][0]["options"].as_array().into_iter().flatten()
-                    .filter_map(|o| o["label"].as_str()).collect::<Vec<_>>(),
-                "chosen": c.chosen, "kind": "ask"}),
-        };
-        seen.push((question, past_entry));
-    }
-    for kind in ["ask", "offer"] {
-        let of: Vec<&Value> = rows.iter().filter(|r| r["kind"] == kind).collect();
-        let baseline = of
-            .iter()
-            .filter(|r| match kind {
-                "offer" => r["chosen"] == "yes" || r["chosen"] == "yes_plus",
-                _ => r["recommended"].is_string() && r["recommended"] == r["chosen"],
-            })
-            .count();
-        let mut table = vec![];
-        for at in [0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 0.98] {
-            let answered: Vec<&&Value> = of
-                .iter()
-                .filter(|r| {
-                    r["right"].is_boolean() && r["confidence"].as_f64().unwrap_or(0.0) >= at
-                })
-                .collect();
-            let right = answered.iter().filter(|r| r["right"] == true).count();
-            table.push(json!({"at": at, "answered": answered.len(), "right": right,
-                "precision": match answered.len() { 0 => Value::Null, n => json!(right as f64 / n as f64) }}));
-        }
-        // What `on` would have done: answer where a note settles it and the choice is sure.
-        let on: Vec<&&Value> = of
-            .iter()
-            .filter(|r| {
-                r["answered"] == true && r["confidence"].as_f64().unwrap_or(0.0) >= answer_at()
-            })
-            .collect();
-        let on_right = on.iter().filter(|r| r["right"] == true).count();
-        println!(
-            "{}",
-            json!({"summary": kind, "cases": of.len(), "on": {"answered": on.len(), "right": on_right},
-                "baseline": {"always": if kind == "offer" { "yes" } else { "recommended" }, "right": baseline},
-                "never": of.iter().filter(|r| r["why"].as_str().is_some_and(|w| w.starts_with("never:"))).count(),
-                "by_threshold": table, "spent": d.spent()})
-        );
-    }
-    Ok(())
 }

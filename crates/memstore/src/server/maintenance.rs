@@ -257,7 +257,6 @@ pub struct Config {
     /// Snapshots kept of each table by the sweep (`AMPUP_MEMORY_MAINTAIN_KEEP`).
     pub keep: usize,
     pub ledger: compaction::Config,
-    pub aggregates: compaction::Config,
     /// Every other table's (`AMPUP_MEMORY_COMPACT*`).
     pub tables: compaction::Config,
     /// How long what a scheduled purge deletes must have been hidden first (`AMPUP_MEMORY_PURGE_GRACE`).
@@ -286,7 +285,6 @@ impl Config {
                 .unwrap_or(10usize)
                 .max(1),
             ledger: compaction::Config::from_env()?,
-            aggregates: compaction::Config::aggregates_from_env()?,
             tables: compaction::Config::tables_from_env()?,
             purge_grace: span("AMPUP_MEMORY_PURGE_GRACE")?
                 .unwrap_or(Duration::from_secs(7 * 86_400)),
@@ -550,7 +548,6 @@ async fn turn(
         let t = compaction::Target { scope, table };
         let config = match (scope, table) {
             (None, crate::offboard::LEDGER_TABLE) => &c.ledger,
-            (Some(_), crate::AGGREGATES) => &c.aggregates,
             _ => &c.tables,
         };
         let v = match compaction::run(store, t, config, as_of, erasure.as_mut()).await {
@@ -779,11 +776,21 @@ pub(super) fn start(st: &Arc<State>, c: Config, tick: Duration) {
             if finished.as_ref() == Some(&night.name) {
                 continue;
             }
-            if pass(&st, &c, &night, &mut walk, &mut maintained).await {
+            let ran = pass(&st, &c, &night, &mut walk, &mut maintained);
+            let ran = crate::rounds::caught("maintenance_window", "a night", ran).await;
+            if ran.unwrap_or(false) {
                 finished = Some(night.name);
             }
         }
     });
+}
+
+/// How a turn that panicked ended: failed, as one a step failed in.
+fn panicked(night: &Night, scope: Option<&Scope>) -> (Ended, Value) {
+    let scope = scope.map_or("memory_system".into(), |s| s.to_string());
+    let line = json!({"night": night.name, "scope": scope, "result": Ended::Failed.name(),
+                      "error": crate::rounds::Panicked.to_string()});
+    (Ended::Failed, line)
 }
 
 /// One night's pass. True once it is over for the night: every scope had its turn or was skipped for the
@@ -809,7 +816,9 @@ async fn pass(
     // The system tables first, once a night, by the default cell.
     let mut first = true;
     if cell::is_default() {
-        let (ended, l) = turn(&store, None, c, night, deadline, None, None).await;
+        let system = turn(&store, None, c, night, deadline, None, None);
+        let system = crate::rounds::caught("maintenance_window", "system tables", system).await;
+        let (ended, l) = system.unwrap_or_else(|_| panicked(night, None));
         line(ended, &l);
         first = false;
     }
@@ -896,19 +905,18 @@ async fn pass(
             continue;
         }
         running.step(format!("maintenance night {scope}"));
-        let (ended, mut l) = crate::log_org::with(
-            scope.org_name(),
-            turn(
-                &store,
-                Some(&scope),
-                c,
-                night,
-                deadline,
-                purges(&scope),
-                skills(&scope),
-            ),
-        )
-        .await;
+        let ran = turn(
+            &store,
+            Some(&scope),
+            c,
+            night,
+            deadline,
+            purges(&scope),
+            skills(&scope),
+        );
+        let ran = crate::rounds::caught("maintenance_window", &scope, ran);
+        let ran = crate::log_org::with(scope.org_name(), ran).await;
+        let (ended, mut l) = ran.unwrap_or_else(|_| panicked(night, Some(&scope)));
         match ended {
             Ended::Done => {
                 let at = Utc::now().timestamp_millis();

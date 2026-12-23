@@ -123,7 +123,7 @@ async fn stated(
         Ok(()) => None,
         Err(e) => {
             eprintln!("decision not recorded in {scope}: {e:#}");
-            Some("published, but not recorded in the decision log; it won't show there".into())
+            Some("published, but the decision wasn't recorded".into())
         }
     }
 }
@@ -704,7 +704,8 @@ async fn from_rows(
         }
         Ok(out)
     })
-    .await??;
+    .await
+    .map_err(crate::crash::stopped)??;
     let vis = session.vis();
     let facts = found
         .into_iter()

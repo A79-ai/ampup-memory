@@ -1,4 +1,4 @@
-# The memory on GCP as one Terraform module (successor to tools/deploy/gcp/setup.sh): a private bucket with a BigLake
+# The memory on GCP as one Terraform module: a private bucket with a BigLake
 # Iceberg catalog, the engine on Cloud Run (each request runs as its caller), the load and scheduled-ingest jobs,
 # and the BigQuery surface (remote functions, inbox, remember, ask). Several installs can share a project: every
 # name carries var.name, and nothing here is authoritative over IAM or project services.
@@ -333,7 +333,7 @@ resource "google_bigquery_routine" "whoami" {
   }
 }
 
-# inbox, remember() and ask(): the same files setup.sh used, run as DDL jobs (a new job when a file changes).
+# inbox, remember() and ask(): tools/deploy/gcp/sql, run as DDL jobs (a new job when a file changes).
 resource "google_bigquery_job" "sql" {
   for_each = { for f in ["inbox", "remember", "ask"] : f => templatefile("${path.module}/../sql/${f}.sql", local.sql_vars) }
   project  = local.p

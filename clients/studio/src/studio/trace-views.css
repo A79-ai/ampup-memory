@@ -57,10 +57,6 @@ button.tv-c {
   color: var(--tv-err);
   border-color: color-mix(in srgb, var(--out) 45%, var(--rule));
 }
-.tv-c-ok {
-  color: var(--tv-ok);
-  border-color: color-mix(in srgb, var(--within) 45%, var(--rule));
-}
 .tv-acts {
   display: flex;
   flex-wrap: wrap;
@@ -153,15 +149,6 @@ button.tv-c {
   border-color: var(--tv-model);
   color: var(--ink);
 }
-.tv-next {
-  margin-left: auto;
-}
-.tv-sep {
-  width: 1px;
-  height: 18px;
-  background: var(--rule);
-  margin: 0 2px;
-}
 .tv-legend {
   display: flex;
   flex-wrap: wrap;
@@ -187,24 +174,6 @@ button.tv-c {
 }
 .tv-key-tool {
   background: var(--tv-tool);
-}
-.tv-overview {
-  position: relative;
-  height: 36px;
-  margin-top: 8px;
-  background: var(--sheet);
-  border: 1px solid var(--rule-soft);
-  border-radius: 4px;
-  overflow: hidden;
-  cursor: crosshair;
-  touch-action: none;
-  user-select: none;
-}
-.tv-mini {
-  position: absolute;
-  height: 2px;
-  border-radius: 1px;
-  pointer-events: none;
 }
 .tv-window {
   position: absolute;
@@ -478,15 +447,6 @@ button.tv-tw:hover {
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
-}
-.tv-x {
-  font-size: 16px;
-  line-height: 1;
-  color: var(--ink-2);
-  background: none;
-  border: 0;
-  padding: 0 2px;
-  cursor: pointer;
 }
 .tv-dr-title {
   display: flex;
@@ -1104,12 +1064,6 @@ button.tv-tw:hover {
 }
 
 /* Feedback on a span, a trace or a session: Good / Bad / a note, and what was said shown back. */
-.tf {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 10px;
-}
 .tf-bar,
 .tf-choices,
 .tf-rw {
@@ -1117,9 +1071,6 @@ button.tv-tw:hover {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-}
-.tf-lb {
-  margin: 0 4px 0 0;
 }
 .tf-b-good.on {
   background: color-mix(in srgb, var(--within) 16%, var(--sheet));

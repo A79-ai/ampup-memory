@@ -47,10 +47,7 @@ const MAX_CITED: usize = 100;
 /// Most entries (answers, runs, ratings and rewards) one person may log in a scope in a day:
 /// `AMPUP_MEMORY_LOG_PER_DAY`, default 50,000.
 fn max_per_day() -> usize {
-    std::env::var("AMPUP_MEMORY_LOG_PER_DAY")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(50_000)
+    crate::settings::LOG_PER_DAY.get()
 }
 
 /// A caller's mistake, said back to them as is.
@@ -369,7 +366,7 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
         return Ok(id.to_string());
     }
     let l = checked(store, scope, who, args, rating).await?;
-    store.write_new_qa(scope, who.user(), &l).await?;
+    store.write_qa(scope, who.user(), &l).await?;
     Ok(l.answer_id)
 }
 
@@ -2497,18 +2494,7 @@ impl Pass {
 /// The QA log's reads and writes on a [`Store`] (an inherent impl until the store moved to memstore-core).
 pub(crate) trait StoreQaLog {
     async fn write_qa_rows(&self, scope: &Scope, actor: &str, rows: &[Logged]) -> Result<()>;
-    /// [`StoreQaLog::write_qa_rows`], saying with `new` that each row starts an entry of its own (its id minted for
-    /// it here, so no row of the log has it): only then may its append be marked as only adding.
-    async fn write_qa_rows_as(
-        &self,
-        scope: &Scope,
-        actor: &str,
-        rows: &[Logged],
-        new: bool,
-    ) -> Result<()>;
     async fn write_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()>;
-    /// [`StoreQaLog::write_qa`] of an entry that starts here: its id was minted for it ([`checked`]).
-    async fn write_new_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()>;
     async fn qa_rows_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<usize> {
         Ok(self.qa_row_times_since(scope, asker, since).await?.len())
     }
@@ -2572,22 +2558,7 @@ impl StoreQaLog for Store {
 
     /// Rows in one commit, recorded a microsecond apart in their order, so a later row of an entry (its reward)
     /// is the newer one.
-    async fn write_new_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()> {
-        self.write_qa_rows_as(scope, actor, std::slice::from_ref(l), true)
-            .await
-    }
-
     async fn write_qa_rows(&self, scope: &Scope, actor: &str, rows: &[Logged]) -> Result<()> {
-        self.write_qa_rows_as(scope, actor, rows, false).await
-    }
-
-    async fn write_qa_rows_as(
-        &self,
-        scope: &Scope,
-        actor: &str,
-        rows: &[Logged],
-        new: bool,
-    ) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -2621,16 +2592,8 @@ impl StoreQaLog for Store {
                 Err(_) => ending.iter().map(|id| id.to_string()).collect(),
             },
         };
-        // Rows that only add (`crate::ADDS_ONLY_PROP`): each starts an entry of its own (`new`, its id minted for it),
-        // is the asker's own, and is no session's. A later row of an entry is read in its place, and may take from
-        // what Home shows: a session's end that doesn't count (discarded, empty) drops it from the activity, a
-        // rating or a reward changes it, an admin's clear or a grade one person gives another's entry changes what
-        // is shown of them. A session's rows reach the log through a buffer that holds its newest state, under an
-        // id its caller may name, so none is known to start its entry; none is marked. Changing this rule changes
-        // what a mark means: raise `crate::ADDS_ONLY_RULE` with it, above all when it marks more.
-        let adds = new && rows.iter().all(|l| l.asker == actor && l.session.is_none());
         let catalog = self.catalog();
-        let write = appended(
+        let after = appended(
             &*catalog,
             &table,
             vec![
@@ -2775,13 +2738,8 @@ impl StoreQaLog for Store {
                 ),
             ],
             OnConflict::Recommit,
-        );
-        let after = match adds {
-            true => {
-                crate::adds_only(&ns, &[QA_LOG], crate::adds_only_value(None, &[&id]), write).await
-            }
-            false => write.await,
-        }?;
+        )
+        .await?;
         // The session log is read at every session's step: the rows just written are cached here, not read back
         // from the catalog by the next step.
         self.wrote(&ns, QA_LOG, after, before).await;

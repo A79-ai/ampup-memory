@@ -53,12 +53,7 @@ pub fn from_env() -> Result<Option<Sink>> {
         "stdout" => Dest::Stdout,
         _ => match (v.strip_prefix("file:"), v.starts_with("https://")) {
             (Some(path), _) if !path.is_empty() => Dest::File(path.to_string()),
-            (_, true) => Dest::Https(
-                v.to_string(),
-                std::env::var("AMPUP_MEMORY_AUDIT_SINK_TOKEN")
-                    .ok()
-                    .filter(|t| !t.is_empty()),
-            ),
+            (_, true) => Dest::Https(v.to_string(), crate::settings::AUDIT_SINK_TOKEN.given()),
             _ => bail!(
                 "AMPUP_MEMORY_AUDIT_SINK is stdout, file:<path> or an https:// URL, got {v:?}"
             ),

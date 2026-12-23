@@ -62,12 +62,17 @@ const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 /// And, once `rewrite` holds a scope and a recent reader, writes that reader back into the scope's readers file on
 /// the first commit after the reader is no longer in it: a server that read the directory before a forget's removal,
 /// writing its readers after the forget swept that scope.
+/// And, once `leaves` holds a removal, makes it right after the next commit of session rows to its org: a person
+/// removed while their rows were being committed. The next look at that org's tables then panics, once: the forget
+/// those rows need, cut short.
 struct DemoteMidForget {
     inner: Arc<dyn Catalog>,
     /// The demotion's writer, straight on `inner`.
     store: Store,
     armed: Arc<AtomicBool>,
     rewrite: Arc<std::sync::Mutex<Option<(Scope, memstore::recent_readers::RecentReader)>>>,
+    leaves: std::sync::Mutex<Option<Event>>,
+    panics: std::sync::Mutex<Option<NamespaceIdent>>,
 }
 
 impl std::fmt::Debug for DemoteMidForget {
@@ -127,6 +132,11 @@ impl Catalog for DemoteMidForget {
         self.inner.purge_table(table).await
     }
     async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+        let due = {
+            let mut panics = self.panics.lock().unwrap();
+            panics.take_if(|ns| *ns == table.namespace).is_some()
+        };
+        assert!(!due, "a forget cut short, once");
         self.inner.table_exists(table).await
     }
     async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
@@ -139,7 +149,19 @@ impl Catalog for DemoteMidForget {
         let id = commit.identifier();
         let directory =
             id.namespace().to_url_string() == "memory_system" && id.name() == "directory";
+        let rows = (id.name() == memstore::QA_LOG).then(|| id.namespace().clone());
         let table = self.inner.update_table(commit).await?;
+        if let Some(ns) = rows {
+            let removal = self
+                .leaves
+                .lock()
+                .unwrap()
+                .take_if(|e| Scope::org(&e.org).unwrap().namespace() == ns.to_url_string());
+            if let Some(e) = removal {
+                self.store.append_directory(&[e]).await.unwrap();
+                *self.panics.lock().unwrap() = Some(ns);
+            }
+        }
         let late = self.rewrite.lock().unwrap().clone();
         if let Some((scope, reader)) = late {
             let mut now = self.store.recent_readers(&scope).await.unwrap();
@@ -408,21 +430,42 @@ fn files_with_bytes(root: &Path, tag: &[u8]) -> Vec<PathBuf> {
     out
 }
 
-/// An answer holding `tag` kept for `scope` in the answers servers share (as a server's Home keeps one), once
-/// the purges under way are done: the server's own store, the object store beside the catalog's tables.
-async fn share_answer(scope: &Scope, tag: &str) {
-    assert!(memstore::shared_answers::settled(Duration::from_secs(20)).await);
-    let answers = memstore::shared_answers::handle().expect("the server keeps shared answers");
-    let key = format!(
-        "{}home/counts/reader/{tag}",
-        memstore::shared_answers::namespace_prefix(&scope.namespace())
-    );
-    let answer = Bytes::from(format!("{{\"note\":\"{tag}\"}}"));
-    answers
-        .put(&key, answer.clone(), memstore::now_micros() + 3_600_000_000)
-        .await
-        .unwrap();
-    assert_eq!(answers.get(&key).await.unwrap(), Some(answer));
+/// `bearer`'s Home in selection `sel`, every part waited for: refused, its status and text.
+async fn home_of(s: &str, sel: &str, bearer: &str) -> Result<Value, (u16, String)> {
+    let parts = [
+        "counts",
+        "week",
+        "lessons",
+        "branches",
+        "activity",
+        "proposals",
+        "conflicts",
+        "dream",
+        "schema",
+    ];
+    let ask = json!({"op": "home", "parts": parts});
+    match post(&format!("{s}/browse{sel}"), bearer, &ask).await {
+        (200, text) => Ok(serde_json::from_str(&text).unwrap()),
+        refused => Err(refused),
+    }
+}
+
+/// `bearer`'s Home as the server keeps it for them (`kept`: answered from their last answer), with number `at` in it.
+async fn kept_home(s: &str, sel: &str, bearer: &str, at: &str) -> u64 {
+    let t = Instant::now();
+    loop {
+        let h = home_of(s, sel, bearer).await.unwrap();
+        if h["kept"].is_object()
+            && let Some(n) = h.pointer(at).and_then(Value::as_u64)
+        {
+            return n;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "no Home with {at} kept: {h}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 /// What `bearer` reads in selection `sel` that answers with facts: `/search` for `query` (its graph rows), then the
@@ -563,9 +606,6 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_WINDOW", "always") };
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_PACE", "0") };
     unsafe { std::env::set_var("AMPUP_MEMORY_LEDGER_COMPACT_FILES", "2") };
-    // The server keeps answers it shares with other servers in the object store, beside the catalog's tables in
-    // the warehouse: every file check below covers them too.
-    unsafe { std::env::set_var("AMPUP_MEMORY_SHARED_ANSWERS", "object") };
     // Who read a scope's Studio lately is written down every second (`memstore::recent_readers`).
     unsafe { std::env::set_var("AMPUP_MEMORY_HOME_READERS_SECS", "1") };
     // Each note without its fact is looked for every second (`memstore::note_facts::backfill`), not every six hours.
@@ -606,6 +646,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         store: Store::new(catalog.clone()),
         armed: demote_mid_forget.clone(),
         rewrite: write_late.clone(),
+        leaves: Default::default(),
+        panics: Default::default(),
     });
     // The operator's admin key, and a plain file key the keys file gives alice's name.
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
@@ -2976,10 +3018,6 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let usage = json!({"op": "advice_usage", "days": 30});
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &usage).await;
     assert_eq!(status, 200, "{text}");
-    // Answers kept for acme and for globex in the answers servers share, each holding what it showed.
-    share_answer(&acme, "xqcarolanswer").await;
-    share_answer(&globex, "xqglobexanswer").await;
-    assert!(!in_files("xqcarolanswer").is_empty() && !in_files("xqglobexanswer").is_empty());
     // A server that read the directory before her removal writes her into a1's readers again after the forget swept
     // a1 (the first commit after it): the forget's last sweep takes her out again.
     let hers = store
@@ -3313,6 +3351,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // Her turns are in their index too, which goes with her.
     sync_turns().await;
     assert!(!turn_files("xqcarolran").is_empty());
+    // Home as the server keeps it for alice (who was active in acme, Carol among them), bob (the sources he may read,
+    // hers among them) and globex's erin.
+    let people = kept_home(s, "?org=acme", &alice, "/activity/people").await;
+    let bob_reads = kept_home(s, "?org=acme", &bob, "/counts/sources").await;
+    let erins = kept_home(s, "?org=globex", &erin, "/counts/sources").await;
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -3339,16 +3382,23 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         !readers_with("bob@acme.com").is_empty(),
         "the forget took Bob's reads too"
     );
-    // The answers acme's memory showed are purged with her; globex's are kept.
-    assert!(memstore::shared_answers::settled(Duration::from_secs(20)).await);
+    // The Homes kept for alice and bob are never answered again: neither counts her right after. Globex's is as it was.
+    for (who, at, before) in [
+        (&alice, "/activity/people", people),
+        (&bob, "/counts/sources", bob_reads),
+    ] {
+        let h = home_of(s, "?org=acme", who).await.unwrap();
+        assert!(
+            h.pointer(at)
+                .and_then(Value::as_u64)
+                .is_none_or(|n| n < before),
+            "Home's {at} still {before} right after the forget: {h}"
+        );
+        assert!(kept_home(s, "?org=acme", who, at).await < before);
+    }
     assert_eq!(
-        in_files("xqcarolanswer"),
-        Vec::<PathBuf>::new(),
-        "a shared answer outlived the forget"
-    );
-    assert!(
-        !in_files("xqglobexanswer").is_empty(),
-        "the forget purged another org's shared answers"
+        kept_home(s, "?org=globex", &erin, "/counts/sources").await,
+        erins
     );
     // What was kept of her activity and of the advice page is never answered again: none of hers right after.
     let (status, text) = admin_as(s, &alice, activity.clone()).await;
@@ -4242,9 +4292,6 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "purging t1 took initech's own memory"
     );
 
-    // Answers kept for acme and its team in the answers servers share.
-    share_answer(&acme, "xqacmeanswer").await;
-    share_answer(&a1, "xqteamanswer").await;
     // Acme's admin writes the org's context and its team a1's, and the directory is snapshotted: the text is in the
     // directory's log (every change of it is) and in the snapshot's state until acme is deleted.
     let context_tags = ["xqacmecontext", "xqteamcontext"];
@@ -4323,6 +4370,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     .await;
     assert!(body.contains("xqlivefeed"), "{body}");
     let beat_at = Instant::now();
+    // Home kept for its people as it is deleted.
+    kept_home(s, "?org=acme", &alice, "/counts/sources").await;
+    kept_home(s, "?org=acme", &bob, "/counts/sources").await;
+    kept_home(s, "?org=acme&team=a1", &dan, "/counts/sources").await;
     let (ok, out, err) = memstore(&home, &["org", "delete", "acme", "--confirm", "acme"]);
     assert!(ok, "{out}{err}");
     assert!(
@@ -4389,15 +4440,18 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         })
         .await;
     }
-    // Its tags are in no file under the warehouse or the index, its answers and its team's in none of the
-    // answers servers share.
-    assert!(memstore::shared_answers::settled(Duration::from_secs(20)).await);
-    for t in acme_tags
-        .iter()
-        .chain(&carol_tags)
-        .chain(&["xqacmeanswer", "xqteamanswer"])
-        .chain(&context_tags)
-    {
+    // Nor is the Home kept for each of them, globex's still answered.
+    for (who, sel) in [
+        (&alice, "?org=acme"),
+        (&bob, "?org=acme"),
+        (&dan, "?org=acme&team=a1"),
+    ] {
+        let h = home_of(s, sel, who).await;
+        assert!(h.is_err(), "Home answered after acme's delete: {h:?}");
+    }
+    kept_home(s, "?org=globex", &erin, "/counts/sources").await;
+    // Its tags are in no file under the warehouse or the index.
+    for t in acme_tags.iter().chain(&carol_tags).chain(&context_tags) {
         assert!(
             in_files(t).is_empty(),
             "{t} still stored: {:?}",
@@ -4450,7 +4504,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         r.as_ref().is_some_and(|r| r.contains("xqorgbeta"))
     })
     .await;
-    for t in globex_tags.iter().chain(&["xqglobexanswer"]) {
+    for t in &globex_tags {
         assert!(!in_files(t).is_empty(), "{t} lost deleting acme");
     }
     // The window compacts the ledger again after the delete (globex's commits since give it files to merge), and
@@ -5918,4 +5972,57 @@ async fn rules_now(store: &Store, scope: &Scope) -> Vec<String> {
         .into_iter()
         .map(|r| r.name)
         .collect()
+}
+
+/// A person removed while their session's rows were being committed has them forgotten by the flush that committed
+/// them, or, where that forget is cut short by a panic, by the next flush.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
+    if !crate::own_process("offboarding::a_forget_cut_short_is_made_again_by_the_next_flush") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let plain = Store::new(catalog.clone());
+    let served = Arc::new(DemoteMidForget {
+        inner: catalog.clone(),
+        store: Store::new(catalog),
+        armed: Default::default(),
+        rewrite: Default::default(),
+        leaves: Default::default(),
+        panics: Default::default(),
+    });
+    let store = Store::new(served.clone());
+    let carol = "carol@acme.com";
+    let mut joins = Event::new("svc:platform", "member.add", "acme").user(carol);
+    joins.role = Some("member".into());
+    let events = [Event::new("svc:platform", "org.create", "acme"), joins];
+    plain.append_directory(&events).await.unwrap();
+    let acme = Scope::org("acme").unwrap();
+    plain.ensure_scope(&acme).await.unwrap();
+
+    let args = json!({"context": "xqcutshort plan the offsite"});
+    let who = memstore::Principal::new(carol, &[]);
+    let removal = Event::new("svc:platform", "member.remove", "acme").user(carol);
+    *served.leaves.lock().unwrap() = Some(removal);
+    memstore::sessions::start(&store, &acme, &who, &[], &args, None, false, None)
+        .await
+        .unwrap();
+    // In a task: whether it survives the panic is not what is asked here.
+    let _ = tokio::spawn(memstore::sessions::flush()).await;
+    assert!(served.leaves.lock().unwrap().is_none(), "never removed");
+    assert!(served.panics.lock().unwrap().is_none(), "never cut short");
+    assert!(
+        !files_with(dir.path(), "xqcutshort").is_empty(),
+        "nothing was left to forget"
+    );
+
+    memstore::sessions::flush().await.unwrap();
+    let left = files_with(dir.path(), "xqcutshort");
+    assert!(
+        left.is_empty(),
+        "a removed person's session is kept: {left:?}"
+    );
 }

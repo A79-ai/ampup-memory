@@ -347,7 +347,7 @@ impl Metrics {
     }
 }
 
-/// 1 while this server holds the writer lease (does the background writing: extraction, summarising, index
+/// 1 while this server holds the writer lease (does the background writing: extraction, sharing, index
 /// updates), else 0; 1 too with `AMPUP_MEMORY_WRITER_LEASE=off`. Summed over a catalog's servers it is 1: 0 for
 /// longer than a minute means nothing is extracted or indexed anywhere.
 pub static WRITER_LEASE_HELD: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
@@ -806,10 +806,7 @@ fn resident_bytes() -> Option<usize> {
 /// `memory.max`, v1 `memory.limit_in_bytes`); none where neither sets one.
 pub fn memory_limit() -> Option<u64> {
     static LIMIT: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
-        if let Some(n) = std::env::var("AMPUP_MEMORY_MEMORY_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-        {
+        if let Some(n) = crate::settings::MEMORY_BYTES.given() {
             return Some(n);
         }
         [

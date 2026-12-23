@@ -55,7 +55,7 @@ pub(super) const HOOK_ONLY: [&str; 8] = [
 pub(super) const END_HOOK_ONLY: [&str; 3] = ["occurred_at", "usage", "name"];
 
 /// Of [`END_HOOK_ONLY`], what a program may also say when it ends its session over REST (`/sessions/end`): what its
-/// model calls used. No MCP host posts there, and a tool that posts there for a model (Dify's) doesn't declare it, so
+/// model calls used. No MCP host posts there, and a tool that posts there for a model doesn't declare it, so
 /// it is never an agent's own word about its cost: an SDK integration reads it from the run's transcript, as the hook
 /// client does.
 pub(super) const END_PROGRAM_MAY: [&str; 1] = ["usage"];

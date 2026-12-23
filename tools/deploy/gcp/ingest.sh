@@ -8,7 +8,7 @@
 # group:<id>; others are dropped). A row with no ACL uses MEMSTORE_DEFAULT_ACL (e.g. group:team) if
 # set, and is skipped otherwise: nothing becomes visible to an audience nobody chose.
 #   GCP_PROJECT=<project> GCS_BUCKET=<bucket> tools/deploy/gcp/ingest.sh [gemini model]
-# The ingest job that setup.sh and terraform/ create sets GCP_PROJECT and GCS_BUCKET (both required) for it.
+# The ingest job that terraform/ creates sets GCP_PROJECT and GCS_BUCKET (both required) for it.
 set -euo pipefail
 P=${GCP_PROJECT:?set GCP_PROJECT to the project of the memory}
 R=${GCP_REGION:-us-central1}
