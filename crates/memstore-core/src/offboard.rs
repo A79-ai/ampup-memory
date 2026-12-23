@@ -919,7 +919,7 @@ impl Store {
 
     /// The rows of `ns.name` as the catalog holds them now (`columns` of them; none: all), never this server's cached
     /// ones: loaded and read again when a rewrite takes its files meanwhile.
-    async fn rows_now(
+    pub(crate) async fn rows_now(
         &self,
         ns: &str,
         name: &str,
