@@ -449,7 +449,7 @@ Backends and credentials are in [configuration.md](configuration.md#models).
 ## Model-call cache
 
 Every model call can be answered from an earlier identical request (backend, model and request body, keyed by
-SHA-256). Builds (`compile`, `advice`, `extract`, `aggregate`, `serve --local`) keep replies in
+SHA-256). Builds (`compile`, `advice`, `extract`, `serve --local`) keep replies in
 `~/.cache/memstore/model-calls` by default, so rebuilding the same memory pays nothing for calls already made.
 Servers keep none unless `AMPUP_MEMORY_MODEL_CACHE` names a location (a directory, `gs://`, `s3://`, `file://`, or
 `off`). The cache keeps replies after their data is forgotten: a deployment that must erase data leaves it off or

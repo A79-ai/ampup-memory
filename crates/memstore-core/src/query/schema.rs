@@ -116,9 +116,8 @@ pub struct Extract {
     /// states. The model writes them all in one reply either way, so the cap saves no call: it stops a runaway reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts_per_1000_chars: Option<u32>,
-    /// How what it extracts is summarised per subject (GM4): the entity type summarised (`deal`), which
-    /// predicates feed which elements of a methodology, what statuses items take. Status is derived there, never
-    /// extracted; `POST /brief` reads the result.
+    /// Which of what it extracts are items (`commitment`), and when a fact is stale or a plan has passed
+    /// ([`Aggregates`]). Status is never extracted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregates: Option<Aggregates>,
     /// How facts are written: absent, as the episode type's catalog's typed statements and items; `statements`,
@@ -128,10 +127,10 @@ pub struct Extract {
     pub style: Option<String>,
     /// Whether the prompt asks for what the text reports happened: dated results, decisions and changes (a
     /// personal assistant's memory needs the record), never the status or progress of what is still pending.
-    /// Off, the prompt asks for no outcomes, as a deal's memory wants, whose status `aggregates` derives; a model
-    /// may still write some where the schema's own predicates ask for them. `true` asks for every episode, source
-    /// prefixes (`["slack:"]`) for those episodes alone: a scope that holds calls about deals and threads about
-    /// its own work records what the threads say happened, and leaves the deals to the aggregation.
+    /// Off, the prompt asks for no outcomes, as a deal's memory wants; a model may still write some where the
+    /// schema's own predicates ask for them. `true` asks for every episode, source prefixes (`["slack:"]`) for those
+    /// episodes alone: a scope that holds calls about deals and threads about its own work records what the threads
+    /// say happened, and says nothing of the deals'.
     #[serde(default, skip_serializing_if = "Outcomes::is_off")]
     pub outcomes: Outcomes,
     /// Who writes the episodes, when one person writes them all (a personal memory's notes): the id their facts
@@ -142,8 +141,8 @@ pub struct Extract {
     /// Whether what the model reads is reconciled with what memory already holds, as goal-blind reads are: a fact
     /// that says again what a known fact of the same subject and predicate says is dropped, and one whose value
     /// replaces a known one (judged by the model, as the goal-blind reads judge it) ends it. For a memory whose
-    /// episodes restate what changed (a person's chats and notes: a routine, a plan, a job), whose state no
-    /// aggregation derives. Off (the default), every fact read is kept and nothing is ended.
+    /// episodes restate what changed (a person's chats and notes: a routine, a plan, a job). Off (the default), every
+    /// fact read is kept and nothing is ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconcile: bool,
     /// Whether the scope keeps facts that disagree apart ([`crate::conflicts`]) where its team's or org's
@@ -1546,16 +1545,18 @@ impl Sources {
     }
 }
 
-/// How what a schema's `extract` section extracts is summarised, per subject, in batches (GM4, `crate::aggregate`).
+/// What a schema's `extract` section says of the facts about one subject: its item types (which dreaming never takes
+/// for one another) and which facts go stale or are plans (`crate::freshness`). The rest shaped the per-subject
+/// summaries an earlier version of the engine wrote, and is still read so a schema that names it loads.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Aggregates {
-    /// The entity type summarised per subject (`deal`): a batch is every fact of every episode about one.
+    /// The entity type it is about (`deal`).
     pub subject: String,
-    /// Scored elements (`meddpicc.metrics`) and the predicates that feed each.
+    /// Elements of a methodology (`meddpicc.metrics`) and the predicates that feed each. Not read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub elements: BTreeMap<String, Vec<String>>,
-    /// Scale an element is scored on; default `none | identified | partial | confirmed`.
+    /// Scale an element is scored on. Not read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scale: Vec<String>,
     /// Item types and the statuses each takes (`commitment`: `open`, `done`, `dropped`); the first is where
@@ -1568,13 +1569,13 @@ pub struct Aggregates {
     /// Date predicates that are plans (`next_meeting`, `due`): flagged once their date has passed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plans: Vec<String>,
-    /// Rules the summariser follows, in plain words.
+    /// Rules in plain words. Not read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<String>,
-    /// New episodes about a subject before it is summarised again (default 10).
+    /// New episodes about a subject before it was summarised again. Not read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every: Option<u32>,
-    /// Longest a subject's new episodes wait for a batch, in minutes (default 60).
+    /// Longest a subject's new episodes waited for a batch, in minutes. Not read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_minutes: Option<u32>,
 }
@@ -1604,17 +1605,6 @@ impl Aggregates {
             "{owner}: aggregates.every must be at least 1"
         );
         Ok(())
-    }
-
-    /// The element scale, or the default one.
-    pub fn scale(&self) -> Vec<String> {
-        if self.scale.is_empty() {
-            ["none", "identified", "partial", "confirmed"]
-                .map(String::from)
-                .to_vec()
-        } else {
-            self.scale.clone()
-        }
     }
 }
 

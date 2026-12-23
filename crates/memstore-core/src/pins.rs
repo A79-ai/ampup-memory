@@ -8,11 +8,9 @@
 //!   the source, a narrowed ACL, an episode past retention, a forgotten person's memory are gone through a pin as
 //!   everywhere (`Store::visibility_at`). So a forget, `org purge` and the nightly window's scheduled purge delete
 //!   nothing a pin still reads: a pin never keeps deleted memory readable.
-//! - **What cleanup keeps for it.** Every cleanup keeps what a live pin reads: a compaction keeps every row; the
-//!   summaries' compaction keeps each pin's newest run of every subject, as it does a branch's and a workspace
-//!   snapshot's ([`crate::Store::compact_aggregates`]); snapshot expiry touches Iceberg snapshots, which no pin
-//!   reads (a pin holds ledger commits). Pins don't hold index versions: a pinned read searches the current indexes,
-//!   whose rows are filtered to its commits.
+//! - **What cleanup keeps for it.** Every cleanup keeps what a live pin reads: a compaction keeps every row;
+//!   snapshot expiry touches Iceberg snapshots, which no pin reads (a pin holds ledger commits). Pins don't hold
+//!   index versions: a pinned read searches the current indexes, whose rows are filtered to its commits.
 //! - **A lease.** A pin lives `ttl` (`AMPUP_MEMORY_PIN_TTL`, default an hour; a request may ask for up to
 //!   `AMPUP_MEMORY_PIN_MAX_TTL`, a day) and is renewed by whoever took it while they still read it, never past
 //!   `AMPUP_MEMORY_PIN_MAX_AGE` (7 days) after it was taken. A pin released or past its lease is dead: reads through it

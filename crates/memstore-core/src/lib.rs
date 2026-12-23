@@ -269,8 +269,9 @@ static ONCE_JUDGED: std::sync::LazyLock<Mutex<HashMap<String, bool>>> =
 /// Most pairs [`ONCE_JUDGED`] holds before it starts again.
 const ONCE_JUDGED_MAX: usize = 100_000;
 
-/// What the summariser derived per subject (GM4, [`aggregate`]): item statuses, element scores, flags.
-/// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
+/// Per-subject summaries an earlier version of the engine wrote (item statuses, element scores, flags) and the
+/// audiences it was asked for: nothing writes or serves them now, and they are deleted as the episodes, people and
+/// orgs they rest on are.
 pub const AGGREGATES: &str = "aggregates";
 pub const AGG_REQUESTS: &str = "aggregate_requests";
 pub const QA_LOG: &str = "qa_log";
@@ -1413,11 +1414,6 @@ impl Ledger {
     /// [`Ledger::reachable`] as a walk of [`Ledger::graph`].
     pub(crate) fn reach(&self, from: &[String]) -> Reach {
         self.graph().reach(from)
-    }
-
-    /// Every branch with a commit.
-    fn branches(&self) -> BTreeSet<&str> {
-        self.rows.iter().map(|r| r.branch.as_str()).collect()
     }
 
     fn visible(&self, branch: &str) -> HashSet<String> {
@@ -4571,7 +4567,7 @@ impl Vis {
     /// Who said what an episode holds ([`origin::sayer`]), as a number only this state compares; None for one this
     /// state doesn't hold, or one of the engine's own documents.
     /// Whether a reader is kept from `f`: retracted by id, or a copy of a sentence its sayer forgot
-    /// ([`Vis::quotes_forgotten`]). For the readers that check facts without [`Vis::allows`] (summaries, dreams).
+    /// ([`Vis::quotes_forgotten`]). For the readers that check facts without [`Vis::allows`] (sharing, dreams).
     pub fn withheld(&self, f: &Fact) -> bool {
         self.retracted_facts.contains(&f.fact_id) || self.quotes_forgotten(f)
     }
@@ -16232,7 +16228,7 @@ fn retention_schema() -> Result<Schema> {
     ])
 }
 
-/// Audiences a brief found no summary for over all the episodes they may read: the next aggregation builds one.
+/// Audiences a summary was asked for ([`AGG_REQUESTS`]).
 fn agg_requests_schema() -> Result<Schema> {
     schema(&[
         ("commit_id", true, PrimitiveType::String),

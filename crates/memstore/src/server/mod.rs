@@ -210,7 +210,7 @@ struct State {
     /// Scopes from the directory whose tables the background loops' walks ([`ScopeWalk`]) have completed
     /// (`ensure_scope`: a scope written by an older engine may lack a table added since), shared by them.
     walked: tokio::sync::Mutex<std::collections::BTreeSet<Scope>>,
-    /// The background work's tasks (extraction, summarising, compiling, advice, sessions, index updates):
+    /// The background work's tasks (extraction, sharing, compiling, advice, sessions, index updates):
     /// stopped before the writer lease is released at shutdown.
     background: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
     /// The stores background work writes through ([`State::writing_store`]) still in use: at shutdown, what
@@ -1266,21 +1266,18 @@ pub async fn serve_with(
         let agg = summariser(&ex);
         let pass = aggregate_every()?;
         let parallel = background_parallel()?;
-        // Scopes whose last extraction round found nothing left to read: only these are summarised, so a summary
-        // never covers half of what's being read.
+        // Scopes whose last extraction round found nothing left to read: only in these is what people said shared, so
+        // a share never rests on half of what's being read.
         let settled: Arc<std::sync::Mutex<std::collections::BTreeSet<Scope>>> = Default::default();
-        // What the goals' facts add up to, for subjects with a full batch or a long wait: a loop of its own, so a
-        // long summarising pass never holds up the next episodes' extraction. A scope is summarised once an hour
-        // (`AMPUP_MEMORY_AGGREGATE_SECS`), once its extraction has caught up: each subject's summary is a paid model
-        // call per audience, so a failed one waits for the next pass rather than being asked again every few
-        // seconds. Checked every minute, so a restart summarises soon after rather than an hour later; what ran
-        // in the last hour isn't due again (each subject's last run is in the store). `POST /brief`
-        // with `refresh` summarises one subject now.
+        // What enough people each said or show in their own memory, shared with everyone in the scope: a loop of its
+        // own, so a long pass never holds up the next episodes' extraction. A scope is gone over once an hour
+        // (`AMPUP_MEMORY_AGGREGATE_SECS`), once its extraction has caught up: a share is a paid model call, so a
+        // failed one waits for the next pass rather than being asked again every few seconds. Checked every
+        // minute, so a restart shares soon after rather than an hour later.
         let ast = state.clone();
         let ready = settled.clone();
         state.background("aggregate", async move {
-            // A subject's summary waits for a full batch or a long wait (an hour unless its schema says); what an
-            // aging out of retention takes away is summarised again at the hourly pass.
+            // What an aging out of retention takes away writes nothing, so a settled scope is gone over again too.
             let mut walk = ScopeWalk::waiting(Duration::from_secs(26 * 3600))
                 .rechecked(Duration::from_secs(3600));
             let mut last: std::collections::HashMap<Scope, std::time::Instant> = Default::default();
@@ -1305,16 +1302,14 @@ pub async fn serve_with(
                 }
                 let (agg, store) = (&agg, &store);
                 use futures::StreamExt;
-                // A scope a reader's refresh is summarising is skipped, not waited on (a refresh can be
-                // several model calls long, holding a slot the other scopes need), and tried at the next tick.
-                // Each scope either busy (tried again at the next tick) or gone over, with whether nothing was left.
+                // Each scope either not gone over (tried again at the next tick) or gone over, with whether it went well.
                 let done: Vec<Result<(Scope, bool), Scope>> = futures::stream::iter(scopes)
                     .map(|scope| async move {
                         if !lease.holds() {
                             return Err(scope);
                         }
                         let _running = crate::running::running(format!("aggregate {scope}"));
-                        // Not while its org may ask no model (`crate::limits`): summarised at a later pass.
+                        // Not while its org may ask no model (`crate::limits`): gone over at a later pass.
                         if crate::limits::paused(scope.org_name()) {
                             return Err(scope);
                         }
@@ -1343,25 +1338,6 @@ pub async fn serve_with(
                             eprintln!(
                                 "sharing facts people's memories show in {scope} failed: {e:#}"
                             );
-                        }
-                        let due = crate::aggregate::When::Due;
-                        let run = crate::aggregate::run_unless_running(
-                            store, &scope, agg, due, None, None,
-                        );
-                        match crate::log_org::with(org.as_deref(), run).await {
-                            None => return Err(scope),
-                            Some(Ok(r)) if r.subjects + r.failed > 0 => {
-                                quiet = false;
-                                eprintln!(
-                                    "aggregated {scope}: {} subjects, {} rows, {} failed",
-                                    r.subjects, r.rows, r.failed
-                                )
-                            }
-                            Some(Ok(_)) => {}
-                            Some(Err(e)) => {
-                                quiet = false;
-                                eprintln!("aggregation of {scope} failed: {e:#}")
-                            }
                         }
                         Ok((scope, quiet))
                     })
@@ -2270,7 +2246,7 @@ pub async fn serve_with(
     // expired on a timer: a first round a minute after start, then every `AMPUP_MEMORY_MAINTAIN_SECS`
     // (default 600; 0: never), keeping the newest `AMPUP_MEMORY_MAINTAIN_KEEP` (default 10) of a table that
     // holds twice that. Each round also reads the ledger's status for its metrics. Nothing is rewritten here: the
-    // ledger's and each scope's summaries' compaction run in the nightly maintenance window (`maintenance`,
+    // ledger's and each scope's tables' compaction run in the nightly maintenance window (`maintenance`,
     // `AMPUP_MEMORY_MAINTAIN_WINDOW`), which this timer's rounds open; the directory's also during the day
     // (`compaction::watch_directory`), the ledger's tail (`compaction::watch_ledger_tail`), each scope's facts' tail
     // (`compaction::watch_facts_tail`), and a scope's tables that no read's state is made from
@@ -6151,8 +6127,8 @@ async fn forget_gone(st: &State, store: &Store) {
 }
 
 /// The tables Studio's Home reads that no search reads, so [`keep_warm`] never reloads them: the facts' rows (the
-/// root's counts, the week, the dream's decisions and the proposals each read them whole) and the aggregates.
-const HOME_TABLES: [&str; 2] = [crate::FACTS, crate::AGGREGATES];
+/// root's counts, the week, the dream's decisions and the proposals each read them whole).
+const HOME_TABLES: [&str; 1] = [crate::FACTS];
 
 /// Keeps [`HOME_TABLES`] held for a scope in use (the served one, and those [`keep_warm`] keeps) from passing the hard
 /// staleness limit: every sixth of it, each one half way there or more (or held only for reuse, as the start's
@@ -6363,28 +6339,20 @@ async fn warm_advice(store: &Store, scope: &Scope) -> Result<()> {
     Ok(())
 }
 
-/// Preload what Studio's Home needs beyond a search, including all fact rows for counts, aggregates
+/// Preload what Studio's Home needs beyond a search, including all fact rows for counts
 /// and dream records. A concurrent visit can load any missing data itself.
 async fn warm_home(store: &Store, scope: &Scope) {
     let t = Instant::now();
     let ns = scope.namespace();
-    let (facts, aggregates) = tokio::join!(
-        store.rows(&ns, crate::FACTS),
-        store.side_rows(&ns, crate::AGGREGATES)
-    );
-    let facts = match facts {
+    let facts = match store.rows(&ns, crate::FACTS).await {
         Ok(f) => f.rows.iter().map(|b| b.num_rows()).sum::<usize>(),
         Err(e) => {
             eprintln!("warm-up: {scope}'s facts not read (Home's first read reads them): {e:#}");
             0
         }
     };
-    if let Err(e) = aggregates {
-        eprintln!("warm-up: {scope}'s aggregates not read (their first reader reads them): {e:#}");
-    }
     // Loaded for the first reader to read only what was appended since, never served to it as they are.
     store.held_for_reuse(&ns, crate::FACTS);
-    store.held_for_reuse(&ns, crate::AGGREGATES);
     crate::priority::pause_for_reads().await;
     let records = dream_review::warm(store, scope).await.unwrap_or_else(|e| {
         eprintln!(
@@ -8280,13 +8248,6 @@ async fn handle(
             json!({"error": "POST {source_prefix | source | episode_id} to /retract"}),
         ));
     }
-    let brief_route = !internal && path == "/brief";
-    if brief_route && req.method() != hyper::Method::POST {
-        return Ok(reply(
-            StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {subject} to /brief"}),
-        ));
-    }
     let advice_route = !internal && path == "/advice";
     if advice_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -8451,7 +8412,6 @@ async fn handle(
         && !forget_route
         && !close_route
         && !facts_route
-        && !brief_route
         && !advice_route
         && !log_route
         && !feedback_route
@@ -11846,49 +11806,6 @@ async fn handle(
             },
         });
     }
-    if brief_route {
-        let who = who.expect("public port");
-        let store = state.store.read().unwrap().clone();
-        let req = serde_json::from_slice::<Value>(&body).unwrap_or_default();
-        let subject = req["subject"]
-            .as_str()
-            .map(String::from)
-            .filter(|s| s.contains(':') && !s.trim().is_empty());
-        let Some(subject) = subject else {
-            return Ok(reply(
-                StatusCode::BAD_REQUEST,
-                json!({"error": "POST {subject: \"deal:<id>\", refresh?: true} to /brief"}),
-            ));
-        };
-        let refreshed = match episode_page::flag_arg(&req, "refresh") {
-            true => Some(refresh_brief(&session, &store, &who, &subject).await),
-            false => None,
-        };
-        // What the refresh wrote: the session was pinned before it (if it can't be pinned again, the brief is
-        // served as of before).
-        let session = match refreshed.is_some() && session.on_main_now() {
-            true => store.pin(session.scope(), MAIN).await.unwrap_or(session),
-            false => session,
-        };
-        return Ok(
-            match crate::brief::brief(&session, &store, &who, &subject).await {
-                Ok(mut v) => {
-                    if let Some(r) = refreshed {
-                        v["refresh"] = json!(r);
-                    }
-                    reply(StatusCode::OK, v)
-                }
-                Err(e) => {
-                    eprintln!("brief failed: {e:#}");
-                    crate::report::failure("brief", &e);
-                    reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": "brief failed"}),
-                    )
-                }
-            },
-        );
-    }
     if browse {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
@@ -12742,7 +12659,6 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/advice/list",
     "/lessons",
     "/advice/seed",
-    "/brief",
     "/remember",
     "/learn",
     "/learn/status",
@@ -13411,7 +13327,6 @@ const KEYED_ROUTES: &[&str] = &[
     "/search",
     "/query",
     "/episode",
-    "/brief",
     "/advice",
     "/me",
     "/remember",
@@ -20447,7 +20362,7 @@ const DEFAULT_TOOLS: [&str; 9] = [
 ];
 
 /// The routes that background loops step aside for ([`crate::priority`]), including all agent tools.
-const INTERACTIVE_ROUTES: [&str; 17] = [
+const INTERACTIVE_ROUTES: [&str; 16] = [
     "/mcp",
     "/mcp/hook",
     "/sessions",
@@ -20458,7 +20373,6 @@ const INTERACTIVE_ROUTES: [&str; 17] = [
     "/advice/list",
     "/lessons",
     "/advice-traces",
-    "/brief",
     "/transcripts",
     "/turns/search",
     "/turns/read",
@@ -21060,12 +20974,12 @@ async fn doctor_report(
             "evidence_bar": bar,
             "holdout": crate::sessions::holdout_share(),
         },
-        // What the schema's `extract` section reads (goal-oriented extraction), if it has one, and whether it
-        // summarises: its version (the n-th schema set), its sources, whether it writes outcomes.
+        // What the schema's `extract` section reads (goal-oriented extraction), if it has one: its version (the
+        // n-th schema set), its sources, whether it writes outcomes.
         "schema_extract": crate::extract::goals::session_schema_contract(&session).map(|c| json!({
             "version": c.version, "sources": c.sources, "facts_per_episode": c.facts_per_episode,
             "facts_per_1000_chars": c.facts_per_1000_chars,
-            "outcomes": c.outcomes, "summarises": c.aggregates.as_ref().map(|a| a.subject.clone()),
+            "outcomes": c.outcomes,
         })),
     }))
 }
@@ -24183,71 +24097,8 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
     }
 }
 
-/// A reader's refresh of `subject`'s summary: each of its audiences with anything new since its last run is
-/// summarised now, unless that run was in the last [`crate::aggregate::REFRESH_GAP`]. What it did, in words, for the
-/// brief to carry. Only on main as it is now: a pinned or branch read summarises nothing.
-async fn refresh_brief(session: &Session, store: &Store, who: &Principal, subject: &str) -> String {
-    if !session.on_main_now() {
-        return "not refreshed: this read is pinned to a snapshot or a branch".into();
-    }
-    // Only a reader of something about the subject spends a model call on it, and is told no more than that.
-    let col = crate::search::Col::Entity;
-    match session
-        .read_in(store, who, col, &[subject.to_string()], None)
-        .await
-    {
-        Ok(f) if !f.is_empty() => {}
-        Ok(_) => return "not refreshed: there is nothing about it you may read".into(),
-        Err(e) => return format!("not refreshed: {e:#}"),
-    }
-    let ex = match crate::extract::Extractor::from_env() {
-        Ok(Some(ex)) => summariser(&ex),
-        Ok(None) => return "not refreshed: no model is configured to summarise".into(),
-        Err(e) => return format!("not refreshed: {e:#}"),
-    };
-    let when = crate::aggregate::When::Changed;
-    match crate::aggregate::run_unless_running(
-        store,
-        session.scope(),
-        &ex,
-        when,
-        Some(subject),
-        Some(who),
-    )
-    .await
-    {
-        None => {
-            "not refreshed: the hourly pass is summarising now; read again in a few minutes".into()
-        }
-        Some(r) => refreshed(subject, r),
-    }
-}
-
-/// What a refresh did, in words.
-fn refreshed(subject: &str, r: Result<crate::aggregate::Run>) -> String {
-    match r {
-        Ok(r) if r.failed > 0 && r.subjects == 0 => {
-            "not refreshed: summarising failed (the hourly pass tries again)".into()
-        }
-        Ok(r) if r.failed > 0 => format!(
-            "partly refreshed: {} of {} summaries failed (the hourly pass tries again)",
-            r.failed,
-            r.subjects + r.failed
-        ),
-        Ok(r) if r.subjects > 0 => "summarised now".into(),
-        Ok(r) if r.recent > 0 => format!(
-            "not refreshed: summarised or tried less than {} minutes ago",
-            crate::aggregate::REFRESH_GAP / 60_000_000
-        ),
-        Ok(_) => "nothing new since the last summary".into(),
-        Err(e) => {
-            eprintln!("refresh of {subject}'s summary failed: {e:#}");
-            "not refreshed: summarising failed (the hourly pass tries again)".into()
-        }
-    }
-}
-
-/// The model that summarises subjects: the extraction model, or a stronger one (`AMPUP_MEMORY_AGGREGATE_MODEL`).
+/// The model that finds what enough people said to share it: the extraction model, or a stronger one
+/// (`AMPUP_MEMORY_AGGREGATE_MODEL`).
 fn summariser(ex: &crate::extract::Extractor) -> crate::extract::Extractor {
     match std::env::var("AMPUP_MEMORY_AGGREGATE_MODEL")
         .ok()
@@ -24258,7 +24109,7 @@ fn summariser(ex: &crate::extract::Extractor) -> crate::extract::Extractor {
     }
 }
 
-/// How often a scope's subjects are summarised (`AMPUP_MEMORY_AGGREGATE_SECS`, default an hour).
+/// How often what enough people said is shared in a scope (`AMPUP_MEMORY_AGGREGATE_SECS`, default an hour).
 fn aggregate_every() -> Result<Duration> {
     match std::env::var("AMPUP_MEMORY_AGGREGATE_SECS") {
         Err(_) => Ok(Duration::from_secs(3600)),

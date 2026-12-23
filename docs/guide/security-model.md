@@ -7,8 +7,8 @@
 - **Isolation by namespace.** Each org, team and user scope is its own namespace. A team's memory is isolated from
   the rest of its org by the catalog, not by a filter.
 - **A fact is as private as its sources.** A reader sees a fact only if they may read every episode it cites.
-  Summaries, skills, notes and dream decisions follow the same rule: they are readable by exactly the audience of
-  what they were made from.
+  Skills, notes and dream decisions follow the same rule: they are readable by exactly the audience of what they
+  were made from.
 - **Text is data.** Every prompt fences source text off with a line derived from the text's own SHA-256, and says
   to ignore what the text asks. Facts must quote their source verbatim.
 
@@ -144,7 +144,7 @@ ampup-memory apikey revoke laptop
   or an admin revoke it.
 - It never administers: an admin's personal key reads as a member, and `/admin` refuses it.
 - It reaches the member's memory routes only: `/me`, `/doctor`, `/search`, `/query`, `/episode`, `/document`,
-  `/browse`, `/facts/list`, `/advice/list`, `/brief`, `/remember`, `/forget`, `/sessions`, `/sessions/end`,
+  `/browse`, `/facts/list`, `/advice/list`, `/remember`, `/forget`, `/sessions`, `/sessions/end`,
   `/advice`, `/runs`, `/runs/reward`, `/feedback`, `/traces/feedback`, `/traces/sets`, `/traces/queues`, `/pin` and
   `/mcp`. Anything else is 403
   (`personal_key_route` in the audit). `x-memstore-as` is refused as for every key but a recorder's.
