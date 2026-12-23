@@ -13566,6 +13566,17 @@ async fn first_admin_key(store: &Store, dir: &std::path::Path, org: &str) -> Res
         );
         return Ok(());
     }
+    // "admin", or the first of admin_2, admin_3, ... no reader or writer key was given before this server made one.
+    let taken = |n: &str| {
+        directory
+            .orgs
+            .get(org)
+            .is_some_and(|o| o.keys.contains_key(n))
+    };
+    let name = std::iter::once("admin".to_string())
+        .chain((2..).map(|n| format!("admin_{n}")))
+        .find(|n| !taken(n))
+        .expect("a free name");
     let key = match std::env::var("AMPUP_MEMORY_ADMIN_KEY") {
         Ok(k) if !k.trim().is_empty() => k.trim().to_string(),
         _ => format!(
@@ -13586,7 +13597,7 @@ async fn first_admin_key(store: &Store, dir: &std::path::Path, org: &str) -> Res
         &actor,
         &Change::CreateKey {
             org: org.to_string(),
-            name: "admin".into(),
+            name: name.clone(),
             team: None,
             role: KeyRole::Admin,
             expires_at: None,
@@ -13598,9 +13609,7 @@ async fn first_admin_key(store: &Store, dir: &std::path::Path, org: &str) -> Res
         },
     )
     .await
-    .context(
-        "make the admin key (AMPUP_MEMORY_ADMIN_KEY is msk_ and 32 or more characters after it)",
-    )?;
+    .with_context(|| format!("make the admin key {name} (AMPUP_MEMORY_ADMIN_KEY, where set, is msk_ and 32 or more characters after it)"))?;
     let tmp = dir.join(format!("{ADMIN_KEY_FILE}.tmp"));
     {
         use std::io::Write;
@@ -13618,7 +13627,7 @@ async fn first_admin_key(store: &Store, dir: &std::path::Path, org: &str) -> Res
     std::fs::write(dir.join(ADMIN_KEY_MADE), "")
         .with_context(|| format!("write {}", dir.join(ADMIN_KEY_MADE).display()))?;
     eprintln!(
-        "ampup-memory: admin key written to {} (readable by this user alone, and logged nowhere): ampup-memory-client admin login --url <this server's keyed address> --key-file <that file>",
+        "ampup-memory: admin key {name} written to {} (readable by this user alone, and logged nowhere): ampup-memory-client admin login --url <this server's keyed address> --key-file <that file>",
         file.display()
     );
     Ok(())

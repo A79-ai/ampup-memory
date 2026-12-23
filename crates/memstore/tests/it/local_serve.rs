@@ -522,6 +522,50 @@ async fn the_first_start_writes_an_admin_key_the_keyed_port_takes_for_the_local_
     assert_eq!(res.status().as_u16(), 401);
 }
 
+/// A server that already has a writer key named `admin` still opens its keyed port: its admin key takes the next free
+/// name, and the writer key stays a writer's.
+#[tokio::test]
+async fn a_key_already_named_admin_does_not_stop_the_keyed_port_or_become_the_admins() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let server = serve_local(dir.path(), port, &[]).await;
+    let writer = format!(
+        "msk_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let http = reqwest::Client::new();
+    let res = http
+        .post(format!("http://127.0.0.1:{port}/admin"))
+        .json(&json!({"op": "create_key", "name": "admin", "role": "writer", "key": writer}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    drop(server);
+    let (port, keyed) = (free_port(), free_port());
+    let keyed_env = keyed.to_string();
+    let _server = serve_local(
+        dir.path(),
+        port,
+        &[("AMPUP_MEMORY_KEYED_PORT", keyed_env.as_str())],
+    )
+    .await;
+    let admin = std::fs::read_to_string(dir.path().join("admin.key")).unwrap();
+    let show = |key: String| {
+        http.post(format!("http://127.0.0.1:{keyed}/admin"))
+            .bearer_auth(key)
+            .json(&json!({"op": "show"}))
+            .send()
+    };
+    let res = show(admin.trim().to_string()).await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v["view"]["keys"]["admin"]["role"], "writer", "{v}");
+    assert_eq!(v["view"]["keys"]["admin_2"]["role"], "admin", "{v}");
+    assert_eq!(show(writer).await.unwrap().status().as_u16(), 403);
+}
+
 /// A tool call on `port` with `key` as the bearer: the status, the tool's text and whether it failed.
 async fn keyed_tool(port: u16, key: Option<&str>, name: &str, args: Value) -> (u16, String, bool) {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
