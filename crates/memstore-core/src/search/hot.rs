@@ -5,7 +5,7 @@
 //! here before it asks the model, and leaves here what the model gave it.
 //!
 //! - **A namespace's own, in its index directory** (`<index>/<ns>/hot-<layout>/`). Nothing is shared between orgs,
-//!   and what drops a namespace's index for an erasure or a purge ([`super::drop_namespace_index`]) drops these too.
+//!   and what drops a namespace's index for an erasure or a purge ([`super::dropping`]) drops these too.
 //!   A file holds hashes of texts and their vectors, never a text, and is only looked up by a caller that already
 //!   holds the text.
 //! - **Short-lived.** [`sweep`] deletes files older than [`KEEP`], in every namespace directory, one of a purged org

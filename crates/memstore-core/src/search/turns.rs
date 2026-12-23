@@ -33,6 +33,7 @@ use lance_index::scalar::{
 };
 use sha2::Digest;
 
+use super::dropping;
 use crate::{Scope, Store};
 
 /// The directory of a namespace's turn indexes, beside its other indexes.
@@ -199,7 +200,12 @@ impl Open {
                     Some(o) => (o.session.clone(), o.index.clone()),
                     None => new_session(),
                 };
-                let Some(ds) = IN.scope(session.clone(), open(store, scope, key)).await? else {
+                // Being deleted, or a delete of it stopped partway: the turns are read from the transcripts.
+                let ds = match dropping::pending(store, &scope.namespace()).await? {
+                    true => None,
+                    false => IN.scope(session.clone(), open(store, scope, key)).await?,
+                };
+                let Some(ds) = ds else {
                     let_go(|u| u == uri);
                     return Ok(None);
                 };
@@ -501,7 +507,7 @@ pub async fn authors(store: &Store, scope: &Scope) -> Result<Vec<String>> {
 
 /// Deletes the turn index of the author `key`, its files and every version of it.
 pub async fn remove(store: &Store, scope: &Scope, key: &str) -> Result<()> {
-    store.check_fence()?;
+    dropping::may_write(store, scope).await?;
     let uri = uri(store, scope, key);
     let_go(|u| u == uri);
     super::delete_tree(&dir(store, scope, key)).await
@@ -509,7 +515,7 @@ pub async fn remove(store: &Store, scope: &Scope, key: &str) -> Result<()> {
 
 /// Writes `rows` (whole parts: their turns and the row that says each is held) in one commit.
 pub async fn append(store: &Store, scope: &Scope, key: &str, rows: &[Turn]) -> Result<()> {
-    store.check_fence()?;
+    dropping::may_write(store, scope).await?;
     super::append_rows(&uri(store, scope, key), vec![batch(rows)?], schema()).await?;
     Ok(())
 }
@@ -524,7 +530,7 @@ pub async fn drop_parts(
     ds: Dataset,
     gone: &HashSet<String>,
 ) -> Result<()> {
-    store.check_fence()?;
+    dropping::may_write(store, scope).await?;
     let uri = uri(store, scope, key);
     let sql = format!(
         "episode_id NOT IN ({})",
@@ -578,7 +584,7 @@ pub async fn finish(store: &Store, scope: &Scope, key: &str, night: bool) -> Res
     let Some(mut ds) = open(store, scope, key).await? else {
         return Ok(());
     };
-    store.check_fence()?;
+    dropping::may_write(store, scope).await?;
     index_rows(&mut ds).await?;
     let how = match night {
         true => super::Tidy::Night,
@@ -587,7 +593,7 @@ pub async fn finish(store: &Store, scope: &Scope, key: &str, night: bool) -> Res
     super::tidy(&mut ds, how).await?;
     // The tidy may have joined files no index covers yet.
     index_rows(&mut ds).await?;
-    store.check_fence()?;
+    dropping::may_write(store, scope).await?;
     let policy = lance::dataset::cleanup::CleanupPolicy {
         before_version: Some(ds.version().version),
         // Files an interrupted write left too: this writer holds the scope's index turn, so no other is writing.

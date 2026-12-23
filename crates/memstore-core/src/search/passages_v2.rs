@@ -577,7 +577,7 @@ async fn keys_held(texts: Option<&Dataset>, keys: &[String]) -> Result<HashSet<S
 /// (nothing marked meanwhile, so reads keep to the first layout until the first build is done). Returns
 /// (occurrences written, files marked, texts embedded).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     crate::workspace::check_index(store, scope).await?;
     // Named in a memory jump's line while it runs ([`crate::running`]), each step as it starts.
     let running = crate::running::running(format!("deduplicated passage index of {scope}: update"));
@@ -649,7 +649,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         ));
         for (u, key) in [(&o_uri, search::PASSAGE_KEY), (&t_uri, &["key"][..])] {
             if let Some(mut d) = open(u).await? {
-                store.check_fence()?;
+                search::dropping::may_write(store, scope).await?;
                 search::drop_duplicates(&mut d, key).await?;
             }
         }
@@ -737,7 +737,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             UNFINISHED.lock().unwrap().insert(scope.namespace());
             return Ok((n_out, 0, n_embedded));
         }
-        store.check_fence()?;
+        search::dropping::may_write(store, scope).await?;
         let mut rows: Vec<(String, EpisodeRow)> = vec![];
         for (k, b) in &chunk {
             let start = at
@@ -923,6 +923,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             fresh.iter().map(|(k, _)| k.as_str()),
         ))],
     )?;
+    search::dropping::may_write(store, scope).await?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
     progress.clear().await?;
     super::supersede(store, scope);
@@ -1005,7 +1006,7 @@ pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Resu
 
 /// The nightly tidy of this layout's index: copies dropped, texts no occurrence names dropped, both parts tidied.
 pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     let dir = dir_uri(store, scope);
     if !search::Progress::load(&dir).await?.files().is_empty() {
         return Ok((0, 0, 0));

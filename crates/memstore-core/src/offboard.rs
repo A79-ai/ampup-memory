@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use crate::people::directory::{
     Actor, Busy, Directory, Event, Forgotten, Invalid, Refused, user_id,
 };
+use crate::search::dropping::{self, Dropping, Unfinished};
 use crate::{
     AGG_REQUESTS, AGGREGATES, CLOSURES, DEFAULT_ORG, DIRECTORY, DIRECTORY_SNAPSHOT, EPISODES,
     EXTRACTIONS, FACTS, FEEDBACK, INSTALLATIONS, KEY_USAGE, LEDGER, Ledger, MAIN, QA_LOG, QUOTES,
@@ -450,20 +451,13 @@ impl Store {
         crate::check_name("org", org)?;
         // Another cell's org: refused, never listed as having nothing (a forget or a purge would find none).
         crate::cell::check_org(org)?;
-        let (own, teams) = match org {
-            DEFAULT_ORG => ("memory_org".to_string(), "memory_team_".to_string()),
-            _ => (
-                format!("memory_org_{org}"),
-                format!("memory_org_{org}__team_"),
-            ),
-        };
         let mut out: Vec<String> = self
             .catalog()
             .list_namespaces(None)
             .await?
             .into_iter()
             .map(|n| n.to_url_string())
-            .filter(|n| *n == own || n.starts_with(&teams))
+            .filter(|n| is_of_org(n, org))
             .collect();
         out.sort();
         Ok(out)
@@ -474,6 +468,25 @@ impl Store {
     /// the namespace and its search indexes. Missing pieces are skipped, so it can be run again.
     pub async fn purge_namespace(&self, ns: &str) -> Result<usize> {
         let _losing = crate::Losing::of(ns);
+        // Index updates of it stop and stay out until its indexes are gone.
+        let mut dropping = Dropping::begin(self, ns, false).await?;
+        let purged = async {
+            let tables = dropping.store().purge_tables(ns).await?;
+            dropping.delete().await?;
+            Ok(tables)
+        }
+        .await;
+        match purged {
+            Ok(tables) => dropping.finish().await.map(|()| tables),
+            Err(e) => {
+                dropping.release().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// [`Store::purge_namespace`], but for its search indexes.
+    async fn purge_tables(&self, ns: &str) -> Result<usize> {
         let ident = NamespaceIdent::new(ns.into());
         let mut tables = 0;
         if self.catalog().namespace_exists(&ident).await? {
@@ -510,7 +523,6 @@ impl Store {
                 .await
                 .with_context(|| format!("drop namespace {ns}"))?;
         }
-        crate::search::drop_namespace_index(self, ns).await?;
         Ok(tables)
     }
 
@@ -2488,6 +2500,8 @@ impl Store {
             .purgeable_lens_facts(ns, std::time::Duration::ZERO)
             .await?;
         if gone.is_empty() && facts.is_empty() {
+            // An earlier purge's rows went and its indexes didn't.
+            dropping::finish_one(self, ns).await?;
             return Ok(Forgotten::default());
         }
         let n = gone.len();
@@ -2892,29 +2906,66 @@ impl Store {
         Ok(())
     }
 
-    /// [`Store::rewrite_in`] of `ns.name`.
+    /// [`Store::rewrite_in`] of `ns.name`. An erasure's rewrite of the episodes deletes the namespace's search indexes
+    /// with them, which hold fact and passage text: no update writes them from before the rewrite until they are gone
+    /// ([`crate::search::dropping`]).
     async fn rewrite_ns(
+        &self,
+        ns: &str,
+        name: &str,
+        compact: bool,
+        erasure: Option<&mut Erasure<'_>>,
+        progress: Progress<'_>,
+    ) -> Result<Option<Compacted>> {
+        if erasure.is_none() || name != EPISODES {
+            return self
+                .rewrite_ns_with(ns, name, compact, erasure, progress, None)
+                .await;
+        }
+        progress(&format!("{ns}.{name}: waiting for the index update"));
+        let mut dropping = Dropping::begin(self, ns, true).await?;
+        let done = dropping
+            .store()
+            .clone()
+            .rewrite_ns_with(ns, name, compact, erasure, progress, Some(&mut dropping))
+            .await;
+        match done {
+            Ok(done) => dropping.finish().await.map(|()| done),
+            Err(e) => {
+                dropping.release().await;
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rewrite_ns_with(
         &self,
         ns: &str,
         name: &str,
         compact: bool,
         mut erasure: Option<&mut Erasure<'_>>,
         progress: Progress<'_>,
+        mut dropping: Option<&mut Dropping>,
     ) -> Result<Option<Compacted>> {
         let erasing = erasure.is_some();
         if erasing {
             progress(&format!("{ns}.{name}: erasing"));
         }
-        if erasing && name == EPISODES {
+        if let Some(dropping) = dropping.as_mut() {
             let gone = &erasure.as_ref().unwrap().gone;
             progress(&format!("{ns}.{name}: deleting {} bodies", gone.len()));
             self.delete_bodies(ns, gone).await?;
-            // The indexes hold fact and passage text: deleted before the episodes go (so an index update
-            // between the two can't keep them) and after (in case one ran meanwhile). The vectors of the facts that
-            // stay are kept for the update that builds the index again, by their text's hash and without the text.
+            // The vectors of the facts that stay are kept for the update that builds the index again, by their text's
+            // hash and without the text.
             progress(&format!("{ns}.{name}: keeping the fact vectors"));
             crate::search::keep_fact_vectors(self, ns, gone).await?;
-            crate::search::drop_namespace_index_keeping_vectors(self, ns).await?;
+            // Before the episodes go, and again after. Only the second has to succeed: files left now are left for it.
+            if dropping.held()
+                && let Err(e) = dropping.delete().await
+            {
+                eprintln!("memstore: index of {ns}: not all deleted before the rewrite: {e:#}");
+            }
         }
         // Tests: a run killed before this table's rewrite (the episodes': after their bodies went, before their rows).
         #[cfg(debug_assertions)]
@@ -3022,9 +3073,8 @@ impl Store {
             .rewrite(ns, name, &mut keep, compact, None, progress)
             .await?;
         drop(erased);
-        if erasing && name == EPISODES {
-            crate::search::drop_namespace_index_keeping_vectors(self, ns).await?;
-            // And the bodies, where every row of what it deletes went (not one person's rows of an id others share):
+        if let Some(dropping) = dropping {
+            // The bodies again, where every row of what it deletes went (not one person's rows of an id others share):
             // one written back meanwhile, by a write that read it before it went (an ACL change of a profile
             // version, say), belongs to no row left.
             if let Some(e) = erasure.as_ref().filter(|e| e.rows.is_none()) {
@@ -3035,6 +3085,8 @@ impl Store {
             if let Some(e) = erasure.as_ref() {
                 self.delete_bodies(ns, &e.dropped_records).await?;
             }
+            // Last: left unfinished, a server's next index round finishes it, and nothing else is left.
+            dropping.delete().await?;
         }
         let Some(r) = r else {
             return Ok(None);
@@ -4022,16 +4074,102 @@ async fn digest_files(
     Ok(d)
 }
 
+/// Whether the namespace `ns` is `org`'s own or one of its teams'.
+fn is_of_org(ns: &str, org: &str) -> bool {
+    let (own, teams) = match org {
+        DEFAULT_ORG => ("memory_org".to_string(), "memory_team_".to_string()),
+        _ => (
+            format!("memory_org_{org}"),
+            format!("memory_org_{org}__team_"),
+        ),
+    };
+    ns == own || ns.starts_with(&teams)
+}
+
 /// Purge every namespace of `org` (its own and its teams') with its search indexes: (namespaces,
-/// tables) purged. Never the default org's.
-pub async fn purge_memory(store: &Store, org: &str) -> Result<(usize, usize)> {
+/// tables) purged, and the error of an index left to the next index round where nothing else is. Never the default
+/// org's.
+pub async fn purge_memory(
+    store: &Store,
+    org: &str,
+) -> Result<(usize, usize, Option<anyhow::Error>)> {
     anyhow::ensure!(org != DEFAULT_ORG, "the default org can't be deleted");
     let mut tables = 0;
+    let mut stopped = Ok(());
     let namespaces = store.org_namespaces(org).await?;
     for ns in &namespaces {
-        tables += store.purge_namespace(ns).await?;
+        match store.purge_namespace(ns).await {
+            Ok(n) => tables += n,
+            Err(e) => stopped = first_error(stopped, ns, e),
+        }
     }
-    Ok((namespaces.len(), tables))
+    // An earlier delete's tables went, and their namespace with them, and its indexes didn't.
+    for ns in dropping::all_pending(store).await? {
+        if is_of_org(&ns, org)
+            && !namespaces.contains(&ns)
+            && let Err(e) = dropping::finish_one(store, &ns).await
+        {
+            stopped = first_error(stopped, &ns, e);
+        }
+    }
+    match stopped {
+        Err(e) if !e.is::<Unfinished>() => Err(e),
+        left => Ok((namespaces.len(), tables, left.err())),
+    }
+}
+
+/// One namespace's delete failed (`e`): logged, for the others to go on. Its error is the caller's, unless one before
+/// it needs the delete run again: where only an index is left ([`Unfinished`]) nobody has to.
+fn first_error(so_far: Result<()>, ns: &str, e: anyhow::Error) -> Result<()> {
+    eprintln!("memstore: {ns}: its delete is not finished: {e:#}");
+    match so_far {
+        Err(before) if !before.is::<Unfinished>() => Err(before),
+        _ => Err(e),
+    }
+}
+
+/// Records in the audit that `what` stopped before it was finished, and what finishes it, before its caller is told.
+async fn unfinished<T>(
+    store: &Store,
+    entry: crate::audit::Entry,
+    what: &str,
+    r: Result<T>,
+) -> Result<T> {
+    if let Err(e) = &r {
+        let next = match e.is::<Unfinished>() {
+            true => {
+                "a search index is not all deleted yet, a server finishes it at its next index round"
+            }
+            false => "stopped partway, run it again to finish it",
+        };
+        let row = crate::audit::Entry {
+            detail: Some(format!("{what}: unfinished ({next})")),
+            ..entry
+        };
+        if let Err(e) = store.append_audit(&[row]).await {
+            eprintln!("memstore: {what}: unfinished, and not recorded in the audit: {e:#}");
+        }
+    }
+    r
+}
+
+/// An audit row of a delete by `actor` in `org`, its detail still to say.
+fn delete_row(actor: &str, org: Option<&str>, incarnation: Option<i64>) -> crate::audit::Entry {
+    crate::audit::Entry {
+        at: chrono::Utc::now().timestamp_micros(),
+        kind: crate::audit::Kind::Change,
+        org: org.map(str::to_string),
+        actor: crate::audit::clean(actor),
+        scope: None,
+        path: None,
+        detail: None,
+        owner: None,
+        status: None,
+        count: 1,
+        reads: 0,
+        writes: 0,
+        incarnation,
+    }
 }
 
 /// `clear_org`: empty `org`'s memory and keep the org. Every namespace of it and its teams goes with its search
@@ -4087,7 +4225,10 @@ pub async fn clear_org(
             false => Err(refused(format!("no org {org}"))),
         })
         .await?;
-    let (namespaces, tables) = purge_memory(store, org).await?;
+    let purged = purge_memory(store, org).await;
+    let row = delete_row(&actor.user, Some(org), None);
+    let what = format!("clear org {org}");
+    let (namespaces, tables, left) = unfinished(store, row.clone(), &what, purged).await?;
     let ledger_rows = store.forget_ledger(org).await?;
     // The org and its teams are scopes again, empty, as when they were made.
     store.ensure_scope(&Scope::org(org)?).await?;
@@ -4114,6 +4255,7 @@ pub async fn clear_org(
             incarnation: None,
         }])
         .await?;
+    unfinished(store, row, &what, left.map_or(Ok(()), Err)).await?;
     Ok(
         serde_json::json!({"org": org, "cleared": true, "namespaces": namespaces, "tables": tables,
                           "ledger_rows": ledger_rows, "teams": teams}),
@@ -4213,7 +4355,9 @@ pub async fn purge_team(
             false => Err(refused(format!("no org {org}"))),
         })
         .await?;
-    let tables = purge_team_memory(store, org, team).await?;
+    let purged = purge_team_memory(store, org, team).await;
+    let row = delete_row(&actor.user, Some(org), None);
+    let tables = unfinished(store, row, &format!("purge team {org}/{team}"), purged).await?;
     let detail = format!(
         "purge team {org}/{team}: {tables} tables purged; its ledger rows go at the ledger's next compaction{}",
         if had_team {
@@ -4247,7 +4391,10 @@ pub async fn purge_team(
 /// deleted org from the directory's log ([`drop_deleted_settings`]), and record the delete in the audit log under
 /// no org (the org is gone; only the operator sees it). Can be run again.
 pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
-    let (namespaces, tables) = purge_memory(store, org).await?;
+    let purged = purge_memory(store, org).await;
+    let row = delete_row(actor, None, None);
+    let what = format!("delete org {org}");
+    let (namespaces, tables, left) = unfinished(store, row.clone(), &what, purged).await?;
     let ledger_rows = store.forget_ledger(org).await?;
     // The org's rows in the system tables: removed, not anonymised (an org's audit is the org's).
     let mut not_org = |b: &RecordBatch| -> Result<BooleanArray> {
@@ -4282,7 +4429,7 @@ pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
         "delete org {org}: {namespaces} namespaces and {tables} tables purged; {ledger_rows} ledger, {audit_rows} audit, {usage_rows} key usage and {settings_rows} settings rows removed"
     ));
     store.append_audit(&[e]).await?;
-    Ok(tables)
+    unfinished(store, row, &what, left.map_or(Ok(tables), Err)).await
 }
 
 /// Remove from the directory's log every `org.settings` change made before its org's newest `org.delete`: the
@@ -4410,6 +4557,7 @@ pub async fn forget_user(
     let me = actor.user.clone();
     let mut changes = vec![];
     let mut counts = BTreeMap::new();
+    let mut left = Ok(());
     for o in &orgs {
         // Out of the org (and so its teams) first: they write nothing more here. Checked again against
         // the directory as it is when the change commits.
@@ -4455,9 +4603,26 @@ pub async fn forget_user(
         let mut total = Forgotten::default();
         // A platform's user: what it ingested for them alone is theirs too.
         let sole_reader = actor.via.platform.is_some();
+        let mut stopped = Ok(());
         for ns in store.org_namespaces(o).await? {
             still(&Directory::fresh(store).await?)?;
-            total.add(&store.forget_in_with(&ns, &user, sole_reader).await?);
+            match store.forget_in_with(&ns, &user, sole_reader).await {
+                Ok(n) => total.add(&n),
+                Err(e) => {
+                    stopped = first_error(stopped, &ns, e);
+                    continue;
+                }
+            }
+            // An earlier forget's rows went and its indexes didn't.
+            if let Err(e) = dropping::finish_one(store, &ns).await {
+                stopped = first_error(stopped, &ns, e);
+            }
+        }
+        let row = delete_row(&actor.user, Some(o), dir.orgs.get(o).map(|o| o.created_at));
+        // An index left to the next index round holds nothing else back: the person is forgotten all the same.
+        match unfinished(store, row, "forget a person", stopped).await {
+            Err(e) if e.is::<Unfinished>() => left = Err(e),
+            other => other?,
         }
         // Last, out of every scope's recent Home readers again: a server that read the directory before the removal
         // may have written them into a scope's file after its forget above (each server checks the directory again
@@ -4479,6 +4644,7 @@ pub async fn forget_user(
         changes.extend(tomb.iter().map(|e| e.describe()));
         counts.insert(o.clone(), total);
     }
+    left?;
     Ok(json!({"changes": changes, "forgotten": counts}))
 }
 
@@ -4498,9 +4664,19 @@ pub async fn purge_retracted(store: &Store, actor: &Actor, org: &str) -> Result<
         return Err(refused(format!("no org {org}")));
     }
     let mut total = Forgotten::default();
+    let mut stopped = Ok(());
     for ns in store.org_namespaces(org).await? {
-        total.add(&store.purge_retracted_in(&ns).await?);
+        match store.purge_retracted_in(&ns).await {
+            Ok(n) => total.add(&n),
+            Err(e) => stopped = first_error(stopped, &ns, e),
+        }
     }
+    let row = delete_row(
+        &actor.user,
+        Some(org),
+        Some(dir.orgs.get(org).map_or(0, |o| o.created_at)),
+    );
+    unfinished(store, row, "purge retracted memory", stopped).await?;
     let detail = serde_json::to_string(&total)?;
     store
         .append_audit(&[crate::audit::Entry {
@@ -4600,9 +4776,21 @@ pub async fn forget_sources(
     let gone = store.stored_from(&ns, targets).await?;
     log(&format!("{} stored episodes to erase", gone.len()));
     let erased = match gone.is_empty() {
-        true => Forgotten::default(),
-        false => store.erase_episodes_with(&scope, gone, log).await?,
+        // An earlier delete's rows went and its indexes didn't.
+        true => dropping::finish_one(store, &ns)
+            .await
+            .map(|_| Forgotten::default()),
+        false => store.erase_episodes_with(&scope, gone, log).await,
     };
+    let row = crate::audit::Entry {
+        scope: Some(scope.to_string()),
+        ..delete_row(
+            &actor.user,
+            Some(org),
+            Some(known.map_or(0, |o| o.created_at)),
+        )
+    };
+    let erased = unfinished(store, row, &format!("delete sources {named}"), erased).await?;
     let detail = format!(
         "delete sources {named}: {} ({} were current)",
         serde_json::to_string(&erased)?,

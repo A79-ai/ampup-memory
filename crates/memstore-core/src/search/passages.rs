@@ -1171,7 +1171,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
 
 /// [`update`] of the first layout.
 async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     crate::workspace::check_index(store, scope).await?;
     // Named in a memory jump's line while it runs ([`crate::running`]), each step as it starts.
     let running = crate::running::running(format!("passage index of {scope}: update"));
@@ -1239,7 +1239,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     if CHECKED.lock().unwrap().insert(p_uri.clone())
         && let Some(mut d) = open(&p_uri).await?
     {
-        store.check_fence()?;
+        search::dropping::may_write(store, scope).await?;
         if search::drop_duplicates(&mut d, search::PASSAGE_KEY).await? > 0 {
             DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             OPEN.lock().unwrap().remove(&p_uri);
@@ -1412,6 +1412,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             fresh.iter().map(|(k, _)| k.as_str()),
         ))],
     )?;
+    search::dropping::may_write(store, scope).await?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
     progress.clear().await?;
     supersede(store, scope);
@@ -1534,7 +1535,7 @@ pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, u
 }
 
 async fn tidy_night_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     if !search::Progress::load(&dir_uri(store, scope))
         .await?
         .files()
@@ -1778,9 +1779,17 @@ async fn recheck(
         false => (dir_uri(store, scope), p_uri.clone(), f_uri, None),
     };
     // The manifest before the parts: a record that lands after them is seen as a change at the next check.
-    let manifest_version = search::manifest_version(&dir).await?;
+    // Being deleted, or a delete of it stopped partway: nothing is read from it, the episodes are read directly.
+    let deleting = search::dropping::pending(store, &scope.namespace()).await?;
+    let manifest_version = match deleting {
+        true => None,
+        false => search::manifest_version(&dir).await?,
+    };
     crate::phases::mark("passage index: manifest");
-    let files = open(&f_uri).await?;
+    let files = match deleting {
+        true => None,
+        false => open(&f_uri).await?,
+    };
     crate::phases::mark("passage index: files");
     let version = files.as_ref().map(|f| f.version().version);
     let version_of = |d: &Option<Dataset>| d.as_ref().map(|d| d.version().version);
@@ -3599,7 +3608,7 @@ pub fn held_bytes() -> (usize, usize, usize) {
 /// is. Other servers open the new version once the manifest says so. Returns the rows deleted, of both layouts
 /// (the deduplicated one's occurrences, [`v2::drop_episodes`]). The caller holds the scope's index turn.
 pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Result<usize> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     let occurrences = v2::drop_episodes(store, scope, ids).await?;
     let p_uri = uri(store, scope, "passages");
     let Some(ds) = open(&p_uri).await? else {
@@ -3940,7 +3949,7 @@ pub async fn episode_meta(
 /// took out (`memstore::prune`). The update leaves them out of any file it writes again while the prune stands
 /// ([`pruned_copies`]). Returns the rows deleted. The caller holds the scope's index turn.
 pub async fn drop_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) -> Result<usize> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     let p_uri = uri(store, scope, "passages");
     let Some(ds) = open(&p_uri).await? else {
         return Ok(0);
@@ -4001,7 +4010,7 @@ pub async fn drop_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) -> 
 /// someone, in a file the index covers, is written (one in a file it doesn't is written by the next update); its
 /// chunks already there are written once. Returns the rows written. The caller holds the scope's index turn.
 pub async fn restore_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) -> Result<usize> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     let (p_uri, f_uri) = (uri(store, scope, "passages"), uri(store, scope, "files"));
     let Some(f) = open(&f_uri).await? else {
         return Ok(0);
