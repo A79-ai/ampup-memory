@@ -202,8 +202,8 @@ jobs:
         run: df -h / | tail -1
 
   # The BYOC / BYOVPC IAM templates (tools/deploy/iam) and the GCP module (tools/deploy/gcp/terraform): format, validate, the
-  # offline plan tests that check what the vendor's role may and may not do, and every AWS action against AWS's
-  # published service reference. No cloud credentials: nothing is planned against a real account. Whichever of those
+  # offline plan tests that check what the vendor's role may and may not do; and the AWS CloudFormation template's launch
+  # policy and bootstrap. No cloud credentials: nothing is planned against a real account. Whichever of those
   # modules isn't in the tree is left out, and with none of them the job passes with nothing to check.
   iam-templates:
     name: IAM templates (terraform)
@@ -219,7 +219,7 @@ jobs:
         id: modules
         run: |
           found=()
-          for m in tools/deploy/iam/*/modules/*/ tools/deploy/iam/*/byoc tools/deploy/iam/*/byovpc tools/deploy/gcp/terraform; do
+          for m in tools/deploy/iam/gcp/modules/*/ tools/deploy/iam/gcp/byoc tools/deploy/iam/gcp/byovpc tools/deploy/gcp/terraform; do
             [ -d "$m" ] && found+=("${m%/}")
           done
           echo "list=${found[*]}" >> "$GITHUB_OUTPUT"
@@ -254,9 +254,6 @@ jobs:
             fi
           done
           $ok
-      - name: AWS actions exist in AWS's service reference
-        if: hashFiles('tools/deploy/iam/check_permissions.py') != ''
-        run: python3 tools/deploy/iam/check_permissions.py
       - name: The CloudFormation launch policy covers everything the template creates
         run: python3 tools/deploy/aws/cloudformation/check-launch-policy.py
       - name: The stack's bootstrap, and the release check for replacements
