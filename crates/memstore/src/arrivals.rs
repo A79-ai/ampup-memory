@@ -23,6 +23,7 @@ use anyhow::Result;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, RecordBatch};
+use futures::StreamExt;
 
 use crate::{EPISODES, EXTRACTIONS, Episode, FAILED_TRY, Principal, Session, Store};
 
@@ -381,7 +382,43 @@ pub struct Titled {
     pub named: Option<String>,
     /// What its type says the record is of (a call's `meeting:<id>`), when it says.
     pub subject: Option<String>,
+    /// What its body says for a list's columns.
+    pub says: Says,
 }
+
+/// What a record's body says of it, for a list's columns; empty where it doesn't say.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Says {
+    /// Its name alone: a heading without its reference and state, an email's subject, a thread's first message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The company a ticket reports for, where its name says so (`Product Bug / Acme: …`; its title leaves that out).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub customer: Option<String>,
+    /// Who wrote it or took part, its author first; of a customer's report, the customer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<Said>,
+    /// A pull request's (`open`, `merged`), a ticket's (`Triage`) or a CRM record's stage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    /// How long a call ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
+}
+
+/// A person a record names: their entity id where it gives one, and their name (empty when it gives only the id).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Said {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+}
+/// The people one record names, at most.
+const MAX_PEOPLE: usize = 50;
 
 impl Titled {
     /// What a list of sources or a page calls it: the title its type reads ([`Titled::named`]), else its first
@@ -397,8 +434,13 @@ impl Titled {
 
 /// Titles read once per server, by episode id: an episode's id is its text's hash, so its title never changes.
 static TITLES: LazyLock<Mutex<HashMap<String, Titled>>> = LazyLock::new(Default::default);
-/// Titles held at most; past it, they are read again.
-const MAX_TITLES: usize = 10_000;
+/// Titles held at most: past it, some are let go at random ([`hold`]) and read again when next asked for.
+const MAX_TITLES: usize = 30_000;
+/// More bodies than this at once (the largest page's) wait their turn at [`WHOLE_READS`].
+const PAGE_BODIES: usize = 1_000;
+/// Reads of more bodies than a page's, by a filter on what records say, worked out at once: apart from the listings'
+/// own turns ([`crate::browse::whole_listing_turn`]), so a listing never waits for one.
+static WHOLE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// A title's characters at most.
 const TITLE_CHARS: usize = 120;
 
@@ -422,6 +464,21 @@ pub async fn titles(
     Ok(())
 }
 
+/// Hold what was read, at most [`MAX_TITLES`]. Any are let go, not the oldest: a scope with more records than are held
+/// asks for all of them each time, and would find each one just gone.
+fn hold(held: &mut HashMap<String, Titled>, read: Vec<(String, Titled)>) {
+    use std::hash::BuildHasher;
+    held.extend(read);
+    let n = held.len();
+    if n > MAX_TITLES {
+        // A tenth more than is over, so the next few don't each pass over them all.
+        let over = (n - MAX_TITLES / 10 * 9) as u64;
+        let salt = std::hash::RandomState::new();
+        held.retain(|id, _| salt.hash_one(id) % n as u64 >= over);
+        held.shrink_to(MAX_TITLES);
+    }
+}
+
 /// What each of these episodes (id, source) is called, for those the reader may read in `session`'s scope: held
 /// once per server, so only an episode not read before has its body read.
 pub async fn titled(
@@ -434,32 +491,52 @@ pub async fn titled(
         .iter()
         .filter(|(id, _)| session.vis().can_see_episode(id, who))
         .collect();
-    let missing: Vec<String> = {
+    let mut out: HashMap<String, Titled> = HashMap::new();
+    // Those not held, by id: the rest are taken into `out`.
+    let missing = |out: &mut HashMap<String, Titled>| -> HashMap<&str, &str> {
         let held = TITLES.lock().unwrap();
         readable
             .iter()
-            .filter(|(id, _)| !held.contains_key(id))
-            .map(|(id, _)| id.clone())
+            .filter(|(id, _)| match held.get(id) {
+                Some(t) => {
+                    out.insert(id.clone(), t.clone());
+                    false
+                }
+                None => true,
+            })
+            .map(|(id, source)| (id.as_str(), source.as_str()))
             .collect()
     };
+    let mut sources = missing(&mut out);
+    let _turn = match sources.len() > PAGE_BODIES {
+        true => {
+            // Never closed, so acquire can't fail. What the wait was for may be held by now.
+            let turn = WHOLE_READS.acquire().await.unwrap();
+            crate::phases::mark("text read turn waited");
+            sources = missing(&mut out);
+            Some(turn)
+        }
+        false => None,
+    };
+    let missing: Vec<String> = sources.keys().map(|id| id.to_string()).collect();
     if !missing.is_empty() {
-        let bodies = store.episode_bodies(session.scope(), missing).await?;
-        let mut held = TITLES.lock().unwrap();
-        if held.len() + bodies.len() > MAX_TITLES {
-            held.clear();
-        }
-        for (id, body) in bodies {
-            let Some((_, source)) = readable.iter().find(|(e, _)| *e == id) else {
-                continue;
-            };
-            held.insert(id, title(source, &body));
-        }
+        // Each body is dropped once read: a filter by what the text says may ask for every record of a kind.
+        let bodies = store
+            .episode_body_stream(session.scope(), missing, 64)
+            .await?;
+        let read: Vec<(String, Titled)> = bodies
+            .filter_map(|(id, body)| {
+                let read = body
+                    .zip(sources.get(id.as_str()))
+                    .map(|(body, source)| title(source, &body));
+                std::future::ready(read.map(|t| (id, t)))
+            })
+            .collect()
+            .await;
+        out.extend(read.iter().cloned());
+        hold(&mut TITLES.lock().unwrap(), read);
     }
-    let held = TITLES.lock().unwrap();
-    Ok(readable
-        .iter()
-        .filter_map(|(id, _)| Some((id.clone(), held.get(id)?.clone())))
-        .collect())
+    Ok(out)
 }
 
 /// An episode's title: its first line, or of a record kept as JSON (a thread, a call), what its type says the
@@ -467,6 +544,7 @@ pub async fn titled(
 fn title(source: &str, body: &[u8]) -> Titled {
     let text = String::from_utf8_lossy(body);
     let (mut named, mut subject) = (None, None);
+    let says;
     let first = match text.trim_start().starts_with('{') {
         true => {
             let mut ep = Episode::new(source, body, &[]);
@@ -479,28 +557,209 @@ fn title(source: &str, body: &[u8]) -> Titled {
                 .filter(|t| !t.trim().is_empty())
                 .map(|t| clip(&t));
             subject = header.subject.clone();
+            let units = typed.and_then(|t| t.units(&ep).ok()).unwrap_or_default();
+            says = says_in_record(&header, &units);
             header
                 .title
                 .or(header.subject)
                 .filter(|t| !t.trim().is_empty())
                 .or_else(|| {
-                    typed
-                        .and_then(|t| t.units(&ep).ok())
-                        .and_then(|u| u.into_iter().map(|u| u.text).find(|t| !t.trim().is_empty()))
+                    units
+                        .into_iter()
+                        .map(|u| u.text)
+                        .find(|t| !t.trim().is_empty())
                 })
                 .unwrap_or_default()
         }
-        false => text
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or_default()
-            .to_string(),
+        false => {
+            says = says_in_text(source, &text);
+            text.lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_default()
+                .to_string()
+        }
     };
     Titled {
         title: clip(&first),
         named,
         subject,
+        says,
     }
+}
+
+/// `people` once each, by id or else by name, at most [`MAX_PEOPLE`].
+fn once(people: impl Iterator<Item = (Option<String>, String)>) -> Vec<Said> {
+    let mut seen = HashSet::new();
+    people
+        .map(|(id, name)| Said {
+            id,
+            name: name.trim().to_string(),
+        })
+        .filter(|p| p.id.is_some() || !p.name.is_empty())
+        .filter(|p| seen.insert(p.id.as_ref().unwrap_or(&p.name).to_lowercase()))
+        .take(MAX_PEOPLE)
+        .collect()
+}
+
+/// [`Says`] of a record kept as JSON: a call, a thread's messages, a CRM record's fields.
+fn says_in_record(
+    header: &crate::episode_types::Header,
+    units: &[crate::episode_types::Unit],
+) -> Says {
+    use crate::episode_types::Cite;
+    // A unit is `<field> = <value, as JSON>`.
+    let field = |name: &str| {
+        let u = units
+            .iter()
+            .rfind(|u| matches!(&u.cite, Cite::Field { field, .. } if field == name))?;
+        match serde_json::from_str(u.text.split_once(" = ")?.1).ok()? {
+            serde_json::Value::String(s) => Some(s),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    };
+    let message = units
+        .iter()
+        .find(|u| matches!(u.cite, Cite::Message { .. }));
+    let people = match header.people.is_empty() {
+        false => once(
+            header
+                .people
+                .iter()
+                .map(|(id, n)| (Some(id.clone()), n.clone())),
+        ),
+        true => once(
+            // Not an email's sender, an address: who it is from and to is what it is about.
+            units
+                .iter()
+                .filter(|u| !matches!(u.cite, Cite::Email { .. }))
+                .filter_map(|u| Some((None, u.speaker.clone()?))),
+        ),
+    };
+    Says {
+        title: field("_name")
+            .or_else(|| message.map(|u| u.text.clone()))
+            .map(|t| clip(&t)),
+        people,
+        state: field("stage"),
+        minutes: units
+            .iter()
+            .filter_map(|u| match u.cite {
+                Cite::Turn { at_ms, .. } => at_ms,
+                _ => None,
+            })
+            .max()
+            .map(|ms| (ms / 60_000).max(1)),
+        amount: field("amount").and_then(|a| a.parse().ok()),
+        ..Says::default()
+    }
+}
+
+/// A connector's heading as its name and its reference: `# Retry webhooks (pr acme/api#12, merged 2026-12-21)` is
+/// `# Retry webhooks` and `pr acme/api#12, merged 2026-12-21`. None for a line without one.
+pub(crate) fn heading(first: &str) -> Option<(&str, &str)> {
+    first.trim_end().strip_suffix(')')?.rsplit_once(" (")
+}
+
+/// The state a pull or merge request's reference ends in ([`heading`]).
+pub(crate) fn code_state(reference: &str) -> Option<&'static str> {
+    match reference.rsplit_once(", ")?.1.split_whitespace().next()? {
+        "merged" => Some("merged"),
+        "open" | "opened" => Some("open"),
+        "closed" => Some("closed"),
+        _ => None,
+    }
+}
+
+/// [`Says`] of a record kept as text, as its connector lays it out: a pull request, a ticket, a thread, an email.
+fn says_in_text(source: &str, text: &str) -> Says {
+    let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines().next().unwrap_or_default();
+    let first = first.trim_start_matches('#').trim();
+    let (name, tail) = heading(first).unwrap_or((first, ""));
+    let mut out = Says::default();
+    match kind_of(source).as_str() {
+        "github" | "gitlab" => {
+            // Its reviews and threads are written once it is merged, each under a heading of its own.
+            let thread = first
+                .strip_prefix("Review thread on ")
+                .and_then(|h| h.split_once(" in pr ").or_else(|| h.split_once(" in mr ")))
+                .and_then(|(_, h)| h.split_once(" ("))
+                .map(|(_, t)| t.strip_suffix(')').unwrap_or(t));
+            (out.title, out.state) = match thread {
+                Some(t) => (Some(clip(t)), Some("merged".into())),
+                None if first.starts_with("Reviews of pr ") => (None, Some("merged".into())),
+                None => (Some(clip(name)), code_state(tail).map(str::to_string)),
+            };
+            let author = lines()
+                .nth(1)
+                .and_then(|l| l.strip_prefix("By "))
+                .and_then(|l| l.split(" · ").next());
+            let spoke = lines().filter_map(|l| {
+                if let Some((who, _)) = l.strip_prefix("**").and_then(|l| l.split_once("** (")) {
+                    return Some(who);
+                }
+                let (who, how) = l.strip_prefix("- ")?.split_once(", ")?;
+                ["COMMENTED", "APPROVED", "CHANGES_REQUESTED", "DISMISSED"]
+                    .iter()
+                    .any(|h| how.starts_with(h))
+                    .then_some(who)
+            });
+            out.people = once(
+                author
+                    .into_iter()
+                    .chain(spoke)
+                    .filter(|w| !w.contains(' '))
+                    .map(|w| (None, w.to_string())),
+            );
+        }
+        "linear" => {
+            // A customer's report (`ENG-12 🟡 Product Bug / Acme: …`) is theirs, whoever filed it.
+            let report = name
+                .split_once("Product Bug / ")
+                .and_then(|(before, r)| Some((before, r.split_once(':')?)));
+            out.customer = report.map(|(_, (who, _))| who.trim().to_string());
+            out.title = Some(match report {
+                Some((before, (_, what))) => {
+                    let key = before.split(' ').next().unwrap_or_default();
+                    clip(&format!("{key} {what}"))
+                }
+                None => clip(name),
+            });
+            out.state = tail.rsplit_once(", ").map(|(_, s)| s.to_string());
+            let about = || lines().nth(1).unwrap_or_default().split(" · ");
+            out.priority = about()
+                .find_map(|p| p.strip_prefix("Priority: "))
+                .map(str::to_string);
+            let by = about()
+                .find_map(|p| p.strip_prefix("Created ")?.split_once(" by "))
+                .map(|(_, who)| who);
+            out.people = once(
+                out.customer
+                    .as_deref()
+                    .or(by)
+                    .map(|who| (None, who.to_string()))
+                    .into_iter(),
+            );
+        }
+        "slack" => {
+            // `[2026-12-21 05:00] dana@acme.com: …`; a message's own further lines carry no time.
+            let said = || {
+                lines().filter_map(|l| l.strip_prefix('[')?.split_once("] ")?.1.split_once(": "))
+            };
+            out.title = said().next().map(|(_, t)| clip(t));
+            out.people = once(said().map(|(who, _)| (None, who.to_string())));
+        }
+        // Its subject: who it is from and to is what it is about.
+        "email" | "gmail" | "outlook" => {
+            let ep = Episode::new(source, text.as_bytes(), &[]);
+            out.title = crate::episode_types::of(&ep)
+                .and_then(|t| t.header(&ep).title)
+                .map(|t| clip(&t));
+        }
+        _ => {}
+    }
+    out
 }
 
 /// A line as a title: its words, without a heading's `#`, at most [`TITLE_CHARS`] characters.
