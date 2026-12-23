@@ -13,9 +13,8 @@
 //! stopped one's too, and sends each hour on the `usage` channel when it changed: one row per hour for the
 //! whole deployment, or, once the control plane says the deployment is hosted (it serves many orgs, and bills
 //! each its own), one row per hour and org. The control plane replaces an hour's counters with each send, so a
-//! resent hour is never billed twice. Hours are kept for [`KEEP_DAYS`]. An older engine kept the sender's
-//! book in the catalog (`memory_system.usage_hours`), and an older process writes a book without orgs; their
-//! hours are added in too, to nobody's org ([`SYSTEM`]) when rows are per org.
+//! resent hour is never billed twice. Hours are kept for [`KEEP_DAYS`]. An older
+//! process writes a book without orgs; its hours are added in too, to nobody's org ([`SYSTEM`]) when rows are per org.
 //!
 //! What a bucket keeps beside its counters is hashes of caller names (to count distinct callers across
 //! processes); they stay in the customer's account. Only the counts leave, and an org's name only to a control
@@ -66,14 +65,14 @@ pub enum Op {
     Read,
 }
 
-/// One hour of one org as kept: its counters, the hashes of its callers, and whether the control plane took it
-/// after it closed (an older engine's catalog book). What a report and the catalog store, as JSON.
+/// One hour of one org as kept: its counters and the hashes of its callers. What a report stores, as JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bucket {
     pub counters: UsageCounters,
     /// Callers' names, hashed ([`caller_hash`]): `active_seats` is how many.
     pub callers: BTreeSet<String>,
-    /// The control plane took the hour's counters after the hour closed.
+    /// Read by nothing here: still written, as an older process beside this one reads no report without it.
+    #[serde(default)]
     pub acked: bool,
 }
 
@@ -352,7 +351,7 @@ pub fn collapsed(book: &[(HourOrg, Bucket)]) -> Vec<(DateTime<Utc>, Bucket)> {
 }
 
 /// The deployment's hours from several processes' books (each counts only what it served), added up: per hour
-/// and org from books that keep orgs, per hour from those that don't (an older process's, the catalog's).
+/// and org from books that keep orgs, per hour from those that don't (an older process's).
 #[derive(Debug, Default)]
 pub struct Merged {
     pub by_org: BTreeMap<HourOrg, Bucket>,

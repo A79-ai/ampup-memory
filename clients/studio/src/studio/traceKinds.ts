@@ -5,13 +5,7 @@
 // to the other. traceViews.tsx adds each kind's view to make the registry.
 
 import { first, type OtelListed } from "./otelSteps";
-import {
-  JUDGE_OUTCOME,
-  failuresSaid,
-  rootAttrs,
-  type TraceKind,
-  type TraceModel,
-} from "./traceModel";
+import { failuresSaid, rootAttrs, type TraceKind, type TraceModel } from "./traceModel";
 
 /** What a list knows of a trace: enough for its title and its summary. */
 export interface TraceFacts {
@@ -154,10 +148,4 @@ export function factsOf(m: TraceModel): TraceFacts {
     errors: m.sum.errors.length,
     failed: m.rootFailed,
   };
-}
-
-/** A judge trace's kept and dropped as its judge calls say them, an item each: what its root's figures must equal. */
-export function judgedBySpans(m: TraceModel): { kept: number; dropped: number } {
-  const said = m.spans.map((s) => s.attrs[JUDGE_OUTCOME]);
-  return { kept: said.filter((x) => x === "kept").length, dropped: said.filter((x) => x === "dropped").length };
 }

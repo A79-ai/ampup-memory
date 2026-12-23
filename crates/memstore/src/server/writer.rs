@@ -1,4 +1,4 @@
-//! One server at a time does the background writing on a catalog: extraction, summarising, sharing,
+//! One server at a time does the background writing on a catalog: extraction, sharing,
 //! compiling, learning advice, ending and judging sessions, and search index updates. None of these claims
 //! its work in the store (each reads what is left to do and does it), so two servers running them at once
 //! pay twice for the same model calls, commit the same facts twice under new ids, and can undo each other's

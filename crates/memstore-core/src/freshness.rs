@@ -354,26 +354,6 @@ fn passed(f: &Fact, at: i64) -> Option<i64> {
     (due <= at).then_some(ts)
 }
 
-/// The latest of `facts`' passed plans (each plan's newest statement, of whichever entity), as (when, predicate):
-/// what an item a summary still holds open is overdue since. None when no plan has passed by `at`.
-pub fn passed_plan(schemas: &[&Schema], facts: &[&Fact], at: i64) -> Option<(i64, String)> {
-    let mut newest: HashMap<(&str, &str), &Fact> = HashMap::new();
-    for f in facts {
-        let ty = type_of(schemas, f);
-        if rule(schemas, ty, &f.predicate).is_some_and(|r| r.plan)
-            && newest
-                .get(&(f.entity.as_str(), f.predicate.as_str()))
-                .is_none_or(|g| (g.valid_from, &g.fact_id) < (f.valid_from, &f.fact_id))
-        {
-            newest.insert((f.entity.as_str(), f.predicate.as_str()), f);
-        }
-    }
-    newest
-        .values()
-        .filter_map(|f| passed(f, at).map(|t| (t, f.predicate.to_string())))
-        .max()
-}
-
 /// A value as compared for "stated again": case, spacing and punctuation aside.
 fn squash(v: &str) -> String {
     v.chars()

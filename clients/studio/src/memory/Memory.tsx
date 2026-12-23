@@ -981,14 +981,6 @@ export function MemoryStudio({
     },
     [wide],
   );
-  // A session's trace opened at one of its steps (`#/conversation/<entry>/step=<n>`), as Traces' rows link them.
-  const goTrace = (id: string, step?: number) => {
-    if (!step) return go({ kind: "conversation", id });
-    if (!wide) setDrawer(false);
-    navigate(
-      `${location.pathname}${location.search}${toHash({ kind: "conversation", id })}/${encodeURIComponent(`step=${step}`)}`,
-    );
-  };
   // Traces' Whose, in its Filter (an admin's): every session the answer log holds, the reader's own, or the
   // team's person by person.
   const tracesWhose = (w: Whose) => toTraces({ show: w });
@@ -1177,7 +1169,7 @@ export function MemoryStudio({
           <Telemetry
             key={memoryKey}
             sel={sel}
-            onTrace={goTrace}
+            onTrace={(id) => go({ kind: "conversation", id })}
             onTraces={() => go({ kind: "folder", path: ["sessions"] })}
             connection={telemetry}
           />
@@ -1798,7 +1790,7 @@ export function MemoryStudio({
                       whose={tracesWhoseOf(hash, admin, !!tracesPath[1])}
                       user={optionsOf(hash).get("user") ?? undefined}
                       agent={tracesPath[1]}
-                      onTrace={goTrace}
+                      onTrace={(id) => go({ kind: "conversation", id })}
                       onEpisode={(id) => go({ kind: "episode", id })}
                       // A person picked narrows the view open (All or Team), keeping its Whose and window.
                       onUser={(user) => {

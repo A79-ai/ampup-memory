@@ -1,13 +1,15 @@
 # Privilege reference: BYOC and BYOVPC
 
-Every permission AmpUp Memory holds in a customer's GCP project or AWS account, who holds it, on what, why, and
-what stops working if the customer takes it away. The Terraform that grants them is in
-[`tools/deploy/iam`](../../tools/deploy/iam): one module per cloud and variant.
+The permissions AmpUp Memory holds in a customer's GCP project or AWS account, who holds them, on what, why, and
+what stops working if the customer takes them away. On GCP the Terraform in
+[`tools/deploy/iam`](../../tools/deploy/iam) grants them, one module per variant, and everything up to
+[AWS](#aws) is about it. On AWS the customer launches the
+[CloudFormation stack](../../tools/deploy/aws/cloudformation/README.md), which gives the vendor no role.
 
 | | The vendor creates | The customer brings | Module |
 |---|---|---|---|
-| **BYOC** | the VPC, the cluster (GKE or EKS) and the workloads | the project or account | `tools/deploy/iam/gcp/byoc`, `tools/deploy/iam/aws/byoc` |
-| **BYOVPC** | the cluster and the workloads, inside the customer's network | the VPC and subnets (GCP: one subnet, optionally in a Shared VPC host project) | `tools/deploy/iam/gcp/byovpc`, `tools/deploy/iam/aws/byovpc` |
+| **BYOC** | the VPC, the GKE cluster and the workloads | the project | `tools/deploy/iam/gcp/byoc` |
+| **BYOVPC** | the cluster and the workloads, inside the customer's network | the VPC and one subnet, optionally in a Shared VPC host project | `tools/deploy/iam/gcp/byovpc` |
 
 In both variants the customer applies the module, and the module creates every identity, every grant and the
 data stores. The vendor's role never holds an IAM-admin permission, so it can't widen its own access or anyone
@@ -18,26 +20,19 @@ else's.
 1. **Two kinds of identity.** The *vendor management* identity is what the vendor's people and automation act
    as to install and upgrade. The *runtime* identities (engine, ingest, agent, nodes) are what AmpUp Memory runs as.
    Revoking the first leaves the second, so the customer's AmpUp Memory keeps working without the vendor.
-2. **The customer owns the data.** The memory bucket (and on GCP the BigQuery dataset) is created by the
+2. **The customer owns the data.** The memory bucket (and the BigQuery dataset) is created by the
    customer's module with `force_destroy = false` / `delete_contents_on_destroy = false`. The vendor can't read
    or write its objects, read a secret's value, read table data, or delete a data store.
-3. **No IAM administration by the vendor.** No `setIamPolicy` on GCP; no `iam:CreateRole`, `iam:PutRolePolicy`,
-   `iam:AttachRolePolicy` on AWS. The vendor attaches the runtime identities to workloads (`iam.serviceAccounts.actAs`
-   through `roles/iam.serviceAccountUser` on each account; `iam:PassRole` on each role, to the one service that
-   uses it) and nothing more.
-4. **Scoped by name and tag.** GCP grants are on the resource itself where it exists (the bucket, the dataset, a
+3. **No IAM administration by the vendor.** No `setIamPolicy`. The vendor attaches the runtime identities to workloads
+   (`iam.serviceAccounts.actAs` through `roles/iam.serviceAccountUser` on each account) and nothing more.
+4. **Scoped by name.** Grants are on the resource itself where it exists (the bucket, the dataset, a
    service account, the subnet, and once the vendor has created them the Cloud Run service and jobs). Otherwise
    they are on the project with an IAM condition that **fails closed**: it names the resource type and the name
    (`resource.type == "…" && resource.name…`), so a resource it can't recognise gets nothing. GCP gives conditions
    resource attributes for GKE clusters, Secret Manager and Compute Engine, not for Cloud Run, so Cloud Run grants
    are never conditioned: they are made on the resource, or (the vendor's create) on the project and documented
-   as project-wide. AWS grants name ARNs with the install's prefix, and
-   every create must carry the install's tag (`memstore-install = <name>`) while every change or delete needs a
-   resource that already carries it. `ec2:CreateTags` is allowed only as part of a create
-   (`ec2:CreateAction`), so the vendor can't adopt one of the customer's resources by tagging it.
-5. **A project (GCP) of AmpUp Memory's own.** See [Workload Identity and the dedicated project](#workload-identity-and-the-dedicated-project).
-6. **No wildcard actions.** Every action is named. `Resource "*"` appears only where AWS defines no resource type
-   for the action, listed in [Wildcards](#wildcards-and-resource-), plus one `Deny` on the bucket.
+   as project-wide.
+5. **A project of AmpUp Memory's own.** See [Workload Identity and the dedicated project](#workload-identity-and-the-dedicated-project).
 
 ## Who creates the bucket and the dataset
 
@@ -119,28 +114,23 @@ One variable cuts the vendor off without touching data or the running engine:
 terraform apply -var vendor_access_enabled=false   # with the same other -var flags as the install
 ```
 
-| | What the apply does | Takes effect |
-|---|---|---|
-| GCP | Removes `roles/iam.serviceAccountTokenCreator` for `var.vendor_principal` on the management service account, and disables that account. Its custom roles and bindings stay, attached to an account nobody can use. | New tokens at once. Access tokens already minted should be refused once the account is disabled (not confirmed here; see [Not verified](#not-verified)). Until then they last at most an hour. |
-| AWS | Deletes the management role and its three policies. | New sessions at once. A session already open loses every permission, because they came from the deleted policies. |
+| What the apply does | Takes effect |
+|---|---|
+| Removes `roles/iam.serviceAccountTokenCreator` for `var.vendor_principal` on the management service account, and disables that account. Its custom roles and bindings stay, attached to an account nobody can use. | New tokens at once. Access tokens already minted should be refused once the account is disabled (not confirmed here; see [Not verified](#not-verified)). Until then they last at most an hour. |
 
-Turn it back on with `vendor_access_enabled=true`. On GCP the account is re-enabled; on AWS a new role with the
-same name is created (the vendor re-registers it, and an EKS access entry for the old role must be recreated).
+Turn it back on with `vendor_access_enabled=true`: the account is re-enabled.
 
-Two more levers, for the cluster:
+For the cluster:
 
-- **In-cluster access.** On AWS the vendor reaches the Kubernetes API through an EKS access entry for its role
-  (EKS creates it for the cluster's creator). A session token for `sts:GetCallerIdentity` keeps working until it
-  expires (at most 1 hour, `max_session_duration = 3600`), so delete the entry too:
-  `aws eks delete-access-entry --cluster-name <name> --principal-arn <vendor role ARN>`. On GKE the vendor's
-  Kubernetes access comes only from the IAM permissions above, so the apply removes it.
+- **In-cluster access.** The vendor's Kubernetes access comes only from its IAM permissions, so the apply removes
+  it.
 - **Upgrades.** The deployment agent runs inside the customer's cluster and keeps applying what the control plane
   signs (within the [ValidatingAdmissionPolicy](../../tools/deploy/agent/README.md#what-the-agent-may-change)). To stop
   upgrades and actions as well: `kubectl -n memstore scale deployment/memstore-agent --replicas=0`. The engine
   keeps serving. Its telemetry keeps flowing out until the deployment credential is revoked in the control
   plane or the Secret is removed.
 
-Nothing in the revoke path deletes the bucket, the dataset, the Glue databases, a secret or a runtime
+Nothing in the revoke path deletes the bucket, the dataset, a secret or a runtime
 identity. `terraform destroy` of the whole module would try to delete the bucket and fail while it holds data
 (`force_destroy = false`); don't use destroy to revoke.
 
@@ -354,131 +344,60 @@ project is needed for this.
 
 ## AWS
 
-Names are `<name>-…`; the install's tag is `memstore-install = <name>` (`var.tag_key`). ARNs below drop the
-`arn:aws:<service>:<region>:<account>:` prefix.
+The CloudFormation stack ([`memstore.yaml`](../../tools/deploy/aws/cloudformation/memstore.yaml)) makes these roles,
+which CloudFormation names, and gives the vendor none. ARNs below drop the `arn:aws:<service>:<region>:<account>:`
+prefix. Its bootstrap function's role is in the template (`BootstrapRole`).
 
-### Vendor management role `<name>-vendor`
-
-Trust: `sts:AssumeRole` by `var.vendor_principal_arn` (one role in the vendor's account), only with
-`sts:ExternalId` equal to the id the vendor issued this customer. Sessions last at most 1 hour.
-
-**Policy `<name>-vendor-network`, BYOC.**
-
-| Actions | Resource | Condition | Why | If revoked |
-|---|---|---|---|---|
-| `ec2:DescribeAccountAttributes`, `DescribeAddresses`, `DescribeAddressesAttribute`, `DescribeAvailabilityZones`, `DescribeInternetGateways`, `DescribeNatGateways`, `DescribeNetworkAcls`, `DescribeNetworkInterfaces`, `DescribeRouteTables`, `DescribeSecurityGroupRules`, `DescribeSecurityGroups`, `DescribeSubnets`, `DescribeTags`, `DescribeVpcAttribute`, `DescribeVpcs` | `*` | none | Terraform reads what it created. EC2 Describe calls have no resource type (`DescribeVpcAttribute` has one, but is read-only metadata) | Plans fail |
-| `ec2:CreateVpc` | `vpc/*` | request carries the install's tag | The install's VPC | No network |
-| `ec2:CreateSubnet` | `subnet/*`; `vpc/*` | tag in the request; the VPC carries the tag | Private subnets for nodes, public ones for NAT | Same |
-| `ec2:CreateInternetGateway` | `internet-gateway/*` | tag in the request | Egress for the NAT gateway | Same |
-| `ec2:AllocateAddress` | `elastic-ip/*` | tag in the request | The NAT gateway's address | Same |
-| `ec2:CreateNatGateway` | `natgateway/*`; `subnet/*`, `elastic-ip/*`, `vpc/*` | tag in the request; the subnet, address and VPC carry it | Egress for private nodes (control plane, registry) | Same |
-| `ec2:CreateRouteTable` | `route-table/*`; `vpc/*` | tag in the request; the VPC carries it | Routes for the subnets | Same |
-| `ec2:CreateSecurityGroup` | `security-group/*`; `vpc/*` | tag in the request; the VPC carries it | Node and endpoint security groups | Same |
-| `ec2:AssociateRouteTable`, `AttachInternetGateway`, `AuthorizeSecurityGroupEgress`, `AuthorizeSecurityGroupIngress`, `CreateRoute`, `DeleteInternetGateway`, `DeleteNatGateway`, `DeleteRoute`, `DeleteRouteTable`, `DeleteSecurityGroup`, `DeleteSubnet`, `DeleteVpc`, `DetachInternetGateway`, `DisassociateRouteTable`, `ModifySubnetAttribute`, `ModifyVpcAttribute`, `ReleaseAddress`, `RevokeSecurityGroupEgress`, `RevokeSecurityGroupIngress` | `vpc/*`, `subnet/*`, `internet-gateway/*`, `elastic-ip/*`, `natgateway/*`, `route-table/*`, `security-group/*` | the resource carries the install's tag | Wire up, change and remove only what it created | Network can't be changed or torn down |
-| `ec2:AuthorizeSecurityGroupEgress`, `AuthorizeSecurityGroupIngress` | `security-group-rule/*` | none (the group itself must be tagged, above) | A rule is a new resource with no tag of its own | Rules can't be added |
-| `ec2:CreateTags` | the seven types above | `ec2:CreateAction` is one of the creates above | Tag on create, so the creates can carry the tag. Never an existing resource | Creates fail |
-
-**Policy `<name>-vendor-network`, BYOVPC.** The Describe statement above, and only:
-
-| Actions | Resource | Condition | Why | If revoked |
-|---|---|---|---|---|
-| `ec2:CreateSecurityGroup` | `security-group/*`; `vpc/<var.vpc_id>` | tag in the request | Security groups for nodes and endpoints, in the customer's VPC only | Install fails |
-| `ec2:AuthorizeSecurityGroupEgress`, `AuthorizeSecurityGroupIngress`, `DeleteSecurityGroup`, `RevokeSecurityGroupEgress`, `RevokeSecurityGroupIngress` | `security-group/*` | the group carries the tag | Manage only its own groups | Groups can't be changed |
-| `ec2:AuthorizeSecurityGroupEgress`, `AuthorizeSecurityGroupIngress` | `security-group-rule/*` | none | As above | As above |
-| `ec2:CreateTags` | `security-group/*` | `ec2:CreateAction = CreateSecurityGroup` | Tag on create | Creates fail |
-
-No VPC, subnet, route, gateway or address action. `eks:CreateCluster` and `eks:CreateNodegroup` take subnet ids
-that IAM can't restrict (EKS has no subnet condition key), so the subnets are a contract, not an enforcement:
-`subnet_ids` is an output for the vendor, and a cluster in another subnet would show in CloudTrail
-(`CreateCluster` request parameters).
-
-**Policy `<name>-vendor-eks`.**
-
-| Actions | Resource | Condition | Why | If revoked |
-|---|---|---|---|---|
-| `eks:CreateCluster` | `*` (the action has no resource type) | request carries the install's tag; with `allow_public_cluster_endpoint = false`, `eks:endpointPublicAccess = false` | The cluster, named `<name>` | No cluster |
-| `eks:CreateAddon`, `CreateNodegroup`, `CreatePodIdentityAssociation`, `DeleteCluster`, `DescribeCluster`, `DescribeUpdate`, `ListAddons`, `ListNodegroups`, `ListPodIdentityAssociations`, `TagResource`, `UpdateClusterVersion` | `cluster/<name>` | the cluster carries the tag | Node group, the Pod Identity add-on, associations for the engine and agent; Kubernetes upgrades; uninstall | No node group, no pod credentials, no upgrades |
-| `eks:UpdateClusterConfig` | `cluster/<name>` | tagged; and `eks:endpointPublicAccess = false` when public endpoints are not allowed | Logging, endpoint access | Config can't be changed |
-| `eks:DeleteAddon`, `DeleteNodegroup`, `DeletePodIdentityAssociation`, `DescribeAddon`, `DescribeNodegroup`, `DescribePodIdentityAssociation`, `DescribeUpdate`, `UpdateAddon`, `UpdateNodegroupConfig`, `UpdateNodegroupVersion` | `addon/<name>/*`, `nodegroup/<name>/*`, `podidentityassociation/<name>/*` | none (only the install's cluster) | Day-2 changes to the cluster's parts | Same |
-| `eks:DescribeAddonVersions` | `*` (no resource type) | none | Pick add-on versions | Add-on upgrades fail |
-| `iam:PassRole` | `role/<name>-cluster` | `iam:PassedToService = eks.amazonaws.com` | The control plane's role | No cluster |
-| `iam:PassRole` | `role/<name>-nodes` | `iam:PassedToService` is `eks.amazonaws.com` or `ec2.amazonaws.com` | The node group's role | No nodes |
-| `iam:PassRole` | `role/<name>-engine`, `role/<name>-agent` | `iam:PassedToService = pods.eks.amazonaws.com` | Pod Identity associations | Pods have no AWS credentials |
-| `iam:GetRole` | the four roles above | none | Terraform reads the roles it passes | Plans fail |
-| `iam:CreateServiceLinkedRole` | `role/aws-service-role/*` | `iam:AWSServiceName` is `eks.amazonaws.com` or `eks-nodegroup.amazonaws.com` | EKS's service-linked roles, the first time in an account | First cluster in an account fails |
-| `kms:CreateGrant`, `kms:DescribeKey` (only with `cluster_kms_key_arn`) | that key | `kms:GrantIsForAWSResource = true` | EKS envelope encryption of Kubernetes Secrets with the customer's key | Cluster can't use the key |
-
-No `eks:CreateAccessEntry` or `eks:AssociateAccessPolicy`: the vendor can't grant anyone Kubernetes access. Its
-own comes from EKS's creator entry (see [Revoking access](#revoking-access)).
-
-**Policy `<name>-vendor-ops`.**
-
-| Actions | Resource | Condition | Why | If revoked |
-|---|---|---|---|---|
-| `secretsmanager:CreateSecret`, `TagResource` | `secret:<secret_prefix>*` | request carries the install's tag | The deployment credential | Credential can't be stored |
-| `secretsmanager:DescribeSecret`, `PutSecretValue` | `secret:<secret_prefix>*` | the secret carries the tag | Rotate the credential. No `GetSecretValue`, no delete | Rotation fails |
-| `logs:CreateLogGroup`, `ListTagsForResource`, `PutRetentionPolicy`, `TagResource` | `log-group:/aws/eks/<name>/*` | none | The control plane's log group, with retention | No control-plane logs |
-| `logs:DescribeLogGroups` | `*` (no resource type) | none | Terraform reads the log group | Plans fail |
-
-### Engine role `<name>-engine`
+### Engine role (`EngineRole`)
 
 Trust: EKS Pod Identity (`pods.eks.amazonaws.com`) from this account, and `sts:TagSession` only when the session
-tags say cluster `<name>`, namespace `ampup-memory`, service account `ampup-memory`. Another pod, or another cluster,
+tags say the stack's cluster, namespace `memstore`, service account `memstore`. Another pod, or another cluster,
 can't assume it even if an association names it.
 
 | Actions | Resource | Condition | Why | If revoked |
 |---|---|---|---|---|
 | `s3:ListBucket` | the memory bucket | none | List table and index files | The engine can't read memory |
 | `s3:AbortMultipartUpload`, `DeleteObject`, `GetObject`, `PutObject` | the memory bucket's objects | none | Iceberg data and metadata, episode bodies, the Lance index | Same |
-| `glue:CreateDatabase`, `DeleteDatabase`, `GetDatabase`, `GetDatabases`, `UpdateDatabase`, `CreateTable`, `DeleteTable`, `GetTable`, `GetTables`, `UpdateTable` | the account's catalog, `database/<glue_database_prefix>*`, `table/<glue_database_prefix>*/*` | none | The Iceberg catalog on Glue (`AMPUP_MEMORY_PLATFORM=aws`); `UpdateTable` is the commit | No commits |
-| `secretsmanager:DescribeSecret`, `GetSecretValue` | `secret:<secret_prefix>*` | none | The deployment credential and model API keys | Engine can't start with them |
-| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | the inference profiles in `bedrock_models` (this account and region), its plain model ids (this region) and `bedrock_model_arns`; none by default | none | Extraction and answers on Bedrock with the role's own credentials (`AMPUP_MEMORY_EXTRACT=bedrock`) | No Bedrock calls |
-| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | each profile's foundation model, in any region (none named for a `global.` profile) | `bedrock:InferenceProfileArn` is one of those profiles | A cross-region profile invokes its model in the region it routes to | Calls through a profile are refused |
-| `kms:Decrypt`, `GenerateDataKey` (only with `kms_key_arn`) | that key | `kms:ViaService = s3.<region>.amazonaws.com` | SSE-KMS on the bucket | The engine can't read or write memory |
+| `glue:CreateDatabase`, `DeleteDatabase`, `GetDatabase`, `GetDatabases`, `UpdateDatabase`, `CreateTable`, `DeleteTable`, `GetTable`, `GetTables`, `UpdateTable` | the account's catalog, and the databases `ms<stack id>_memory_*` and `memory_*` (an install's from before the prefix) with their tables | none | The Iceberg catalog on Glue (`AMPUP_MEMORY_PLATFORM=aws`); `UpdateTable` is the commit | No commits |
+| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` (only with Bedrock as the model provider) | the inference profile `BedrockModel` (this account and region) | none | Extraction and answers on Bedrock with the role's own credentials (`AMPUP_MEMORY_EXTRACT=bedrock`) | No Bedrock calls |
+| the same two, also only with Bedrock | foundation models, in any region | `bedrock:InferenceProfileArn` is that profile | A cross-region profile invokes its model in the region it routes to | Calls through the profile are refused |
 
 The bucket's policy also denies every S3 action over plain HTTP (`Deny`, `s3:*`, `aws:SecureTransport = false`).
 
-### Agent role `<name>-agent`
+### Agent role (`AgentRole`)
 
-Same trust, for the service account `memstore-agent`. With `image_repository_arns` (the vendor's ECR
-repositories), it may pull image signatures:
+Same trust, for the service account `memstore-agent`. It may read the engine's image repository:
 
 | Actions | Resource | Why | If revoked |
 |---|---|---|---|
 | `ecr:GetAuthorizationToken` | `*` (no resource type) | The registry login token | The agent can't verify images, so it applies no upgrade |
-| `ecr:BatchCheckLayerAvailability`, `BatchGetImage`, `GetDownloadUrlForLayer` | those repositories | Read the `.sig` manifests and layers | Same |
+| `ecr:BatchCheckLayerAvailability`, `BatchGetImage`, `GetDownloadUrlForLayer` | that repository | Read the `.sig` manifests and layers | Same |
 
-Without ECR it holds nothing. Its Kubernetes rights are its Role and the ValidatingAdmissionPolicy, as on GKE.
+Its Kubernetes rights are its Role and the ValidatingAdmissionPolicy, as on GKE.
 
 ### Cluster and node roles
 
+The cluster runs EKS Auto Mode: AWS manages the nodes, load balancers and volumes.
+
 | Role | Policies (AWS managed) | Why |
 |---|---|---|
-| `<name>-cluster` (trusts `eks.amazonaws.com`) | `AmazonEKSClusterPolicy` | The EKS control plane's documented minimum |
-| `<name>-nodes` (trusts `ec2.amazonaws.com`) | `AmazonEKSWorkerNodePolicy`, `AmazonEKS_CNI_Policy`, `AmazonEC2ContainerRegistryPullOnly` | Join the cluster, assign pod IPs, pull images. The registry policy is account-wide by design; cross-account pulls also need the vendor's repository policy |
+| `ClusterRole` (trusts `eks.amazonaws.com`) | `AmazonEKSClusterPolicy`, `AmazonEKSComputePolicy`, `AmazonEKSBlockStoragePolicy`, `AmazonEKSLoadBalancingPolicy`, `AmazonEKSNetworkingPolicy` | The control plane, and Auto Mode's nodes, volumes, load balancers and pod networking |
+| `NodeRole` (trusts `ec2.amazonaws.com`) | `AmazonEKSWorkerNodeMinimalPolicy`, `AmazonEC2ContainerRegistryPullOnly` | Join the cluster, pull images. The registry policy is account-wide by design; cross-account pulls also need the vendor's repository policy |
 
-## Wildcards and `Resource "*"`
+## What the offline tests check
 
-No action is a wildcard. `Resource "*"` is used only for:
-
-- the EC2 `Describe*` calls listed above (read-only; no resource type);
-- `eks:CreateCluster` (no resource type; tag condition), `eks:DescribeAddonVersions`, `logs:DescribeLogGroups`,
-  `ecr:GetAuthorizationToken` (no resource type);
-- the bucket policy's `Deny` of `s3:*` without TLS, which only takes rights away.
-
-The offline tests in `tools/deploy/iam/*/*/tests` fail if a vendor policy gains a wildcard action, a `Resource "*"` on
-any other action, a data-access or IAM-admin action, or untagged `ec2:CreateTags`; on GCP, if a vendor role gains
-`setIamPolicy`, object access outside `_bin/`, a secret read, table data, or (BYOVPC) a network permission; if any
-condition has a negated (fail-open) clause; if the vendor gains a `serviceusage` permission other than listing; if a Cloud Run grant is made anywhere but the engine service and the
-two jobs; if cluster lifecycle permissions leave the cluster-name condition; or if a plan without
-`dedicated_project = true` succeeds.
+The offline tests in `tools/deploy/iam/gcp/*/tests` fail if a vendor role gains `setIamPolicy`, object access outside
+`_bin/`, a secret read, table data, or (BYOVPC) a network permission; if any condition has a negated (fail-open)
+clause; if the vendor gains a `serviceusage` permission other than listing; if a Cloud Run grant is made anywhere but
+the engine service and the two jobs; if cluster lifecycle permissions leave the cluster-name condition; or if a plan
+without `dedicated_project = true` succeeds.
 
 ## Not verified
 
-The modules pass `terraform validate` and offline plan tests, and every AWS action and GCP permission name was
-checked against AWS's service reference and `gcloud iam list-testable-permissions`
-(`tools/deploy/iam/check_permissions.py`). None of it has been applied: an install in a scratch project and a scratch
-account, driven by the vendor role, is what will show any permission that is missing. The likeliest gaps:
+The GCP modules pass `terraform validate` and offline plan tests, and every GCP permission name was checked against
+`gcloud iam list-testable-permissions` (`tools/deploy/iam/check_permissions.py`). None of it has been applied: an
+install in a scratch project, driven by the vendor role, is what will show any permission that is missing. The
+likeliest gaps:
 
 - **Fail-closed conditions on creates.** GKE, Secret Manager and Compute Engine support resource attributes, but
   Google doesn't document whether a *create* (`container.clusters.create`, `secretmanager.secrets.create`,
@@ -490,17 +409,13 @@ account, driven by the vendor role, is what will show any permission that is mis
   `roles/biglake.editor` minus catalog admin, which the existing modules use).
 - **GKE in BYOVPC** may also want `compute.networks.use` on the customer's network when creating the cluster.
 - **Disabling a GCP service account** to cut off access tokens already minted: expected, not confirmed or timed here.
-- **AWS Pod Identity trust** with session-tag conditions on `sts:TagSession`; **EKS tag-on-create** for node
-  groups and add-ons may also want `eks:TagResource` on those resources.
-- **The AWS engine adapter (`AMPUP_MEMORY_PLATFORM=aws`) has run on real S3, Glue, Bedrock and ECR, under roles
-  holding only the grants above, but not on EKS:** a local stand-in served the role's session as the Pod Identity agent
-  would. `GetDatabases` under the prefix-scoped grant lists only `memory_*` databases, and others are refused. Concurrent
-  writers to one scope lost no commits (Glue refused the conflicting ones, and the engine retried them). Extraction ran through the
-  `us.` Haiku inference profile, signed with the role's credentials, while direct foundation-model calls stayed refused.
-  The agent's `ecr` registry auth verified a signed image and refused unsigned, wrong-key and unauthorised pulls. EKS Pod
-  Identity itself is unconfirmed.
-- **Not covered:** a load balancer in front of the engine (GCP Ingress, an AWS ALB) and ECS
-  instead of EKS.
+- **The AWS engine adapter (`AMPUP_MEMORY_PLATFORM=aws`)** was run on real S3, Glue, Bedrock and ECR under roles with
+  the same S3, Glue and ECR actions as the stack's, but outside EKS and not as the stack's own roles. `GetDatabases`
+  under a prefix-scoped grant listed only `memory_*` databases, and others were refused. Concurrent writers to one scope
+  lost no commits (Glue refused the conflicting ones, and the engine retried them). Extraction ran through the `us.` Haiku
+  inference profile, while direct foundation-model calls stayed refused. The agent's `ecr` registry auth verified a
+  signed image and refused unsigned, wrong-key and unauthorised pulls.
+- **Not covered:** a load balancer in front of the engine (GCP Ingress).
 - **`tools/deploy/gcp/terraform` as the vendor role** ([above](#installing-as-the-vendor-role-alone))
   is tested with offline plans (`terraform test`); not yet run in a project. In particular: whether creating a new
   Cloud Run service reads or sets its IAM policy anyway; whether creating the BigQuery connection needs more than

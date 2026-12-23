@@ -92,8 +92,7 @@ characters, occurs in the text.
 {"name": "deals", "description": "Know where every deal stands",
  "guidance": ["Keep what the buyer says hurts, and who else they look at."],
  "types": {"deal": {"predicates": {"budget_note": {"type": "string", "description": "the budget as stated"}}}},
- "extract": {"sources": {"prefixes": ["gmail:"], "about": ["deal"]}, "facts_per_episode": 40,
-             "aggregates": {"subject": "deal", "elements": {"pain": ["pain"], "competition": ["competitor"]}}}}
+ "extract": {"sources": {"prefixes": ["gmail:"], "about": ["deal"]}, "facts_per_episode": 40}}
 ```
 
 - `sources` takes `prefixes`, entity types the episodes are `about`, and `from` / `to` times. `"sources": {}` is
@@ -103,8 +102,8 @@ characters, occurs in the text.
 - `"outcomes": true` (or a list of source prefixes) also asks for what the text reports happened, dated.
 - `"reconcile": true` reconciles what the model reads with what memory holds, as goal-blind reads are: a repeat is
   dropped, and a fact whose value replaces a known one of the same subject and attribute (a routine, a plan, a job
-  that changed) ends it. For a memory whose texts restate what changed and that no aggregation summarises; off, every
-  fact read is kept and nothing is ended.
+  that changed) ends it. For a memory whose texts restate what changed; off, every fact read
+  is kept and nothing is ended.
 - `"writer": {"id": "person:me", "names": [...]}` files every fact about the episodes' one writer under that id.
 - `"conflicts": true` keeps facts that disagree apart where the team's or org's `conflicts` setting doesn't say:
   for a memory with no directory to hold the setting, such as a personal one a local server keeps.
@@ -229,28 +228,23 @@ Queries are JSON, the same over `POST /query`, MCP `query_memory` and `ampup-mem
   `contradicted` when the store received episodes of what they name since, `absence` when it didn't, `stale` once
   one nothing can check is older than `AMPUP_MEMORY_ABSENCE_HOURS` ([concepts.md](concepts.md#search)).
 
-## Aggregation and briefs
+## Items, freshness and plans
 
-`extract.aggregates` summarises extracted facts per subject: each element scored (none, identified, partial,
-confirmed) with the facts behind it, items given a status (`open`, `done`, …), stale facts and passed plans
-flagged.
+`extract.aggregates` says which of the schema's types are items, and which facts go stale or are plans:
 
 ```json
 "aggregates": {
   "subject": "deal",
-  "elements": {"meddpicc.metrics": ["close_rate", "avg_deal_size"], "meddpicc.champion": ["advocate", "title"]},
   "items": {"commitment": ["open", "done", "dropped"]},
-  "rules": ["A follow-up saying something was sent completes the commitment to send it."],
-  "every": 10, "max_wait_minutes": 60
+  "freshness_days": {"status": 30},
+  "plans": ["next_meeting", "due"]
 }
 ```
 
-- A subject is summarised again after `every` new episodes about it, or after `max_wait_minutes`. `serve` checks
-  hourly (`AMPUP_MEMORY_AGGREGATE_SECS`). `ampup-memory aggregate [scope] [--now] [--subject s] [--dry-run]` runs it now.
-- One model call per batch (`AMPUP_MEMORY_AGGREGATE_MODEL`, else the extraction model); every answer cites fact ids.
-- A row is readable by whoever may read every episode of its batch.
-- `POST /brief {subject, refresh?}` reads where a subject stands in one answer of at most 4,000 tokens. No MCP
-  tool offers it.
+- `items`: dreaming never takes two items for one, however alike they read.
+- `freshness_days`, `plans`: what [freshness marks](#supersession-closures-and-stale-values) read for every
+  type that has the predicate.
+- `elements`, `scale`, `rules`, `every` and `max_wait_minutes` are accepted and have no effect.
 
 ## Dreaming (opt-in)
 

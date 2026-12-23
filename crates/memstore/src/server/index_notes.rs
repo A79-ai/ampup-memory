@@ -1,7 +1,7 @@
 //! `POST /index/notes`: what `ampup-memory-client index` asks a model for, for its Memory Replay, written on this
 //! server's own model account, so a person needs no model of their own to get it. `task` says which:
 //!
-//! - `notes` (the default): a note for each thing the sessions went back for again;
+//! - `notes` (the default, which only older clients ask for): a note for each thing the sessions went back for again;
 //! - `feedback`: the lessons in the person's own corrections that other teams' agents could use, each citing the
 //!   messages it comes from, kept only where the decisions model finds most teams would want it;
 //! - `schema`: the fact tables that fit how the agents use each connector, with example rows from real calls, an
@@ -13,8 +13,7 @@
 //!   model is asked.
 //!
 //! The caller sends only the repeats (`items`: what its sessions went back for, each with its id and first sample)
-//! and a model by name; the prompt is this server's ([`crate::hook::index::notes_prompt`], the same text `claude -p`
-//! is given on the caller's machine), so no caller runs a prompt of its own on the server's account. At most
+//! and a model by name; the prompt is this server's, so no caller runs a prompt of its own on the server's account. At most
 //! [`MAX_ITEMS`] repeats and [`MAX_BODY`] characters a call, and [`max_per_day`] calls a person a day (in this server's memory: each replica keeps its own count); metered as an
 //! ask, and stopped where asking is (`crate::limits`).
 
@@ -553,9 +552,9 @@ pub(super) async fn run(ask: Ask) -> Result<Value> {
     }
     let (v, o) = answer(
         &cx,
-        ("index_notes.notes", crate::hook::index::notes_prompt(&[])?),
-        crate::hook::index::notes_prompt(&ask.items)?,
-        crate::hook::index::notes_schema(),
+        ("index_notes.notes", notes_prompt(&[])?),
+        notes_prompt(&ask.items)?,
+        notes_schema(),
         "notes",
     )
     .await?;
@@ -603,6 +602,47 @@ pub(super) async fn run(ask: Ask) -> Result<Value> {
         "tokens": {"in": v["usage"]["prompt_tokens"], "out": v["usage"]["completion_tokens"]},
         "cost_usd": v["usage"]["cost"],
     }))
+}
+
+/// The notes' shape: one a repeat, by its id.
+fn notes_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["notes"],
+        "properties": {"notes": {"type": "array", "items": {
+            "type": "object",
+            "required": ["id", "type", "title", "text", "would_have_helped", "saves_tokens_estimate", "confidence"],
+            "properties": {
+                "id": {"type": "integer"},
+                "type": {"type": "string", "enum": ["advice", "skill", "note", "fact"]},
+                "title": {"type": "string"},
+                "text": {"type": "string"},
+                "would_have_helped": {"type": "string"},
+                "saves_tokens_estimate": {"type": "integer"},
+                "confidence": {"type": "string", "enum": ["high", "medium", "low"]}
+            }
+        }}}
+    })
+}
+
+/// What the model is asked, to write the notes from `asked` (the repeats, each with its id and first sample).
+fn notes_prompt(asked: &[Value]) -> Result<String> {
+    Ok(format!(
+        "These are things a person's coding agent sessions went back for again: a later session of the same \
+         repository re-read the same file, re-ran the same command, hit the same error, re-did the same lookup or \
+         search, or asked a sub-agent the same thing, after an earlier session already had the answer. Each comes with \
+         what the first session saw (its tool call and the start of what it returned; for an error, the steps after it).\n\n\
+         For each, write the short note a memory should have kept from the first session so the later ones needn't \
+         have paid again: the answer itself where the sample shows it (what the file is for and where to look in it, \
+         what the command checks and what its passing output says, the error's cause and the fix that worked, what \
+         the lookup said), not advice to remember. `type`: advice (how to do a kind of task, or avoid a trap), skill \
+         (a procedure of several steps), fact (one thing true of the code or a tool), note (anything else). `title`: \
+         one line. `text`: at most 3 sentences, concrete, naming the file, command or error. `would_have_helped`: one \
+         sentence on what the later sessions did that the note would have spared them. `saves_tokens_estimate`: \
+         tokens it would have saved them, at most tokens_spent_again plus steps_after_it (for an error, what the later sessions spent getting past it). `confidence`: how sure the sample makes you. \
+         Write nothing you can't see in the sample; never repeat a secret. Answer with one note per id.\n\n{}",
+        serde_json::to_string_pretty(asked)?
+    ))
 }
 
 /// The JSON object in a model's reply, which may wrap it in prose or a code fence: the first `{` from which one whole

@@ -1464,15 +1464,15 @@ pub struct Settings {
     pub graph_ranking: Option<bool>,
     /// Whether the scope's reads mark what its schema says has gone stale (`crate::freshness`): a value not
     /// stated again within its predicate's `freshness_days` reads "as of <date>, not confirmed since", and a plan
-    /// date that has passed while its entity is still pending reads overdue, in `search_memory`, `/search`,
-    /// `query_memory`'s entity cards and facts, and the brief. Nothing is dropped or ranked differently. Unset,
+    /// date that has passed while its entity is still pending reads overdue, in `search_memory`, `/search`
+    /// and `query_memory`'s entity cards and facts. Nothing is dropped or ranked differently. Unset,
     /// the server's `AMPUP_MEMORY_FRESHNESS` decides (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freshness: Option<bool>,
     /// Whether the scope keeps facts that disagree apart (`crate::conflicts`): write-time reconcile may record a
     /// new fact as in conflict with a known one instead of ending it, and a value another fact disagrees with reads
-    /// `conflict: "<other value>" (<source>, <date>)` beside it, in `search_memory`, `/search`, `query_memory`'s
-    /// entity cards and facts, and the brief. Unset, the server's `AMPUP_MEMORY_CONFLICTS` decides (off by default).
+    /// `conflict: "<other value>" (<source>, <date>)` beside it, in `search_memory`, `/search` and `query_memory`'s
+    /// entity cards and facts. Unset, the server's `AMPUP_MEMORY_CONFLICTS` decides (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflicts: Option<bool>,
     /// Whether the scope's learned advice is curated as it is learned (`crate::advice`'s curation): a note whose

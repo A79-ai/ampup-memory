@@ -8,7 +8,6 @@ import { browse } from "../memory/api";
 import { useChoice } from "../memory/hashOptions";
 import type { Selection } from "../memory/types";
 import { entryHref, first, otelId, otlpExport, type OtelListed, type OtelTraceAnswer, type OtelTracesAnswer } from "./otelSteps";
-import { OtelConversation } from "./OtelConversation";
 import { CopyId, PageLink, PanelBar, stamp, type Embedded } from "./Trace";
 import { otelCompareId } from "./traceCompare";
 import { bySpan, recordsOn } from "./traceFeedback";
@@ -343,19 +342,6 @@ function Folded({ title, open = false, children }: { title: string; open?: boole
   );
 }
 
-const stepLinked = () => /step(=|%3D)/.test(location.hash);
-
-/** The trace retold as a chat, only for a link to one of its steps (`step=<n>`, as the lists link them): otherwise
- * the waterfall and its drawer tell the same, more plainly. */
-function Conversation({ p }: { p: ViewProps }) {
-  if (!p.m.steps.length || !stepLinked()) return null;
-  return (
-    <Folded title={`Conversation · ${plural(p.m.steps.length, "step")}`} open={stepLinked()}>
-      <OtelConversation sel={p.sel} id={p.id} all={p.m.steps} />
-    </Folded>
-  );
-}
-
 /** Its spans as they arrived: the waterfall, with each span's attributes leading its drawer. What a trace with no
  * view of its own opens in, and any trace when asked. */
 function GenericView(p: ViewProps) {
@@ -366,7 +352,6 @@ function GenericView(p: ViewProps) {
     <>
       <Header p={p} spec={SPECS.generic} st={st} lede={lede} chips={[plural(m.spans.length, "span")]} />
       <Spans m={m} st={st} fb={p.fb} />
-      <Conversation p={p} />
     </>
   );
 }
@@ -406,7 +391,6 @@ function AgentView(p: ViewProps) {
         </div>
       )}
       <Spans m={p.m} st={st} fb={p.fb} />
-      <Conversation p={p} />
     </>
   );
 }

@@ -22,12 +22,7 @@
 //! - The loss count and the facts table are read before the state the answer reads is pinned ([`Mark`]): a
 //!   removal that ends while an answer is worked out leaves that answer behind.
 //! - An answer kept here is one reader's: its key names the reader exactly (who, and every group they read as), so
-//!   no reader is ever answered what was worked out for another, wider or narrower. An answer shared between
-//!   servers ([`crate::shared_answers`]) is too, unless `AMPUP_MEMORY_SHARED_ANSWERS_CLASSES` is on: then a part
-//!   that reads its reader only through what the ACLs let them read is shared by the readers who hold the same of
-//!   the ACL entries the states it reads name, who read exactly the same of them, and a part that reads nothing of
-//!   its reader by every reader of the scope ([`crate::shared_answers::class_for`]). A part that reads who its reader
-//!   is (their sessions, their own advice, what they own, their standing) stays one reader's.
+//!   no reader is ever answered what was worked out for another, wider or narrower.
 //! - A change this server makes to what these read (a conflict resolved, a proposal decided, a dream decision
 //!   undone or applied, an owner set) drops the scope's answers ([`changed`]): its maker's next read is worked out
 //!   on it. An asker's own end that doesn't count of a session the log showed as counting takes that session only
@@ -50,8 +45,7 @@
 //!   stops waiting (a page closed, a read answered without it) doesn't stop it: the next read finds it kept. Searches
 //!   are the exception ([`Kept::stopped_unwatched`]): one no read waits for any more stops.
 //! - An answer served from an earlier state than the one asked for (while the next is worked out) is noted
-//!   ([`not_sharable`]): an answer built from it is not one to share with other servers under the asked state's key
-//!   ([`crate::shared_answers`]), only to show.
+//!   ([`not_sharable`]): what is built from it can say that it isn't the asked state's ([`sharable`]).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -160,7 +154,7 @@ async fn ahead_if<F: Future>(ahead: bool, job: F) -> F::Output {
 pub const WINDOW_FRESH: Duration = Duration::from_secs(600);
 
 tokio::task_local! {
-    /// Set within [`sharable`]: whether what the task worked out may be shared ([`not_sharable`]).
+    /// Set within [`sharable`]: whether what the task worked out is the asked state's ([`not_sharable`]).
     static SHARABLE: Arc<std::sync::atomic::AtomicBool>;
 }
 
@@ -177,18 +171,16 @@ pub fn part_shed() {
     let _ = PART_SHED.try_with(|f| f.store(true, std::sync::atomic::Ordering::Relaxed));
 }
 
-/// `fut`'s output, and whether it may be shared with other servers under the key of the state it was asked at
-/// ([`crate::shared_answers`]): not when anything it read answered from an earlier state while the next was worked
-/// out, or failed ([`not_sharable`]).
+/// `fut`'s output, and whether it is that of the state it was asked at: not when anything it read answered from an
+/// earlier state while the next was worked out ([`not_sharable`]).
 pub async fn sharable<F: Future>(fut: F) -> (F::Output, bool) {
     let ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let out = SHARABLE.scope(ok.clone(), fut).await;
     (out, ok.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// What this task is working out is not to be shared ([`sharable`]): it read an answer from an earlier state than
-/// the one asked for (a kept answer served while the next is worked out), or a read failed. Nothing outside
-/// [`sharable`].
+/// What this task is working out is not the asked state's ([`sharable`]): it read an answer from an earlier one (a
+/// kept answer served while the next is worked out). Nothing outside [`sharable`].
 pub fn not_sharable() {
     let _ = SHARABLE.try_with(|ok| ok.store(false, std::sync::atomic::Ordering::Relaxed));
 }
@@ -647,7 +639,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                             "kept answer not served: too old"
                         }
                         None => {
-                            // Not this state's answer as it is now: shown while the next is worked out, never shared.
+                            // Not this state's answer as it is now: shown while the next is worked out.
                             not_sharable();
                             // Worked out ahead lately: the loop works the next out before it is too old.
                             let renewed = e.renewed.is_some_and(|t| t.elapsed() < AHEAD_FRESH);

@@ -1,7 +1,7 @@
 //! Every row of a scope's facts table, decoded once per data file and shared by whoever reads them all.
 //!
 //! A read of every fact (a Studio listing, an unfiltered facts list, an admin's conflict check, dreaming,
-//! aggregation, an extraction held for its owners) decoded every row of the table into a copy of its own: a GB on a
+//! team sharing, an extraction held for its owners) decoded every row of the table into a copy of its own: a GB on a
 //! large org (939k facts), several at once when several such reads ran side by side. The rows are decoded here
 //! instead, per namespace and by data file, as the table cache holds them ([`Store::rows`]): a new snapshot of the
 //! table decodes only the files it added, and the files it no longer has are dropped with their rows. Each reader

@@ -179,6 +179,9 @@ pub(super) async fn handle(
     } else {
         crate::dream_jobs::get_for_admin(&store, &scope, &reader, id).await?
     };
+    if req["op"] == "run_dream" {
+        job.request.runs().map_err(|e| Refused(e.to_string()))?;
+    }
     let owner = Principal::new(&job.creator, &[]);
     let actor = reader.clone();
     let reader = if job.request.mode == crate::dream_jobs::Mode::Reconcile {

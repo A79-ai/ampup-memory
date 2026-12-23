@@ -274,7 +274,7 @@ pub(crate) fn model_gate() -> Result<()> {
 }
 
 /// Tokens the extraction model read (`in`, and of those `in_cached`, read from the provider's prompt cache) and
-/// wrote (`out`) since the server started, from each reply's `usage` (extraction and aggregation, and `ask_memory`'s
+/// wrote (`out`) since the server started, from each reply's `usage` (extraction and team sharing, and `ask_memory`'s
 /// answers on `AMPUP_MEMORY_ANSWER`'s model; not those through Vertex). Served on `/metrics` as
 /// `memstore_model_tokens_total`.
 pub static MODEL_TOKENS: std::sync::LazyLock<prometheus::IntCounterVec> =
@@ -657,7 +657,7 @@ impl Extractor {
         }
     }
 
-    /// The same API and credentials with another model (a stronger one to summarise, say).
+    /// The same API and credentials with another model (a stronger one to share with, say).
     pub fn with_model(&self, model: &str) -> Self {
         Extractor {
             model: model.to_string(),
@@ -2466,7 +2466,7 @@ pub(super) enum Acts {
     /// scope keeps facts that disagree apart, [`crate::conflicts`]), record a new fact in conflict with a known one.
     All { conflicts: bool },
     /// Keep every fact and only record conflicts: for the facts a schema's `extract` section reads ([`goals`]),
-    /// whose repeats and supersession aggregation derives. A known fact from the episode's own source is left out
+    /// whose repeats and supersession are left as they are. A known fact from the episode's own source is left out
     /// (one source saying otherwise later revises itself), nothing is ended, and a fact that gives the value a
     /// known one gives is in conflict with what that one is in conflict with.
     Conflicts,
@@ -3060,7 +3060,7 @@ impl Extractor {
             };
             let verdict = match verdicts.get(&label) {
                 Some((v, id)) if v == "same" => pick(id).map_or(Verdict::New, Verdict::Same),
-                // Where only conflicts are recorded, aggregation tells what replaced what.
+                // Where only conflicts are recorded, nothing is ended.
                 Some((v, id)) if v == "supersedes" && !only_conflicts => {
                     pick(id).map_or(Verdict::New, Verdict::Ends)
                 }
