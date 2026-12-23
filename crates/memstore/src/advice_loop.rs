@@ -728,31 +728,20 @@ fn team_timer(now: chrono::DateTime<chrono::Utc>) -> Value {
     })
 }
 
-fn env_secs(var: &str, default: u64) -> u64 {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
-}
-
-fn off(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
-}
-
 /// Whether unrewarded runs are judged: unless `AMPUP_MEMORY_ADVICE_JUDGE=off` (see the module's doc).
 pub fn judging() -> bool {
-    !off("AMPUP_MEMORY_ADVICE_JUDGE")
+    crate::settings::ADVICE_JUDGE.get()
 }
 
-/// Whether the server learns advice on its own at all: `AMPUP_MEMORY_ADVICE_LEARN=off` turns the timer off
+/// Whether the server learns advice on its own at all: `AMPUP_MEMORY_ADVICE_SECS=0` turns the timer off
 /// whatever the settings say (the admin op still learns when asked).
 pub fn enabled() -> bool {
-    !off("AMPUP_MEMORY_ADVICE_LEARN")
+    crate::settings::ADVICE_SECS.get() > 0
 }
 
-/// The timer's period: `AMPUP_MEMORY_ADVICE_SECS`, default 600.
+/// The timer's period: `AMPUP_MEMORY_ADVICE_SECS`, default 600; none where it is 0 ([`enabled`]).
 pub fn every() -> Duration {
-    Duration::from_secs(crate::settings::ADVICE_SECS.get().max(1))
+    Duration::from_secs(crate::settings::ADVICE_SECS.get())
 }
 
 /// What a round's judging did.
@@ -823,8 +812,8 @@ pub async fn round(
     if judging()
         && let Some(jx) = judge_cx
     {
-        let after = env_secs("AMPUP_MEMORY_ADVICE_JUDGE_AFTER_SECS", 1800) as i64 * 1_000_000;
-        let max = env_secs("AMPUP_MEMORY_ADVICE_JUDGE_MAX", 50) as usize;
+        let after = crate::settings::ADVICE_JUDGE_AFTER_SECS.get() as i64 * 1_000_000;
+        let max = crate::settings::ADVICE_JUDGE_MAX.get();
         done.judged = judge(store, scope, jx, after, max).await?;
     }
     let (new, audience, unfinished) = unsorted(store, scope).await?;

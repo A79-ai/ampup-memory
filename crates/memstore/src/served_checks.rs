@@ -12,17 +12,16 @@
 //! nothing else gets anything. Only where advice learns: a team that turned learning off sends no transcript to a
 //! model, and an eval's or a program's session is never checked.
 //!
-//! - **On by default** ([`Mode`]): `AMPUP_MEMORY_SERVED_FACT_CHECKS` is `on` (flagged), `shadow` (checked, each
-//!   answer logged, nothing flagged) or `off`; a team's or org's `fact_checks` setting overrides it (true flags,
-//!   false turns it off). A flag shows in every reader's tally, so a wrong one marks a true fact for everyone: only
-//!   one the model is sure of ([`SURE`]) is flagged, and every answer is logged, by fact id and likelihood, to grade.
-//! - **Undone by turning it off**: a flag it gave says so ([`REASON`]), and a tally counts one only where checks
-//!   flag ([`counts_flags`]). Set `fact_checks` false (or the server `off`) and every flag it gave there stops
-//!   counting at once; set it back and they count again.
+//! - **On by default** ([`on`]): a team's or org's `fact_checks` setting turns it off. A flag shows in every reader's
+//!   tally, so a wrong one marks a true fact for everyone: only one the model is sure of ([`SURE`]) is flagged, and
+//!   every answer is logged, by fact id and likelihood, to grade.
+//! - **Undone by turning it off**: a flag it gave says so ([`REASON`]), and a tally counts one only where checks are
+//!   on. Set `fact_checks` false and every flag it gave there stops counting at once; set it back and they count
+//!   again.
 //! - **What it sees**: facts served through this server's reads of the caller's own scope (a hook's recall, an
 //!   agent's `search_memory`; from a little before the session's start, [`EARLY`], as a hook's recall runs beside its
-//!   `start_session`), held in memory on the server that served them for [`window`]
-//!   (`AMPUP_MEMORY_SERVED_FACT_HOURS`, default 24) and dropped once checked. A restart, another server, or a fact
+//!   `start_session`), held in memory on the server that served them for
+//!   a day ([`WINDOW`]) and dropped once checked. A restart, another server, or a fact
 //!   the agent repeated from its own context without a read, or a recall a hook kept from an earlier session and
 //!   handed this one, is not seen. A person in two sessions at once: the first to be checked takes what was read
 //!   while it was open, the other's reads among them. Nor, yet, is a tool result that
@@ -70,65 +69,19 @@ const QUESTION: &str = "Fact {n} (in \"facts\") was served to an AI agent from i
     says so or gives another value for the same thing, or the agent finds and says that it doesn't hold? Not when \
     the fact was merely unused, unhelpful, or about something else than what was discussed.";
 
-/// What the checks do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// Nothing is held or checked.
-    Off,
-    /// Checked, and each answer logged; nothing is flagged.
-    Shadow,
-    /// Checked, and a fact the model is sure of flagged.
-    On,
+/// Whether the facts served in `scope` are checked, and the flags the checks gave count in a tally: unless its team's
+/// or org's `fact_checks` setting is false. Off while the directory can't be read: a scope that turned checks off is
+/// never checked, nor its old flags counted, on a guess.
+pub async fn on(store: &Store, scope: &Scope) -> bool {
+    store
+        .directory()
+        .await
+        .is_ok_and(|d| d.dir.fact_checks(scope).unwrap_or(true))
 }
 
-impl Mode {
-    /// The server's: `AMPUP_MEMORY_SERVED_FACT_CHECKS` (`off`, `shadow` or `on`; `on` unset or unknown).
-    pub fn server() -> Mode {
-        match std::env::var("AMPUP_MEMORY_SERVED_FACT_CHECKS")
-            .unwrap_or_default()
-            .trim()
-        {
-            "off" | "false" | "0" => Mode::Off,
-            "shadow" => Mode::Shadow,
-            _ => Mode::On,
-        }
-    }
-
-    /// `scope`'s: its team's or org's `fact_checks` setting (true on, false off), else the server's. Off while the
-    /// directory can't be read: a scope that turned checks off is never checked, nor its old flags counted, on a
-    /// guess.
-    pub async fn of(store: &Store, scope: &Scope) -> Mode {
-        let set = match store.directory().await {
-            Ok(d) => d.dir.fact_checks(scope),
-            Err(_) => return Mode::Off,
-        };
-        match set {
-            Some(true) => Mode::On,
-            Some(false) => Mode::Off,
-            None => Mode::server(),
-        }
-    }
-}
-
-/// Whether reads hold the facts they serve for a check: unless the server's mode is off (a scope that turned it
-/// off holds them till they age out, unchecked).
-pub fn on() -> bool {
-    Mode::server() != Mode::Off
-}
-
-/// Whether a tally in `scope` counts the flags these checks gave: only where they flag.
-pub async fn counts_flags(store: &Store, scope: &Scope) -> bool {
-    Mode::of(store, scope).await == Mode::On
-}
-
-/// How long served facts are held for a check, in microseconds: `AMPUP_MEMORY_SERVED_FACT_HOURS` (default 24).
-pub fn window() -> i64 {
-    let hours: i64 = std::env::var("AMPUP_MEMORY_SERVED_FACT_HOURS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(24);
-    hours.max(0) * 3_600_000_000
-}
+/// How long served facts are held for a check, in microseconds (a scope that turned checks off holds them till they
+/// age out, unchecked).
+const WINDOW: i64 = 24 * 3_600_000_000;
 
 /// Each read's time and the facts it served, oldest first.
 type Served = VecDeque<(i64, Vec<FactId>)>;
@@ -138,10 +91,10 @@ static SERVED: LazyLock<Mutex<HashMap<(String, String), Served>>> = LazyLock::ne
 
 /// Note that a read of `user`'s in `scope` served these facts, now.
 pub fn note(scope: &Scope, user: &str, facts: &[FactId]) {
-    if facts.is_empty() || !on() {
+    if facts.is_empty() {
         return;
     }
-    let (now, w) = (now_micros(), window());
+    let (now, w) = (now_micros(), WINDOW);
     let mut held = SERVED.lock().unwrap();
     if held.len() >= MAX_CALLERS {
         held.retain(|_, s| s.back().is_some_and(|(t, _)| now - t <= w));
@@ -212,7 +165,7 @@ pub struct Checked {
     pub asked: usize,
     /// Facts flagged.
     pub flagged: usize,
-    /// Facts the model was sure are wrong ([`SURE`]): flagged where checks flag, else only logged.
+    /// Facts the model was sure are wrong ([`SURE`]).
     pub sure: usize,
 }
 
@@ -330,15 +283,14 @@ pub async fn check(
         })
         .collect();
     let likely = judge(d, &shown, &conversation).await?;
-    let mode = Mode::of(store, scope).await;
     let mut done = Checked {
         asked: facts.len(),
         flagged: 0,
         sure: likely.iter().filter(|p| **p >= SURE).count(),
     };
-    // Each answer, by fact id and likelihood alone (never what was said): what a shadow run is graded on.
+    // Each answer, by fact id and likelihood alone (never what was said), to grade.
     eprintln!(
-        "served_checks {scope}: session {} mode {mode:?} answers {}",
+        "served_checks {scope}: session {} answers {}",
         l.answer_id,
         facts
             .iter()
@@ -347,7 +299,7 @@ pub async fn check(
             .collect::<Vec<_>>()
             .join(",")
     );
-    if mode != Mode::On {
+    if !on(store, scope).await {
         return Ok(done);
     }
     let allowance = crate::feedback::MAX_PER_DAY;

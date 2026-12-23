@@ -101,6 +101,21 @@ const DEDUPE: Kind<&'static str> = Kind {
     },
 };
 
+/// A share of something, from none to all of it.
+const SHARE: Kind<f64> = Kind {
+    expected: "a number from 0 to 1",
+    parse: |v| v.parse().ok().filter(|n| (0.0..=1.0).contains(n)),
+};
+
+const TEAM_NOTES: Kind<&'static str> = Kind {
+    expected: "learn or promote",
+    parse: |v| match v.to_ascii_lowercase().as_str() {
+        "learn" => Some("learn"),
+        "promote" => Some("promote"),
+        _ => None,
+    },
+};
+
 const TEXT: Kind<String> = Kind {
     expected: "text",
     parse: |v| Some(v.to_string()),
@@ -239,14 +254,31 @@ settings! {
     PASSAGE_DEDUPE = "AMPUP_MEMORY_PASSAGE_DEDUPE": &'static str, DEDUPE, Some("off"), plain, "The passage index that holds each text once: on, off, or build (kept up to date but not read).";
     CHUNKING = "AMPUP_MEMORY_CHUNKING": bool, CHUNK_SWITCH, Some(true), plain, "Index episodes in chunks; off, each whole.";
     // Advice and sessions.
-    ADVICE_SECS = "AMPUP_MEMORY_ADVICE_SECS": u64, whole(), Some(600), plain, "How often the server learns advice.";
+    ADVICE_SECS = "AMPUP_MEMORY_ADVICE_SECS": u64, whole(), Some(600), plain, "How often the server learns advice; 0 never.";
     ADVICE_MIN_NEW = "AMPUP_MEMORY_ADVICE_MIN_NEW": u64, whole(), Some(10), plain, "New rewarded runs before a learn.";
     ADVICE_PERSONAL_MAX = "AMPUP_MEMORY_ADVICE_PERSONAL_MAX": usize, whole(), None, plain, "People whose own advice one round learns; 0 none, unset everyone.";
+    ADVICE_PERSONAL_RUNS = "AMPUP_MEMORY_ADVICE_PERSONAL_RUNS": usize, whole(), None, plain, "Rewarded runs a person's own advice waits for where no org or team says; unset or 0, the server's usual bars.";
+    ADVICE_NOTE_MIN_NEW = "AMPUP_MEMORY_ADVICE_NOTE_MIN_NEW": usize, positive(), Some(5), plain, "New runs a note waits for before it is rewritten.";
+    ADVICE_BACKED_RUNS = "AMPUP_MEMORY_ADVICE_BACKED_RUNS": usize, positive(), Some(2), plain, "Runs an outcome or a person rewarded that are enough for a note.";
+    ADVICE_TRIALS = "AMPUP_MEMORY_ADVICE_TRIALS": bool, SWITCH, Some(true), plain, "Try a note's rewrite against the note before it replaces it.";
+    ADVICE_TEAM = "AMPUP_MEMORY_ADVICE_TEAM": &'static str, TEAM_NOTES, Some("learn"), plain, "Where team notes come from: learn, from runs; promote, once a night from people's own notes.";
+    ADVICE_EVIDENCE = "AMPUP_MEMORY_ADVICE_EVIDENCE": usize, whole(), Some(3), plain, "People a note must have helped to be reported ratified, where no org or team says.";
+    ADVICE_HOLDOUT = "AMPUP_MEMORY_ADVICE_HOLDOUT": f64, SHARE, Some(0.0), plain, "The share of new sessions handed nothing memory holds, where no org or team says.";
+    ADVICE_JUDGE = "AMPUP_MEMORY_ADVICE_JUDGE": bool, SWITCH, Some(true), plain, "Have models read unrewarded runs and sessions; off, only sessions that were routed advice are judged.";
+    ADVICE_JUDGE_AFTER_SECS = "AMPUP_MEMORY_ADVICE_JUDGE_AFTER_SECS": u32, whole(), Some(1800), plain, "How old an unrewarded run is before it is judged.";
+    ADVICE_JUDGE_MAX = "AMPUP_MEMORY_ADVICE_JUDGE_MAX": usize, whole(), Some(50), plain, "The most runs judged in a round.";
     SESSION_SWEEP_SECS = "AMPUP_MEMORY_SESSION_SWEEP_SECS": u64, whole(), Some(60), plain, "How often idle sessions are ended and ended ones judged.";
     SESSION_FLUSH_SECS = "AMPUP_MEMORY_SESSION_FLUSH_SECS": u64, positive(), Some(60), plain, "How often held session rows are committed.";
     SESSION_ENDS_AT_ONCE = "AMPUP_MEMORY_SESSION_ENDS_AT_ONCE": usize, positive(), Some(4), plain, "Session ends read at once; the rest are asked to come back.";
     SESSIONS_PER_DAY = "AMPUP_MEMORY_SESSIONS_PER_DAY": usize, whole(), Some(10_000), plain, "Sessions one person may start in a scope in a day.";
     LOG_PER_DAY = "AMPUP_MEMORY_LOG_PER_DAY": usize, whole(), Some(50_000), plain, "Answers, runs, ratings and rewards one person may log in a scope in a day.";
+    // Skills compiled from documents.
+    COMPILE_SOURCES = "AMPUP_MEMORY_COMPILE_SOURCES": String, TEXT, None, plain, "Source prefixes skills are compiled from, comma-separated or *, where no org or team says.";
+    COMPILE_BATCH = "AMPUP_MEMORY_COMPILE_BATCH": usize, positive(), Some(12), plain, "Sources a compile round reads, where no org or team says.";
+    COMPILE_BATCH_CHARS = "AMPUP_MEMORY_COMPILE_BATCH_CHARS": usize, positive(), Some(60_000), plain, "Characters of sources a compile round reads.";
+    COMPILE_MAX_TOKENS = "AMPUP_MEMORY_COMPILE_MAX_TOKENS": u32, positive(), Some(16_000), plain, "The longest reply a library update may write.";
+    COMPILE_PARALLEL = "AMPUP_MEMORY_COMPILE_PARALLEL": usize, positive(), Some(4), plain, "Skill graphs compiled at once.";
+    AIP_MODEL = "AMPUP_MEMORY_AIP_MODEL": String, TEXT, None, plain, "The model skill graphs are compiled with, where no org or team says; unset, the compile model.";
     // Memory of what users say.
     PROFILE = "AMPUP_MEMORY_PROFILE": bool, SWITCH, Some(false), plain, "Fold each person's notes into a profile where no org or team says.";
     TRANSCRIPTS = "AMPUP_MEMORY_TRANSCRIPTS": bool, SWITCH, Some(true), plain, "Keep coding-agent sessions' whole transcripts where no org or team says.";
@@ -784,6 +816,150 @@ static REMOVED: &[(&str, Gone)] = &[
             into: "AMPUP_MEMORY_COMPACT",
         },
     ),
+    (
+        "AMPUP_MEMORY_ADVICE_STATE_DAYS",
+        Gone::Now("a [state] item is served for 7 days"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_REFLECT",
+        Gone::Now("long runs are always reflected on before notes are written from them"),
+    ),
+    ("AMPUP_MEMORY_ADVICE_TRIAL_DAYS", Gone::Now("14 days")),
+    (
+        "AMPUP_MEMORY_ADVICE_TRIAL_RUNS",
+        Gone::Now("10 rewarded runs a side, or 3 for a person's own note"),
+    ),
+    ("AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS", Gone::Now("14 days")),
+    ("AMPUP_MEMORY_ADVICE_MIN_RIGHT", Gone::Now("4 runs")),
+    (
+        "AMPUP_MEMORY_ADVICE_FORMAT",
+        Gone::Now("notes, unless a request's format says checklist"),
+    ),
+    ("AMPUP_MEMORY_ADVICE_BUDGET", Gone::Now("1,500 characters")),
+    (
+        "AMPUP_MEMORY_ADVICE_RETIRE_JUDGED",
+        Gone::Now("only rewards somebody gave count toward retiring a note"),
+    ),
+    ("AMPUP_MEMORY_ADVICE_RETIRE_MIN", Gone::Now("8 runs a side")),
+    ("AMPUP_MEMORY_ADVICE_RETIRE_MARGIN", Gone::Now("0.2")),
+    (
+        "AMPUP_MEMORY_ADVICE_GENERIC_GATE",
+        Gone::Now("a team's notes are always checked for generic practice"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_MERGE",
+        Gone::Now("conservative, unless an org's or team's advice_merge says aggressive"),
+    ),
+    ("AMPUP_MEMORY_ADVICE_REQUESTS_SECS", Gone::Now("every 30 s")),
+    (
+        "AMPUP_MEMORY_ADVICE_TRACES",
+        Gone::Now("only an org's or team's advice_traces keeps them"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_TRACES_PER_DAY",
+        Gone::Now("100,000 parts a person a day"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_LINE_VECTORS_BYTES",
+        Gone::Now("300 MB, or 2% of the memory limit if that is less"),
+    ),
+    ("AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST", Gone::Now("60 lines")),
+    (
+        "AMPUP_MEMORY_ADVICE_DECIDE_KINDS",
+        Gone::Now("150 kinds of task"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_DECIDE_WAIT_SECS",
+        Gone::Now("5 s, or twice the model's slowest recent call if that is longer"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_FIT_WAIT_SECS",
+        Gone::Now("8 s, or twice the model's slowest recent call if that is longer"),
+    ),
+    ("AMPUP_MEMORY_ADVICE_ROUTE_MIN", Gone::Now("0.6")),
+    ("AMPUP_MEMORY_ADVICE_FIT_MIN", Gone::Now("0.5")),
+    ("AMPUP_MEMORY_ADVICE_WHEN_MIN", Gone::Now("0.5")),
+    ("AMPUP_MEMORY_ADVICE_WITHHOLD_MIN", Gone::Now("0.5")),
+    ("AMPUP_MEMORY_ADVICE_ARRIVAL_MIN", Gone::Now("0.6")),
+    (
+        "AMPUP_MEMORY_ADVICE_FIT_ORDERS",
+        Gone::Now("the fit check asks in 4 orders"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_ITEM_FILTER",
+        Gone::Now("a note's items are always weighed for the request"),
+    ),
+    ("AMPUP_MEMORY_ADVICE_ITEM_MIN", Gone::Now("0.3")),
+    (
+        "AMPUP_MEMORY_ADVICE_EVAL",
+        Gone::Now("only an org's or team's advice_eval runs evals"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_BLOCK",
+        Gone::Now("only a final answer is ever blocked, once a session"),
+    ),
+    ("AMPUP_MEMORY_ADVICE_USEFUL_MIN", Gone::Now("0.5")),
+    ("AMPUP_MEMORY_ADVICE_HAND_ON_MIN", Gone::Now("0.6")),
+    (
+        "AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN",
+        Gone::Now("0.7"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_PROOF_SESSIONS",
+        Gone::Now("5 sessions a side"),
+    ),
+    ("AMPUP_MEMORY_ADVICE_WAIT_MS", Gone::Now("1 s")),
+    ("AMPUP_MEMORY_ADVICE_ASK_WAIT_MS", Gone::Now("30 s")),
+    ("AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS", Gone::Now("2 s")),
+    ("AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS", Gone::Now("800 ms")),
+    ("AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS", Gone::Now("6 s")),
+    (
+        "AMPUP_MEMORY_HANDOVER_HOLDOUT",
+        Gone::Now("only an org's or team's handover_holdout withholds the handover"),
+    ),
+    (
+        "AMPUP_MEMORY_INSTRUCTIONS",
+        Gone::Now("only an org's or team's instructions setting changes them"),
+    ),
+    ("AMPUP_MEMORY_COMPILE_SECS", Gone::Now("every 60 s")),
+    (
+        "AMPUP_MEMORY_COMPILE_KIND",
+        Gone::Now("an org's or team's compile_kind says, or compile --kind"),
+    ),
+    (
+        "AMPUP_MEMORY_PROFILE_MODEL",
+        Gone::Now("profiles are folded with the advice routing model"),
+    ),
+    ("AMPUP_MEMORY_SERVED_FACT_HOURS", Gone::Now("24 hours")),
+    (
+        "AMPUP_MEMORY_ADVICE_LEARN",
+        Gone::Merged {
+            into: "AMPUP_MEMORY_ADVICE_SECS",
+            value: |v| v.eq_ignore_ascii_case("off").then(|| "0".to_string()),
+        },
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_LEARN_PEOPLE",
+        Gone::Refused {
+            restricts: |v| v.parse().is_ok_and(|n: usize| n > 2),
+            instead: "a team note needs runs from 2 people; for more, set the org's or team's advice_learn_people",
+        },
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_CURATION",
+        Gone::Refused {
+            restricts: |v| (SWITCH.parse)(v) == Some(false),
+            instead: "to stop notes being withheld, edited and merged, set the org's or team's advice_curation to false",
+        },
+    ),
+    (
+        "AMPUP_MEMORY_SERVED_FACT_CHECKS",
+        Gone::Refused {
+            restricts: |v| matches!(v, "off" | "false" | "0" | "shadow"),
+            instead: "to stop served facts being checked and flagged, set the org's or team's fact_checks to false, or \
+                      AMPUP_MEMORY_DECIDE=off on a server with no orgs",
+        },
+    ),
 ];
 
 /// What the process's environment holds of [`REMOVED`].
@@ -817,7 +993,7 @@ pub fn removed_note(name: &str) -> Option<String> {
         Gone::Now(now) => format!("{name} is no longer a setting: {now}"),
         Gone::Merged { into, .. } => {
             format!(
-                "{name} is {into} now (rename it: the old name stops working in a later release)"
+                "{name} is {into} now (set that instead: the old name stops working in a later release)"
             )
         }
         Gone::Fixed { now, off, into } => {

@@ -190,3 +190,22 @@ where
     }
     unreachable!()
 }
+
+/// `op`, which loads a table and reads it, run again when a file of the table is gone ([`is_swept`]): what it loads
+/// then names the files that replaced it. A file still gone after a few tries is an error.
+pub(crate) async fn with_reloads<T, F, Fut>(op: F) -> Result<T>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut tries = 0;
+    loop {
+        match op().await {
+            Err(e) if is_swept(&e) && tries < 5 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20 * tries)).await;
+            }
+            r => return r,
+        }
+    }
+}

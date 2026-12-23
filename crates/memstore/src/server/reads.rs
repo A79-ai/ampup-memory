@@ -1003,9 +1003,8 @@ impl Reads {
         // which flags only those of the caller's own scope (feedback is per scope).
         {
             let mut s = self.seen.lock().unwrap();
-            let checks = crate::served_checks::on();
             for (id, sources) in facts {
-                if checks && !s.facts.contains(id) {
+                if !s.facts.contains(id) {
                     s.facts.push(id.clone());
                 }
                 // And what memory stood in for (`crate::fact_reuse`), bounded as the episodes read are.
@@ -1022,10 +1021,10 @@ impl Reads {
             .map(|(id, sources)| (id.to_string(), sources.clone()))
             .collect();
         let own = self.own.scope();
-        let c = crate::served_checks::counts_flags(store, own).await;
+        let c = crate::served_checks::on(store, own).await;
         let mut out = crate::feedback::tallies(store, own, who, &targets, c).await?;
         for s in &self.also {
-            let c = crate::served_checks::counts_flags(store, s.scope()).await;
+            let c = crate::served_checks::on(store, s.scope()).await;
             for (id, t) in crate::feedback::tallies(store, s.scope(), who, &targets, c).await? {
                 out.entry(id).or_insert(t);
             }

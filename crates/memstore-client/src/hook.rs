@@ -19,8 +19,8 @@
 //!   way), and the next hook hands it on.
 //! - `pre-tool` (PreToolUse) and `post-tool` (PostToolUse, only when the result reads as an error): the event
 //!   goes to `get_advice` in the session, which answers from the note the session was served: an `inform` is
-//!   added to Claude's context, a `block` refuses the call with its reason (served only where the server has
-//!   `AMPUP_MEMORY_ADVICE_BLOCK=on`). No note served, or none of its triggers matching: nothing, and no model call.
+//!   added to Claude's context, a `block` refuses the call with its reason (served only before the agent's final
+//!   answer). No note served, or none of its triggers matching: nothing, and no model call.
 //! - `pre-tool` also sends the live feed what the agent is doing (`POST /sessions/live`), at most every
 //!   [`LIVE_EVERY`] a session, from a copy: the tool, and a file's path in the repo or a command's first word, never
 //!   its arguments, a prompt or a result ([`live_beat`]). Once the server says the org's feed is off, or keeps no
@@ -142,7 +142,7 @@ mod team_skills;
 mod transcripts;
 #[path = "wrapped.rs"]
 pub mod wrapped;
-pub use transcripts::{memory_answer, memory_tool, without_memory};
+pub use transcripts::{memory_answer, memory_tool, paragraphs, without_memory};
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()

@@ -14,7 +14,7 @@
 //! | `directory_blocked` | the directory log holds a change newer than this engine reads | | while it holds |
 //! | `extraction_backlog` | episodes the extraction round finds waiting, above 100 for 15 min | while it holds | |
 //! | `store_commit_failures` | store commits that failed over the last 10 min | 1 or more | more than 5 |
-//! | `advice_slow` | advice routes that took longer than an agent's `get_advice` waits (`AMPUP_MEMORY_ADVICE_ASK_WAIT_MS`, 30 s) over the last 10 min | 1 or more | more than 5 |
+//! | `advice_slow` | advice routes that took longer than an agent's `get_advice` waits (30 s) over the last 10 min | 1 or more | more than 5 |
 //! | `model_rate_limited` | model calls answered 429 over the last 10 min, at least 5 and half of all calls | while it holds | |
 //! | `model_budget_exceeded` | model calls refused for a spent budget (402, or a gateway's budget error) over the last 10 min, at least 5 and half of all calls | | while it holds |
 //! | `model_key_refused` | model calls refused the key (401, 403) over the last 10 min, at least 5 and half of all calls | | while it holds |

@@ -199,7 +199,7 @@ found, 5 can't connect. A change that can't be undone asks first; without a term
 | `admin about [show]`, `set [--name N] [--call-me C] [--work W]`, `add TEXT`, `forget LINE` | What agents are told about you. On a local server every key's agents are told it. |
 | `admin keys list\|create --name N --role reader\|writer\|admin\|revoke N` | The server's keys; a new key is printed once. |
 | `admin settings get\|keys\|set k=v... [--dry-run]\|diff -f F\|apply -f F [--dry-run]\|edit` | The server's settings, applied on the next request with no restart. `apply` sets what the file names and never unsets. `advice` and `skill_review` are always on locally and refused. |
-| `admin forget source PREFIX [--dry-run]` | Forget what a source taught. |
+| `admin forget source PREFIX [--dry-run]` | Forget what a connected source taught (`slack:acme:`, `doc:policy/`). Not files added with `import` or agents' notes: retract their facts (`facts retract`). |
 | `admin api admin\|browse OP [JSON \| @file]` | Any other op, as JSON. |
 
 With the `activity` setting off, sessions and what is counted from them are hidden from the admin too: `overview` leaves

@@ -61,6 +61,8 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   "id", "from"?}` reads one's `text`, a page at a time (`next_from`). Neither says whose a trace is, and email
   addresses and home directories' names are masked; what the text itself says may still tell. `/me`'s
   `capabilities.open_traces` says whether the caller reads them.
+  Claude Code sessions a member's own trace key sent over OpenTelemetry while the setting is on are among them, with no
+  `repo`; one the plugin's hooks kept too is listed once, as the hooks' transcript.
 - `/sessions/prs` reports what became of a pull request a session opened or pushed to (`merged`, `closed`,
   `reverted`, `regression`). A revert or a regression marks its sessions failed; a merge marks them succeeded
   (0.5, then 1 once it has stood 14 days).

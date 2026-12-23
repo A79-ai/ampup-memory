@@ -10,6 +10,7 @@
 
 use memstore::advice::{Format, Serving, Space};
 use memstore::extract;
+use memstore::people::directory::{self, Actor, Change, Settings};
 use memstore::{Principal, Scope};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -406,7 +407,7 @@ async fn a_round_learns_the_team_and_each_person_apart() {
     );
 }
 
-/// A team note is written only from the runs of at least `advice_learn_people` (default 3, never below 2) people,
+/// A team note is written only from the runs of at least `advice_learn_people` (default 2, never below 2) people,
 /// whatever the serving bar, so none holds one person's private traces; and a note whose people have since been
 /// forgotten is taken out of the map.
 #[tokio::test]
@@ -422,11 +423,35 @@ async fn a_team_note_needs_runs_from_enough_people() {
         std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
         std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
         std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
-        std::env::remove_var("AMPUP_MEMORY_ADVICE_EVIDENCE");
     }
     let store = crate::local_store(&dir.path().join("store")).await;
     let ex = extract::Extractor::from_env().unwrap().unwrap();
-    let scope = Scope::Org;
+    let scope = Scope::org("acme").unwrap();
+    // Every note is served (an evidence bar of 0) and learning is set to a single person.
+    let operator = Actor {
+        user: "ops".into(),
+        superuser: true,
+        ..Actor::default()
+    };
+    for c in [
+        Change::CreateOrg {
+            org: "acme".into(),
+            admin: Some("alice".into()),
+            auth0_org: None,
+        },
+        Change::SetSettings {
+            org: "acme".into(),
+            team: None,
+            settings: Settings {
+                advice_evidence: Some(0),
+                advice_learn_people: Some(1),
+                ..Settings::default()
+            },
+            from_proposal: false,
+        },
+    ] {
+        directory::apply(&store, &operator, &c).await.unwrap();
+    }
     store.ensure_scope(&scope).await.unwrap();
     let people: Vec<Principal> = ["alice", "bob", "carol"]
         .iter()
@@ -473,22 +498,13 @@ async fn a_team_note_needs_runs_from_enough_people() {
         }
     };
 
-    // One person's runs: no team note, even where every note is served (an evidence bar of 0) and learning is
-    // set to a single person: a team note never rests on fewer than two.
+    // One person's runs: no team note, whatever the org set: a team note never rests on fewer than two.
     record(&people[0], 0).await;
-    unsafe {
-        std::env::set_var("AMPUP_MEMORY_ADVICE_EVIDENCE", "0");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_LEARN_PEOPLE", "1");
-    }
     let done = memstore::advice::learn(&store, &scope, &ex, &everyone, 3)
         .await
         .unwrap();
     assert_eq!((done.notes, done.few_people), (0, 1), "{done:?}");
     assert!(asks(&dave).await.is_none());
-    unsafe {
-        std::env::remove_var("AMPUP_MEMORY_ADVICE_EVIDENCE");
-        std::env::remove_var("AMPUP_MEMORY_ADVICE_LEARN_PEOPLE");
-    }
 
     // Three people's: the note is written, and readable by the team.
     record(&people[1], 100).await;
@@ -580,7 +596,6 @@ async fn a_promoted_team_note_holds_only_what_enough_peoples_notes_say() {
         std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
         std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
         std::env::set_var("AMPUP_MEMORY_ADVICE_TEAM", "promote");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_LEARN_PEOPLE", "2");
     }
     let store = crate::local_store(&dir.path().join("store")).await;
     let ex = extract::Extractor::from_env().unwrap().unwrap();
@@ -634,8 +649,5 @@ async fn a_promoted_team_note_holds_only_what_enough_peoples_notes_say() {
         !note.contains("the step only one person takes"),
         "an item one person's note says reached the team: {note}"
     );
-    unsafe {
-        std::env::remove_var("AMPUP_MEMORY_ADVICE_TEAM");
-        std::env::remove_var("AMPUP_MEMORY_ADVICE_LEARN_PEOPLE");
-    }
+    unsafe { std::env::remove_var("AMPUP_MEMORY_ADVICE_TEAM") };
 }

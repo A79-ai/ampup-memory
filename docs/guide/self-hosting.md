@@ -54,6 +54,7 @@ ampup-memory service install                 # or keep it running in the backgro
 - Look at your memory: open `http://127.0.0.1:<port>/studio/` (or run `ampup-memory studio`). The Studio is built
   into the binary; one built from source without Node.js says how to build it in
   (`npm --prefix clients/studio ci && npm --prefix clients/studio run build`, then `cargo build` again). Other servers don't serve it.
+- To share one local server between agents on a VM, run it as a container with API keys: [on-prem.md](on-prem.md).
 - One process owns a directory at a time. Commands with `--local DIR` (`schema set`, `runs load`, `compile`,
   `advice`, `extract`, `load`, …) need the server stopped.
 

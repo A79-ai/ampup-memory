@@ -279,7 +279,7 @@ pub async fn tallies(
         let reason = optional_strings(b, "reason");
         let at = timestamps(b, "recorded_at");
         for i in 0..b.num_rows() {
-            // A served-fact check's flag counts only where the checks flag (`crate::served_checks::counts_flags`).
+            // A served-fact check's flag counts only where the checks are on (`crate::served_checks::on`).
             let checks = || {
                 reason[i]
                     .as_deref()
