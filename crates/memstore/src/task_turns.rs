@@ -7,7 +7,7 @@
 //! new task, or go on with the one under way (a follow-up, a correction, an answer to the agent, an approval, the
 //! next step)? The hook asks it with the message's advice lookup (`get_advice`'s hook-only `turn`: the session's
 //! earlier messages and the agent's last answer, sent from the harness's transcript), and the decisions model
-//! answers how likely a new task it is ([`starts_new_task`]). At [`min_likely`] or more, `get_advice` answers
+//! answers how likely a new task it is ([`starts_new_task`]). At [`MIN_LIKELY`] or more, `get_advice` answers
 //! `{"new_task": true, "likelihood": p}` and serves nothing; the hook then ends the session where the message
 //! starts (`end_session` with `cut: true` and `to`, the transcript up to there: [`crate::qa_log::Ended::Cut`]) and
 //! opens the next in the same thread (`start_session` with `after`, the session it follows, and `from`), the
@@ -55,16 +55,9 @@ fn refuse(m: String) -> anyhow::Error {
     crate::runs::Refused(m).into()
 }
 
-/// How likely a new task a message must be to cut the session there: `AMPUP_MEMORY_TASK_CUT_MIN`, 0 to 1, default
-/// 0.7. A wrong cut splits one task in two, which costs more than a missed one, which only leaves two tasks in one
-/// session as before.
-pub fn min_likely() -> f64 {
-    std::env::var("AMPUP_MEMORY_TASK_CUT_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| (0.0..=1.0).contains(v))
-        .unwrap_or(0.7)
-}
+/// How likely a new task a message must be to cut the session there. A wrong cut splits one task in two, which costs
+/// more than a missed one, which only leaves two tasks in one session as before.
+pub const MIN_LIKELY: f64 = 0.7;
 
 /// The place `start_session` names for a new session (`after`, `from`), if any: none when it names neither.
 pub fn requested(args: &Value) -> Result<Option<Span>> {
@@ -117,7 +110,7 @@ pub fn check_followed(
 
 /// Whether `message`, sent in session `id` of `who`'s, starts a new task, as the decisions model reads it with
 /// `turn` (the session's earlier messages and the agent's last answer): its likelihood when it is at least
-/// [`min_likely`], else None. None too for the session's first request, a session with no task yet, and where no
+/// [`MIN_LIKELY`], else None. None too for the session's first request, a session with no task yet, and where no
 /// decisions model is configured. The session is read as its owner's: another person's id is refused.
 pub async fn starts_new_task(
     store: &Store,
@@ -181,9 +174,9 @@ pub async fn starts_new_task(
     let p = answers.get("new_task").map_or(0.0, |a| a.likely());
     eprintln!(
         "sessions {scope}: session {id}'s next message is a new task with likelihood {p:.2} (cut at {:.2})",
-        min_likely()
+        MIN_LIKELY
     );
-    Ok((p >= min_likely()).then_some(p))
+    Ok((p >= MIN_LIKELY).then_some(p))
 }
 
 /// Whether `get_advice`'s answer `text` is a cut ([`starts_new_task`]). One that comes after the hook stopped waiting

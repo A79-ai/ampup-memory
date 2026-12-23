@@ -388,10 +388,7 @@ impl std::error::Error for Refused {}
 
 /// How often `serve` looks for scopes due a review: `AMPUP_MEMORY_CONTEXT_REVIEW_SECS`, default an hour; `0` never.
 pub fn every() -> Option<Duration> {
-    let secs: u64 = std::env::var("AMPUP_MEMORY_CONTEXT_REVIEW_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(3600);
+    let secs = crate::settings::CONTEXT_REVIEW_SECS.get();
     (secs > 0).then(|| Duration::from_secs(secs.max(10)))
 }
 

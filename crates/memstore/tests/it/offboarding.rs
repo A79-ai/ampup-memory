@@ -612,12 +612,16 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     std::fs::create_dir_all(&warehouse).unwrap();
     // The index lives under this test's directory, so its files are checked too. Set before any store.
     unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir) };
-    // The local copies of index vectors a rerank reads (`search::rerank`), here for the server and the CLI alike.
+    // The local copies of index vectors a rerank reads (`search::rerank`), here for the server and the CLI alike; and
+    // each note without its fact is looked for every second (`memstore::note_facts::backfill`), not every six hours.
     let vectors_dir = dir.path().join("vectors");
     unsafe {
         std::env::set_var(
             "AMPUP_MEMORY_TEST",
-            format!("index_rerank_dir={}", vectors_dir.display()),
+            format!(
+                "index_rerank_dir={};note_facts_secs=1",
+                vectors_dir.display()
+            ),
         )
     };
     // Every audit event is also appended to this file as it is flushed (the SIEM sink).
@@ -637,8 +641,6 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     unsafe { std::env::set_var("AMPUP_MEMORY_LEDGER_COMPACT_FILES", "2") };
     // Who read a scope's Studio lately is written down every second (`memstore::recent_readers`).
     unsafe { std::env::set_var("AMPUP_MEMORY_HOME_READERS_SECS", "1") };
-    // Each note without its fact is looked for every second (`memstore::note_facts::backfill`), not every six hours.
-    unsafe { std::env::set_var("AMPUP_MEMORY_NOTE_FACTS_SECS", "1") };
     // Held session rows are committed only where the test flushes them (`sessions::flush`): a later step's
     // conversation is still held as she is forgotten below, and the server's own flush (every minute) would commit it
     // first on a slow run.

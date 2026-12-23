@@ -31,9 +31,8 @@
 //!
 //! **When.** Once a night, as the dream's gate counts nights ([`crate::dream::Gate::since`]), and only when the
 //! standing rules, the task notes or the people's bar changed since the step last ran: what it saw is a record of its
-//! own ([`RECORD`]), so a restart doesn't run it again. On every scope the dream is on for, unless
-//! `AMPUP_MEMORY_DREAM_RULES=off`, read at every look. A task note is trimmed only while no learn holds the scope's
-//! advice (`crate::advice_loop::claim`); else the next run trims it.
+//! own ([`RECORD`]), so a restart doesn't run it again. On every scope the dream is on for. A task note is trimmed only
+//! while no learn holds the scope's advice (`crate::advice_loop::claim`); else the next run trims it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -49,8 +48,6 @@ use crate::{Episode, Scope, Store};
 /// Who ends a rule this step replaced, and commits what it writes: not a person, nor the share pass's
 /// [`crate::keep::UNBACKER`], whose ended rules the share pass may bring back.
 pub const ACTOR: &str = "memstore:dream-rules";
-/// The switch: `off` (or `0`, `false`, `no`) turns the step off; on wherever the dream is on otherwise.
-pub const SWITCH: &str = "AMPUP_MEMORY_DREAM_RULES";
 /// The step's record of what it last saw: a fingerprint and when, no text.
 pub const RECORD: &str = "dream/rules/last";
 /// The most notes one call reads to back the rules.
@@ -79,16 +76,6 @@ const REWORD_BUDGET: Duration = Duration::from_secs(300);
 const REPLY_TOKENS: u32 = crate::keep::SHARE_REPLY_TOKENS;
 /// Sections of a task note an item may be taken out of: those that tell the agent what to do.
 const TRIMMED_SECTIONS: [&str; 3] = ["Steps", "Pitfalls", "Verification"];
-
-/// Whether the step is on (it is unless [`SWITCH`] turns it off).
-pub fn on() -> bool {
-    !std::env::var(SWITCH).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
-}
 
 /// What one run did, as counts: never what a rule or note says.
 #[derive(Debug, Default, serde::Serialize)]
@@ -340,10 +327,6 @@ pub async fn step(
         r.duration_ms = started.elapsed().as_millis() as u64;
         Ok(r)
     };
-    if !on() {
-        r.skipped_for = Some("off");
-        return done(r);
-    }
     let cap = until;
     let by = |budget: Duration| {
         let t = Instant::now() + budget;

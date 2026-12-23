@@ -41,9 +41,9 @@
 //! served until an admin applies one (`{op: "approve"}`).
 //!
 //! **When.** In the nightly maintenance window, after the facts' dream, in every org that doesn't turn it off (its
-//! `skill_review` setting), whether or not the facts' dream is on: at most `AMPUP_MEMORY_DREAM_SKILLS` skills a scope a
-//! night (default [`SKILLS_PER_NIGHT`]), those with the most failures first, within `AMPUP_MEMORY_DREAM_SKILLS_BUDGET`
-//! (default 10 minutes). An admin's review of one skill (`/skills/review {op: "review"}`) runs the same revision now.
+//! `skill_review` setting), whether or not the facts' dream is on: at most [`SKILLS_PER_NIGHT`] skills a scope a
+//! night, those with the most failures first, within [`BUDGET`]. An admin's review of one skill (`/skills/review {op:
+//! "review"}`) runs the same revision now.
 //! `memstore dream <scope> --skills` runs a pass by hand (with `--dry-run`, prints what it would propose and keeps
 //! nothing).
 
@@ -78,21 +78,8 @@ pub const START: &str =
     "<!-- learned from the sessions that used this skill: kept up to date by AmpUp Memory -->";
 pub const END: &str = "<!-- end of what was learned -->";
 
-/// How many skills a scope's pass revises a night: `AMPUP_MEMORY_DREAM_SKILLS`, default [`SKILLS_PER_NIGHT`].
-pub fn per_night() -> usize {
-    std::env::var("AMPUP_MEMORY_DREAM_SKILLS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(SKILLS_PER_NIGHT)
-}
-
-/// How long a scope's pass may take: `AMPUP_MEMORY_DREAM_SKILLS_BUDGET` (`90s`, `10m`, `1h`), default 10 minutes.
-pub fn budget() -> Duration {
-    std::env::var("AMPUP_MEMORY_DREAM_SKILLS_BUDGET")
-        .ok()
-        .and_then(|v| crate::server::compaction::duration(v.trim()).ok())
-        .unwrap_or(Duration::from_secs(600))
-}
+/// How long a scope's pass may take.
+pub const BUDGET: Duration = Duration::from_secs(600);
 
 /// One rule of a skill's ledger.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

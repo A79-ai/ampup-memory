@@ -50,31 +50,25 @@ pub struct Typed {
     pub said: String,
 }
 
-/// Whether the server keeps what users say (`AMPUP_MEMORY_KEEP`, on unless `off`).
+/// Whether the server keeps what users say (`AMPUP_MEMORY_KEEP`, on by default).
 pub fn on() -> bool {
-    !std::env::var("AMPUP_MEMORY_KEEP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+    crate::settings::KEEP.get()
 }
 
 /// How many people must have said the same thing, each in their own memory, before everyone in the scope reads it,
-/// where neither the scope nor the server says ([`people`]).
+/// where the scope doesn't say ([`people`]).
 pub const SHARED_AT: usize = 3;
 
 /// How many people must each show the same thing in their own memory before everyone in `scope` reads it: a kept
 /// note ([`share`]) or a fact of a predicate the schema marks `share` ([`crate::facts_share`]). Its team's or org's
-/// `share_people` setting, else the server's `AMPUP_MEMORY_SHARE_PEOPLE`, else [`SHARED_AT`]; never below 2, so one
-/// person's memory never crosses.
+/// `share_people` setting, else [`SHARED_AT`]; never below 2, so one person's memory never crosses.
 pub fn people(dir: Option<&crate::people::directory::Directory>, scope: &crate::Scope) -> usize {
     dir.and_then(|d| d.share_people(scope))
-        .unwrap_or_else(|| {
-            std::env::var("AMPUP_MEMORY_SHARE_PEOPLE")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(SHARED_AT)
-        })
+        .unwrap_or(SHARED_AT)
         .max(2)
 }
 
-/// [`people`] in `scope`, as the directory has it now; the server's where the directory can't be read.
+/// [`people`] in `scope`, as the directory has it now; [`SHARED_AT`] where the directory can't be read.
 pub async fn people_in(store: &crate::Store, scope: &crate::Scope) -> usize {
     match store.directory().await {
         Ok(d) => people(Some(&d.dir), scope),
@@ -849,9 +843,6 @@ pub const SHARER: &str = "memstore";
 /// Who ends a shared note fewer than [`people`] people still back ([`share`]): not [`SHARER`] nor a person, so a
 /// share ended so is told from one a person undid or forgot, which never comes back.
 pub const UNBACKER: &str = "memstore:unbacked";
-/// The setting that lets [`share`] end a shared note fewer than [`people`] people still back. Off, it only logs
-/// each it would end.
-pub const END_ON_BASIS_LOSS: &str = "AMPUP_MEMORY_SHARE_END_ON_BASIS_LOSS";
 /// What the reason kept for a share names it by in the answer log, `keep/shared/<episode>`.
 pub const SHARED_KEY: &str = "keep/shared/";
 /// The most notes one pass reads, newest first.
@@ -870,16 +861,6 @@ pub(crate) const SHARE_REPLY_TOKENS: u32 = 64_000;
 /// in this process: a scope with nothing new isn't read again by a model. Not a count: one note forgotten and
 /// another kept in the same hour is a change.
 static SHARE_SEEN: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
-
-/// Whether [`END_ON_BASIS_LOSS`] is on (`1`, `true`, `on` or `yes`). Off unless it is.
-fn ends_on_basis_loss() -> bool {
-    std::env::var(END_ON_BASIS_LOSS).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
-}
 
 /// The fingerprint [`SHARE_SEEN`] keeps of a pass's state.
 pub(crate) fn fingerprint(state: &BTreeSet<String>) -> u64 {
@@ -963,41 +944,23 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
         .collect();
     let (lost, regained) = backing(store, &notes, &standing, &unbacked, scope, n).await?;
     // A shared note fewer than n people still say (what it rests on forgotten or deleted) ends: no longer
-    // readable by the team. Only when the setting says so; until then, each it would end is logged.
-    let mut ended: Vec<String> = vec![];
+    // readable by the team.
     if !lost.is_empty() {
-        match ends_on_basis_loss() {
-            true => {
-                let targets: Vec<crate::AclTarget> = lost
-                    .iter()
-                    .cloned()
-                    .map(crate::AclTarget::Episode)
-                    .collect();
-                store
-                    .change_acl_all(scope, UNBACKER, &targets, &[crate::FORGOTTEN.to_string()])
-                    .await?;
-                for id in &lost {
-                    eprintln!(
-                        "keep: share in {scope}: ended shared note {id}, fewer than {n} people still say it"
-                    );
-                    state.remove(&format!("standing {id}"));
-                }
-                eprintln!("keep: share in {scope}: {} shared notes ended", lost.len());
-                ended = lost;
-            }
-            false => {
-                for id in &lost {
-                    eprintln!(
-                        "keep: share in {scope}: would end shared note {id}, fewer than {n} people still say it \
-                         ({END_ON_BASIS_LOSS} is off)"
-                    );
-                }
-                eprintln!(
-                    "keep: share in {scope}: {} shared notes would end",
-                    lost.len()
-                );
-            }
+        let targets: Vec<crate::AclTarget> = lost
+            .iter()
+            .cloned()
+            .map(crate::AclTarget::Episode)
+            .collect();
+        store
+            .change_acl_all(scope, UNBACKER, &targets, &[crate::FORGOTTEN.to_string()])
+            .await?;
+        for id in &lost {
+            eprintln!(
+                "keep: share in {scope}: ended shared note {id}, fewer than {n} people still say it"
+            );
+            state.remove(&format!("standing {id}"));
         }
+        eprintln!("keep: share in {scope}: {} shared notes ended", lost.len());
     }
     // One ended so that n people say again is the team's again.
     if !regained.is_empty() {
@@ -1062,7 +1025,7 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
     // here alone, as is one someone deleted (`removed`): never shown to the model, what was taken back reaches no one.
     let reads: Vec<String> = standing
         .iter()
-        .filter(|id| !ended.contains(*id))
+        .filter(|id| !lost.contains(*id))
         .filter_map(|id| text(id))
         .collect();
     let removed = removed_shares(store, scope, &vis, &shared_source).await;
@@ -2203,7 +2166,7 @@ pub fn had(scope: &crate::Scope, user: &str, session: Option<&str>, team: &[Stri
     };
     let mut all = TEAM_HAD.lock().unwrap();
     if all.len() >= TEAM_HAD_MAX {
-        let idle = crate::sessions::idle();
+        let idle = crate::sessions::IDLE;
         all.retain(|_, (at, _)| at.elapsed() < idle);
         if all.len() >= TEAM_HAD_MAX {
             let mut by_age: Vec<_> = all.iter().map(|(k, (at, _))| (*at, k.clone())).collect();

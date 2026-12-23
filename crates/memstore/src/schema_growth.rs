@@ -16,7 +16,7 @@
 //! publishes it, and what extraction reads next is offered the new types. Where none has an owner it is set on main,
 //! as an admin's change would be.
 //!
-//! At most one change is proposed per period (`AMPUP_MEMORY_SCHEMA_GROWTH_HOURS`, default 24), none while an earlier
+//! At most one change is proposed a day, none while an earlier
 //! one waits for review, and the model is asked again only once another type or predicate is backed.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,15 +128,8 @@ pub async fn on(store: &Store, scope: &Scope) -> bool {
         .is_ok_and(|d| d.grows_schema(scope))
 }
 
-/// At most one change a period: `AMPUP_MEMORY_SCHEMA_GROWTH_HOURS` (default 24).
-fn period_us() -> i64 {
-    let hours = std::env::var("AMPUP_MEMORY_SCHEMA_GROWTH_HOURS")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|h| h.is_finite() && *h >= 0.0)
-        .unwrap_or(24.0);
-    (hours * 3600.0 * 1e6) as i64
-}
+/// At most one change a period, in microseconds: a day.
+const PERIOD_US: i64 = 24 * 3_600_000_000;
 
 /// After an extraction run on `scope`'s main: record what it met that the schema has no room for, and where that
 /// is enough, draft a change and propose it (or set it, where no entity has an owner). Only where the scope's
@@ -255,7 +248,7 @@ async fn draft_and_propose(
     }
     // At most one a period; the model asked again only once another type or predicate is backed; and none while an
     // earlier one waits for its owners.
-    if rec.proposed.iter().any(|p| now - p.at < period_us()) {
+    if rec.proposed.iter().any(|p| now - p.at < PERIOD_US) {
         return Ok(());
     }
     let names: Vec<(&String, &BTreeSet<String>)> = found.iter().map(|(t, (p, _))| (t, p)).collect();

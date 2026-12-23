@@ -249,27 +249,14 @@ pub async fn evidence_bar(store: &Store, scope: &Scope) -> Result<usize> {
     Ok(min_evidence(Some(&Directory::load(store).await?), scope))
 }
 
-/// How long a session may go without a step before the server ends it: `AMPUP_MEMORY_SESSION_IDLE_SECS`, default
-/// 30 minutes.
-pub fn idle() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_SESSION_IDLE_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1_800),
-    )
-}
+/// How long a session may go without a step before the server ends it.
+pub const IDLE: Duration = Duration::from_secs(1_800);
 
 /// How long after a session's last step the sweep waits to judge it: `AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS`, default
 /// 10 minutes, so what the person did next (their next message, an early PR event) is there for the judge to read
-/// ([`after`]). A session ended idle had its last step the idle time ago ([`idle`]): it is judged at once.
+/// ([`after`]). A session ended idle had its last step the idle time ago ([`IDLE`]): it is judged at once.
 pub fn judge_wait() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(600),
-    )
+    Duration::from_secs(crate::settings::SESSION_JUDGE_WAIT_SECS.get())
 }
 
 /// The most of a person's own ended sessions [`recent`] hands back at a start.
@@ -1465,7 +1452,7 @@ struct HeldTranscript {
 }
 
 impl HeldTranscript {
-    /// What it takes in memory, as [`transcript_budget`] counts it: its body, and the rest of what is held with it.
+    /// What it takes in memory, as [`TRANSCRIPT_BUDGET`] counts it: its body, and the rest of what is held with it.
     fn size(&self) -> usize {
         self.ep.body.len() + self.ep.source.len() + 1_024
     }
@@ -1491,7 +1478,7 @@ struct Transcripts {
 /// Session transcripts not committed yet. A session's end holds its transcript here and returns: [`flush`] commits
 /// them with the session rows, before the rows, so a committed row never names a transcript that isn't. Until then
 /// the transcript is read from here ([`bodies`]), and a held row naming it is not taken for one whose episode is
-/// gone ([`list`]). Bounded in bytes ([`transcript_budget`]). Held in this process, as the rows are: a server
+/// gone ([`list`]). Bounded in bytes ([`TRANSCRIPT_BUDGET`]). Held in this process, as the rows are: a server
 /// stopping flushes both, and one that dies loses the last interval's transcripts with their rows.
 static TRANSCRIPTS: std::sync::LazyLock<parking_lot::Mutex<Transcripts>> =
     std::sync::LazyLock::new(Default::default);
@@ -1502,22 +1489,12 @@ const ROOM_WAIT: Duration = Duration::from_secs(10);
 /// Commits of held transcripts a flush makes at once, each of one catalog, scope and asker ([`commit_held`]).
 const TRANSCRIPT_GROUPS_AT_ONCE: usize = 4;
 
-/// The most bytes of transcripts held at once: `AMPUP_MEMORY_SESSION_TRANSCRIPT_MB`, default 64, read once. Past half
-/// of it a flush starts at once; at it, an end waits for a flush to make room ([`hold_transcript`]).
-fn transcript_budget() -> usize {
-    static BUDGET: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_SESSION_TRANSCRIPT_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(64)
-            << 20
-    });
-    *BUDGET
-}
+/// The most bytes of transcripts held at once. Past half of it a flush starts at once; at it, an end waits for a
+/// flush to make room ([`hold_transcript`]).
+const TRANSCRIPT_BUDGET: usize = 64 << 20;
 
 /// Holds `ep`, session `l`'s transcript (its `asker`'s), for the next [`flush`]. Past half the
-/// [`transcript_budget`] a flush starts at once; at it, this waits for a flush to make room, and is refused for now
+/// [`TRANSCRIPT_BUDGET`] a flush starts at once; at it, this waits for a flush to make room, and is refused for now
 /// ([`EndBusy`]) when none is made in [`ROOM_WAIT`] (the catalog refusing the flush): a burst of ends waits on the
 /// flush instead of holding more. One transcript is always taken, however large.
 async fn hold_transcript(
@@ -1549,7 +1526,7 @@ async fn hold_record(
         asked_at,
         session: session.to_string(),
     };
-    let (size, budget) = (t.size(), transcript_budget());
+    let (size, budget) = (t.size(), TRANSCRIPT_BUDGET);
     let until = tokio::time::Instant::now() + ROOM_WAIT;
     loop {
         let room = ROOM.notified();
@@ -2082,22 +2059,18 @@ pub async fn tag_repos(
 /// it stops a client stuck in a loop from writing or calling the model without end, and nothing else.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Ceiling {
-    /// Mid-session conversation keeps (an episode commit each): `AMPUP_MEMORY_STEP_KEEPS_PER_DAY`, default 20,000.
+    /// Mid-session conversation keeps (an episode commit each): 20,000.
     Keeps,
-    /// Fires (a model call each): `AMPUP_MEMORY_FIRES_PER_DAY`, default 2,000.
+    /// Fires (a model call each): 2,000.
     Fires,
 }
 
 impl Ceiling {
     fn max(self) -> usize {
-        let (var, default) = match self {
-            Ceiling::Keeps => ("AMPUP_MEMORY_STEP_KEEPS_PER_DAY", 20_000),
-            Ceiling::Fires => ("AMPUP_MEMORY_FIRES_PER_DAY", 2_000),
-        };
-        std::env::var(var)
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(default)
+        match self {
+            Ceiling::Keeps => 20_000,
+            Ceiling::Fires => 2_000,
+        }
     }
 }
 
@@ -3926,7 +3899,7 @@ pub(crate) async fn commit_unless_held(
 /// so a slot is let go in milliseconds; it still bounds the copies a burst of ends makes at once of what they were
 /// sent (a whole conversation each, before its tail is kept), and an end waiting for room among the held
 /// transcripts waits in its slot, so the ends behind it are refused for now ([`EndBusy`]) rather than queued. What
-/// the ends hold until the flush is bounded apart, in bytes ([`transcript_budget`]).
+/// the ends hold until the flush is bounded apart, in bytes ([`TRANSCRIPT_BUDGET`]).
 fn ends_at_once() -> usize {
     static AT_ONCE: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::settings::SESSION_ENDS_AT_ONCE.get());
@@ -4921,7 +4894,7 @@ fn asked_in<R>(scope: &Scope, who: &Principal, id: &str, f: impl FnOnce(&mut Ask
     let key = format!("{scope}\0{}\0{id}", who.user());
     let mut all = ASKED.lock().unwrap();
     if all.len() >= MAX_TRACKED {
-        all.retain(|_, a| a.used.elapsed() < idle());
+        all.retain(|_, a| a.used.elapsed() < IDLE);
         if all.len() >= MAX_TRACKED {
             let mut by_age: Vec<_> = all.iter().map(|(k, a)| (a.used, k.clone())).collect();
             by_age.sort();
@@ -6370,7 +6343,7 @@ pub async fn end(
     // One the sweep ended idle ended when it went idle, its idle time after its last step, not when a sweep came to
     // it: the person's next message is read against its last step ([`last_step`]).
     s.ended_at = Some(match args.is_null() {
-        true => (l.updated_at + idle().as_micros() as i64).min(now_micros()),
+        true => (l.updated_at + IDLE.as_micros() as i64).min(now_micros()),
         false => now_micros(),
     });
     // What its model calls used, from its hook client (the server drops it from anyone else's end).
@@ -7453,7 +7426,7 @@ fn verdicts(
 /// How soon after a session's last step its person's next session may begin to count as their next message
 /// ([`after`]): within the idle time ([`idle`]), as close as a step of the session itself could have come.
 fn next_within() -> i64 {
-    idle().as_micros() as i64
+    IDLE.as_micros() as i64
 }
 
 /// Whether session `l` still waits to be graded and judged: its last step is newer than `settled` ([`judge_wait`]), so
@@ -7498,23 +7471,16 @@ fn last_step(l: &Logged) -> i64 {
     let s = l.session.as_ref().expect("a session");
     let end = s.ended_at.unwrap_or(l.updated_at);
     match s.ended() {
-        Some(Ended::Idle) => (end - idle().as_micros() as i64).max(l.asked_at),
+        Some(Ended::Idle) => (end - IDLE.as_micros() as i64).max(l.asked_at),
         Some(Ended::Agent | Ended::Discarded | Ended::Empty | Ended::Cut) | None => end,
     }
 }
 
 /// How long after a session of one request its person's next session in the same client may grade it
-/// ([`grade_tasks`]): `AMPUP_MEMORY_NEXT_SESSION_SECS`, default a day. A client without hooks (claude.ai) keeps a
+/// ([`grade_tasks`]), in microseconds: a day. A client without hooks (claude.ai) keeps a
 /// conversation a session, and the person comes back to the next one hours later, not within the idle time: in one
 /// deployment, 5 of 34 such sessions had the person's next one within 30 minutes, 23 within a day.
-fn next_session_within() -> i64 {
-    std::env::var("AMPUP_MEMORY_NEXT_SESSION_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(86_400)
-        .max(idle().as_secs() as i64)
-        * 1_000_000
-}
+const NEXT_SESSION_WITHIN: i64 = 86_400 * 1_000_000;
 
 /// The person's next message after session `l`: the opening ask of the first of their own sessions in `all` begun
 /// after its last step (a sweep's span before it, which the idle end's time is uncertain by) and within `within` of
@@ -7736,19 +7702,12 @@ const NEXT_MOVES: [(&str, &str); 5] = [
 /// with 6 (graded again on Claude Haiku 5.5); with the notes kept from people's own messages as well, through sharing
 /// (2 people, the share's word check) and serving as it is, the lesson reached the session before the correction in 58
 /// of them with 5 and in 85 with 6. A session graded by an earlier version is graded again ([`regrade`]), so the yeses
-/// and rules of its last [`regrade_within`] teach too.
+/// and rules of its last [`REGRADE_WITHIN`] teach too.
 const GRADER: u64 = 6;
 
-/// How long after a session ended its requests graded by an earlier [`GRADER`] are graded again:
-/// `AMPUP_MEMORY_REGRADE_DAYS`, default 30. Older grades stand.
-fn regrade_within() -> i64 {
-    let days: i64 = std::env::var("AMPUP_MEMORY_REGRADE_DAYS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(30)
-        .max(0);
-    days * 24 * 3600 * 1_000_000
-}
+/// How long after a session ended its requests graded by an earlier [`GRADER`] are graded again,
+/// in microseconds: 30 days. Older grades stand.
+const REGRADE_WITHIN: i64 = 30 * 24 * 3600 * 1_000_000;
 
 /// Whether a session's grades `tasks` came from the current [`GRADER`].
 fn graded_now(tasks: &Value) -> bool {
@@ -7756,10 +7715,10 @@ fn graded_now(tasks: &Value) -> bool {
 }
 
 /// Whether a session with verdicts `v`, ended at `ended_at` (micros), is to be graded again at `now`: its requests
-/// were graded by an earlier [`GRADER`] and it ended within [`regrade_within`].
+/// were graded by an earlier [`GRADER`] and it ended within [`REGRADE_WITHIN`].
 fn regrade(v: &Value, ended_at: Option<i64>, now: i64) -> bool {
     v.get("tasks").is_some_and(|t| !graded_now(t))
-        && ended_at.is_some_and(|e| now - e <= regrade_within())
+        && ended_at.is_some_and(|e| now - e <= REGRADE_WITHIN)
 }
 
 /// How sure the decisions model must be of a request's grade for advice to learn from it ([`Grader::Decided`]).
@@ -7805,7 +7764,7 @@ pub(crate) async fn grade_tasks(
     // session of one request (a client without hooks keeps a conversation a session) waits up to a day for the
     // person's next one in the same client.
     let (within, same_client) = match asks.len() {
-        1 => (next_session_within(), true),
+        1 => (NEXT_SESSION_WITHIN, true),
         _ => (next_within(), false),
     };
     let next = next_message(l, all, within, same_client);
@@ -8287,15 +8246,11 @@ fn cut_off_by_limit(body: &str) -> bool {
 /// How many times the judge is asked about a session before its failing to answer stands ([`judge_failed`]).
 const JUDGE_TRIES: u64 = 5;
 
-/// How long after a judge that failed the sweep asks again: `AMPUP_MEMORY_SESSION_JUDGE_RETRY_SECS`, default an
-/// hour, doubled after each further failure, so [`JUDGE_TRIES`] span most of a day: an outage of the judge model
+/// How long after a judge that failed the sweep asks again: an hour, doubled after each further failure, so
+/// [`JUDGE_TRIES`] span most of a day: an outage of the judge model
 /// is waited out rather than costing every session its verdict.
 fn judge_retry(tries: u64) -> Duration {
-    let first = std::env::var("AMPUP_MEMORY_SESSION_JUDGE_RETRY_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(3_600u64);
-    Duration::from_secs(first.saturating_mul(1 << tries.saturating_sub(1).min(16)))
+    Duration::from_secs(3_600u64.saturating_mul(1 << tries.saturating_sub(1).min(16)))
 }
 
 /// The verdicts of session `s`'s judge that failed (its model call failed, or its reply held no verdict), saying
@@ -9099,8 +9054,8 @@ pub fn evidence_of(log: &[Arc<Logged>]) -> BTreeMap<String, Tally> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BY_PEOPLE, GRADER, JUDGE_READ, Logged, OUTCOME_READ, SessionPart, by_requests, judged,
-        outcome_shown, regrade, regrade_within, settled, sync_outcome, verdicts,
+        BY_PEOPLE, GRADER, JUDGE_READ, Logged, OUTCOME_READ, REGRADE_WITHIN, SessionPart,
+        by_requests, judged, outcome_shown, regrade, settled, sync_outcome, verdicts,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -9257,7 +9212,7 @@ mod tests {
 
     #[test]
     fn grades_from_an_earlier_grader_are_redone_while_recent() {
-        let now = 100 * regrade_within();
+        let now = 100 * REGRADE_WITHIN;
         let day = 24 * 3600 * 1_000_000;
         let old = json!({"tasks": {"of": "e", "graded": []}});
         let current = json!({"tasks": {"of": "e", "graded": [], "v": GRADER}});
@@ -9267,7 +9222,7 @@ mod tests {
         // Graded by this grader: not again.
         assert!(!regrade(&current, Some(now - day), now));
         // Ended before the window: its grades stand.
-        assert!(!regrade(&old, Some(now - regrade_within() - day), now));
+        assert!(!regrade(&old, Some(now - REGRADE_WITHIN - day), now));
         // Never graded, or not ended: nothing to grade again.
         assert!(!regrade(&ungraded, Some(now - day), now));
         assert!(!regrade(&old, None, now));

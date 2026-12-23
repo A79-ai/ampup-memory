@@ -1373,7 +1373,7 @@ pub struct Settings {
     pub advice_learn_exclude: Option<Vec<String>>,
     /// How many people must each show the same thing, each in their own memory, before everyone in the scope reads
     /// it: a note the server kept from what they typed (`memstore::keep`), and, where `share_facts` is on, a fact of a
-    /// predicate the schema marks `share` (`memstore::facts_share`). Over the server's `AMPUP_MEMORY_SHARE_PEOPLE` (3).
+    /// predicate the schema marks `share` (`memstore::facts_share`). 3 unless set.
     /// At least 2: one person's memory never crosses. 0 unsets it, back to the org's (or the server's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_people: Option<usize>,
