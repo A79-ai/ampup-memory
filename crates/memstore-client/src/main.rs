@@ -230,8 +230,9 @@ enum Cmd {
         #[arg(long, hide = true)]
         no_open: bool,
     },
-    /// Administer a self-hosted server with its admin key, no console needed: `admin login`, `status`, `keys`,
-    /// `stats`, `sessions`, `traces`, `facts`, `advice`, `activity`, `conflicts`, `dream`, and `api` for any other op
+    /// Administer a self-hosted server with its admin key, no console needed. The console's pages by name
+    /// (`overview`, `advice`, `facts`, `traces`, `review`, ...), with `login`, `status`, `keys`, `settings`, and `api`
+    /// for any other op
     Admin {
         /// Print JSON (also whenever the output isn't a terminal)
         #[arg(long, global = true)]

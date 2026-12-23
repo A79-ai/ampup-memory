@@ -3752,7 +3752,7 @@ fn secs(t: SystemTime) -> f64 {
 }
 
 /// An RFC 3339 time (`2026-11-12T09:30:00.123Z`, or with an offset) as Unix seconds.
-pub(super) fn parse_time(s: &str) -> Option<f64> {
+pub(crate) fn parse_time(s: &str) -> Option<f64> {
     let n = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
     let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
     let (h, mi, sec) = (n(11..13)?, n(14..16)?, n(17..19)?);

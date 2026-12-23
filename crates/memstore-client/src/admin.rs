@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use crate::client::{config_dir, write_private};
 
 /// The admin's saved servers, beside the client's other config (mode 0600: it holds keys).
+mod pages;
+
 const FILE: &str = "admin.json";
 
 #[derive(Subcommand)]
@@ -56,116 +58,74 @@ pub enum AdminCmd {
     /// The server's keys: list, create, revoke
     Keys {
         #[command(subcommand)]
-        what: KeysCmd,
+        what: Option<KeysCmd>,
     },
-    /// What the memory holds and did: episodes, model tokens, sessions, facts and advice
-    Stats {
-        #[arg(long, default_value_t = 7)]
-        days: u32,
-    },
-    /// Agents' sessions, newest first
-    Sessions {
-        #[arg(long, default_value_t = 7)]
-        days: u32,
-        #[arg(long, default_value_t = 50)]
-        limit: u32,
-    },
-    /// Model-call traces the server keeps
-    Traces {
-        #[arg(long, default_value_t = 1)]
-        days: u32,
-    },
-    /// The facts the memory holds, newest first; `facts retract <id>...` takes facts back
-    Facts {
-        #[arg(long, default_value_t = 20)]
-        limit: u32,
-        #[command(subcommand)]
-        what: Option<FactsCmd>,
-    },
-    /// The advice the memory learned, and how often it was served; `advice hold|release|ratify <key>...`
+    /// What the memory holds, what its sessions came to, and what waits for you
+    Overview(pages::Overview),
+    /// Add files or public pages to the memory
+    Import(pages::Import),
+    /// Search the memory as an agent does (no model is asked)
+    Search(pages::Search),
+    /// The advice the memory learned: list, show, edit, hold, release, ratify
     Advice {
         #[command(subcommand)]
-        what: Option<AdviceCmd>,
+        what: Option<pages::AdviceCmd>,
     },
-    /// What the memory did each day
-    Activity,
-    /// Facts that contradict each other; `conflicts resolve <fact> <fact> --keep <fact>` settles one
-    Conflicts {
+    /// The skills agents load, how their sessions went, and revisions proposed: list, show, review, approve, undo
+    Skills {
         #[command(subcommand)]
-        what: Option<ConflictsCmd>,
+        what: Option<pages::SkillsCmd>,
     },
-    /// What background consolidation (dreaming) changed or waits to change; `dream apply|undo|dismiss <id>`, `dream now`
-    Dream {
+    /// What the memory knows: list, entities, show, add, retract
+    Facts {
         #[command(subcommand)]
-        what: Option<DreamCmd>,
+        what: Option<pages::FactsCmd>,
+    },
+    /// The source records it was given: list, show
+    Episodes {
+        #[command(subcommand)]
+        what: Option<pages::EpisodesCmd>,
+    },
+    /// Agents' sessions and model-call traces: list, show, review
+    Traces {
+        #[command(subcommand)]
+        what: Option<pages::TracesCmd>,
+    },
+    /// The agent sessions open right now
+    Feed,
+    /// What waits for a decision: conflicts, dream, proposals
+    Review {
+        #[command(subcommand)]
+        what: Option<pages::ReviewCmd>,
+    },
+    /// Who you are, read by the models before they learn: show, edit, history, approve, reject
+    Context {
+        #[command(subcommand)]
+        what: Option<pages::ContextCmd>,
+    },
+    /// The model each job uses: list, set, reset
+    Models {
+        #[command(subcommand)]
+        what: Option<pages::ModelsCmd>,
+    },
+    /// The types of things facts are about, and what may be said of each
+    Ontology,
+    /// What agents are told about you at the start of a session (on a local server, every key's agents): show, set,
+    /// add, forget
+    About {
+        #[command(subcommand)]
+        what: Option<pages::AboutCmd>,
     },
     /// The server's settings: get, set, apply, diff, edit, keys
     Settings {
         #[command(subcommand)]
-        what: SettingsCmd,
+        what: Option<SettingsCmd>,
     },
     /// Forget what was learned from a source: `forget source <prefix>`
     Forget {
         #[command(subcommand)]
         what: ForgetCmd,
     },
-}
-
-#[derive(Subcommand)]
-pub enum FactsCmd {
-    /// Take facts back by id (from `facts --json`): they stop being served at once
-    Retract {
-        ids: Vec<String>,
-        #[arg(long)]
-        reason: Option<String>,
-        #[arg(long)]
-        yes: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum AdviceCmd {
-    /// Hold advice back from being served (key: category/situation, from `advice --json`)
-    Hold { keys: Vec<String> },
-    /// Serve held advice again
-    Release { keys: Vec<String> },
-    /// Mark advice as checked by the admin
-    Ratify { keys: Vec<String> },
-    /// Rewrite advice the server learned for its own caller (on a local server, all of it): the note opens in
-    /// $EDITOR, or comes from --file (markdown: `## When`, `## Steps`, `## Pitfalls`)
-    Edit {
-        /// category/situation, as `advice` lists them
-        key: String,
-        #[arg(long)]
-        file: Option<std::path::PathBuf>,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum ConflictsCmd {
-    /// Settle two contradicting facts: keep one, or replace both with a value
-    Resolve {
-        a: String,
-        b: String,
-        /// The fact to keep
-        #[arg(long, conflicts_with = "value")]
-        keep: Option<String>,
-        /// The value that replaces both
-        #[arg(long)]
-        value: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum DreamCmd {
-    /// Apply a decision that waits
-    Apply { id: String },
-    /// Undo an applied decision
-    Undo { id: String },
-    /// Dismiss a decision that waits
-    Dismiss { id: String },
-    /// Run consolidation now
-    Now,
 }
 
 #[derive(Subcommand)]
@@ -378,9 +338,14 @@ pub async fn run(cmd: AdminCmd, as_json: bool) -> i32 {
     }
 }
 
+/// JSON is asked for, or nobody is reading: the output isn't a terminal.
+fn is_json(asked: bool) -> bool {
+    asked || !std::io::stdout().is_terminal()
+}
+
 async fn go(cmd: AdminCmd, as_json: bool) -> Result<(), Exit> {
     let out = |v: &Value, table: &dyn Fn(&Value)| {
-        if as_json || !std::io::stdout().is_terminal() {
+        if is_json(as_json) {
             println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
         } else {
             table(v);
@@ -498,7 +463,7 @@ async fn go(cmd: AdminCmd, as_json: bool) -> Result<(), Exit> {
         }
         AdminCmd::Keys { what } => {
             let s = server()?;
-            match what {
+            match what.unwrap_or(KeysCmd::List) {
                 KeysCmd::List => {
                     let show = op(&s, "admin", "show", json!({})).await?;
                     let rows: Vec<Value> = show["view"]["keys"]
@@ -555,217 +520,21 @@ async fn go(cmd: AdminCmd, as_json: bool) -> Result<(), Exit> {
                 }
             }
         }
-        AdminCmd::Stats { days } => {
-            let s = server()?;
-            let show = op(&s, "admin", "show", json!({})).await?;
-            let savings = op(&s, "browse", "savings", json!({"days": days})).await?;
-            let facts = op(&s, "browse", "facts", json!({"limit": 1})).await?;
-            let advice = op(&s, "browse", "advice_usage", json!({})).await?;
-            let served: u64 = advice["advice"]
-                .as_array()
-                .map_or(0, |a| a.iter().filter_map(|n| n["recalled"].as_u64()).sum());
-            let v = json!({
-                "days": days,
-                "episodes": show["usage"]["episodes"],
-                "model_tokens": show["usage"]["model_tokens"],
-                "month": show["usage"]["month"],
-                "sessions": savings["coverage"]["sessions"],
-                "facts": facts["count"],
-                "advice": advice["advice"].as_array().map_or(0, |a| a.len()),
-                "advice_served": served,
-            });
-            out(&v, &|v| {
-                println!("Episodes              {}", v["episodes"]);
-                println!(
-                    "Model tokens          {} ({})",
-                    v["model_tokens"],
-                    v["month"].as_str().unwrap_or_default()
-                );
-                println!("Sessions (last {days}d)   {}", v["sessions"]);
-                println!("Facts                 {}", v["facts"]);
-                println!("Advice notes          {}", v["advice"]);
-                println!("Advice served         {}", v["advice_served"]);
-            });
-        }
-        AdminCmd::Sessions { days, limit } => {
-            let s = server()?;
-            let v = op(
-                &s,
-                "browse",
-                "agent_sessions",
-                json!({"whose": "all", "days": days, "limit": limit}),
-            )
-            .await?;
-            out(&v, &|v| table(first_array(v), &[]));
-        }
-        AdminCmd::Traces { days } => {
-            let s = server()?;
-            let v = op(&s, "browse", "otel_traces", json!({"days": days})).await?;
-            out(&v, &|v| table(&v["traces"], &[]));
-        }
-        AdminCmd::Facts {
-            what: Some(FactsCmd::Retract { ids, reason, yes }),
-            ..
-        } => {
-            if ids.is_empty() {
-                return Err(Exit(2, "name the facts to retract by id".into()));
-            }
-            confirm(
-                yes,
-                &format!(
-                    "Retract {} fact(s)? They stop being served at once.",
-                    ids.len()
-                ),
-            )?;
-            let s = server()?;
-            let v = op(
-                &s,
-                "admin",
-                "retract_facts",
-                json!({"fact_ids": ids, "reason": reason}),
-            )
-            .await?;
-            out(&v, &|v| {
-                println!(
-                    "Retracted {}, already gone {}, unknown {}",
-                    v["retracted"], v["already_gone"], v["unknown"]
-                )
-            });
-        }
-        AdminCmd::Facts { limit, what: None } => {
-            let s = server()?;
-            let v = op(&s, "browse", "facts", json!({"limit": limit})).await?;
-            out(&v, &|v| {
-                table(&v["facts"], &["entity", "predicate", "quote", "origin"])
-            });
-        }
-        AdminCmd::Advice {
-            what: Some(AdviceCmd::Edit { key, file }),
-        } => {
-            let (category, situation) = advice_key(&key)?;
-            let s = server()?;
-            let note = match file {
-                Some(f) => {
-                    std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?
-                }
-                None => {
-                    let list = op(&s, "browse", "advice_usage", json!({})).await?;
-                    let now = list["advice"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .find(|a| a["category"] == category && a["situation"] == situation)
-                        .and_then(|a| a["text"].as_str())
-                        .ok_or_else(|| {
-                            Exit(4, format!("no advice {key:?} (`admin advice` lists them)"))
-                        })?
-                        .to_string();
-                    let edited = in_editor("advice.md", &now)?;
-                    if edited == now {
-                        println!("No change.");
-                        return Ok(());
-                    }
-                    edited
-                }
-            };
-            let v = op(
-                &s,
-                "admin",
-                "edit_own_advice",
-                json!({"category": category, "situation": situation, "note": note}),
-            )
-            .await?;
-            out(&v, &|_| println!("Saved {key}."));
-        }
-        AdminCmd::Advice { what: Some(a) } => {
-            let s = server()?;
-            let (o, keys, body) = match a {
-                AdviceCmd::Hold { keys } => ("hold_advice", keys, json!({"hold": true})),
-                AdviceCmd::Release { keys } => ("hold_advice", keys, json!({"hold": false})),
-                AdviceCmd::Ratify { keys } => ("ratify_advice", keys, json!({"ratify": true})),
-                AdviceCmd::Edit { .. } => unreachable!("handled above"),
-            };
-            if keys.is_empty() {
-                return Err(Exit(2, "name the advice as category/situation".into()));
-            }
-            let mut body = body;
-            body["keys"] = json!(keys);
-            let v = op(&s, "admin", o, body).await?;
-            out(&v, &|v| {
-                println!("{}", serde_json::to_string(v).unwrap_or_default())
-            });
-        }
-        AdminCmd::Advice { what: None } => {
-            let s = server()?;
-            let v = op(&s, "browse", "advice_usage", json!({})).await?;
-            out(&v, &|v| {
-                table(
-                    &v["advice"],
-                    &[
-                        "situation",
-                        "category",
-                        "recalled",
-                        "sessions_count",
-                        "approved",
-                    ],
-                )
-            });
-        }
-        AdminCmd::Activity => {
-            let s = server()?;
-            let v = op(&s, "admin", "activity", json!({})).await?;
-            out(&v, &|v| {
-                let rows: Vec<Value> = v["by_day"]
-                    .as_array()
-                    .map(|d| {
-                        d.iter()
-                            .filter(|p| p[1].as_u64().unwrap_or(0) > 0)
-                            .map(|p| json!({"day": p[0], "count": p[1]}))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                table(&Value::Array(rows), &["day", "count"]);
-            });
-        }
-        AdminCmd::Conflicts {
-            what: Some(ConflictsCmd::Resolve { a, b, keep, value }),
-        } => {
-            let mut body = json!({"facts": [a, b]});
-            match (keep, value) {
-                (Some(k), None) => body["keep"] = json!(k),
-                (None, Some(v)) => body["value"] = json!(v),
-                _ => return Err(Exit(2, "say how: --keep <fact> or --value <value>".into())),
-            }
-            let s = server()?;
-            let v = op(&s, "admin", "resolve_conflict", body).await?;
-            out(&v, &|v| {
-                println!("{}", serde_json::to_string(v).unwrap_or_default())
-            });
-        }
-        AdminCmd::Conflicts { what: None } => {
-            let s = server()?;
-            let v = op(&s, "admin", "list_conflicts", json!({})).await?;
-            out(&v, &|v| table(&v["result"]["conflicts"], &[]));
-        }
-        AdminCmd::Dream { what: Some(d) } => {
-            let s = server()?;
-            let (o, body) = match d {
-                DreamCmd::Apply { id } => ("apply_dream_decision", json!({"id": id})),
-                DreamCmd::Undo { id } => ("undo_dream_decision", json!({"id": id})),
-                DreamCmd::Dismiss { id } => ("dismiss_dream_decision", json!({"id": id})),
-                DreamCmd::Now => ("dream_now", json!({})),
-            };
-            let v = op(&s, "admin", o, body).await?;
-            out(&v, &|v| {
-                println!("{}", serde_json::to_string(v).unwrap_or_default())
-            });
-        }
-        AdminCmd::Dream { what: None } => {
-            let s = server()?;
-            let v = op(&s, "admin", "dream_decisions", json!({})).await?;
-            out(&v, &|v| table(&v["result"]["decisions"], &[]));
-        }
-        AdminCmd::Settings { what } => settings(what, as_json).await?,
+        AdminCmd::Overview(o) => pages::overview(o, as_json).await?,
+        AdminCmd::Import(i) => pages::import(i, as_json).await?,
+        AdminCmd::Search(q) => pages::search(q, as_json).await?,
+        AdminCmd::Advice { what } => pages::advice(what, as_json).await?,
+        AdminCmd::Skills { what } => pages::skills(what, as_json).await?,
+        AdminCmd::Facts { what } => pages::facts(what, as_json).await?,
+        AdminCmd::Episodes { what } => pages::episodes(what, as_json).await?,
+        AdminCmd::Traces { what } => pages::traces(what, as_json).await?,
+        AdminCmd::Feed => pages::feed(as_json).await?,
+        AdminCmd::Review { what } => pages::review(what, as_json).await?,
+        AdminCmd::Context { what } => pages::context(what, as_json).await?,
+        AdminCmd::Models { what } => pages::models(what, as_json).await?,
+        AdminCmd::Ontology => pages::ontology(as_json).await?,
+        AdminCmd::About { what } => pages::about(what, as_json).await?,
+        AdminCmd::Settings { what } => settings(what.unwrap_or(SettingsCmd::Get), as_json).await?,
         AdminCmd::Forget {
             what:
                 ForgetCmd::Source {
@@ -794,16 +563,6 @@ async fn go(cmd: AdminCmd, as_json: bool) -> Result<(), Exit> {
         }
     }
     Ok(())
-}
-
-/// `category/situation` as `advice` lists them.
-fn advice_key(key: &str) -> Result<(String, String), Exit> {
-    match key.split_once('/') {
-        Some((c, s)) if !c.trim().is_empty() && !s.trim().is_empty() => {
-            Ok((c.trim().into(), s.trim().into()))
-        }
-        _ => Err(Exit(2, format!("{key:?} is not category/situation"))),
-    }
 }
 
 /// Opens `text` in $VISUAL or $EDITOR (vi if neither) in a private file, and answers what was saved.
@@ -1099,15 +858,6 @@ fn confirm(yes: bool, question: &str) -> Result<(), Exit> {
     }
 }
 
-/// The first array in an answer: what a list op returns under its own name.
-fn first_array(v: &Value) -> &Value {
-    match v {
-        Value::Array(_) => v,
-        Value::Object(m) => m.values().find(|x| x.is_array()).unwrap_or(v),
-        _ => v,
-    }
-}
-
 /// Rows as a table: the columns named, else the first six whose values are plain.
 fn table(rows: &Value, cols: &[&str]) {
     let Some(rows) = rows.as_array() else {
@@ -1161,13 +911,14 @@ fn table(rows: &Value, cols: &[&str]) {
     }
 }
 
-/// One cell: a time in microseconds as a UTC date, text on one line and at most 60 characters.
+/// One cell: a time in microseconds as a UTC date, text on one line and at most 60 characters, an id whole.
 fn cell(col: &str, v: &Value) -> String {
     let s = match v {
         Value::Null => "-".to_string(),
         Value::String(s) => s.clone(),
         Value::Number(n)
-            if (col.ends_with("_at") || col == "day")
+            if (col.ends_with("_at")
+                || matches!(col, "at" | "day" | "valid_from" | "valid_to"))
                 && n.as_i64().is_some_and(|t| t > 1_000_000_000_000_000) =>
         {
             utc(n.as_i64().unwrap_or_default() / 1_000_000)
@@ -1175,7 +926,9 @@ fn cell(col: &str, v: &Value) -> String {
         other => other.to_string(),
     };
     let s = printable(&s);
-    match s.chars().count() > 60 {
+    // What a command takes is never cut: an id, a note's name.
+    let whole = matches!(col, "id" | "name") || col.ends_with("_id");
+    match !whole && s.chars().count() > 60 {
         true => format!("{}…", s.chars().take(59).collect::<String>()),
         false => s,
     }

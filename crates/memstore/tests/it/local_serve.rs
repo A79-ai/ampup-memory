@@ -487,6 +487,36 @@ async fn the_first_start_writes_an_admin_key_the_keyed_port_takes_for_the_local_
         text.contains("\"extract\":true") && !text.contains("\"advice\""),
         "{text}"
     );
+    // What is added by hand, skills' reviews and About you are the admin key's too, and no other key's; the rest of
+    // the server's own port isn't here for any key.
+    let writer = new_key();
+    let (status, text) = post(
+        "/admin",
+        Some(&admin_key),
+        json!({"op": "create_key", "name": "pages", "role": "writer", "key": writer}),
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    for (path, body) in [
+        (
+            "/learn",
+            json!({"items": [{"kind": "file", "name": "runbook.md", "text": "The export runs at 4am."}], "for": "team"}),
+        ),
+        ("/learn/status", json!({"episode_ids": ["none"]})),
+        ("/skills/review", json!({"op": "list"})),
+        ("/about", json!({"op": "get"})),
+    ] {
+        let (status, text) = post(path, None, body.clone()).await;
+        assert_eq!(status, 401, "{path}: {text}");
+        let (status, text) = post(path, Some(&writer), body.clone()).await;
+        assert_eq!(status, 403, "{path}: {text}");
+        let (status, text) = post(path, Some(&admin_key), body).await;
+        assert_eq!(status, 200, "{path}: {text}");
+    }
+    for path in ["/agent/run", "/traces/monitors", "/ingest", "/retract"] {
+        let (status, text) = post(path, Some(&admin_key), json!({})).await;
+        assert_eq!(status, 404, "{path}: {text}");
+    }
     // Revoked, the admin key is refused at once.
     let (status, text) = post(
         "/admin",

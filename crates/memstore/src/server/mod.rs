@@ -529,7 +529,7 @@ pub struct Options {
     /// caller with `/admin` `create_key`) and is refused without one; it reads (and a writer key writes) as the
     /// local caller, never as its admin, and only the memory routes ([`KEYED_ROUTES`]) are answered there. The one
     /// exception is an admin key ([`KEYED_ADMIN_ROUTES`]): the local caller's admin, made at the first start with a
-    /// keyed port (`first_admin_key`), which also reaches `/admin` and `/browse`.
+    /// keyed port (`first_admin_key`), which also reaches [`KEYED_ADMIN_ROUTES`].
     pub keyed_port: Option<u16>,
 }
 
@@ -2909,7 +2909,7 @@ async fn listen(
         match kind {
             Port::Internal => " (internal: app service functions)",
             Port::Keyed =>
-                " (keyed: the org's reader and writer keys, and its admin key on /admin and /browse)",
+                " (keyed: the org's reader and writer keys, and its admin key, which manages it too)",
             Port::Public => "",
         }
     );
@@ -13479,10 +13479,19 @@ const KEYED_ROUTES: &[&str] = &[
 ];
 
 /// What the keyed port answers besides [`KEYED_ROUTES`] to an admin key ([`KeyRole::Admin`]) alone: the local
-/// caller's management and browsing, as the server's own port answers them.
+/// caller's management and browsing, what is added by hand (`/learn`), skills' reviews and About you, as the
+/// server's own port answers them (`ampup-memory-client admin` is what calls them). Not the rest of that port: the
+/// Studio's files, `/agent/run` (its models are OpenRouter's by name) and `/traces/...` are not here.
 ///
 /// [`KeyRole::Admin`]: crate::people::directory::KeyRole::Admin
-const KEYED_ADMIN_ROUTES: &[&str] = &["/admin", "/browse"];
+const KEYED_ADMIN_ROUTES: &[&str] = &[
+    "/admin",
+    "/browse",
+    "/learn",
+    "/learn/status",
+    "/skills/review",
+    "/about",
+];
 
 /// Opens the keyed port ([`Options::keyed_port`]) beside the public one, on the same state: refused at start but on a
 /// local server (`serve --local`) that serves an org the directory holds, whose keys it takes.
@@ -13657,7 +13666,7 @@ fn keyed_gate<'a>(state: &'a State, req: &'a mut Request<Incoming>) -> Boxed<'a,
         if !memory_route && !KEYED_ADMIN_ROUTES.contains(&path.as_str()) {
             return Some(json_reply(
                 StatusCode::NOT_FOUND,
-                json!({"error": "not on this port: it answers memory routes (/mcp, /search, /query, /episode, /remember, ...) to the org's reader and writer keys, and /admin and /browse to its admin key"}),
+                json!({"error": "not on this port: it answers memory routes (/mcp, /search, /query, /episode, /remember, ...) to the org's reader and writer keys, and its management routes (/admin, /browse, /learn, /skills/review, /about) to its admin key"}),
             ));
         }
         let (org, team) = selection(req);
