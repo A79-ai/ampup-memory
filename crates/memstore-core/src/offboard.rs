@@ -35,6 +35,7 @@ use crate::people::directory::{
     Actor, Busy, Directory, Event, Forgotten, Invalid, Refused, user_id,
 };
 use crate::search::dropping::{self, Dropping, Unfinished};
+use crate::team_purge::{For, TeamPurge, while_held};
 use crate::{
     AGG_REQUESTS, AGGREGATES, CLOSURES, DEFAULT_ORG, DIRECTORY, DIRECTORY_SNAPSHOT, EPISODES,
     EXTRACTIONS, FACTS, FEEDBACK, INSTALLATIONS, KEY_USAGE, LEDGER, Ledger, MAIN, QA_LOG, QUOTES,
@@ -471,7 +472,7 @@ impl Store {
         // Index updates of it stop and stay out until its indexes are gone.
         let mut dropping = Dropping::begin(self, ns, false).await?;
         let purged = async {
-            let tables = dropping.store().purge_tables(ns).await?;
+            let tables = dropping.store().purge_tables(ns, self).await?;
             dropping.delete().await?;
             Ok(tables)
         }
@@ -486,7 +487,8 @@ impl Store {
     }
 
     /// [`Store::purge_namespace`], but for its search indexes.
-    async fn purge_tables(&self, ns: &str) -> Result<usize> {
+    /// Under `held`: checked before each table, and a delete under way dropped as it may no longer write.
+    async fn purge_tables(&self, ns: &str, held: &Store) -> Result<usize> {
         let ident = NamespaceIdent::new(ns.into());
         let mut tables = 0;
         if self.catalog().namespace_exists(&ident).await? {
@@ -504,22 +506,20 @@ impl Store {
                     .to_string();
                 // Data and bodies first: the manifests purge reads to find data files stay until it runs.
                 for dir in ["data", "bodies"] {
-                    io.delete_prefix(format!("{loc}/{dir}"))
+                    while_held(held, io.delete_prefix(format!("{loc}/{dir}")))
                         .await
                         .with_context(|| format!("delete {loc}/{dir}"))?;
                 }
-                self.catalog()
-                    .purge_table(&t)
+                while_held(held, self.catalog().purge_table(&t))
                     .await
                     .with_context(|| format!("purge {ns}.{}", t.name()))?;
-                io.delete_prefix(&loc)
+                while_held(held, io.delete_prefix(&loc))
                     .await
                     .with_context(|| format!("delete {loc}"))?;
                 self.forget_cached(ns, t.name());
                 tables += 1;
             }
-            self.catalog()
-                .drop_namespace(&ident)
+            while_held(held, self.catalog().drop_namespace(&ident))
                 .await
                 .with_context(|| format!("drop namespace {ns}"))?;
         }
@@ -4428,27 +4428,52 @@ pub async fn purge_team(
         .into());
     }
     let had_team = entry.teams.contains_key(team);
-    if had_team {
+    // Out of the directory and claimed as this purge in one commit: no reader or writer from then on, and no other
+    // purge or remake of the name beside this one ([`crate::team_purge`]).
+    let purge = TeamPurge::begin(store, &actor.user, org, team, For::Asked, |dir| {
+        may_manage(
+            dir,
+            actor,
+            org,
+            &format!("delete team {team} and its memory"),
+        )?;
+        let Some(o) = dir.orgs.get(org) else {
+            return Err(refused(format!("no org {org}")));
+        };
+        if !o.teams.contains_key(team) {
+            return Ok(vec![]);
+        }
         let change = crate::people::directory::Change::DeleteTeam {
             org: org.to_string(),
             team: team.to_string(),
         };
-        crate::people::directory::apply(store, actor, &change).await?;
-    }
-    // Then the purge, in the directory: written at the version an engine from before it stops at (rather than
-    // folding the delete and writing on for the team), and what a team made again under the name starts from.
-    let me = actor.user.clone();
-    store
-        .append_directory_with(|dir| match dir.orgs.contains_key(org) {
-            true => {
-                let mut e = Event::new(&me, "team.purged", org).team(team);
-                e.version = crate::people::directory::OPS_VERSION;
-                Ok(vec![e])
+        crate::people::directory::plan(dir, actor, &change)
+    })
+    .await?;
+    let purged = match purge.delete().await {
+        Ok((tables, index)) => {
+            let ended = purge.finish(&actor.user).await;
+            ended.and_then(|()| index.map_or(Ok(tables), Err))
+        }
+        Err(e) => {
+            purge.release().await;
+            Err(e)
+        }
+    };
+    // Made again while this purge ran: never answered as one to run again, which would delete the new team.
+    if purged.as_ref().is_err_and(|e| !e.is::<Unfinished>()) {
+        let now = Directory::fresh(store).await;
+        if now.is_ok_and(|d| d.orgs.get(org).is_some_and(|o| o.teams.contains_key(team))) {
+            let why = "it stopped, as the team was made again while it ran";
+            let detail = format!("purge team {org}/{team}: {why}");
+            audit_team_purge(store, &actor.user, org, detail).await?;
+            return Err(crate::team_purge::MadeAgain {
+                org: org.into(),
+                team: team.into(),
             }
-            false => Err(refused(format!("no org {org}"))),
-        })
-        .await?;
-    let purged = purge_team_memory(store, org, team).await;
+            .into());
+        }
+    }
     let row = delete_row(&actor.user, Some(org), None);
     let tables = unfinished(store, row, &format!("purge team {org}/{team}"), purged).await?;
     let detail = format!(
@@ -4459,24 +4484,23 @@ pub async fn purge_team(
             " (the team was already gone from the directory)"
         }
     );
+    audit_team_purge(store, &actor.user, org, detail).await?;
+    Ok(json!({"org": org, "team": team, "purged": true, "tables": tables}))
+}
+
+/// A team's purge in its org's audit, as `by`'s.
+pub(crate) async fn audit_team_purge(
+    store: &Store,
+    by: &str,
+    org: &str,
+    detail: String,
+) -> Result<()> {
     store
         .append_audit(&[crate::audit::Entry {
-            at: chrono::Utc::now().timestamp_micros(),
-            kind: crate::audit::Kind::Change,
-            org: Some(org.to_string()),
-            actor: crate::audit::clean(&actor.user),
-            scope: None,
-            path: None,
             detail: Some(detail),
-            owner: None,
-            status: None,
-            count: 1,
-            reads: 0,
-            writes: 0,
-            incarnation: None,
+            ..delete_row(by, Some(org), None)
         }])
-        .await?;
-    Ok(json!({"org": org, "team": team, "purged": true, "tables": tables}))
+        .await
 }
 
 /// `memstore org delete`, after the directory change: purge the org's namespaces and its search indexes,

@@ -411,6 +411,7 @@ settings! {
     MAINTAIN_SECS = "AMPUP_MEMORY_MAINTAIN_SECS": u64, whole(), Some(600), plain, "How often old table snapshots are expired; 0 stops that, every compaction and the scheduled purge.";
     MAINTAIN_WINDOW = "AMPUP_MEMORY_MAINTAIN_WINDOW": String, TEXT, None, plain, "When the nightly rewrites run: HH:MM-HH:MM and a time zone, always or off.";
     PURGE_GRACE = "AMPUP_MEMORY_PURGE_GRACE": Duration, SPAN, Some(Duration::from_secs(7 * 86_400)), plain, "How long deleted or aged-out memory stays hidden before a scheduled purge erases it.";
+    PURGE_TEAM_LEFTOVERS = "AMPUP_MEMORY_PURGE_TEAM_LEFTOVERS": bool, SWITCH, Some(false), plain, "Whether the nightly window deletes what is under a purged team's name with no purge of it recorded as under way.";
     // Server.
     MAX_STALENESS_MS = "AMPUP_MEMORY_MAX_STALENESS_MS": u64, whole(), Some(1000), plain, "How stale a cached read may be before a background refresh, in milliseconds.";
     CATALOG_REFRESH_SECS = "AMPUP_MEMORY_CATALOG_REFRESH_SECS": u64, whole(), Some(300), plain, "How often the catalog connection is rebuilt for fresh tokens.";

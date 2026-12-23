@@ -55,8 +55,8 @@ change it can't read: a newer version, or an op not in `directory::OPS` at any v
 
 The fold also keeps state that belongs to no single org: `retired_keys`, `purging`, `purged`, and each
 org's `removed`, `forgotten` and `created_at`, and for each team name when it was last purged (`team_purged`) and first
-made again since (`team_since_purge`, which `team.delete` keeps and `team.purged` clears). Snapshots keep all of it (`SnapOrg`, `SnapKey`,
-`Directory::snapshot_json`). `SNAPSHOT_FORMAT` is 22 (an imported key's user is kept since 9; since 10 an `org.create` while the name is purging isn't folded, and an unknown op stops the fold; since 15 it keeps the platforms' `templates`, the `tenants` mapping, each org's `tenant`, its members' `attrs` and its `forgotten`, and each org's own settings and limits apart from what it inherits; since 22 it keeps `team_since_purge`).
+made again since (`team_since_purge`, which `team.delete` keeps and `team.purged` clears), and the claims of team purges not ended (`team_purges`). Snapshots keep all of it (`SnapOrg`, `SnapKey`,
+`Directory::snapshot_json`). `SNAPSHOT_FORMAT` is 23 (an imported key's user is kept since 9; since 10 an `org.create` while the name is purging isn't folded, and an unknown op stops the fold; since 15 it keeps the platforms' `templates`, the `tenants` mapping, each org's `tenant`, its members' `attrs` and its `forgotten`, and each org's own settings and limits apart from what it inherits; since 22 it keeps `team_since_purge`; since 23, `team_purges`).
 
 ### Tenants
 
@@ -156,6 +156,58 @@ What a server holds in its memory is tied to whose it is, apart from any delete:
 directory this server holds gives the same. A commit older than the team is never added to one. When an org's `since`
 moves, the tables held of it are let go too. The directory that lets a new member in is the one these are read from, so
 no request is served what was held from before the team or org its caller joined.
+
+### One purge of a team at a time
+
+`purge_team`, making a purged team again (`CreateTeam`, `Sync`) and the nightly retry each delete what is stored under
+a team's name. Each holds two things while it does (`team_purge.rs`):
+
+- **The claim** says whose purge it is: a `team.purged` row whose detail is `{"claim": id}`, in the CAS commit that
+  finds the team gone or takes it out. Only `{"done": id}` with the same id ends it. A purge that takes over writes a
+  claim of its own, and the old id then ends nothing.
+- **The lease** says whether that purge still runs: a task lease with a heartbeat (`writer::Turn`). It is checked before
+  each table, and a delete under way is dropped once the lease is lost.
+
+The fold reads them like this:
+
+| Row | Effect |
+|---|---|
+| `team.purged` with a claim | The team's memory is purged from here, and the claim is open |
+| `team.purged` with a done | Ends the claim of that id, and is a purge like the row before it. It is only committed on an open claim, so the team is gone |
+| `team.purged` with no detail (written before claims) | A purge, with no claim |
+| `team.create` | Ends an open claim: only a server from before claims makes a team over one |
+
+While a claim is open, `plan` refuses `CreateTeam` with a 503, `code: team_purging` and a `Retry-After`. `Sync` leaves
+that team out, applies the rest and names the team in `left_out`; it takes nobody out of a team or the org for it, and
+the next import makes the team. A remake commits its done row before its `team.create`, both in one commit.
+
+A server from before claims folds a claim and a done alike as a purge. In a remake the done row comes first, so that
+server too ends with a team made after its purge.
+
+The nightly retry deletes in these states only. It reads the directory fresh, and again as its claim commits:
+
+| State of the name | The retry |
+|---|---|
+| The team is there | Nothing |
+| Gone, its memory kept (never purged, or made again since the last purge) | Nothing |
+| Gone, a purge ended it last, claim open, lease held | Nothing: that purge is running |
+| Gone, a purge ended it last, claim open, lease free or without a heartbeat | Finishes the purge |
+| Gone, a purge ended it last, no claim, something stored under the name | Counts it for the org's log line. Deletes it only with `AMPUP_MEMORY_PURGE_TEAM_LEFTOVERS=on` |
+| Gone, a purge ended it last, no claim, nothing stored | Nothing |
+
+It takes at most 20 teams a night, uses the same purge as `purge_team`, writes an audit row that says it is a retry, and
+counts failures in `memstore_team_purge_retry_failures_total`. A purge or a retry that stops partway, or whose end
+can't be recorded, is in the audit too, as unfinished.
+
+What this doesn't cover:
+
+- A request the storage or the catalog received before the lease was lost, and carries out after another purge took
+  over and the team was made again. A catalog's drop names a table, not a version of it.
+- A server from before claims, which makes a team while a claim is open. Upgrade every server in the same rollout.
+- A catalog no lease can be kept on. There `purge_team` goes ahead by its claim, one at a time on each server but not
+  between servers; the retry doesn't run, and a team isn't made while a claim is open. `CreateTeam` then answers 409
+  with `code: team_purge_unfinished`, which says to run `purge_team` again, and so does an import's `left_out`. Several servers with no lease
+  aren't fully covered.
 
 ## 2. Who may write each event
 

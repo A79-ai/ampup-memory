@@ -361,7 +361,12 @@ impl Event {
             "org.delete" => format!("delete org {org}"),
             "org.purged" => format!("purge the memory of org {org}"),
             "org.cleared" => format!("clear the memory of org {org}"),
-            "team.purged" => format!("purge the memory of team {org}/{team}"),
+            "team.purged" => match crate::team_purge::Step::of(self) {
+                Some(crate::team_purge::Step::Done(_)) => {
+                    format!("the memory of team {org}/{team} is purged")
+                }
+                _ => format!("purge the memory of team {org}/{team}"),
+            },
             "member.forget" => match self
                 .detail
                 .as_deref()
@@ -688,6 +693,10 @@ pub struct Org {
     /// Kept when the team is deleted keeping its memory (`delete_team`), until it is purged again.
     #[serde(skip)]
     pub team_since_purge: BTreeMap<String, i64>,
+    /// The purges of teams begun and not ended, by the team's name: the id of each one's claim
+    /// ([`crate::team_purge`]). While one is open the team isn't made again.
+    #[serde(skip)]
+    pub team_purges: BTreeMap<String, String>,
     /// What people see it called (`set_names`). None: its name, which is what its memory is kept under and
     /// never changes.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -730,6 +739,11 @@ impl Org {
     /// anyone's. False for a team made again and then deleted keeping its memory (`delete_team`).
     pub fn team_is_purged(&self, team: &str) -> bool {
         self.team_purged.contains_key(team) && !self.team_since_purge.contains_key(team)
+    }
+
+    /// The claim of the purge of `team` begun and not ended, if there is one.
+    pub fn purge_of(&self, team: &str) -> Option<&str> {
+        self.team_purges.get(team).map(String::as_str)
     }
 
     /// From when (µs) a team's rows in the shared ledger are its own: all of them for a team never purged (0); none
@@ -2077,6 +2091,8 @@ struct SnapOrg {
     team_purged: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     team_since_purge: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    team_purges: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_by: Option<String>,
     #[serde(default, skip_serializing_if = "crate::limits::OrgLimits::is_empty")]
@@ -2197,7 +2213,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 22;
+pub const SNAPSHOT_FORMAT: i64 = 23;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -2527,6 +2543,19 @@ impl Directory {
             match (e.op.as_str(), team, user) {
                 ("org.cleared", _, _) => org.cleared_at = e.at,
                 ("team.purged", Some(t), _) => {
+                    match crate::team_purge::Step::of(e) {
+                        // Read as a purge besides, as a server from before claims reads it: the team is gone, as
+                        // making it closes the claim, and this row is only ever committed on an open one.
+                        Some(crate::team_purge::Step::Done(id)) => {
+                            if org.purge_of(t) == Some(id.as_str()) {
+                                org.team_purges.remove(t);
+                            }
+                        }
+                        Some(crate::team_purge::Step::Claim(id)) => {
+                            org.team_purges.insert(t.into(), id);
+                        }
+                        None => {}
+                    }
                     org.team_purged.insert(t.into(), e.at);
                     // One that is there (made again just before this row landed) starts over from here.
                     match org.teams.contains_key(t) {
@@ -2551,6 +2580,8 @@ impl Directory {
                 ("team.create", Some(t), _) => {
                     org.teams.entry(t.into()).or_default();
                     org.team_made_at.insert(t.into(), e.at);
+                    // Made with a claim open, by a release before claims: the purge has nothing left to delete.
+                    org.team_purges.remove(t);
                     if org.team_purged.contains_key(t) {
                         org.team_since_purge.entry(t.into()).or_insert(e.at);
                     }
@@ -2861,6 +2892,7 @@ impl Directory {
                     team_made_at: o.team_made_at.clone(),
                     team_purged: o.team_purged.clone(),
                     team_since_purge: o.team_since_purge.clone(),
+                    team_purges: o.team_purges.clone(),
                     created_by: o.created_by.clone(),
                     limits: o.own_limits.clone(),
                     workspace: o.workspace.clone(),
@@ -2952,6 +2984,7 @@ impl Directory {
                     team_made_at: o.team_made_at,
                     team_purged: o.team_purged,
                     team_since_purge: o.team_since_purge,
+                    team_purges: o.team_purges,
                     created_by: o.created_by,
                     limits: Default::default(),
                     workspace: o.workspace,
@@ -5230,6 +5263,9 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             if org.teams.contains_key(team) {
                 refuse!("team {org_name}/{team} already exists");
             }
+            if org.purge_of(team).is_some() {
+                return Err(crate::team_purge::still_purging(org_name, team));
+            }
             vec![ev("team.create").team(team)]
         }
         Change::DeleteTeam { team, .. } => {
@@ -6197,6 +6233,11 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             for t in &wanted_teams {
                 team_ok(t)?;
                 if !org.teams.contains_key(*t) {
+                    // Neither made nor joined, for a dry run to show what the import would do: the import itself
+                    // leaves the team out as it commits ([`apply_or_leave`]), by this or not.
+                    if org.purge_of(t).is_some() {
+                        continue;
+                    }
                     out.push(ev("team.create").team(t));
                 }
             }
@@ -6213,7 +6254,11 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     }
                 }
                 for t in &want {
-                    if !org.teams.get(*t).is_some_and(|h| h.contains(u)) {
+                    let held = org.teams.get(*t);
+                    if held.is_none() && org.purge_of(t).is_some() {
+                        continue;
+                    }
+                    if !held.is_some_and(|h| h.contains(u)) {
                         out.push(ev("team.add").team(t).user(u));
                     }
                 }
@@ -6273,9 +6318,81 @@ fn purged_names_taken(dir: &Directory, rows: &[Event]) -> BTreeSet<(String, Stri
         .collect()
 }
 
-/// Why an import left a team out, as its answer says it.
-pub const LEFT_OUT: &str =
-    "its memory is still being deleted: the next import makes it and adds its members";
+/// The teams an import (`sync`) names that it doesn't make on `dir`: gone, with the purge of their memory not ended.
+/// Everything else in it applies, no one leaves a team or the org for it, and the next import makes them.
+pub fn teams_left_out(dir: &Directory, change: &Change) -> BTreeSet<String> {
+    let Change::Sync { org, members, .. } = change else {
+        return BTreeSet::new();
+    };
+    let Some(o) = dir.orgs.get(org) else {
+        return BTreeSet::new();
+    };
+    members
+        .iter()
+        .flat_map(|m| &m.teams)
+        .filter(|t| !o.teams.contains_key(*t) && o.purge_of(t).is_some())
+        .cloned()
+        .collect()
+}
+
+/// The purges of the purged names `change` makes teams of, each done but for its end: their memory is deleted, and
+/// the claims stay open for the commit that makes the teams. None for any other change. A purge an import can't do now
+/// is no error: that team is left out of it.
+async fn purge_names_taken(
+    store: &Store,
+    actor: &Actor,
+    change: &Change,
+) -> Result<Vec<crate::team_purge::TeamPurge>> {
+    use crate::team_purge::{For, TeamPurge};
+    if !matches!(change, Change::CreateTeam { .. } | Change::Sync { .. }) {
+        return Ok(vec![]);
+    }
+    // The purged names it would make teams of on `dir`, were no purge under way.
+    let taken = |dir: &Directory| -> Result<BTreeSet<(String, String)>> {
+        let mut free = dir.clone();
+        free.orgs.values_mut().for_each(|o| o.team_purges.clear());
+        Ok(purged_names_taken(dir, &plan(&free, actor, change)?))
+    };
+    let import = matches!(change, Change::Sync { .. });
+    let why = if import { For::Import } else { For::Remake };
+    let names = taken(&Directory::fresh(store).await?)?;
+    let mut held: Vec<TeamPurge> = vec![];
+    for (org, team) in names {
+        let purge = async {
+            let p = TeamPurge::begin(store, &actor.user, &org, &team, why, |dir| {
+                // Made meanwhile: refused as the change itself is, or asked again.
+                match taken(dir)?.contains(&(org.clone(), team.clone())) {
+                    true => Ok(vec![]),
+                    false => Err(crate::team_purge::still_purging(&org, &team)),
+                }
+            })
+            .await?;
+            // An index left to the next index round is read by no search until then.
+            match p.delete().await {
+                Ok(_) => Ok(p),
+                Err(e) => {
+                    p.release().await;
+                    if import {
+                        crate::team_purge::failed("for an import", &org, &team, &e);
+                        return Err(crate::team_purge::still_purging(&org, &team));
+                    }
+                    Err(e)
+                }
+            }
+        };
+        match purge.await {
+            Ok(p) => held.push(p),
+            Err(e) if import && e.is::<crate::team_purge::StillPurging>() => {}
+            Err(e) => {
+                for p in held {
+                    p.release().await;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(held)
+}
 
 /// Make `change` as `actor`: check it, write its events, and create the memory of any org or team it
 /// creates. Returns what changed (empty: nothing to do).
@@ -6283,8 +6400,7 @@ pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<
     Ok(apply_or_leave(store, actor, change).await?.0)
 }
 
-/// [`apply`], and the teams an import (`sync`) left out: those of purged names whose memory it couldn't delete.
-/// Everything else in it applies, no one leaves a team or the org for it, and the next import makes them.
+/// [`apply`], and the teams an import left out ([`teams_left_out`]), for whoever asked to be told.
 pub async fn apply_or_leave(
     store: &Store,
     actor: &Actor,
@@ -6310,29 +6426,12 @@ pub async fn apply_or_leave(
     }
     // A purged team's name taken again: whatever a lagging server wrote for the old team after its purge goes
     // first, so the new team starts with nothing of the old one's. One made again since and deleted keeping its
-    // memory has it back.
-    let import = matches!(change, Change::Sync { .. });
-    let mut emptied = BTreeSet::new();
-    if import || matches!(change, Change::CreateTeam { .. }) {
-        let dir = Directory::fresh(store).await?;
-        for e in purged_names_taken(&dir, &plan(&dir, actor, change)?) {
-            // An index left to the next index round is read by no search until then.
-            match crate::offboard::purge_team_memory(store, &e.0, &e.1).await {
-                Err(why) if !why.is::<crate::search::dropping::Unfinished>() => {
-                    if !import {
-                        return Err(why);
-                    }
-                    // Without the team's name: it can say what people work on.
-                    let name = Scope::team(&e.0, &e.1)?.namespace();
-                    let why = crate::writer::redacted(&why).replace(&name, "<team>");
-                    eprintln!("an import into org {} left a team out: {why}", e.0);
-                }
-                _ => {
-                    emptied.insert(e);
-                }
-            }
-        }
-    }
+    // memory has it back. One server purges at a time, and the team is made in the commit that ends its purge
+    // ([`crate::team_purge`]).
+    let purges = match purge_names_taken(store, actor, change).await {
+        Ok(p) => p,
+        Err(e) => return Err(crate::team_purge::explained(store, e).await),
+    };
     // Deleting an org rewrites the audit and key usage tables after the directory change: a catalog that
     // can't is refused before anything changes (once the change is known to be allowed), not halfway.
     // Run again after the directory change landed (the org gone, its purge pending), there is nothing left to stop
@@ -6348,22 +6447,60 @@ pub async fn apply_or_leave(
     // Planned against the directory as it is when the change commits: if another writer commits first,
     // the change is re-read and re-planned (and refused, if it no longer holds), never committed stale.
     let left = std::sync::Mutex::new(BTreeSet::new());
-    let mut events = store
+    let made = store
         .append_directory_with(|dir| {
-            let mut rows = plan(dir, actor, change)?;
-            if import {
-                // A purged name not emptied above is not made a team, and no one is added to it.
-                let mut waits = purged_names_taken(dir, &rows);
-                waits.retain(|t| !emptied.contains(t));
-                rows.retain(|e| {
-                    let t = (e.org.clone(), e.team.clone().unwrap_or_default());
-                    !(matches!(e.op.as_str(), "team.create" | "team.add") && waits.contains(&t))
-                });
-                *left.lock().unwrap() = waits.into_iter().map(|t| t.1).collect();
+            let import = matches!(change, Change::Sync { .. });
+            if !import && !matches!(change, Change::CreateTeam { .. }) {
+                return plan(dir, actor, change);
             }
+            let (mut rows, mut ended) = (vec![], BTreeSet::new());
+            for p in &purges {
+                match p.done(dir, &actor.user) {
+                    Ok(e) => {
+                        ended.insert(p.team());
+                        rows.push(e);
+                    }
+                    Err(e) if !import => return Err(e),
+                    // Another's to end now.
+                    Err(_) => {}
+                }
+            }
+            let mut after = dir.clone();
+            after.apply_events(&rows);
+            let mut planned = plan(&after, actor, change)?;
+            // A purged name is made a team only in the commit that ends this request's own purge of it: one purged
+            // since it was read, or whose purge was another's, waits for the next request.
+            let mut waits: BTreeSet<String> = BTreeSet::new();
+            for (org, team) in purged_names_taken(dir, &planned) {
+                if ended.contains(team.as_str()) {
+                    continue;
+                }
+                if !import {
+                    return Err(crate::team_purge::still_purging(&org, &team));
+                }
+                waits.insert(team);
+            }
+            planned.retain(|e| {
+                !(matches!(e.op.as_str(), "team.create" | "team.add")
+                    && e.team.as_ref().is_some_and(|t| waits.contains(t)))
+            });
+            waits.extend(teams_left_out(&after, change));
+            *left.lock().unwrap() = waits;
+            rows.extend(planned);
             Ok(rows)
         })
-        .await?;
+        .await;
+    for p in purges {
+        p.release().await;
+    }
+    let mut events = made?;
+    // What the change did: not the end of the purge before it.
+    events.retain(|e| {
+        !matches!(
+            crate::team_purge::Step::of(e),
+            Some(crate::team_purge::Step::Done(_))
+        )
+    });
     // Deleting an org deletes its memory: the directory change above has already cut off every key,
     // provider and member, so what follows only removes what nobody can read any more. Run again, it
     // picks up where a delete that stopped halfway left off.

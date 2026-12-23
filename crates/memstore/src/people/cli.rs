@@ -2252,7 +2252,7 @@ impl Target<'_> {
 
     /// Make (or with `dry_run`, show) a change and print what changed.
     async fn change(&self, mut change: Change, dry_run: bool) -> Result<Vec<String>> {
-        let (changes, left): (Vec<String>, Vec<String>) = match self.store {
+        let (changes, left): (Vec<String>, Vec<(String, String)>) = match self.store {
             Some(store) => {
                 // Straight to the catalog: this machine seals a client secret, with the server's key.
                 let key = crate::auth::secret::SecretKey::from_env()?;
@@ -2264,13 +2264,21 @@ impl Target<'_> {
                 }
                 let (events, left) = if dry_run {
                     let dir = Directory::load(store).await?;
-                    (directory::plan(&dir, &actor, &change)?, Default::default())
+                    let events = match directory::plan(&dir, &actor, &change) {
+                        Ok(events) => events,
+                        Err(e) => return Err(crate::team_purge::explained(store, e).await),
+                    };
+                    (events, directory::teams_left_out(&dir, &change))
                 } else {
                     directory::apply_or_leave(store, &actor, &change).await?
                 };
+                let why = match left.is_empty() {
+                    true => "",
+                    false => crate::team_purge::left_out_why(store).await,
+                };
                 (
                     events.iter().map(|e| e.describe()).collect(),
-                    left.into_iter().collect(),
+                    left.into_iter().map(|t| (t, why.into())).collect(),
                 )
             }
             None => {
@@ -2286,8 +2294,11 @@ impl Target<'_> {
                 let left = v["left_out"].as_array().into_iter().flatten();
                 (
                     strings(&v["changes"]),
-                    left.filter_map(|l| Some(l["team"].as_str()?.to_string()))
-                        .collect(),
+                    left.filter_map(|l| {
+                        let why = l["why"].as_str().unwrap_or_default();
+                        Some((l["team"].as_str()?.into(), why.into()))
+                    })
+                    .collect(),
                 )
             }
         };
@@ -2297,8 +2308,8 @@ impl Target<'_> {
         for c in &changes {
             println!("{}{c}", if dry_run { "would: " } else { "" });
         }
-        for t in &left {
-            println!("left out: team {t}: {}", directory::LEFT_OUT);
+        for (t, why) in &left {
+            println!("left out: team {t}: {why}");
         }
         Ok(changes)
     }
