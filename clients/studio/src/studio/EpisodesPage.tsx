@@ -403,27 +403,30 @@ export function EpisodesPage({
     onPick(t.ids[0]!);
   };
 
-  // Who else there is to filter by, read when their list is first opened on a tab: the newest records of each kind that
-  // says who is in it, and every meeting's (a tab's own, on it).
+  // Who else there is to filter by, read when their list is first opened on a tab, once the memory's kinds are known: the
+  // newest records of each kind, and every meeting's (a tab's own, on it). One that fails is read again on the next open.
   // ponytail: up to 1,000 of those; the server listing who the memory knows if people look for someone older.
   const [met, setMet] = useState<{ [tab: string]: EpisodeRow[] }>({});
   const [meeting, setMeeting] = useState(0);
-  const meet = () => {
-    if (met[tab]) return;
-    setMet((was) => ({ ...was, [tab]: [] }));
-    for (const t of TABS.filter((t) => (!tab || t.id === tab) && kinds.some((k) => tabOf(k.kind) === t))) {
+  const metOn = useRef(new Set<string>());
+  useEffect(() => {
+    if (!pop?.live || !kinds.length || metOn.current.has(tab)) return;
+    metOn.current.add(tab);
+    for (const t of [...TABS, OTHER].filter((t) => !tab || t.id === tab)) {
+      const kind = kinds.map((k) => k.kind).filter((k) => tabOf(k) === t);
+      if (!kind.length) continue;
       const read = async () => {
         let cursor: string | null | undefined;
         for (let page = 0; page < (tab || t.id === "meetings" ? 5 : 1) && cursor !== null; page++) {
-          const l = await browse<EpisodeList>({ op: "episodes", grouped: true, kind: t.kinds, limit: 200, ...(cursor ? { cursor } : {}) }, sel);
+          const l = await browse<EpisodeList>({ op: "episodes", grouped: true, kind, limit: 200, ...(cursor ? { cursor } : {}) }, sel);
           setMet((was) => ({ ...was, [tab]: [...(was[tab] ?? []), ...l.episodes] }));
           cursor = l.cursor ?? null;
         }
       };
       setMeeting((n) => n + 1);
-      read().catch(() => undefined).finally(() => setMeeting((n) => n - 1));
+      read().catch(() => metOn.current.delete(tab)).finally(() => setMeeting((n) => n - 1));
     }
-  };
+  }, [pop?.live, tab, kinds]);
   const metThings = useMemo(() => (met[tab] ?? []).map((r) => thingOf(r, known)), [met, tab, known]);
 
   /* ---------- What the headings, the cells and the Filter offer ---------- */
@@ -492,10 +495,7 @@ export function EpisodesPage({
       className={`tt-sort${on ? " on" : ""}`}
       aria-haspopup="dialog"
       aria-label={`${label}. ${pop.title}${on ? ", on" : ""}`}
-      onClick={(e) => {
-        if (pop.live) meet();
-        popFrom(e, pop, true);
-      }}
+      onClick={(e) => popFrom(e, pop, true)}
     >
       <span className="tt-sort-t">{label}</span>
       <svg viewBox="0 0 10 6" width="8" height="5" aria-hidden>
@@ -888,7 +888,7 @@ export function EpisodesPage({
       {pop && (
         <Pop
           at={pop.live ? { ...pop, items: pop.live === "people" ? people : deals } : pop}
-          reading={!!pop.live && meeting > 0}
+          reading={!!pop.live && (meeting > 0 || !whole)}
           onClose={() => setPop(null)}
         >
           {pop.dates && (
