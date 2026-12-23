@@ -65,6 +65,8 @@ const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 /// And, once `leaves` holds a removal, makes it right after the next commit of session rows to its org: a person
 /// removed while their rows were being committed. The next look at that org's tables then panics, once: the forget
 /// those rows need, cut short.
+/// And, once `compacts` holds a table's name and a number, compacts the table right after that many loads of it, as
+/// another server would: the table handed out names files that are gone by then.
 struct DemoteMidForget {
     inner: Arc<dyn Catalog>,
     /// The demotion's writer, straight on `inner`.
@@ -73,6 +75,7 @@ struct DemoteMidForget {
     rewrite: Arc<std::sync::Mutex<Option<(Scope, memstore::recent_readers::RecentReader)>>>,
     leaves: std::sync::Mutex<Option<Event>>,
     panics: std::sync::Mutex<Option<NamespaceIdent>>,
+    compacts: std::sync::Mutex<Option<(&'static str, usize)>>,
 }
 
 impl std::fmt::Debug for DemoteMidForget {
@@ -123,7 +126,28 @@ impl Catalog for DemoteMidForget {
         self.inner.create_table(ns, creation).await
     }
     async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
-        self.inner.load_table(table).await
+        let loaded = self.inner.load_table(table).await?;
+        let due = {
+            let mut compacts = self.compacts.lock().unwrap();
+            if let Some((name, left)) = compacts.as_mut()
+                && *name == table.name()
+            {
+                *left -= 1;
+            }
+            compacts.take_if(|(_, left)| *left == 0)
+        };
+        if let Some((name, _)) = due {
+            let ns = table.namespace().to_url_string();
+            let scope = ns
+                .strip_prefix("memory_org_")
+                .map(|org| Scope::org(org).unwrap());
+            let quiet = &memstore::offboard::quiet;
+            self.store
+                .rewrite_in(scope.as_ref(), name, true, None, quiet)
+                .await
+                .unwrap();
+        }
+        Ok(loaded)
     }
     async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
         self.inner.drop_table(table).await
@@ -653,6 +677,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         rewrite: write_late.clone(),
         leaves: Default::default(),
         panics: Default::default(),
+        compacts: Default::default(),
     });
     // The operator's admin key, and a plain file key the keys file gives alice's name.
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
@@ -4700,6 +4725,115 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert_eq!(status, 403, "{body}");
 }
 
+/// Another server's compaction deletes the files it replaced as it lands, which may be at any moment of a delete. After
+/// whichever load of the facts, the episodes or the ledger it lands, a purge of what was deleted, a forget of a person and
+/// a clear of an org finish, count what they deleted and leave it in no file, and what stays is read as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
+    if !crate::own_process(
+        "offboarding::a_delete_another_server_compacts_under_finishes_and_leaves_nothing",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_URI", dir.path().join("index")) };
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let plain = Store::new(catalog.clone());
+    let served = Arc::new(DemoteMidForget {
+        inner: catalog.clone(),
+        store: Store::new(catalog),
+        armed: Default::default(),
+        rewrite: Default::default(),
+        leaves: Default::default(),
+        panics: Default::default(),
+        compacts: Default::default(),
+    });
+    let store = Store::new(served.clone());
+    let acme = Scope::org("acme").unwrap();
+    let initech = Scope::org("initech").unwrap();
+    let left = |tag: &str| files_with(dir.path(), tag);
+    let kept = seed(&plain, &acme, "xqstays").await;
+    let arm = |name, nth| *served.compacts.lock().unwrap() = Some((name, nth));
+    // The operation made fewer loads than that: every moment of it was tried.
+    let over = || served.compacts.lock().unwrap().take().is_some();
+
+    // The episodes: in the forget below, which rewrites the same tables.
+    for name in [memstore::FACTS, memstore::offboard::LEDGER_TABLE] {
+        for nth in 1.. {
+            let tag = format!("xqpurged{name}{nth}x");
+            let source = format!("slack:{name}:{nth}");
+            let ep = Episode::new(&source, format!("{tag} owner note").as_bytes(), &["*"]);
+            let fact = Fact::new(&format!("deal:{tag}"), "owner", &tag).from_episodes(&[&ep]);
+            plain.commit(&acme, "test", &[ep], &[fact]).await.unwrap();
+            plain
+                .retract_episodes(&acme, "test", &AclTarget::Source(source))
+                .await
+                .unwrap();
+            assert!(!left(&tag).is_empty(), "{tag} should be in the warehouse");
+            arm(name, nth);
+            let purged = store
+                .purge_retracted_in(&acme.namespace())
+                .await
+                .unwrap_or_else(|e| panic!("{name} compacted after load {nth} of a purge: {e:#}"));
+            assert_eq!((purged.episodes, purged.facts), (1, 1), "{tag}: {purged:?}");
+            assert!(left(&tag).is_empty(), "{tag} left in {:?}", left(&tag));
+            if over() {
+                assert!(nth > 1, "a purge never loads {name}");
+                break;
+            }
+        }
+    }
+
+    let carol = "carol@acme.com";
+    for nth in 1.. {
+        let tag = format!("xqforgotten{nth}x");
+        let source = format!("mcp:remember_memory:{carol}:notes");
+        let ep = Episode::new(&source, format!("{tag} owner note").as_bytes(), &["*"]);
+        let fact = Fact::new(&format!("deal:{tag}"), "owner", &tag).from_episodes(&[&ep]);
+        plain.commit(&acme, "test", &[ep], &[fact]).await.unwrap();
+        arm(memstore::EPISODES, nth);
+        let forgotten = store
+            .forget_in(&acme.namespace(), carol)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("the episodes compacted after load {nth} of a forget: {e:#}")
+            });
+        assert_eq!((forgotten.episodes, forgotten.facts), (1, 1), "{tag}");
+        assert!(left(&tag).is_empty(), "{tag} left in {:?}", left(&tag));
+        if over() {
+            assert!(nth > 1, "a forget never loads the episodes");
+            break;
+        }
+    }
+
+    for nth in 1.. {
+        let tag = format!("xqcleared{nth}x");
+        seed(&plain, &initech, &tag).await;
+        arm(memstore::offboard::LEDGER_TABLE, nth);
+        memstore::offboard::purge_memory(&store, "initech")
+            .await
+            .unwrap();
+        let rows = store
+            .forget_ledger("initech")
+            .await
+            .unwrap_or_else(|e| panic!("the ledger compacted after load {nth} of a clear: {e:#}"));
+        assert_eq!(rows, 1, "ledger rows of initech removed");
+        for t in [tag, initech.namespace()] {
+            assert!(left(&t).is_empty(), "{t} left in {:?}", left(&t));
+        }
+        if over() {
+            assert!(nth > 1, "a clear never loads the ledger");
+            break;
+        }
+    }
+
+    let current = plain.current_episodes(&acme).await.unwrap();
+    assert!(current.contains_key(&kept), "acme's own memory is gone");
+}
+
 /// What a person forgets leaves their profile (`memstore::profile`, the setting `profile`), and forgetting the person
 /// deletes it. Carol tells her agent five things in acme, which folds profiles; then she forgets one of them
 /// (`forget_memory`): the profile she is handed and reads holds the other four and nothing of it, and the version
@@ -5998,6 +6132,7 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         rewrite: Default::default(),
         leaves: Default::default(),
         panics: Default::default(),
+        compacts: Default::default(),
     });
     let store = Store::new(served.clone());
     let carol = "carol@acme.com";
