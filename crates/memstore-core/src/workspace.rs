@@ -14,7 +14,7 @@
 //! - **Limits**: caps on its episodes, facts and index bytes (a commit or index update past one is refused),
 //!   and a time to live, after which it is no longer served and `memstore workspace gc` deletes it.
 //! - **Serving without sign-in**: a server that identifies no one serves workspaces side by side when started
-//!   with `--workspaces` (`AMPUP_MEMORY_SERVE_WORKSPACES=1`): a request selects one, and nothing else in the
+//!   with `--workspaces`: a request selects one, and nothing else in the
 //!   catalog is reachable that way.
 //!
 //! Arms of an experiment that share their sources are branches of one workspace: load once on main, then

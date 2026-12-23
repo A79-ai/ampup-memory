@@ -1117,13 +1117,9 @@ fn local_port(flag: Option<u16>, dir: &Path) -> u16 {
     .unwrap_or(local::PORT)
 }
 
-/// Where a local store's search index lives, as `serve --local` puts it: `index` in its directory, or
-/// `AMPUP_MEMORY_LOCAL_INDEX_URI`.
+/// Where a local store's search index lives, as `serve --local` puts it: `index` in its directory.
 fn local_index(dir: &Path) -> String {
-    std::env::var("AMPUP_MEMORY_LOCAL_INDEX_URI")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| dir.join("index").display().to_string())
+    dir.join("index").display().to_string()
 }
 
 /// `p` absolute with symlinks resolved; for a path that doesn't exist yet, its nearest existing parent resolved

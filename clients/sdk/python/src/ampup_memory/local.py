@@ -51,7 +51,6 @@ _PINNED = {
     "AMPUP_MEMORY_LLM": "off",
     "AMPUP_MEMORY_EMBED": "off",  # keyword search only: no ONNX Runtime or model download, no remote embeddings
     "HF_HUB_OFFLINE": "1",  # the same, for an engine from before AMPUP_MEMORY_EMBED=off
-    "AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS": "0",  # no one to drain for: stop at once
 }
 _START_TIMEOUT = 120.0
 _STOP_TIMEOUT = 15.0

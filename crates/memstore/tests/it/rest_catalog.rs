@@ -284,8 +284,8 @@ async fn serve_env(
         .into_iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
-    // A directory snapshot every 7 changes, beside what `env` fixes.
-    let fixed: Vec<&str> = std::iter::once("directory_snapshot_every=7")
+    // A directory snapshot every 7 changes and the audit written every second, beside what `env` fixes.
+    let fixed: Vec<&str> = std::iter::once("directory_snapshot_every=7;audit_flush_secs=1")
         .chain(
             env.iter()
                 .filter(|(k, _)| *k == "AMPUP_MEMORY_TEST")
@@ -308,7 +308,6 @@ async fn serve_env(
         .env("AMPUP_MEMORY_OIDC_ISSUER", issuer)
         .env("AMPUP_MEMORY_OIDC_AUDIENCE", CLIENT_ID)
         .env("AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS", "1")
-        .env("AMPUP_MEMORY_AUDIT_FLUSH_SECS", "1")
         .env("AMPUP_MEMORY_CONFIG_DIR", dir)
         .env_remove("AMPUP_MEMORY_DISABLED_FILE")
         .env_remove("MEMSTORE_DISABLED_FILE")
@@ -1778,13 +1777,14 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     // and Sue as super admins, B Sam alone.
     let env_with = |super_admins: &'static str| {
         [
-            ("AMPUP_MEMORY_HOME_READERS_SECS", "1"),
-            ("AMPUP_MEMORY_TEST", "hard_staleness_ms=2000"),
+            (
+                "AMPUP_MEMORY_TEST",
+                // The readers' other Studio reads are made again ahead every second.
+                "home_readers_secs=1;reads_ahead_secs=1;hard_staleness_ms=2000",
+            ),
             ("AMPUP_MEMORY_AUTH0_ISSUER", tenant.as_str()),
             ("AMPUP_MEMORY_AUTH0_CLIENT_IDS", CLIENT_ID),
             ("AMPUP_MEMORY_SUPER_ADMINS", super_admins),
-            // The readers' other Studio reads are made again ahead every second.
-            ("AMPUP_MEMORY_READS_AHEAD_SECS", "1"),
         ]
     };
     let env = env_with("sam@acme.com,sue@acme.com");
@@ -2019,7 +2019,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         &rest.uri,
         dir.path(),
         &issuer,
-        &[("AMPUP_MEMORY_PRIME_AT_ONCE", "0")],
+        &[("AMPUP_MEMORY_STUDIO_PRELOAD", "off")],
     )
     .await;
     admin(

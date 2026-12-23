@@ -11,24 +11,13 @@ use crate::extract::Extractor;
 use crate::extract::goals::lens;
 use crate::people::directory::{Directory, TeamLenses};
 
-/// How often the lenses look for undecided episodes (`AMPUP_MEMORY_LENS_SECS`, 120 s by default). A round that
+/// How often the lenses look for undecided episodes. A round that
 /// finds nothing still loads the org's episode heads and each lens's decisions, so it isn't run every few seconds.
-fn every() -> Duration {
-    std::env::var("AMPUP_MEMORY_LENS_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map_or(Duration::from_secs(120), Duration::from_secs)
-}
+const EVERY: Duration = Duration::from_secs(120);
 
-/// How many episodes each lens decides per round at most (`AMPUP_MEMORY_LENS_EPISODES`, 50 by default): a lens with
+/// How many episodes each lens decides per round at most: a lens with
 /// a backlog takes it a round at a time, holding its org's extraction turn for one lens's batch at a time.
-fn per_round() -> usize {
-    std::env::var("AMPUP_MEMORY_LENS_EPISODES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(50)
-}
+const PER_ROUND: usize = 50;
 
 /// The teams of `org` with lenses to run, in name order.
 fn teams_with_lenses(dir: &Directory, org: &str) -> Vec<(String, TeamLenses)> {
@@ -47,7 +36,7 @@ fn teams_with_lenses(dir: &Directory, org: &str) -> Vec<(String, TeamLenses)> {
 static NO_ROUTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
-    let (every, per_round) = (every(), per_round());
+    let (every, per_round) = (EVERY, PER_ROUND);
     loop {
         tokio::time::sleep(every).await;
         if !st.writer.holds() {

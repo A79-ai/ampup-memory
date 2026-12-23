@@ -2107,8 +2107,10 @@ async fn reads_made_again_after_a_delete_hold_none_of_it_and_are_their_readers_a
     unsafe {
         // Readers are written down every second; the loop that makes watched readers' reads again is off, so what
         // is answered from below was made by the round after the loss.
-        std::env::set_var("AMPUP_MEMORY_HOME_READERS_SECS", "1");
-        std::env::set_var("AMPUP_MEMORY_READS_AHEAD_SECS", "0");
+        std::env::set_var(
+            "AMPUP_MEMORY_TEST",
+            "home_readers_secs=1;reads_ahead_secs=0",
+        );
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -2304,8 +2306,10 @@ async fn a_sources_read_by_name_made_again_after_a_delete_holds_none_of_it_and_i
     unsafe {
         // Readers are written down every second; the loop that makes watched readers' reads again is off, so what
         // is answered from below was made by the round after the loss.
-        std::env::set_var("AMPUP_MEMORY_HOME_READERS_SECS", "1");
-        std::env::set_var("AMPUP_MEMORY_READS_AHEAD_SECS", "0");
+        std::env::set_var(
+            "AMPUP_MEMORY_TEST",
+            "home_readers_secs=1;reads_ahead_secs=0",
+        );
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();

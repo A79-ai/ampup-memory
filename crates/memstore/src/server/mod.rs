@@ -155,7 +155,7 @@ struct State {
     serving: std::sync::Mutex<HashMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     /// When each scope was last selected by a request (or loaded by the start's warm-up), so [`keep_warm`] keeps
     /// loaded only the scopes someone reads: a new server's first caller finds them as warm as the last one found
-    /// the old server's, and a scope nobody has read for [`keep_warm_idle`] is left to its next reader.
+    /// the old server's, and a scope nobody has read for [`KEEP_WARM_IDLE`] is left to its next reader.
     read_at: std::sync::Mutex<HashMap<Scope, Instant>>,
     /// When `/installations` last gave a held list, so [`keep_warm`] keeps the cached installations from passing the
     /// hard staleness limit while such lists come now and then (a plan page opened every few minutes), and stops when
@@ -218,7 +218,7 @@ struct State {
     /// they are committing lands before the lease goes.
     writing: std::sync::Mutex<Vec<std::sync::Weak<Store>>>,
     /// Stopping (SIGTERM): `/ready` answers 503 so the server is taken out of rotation, while it goes on
-    /// answering for a few seconds (`AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS`).
+    /// answering for a few seconds ([`shutdown_drain`]).
     stopping: std::sync::atomic::AtomicBool,
     /// Past the drain (true): each open connection answers the request it is on and closes, an idle one at
     /// once. Every open connection holds a receiver, so the last one closing is seen here.
@@ -488,17 +488,16 @@ pub struct Options {
     pub secret_key: Option<auth::secret::SecretKey>,
     /// The environment `env:AMPUP_MEMORY_IDP_SECRET_…` client secrets are read from (the process's otherwise).
     pub secret_env: Option<HashMap<String, String>>,
-    /// How often buffered audit events are written (`AMPUP_MEMORY_AUDIT_FLUSH_SECS` otherwise).
+    /// How often buffered audit events are written ([`audit::flush_interval`] otherwise).
     pub audit_flush: Option<Duration>,
     /// Stop serving when notified (as on SIGTERM or Ctrl-C otherwise), writing buffered audit events first.
     pub shutdown: Option<Arc<tokio::sync::Notify>>,
     /// The port `/metrics` is served on to anyone who reaches it (`AMPUP_MEMORY_METRICS_PORT` otherwise;
     /// neither: `/metrics` is on the public port, to the operator's admin key only).
     pub metrics_port: Option<u16>,
-    /// The per-key and per-person rate limit (`AMPUP_MEMORY_RATE_LIMIT` otherwise), e.g. `60/min:120`.
+    /// The per-key and per-person rate limit (`AMPUP_MEMORY_RATE_LIMIT` otherwise), e.g. `60/min:120`; ingest keys
+    /// get ten times it.
     pub rate_limit: Option<String>,
-    /// Ingest keys' rate limit (`AMPUP_MEMORY_INGEST_RATE_LIMIT` otherwise).
-    pub ingest_rate_limit: Option<String>,
     /// Where the search index lives (`AMPUP_MEMORY_INDEX_URI` otherwise).
     pub index_base: Option<String>,
     /// The address to listen on (`AMPUP_MEMORY_SERVE_BIND` otherwise, else 127.0.0.1).
@@ -520,7 +519,7 @@ pub struct Options {
     /// browser sees everything a developer loaded. Refused at start with caller identity or another bind.
     pub any_scope: bool,
     /// A server that identifies no one also serves workspaces ([`crate::workspace`]) side by side
-    /// (`AMPUP_MEMORY_SERVE_WORKSPACES=1` otherwise): a request selects one as it would an org (`x-memstore-org`,
+    /// (`--workspaces`): a request selects one as it would an org (`x-memstore-org`,
     /// `?org=`), and gets that workspace's memory read as the server's groups. Orgs that aren't workspaces
     /// stay out of reach. With caller identity, workspaces are selected through the directory like any org.
     pub workspaces: bool,
@@ -537,19 +536,10 @@ pub struct Options {
 static RUNTIME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RUNTIME_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Apply the optional ceiling only to the serving binary. With no override, leave
-/// Tokio's default in place. A smaller pool queues excess work, including file I/O.
-pub fn configure_runtime(builder: &mut tokio::runtime::Builder) -> Result<()> {
+/// Counts the serving runtime's threads.
+pub fn configure_runtime(builder: &mut tokio::runtime::Builder) {
     use std::sync::atomic::Ordering::Relaxed;
 
-    if let Ok(value) = std::env::var("AMPUP_MEMORY_MAX_BLOCKING_THREADS") {
-        let limit = value
-            .trim()
-            .parse::<std::num::NonZeroUsize>()
-            .context("AMPUP_MEMORY_MAX_BLOCKING_THREADS must be a positive integer")?;
-        builder.max_blocking_threads(limit.get());
-        eprintln!("serving runtime: blocking thread limit {limit}");
-    }
     builder
         .on_thread_start(|| {
             let live = RUNTIME_THREADS.fetch_add(1, Relaxed) + 1;
@@ -558,7 +548,6 @@ pub fn configure_runtime(builder: &mut tokio::runtime::Builder) -> Result<()> {
         .on_thread_stop(|| {
             RUNTIME_THREADS.fetch_sub(1, Relaxed);
         });
-    Ok(())
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -677,8 +666,8 @@ pub async fn serve_with(
         !snowflake_callers || std::env::var("AMPUP_MEMORY_FN_PORT").is_err() || fn_secret.is_some(),
         "AMPUP_MEMORY_FN_PORT needs AMPUP_MEMORY_FN_SECRET (16+ chars)"
     );
-    let limiter = ratelimit::Limiter::configured(options.rate_limit, options.ingest_rate_limit)?;
-    crate::telemetry::DeploymentId::from_env().context("AMPUP_MEMORY_DEPLOYMENT_ID")?;
+    let limiter = ratelimit::Limiter::configured(options.rate_limit)?;
+    crate::telemetry::DeploymentId::from_env()?;
     if let Some(cap) = crate::workspace::deployment_cap()? {
         eprintln!("memstore: capped at {cap} episodes (AMPUP_MEMORY_MAX_EPISODES)");
     }
@@ -745,16 +734,9 @@ pub async fn serve_with(
     if let Some(sink) = crate::audit_sink::from_env()? {
         recorder.set_sink(sink);
     }
-    let metrics_port = match options.metrics_port {
-        Some(p) => Some(p),
-        None => match std::env::var("AMPUP_MEMORY_METRICS_PORT") {
-            Ok(p) => Some(
-                p.parse()
-                    .context("AMPUP_MEMORY_METRICS_PORT is a port number")?,
-            ),
-            Err(_) => None,
-        },
-    };
+    let metrics_port = options
+        .metrics_port
+        .or_else(|| crate::settings::METRICS_PORT.given());
     let store = Arc::new(store);
     let state = Arc::new(State {
         public_url,
@@ -769,8 +751,7 @@ pub async fn serve_with(
             .map(|d| held::Queue::new(d.join("held"))),
         any_scope: options.any_scope
             || std::env::var("AMPUP_MEMORY_SERVE_ANY_SCOPE").is_ok_and(|v| v == "1"),
-        workspaces: options.workspaces
-            || std::env::var("AMPUP_MEMORY_SERVE_WORKSPACES").is_ok_and(|v| v == "1"),
+        workspaces: options.workspaces,
         store: RwLock::new(store),
         scope,
         groups,
@@ -858,17 +839,9 @@ pub async fn serve_with(
     // How many sessions' ends were under way, and refused for now, each minute.
     tokio::spawn(crate::sessions::log_ends());
     // What this process counts (usage, alert readings), written for whichever process sends telemetry.
-    let usage_persist = match std::env::var("AMPUP_MEMORY_USAGE_PERSIST_SECS") {
-        Ok(v) => Duration::from_secs(
-            v.parse::<u64>()
-                .context("AMPUP_MEMORY_USAGE_PERSIST_SECS")?
-                .max(5),
-        ),
-        Err(_) => Duration::from_secs(60),
-    };
     let st = state.clone();
     tokio::spawn(crate::rounds::restarted("reports", move || {
-        reports::run(st.clone(), usage_persist)
+        reports::run(st.clone(), Duration::from_secs(60))
     }));
     // Another cell's orgs can't be opened by the sender: such a cell measures what they hold itself, for its reports.
     if !cell::is_default() {
@@ -919,14 +892,7 @@ pub async fn serve_with(
             Err(_) => Duration::from_secs(60),
         };
         let inventory_every = inventory_every()?;
-        let alerts_every = match std::env::var("AMPUP_MEMORY_ALERTS_EVAL_SECS") {
-            Ok(v) => Duration::from_secs(
-                v.parse::<u64>()
-                    .context("AMPUP_MEMORY_ALERTS_EVAL_SECS")?
-                    .max(crate::alerts::MIN_EVAL_SECS),
-            ),
-            Err(_) => Duration::from_secs(crate::alerts::EVAL_SECS),
-        };
+        let alerts_every = Duration::from_secs(crate::alerts::EVAL_SECS);
         eprintln!(
             "telemetry: state every {}s, inventory every {}s and alerts evaluated every {}s, to the control plane; a copy of each payload in {}",
             every.as_secs(),
@@ -957,21 +923,17 @@ pub async fn serve_with(
         }));
     }
     // The training log, if there is one, is swept of what the memory forgot by paths that don't know of it
-    // (`crate::train_data`), every `AMPUP_MEMORY_TRAIN_LOG_SWEEP_SECS` (default 3600).
+    // (`crate::train_data`), every hour.
     if crate::extract::train_log::enabled() {
         // Only the orgs whose settings say `train_log` are logged: the directory is read before the first request
-        // (an unreadable one logs nobody) and again every `AMPUP_MEMORY_TRAIN_LOG_FOLLOW_SECS` (default 30), so a
+        // (an unreadable one logs nobody) and again every 30 s, so a
         // setting reaches every server soon.
         let store = state.store.read().unwrap().clone();
         follow_train_log(&store).await;
         let st = state.clone();
-        let follow = std::env::var("AMPUP_MEMORY_TRAIN_LOG_FOLLOW_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map_or(Duration::from_secs(30), Duration::from_secs);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(follow).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
                 let _round = crate::running::running("train_log_follow round");
                 let store = st.store.read().unwrap().clone();
                 let follow = follow_train_log(&store);
@@ -979,13 +941,9 @@ pub async fn serve_with(
             }
         });
         let st = state.clone();
-        let every = std::env::var("AMPUP_MEMORY_TRAIN_LOG_SWEEP_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map_or(Duration::from_secs(3600), Duration::from_secs);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(every).await;
+                tokio::time::sleep(Duration::from_secs(3600)).await;
                 if !st.writer.holds() {
                     continue;
                 }
@@ -1222,7 +1180,7 @@ pub async fn serve_with(
         }
     }
     // Alerts on applications' traces (`crate::trace_alerts`): every scope's rules, checked every
-    // `AMPUP_MEMORY_TRACE_ALERTS_SECS` (300; 0 for never) by the writer lease's holder alone.
+    // 5 minutes by the writer lease's holder alone.
     if let Some(every) = crate::trace_alerts::every() {
         let st = state.clone();
         state.background("trace_alerts", async move {
@@ -1306,7 +1264,7 @@ pub async fn serve_with(
         );
         let agg = summariser(&ex);
         let pass = aggregate_every()?;
-        let parallel = background_parallel()?;
+        let parallel = EXTRACT_SCOPES;
         // Scopes whose last extraction round found nothing left to read: only in these is what people said shared, so
         // a share never rests on half of what's being read.
         let settled: Arc<std::sync::Mutex<std::collections::BTreeSet<Scope>>> = Default::default();
@@ -2414,14 +2372,14 @@ pub async fn serve_with(
             }
             let warming = crate::loads::by("warm_up", warm_up(&st));
             tokio::pin!(warming);
-            let bound = ready_timeout();
+            let bound = READY_TIMEOUT;
             let plan = tokio::select! {
                 _ = closing.changed() => return,
                 plan = async {
                     match tokio::time::timeout(bound, &mut warming).await {
                         Ok(plan) => plan,
                         Err(_) => {
-                            eprintln!("warm-up: still not ready after {}s (AMPUP_MEMORY_READY_TIMEOUT_SECS), waiting for serving data", bound.as_secs());
+                            eprintln!("warm-up: still not ready after {}s, waiting for serving data", bound.as_secs());
                             warming.await
                         }
                     }
@@ -2459,20 +2417,16 @@ pub async fn serve_with(
                 crate::rounds::restarted("keep_warm", move || keep_warm(of.clone())),
             ));
             if st.role != Role::Worker {
-                if std::env::var("AMPUP_MEMORY_STUDIO_PRELOAD").is_ok_and(|v| v == "off") {
-                    eprintln!("Studio warm-up: disabled by AMPUP_MEMORY_STUDIO_PRELOAD");
-                } else {
+                if crate::settings::STUDIO_PRELOAD.get() {
                     st.background("studio_warm", warm_studio(st.clone(), plan));
+                } else {
+                    eprintln!("Studio warm-up: disabled by AMPUP_MEMORY_STUDIO_PRELOAD");
                 }
             }
         });
     }
-    // What holds memory, every AMPUP_MEMORY_MEMORY_LOG_SECS (default 30, 0 for never): the process (resident,
+    // What holds memory, every 30 s: the process (resident,
     // and what the allocator holds against what is live), the store's caches and the search side's.
-    let memory_every = std::env::var("AMPUP_MEMORY_MEMORY_LOG_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30u64);
     let gib = |n: usize| format!("{:.2} GiB", n as f64 / (1u64 << 30) as f64);
     let (index_cache, index_metadata) = search::session_budget();
     eprintln!(
@@ -2486,21 +2440,14 @@ pub async fn serve_with(
         gib(index_metadata),
         gib(search::flat_budget()),
     );
-    // A jump in the memory allocated of `AMPUP_MEMORY_JUMP_MB` (default 1024) or more, with what ran then
-    // (`crate::running`); 0 turns it off.
-    let jump_mb = std::env::var("AMPUP_MEMORY_JUMP_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(1024);
-    if jump_mb > 0
-        && let Some(allocated) = crate::metrics::ALLOCATED.get().copied()
-    {
+    // A jump in the memory allocated of a GiB or more, with what ran then (`crate::running`).
+    if let Some(allocated) = crate::metrics::ALLOCATED.get().copied() {
         tokio::spawn(crate::rounds::restarted("memory_jumps", move || {
-            crate::running::watch_jumps(allocated, jump_mb << 20)
+            crate::running::watch_jumps(allocated, 1 << 30)
         }));
     }
-    // Past `AMPUP_MEMORY_SHED_HIGH_PERCENT` (default 85) of the memory limit, optional work is shed until memory in use
-    // is back under `AMPUP_MEMORY_SHED_LOW_PERCENT` (default 75) (`crate::running::shed`).
+    // Past 85% of the memory limit, optional work is shed until memory in use is back under 75%
+    // (`crate::running::shed`).
     if let Some((high, low)) = crate::running::pressure_marks() {
         eprintln!(
             "memory pressure marks: optional work is shed past {} MB until under {} MB",
@@ -2511,16 +2458,9 @@ pub async fn serve_with(
             crate::running::watch_pressure(crate::metrics::memory_for_pressure)
         }));
     }
-    // A stall of the async runtime of `AMPUP_MEMORY_STALL_MS` (default 1000) or more, with why and what ran then
-    // (`crate::running`); 0 turns it off.
-    let stall_ms = std::env::var("AMPUP_MEMORY_STALL_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(1000);
-    if stall_ms > 0 {
-        crate::running::watch_stalls(std::time::Duration::from_millis(stall_ms));
-    }
-    if memory_every > 0 {
+    // A stall of the async runtime of a second or more, with why and what ran then (`crate::running`).
+    crate::running::watch_stalls(Duration::from_secs(1));
+    {
         let st = state.clone();
         tokio::spawn(async move {
             loop {
@@ -2561,7 +2501,7 @@ pub async fn serve_with(
                 if let Ok(line) = line {
                     eprintln!("{line}");
                 }
-                tokio::time::sleep(Duration::from_secs(memory_every)).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
     }
@@ -2742,7 +2682,7 @@ pub async fn serve_with(
         let _ = tokio::time::timeout(Duration::from_secs(5), state.writer.release()).await;
     };
     eprintln!(
-        "shutting down: still answering for {}s (AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS) while out of rotation",
+        "shutting down: still answering for {}s while out of rotation",
         drain.as_secs()
     );
     tokio::select! {
@@ -2750,15 +2690,15 @@ pub async fn serve_with(
         _ = async { tokio::join!(handover, tokio::time::sleep(drain)) } => {}
     }
     // No new connections from here. The requests being answered are answered, up to
-    // AMPUP_MEMORY_SHUTDOWN_WAIT_SECS: a search 30 s into a loaded cell ends with its answer, not with a cut
+    // [`SHUTDOWN_WAIT`]: a search 30 s into a loaded cell ends with its answer, not with a cut
     // connection that the proxy in front (another cell, the ingress) turns into a 502 for its caller.
     drop(serving);
     state.closing.send_replace(true);
     let open = state.closing.receiver_count();
     if open > 0 {
-        let wait = shutdown_wait();
+        let wait = SHUTDOWN_WAIT;
         eprintln!(
-            "shutting down: {open} connections finishing their requests (at most {}s, AMPUP_MEMORY_SHUTDOWN_WAIT_SECS)",
+            "shutting down: {open} connections finishing their requests (at most {}s)",
             wait.as_secs()
         );
         let started = Instant::now();
@@ -2840,29 +2780,15 @@ async fn flush_buffers(state: &State) {
     }
 }
 
-/// How long a stopping server, past its drain, waits for the requests it is answering:
-/// `AMPUP_MEMORY_SHUTDOWN_WAIT_SECS`, default 60 (a search on a loaded cell, an advice call). The wait ends when
-/// the last one is answered, so a server with none stops at once.
-fn shutdown_wait() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_SHUTDOWN_WAIT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(60),
-    )
-}
+/// How long a stopping server, past its drain, waits for the requests it is answering (a search on a loaded cell, an
+/// advice call). The wait ends when the last one is answered, so a server with none stops at once.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
 
-/// How long a stopping server goes on answering while out of rotation (`/ready` 503):
-/// `AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS`, default 5 (endpoint removal reaches kube-proxy and ingresses in a
-/// few seconds), 0 on a loopback port (`serve --local`: no load balancer, and a restart waits for the port). A pod
-/// spec's `preStop` sleep gives the same, before SIGTERM.
+/// How long a stopping server goes on answering while out of rotation (`/ready` 503): 5 s (endpoint removal reaches
+/// kube-proxy and ingresses in a few seconds), 0 on a loopback port (`serve --local`: no load balancer, and a restart
+/// waits for the port). A pod spec's `preStop` sleep gives the same, before SIGTERM.
 fn shutdown_drain(loopback: bool) -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(if loopback { 0 } else { 5 }),
-    )
+    Duration::from_secs(if loopback { 0 } else { 5 })
 }
 
 /// The version MCP's `initialize` reports: the release, as `--version` says it, without its `v` (semver).
@@ -2895,18 +2821,8 @@ async fn ctrl_c() {
     }
 }
 
-/// How long a request (or an MCP tool call) takes before it is logged as slow: `AMPUP_MEMORY_SLOW_REQUEST_MS`.
-fn slow_after() -> Duration {
-    static SLOW: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
-        Duration::from_millis(
-            std::env::var("AMPUP_MEMORY_SLOW_REQUEST_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1000),
-        )
-    });
-    *SLOW
-}
+/// How long a request (or an MCP tool call) takes before it is logged as slow.
+const SLOW_AFTER: Duration = Duration::from_secs(1);
 
 async fn listen(
     state: Arc<State>,
@@ -2935,15 +2851,11 @@ async fn listen(
     // A standalone local client starts its own engine and has no load balancer to retry
     // against. It may wait for startup, but must never dispatch a request to a cold engine.
     let standalone = state.standalone && listener.local_addr()?.ip().is_loopback();
-    let slow = slow_after();
+    let slow = SLOW_AFTER;
     // How much this port takes on at once (`ratelimit::Caps`): connections, and requests being answered.
     let caps = state.limiter.caps();
-    let open = caps
-        .connections
-        .map(|n| Arc::new(tokio::sync::Semaphore::new(n)));
-    let answering = caps
-        .in_flight
-        .map(|n| Arc::new(tokio::sync::Semaphore::new(n)));
+    let open = Arc::new(tokio::sync::Semaphore::new(caps.connections));
+    let answering = Arc::new(tokio::sync::Semaphore::new(caps.in_flight));
     loop {
         // A client that gave up before we accepted, or no file descriptors left for a moment: keep
         // serving everyone else.
@@ -2955,15 +2867,9 @@ async fn listen(
                 continue;
             }
         };
-        let held = match &open {
-            None => None,
-            Some(open) => match open.clone().try_acquire_owned() {
-                Ok(p) => Some(p),
-                Err(_) => {
-                    tokio::spawn(too_many_connections(conn));
-                    continue;
-                }
-            },
+        let Ok(held) = open.clone().try_acquire_owned() else {
+            tokio::spawn(too_many_connections(conn));
+            continue;
         };
         let state = state.clone();
         let answering = answering.clone();
@@ -2983,7 +2889,7 @@ async fn listen(
                         }
                         let mut ready = state.ready.subscribe();
                         if !matches!(
-                            tokio::time::timeout(ready_timeout(), ready.wait_for(|r| *r)).await,
+                            tokio::time::timeout(READY_TIMEOUT, ready.wait_for(|r| *r)).await,
                             Ok(Ok(_))
                         ) {
                             return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
@@ -2995,8 +2901,8 @@ async fn listen(
                     }
                     // Past the cap a request is answered at once, unread; the probes always are, so a busy
                     // server isn't restarted as a dead one.
-                    let _answering = match answering.map(|a| a.try_acquire_owned()) {
-                        Some(Err(_)) if !probe => return Ok(busy(StatusCode::SERVICE_UNAVAILABLE)),
+                    let _answering = match answering.try_acquire_owned() {
+                        Err(_) if !probe => return Ok(busy(StatusCode::SERVICE_UNAVAILABLE)),
                         a => a,
                     };
                     // Counted and timed by route template and status: never the caller's own path. The hooks'
@@ -3202,50 +3108,13 @@ async fn listen(
     }
 }
 
-/// A connection past `AMPUP_MEMORY_MAX_CONNECTIONS`: answered 503 and closed, without reading it.
+/// A connection past [`ratelimit::Caps::connections`]: answered 503 and closed, without reading it.
 async fn too_many_connections(mut conn: tokio::net::TcpStream) {
     use tokio::io::AsyncWriteExt;
     let answer = b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-type: application/json\r\n\
         content-length: 40\r\nconnection: close\r\n\r\n{\"error\": \"too many connections, retry\"}";
     let _ = tokio::time::timeout(Duration::from_secs(1), conn.write_all(answer)).await;
     let _ = conn.shutdown().await;
-}
-
-/// A turn to store one export to `/v1/traces` in `scope` (the turns it holds, none when there is no cap), where
-/// `AMPUP_MEMORY_TRACE_INGESTS` caps them: while fewer than it are being stored, and fewer than half of it (at least
-/// one) in `scope`'s org; none past either. Unset, there is no cap. An export's commits share the store with the
-/// requests of the people this server answers: with a cap, traces arriving in a burst wait their turn at their
-/// sender (a 503 and `retry-after`, which OTLP senders send again), and one org's burst never takes every turn
-/// from the others'.
-fn trace_ingest_turn(scope: &Scope) -> Option<Vec<tokio::sync::OwnedSemaphorePermit>> {
-    static TOTAL: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_TRACE_INGESTS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-    });
-    static TURNS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(TOTAL.unwrap_or(1))));
-    static ORGS: std::sync::LazyLock<
-        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
-    > = std::sync::LazyLock::new(Default::default);
-    let Some(total) = *TOTAL else {
-        return Some(vec![]);
-    };
-    let org = scope.org_name().unwrap_or_default().to_string();
-    let per_org = (total / 2).max(1);
-    // Taken under the lock: an org's count is never forgotten between finding it and taking from it.
-    let own = {
-        let mut orgs = ORGS.lock().unwrap();
-        // An org's that no export holds a turn of is forgotten: what an org has is never more than it uses.
-        orgs.retain(|_, s| s.available_permits() < per_org);
-        orgs.entry(org)
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(per_org)))
-            .clone()
-            .try_acquire_owned()
-            .ok()?
-    };
-    Some(vec![own, TURNS.clone().try_acquire_owned().ok()?])
 }
 
 /// The answer past a cap on requests at once (`ratelimit::Caps`): 503 for this server's, 429 for a caller's.
@@ -3305,7 +3174,7 @@ impl std::error::Error for NeedsSessionUser {}
 /// A refusal for the audit: the org it is recorded under, the caller, the status and why ([`handle`]'s).
 type Refuse<'a> = dyn Fn(Option<(String, i64)>, &str, u16, audit::Reason) + Sync + 'a;
 
-/// One more request under way for `a` (`AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER`), counted by the same id as its rate
+/// One more request under way for `a` ([`ratelimit::Caps::per_caller`]), counted by the same id as its rate
 /// limit; when it already has the most a caller may, the 429 that answers it, recorded as a rate limit is.
 /// A request of memstore's hook client's (`hook.0`) counts against its caller's hooks' share; one that takes its hook
 /// turn now (`hook.1`, [`ratelimit::Limiter::hook`]) is answered busy at once when it finds none.
@@ -5706,31 +5575,12 @@ fn reserved_document(document: &str) -> bool {
         .any(|p| d.starts_with(p) || d == p.trim_end_matches('/'))
 }
 
-/// How many scopes the background extraction works on at once (`AMPUP_MEMORY_EXTRACT_SCOPES`, default 4). Each
-/// makes its own model calls in parallel, so this multiplies what is in flight at the model's API.
-fn background_parallel() -> Result<usize> {
-    match std::env::var("AMPUP_MEMORY_EXTRACT_SCOPES") {
-        Err(_) => Ok(4),
-        Ok(v) => v
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| {
-                anyhow::anyhow!("AMPUP_MEMORY_EXTRACT_SCOPES is a whole number above 0, not {v:?}")
-            }),
-    }
-}
+/// How many scopes the background extraction works on at once. Each makes its own model calls in parallel, so this
+/// multiplies what is in flight at the model's API.
+const EXTRACT_SCOPES: usize = 4;
 
 /// Log a slow start after this long. Expiry never opens the traffic gate.
-fn ready_timeout() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_READY_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(300),
-    )
-}
+const READY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How often the server that extracts looks in the ledger for what was just added in Studio on another server
 /// ([`crate::extract::ADDED_WAKE`]).
@@ -5753,11 +5603,11 @@ enum Role {
 }
 
 fn role() -> Result<Role, String> {
-    match std::env::var("AMPUP_MEMORY_ROLE").as_deref() {
-        Err(_) | Ok("all") => Ok(Role::All),
-        Ok("serve") => Ok(Role::Serve),
-        Ok("worker") => Ok(Role::Worker),
-        Ok(other) => Err(format!(
+    match crate::settings::ROLE.given().as_deref() {
+        None | Some("all") => Ok(Role::All),
+        Some("serve") => Ok(Role::Serve),
+        Some("worker") => Ok(Role::Worker),
+        Some(other) => Err(format!(
             "AMPUP_MEMORY_ROLE is {other:?}: it is all (the default), serve or worker"
         )),
     }
@@ -5888,12 +5738,11 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
     scopes.retain(|s| {
         *s != st.scope && cell::mine(s) && !s.org_name().is_some_and(|o| skipped(&skip, o))
     });
-    use futures::{StreamExt, TryStreamExt};
     // Warm a dedicated cell's org and scopes written lately. An idle org's indexes would
     // hold memory no one reads (its first read loads them). Which those are, from the ledger every server reads
     // anyway, not a catalog call per org and team in the directory (a deploy restarting every server made those
     // all at once).
-    let since = crate::now_micros() - warm_days() * 86_400_000_000;
+    let since = crate::now_micros() - WARM_DAYS * 86_400_000_000;
     let (written, _) = store
         .committed_by("", since)
         .await
@@ -5906,14 +5755,13 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
         }
         recent
     });
-    // The cell's own org and teams first. Preserve that order for Studio, even when several warm together.
+    // The cell's own org and teams first. Preserve that order for Studio.
     scopes.sort_by_key(|s| !s.org_name().is_some_and(own_org));
-    let warmed = futures::stream::iter(scopes)
-        .map(|scope| warm_selected(st, &store, scope))
-        .buffered(warm_concurrency())
-        .try_collect::<Vec<_>>()
-        .await?;
-    studio.warmed.extend(warmed);
+    // One at a time: each loads every one of its tables, and the servers on a catalog share its read quota, so a
+    // rolling deploy's new servers each warming several scopes at once spent it beside the old servers' reads.
+    for scope in scopes {
+        studio.warmed.push(warm_selected(st, &store, scope).await?);
+    }
     Ok(studio)
 }
 
@@ -5951,7 +5799,7 @@ async fn warm_selected(st: &State, store: &Store, scope: Scope) -> Result<Scope>
     }
     // A request's read since keeps its own, later time.
     let kept_until = Instant::now()
-        .checked_sub(keep_warm_idle().saturating_sub(warm_grace()))
+        .checked_sub(KEEP_WARM_IDLE.saturating_sub(WARM_GRACE))
         .unwrap_or_else(Instant::now);
     st.read_at
         .lock()
@@ -5967,11 +5815,7 @@ async fn warm_studio(st: Arc<State>, plan: StudioWarmup) {
     // Give the first burst of agent calls the cell's I/O and CPU. Studio
     // requests still load on demand. Hold no turn or store during this delay.
     if !st.standalone && !memstore_core::cell::is_default() {
-        let delay = std::env::var("AMPUP_MEMORY_STUDIO_PRELOAD_DELAY_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(90);
-        tokio::time::sleep(Duration::from_secs(delay)).await;
+        tokio::time::sleep(Duration::from_secs(90)).await;
         if *st.closing.borrow() {
             return;
         }
@@ -6089,22 +5933,12 @@ fn own_org(org: &str) -> bool {
             .is_some_and(|c| c == memstore_core::cell::me())
 }
 
-/// How many scopes the start warms at once (`AMPUP_MEMORY_WARM_CONCURRENCY`, default 1): each loads every one
-/// of its tables, and the servers on a catalog share its read quota, so a rolling deploy's new servers each
-/// warming several scopes at once spent it beside the old servers' reads.
-fn warm_concurrency() -> usize {
-    std::env::var("AMPUP_MEMORY_WARM_CONCURRENCY")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1usize)
-        .max(1)
-}
-
 /// Orgs the start never warms (`AMPUP_MEMORY_WARM_SKIP`): comma-separated names, a trailing `*` matching any
 /// name that starts with what precedes it (`e2e_*`). For orgs written often but rarely read, such as test or
 /// benchmark orgs: their first read loads them instead.
 fn warm_skip() -> Vec<String> {
-    std::env::var("AMPUP_MEMORY_WARM_SKIP")
+    crate::settings::WARM_SKIP
+        .given()
         .unwrap_or_default()
         .split(',')
         .map(|p| p.trim().to_string())
@@ -6119,45 +5953,29 @@ fn skipped(skip: &[String], org: &str) -> bool {
     })
 }
 
-/// How often a server touches the scopes it serves so that a read never finds them cold (`AMPUP_MEMORY_KEEP_WARM_SECS`,
-/// default 20, 0 never). A scope's table plan and visibility state are kept for `AMPUP_MEMORY_MAX_STALENESS_MS` and
+/// How often a server touches the scopes it serves so that a read never finds them cold (never with
+/// `AMPUP_MEMORY_STUDIO_PRELOAD=off`). A scope's table plan and visibility state are kept for `AMPUP_MEMORY_MAX_STALENESS_MS` and
 /// refreshed behind a read, but past the hard limit ([`Store::hard_staleness`], 60 s by default) a read waits for them: on a busy org that
 /// is a catalog walk and the unindexed files read from object storage, 30 s on one production deployment. A scope read now and then
 /// went past 60 s between reads, so its next reader paid for it; touched every 20 s it never does. The scopes
-/// touched are the served one, and those a request selected within [`keep_warm_idle`] (or the start's warm-up loaded,
-/// within [`warm_grace`]: a new server, ready when it has warmed, is as warm for its first caller as the old one was
+/// touched are the served one, and those a request selected within [`KEEP_WARM_IDLE`] (or the start's warm-up loaded,
+/// within [`WARM_GRACE`]: a new server, ready when it has warmed, is as warm for its first caller as the old one was
 /// for its last), a few at a time. A touch reloads from the catalog only the tables at least half way to the hard
 /// limit ([`Store::refreshing_after`]), not every table past `AMPUP_MEMORY_MAX_STALENESS_MS`: touching every scope
 /// ever selected, every table each time, spent a catalog's read quota on orgs nobody read (staging, Nov 2026: 2,800
 /// table loads a minute against a 3,000 limit, its test orgs among them).
-/// Whether keep-warm leaves a scope's search unwarmed while the index cache is full (`AMPUP_MEMORY_KEEP_WARM_FULL_CACHE`:
-/// `skip`, the default, or `run`).
-fn keep_warm_skips_full_cache() -> bool {
-    std::env::var("AMPUP_MEMORY_KEEP_WARM_FULL_CACHE").map_or(true, |v| v.trim() != "run")
-}
-
 fn keep_warm_every() -> Option<Duration> {
-    let secs = crate::settings::KEEP_WARM_SECS.get();
-    (secs > 0).then(|| Duration::from_secs(secs))
+    crate::settings::STUDIO_PRELOAD
+        .get()
+        .then_some(Duration::from_secs(20))
 }
 
-/// How long a scope the start's warm-up loaded is kept warm when no request reads it (`AMPUP_MEMORY_WARM_GRACE_SECS`,
-/// default 300): a deploy restarts every server at once, and each warmed every org written lately, most of which no
+/// How long a scope the start's warm-up loaded is kept warm when no request reads it: a deploy restarts every server at once, and each warmed every org written lately, most of which no
 /// one reads before the next deploy.
-fn warm_grace() -> Duration {
-    std::env::var("AMPUP_MEMORY_WARM_GRACE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map_or(Duration::from_secs(300), Duration::from_secs)
-}
+const WARM_GRACE: Duration = Duration::from_secs(300);
 
-/// How long after its last read a scope is still kept warm (`AMPUP_MEMORY_KEEP_WARM_IDLE_SECS`, default 1800).
-fn keep_warm_idle() -> Duration {
-    std::env::var("AMPUP_MEMORY_KEEP_WARM_IDLE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map_or(Duration::from_secs(1800), Duration::from_secs)
-}
+/// How long after its last read a scope is still kept warm.
+const KEEP_WARM_IDLE: Duration = Duration::from_secs(1800);
 
 /// Whether `scope` is an org's (or a team's) the directory no longer has, or one being purged: read before the org was
 /// deleted, it would otherwise be loaded, and fail to load, every round until it idled out of [`State::read_at`].
@@ -6217,7 +6035,7 @@ async fn keep_tables_fresh(st: Arc<State>) {
         forget_gone(&st, &store).await;
         let mut scopes: Vec<Scope> = vec![st.scope.clone()];
         {
-            let idle = keep_warm_idle();
+            let idle = KEEP_WARM_IDLE;
             let read_at = st.read_at.lock().unwrap();
             scopes.extend(
                 read_at
@@ -6271,7 +6089,7 @@ async fn keep_warm(st: Arc<State>) {
         forget_gone(&st, &store).await;
         let mut scopes: Vec<Scope> = vec![st.scope.clone()];
         {
-            let idle = keep_warm_idle();
+            let idle = KEEP_WARM_IDLE;
             let mut read_at = st.read_at.lock().unwrap();
             read_at.retain(|_, at| at.elapsed() < idle);
             scopes.extend(read_at.keys().cloned());
@@ -6285,7 +6103,7 @@ async fn keep_warm(st: Arc<State>) {
         let fresh_enough = store.hard_staleness() / 2;
         // The installations a held list reads, while such lists still come.
         let listed = *st.installations_listed_at.lock().unwrap();
-        if listed.is_some_and(|at| at.elapsed() < keep_warm_idle())
+        if listed.is_some_and(|at| at.elapsed() < KEEP_WARM_IDLE)
             && let Err(e) =
                 Store::refreshing_after(fresh_enough, store.installation_events_held()).await
         {
@@ -6293,11 +6111,11 @@ async fn keep_warm(st: Arc<State>) {
         }
         // What `show` reads beside the directory, while it is asked for: the keys' last uses, and the orgs' episodes.
         let shown = *st.shown_at.lock().unwrap();
-        if shown.is_some_and(|at| at.elapsed() < keep_warm_idle()) {
+        if shown.is_some_and(|at| at.elapsed() < KEEP_WARM_IDLE) {
             if let Err(e) = Store::refreshing_after(fresh_enough, store.key_usage()).await {
                 eprintln!("keep-warm of the key usage failed: {e:#}");
             }
-            keep_counts_fresh(&store, keep_warm_idle());
+            keep_counts_fresh(&store, KEEP_WARM_IDLE);
         }
         for scope in scopes {
             // Not while memory is short (`crate::running::shed`): the next round touches it.
@@ -6311,11 +6129,11 @@ async fn keep_warm(st: Arc<State>) {
             // passages and episode files, a GB for a few seconds.
             let _turn = crate::priority::heavy_turn().await;
             let t = Instant::now();
-            // Its search's index probes and passages not while the index cache is full and evicting
-            // (`AMPUP_MEMORY_KEEP_WARM_FULL_CACHE=run` probes anyway): what they would load evicts what searches hold,
+            // Its search's index probes and passages not while the index cache is full and evicting:
+            // what they would load evicts what searches hold,
             // and a busy server's warm working set larger than the cache was decoded and evicted again every round.
             // Main is still pinned, new index versions opened and the tail embedded ([`search::warm_unprobed`]).
-            let skip_search = churning && keep_warm_skips_full_cache();
+            let skip_search = churning;
             let said = search_skipped.get(&scope).copied();
             if skip_search != said.is_some_and(|(s, _)| s)
                 && said.is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(60))
@@ -6367,7 +6185,7 @@ async fn keep_warm(st: Arc<State>) {
 }
 
 /// Keeps the directory requests are signed in by ([`Store::directory_behind`]) loaded within a third of its lag
-/// while requests come through the directory here (within [`keep_warm_idle`]), so a request after a quiet spell is
+/// while requests come through the directory here (within [`KEEP_WARM_IDLE`]), so a request after a quiet spell is
 /// signed in and given its scope from it, never waiting for a directory read. A load others made since (a write's
 /// own, a flush's) counts: it is loaded only when no one did.
 async fn keep_directory_fresh(st: Arc<State>) {
@@ -6379,7 +6197,7 @@ async fn keep_directory_fresh(st: Arc<State>) {
         let every = store.directory_lag() / 3;
         tokio::time::sleep(every).await;
         let in_use = {
-            let idle = keep_warm_idle();
+            let idle = KEEP_WARM_IDLE;
             st.read_at
                 .lock()
                 .unwrap()
@@ -6463,14 +6281,9 @@ async fn warm_extractions(store: &Store, scope: &Scope) -> Result<()> {
     Ok(())
 }
 
-/// How recently a scope must have had a commit on main for the start to warm it: `AMPUP_MEMORY_WARM_DAYS`,
-/// default 7. The served scope is warmed whatever its age.
-fn warm_days() -> i64 {
-    std::env::var("AMPUP_MEMORY_WARM_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(7)
-}
+/// How recently a scope must have had a commit on main for the start to warm it. The
+/// served scope is warmed whatever its age.
+const WARM_DAYS: i64 = 7;
 
 /// How soon the dream loop looks after a start, and again while a scope's look hasn't reached its gate since: long
 /// enough for the writer lease to change hands, a first extraction round to find the scope caught up, and a start's
@@ -7374,26 +7187,15 @@ async fn ingest_traces(
     Ok(built)
 }
 
-/// How long an export to `/v1/traces` (or `/v1/logs`) is waited on before it is answered as taken
-/// (`AMPUP_MEMORY_TRACE_ANSWER_MS`, 4000 by default). An OTLP sender gives up on an export after 10 s and drops it,
+/// How long an export to `/v1/traces` (or `/v1/logs`) is waited on before it is answered as taken.
+/// An OTLP sender gives up on an export after 10 s and drops it,
 /// spans and all, and storing one takes seconds while the store is busy (a deployment's took 4 to 9): past this wait,
 /// the sender is answered and the export goes on being stored ([`store_traces`]).
-fn trace_answer_wait() -> Duration {
-    static WAIT: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
-        Duration::from_millis(
-            std::env::var("AMPUP_MEMORY_TRACE_ANSWER_MS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(4000),
-        )
-    });
-    *WAIT
-}
+const TRACE_ANSWER_WAIT: Duration = Duration::from_secs(4);
 
-/// [`ingest_traces`] on a task of its own, which holds the export's `turn` ([`trace_ingest_turn`]) until it is
-/// stored: a sender that hangs up, or one answered before its spans are stored, never stops them being stored. Its
-/// outcome when it comes within [`trace_answer_wait`]; else None, the export taken, and how it went in the log.
-/// While more than `AMPUP_MEMORY_TRACE_BEHIND` exports (32 by default) are being stored at once, an export is waited
+/// [`ingest_traces`] on a task of its own, until it is stored: a sender that hangs up, or one answered before its spans are stored, never stops them being stored. Its
+/// outcome when it comes within [`TRACE_ANSWER_WAIT`]; else None, the export taken, and how it went in the log.
+/// While more than 32 exports are being stored at once, an export is waited
 /// on to the end, as every export was before: senders are held back rather than their exports piling up here.
 #[allow(clippy::too_many_arguments)]
 async fn store_traces(
@@ -7405,16 +7207,10 @@ async fn store_traces(
     key: Option<auth::OrgKey>,
     platform: bool,
     local: bool,
-    turn: Vec<tokio::sync::OwnedSemaphorePermit>,
 ) -> Option<Result<crate::otel::Built>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static STORING: AtomicUsize = AtomicUsize::new(0);
-    static BEHIND: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_TRACE_BEHIND")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(32)
-    });
+    const BEHIND: usize = 32;
     /// One export being stored, counted until its task ends.
     struct Storing;
     impl Drop for Storing {
@@ -7446,7 +7242,7 @@ async fn store_traces(
     > = std::sync::LazyLock::new(Default::default);
     let one = SENDING.lock().unwrap().entry(same).or_default().clone();
     memstore_core::log_org::spawn(memstore_core::phases::carry("", async move {
-        let (_turn, _storing) = (turn, storing);
+        let _storing = storing;
         let done = {
             let _alone = one.lock().await;
             let mut tries = 0u32;
@@ -7519,9 +7315,9 @@ async fn store_traces(
             "storing the traces stopped before it ended"
         ))
     };
-    match tokio::time::timeout(trace_answer_wait(), &mut rx).await {
+    match tokio::time::timeout(TRACE_ANSWER_WAIT, &mut rx).await {
         Ok(done) => Some(done.unwrap_or_else(stopped)),
-        Err(_) if STORING.load(Ordering::Relaxed) > *BEHIND => {
+        Err(_) if STORING.load(Ordering::Relaxed) > BEHIND => {
             eprintln!(
                 "{what}: waited on to the end, {} exports being stored at once",
                 STORING.load(Ordering::Relaxed)
@@ -7531,7 +7327,7 @@ async fn store_traces(
         Err(_) => {
             eprintln!(
                 "{what}: answered as taken after {} ms, still being stored",
-                trace_answer_wait().as_millis()
+                TRACE_ANSWER_WAIT.as_millis()
             );
             None
         }
@@ -8739,9 +8535,6 @@ async fn handle(
             match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
                 Ok(scope) => match &otel_meta {
                     Some(meta) => {
-                        let Some(turn) = trace_ingest_turn(&scope) else {
-                            return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
-                        };
                         let done = store_traces(
                             state.clone(),
                             scope.clone(),
@@ -8751,7 +8544,6 @@ async fn handle(
                             None,
                             false,
                             false,
-                            turn,
                         )
                         .await;
                         return Ok(match done {
@@ -9919,9 +9711,6 @@ async fn handle(
             return Ok(reply(limit_status(&l), l.body()));
         }
         if let Some(meta) = &otel_meta {
-            let Some(turn) = trace_ingest_turn(&scope) else {
-                return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
-            };
             if otlp_logs {
                 let logs = match crate::otel_logs::as_traces(&body, meta) {
                     Ok(l) => l,
@@ -9950,7 +9739,6 @@ async fn handle(
                     via.key.clone(),
                     tenant_ingest,
                     local_ingest,
-                    turn,
                 )
                 .await;
                 return Ok(match done {
@@ -9968,7 +9756,6 @@ async fn handle(
                 via.key.clone(),
                 tenant_ingest,
                 local_ingest,
-                turn,
             )
             .await;
             return Ok(match done {
@@ -20181,7 +19968,7 @@ async fn mcp(
             // Every tool is one route (`/mcp`): which one was slow is only here.
             crate::phases::mark("tool done");
             let took = started.elapsed();
-            if took >= slow_after() {
+            if took >= SLOW_AFTER {
                 eprintln!("slow mcp tool: {name} in {} ms", took.as_millis());
             }
             if matches!(name, "start_session" | "get_advice") {
@@ -20568,15 +20355,15 @@ enum Listed {
 impl Listed {
     /// Read on each call, as the other tool switches are (`AMPUP_MEMORY_ANSWER`, `AMPUP_MEMORY_ANSWER_MODEL`).
     fn from_env() -> Self {
-        match std::env::var("AMPUP_MEMORY_MCP_TOOLS") {
-            Ok(v) if v.trim().eq_ignore_ascii_case("all") => Listed::All,
-            Ok(v) if !v.trim().is_empty() => Listed::Named(
+        match crate::settings::MCP_TOOLS.given() {
+            Some(v) if v.eq_ignore_ascii_case("all") => Listed::All,
+            Some(v) => Listed::Named(
                 v.split(',')
                     .map(|t| t.trim().to_string())
                     .filter(|t| !t.is_empty())
                     .collect(),
             ),
-            _ => Listed::Default,
+            None => Listed::Default,
         }
     }
 
@@ -20943,9 +20730,9 @@ SKILL.md files the team's admins added, by name (pass it as skill to read \
 /// with (which serves the console's pages on the same host), else none: a local or unenrolled server has no
 /// console to link to.
 fn console_url() -> Option<String> {
-    match std::env::var("AMPUP_MEMORY_CONSOLE_URL") {
-        Ok(v) if !v.trim().is_empty() => Some(v.trim().trim_end_matches('/').to_string()),
-        _ => crate::deployment::Credential::load(&crate::deployment::Credential::default_path())
+    match crate::settings::CONSOLE_URL.given() {
+        Some(v) => Some(v.trim_end_matches('/').to_string()),
+        None => crate::deployment::Credential::load(&crate::deployment::Credential::default_path())
             .ok()
             .map(|c| c.control_plane.trim_end_matches('/').to_string()),
     }

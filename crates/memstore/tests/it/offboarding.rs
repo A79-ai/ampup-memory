@@ -607,11 +607,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     unsafe {
         std::env::set_var(
             "AMPUP_MEMORY_TEST",
-            "maintain_pace_secs=0;ledger_compact_files=2",
+            "maintain_pace_secs=0;ledger_compact_files=2;home_readers_secs=1",
         )
     };
     // Who read a scope's Studio lately is written down every second (`memstore::recent_readers`).
-    unsafe { std::env::set_var("AMPUP_MEMORY_HOME_READERS_SECS", "1") };
     // Each note without its fact is looked for every second (`memstore::note_facts::backfill`), not every six hours.
     unsafe { std::env::set_var("AMPUP_MEMORY_NOTE_FACTS_SECS", "1") };
     // Held session rows are committed only where the test flushes them (`sessions::flush`): a later step's

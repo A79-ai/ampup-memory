@@ -57,11 +57,11 @@
 //! lists them ([`listed`], [`super::home_readers`]: who opened Home in the last week and still reads it as they did),
 //! they stay watched at an idle pace: their answer is worked out again only once their ask couldn't be answered from
 //! the one kept (a change here dropped it, memory lost something, the facts or the log were rewritten) or it is
-//! [`idle_renew`] old, so a visit hours or days after the last is answered at once, at any age of the server. An ask
+//! [`IDLE_RENEW`] old, so a visit hours or days after the last is answered at once, at any age of the server. An ask
 //! that finds none kept says why at once ([`crate::kept_answers::Kept::may_peek`]), without reading main's state. A
 //! run works out at most [`PER_RUN`] readers' answers, or [`COLD_PER_RUN`] at once of those with none kept an ask could
-//! be answered from, who go first (the latest to ask first), then those worked out longest ago, and an org has at most one run every `AMPUP_MEMORY_HOME_AHEAD_SECS` ([`run_every`],
-//! 60 s by default; [`COLD_EVERY`] when a reader has none kept), with [`AT_ONCE`] memories worked out at a time across
+//! be answered from, who go first (the latest to ask first), then those worked out longest ago, and an org has at most one run every [`RUN_EVERY`]
+//! ( [`COLD_EVERY`] when a reader has none kept), with [`AT_ONCE`] memories worked out at a time across
 //! the server. Its parts are read as an ask reads them: a kept part from an earlier state memory lost nothing since
 //! may answer while that part's next answer is worked out in the background ([`crate::kept_answers`]), so an answer
 //! composed of such parts is worked out once more at the next run, from the parts worked out meanwhile. An ask
@@ -126,41 +126,22 @@ const COUNTS_EVERY: Duration = Duration::from_millis(250);
 /// How long the proposals are waited for once every other part asked for has answered.
 const BESIDE: Duration = Duration::from_millis(300);
 /// How long a reader is watched (their Home worked out ahead) after they last asked for it, at the loop's pace: their
-/// answer worked out again once main's state moved, or every [`RENEW`] (`AMPUP_MEMORY_HOME_WATCHED_SECS`, default 30
-/// minutes).
-static WATCHED_FOR: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_HOME_WATCHED_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(1800),
-    )
-});
+/// answer worked out again once main's state moved, or every [`RENEW`].
+const WATCHED_FOR: Duration = Duration::from_secs(1800);
 /// How long the readers' file listing a reader keeps them watched once [`WATCHED_FOR`] is up ([`listed`]): three of
 /// its looks ([`super::home_readers`]), so one late look doesn't let them go.
 fn listed_for() -> Duration {
-    super::home_readers::keep_warm_every() * 3
+    super::home_readers::KEEP_WARM_EVERY * 3
 }
-/// How old a listed reader's answer gets, once [`WATCHED_FOR`] is up, before it is worked out again
-/// (`AMPUP_MEMORY_HOME_IDLE_RENEW_SECS`, default 40 minutes): well within [`KEPT_FOR`], so their next visit, hours or
+/// How old a listed reader's answer gets, once [`WATCHED_FOR`] is up, before it is worked out again: well within [`KEPT_FOR`], so their next visit, hours or
 /// days after the last, is answered from it at once. Sooner when it couldn't answer at all (dropped by a change here,
 /// a loss, a rewrite of the facts or the log): then it is worked out at the next run.
-fn idle_renew() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_HOME_IDLE_RENEW_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(2400),
-    )
-    .min(KEPT_FOR * 3 / 4)
-}
+const IDLE_RENEW: Duration = Duration::from_secs(2400);
 /// How often a listed reader's kept answer is checked against main's state once [`WATCHED_FOR`] is up: what reads no
 /// state (a change here, a loss counted, its age) is told at every look.
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60);
 /// How soon after the org's last run a reader with none kept an ask could be answered from (their first, or one a
-/// change here dropped) is worked out, rather than [`run_every`] ([`cold`]).
+/// change here dropped) is worked out, rather than [`RUN_EVERY`] ([`cold`]).
 const COLD_EVERY: Duration = Duration::from_secs(5);
 /// How often a watched memory is looked at: whether a run is due, and whose answer it works out.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -171,7 +152,7 @@ const RENEW: Duration = Duration::from_secs(120);
 /// (the root's counts, the dream's records, the answer log, ...), so a run's cost grows with the readers it works
 /// out, while under steady writes main's state moves every few seconds and every answer is always due. Taking the
 /// one worked out longest ago (or never) each run, an org's readers take turns: with the default
-/// [`run_every`] and fewer than ten of them watched, each is worked out again within ten minutes, and an ask with none
+/// [`RUN_EVERY`] and fewer than ten of them watched, each is worked out again within ten minutes, and an ask with none
 /// kept young enough works out its own parts.
 const PER_RUN: usize = 1;
 /// How many watched readers with none kept ([`cold`]) one run works out at once: after a loss every reader is, and
@@ -219,22 +200,14 @@ static REFRESH_TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new
 static REFRESHING: std::sync::LazyLock<std::sync::Mutex<HashSet<(String, String)>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// When each org's last run began, by org (a person's own memory: by its namespace): a run is due [`run_every`]
+/// When each org's last run began, by org (a person's own memory: by its namespace): a run is due [`RUN_EVERY`]
 /// after it.
 static RAN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The least time between two runs of an org's answers worked out ahead (`AMPUP_MEMORY_HOME_AHEAD_SECS`, default 60):
+/// The least time between two runs of an org's answers worked out ahead:
 /// each reads every part for its reader again, from full reads of the memory, on the server that serves the console.
-fn run_every() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_HOME_AHEAD_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(60),
-    )
-}
+const RUN_EVERY: Duration = Duration::from_secs(60);
 
 /// A reader whose answer is worked out ahead: what their ask had, to ask as they would.
 #[derive(Clone)]
@@ -256,7 +229,7 @@ struct Watched {
 impl Watched {
     /// Asked for their Home (or primed) within [`WATCHED_FOR`]: worked out at the loop's pace.
     fn lively(&self) -> bool {
-        self.asked.elapsed() < *WATCHED_FOR
+        self.asked.elapsed() < WATCHED_FOR
     }
 
     /// Still watched: lively, or listed in the readers' file within [`listed_for`].
@@ -932,7 +905,7 @@ fn watch_as(
 
 /// A reader the readers' file lists for `scope` ([`super::home_readers`]: who opened its Home lately, and still reads
 /// it as they did), as a warm-up would read them: watched while it lists them, so their answer is worked out ahead
-/// however long since they last asked, at the idle pace ([`idle_renew`]) once [`WATCHED_FOR`] is up. Kept under their
+/// however long since they last asked, at the idle pace ([`IDLE_RENEW`]) once [`WATCHED_FOR`] is up. Kept under their
 /// key ([`ahead_key`]) with their standing as the directory says now, as their own ask's would be: only an ask whose
 /// key is the same is answered from it. Their key.
 pub(super) async fn listed(
@@ -947,7 +920,7 @@ pub(super) async fn listed(
     let key = ahead_key(reader, &standing);
     // Not asked here: watched at the idle pace from the start, unless they ask.
     let asked = std::time::Instant::now()
-        .checked_sub(*WATCHED_FOR)
+        .checked_sub(WATCHED_FOR)
         .unwrap_or_else(std::time::Instant::now);
     watch_as(state, scope, reader, via, superuser, &key, asked, true);
     key
@@ -1136,7 +1109,7 @@ pub(super) async fn prime(
 }
 
 /// Works out the answers of a memory's watched readers ahead, while any is watched: at most [`PER_RUN`] a run, the one
-/// worked out longest ago (or never) first, and at most one run of its org every [`run_every`]; or, while any has none
+/// worked out longest ago (or never) first, and at most one run of its org every [`RUN_EVERY`]; or, while any has none
 /// kept, [`COLD_PER_RUN`] of those at once, the latest to ask first, a run every [`COLD_EVERY`].
 async fn ahead_loop(ns: String) {
     loop {
@@ -1174,7 +1147,7 @@ async fn ahead_loop(ns: String) {
                 *cold
                     && w.worked
                         .as_ref()
-                        .is_some_and(|d| d.when.elapsed() < run_every()),
+                        .is_some_and(|d| d.when.elapsed() < RUN_EVERY),
                 cold.then(|| std::cmp::Reverse(w.asked)),
                 w.worked.as_ref().map(|d| d.when),
             )
@@ -1184,13 +1157,13 @@ async fn ahead_loop(ns: String) {
             .scope
             .org_name()
             .map_or_else(|| ns.clone(), String::from);
-        // A reader with none kept is worked out within [`COLD_EVERY`] of the org's last run, not [`run_every`]: a
+        // A reader with none kept is worked out within [`COLD_EVERY`] of the org's last run, not [`RUN_EVERY`]: a
         // change here drops every reader's answer at once, and each visit until theirs is worked out again works
         // its parts out itself. Up to [`COLD_PER_RUN`] of them at once.
         let cold_run = readers[0].0;
         let (gap, per_run) = match cold_run {
             true => (COLD_EVERY, COLD_PER_RUN),
-            false => (run_every(), PER_RUN),
+            false => (RUN_EVERY, PER_RUN),
         };
         let Some(before) = run_due(&org, gap) else {
             continue;
@@ -1257,7 +1230,7 @@ fn cold(ns: &str, key: &str, w: &Watched) -> bool {
     AHEAD.may_peek(ns, key, KEPT_FOR).is_err()
         && w.worked
             .as_ref()
-            .is_none_or(|d| d.main.is_some() || d.when.elapsed() >= run_every())
+            .is_none_or(|d| d.main.is_some() || d.when.elapsed() >= RUN_EVERY)
 }
 
 /// Whether a run of `org`'s answers is due (`gap` since its last began): if so it begins now, and with it when the
@@ -1284,13 +1257,13 @@ fn run_not_made(org: &str, last: Option<std::time::Instant>) {
 /// Works out `w`'s answer at main's state now, unless the one kept may still be answered and was worked out at main's
 /// state as it is now (the answer log aside), less than [`RENEW`] ago, in this hour, with every part, and needn't be
 /// worked out once more: what it worked out, if it did. A reader watched only as listed ([`listed`]) is worked out only once their ask couldn't be answered
-/// from the answer kept, or it is [`idle_renew`] old: an ask finds it as checked here.
+/// from the answer kept, or it is [`IDLE_RENEW`] old: an ask finds it as checked here.
 async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> {
     let store = w.state.store.read().unwrap().clone();
     let none_kept = AHEAD.may_peek(ns, key, KEPT_FOR).err();
     if !w.lively() {
         // Kept, young enough, and checked against main's state lately: nothing to read.
-        let young = none_kept.is_none() && AHEAD.may_peek(ns, key, idle_renew()).is_ok();
+        let young = none_kept.is_none() && AHEAD.may_peek(ns, key, IDLE_RENEW).is_ok();
         if young && w.checked.is_some_and(|t| t.elapsed() < IDLE_CHECK_EVERY) {
             return Ok(None);
         }

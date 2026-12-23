@@ -14,7 +14,7 @@
 //!
 //! The caller sends only the repeats (`items`: what its sessions went back for, each with its id and first sample)
 //! and a model by name; the prompt is this server's, so no caller runs a prompt of its own on the server's account. At most
-//! [`MAX_ITEMS`] repeats and [`MAX_BODY`] characters a call, and [`max_per_day`] calls a person a day (in this server's memory: each replica keeps its own count); metered as an
+//! [`MAX_ITEMS`] repeats and [`MAX_BODY`] characters a call, and [`MAX_PER_DAY`] calls a person a day (in this server's memory: each replica keeps its own count); metered as an
 //! ask, and stopped where asking is (`crate::limits`).
 
 use std::collections::HashMap;
@@ -324,13 +324,8 @@ impl Ask {
     }
 }
 
-/// Calls a person may make a day: `AMPUP_MEMORY_INDEX_NOTES_PER_DAY`, default 500.
-fn max_per_day() -> usize {
-    std::env::var("AMPUP_MEMORY_INDEX_NOTES_PER_DAY")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(500)
-}
+/// Calls a person may make a day.
+const MAX_PER_DAY: usize = 500;
 
 /// Each person's calls in the last day (by person, in any scope → their times), in this server's memory.
 static CALLS: LazyLock<Mutex<HashMap<String, Vec<std::time::Instant>>>> =
@@ -352,7 +347,7 @@ pub(super) fn take(who: &Principal, n: usize) -> Result<(), String> {
     let mut calls = CALLS.lock().unwrap();
     let mine = calls.entry(who.user().to_string()).or_default();
     mine.retain(|t| t.elapsed() < day);
-    let max = max_per_day();
+    let max = MAX_PER_DAY;
     if mine.len() + n > max {
         return Err(format!(
             "{} has asked this server's model for index's Memory Replay {max} times today, the most a day: run \

@@ -11,9 +11,9 @@
 //! - **What cleanup keeps for it.** Every cleanup keeps what a live pin reads: a compaction keeps every row;
 //!   snapshot expiry touches Iceberg snapshots, which no pin reads (a pin holds ledger commits). Pins don't hold
 //!   index versions: a pinned read searches the current indexes, whose rows are filtered to its commits.
-//! - **A lease.** A pin lives `ttl` (`AMPUP_MEMORY_PIN_TTL`, default an hour; a request may ask for up to
-//!   `AMPUP_MEMORY_PIN_MAX_TTL`, a day) and is renewed by whoever took it while they still read it, never past
-//!   `AMPUP_MEMORY_PIN_MAX_AGE` (7 days) after it was taken. A pin released or past its lease is dead: reads through it
+//! - **A lease.** A pin lives `ttl` (an hour unless the request asks for another, up to
+//!   a day) and is renewed by whoever took it while they still read it, never past
+//!   7 days after it was taken. A pin released or past its lease is dead: reads through it
 //!   are refused, and nothing is kept for it any more. So an agent that died blocks no cleanup past its lease.
 //!
 //! Stored per scope, in `<namespace>.pins` (one row per change: taken, renewed, released; the newest row of a pin
@@ -62,7 +62,7 @@ impl Pin {
     }
 }
 
-/// How long pins live: `AMPUP_MEMORY_PIN_TTL`, `AMPUP_MEMORY_PIN_MAX_TTL`, `AMPUP_MEMORY_PIN_MAX_AGE` (seconds).
+/// How long pins live.
 #[derive(Clone, Copy, Debug)]
 pub struct Lease {
     pub ttl: Duration,
@@ -71,24 +71,12 @@ pub struct Lease {
 }
 
 impl Lease {
-    pub fn from_env() -> Self {
-        let secs = |k: &str, d: u64| {
-            Duration::from_secs(
-                std::env::var(k)
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .filter(|n| *n > 0)
-                    .unwrap_or(d),
-            )
-        };
-        let max_age = secs("AMPUP_MEMORY_PIN_MAX_AGE", 7 * 86_400);
-        let max_ttl = secs("AMPUP_MEMORY_PIN_MAX_TTL", 86_400).min(max_age);
-        Lease {
-            ttl: secs("AMPUP_MEMORY_PIN_TTL", 3_600).min(max_ttl),
-            max_ttl,
-            max_age,
-        }
-    }
+    /// An hour, a day at most, renewed until 7 days after it was taken.
+    pub const PINS: Lease = Lease {
+        ttl: Duration::from_secs(3_600),
+        max_ttl: Duration::from_secs(86_400),
+        max_age: Duration::from_secs(7 * 86_400),
+    };
 
     /// The lease asked for (seconds; none: the default), within what is allowed.
     fn ttl_of(&self, asked: Option<u64>) -> Duration {
@@ -190,7 +178,7 @@ impl Store {
         by: &str,
         ttl_secs: Option<u64>,
     ) -> Result<Pin> {
-        let lease = Lease::from_env();
+        let lease = Lease::PINS;
         // The heads as the catalog has them now, not as this server's cache last read them (up to
         // `AMPUP_MEMORY_MAX_STALENESS_MS` behind other writers, longer while refreshes fail): a pin is read for hours,
         // and must hold every commit made before it was asked for, by any writer.
@@ -276,7 +264,7 @@ impl Store {
                 Refused(Why::NotYours, format!("pin {id} is {}'s to renew", pin.by)).into(),
             );
         }
-        let lease = Lease::from_env();
+        let lease = Lease::PINS;
         let now = now_micros();
         pin.expires_at = (now + lease.ttl_of(ttl_secs).as_micros() as i64).min(pin.until);
         self.write_pin(scope, &pin).await?;

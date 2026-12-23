@@ -72,13 +72,12 @@ SETTINGS_LEFT = {
         "ADVICE_ROUTE_SHORTLIST ADVICE_WHEN_MIN ADVICE_WITHHOLD_MIN",
     "crates/memstore/src/advice_traces.rs": "ADVICE_TRACES ADVICE_TRACES_PER_DAY",
     "crates/memstore/src/agent/support.rs":
-        "ADMIN_KEY ALERTS_EVAL_SECS API_KEYS AUDIT_FLUSH_SECS CALLER_IDENTITY CATALOG_REFRESH_SECS EMBED EMBED_DIMS "
-        "EMBED_KEY EMBED_KEY_FILE EMBED_MODEL FLAG_FAST FLAG_SLOW FN_SECRET GLUE_DATABASE_PREFIX INGEST_RATE_LIMIT "
-        "JWT_SECRET MAX_STALENESS_MS METRICS_PORT MODEL_TIMEOUT_SECS OIDC_CLIENT_SECRET PLATFORM RATE_LIMIT SECRET_KEY "
-        "SLOW_REQUEST_MS TELEMETRY TELEMETRY_INTERVAL_SECS TELEMETRY_INVENTORY_SECS",
+        "ADMIN_KEY API_KEYS CALLER_IDENTITY CATALOG_REFRESH_SECS EMBED EMBED_DIMS EMBED_KEY EMBED_KEY_FILE EMBED_MODEL "
+        "FLAG_FAST FLAG_SLOW FN_SECRET GLUE_DATABASE_PREFIX JWT_SECRET MAX_STALENESS_MS METRICS_PORT "
+        "MODEL_TIMEOUT_SECS OIDC_CLIENT_SECRET PLATFORM RATE_LIMIT SECRET_KEY TELEMETRY TELEMETRY_INTERVAL_SECS "
+        "TELEMETRY_INVENTORY_SECS",
     "crates/memstore/src/agent.rs": "EMBED EMBED_DIMS EMBED_MODEL FLAG_ FLAG_{}",
     "crates/memstore/src/answer.rs": "ANSWER_AT",
-    "crates/memstore/src/audit_sink.rs": "AUDIT_SINK",
     "crates/memstore/src/auto_review.rs": "AUTO_REVIEW_EVERY",
     "crates/memstore/src/cloud_build.rs": "CLOUD_BIN CLOUD_URL PLATFORM TARGET",
     "crates/memstore/src/compile.rs":
@@ -87,12 +86,12 @@ SETTINGS_LEFT = {
     "crates/memstore/src/decide.rs":
         "DECIDE DECIDE_KEY DECIDE_MODEL DECIDE_URL EXTRACT EXTRACT_KEY EXTRACT_KEY_FILE EXTRACT_URL",
     "crates/memstore/src/deployment.rs": "DEPLOYMENT_CREDENTIAL",
-    "crates/memstore/src/digest.rs": "DIGEST DIGEST_HOUR EXPLORER_URL PUBLIC_URL",
+    "crates/memstore/src/digest.rs": "DIGEST DIGEST_HOUR PUBLIC_URL",
     "crates/memstore/src/dream.rs":
         "DREAM_AUDIENCES DREAM_CALLS DREAM_CALLS_PER_DAY DREAM_CHECK DREAM_COMMIT_EVERY DREAM_COMMIT_SECS DREAM_FACTS "
         "DREAM_NAMES DREAM_ON DREAM_PARALLEL DREAM_SCHEDULER DREAM_SECS",
     "crates/memstore/src/dream_jobs/kubernetes.rs":
-        "DREAM_JOB_API DREAM_JOB_NAMESPACE DREAM_JOB_TEMPLATE DREAM_LAUNCH_GRACE_SECS USAGE_PERSIST_SECS",
+        "DREAM_JOB_API DREAM_JOB_NAMESPACE DREAM_JOB_TEMPLATE DREAM_LAUNCH_GRACE_SECS",
     "crates/memstore/src/dream_rules.rs": "DREAM_RULES",
     "crates/memstore/src/echo.rs": "ECHO_MINUTES",
     "crates/memstore/src/extract/batch.rs": "BATCH_GATHER_SECS BATCH_MAX_MB BATCH_MAX_REQUESTS",
@@ -107,7 +106,6 @@ SETTINGS_LEFT = {
     "crates/memstore/src/extract/train_log.rs": "TRAIN_LOG",
     "crates/memstore/src/extract/worth.rs": "DECIDE EXTRACT_JUDGE",
     "crates/memstore/src/harness/dataset.rs": "DATASETS",
-    "crates/memstore/src/import/mod.rs": "LOCAL_INDEX_URI",
     "crates/memstore/src/keep.rs": "KEEP SHARE_END_ON_BASIS_LOSS SHARE_PEOPLE",
     "crates/memstore/src/mail.rs": "MAIL_FROM MAIL_URL",
     "crates/memstore/src/main.rs":
@@ -116,8 +114,8 @@ SETTINGS_LEFT = {
         "AGENT_HEALTH_TIMEOUT_SECONDS AGENT_HEALTH_TOKEN_FILE AGENT_HEALTH_URL AGENT_IMAGE_REPOSITORY AGENT_KUBE_API "
         "AGENT_NAMESPACE AGENT_POLL_SECONDS AGENT_REGISTRY_AUTH AGENT_REGISTRY_URL AGENT_ROLLOUT_TIMEOUT_SECONDS "
         "AGENT_SIGNATURE_REPOSITORY AGENT_STATE AGENT_SUPPORT_POLL_SECONDS AGENT_TARGET AGENT_TOFU BACKFILL_REDO "
-        "CLIENT_UPDATE CONTROL_PLANE_KEY CONTROL_PLANE_URL DREAM_SCHEDULE_TICK EVAL_GROUPS EXTRACT_PRICE KEYED_PORT "
-        "LOCAL_INDEX_URI SERVE_BIND TELEMETRY_MIRROR TOKEN URL VERSION",
+        "CLIENT_UPDATE CONTROL_PLANE_KEY CONTROL_PLANE_URL DREAM_SCHEDULE_TICK EVAL_GROUPS EXTRACT_PRICE SERVE_BIND "
+        "TELEMETRY_MIRROR TOKEN URL VERSION",
     "crates/memstore/src/note_facts.rs": "NOTE_FACTS_SECS",
     "crates/memstore/src/people/cli.rs": "ADMIN_KEY API_KEY API_KEYS OIDC_CLIENT_SECRET",
     "crates/memstore/src/profile.rs": "PROFILE_MODEL",
@@ -128,39 +126,23 @@ SETTINGS_LEFT = {
     "crates/memstore/src/runs.rs": "IMPORT_RUNS_PER_DAY",
     "crates/memstore/src/schema_growth.rs": "SCHEMA_GROWTH_HOURS",
     "crates/memstore/src/served_checks.rs": "SERVED_FACT_CHECKS SERVED_FACT_HOURS",
-    "crates/memstore/src/server/agent_run.rs": "AGENT_BUDGET_SECS",
-    "crates/memstore/src/server/atlas.rs": "ATLAS_PER_DAY",
-    "crates/memstore/src/server/cell.rs": "CELL_MAX_READS CELL_READ_TIMEOUT_SECS CELL_URLS",
     "crates/memstore/src/server/dream_review.rs": "DREAM_WAIT_DAYS",
     "crates/memstore/src/server/fact_search.rs": "RANK_GROUP",
-    "crates/memstore/src/server/home.rs": "HOME_AHEAD_SECS HOME_IDLE_RENEW_SECS HOME_WATCHED_SECS",
-    "crates/memstore/src/server/home_readers.rs":
-        "HOME_KEEP_WARM_SECS HOME_READERS_SECS PRIME_AT_ONCE PRIME_SECS READS_AHEAD_SECS",
-    "crates/memstore/src/server/index_notes.rs": "INDEX_NOTES_PER_DAY",
     "crates/memstore/src/server/join.rs": "PUBLIC_URL",
-    "crates/memstore/src/server/lenses.rs": "LENS_EPISODES LENS_SECS",
     "crates/memstore/src/server/lobby.rs": "PUBLIC_URL",
     "crates/memstore/src/server/mod.rs":
-        "AGGREGATE_MODEL AGGREGATE_SECS AIP_MODEL ALERTS_EVAL_SECS ALLOWED_ORIGINS ALLOW_LOCAL_ISSUERS ANSWER "
-        "ANSWER_MODEL API_KEYS AUTH0_CLIENT_IDS AUTH0_CLI_CALLBACK_PORT AUTH0_CLI_CLIENT_ID AUTH0_ISSUER "
-        "AUTH0_OPERATORS_ORG BIGQUERY_CALLER BYOK CALLER_IDENTITY COMPILE_SECS CONSOLE_URL DEPLOYMENT_CREDENTIAL "
-        "DEPLOYMENT_ID DIGEST_CHECK_SECS DIRECTORY DISABLED_FILE DREAM_LOOK_SECS EXTRACT EXTRACT_SCOPES EXTRACT_SECS "
-        "FN_PORT FN_SECRET HOOK_ADVICE_WAIT_MS IAP_AUDIENCE ID_AUDIENCE INBOX_TABLE JUMP_MB JWT_AUDIENCE "
-        "JWT_GROUPS_CLAIM JWT_ISSUER JWT_JWKS_URL JWT_ORG_CLAIM JWT_PUBLIC_KEY JWT_REQUIRE_VERIFIED_EMAIL JWT_SECRET "
-        "JWT_USER_CLAIMS KEEP_WARM_FULL_CACHE KEEP_WARM_IDLE_SECS MAX_BLOCKING_THREADS MCP_TOOLS MEMORY_LOG_SECS "
-        "METRICS_PORT OIDC_AUDIENCE OIDC_CLI_CALLBACK_PORT OIDC_CLI_CLIENT_ID OIDC_CLI_CLIENT_SECRET OIDC_ISSUER ORG "
-        "PRIVATE_ISSUER_CA PRIVATE_ISSUER_HOSTS PUBLIC_URL RANK_WEAK_SIMILARITY READY_TIMEOUT_SECS ROLE "
-        "SERVE_ANY_SCOPE SERVE_BIND SERVE_WORKSPACES SHUTDOWN_DRAIN_SECS SHUTDOWN_WAIT_SECS SIGNUP_URL SLOW_REQUEST_MS "
-        "STALL_MS STUDIO_PRELOAD STUDIO_PRELOAD_DELAY_SECS TEAM_CSV TELEMETRY_INTERVAL_SECS TELEMETRY_INVENTORY_SECS "
-        "TRACE_ANSWER_MS TRACE_BEHIND TRACE_INGESTS TRAIN_LOG_FOLLOW_SECS TRAIN_LOG_SWEEP_SECS USAGE_PERSIST_SECS "
-        "WARM_CONCURRENCY WARM_DAYS WARM_GRACE_SECS WARM_SKIP WHOAMI_FUNCTION WRITER_LEASE",
-    "crates/memstore/src/server/ratelimit.rs":
-        "HEADER_TIMEOUT_SECS HOOK_START_RATE INGEST_RATE_LIMIT MAX_CONNECTIONS MAX_HOOKS MAX_IN_FLIGHT "
-        "MAX_IN_FLIGHT_PER_CALLER MAX_SEARCHES RATE_LIMIT",
+        "AGGREGATE_MODEL AGGREGATE_SECS AIP_MODEL ALLOWED_ORIGINS ALLOW_LOCAL_ISSUERS ANSWER ANSWER_MODEL API_KEYS "
+        "AUTH0_CLIENT_IDS AUTH0_CLI_CALLBACK_PORT AUTH0_CLI_CLIENT_ID AUTH0_ISSUER AUTH0_OPERATORS_ORG BIGQUERY_CALLER "
+        "BYOK CALLER_IDENTITY COMPILE_SECS DEPLOYMENT_CREDENTIAL DIGEST_CHECK_SECS DIRECTORY DISABLED_FILE "
+        "DREAM_LOOK_SECS EXTRACT EXTRACT_SECS FN_PORT FN_SECRET HOOK_ADVICE_WAIT_MS IAP_AUDIENCE ID_AUDIENCE "
+        "INBOX_TABLE JWT_AUDIENCE JWT_GROUPS_CLAIM JWT_ISSUER JWT_JWKS_URL JWT_ORG_CLAIM JWT_PUBLIC_KEY "
+        "JWT_REQUIRE_VERIFIED_EMAIL JWT_SECRET JWT_USER_CLAIMS OIDC_AUDIENCE OIDC_CLI_CALLBACK_PORT OIDC_CLI_CLIENT_ID "
+        "OIDC_CLI_CLIENT_SECRET OIDC_ISSUER ORG PRIVATE_ISSUER_CA PRIVATE_ISSUER_HOSTS PUBLIC_URL RANK_WEAK_SIMILARITY "
+        "SERVE_ANY_SCOPE SERVE_BIND SIGNUP_URL TEAM_CSV TELEMETRY_INTERVAL_SECS TELEMETRY_INVENTORY_SECS "
+        "WHOAMI_FUNCTION WRITER_LEASE",
+    "crates/memstore/src/server/ratelimit.rs": "RATE_LIMIT",
     "crates/memstore/src/server/reads.rs": "RANK_RECENCY",
     "crates/memstore/src/server/routing.rs": "ADVICE_ASK_WAIT_MS ADVICE_WAIT_MS",
-    "crates/memstore/src/server/signin.rs": "CONSOLE_URL",
-    "crates/memstore/src/server/upload.rs": "TRANSCRIBE_MAX_MB",
     "crates/memstore/src/server/wrapped_email.rs": "WRAPPED_HUBSPOT",
     "crates/memstore/src/server/writer.rs": "WRITER_LEASE_IDENTITY_BUCKET",
     "crates/memstore/src/sessions.rs":
@@ -175,8 +157,7 @@ SETTINGS_LEFT = {
     "crates/memstore/src/sources/skills.rs": "GITHUB_API GITHUB_RAW",
     "crates/memstore/src/sources/slack.rs": "SLACK_API",
     "crates/memstore/src/task_turns.rs": "TASK_CUT_MIN",
-    "crates/memstore/src/telemetry.rs": "DEPLOYMENT_CREDENTIAL DEPLOYMENT_ID TELEMETRY TELEMETRY_MIRROR",
-    "crates/memstore/src/trace_alerts.rs": "TRACE_ALERTS_SECS",
+    "crates/memstore/src/telemetry.rs": "DEPLOYMENT_CREDENTIAL TELEMETRY TELEMETRY_MIRROR",
     "crates/memstore/src/train_data.rs": "TRAIN_LOG_UNTRACKED_DAYS",
     "crates/memstore/src/transcribe.rs": "TRANSCRIBE TRANSCRIBE_TIMEOUT_SECS TRANSCRIBE_TOKENS_PER_MIN TRANSCRIBE_URL",
     "crates/memstore-client/src/advice_traces.rs": "CAPTURE",
@@ -197,21 +178,16 @@ SETTINGS_LEFT = {
     "crates/memstore-client/src/team_skills.rs": "TEAM_SKILLS",
     "crates/memstore-client/src/transcripts.rs": "CAPTURE",
     "crates/memstore-client/src/update.rs": "CLIENT_REPO CLIENT_UPDATE CLIENT_UPDATED INSTALL INSTALL_DIR REPO VERSION",
-    "crates/memstore-core/src/audit.rs": "AUDIT_FLUSH_SECS",
     "crates/memstore-core/src/auth/fetch.rs": "PRIVATE_ISSUER_CA",
     "crates/memstore-core/src/auth/iap.rs": "IAP_AUDIENCE IAP_JWKS_URL IAP_KEYS_TTL_SECS",
     "crates/memstore-core/src/auth/oidc.rs": "OIDC_ISSUER",
     "crates/memstore-core/src/auth/secret.rs": "IDP_SECRET_ SECRET_KEY",
     "crates/memstore-core/src/auth/tokens.rs": "API_KEYS AUTH0_ISSUER JWT_PUBLIC_KEY SUPER_ADMINS",
-    "crates/memstore-core/src/cell.rs": "CELL CELL_MAP",
     "crates/memstore-core/src/conflicts.rs": "CONFLICTS",
-    "crates/memstore-core/src/cpu.rs": "MAX_SEARCHES",
     "crates/memstore-core/src/freshness.rs": "FRESHNESS FRESHNESS_MARKS",
     "crates/memstore-core/src/genai_trace.rs": "TRACE_ORGS",
     "crates/memstore-core/src/people/directory.rs": "ADVICE_EVAL INSTRUCTIONS",
-    "crates/memstore-core/src/pins.rs": "PIN_MAX_AGE PIN_MAX_TTL PIN_TTL",
     "crates/memstore-core/src/platform.rs": "GLUE_DATABASE_PREFIX",
-    "crates/memstore-core/src/running.rs": "SHED_HIGH_PERCENT SHED_LOW_PERCENT STALL_STACKS",
     "crates/memstore-core/src/search/embed.rs":
         "EMBED EMBED_DIMS EMBED_KEY EMBED_KEY_FILE EMBED_MODEL EMBED_URL MODEL_DIR",
     "crates/memstore-core/src/search/embed_cache.rs": "EMBED_CACHE",

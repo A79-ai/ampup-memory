@@ -258,26 +258,11 @@ pub fn shed(what: &'static str) -> bool {
     true
 }
 
-/// The high- and low-water marks of memory in use, in bytes: `AMPUP_MEMORY_SHED_HIGH_PERCENT` (default 85) and
-/// `AMPUP_MEMORY_SHED_LOW_PERCENT` (default 75) of [`crate::metrics::memory_limit`]. None (never shed) without a
-/// limit, or with the high mark 0.
+/// The high- and low-water marks of memory in use, in bytes: 85% and 75% of [`crate::metrics::memory_limit`].
+/// None (never shed) without a limit.
 pub fn pressure_marks() -> Option<(usize, usize)> {
-    let pct = |name: &str, default: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(default)
-            .min(100)
-    };
-    let limit = crate::metrics::memory_limit()?;
-    let high = pct("AMPUP_MEMORY_SHED_HIGH_PERCENT", 85);
-    let low = pct("AMPUP_MEMORY_SHED_LOW_PERCENT", 75).min(high);
-    (high > 0).then(|| {
-        (
-            (limit as u128 * high as u128 / 100) as usize,
-            (limit as u128 * low as u128 / 100) as usize,
-        )
-    })
+    let limit = crate::metrics::memory_limit()? as u128;
+    Some(((limit * 85 / 100) as usize, (limit * 75 / 100) as usize))
 }
 
 /// Every quarter second, the memory in use (`in_use`, in bytes): past the high-water mark ([`pressure_marks`]) the
@@ -569,8 +554,7 @@ fn futex_wait(task: &std::path::Path) -> Option<String> {
 /// What the async workers are doing in a stall, as their stacks: a stall whose task holds a worker without listing
 /// itself ([`running`]) is named by the code it is in, and workers blocked on a lock it holds by where they wait.
 /// When a stall is noticed, each async worker (at most sixteen) is sent a signal whose handler records its stack's
-/// return addresses, and the watch's own thread names them. Once a stall. Linux only; off with
-/// `AMPUP_MEMORY_STALL_STACKS=0`.
+/// return addresses, and the watch's own thread names them. Once a stall. Linux only.
 mod stacks {
     /// `; stacks: running leaf <- caller <- ... | ×7 waiting ...` for the async workers, those on a CPU first, the
     /// same stack once with its count; an idle worker (parked in the runtime, nothing of ours on its stack) isn't
@@ -684,9 +668,6 @@ mod stacks {
 
         pub fn install() {
             INSTALLED.get_or_init(|| {
-                if std::env::var("AMPUP_MEMORY_STALL_STACKS").is_ok_and(|v| v == "0") {
-                    return false;
-                }
                 // SAFETY: a zeroed sigaction with a handler that only reads its own stack and stores into atomics.
                 unsafe {
                     let mut sa: libc::sigaction = std::mem::zeroed();

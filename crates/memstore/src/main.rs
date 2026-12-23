@@ -201,8 +201,7 @@ enum Cmd {
         /// (default ~/.ampup-memory), one caller, MCP at /mcp, bound to 127.0.0.1
         #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "~/.ampup-memory")]
         local: Option<String>,
-        /// Also serve every workspace side by side, each selected with x-memstore-org or ?org= (also
-        /// AMPUP_MEMORY_SERVE_WORKSPACES=1)
+        /// Also serve every workspace side by side, each selected with x-memstore-org or ?org=
         #[arg(long)]
         workspaces: bool,
         /// With --local: start it detached (output to DIR/logs/serve.log) and return once it is ready; nothing to do
@@ -212,12 +211,7 @@ enum Cmd {
         /// With --local: also listen on 127.0.0.1:PORT for callers with one of the org's reader or writer keys only
         /// (`apikey create --local-server`), never as this machine's admin and never without a key: for a front
         /// proxy on this machine to forward to. The Studio and /admin are not served there
-        #[arg(
-            long,
-            value_name = "PORT",
-            env = "AMPUP_MEMORY_KEYED_PORT",
-            requires = "local"
-        )]
+        #[arg(long, value_name = "PORT", requires = "local")]
         keyed_port: Option<u16>,
         /// The port, as PORT names it
         #[arg(long = "port", value_name = "PORT", conflicts_with = "port")]
@@ -236,8 +230,7 @@ enum Cmd {
     #[command(subcommand)]
     Service(ServiceCmd),
     /// What the local server's held keys (apps paired to it from elsewhere) wrote, waiting for your approval before it
-    /// joins the memory: `list`, `approve ID`, `reject ID`. Unapproved, each is dropped after AMPUP_MEMORY_HELD_DAYS
-    /// (default 14) days
+    /// joins the memory: `list`, `approve ID`, `reject ID`. Unapproved, each is dropped after 14 days
     #[command(subcommand)]
     Held(HeldCmd),
     /// Import ChatGPT, claude.ai or Gemini conversations, or a folder of notes, into a local memory, so it starts
@@ -1646,7 +1639,7 @@ fn main() -> Result<()> {
     // a session tool's first call overflowed it. Reserved, not committed, so the debug size costs nothing idle.
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if matches!(cli.command, Cmd::Serve { .. }) {
-        memstore::server::configure_runtime(&mut builder)?;
+        memstore::server::configure_runtime(&mut builder);
     }
     let rt = builder
         .enable_all()
@@ -4424,13 +4417,9 @@ fn on_local(dir: &std::path::Path, catalog: std::sync::Arc<dyn iceberg::Catalog>
     Store::new(catalog).with_index_base(local_index(dir))
 }
 
-/// Where a local store's search index lives: `index` in its directory, or `AMPUP_MEMORY_LOCAL_INDEX_URI` (a path,
-/// `s3://…` or `gs://…`), which puts it on object storage to measure searches the way a deployment reads them.
+/// Where a local store's search index lives: `index` in its directory.
 fn local_index(dir: &std::path::Path) -> String {
-    std::env::var("AMPUP_MEMORY_LOCAL_INDEX_URI")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| dir.join("index").display().to_string())
+    dir.join("index").display().to_string()
 }
 
 /// `memstore serve --local [DIR]`: everything under one directory on this machine. The one caller reads as

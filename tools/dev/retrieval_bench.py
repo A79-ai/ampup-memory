@@ -127,7 +127,7 @@ def environment(root, store):
                AMPUP_MEMORY_EMBED_CACHE=str(root / "embeddings"),
                AMPUP_MEMORY_CONFIG_DIR=str(root / "config"), AMPUP_MEMORY_EXTRACT="off",
                AMPUP_MEMORY_COMPILE="off", AMPUP_MEMORY_ADVICE_LEARN="off", AMPUP_MEMORY_DREAM="off",
-               AMPUP_MEMORY_MAINTAIN_SECS="0", AMPUP_MEMORY_KEEP_WARM_SECS="0",
+               AMPUP_MEMORY_MAINTAIN_SECS="0", AMPUP_MEMORY_STUDIO_PRELOAD="off",
                AMPUP_MEMORY_CATALOG_REFRESH_SECS="86400", LANCE_CPU_THREADS="2")
     return env
 

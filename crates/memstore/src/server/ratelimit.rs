@@ -2,15 +2,15 @@
 //! (by the identity the server verified), never for anything a caller merely says.
 //!
 //! `AMPUP_MEMORY_RATE_LIMIT` (e.g. `60/min`, or `60/min:120` for a burst of 120; unset or `off`: none) holds
-//! every caller; ingest keys get `AMPUP_MEMORY_INGEST_RATE_LIMIT` instead (unset: ten times the first). A
+//! every caller; ingest keys get ten times it. A
 //! bucket holds `burst` requests and refills at the rate; a request that finds it empty is answered 429
 //! with `Retry-After`.
 //!
 //! A batch costs what its requests one at a time would: a `/search` of 100 rows takes 100 tokens (at most a
 //! full bucket, so any batch the route takes can get through once the bucket refills).
 //!
-//! `AMPUP_MEMORY_HOOK_START_RATE` (default `6/min:20`; `off`: none) holds the sessions memstore's hook client starts
-//! for each person: a burst of twenty, then six a minute. A start past it is answered at once that it isn't recorded
+//! [`HOOK_START_RATE`] holds the sessions memstore's hook client starts for each person, unless
+//! `AMPUP_MEMORY_RATE_LIMIT` is `off`: a burst of twenty, then six a minute. A start past it is answered at once that it isn't recorded
 //! (a tool answer with `not_recorded` and `retry_after_secs` in its `_meta`), nothing read or written: that agent's
 //! session goes without memory. People at work start a few sessions a minute at most; a script running dozens of
 //! headless agents under one person's sign-in starts dozens.
@@ -18,24 +18,21 @@
 //! The buckets live in this server's memory: each replica limits on its own, so behind a load balancer
 //! with N replicas a caller gets up to N times the limit.
 //!
-//! Apart from the rate, how much a server takes on at once (`off` lifts a cap):
-//! - `AMPUP_MEMORY_MAX_CONNECTIONS` (default 4096): open connections per port. Past it a new connection is answered
+//! Apart from the rate, how much a server takes on at once ([`Caps`]):
+//! - 4096 open connections per port. Past it a new connection is answered
 //!   503 and closed.
-//! - `AMPUP_MEMORY_MAX_IN_FLIGHT` (default 1024): requests being answered at once per port. Past it a request is
+//! - 1024 requests being answered at once per port. Past it a request is
 //!   answered 503 with `Retry-After`, before its body is read. The probes (`/ready`, `/health`, `/healthz`) are
 //!   always answered.
-//! - `AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER` (default 64): requests one caller (the same key or person as the rate)
-//!   has under way at once, of which memstore's hook client's (`/mcp/hook` and its other calls) may hold five eighths:
+//! - 64 requests one caller (the same key or person as the rate) has under way at once, of which memstore's hook client's (`/mcp/hook` and its other calls) may hold five eighths:
 //!   a person's agents can't crowd out their console and MCP calls, and what one person has under way stays the cap.
 //!   Past it a request is answered 429 with `Retry-After`, before its body is read.
-//! - `AMPUP_MEMORY_MAX_SEARCHES` (default: the CPUs this server may use, at least 2): searches (`search_memory`,
-//!   `/search`) answered at once, and all but one of them at most one caller's. The rest wait their turn, in the
+//! - As many searches as the CPUs this server may use, at least 2 (`search_memory`, `/search`), answered at once, and all but one of them at most one caller's. The rest wait their turn, in the
 //!   order they came, rather than all scan at once and each take many times as long: a caller's burst of twenty
 //!   searches no longer holds up everyone else's. Within those turns, a search's CPU-bound steps (a scan of facts no
 //!   index holds yet, as while an index is rebuilt) run off the async workers, at most one fewer than the CPUs at once
-//!   and never more than this cap (`memstore_core::cpu`), so they leave a core to every other request.
-//! - `AMPUP_MEMORY_MAX_HOOKS` (default: two for each CPU this server may use, at least four): requests of memstore's
-//!   hook client answered at once on this server (`/mcp/hook`, and its calls elsewhere by its `User-Agent`), and all
+//!   (`memstore_core::cpu`), so they leave a core to every other request.
+//! - Two for each CPU this server may use, at least four, requests of memstore's hook client answered at once on this server (`/mcp/hook`, and its calls elsewhere by its `User-Agent`), and all
 //!   but one of them at most one caller's. Past it a hook request waits at most a quarter second for a turn, then is
 //!   answered busy (503 with `Retry-After`; on `/mcp`, a tool answer saying so): a burst of one person's agents gets
 //!   no advice for a while rather than slowing everyone's console and MCP reads, which never wait for these turns. A
@@ -98,7 +95,7 @@ impl Limit {
 pub enum Class {
     Default,
     Ingest,
-    /// Sessions memstore's hook client starts (`AMPUP_MEMORY_HOOK_START_RATE`).
+    /// Sessions memstore's hook client starts ([`HOOK_START_RATE`]).
     HookStart,
 }
 
@@ -135,7 +132,7 @@ pub struct Limiter {
     /// Requests each caller has under way, by the same id as its bucket.
     under_way: Arc<Mutex<HashMap<String, usize>>>,
     searches: Turns,
-    /// Hook requests answered at once on this server (`AMPUP_MEMORY_MAX_HOOKS`), each caller's share of them, and
+    /// Hook requests answered at once on this server ([`Caps::hooks`]), each caller's share of them, and
     /// how many found none free.
     hooks: Turns,
     hooks_shed: std::sync::atomic::AtomicUsize,
@@ -143,26 +140,29 @@ pub struct Limiter {
     hooks_shed_after_pin: std::sync::atomic::AtomicUsize,
 }
 
-/// How much a server takes on at once: see the module's notes. None: no cap.
+/// How much a server takes on at once: see the module's notes.
 #[derive(Clone, Copy, Debug)]
 pub struct Caps {
-    pub connections: Option<usize>,
-    pub in_flight: Option<usize>,
-    pub per_caller: Option<usize>,
+    pub connections: usize,
+    pub in_flight: usize,
+    pub per_caller: usize,
     pub header_timeout: Option<Duration>,
-    pub searches: Option<usize>,
-    pub hooks: Option<usize>,
+    pub searches: usize,
+    pub hooks: usize,
 }
 
 impl Default for Caps {
     fn default() -> Self {
+        use crate::settings::fixed;
         Caps {
-            connections: Some(4096),
-            in_flight: Some(1024),
-            per_caller: Some(64),
-            header_timeout: Some(Duration::from_secs(660)),
-            searches: Some(cpus().max(2)),
-            hooks: Some((HOOKS_PER_CPU * cpus()).max(4)),
+            connections: 4096,
+            in_flight: fixed("max_in_flight", 1024),
+            per_caller: fixed("max_in_flight_per_caller", 64),
+            header_timeout: crate::settings::HEADER_TIMEOUT_SECS
+                .get()
+                .map(Duration::from_secs),
+            searches: cpus().max(2),
+            hooks: fixed("max_hooks", (HOOKS_PER_CPU * cpus()).max(4)),
         }
     }
 }
@@ -172,14 +172,13 @@ fn cpus() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get())
 }
 
-/// Hook requests answered at once on this server for each CPU it may use (`AMPUP_MEMORY_MAX_HOOKS`'s default). It
+/// Hook requests answered at once on this server for each CPU it may use. It
 /// bounds a burst, it doesn't promise the rest of the server stays idle: on a deployment of 3.5 CPUs, spans with 5 to
 /// 10 requests under way used 1.5 to 2.75 CPUs, and a busy hook on a large memory can take most of a CPU. A team's own
-/// traffic had fewer than five under way in 99% of five-minute spans over a week, so a lower cap would shed it; a
-/// deployment that sees hooks crowd its pages sets `AMPUP_MEMORY_MAX_HOOKS` to its CPUs or fewer.
+/// traffic had fewer than five under way in 99% of five-minute spans over a week, so a lower cap would shed it.
 const HOOKS_PER_CPU: usize = 2;
 
-/// The sessions memstore's hook client starts for one person (`AMPUP_MEMORY_HOOK_START_RATE`'s default): twenty at
+/// The sessions memstore's hook client starts for one person: twenty at
 /// once, then six a minute. Over a week of a team's traffic the busiest person at work started 7 in a minute and 15 in
 /// ten; a script of three headless agents at a time, 34 in three minutes. Both fit; forty agents in a loop don't.
 const HOOK_START_RATE: Limit = Limit {
@@ -195,39 +194,10 @@ const HOOK_WAIT: Duration = Duration::from_millis(250);
 /// agents goes quiet for a while, short enough that their next session's hooks find the memory again.
 pub const HOOK_RETRY_SECS: u64 = 10;
 
-impl Caps {
-    /// From `AMPUP_MEMORY_MAX_CONNECTIONS`, `AMPUP_MEMORY_MAX_IN_FLIGHT`, `AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER` and
-    /// `AMPUP_MEMORY_HEADER_TIMEOUT_SECS`, each a positive number (`off`: no cap), else the defaults.
-    pub fn from_env() -> Result<Caps> {
-        let d = Caps::default();
-        let cap = |k: &str, default: Option<usize>| -> Result<Option<usize>> {
-            match std::env::var(k).ok().map(|v| v.trim().to_string()) {
-                None => Ok(default),
-                Some(v) if v.is_empty() => Ok(default),
-                Some(v) if v.eq_ignore_ascii_case("off") => Ok(None),
-                Some(v) => match v.parse::<usize>() {
-                    Ok(n) if n > 0 => Ok(Some(n)),
-                    _ => anyhow::bail!("{k} is a positive number, or off"),
-                },
-            }
-        };
-        let secs = d.header_timeout.map(|t| t.as_secs() as usize);
-        Ok(Caps {
-            connections: cap("AMPUP_MEMORY_MAX_CONNECTIONS", d.connections)?,
-            in_flight: cap("AMPUP_MEMORY_MAX_IN_FLIGHT", d.in_flight)?,
-            per_caller: cap("AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER", d.per_caller)?,
-            header_timeout: cap("AMPUP_MEMORY_HEADER_TIMEOUT_SECS", secs)?
-                .map(|s| Duration::from_secs(s as u64)),
-            searches: cap("AMPUP_MEMORY_MAX_SEARCHES", d.searches)?,
-            hooks: cap("AMPUP_MEMORY_MAX_HOOKS", d.hooks)?,
-        })
-    }
-}
-
-/// Turns of searches (`AMPUP_MEMORY_MAX_SEARCHES`) or of hook requests (`AMPUP_MEMORY_MAX_HOOKS`, [`Limiter::hook`]): how
+/// Turns of searches ([`Caps::searches`]) or of hook requests ([`Caps::hooks`], [`Limiter::hook`]): how
 /// many are answered at once on this server, and each caller's share of them.
 ///
-/// Searches answered at once on this server (`AMPUP_MEMORY_MAX_SEARCHES`), and each caller's share of them. A search
+/// Searches answered at once on this server, and each caller's share of them. A search
 /// scans vector and keyword indexes on every core it can get: twenty at once on a few cores each take many times
 /// as long as one, and the scans thrash each other's caches. Past the cap a search waits, in the order they came;
 /// a caller's own searches wait in its lane (all but one of the turns) before they join that queue, so a caller
@@ -237,27 +207,24 @@ impl Caps {
 struct Turns {
     /// What waits for a turn, as its log line says it: `search`, `hook`.
     what: &'static str,
-    all: Option<Arc<tokio::sync::Semaphore>>,
+    all: Arc<tokio::sync::Semaphore>,
     cap: usize,
     per_caller: usize,
     lanes: Arc<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>>,
 }
 
 impl Turns {
-    fn new(what: &'static str, cap: Option<usize>) -> Self {
+    fn new(what: &'static str, cap: usize) -> Self {
         Turns {
             what,
-            all: cap.map(|n| Arc::new(tokio::sync::Semaphore::new(n))),
-            cap: cap.unwrap_or_default(),
-            per_caller: cap.map_or(0, |n| n.saturating_sub(1).max(1)),
+            all: Arc::new(tokio::sync::Semaphore::new(cap)),
+            cap,
+            per_caller: cap.saturating_sub(1).max(1),
             lanes: Default::default(),
         }
     }
 
     async fn enter(&self, who: &str) -> Turn {
-        let Some(all) = &self.all else {
-            return Turn::default();
-        };
         let t = Instant::now();
         let lane = {
             let mut lanes = self.lanes.lock().unwrap();
@@ -274,7 +241,7 @@ impl Turns {
         };
         // Neither is ever closed.
         let mine = lane.acquire_owned().await.ok();
-        let any = all.clone().acquire_owned().await.ok();
+        let any = self.all.clone().acquire_owned().await.ok();
         let waited = t.elapsed();
         if waited >= SEARCH_WAIT_SAID {
             // Whose searches ran or waited meanwhile: each caller's searches under way (running or waiting).
@@ -436,7 +403,7 @@ impl Drop for UnderWay {
     }
 }
 
-/// The share of a caller's requests under way (`AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER`) memstore's hook client's
+/// The share of a caller's requests under way ([`Caps::per_caller`]) memstore's hook client's
 /// (`/mcp/hook` and its other calls) may hold: five eighths, at least one.
 const HOOK_SHARE: (usize, usize) = (5, 8);
 
@@ -446,16 +413,17 @@ fn hook_cap(cap: usize) -> usize {
 
 impl Limiter {
     pub fn new(default: Option<Limit>, ingest: Option<Limit>) -> Self {
+        let caps = Caps::default();
         Limiter {
             default,
             ingest,
             starts: Some(HOOK_START_RATE),
             starts_refused: Default::default(),
             buckets: Mutex::new((HashMap::new(), PRUNE_AT)),
-            caps: Caps::default(),
+            caps,
             under_way: Default::default(),
-            searches: Turns::new("search", Caps::default().searches),
-            hooks: Turns::new("hook", Caps::default().hooks),
+            searches: Turns::new("search", caps.searches),
+            hooks: Turns::new("hook", caps.hooks),
             hooks_shed: Default::default(),
             hooks_shed_after_pin: Default::default(),
         }
@@ -471,14 +439,11 @@ impl Limiter {
     }
 
     /// A turn for a hook request of `who`'s (the id its bucket has), at most [`HOOK_WAIT`] away: memstore's hook
-    /// client's requests hold at most `AMPUP_MEMORY_MAX_HOOKS` of the server at once, all but one of them at most one
+    /// client's requests hold at most [`Caps::hooks`] of the server at once, all but one of them at most one
     /// caller's, so a burst of one person's agents leaves the server's CPUs to the console and MCP reads (which never
     /// wait for a hook's turn) and leaves a turn to everyone else's hooks. None: none was free in time, and the
     /// request is answered busy at once ([`HOOK_RETRY_SECS`]).
     pub async fn hook(&self, who: &str) -> Option<Turn> {
-        if self.hooks.all.is_none() {
-            return Some(Turn::default());
-        }
         let turn = tokio::time::timeout(HOOK_WAIT, self.hooks.enter(who))
             .await
             .ok();
@@ -502,7 +467,7 @@ impl Limiter {
     }
 
     /// A hook's session start for `who` (the id its bucket has), if it is within their rate
-    /// (`AMPUP_MEMORY_HOOK_START_RATE`); else how long until one more is.
+    /// ([`HOOK_START_RATE`]); else how long until one more is.
     pub fn hook_start(&self, who: &str) -> std::result::Result<(), Duration> {
         let taken = self.take(Class::HookStart, who, 1);
         if taken.is_err() {
@@ -546,19 +511,18 @@ impl Limiter {
     }
 
     /// Count one more request under way for `who` (the id its bucket has); None when it already has the most
-    /// a caller may (`AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER`).
+    /// a caller may ([`Caps::per_caller`]).
     pub fn begin(&self, who: &str, hook: bool) -> Option<UnderWay> {
         let mut m = self.under_way.lock().unwrap();
         let hooks = format!("{who} hooks");
-        if let Some(cap) = self.caps.per_caller {
-            if m.get(who).copied().unwrap_or(0) >= cap {
-                return None;
-            }
-            // A caller's hooks may hold [`HOOK_SHARE`] of their cap at most: the rest is always there for the
-            // same person's console pages and MCP calls.
-            if hook && m.get(&hooks).copied().unwrap_or(0) >= hook_cap(cap) {
-                return None;
-            }
+        let cap = self.caps.per_caller;
+        if m.get(who).copied().unwrap_or(0) >= cap {
+            return None;
+        }
+        // A caller's hooks may hold [`HOOK_SHARE`] of their cap at most: the rest is always there for the same
+        // person's console pages and MCP calls.
+        if hook && m.get(&hooks).copied().unwrap_or(0) >= hook_cap(cap) {
+            return None;
         }
         let mut counts = vec![who.to_string()];
         if hook {
@@ -573,15 +537,13 @@ impl Limiter {
         })
     }
 
-    /// From `AMPUP_MEMORY_RATE_LIMIT` and `AMPUP_MEMORY_INGEST_RATE_LIMIT` (or the specs given in their place).
-    pub fn configured(default: Option<String>, ingest: Option<String>) -> Result<Self> {
-        let var = |given: Option<String>, k: &str| given.or_else(|| std::env::var(k).ok());
-        let default = Limit::parse(&var(default, "AMPUP_MEMORY_RATE_LIMIT").unwrap_or_default())
-            .context("AMPUP_MEMORY_RATE_LIMIT")?;
-        let ingest = match var(ingest, "AMPUP_MEMORY_INGEST_RATE_LIMIT") {
-            Some(s) => Limit::parse(&s).context("AMPUP_MEMORY_INGEST_RATE_LIMIT")?,
-            None => default.map(|d| d.times(10.0)),
-        };
+    /// From `AMPUP_MEMORY_RATE_LIMIT` (or the spec given in its place).
+    pub fn configured(given: Option<String>) -> Result<Self> {
+        let spec = given
+            .or_else(|| crate::settings::RATE_LIMIT.given())
+            .unwrap_or_default();
+        let default = Limit::parse(&spec).context("AMPUP_MEMORY_RATE_LIMIT")?;
+        let ingest = default.map(|d| d.times(10.0));
         if let Some(d) = default {
             eprintln!(
                 "rate limit per key and per person, on this replica: {:.2}/s, burst {} (ingest keys: {})",
@@ -593,18 +555,8 @@ impl Limiter {
                 ))
             );
         }
-        let caps = Caps::from_env()?;
-        let starts = match std::env::var("AMPUP_MEMORY_HOOK_START_RATE") {
-            Ok(s) if !s.trim().is_empty() => {
-                Limit::parse(&s).context("AMPUP_MEMORY_HOOK_START_RATE")?
-            }
-            _ => Some(HOOK_START_RATE),
-        };
         Ok(Limiter {
-            caps,
-            starts,
-            searches: Turns::new("search", caps.searches),
-            hooks: Turns::new("hook", caps.hooks),
+            starts: (!spec.trim().eq_ignore_ascii_case("off")).then_some(HOOK_START_RATE),
             ..Limiter::new(default, ingest)
         })
     }

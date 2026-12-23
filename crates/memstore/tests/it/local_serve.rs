@@ -52,6 +52,16 @@ pub(crate) fn home_of(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 pub(crate) async fn serve_local(dir: &std::path::Path, port: u16, env: &[(&str, &str)]) -> Server {
+    serve_local_with(dir, port, &[], env).await
+}
+
+/// [`serve_local`] with more `flags`.
+async fn serve_local_with(
+    dir: &std::path::Path,
+    port: u16,
+    flags: &[&str],
+    env: &[(&str, &str)],
+) -> Server {
     let models = format!("{}/.cache/memstore/models", std::env::var("HOME").unwrap());
     let child = Command::new(env!("CARGO_BIN_EXE_ampup-memory"))
         .env("HOME", home_of(dir))
@@ -62,6 +72,7 @@ pub(crate) async fn serve_local(dir: &std::path::Path, port: u16, env: &[(&str, 
         .args(["serve", "--local"])
         .arg(dir)
         .args(["org", &port.to_string()])
+        .args(flags)
         .env_remove("AMPUP_MEMORY_CALLER_IDENTITY")
         .env_remove("MEMSTORE_CALLER_IDENTITY")
         .env_remove("AMPUP_MEMORY_SERVE_BIND")
@@ -388,16 +399,14 @@ async fn the_keyed_port_answers_the_orgs_keys_alone_and_never_as_its_admin() {
     let dir = tempfile::tempdir().unwrap();
     remember(dir.path(), "billing export", "priya").await;
     let (port, keyed) = (free_port(), free_port());
-    let keyed_env = keyed.to_string();
+    let keyed_flag = keyed.to_string();
     // A browser extension's origin is listed for the keyed port; here, a page on another port of this machine.
     let page = "https://localhost:8443";
-    let _server = serve_local(
+    let _server = serve_local_with(
         dir.path(),
         port,
-        &[
-            ("AMPUP_MEMORY_KEYED_PORT", keyed_env.as_str()),
-            ("AMPUP_MEMORY_ALLOWED_ORIGINS", page),
-        ],
+        &["--keyed-port", &keyed_flag],
+        &[("AMPUP_MEMORY_ALLOWED_ORIGINS", page)],
     )
     .await;
     let http = reqwest::Client::new();
@@ -590,15 +599,13 @@ async fn found_later(port: u16, query: &str, word: &str) -> bool {
 async fn a_held_keys_writes_reach_no_one_before_the_person_approves_them() {
     let dir = tempfile::tempdir().unwrap();
     let (port, keyed) = (free_port(), free_port());
-    let keyed_env = keyed.to_string();
-    let _server = serve_local(
+    let keyed_flag = keyed.to_string();
+    let _server = serve_local_with(
         dir.path(),
         port,
+        &["--keyed-port", &keyed_flag],
         // No model: what the safety check finds is the rules' alone.
-        &[
-            ("AMPUP_MEMORY_KEYED_PORT", keyed_env.as_str()),
-            ("AMPUP_MEMORY_LLM", "off"),
-        ],
+        &[("AMPUP_MEMORY_LLM", "off")],
     )
     .await;
     let http = reqwest::Client::new();
