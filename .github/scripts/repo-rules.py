@@ -82,7 +82,6 @@ SETTINGS_LEFT = {
     "crates/memstore/src/answer.rs": "ANSWER_AT",
     "crates/memstore/src/audit_sink.rs": "AUDIT_SINK",
     "crates/memstore/src/auto_review.rs": "AUTO_REVIEW_EVERY",
-    "crates/memstore/src/brief.rs": "BRIEF_RECENT_DAYS",
     "crates/memstore/src/browse.rs": "WHOLE_LISTINGS",
     "crates/memstore/src/cloud_build.rs": "CLOUD_BIN CLOUD_URL PLATFORM TARGET",
     "crates/memstore/src/compile.rs":
@@ -114,7 +113,7 @@ SETTINGS_LEFT = {
     "crates/memstore/src/harness/dataset.rs": "DATASETS",
     "crates/memstore/src/import/mod.rs": "LOCAL_INDEX_URI",
     "crates/memstore/src/keep.rs": "KEEP SHARE_END_ON_BASIS_LOSS SHARE_PEOPLE",
-    "crates/memstore/src/learned_from.rs": "SOURCES_INDEX_BYTES SOURCES_ORACLE",
+    "crates/memstore/src/learned_from.rs": "SOURCES_INDEX_BYTES",
     "crates/memstore/src/mail.rs": "MAIL_FROM MAIL_URL",
     "crates/memstore/src/main.rs":
         "AGENT_ADMIN_KEY_FILE AGENT_ALLOW_UNSIGNED AGENT_ALSO_DEPLOYMENTS AGENT_CONTAINER AGENT_COSIGN_KEY "
@@ -122,7 +121,7 @@ SETTINGS_LEFT = {
         "AGENT_HEALTH_TIMEOUT_SECONDS AGENT_HEALTH_TOKEN_FILE AGENT_HEALTH_URL AGENT_IMAGE_REPOSITORY "
         "AGENT_KUBE_API AGENT_NAMESPACE AGENT_POLL_SECONDS AGENT_REGISTRY_AUTH AGENT_REGISTRY_URL "
         "AGENT_ROLLOUT_TIMEOUT_SECONDS AGENT_SIGNATURE_REPOSITORY AGENT_STATE AGENT_SUPPORT_POLL_SECONDS "
-        "AGENT_TARGET AGENT_TOFU AGGREGATE_MODEL BACKFILL_REDO CLIENT_UPDATE CONTROL_PLANE_KEY CONTROL_PLANE_URL "
+        "AGENT_TARGET AGENT_TOFU BACKFILL_REDO CLIENT_UPDATE CONTROL_PLANE_KEY CONTROL_PLANE_URL "
         "DREAM_SCHEDULE_TICK EVAL_GROUPS EXTRACT_PRICE KEYED_PORT LOCAL_INDEX_URI PLATFORM SERVE_BIND "
         "TELEMETRY_MIRROR TOKEN URL VERSION",
     "crates/memstore/src/note_facts.rs": "NOTE_FACTS_SECS",
@@ -139,10 +138,9 @@ SETTINGS_LEFT = {
     "crates/memstore/src/server/atlas.rs": "ATLAS_PER_DAY",
     "crates/memstore/src/server/cell.rs": "CELL_MAX_READS CELL_READ_TIMEOUT_SECS CELL_URLS",
     "crates/memstore/src/server/compaction.rs":
-        "AGGREGATES_COMPACT COMPACT DAY_COMPACT DAY_COMPACT_FIRST_SECS DAY_COMPACT_SECS DAY_COMPACT_TABLES "
+        "COMPACT DAY_COMPACT DAY_COMPACT_FIRST_SECS DAY_COMPACT_SECS DAY_COMPACT_TABLES "
         "DIRECTORY_COMPACT DIRECTORY_COMPACT_SECS FACTS_TAIL_BASE_BYTES FACTS_TAIL_FILES FACTS_TAIL_SECS "
         "LEDGER_COMPACT LEDGER_TAIL_BASE_BYTES LEDGER_TAIL_FILES LEDGER_TAIL_SECS",
-    "crates/memstore/src/server/conflict_ops.rs": "CONFLICTS_ORACLE",
     "crates/memstore/src/server/dream_review.rs": "DREAM_WAIT_DAYS",
     "crates/memstore/src/server/fact_search.rs": "RANK_GROUP",
     "crates/memstore/src/server/home.rs": "HOME_AHEAD_SECS HOME_IDLE_RENEW_SECS HOME_WATCHED_SECS",
@@ -200,13 +198,12 @@ SETTINGS_LEFT = {
     "crates/memstore-client/src/advice_traces.rs": "CAPTURE",
     "crates/memstore-client/src/aider.rs": "AIDER",
     "crates/memstore-client/src/answer.rs": "AUTOANSWER AUTOANSWER_AWAY",
-    "crates/memstore-client/src/client.rs":
-        "CONFIG_DIR CONTEXT LAUNCHER LOGIN_ORG_FROM_ENV LOGIN_PORT ORG TEAM TOKEN URL",
+    "crates/memstore-client/src/client.rs": "CONFIG_DIR CONTEXT LAUNCHER LOGIN_PORT ORG TEAM TOKEN URL",
     "crates/memstore-client/src/hook.rs":
         "CAPTURE CONSOLE_URL HOOKS HOOK_DETACHED ORG QUICK_RATE RECALL SCOPE SPLIT STARTER "
         "STEP_ADVICE_MAX_AGE_SECS TASK_CUTS TEAM TOKEN URL",
     "crates/memstore-client/src/hook_install.rs": "ORG SCOPE TEAM TOKEN URL",
-    "crates/memstore-client/src/index.rs": "CAPTURE CONSOLE_URL INDEX_DUMP INDEX_DUMP_ONLY",
+    "crates/memstore-client/src/index.rs": "CAPTURE CONSOLE_URL",
     "crates/memstore-client/src/init.rs": "MANAGED_SETTINGS OTEL_INIT",
     "crates/memstore-client/src/init/telemetry.rs": "ORG TELEMETRY_MANAGED URL",
     "crates/memstore-client/src/local.rs":
@@ -229,18 +226,14 @@ SETTINGS_LEFT = {
     "crates/memstore-core/src/fact_rows.rs": "DECODED_FACTS_BYTES",
     "crates/memstore-core/src/freshness.rs": "FRESHNESS FRESHNESS_MARKS",
     "crates/memstore-core/src/genai_trace.rs": "TRACE_ORGS",
-    "crates/memstore-core/src/governance.rs": "GOVERNANCE_ORACLE PROPOSALS_SHADOW",
     "crates/memstore-core/src/lib.rs":
-        "BODY_TTL_MS CACHE_BYTES CHECK_PLAN DIRECTORY_LAG_MS DIRECTORY_SNAPSHOT_EVERY HARD_STALENESS_MS "
-        "MAINTAIN_GRACE_SECS MAINTAIN_KEEP OWNERS_ORACLE SLOW_VISIBILITY_MS VIS_FULL_EVERY_SECS VIS_ORACLE "
-        "VIS_REFRESH_MS",
+        "BODY_TTL_MS CACHE_BYTES DIRECTORY_LAG_MS DIRECTORY_SNAPSHOT_EVERY HARD_STALENESS_MS MAINTAIN_GRACE_SECS "
+        "MAINTAIN_KEEP SLOW_VISIBILITY_MS VIS_FULL_EVERY_SECS VIS_REFRESH_MS",
     "crates/memstore-core/src/loads.rs": "PLATFORM TABLE_UPDATES_PER_10S",
-    "crates/memstore-core/src/offboard.rs": "AGGREGATES_KEEP_SECS STOP_AFTER_REWRITE STOP_BEFORE_REWRITE",
     "crates/memstore-core/src/people/directory.rs": "ADVICE_EVAL INSTRUCTIONS",
     "crates/memstore-core/src/pins.rs": "PIN_MAX_AGE PIN_MAX_TTL PIN_TTL",
     "crates/memstore-core/src/platform.rs":
-        "CATALOG_FRESH_SECS GLUE_DATABASE_PREFIX GOOGLE_API PLATFORM REST_PROPS REST_URI SNOWFLAKE_API "
-        "SPCS_TOKEN_FILE WAREHOUSE",
+        "CATALOG_FRESH_SECS GLUE_DATABASE_PREFIX PLATFORM REST_PROPS REST_URI WAREHOUSE",
     "crates/memstore-core/src/priority.rs":
         "BACKGROUND_COMMIT_WAIT_MS BACKGROUND_HEAVY BACKGROUND_LOADS BACKGROUND_YIELD_MS",
     "crates/memstore-core/src/query/sql.rs": "SQL_METRIC_MB SQL_METRIC_SECS",
@@ -272,7 +265,6 @@ SETTINGS_LEFT = {
     "crates/memstore-core/src/workspace.rs": "MAX_EPISODES",
     "crates/memstore-front/src/engine.rs": "EMBED EXTRACT_GOAL_BLIND TELEMETRY",
     "crates/memstore-front/src/front/tailscale.rs": "TAILSCALE",
-    "crates/memstore-front/src/oauth/cimd.rs": "PERSONAL_TEST_CIMD_ROOT",
     "crates/memstore-front/src/origins.rs": "ALLOWED_ORIGINS",
     "crates/memstore-front/src/personal/status.rs": "DEPLOYMENT_CREDENTIAL EMBED LOG_FILE TELEMETRY",
 }

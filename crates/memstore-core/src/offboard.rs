@@ -964,9 +964,10 @@ impl Store {
             };
             forget(self);
             // Tests: a run killed right after the commit, before the replaced files are deleted.
-            if std::env::var("AMPUP_MEMORY_STOP_AFTER_REWRITE").is_ok_and(|t| t == name) {
+            #[cfg(debug_assertions)]
+            if crate::settings::test("stop_after_rewrite").is_some_and(|t| t == name) {
                 anyhow::bail!(
-                    "stopped after committing the rewrite of {ns}.{name} (AMPUP_MEMORY_STOP_AFTER_REWRITE)"
+                    "stopped after committing the rewrite of {ns}.{name} (stop_after_rewrite)"
                 );
             }
             step("sweep: expiring the replaced snapshots, deleting the files only they referenced");
@@ -2873,10 +2874,9 @@ impl Store {
             crate::search::drop_namespace_index_keeping_vectors(self, ns).await?;
         }
         // Tests: a run killed before this table's rewrite (the episodes': after their bodies went, before their rows).
-        if erasing && std::env::var("AMPUP_MEMORY_STOP_BEFORE_REWRITE").is_ok_and(|t| t == name) {
-            anyhow::bail!(
-                "stopped before rewriting {ns}.{name} (AMPUP_MEMORY_STOP_BEFORE_REWRITE)"
-            );
+        #[cfg(debug_assertions)]
+        if erasing && crate::settings::test("stop_before_rewrite").is_some_and(|t| t == name) {
+            anyhow::bail!("stopped before rewriting {ns}.{name} (stop_before_rewrite)");
         }
         // A logged answer or feedback citing an episode no longer stored at all (logged while an earlier erasure
         // ran) goes too: what is stored is read once the tables before them are rewritten.

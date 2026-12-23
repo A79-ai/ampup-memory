@@ -1084,7 +1084,7 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
                 &limited,
                 dir.path(),
                 &issuer,
-                &[("AMPUP_MEMORY_STOP_AFTER_REWRITE", "ledger")],
+                &[("AMPUP_MEMORY_TEST", "stop_after_rewrite=ledger")],
             )
             .await;
             let (status, body) = admin_as(&stops.url, ADMIN_KEY, &delete).await;

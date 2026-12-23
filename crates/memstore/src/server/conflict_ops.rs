@@ -615,16 +615,9 @@ async fn open_conflicted(
 }
 
 /// Whether [`open_conflicted`] checks what it read from the facts table's rows against the search index, and serves
-/// the index's when they differ (`AMPUP_MEMORY_CONFLICTS_ORACLE`: `1` on, `0` off; on by default in debug builds).
+/// the index's when they differ (debug builds alone).
 fn conflicts_oracle() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        match std::env::var("AMPUP_MEMORY_CONFLICTS_ORACLE").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => cfg!(debug_assertions),
-        }
-    });
-    *ON
+    cfg!(debug_assertions)
 }
 
 /// The facts recorded in conflict, open now, that `who` may read, through the search index.

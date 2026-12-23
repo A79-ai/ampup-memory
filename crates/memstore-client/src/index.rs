@@ -3072,45 +3072,6 @@ async fn insights(
     let fb = feedback_asked(sessions);
     let sc = schema_asked(sessions, usage);
     let (qa, q_from, q_total) = questions_asked(sessions);
-    // What each pass is asked, for an evaluation to replay on other models (`AMPUP_MEMORY_INDEX_DUMP=<dir>`): the
-    // prompt, the answer's schema and the items, as the model gets them. Kept on this machine only.
-    if let Ok(dir) = std::env::var("AMPUP_MEMORY_INDEX_DUMP") {
-        let dir = PathBuf::from(dir);
-        let _ = std::fs::create_dir_all(&dir);
-        for (name, prompt, schema, asked) in [
-            (
-                "feedback",
-                feedback_prompt(&fb).unwrap_or_default(),
-                feedback_schema(),
-                &fb,
-            ),
-            (
-                "schema",
-                schema_prompt(&sc).unwrap_or_default(),
-                schema_schema(),
-                &sc,
-            ),
-            (
-                "questions",
-                questions_prompt(&qa).unwrap_or_default(),
-                questions_schema(),
-                &qa,
-            ),
-        ] {
-            let v = json!({"pass": name, "prompt": prompt, "schema": schema, "asked": asked});
-            if let Err(e) = std::fs::write(dir.join(format!("{name}.json")), v.to_string()) {
-                eprintln!(
-                    "Couldn't write the {name} pass's input to {}: {e}",
-                    dir.display()
-                );
-            }
-        }
-        eprintln!("Wrote the passes' inputs to {}", dir.display());
-        // Captured for an evaluation only: no model is asked.
-        if std::env::var("AMPUP_MEMORY_INDEX_DUMP_ONLY").is_ok_and(|v| v == "1") {
-            return json!({"skipped": "inputs dumped only (AMPUP_MEMORY_INDEX_DUMP_ONLY=1)"});
-        }
-    }
     let feedback = match fb.is_empty() {
         true => json!({"candidates": 0, "advice": [], "note": "no message read as feedback"}),
         false => {

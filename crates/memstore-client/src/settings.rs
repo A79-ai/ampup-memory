@@ -259,6 +259,84 @@ static REMOVED: &[(&str, Gone)] = &[
         Gone::Now("each server keeps its own answers"),
     ),
     (
+        "AMPUP_MEMORY_VIS_ORACLE",
+        Gone::Now("this check runs in debug builds alone"),
+    ),
+    (
+        "AMPUP_MEMORY_OWNERS_ORACLE",
+        Gone::Now("this check runs in debug builds alone"),
+    ),
+    (
+        "AMPUP_MEMORY_GOVERNANCE_ORACLE",
+        Gone::Now("this check runs in debug builds alone"),
+    ),
+    (
+        "AMPUP_MEMORY_CONFLICTS_ORACLE",
+        Gone::Now("this check runs in debug builds alone"),
+    ),
+    (
+        "AMPUP_MEMORY_SOURCES_ORACLE",
+        Gone::Now("this check runs in debug builds alone"),
+    ),
+    (
+        "AMPUP_MEMORY_PROPOSALS_SHADOW",
+        Gone::Now("this check runs in debug builds alone"),
+    ),
+    (
+        "AMPUP_MEMORY_CHECK_PLAN",
+        Gone::Now("this check runs in debug builds alone"),
+    ),
+    (
+        "AMPUP_MEMORY_STOP_AFTER_REWRITE",
+        Gone::Now("no release stops a purge halfway"),
+    ),
+    (
+        "AMPUP_MEMORY_STOP_BEFORE_REWRITE",
+        Gone::Now("no release stops a purge halfway"),
+    ),
+    (
+        "AMPUP_MEMORY_GOOGLE_API",
+        Gone::Now("Google's own addresses are called"),
+    ),
+    (
+        "AMPUP_MEMORY_SNOWFLAKE_API",
+        Gone::Now("SNOWFLAKE_HOST is called"),
+    ),
+    (
+        "AMPUP_MEMORY_SPCS_TOKEN_FILE",
+        Gone::Now("the token is read where Snowflake puts it"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_DUMP",
+        Gone::Now("the inputs aren't written out"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_DUMP_ONLY",
+        Gone::Now("the inputs aren't written out"),
+    ),
+    (
+        "AMPUP_MEMORY_PERSONAL_TEST_CIMD_ROOT",
+        Gone::Now("the system's roots are trusted"),
+    ),
+    (
+        "AMPUP_MEMORY_LOGIN_ORG_FROM_ENV",
+        Gone::Now("an org given to join is the person's choice"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_TRIAL",
+        Gone::Now("a rewritten note's trial splits sessions about in half"),
+    ),
+    (
+        "AMPUP_MEMORY_AGGREGATES_COMPACT",
+        Gone::Now(
+            "nothing writes per-subject summaries, and AMPUP_MEMORY_COMPACT covers the old ones",
+        ),
+    ),
+    (
+        "AMPUP_MEMORY_AGGREGATES_KEEP_SECS",
+        Gone::Now("nothing writes per-subject summaries"),
+    ),
+    (
         "AMPUP_MEMORY_ADVICE_RECUR_SESSIONS",
         Gone::Now("nothing counts a note's lessons said again"),
     ),
