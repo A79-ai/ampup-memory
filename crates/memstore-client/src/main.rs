@@ -163,6 +163,14 @@ enum Cmd {
         #[arg(value_enum)]
         switch: Option<memstore_client::init::telemetry::Switch>,
     },
+    /// The settings that set AmpUp Memory up for everyone in a company, to paste into Claude Code's managed settings
+    /// (claude.ai: Organization settings > Claude Code > Managed settings): the plugin, your org, and Claude Code's
+    /// OpenTelemetry sent as each person once they have signed in
+    ManagedSettings {
+        /// Leave Claude Code's OpenTelemetry export out
+        #[arg(long)]
+        no_telemetry: bool,
+    },
     /// The headers Claude Code's OpenTelemetry export sends (its `otelHeadersHelper`, as `init` sets it): your
     /// personal ingest key for the org, as JSON
     #[command(hide = true)]
@@ -170,6 +178,10 @@ enum Cmd {
         server: String,
         #[arg(long)]
         org: String,
+        /// Set for everyone by an administrator: makes the person's key when they have none, and says nothing while
+        /// nobody is signed in
+        #[arg(long)]
+        managed: bool,
     },
     /// One of the memory's named metrics as JSON, answered as you see the memory (AMPUP_MEMORY_URL, AMPUP_MEMORY_TOKEN
     /// and AMPUP_MEMORY_ORG sign a service in)
@@ -389,7 +401,15 @@ async fn run() -> Result<()> {
             .await
         }
         Cmd::Telemetry { switch } => memstore_client::init::telemetry::run(switch).await,
-        Cmd::OtelHeaders { server, org } => {
+        Cmd::ManagedSettings { no_telemetry } => {
+            memstore_client::init::telemetry::managed_settings(!no_telemetry)
+        }
+        Cmd::OtelHeaders {
+            server,
+            org,
+            managed: true,
+        } => memstore_client::init::telemetry::managed_headers(&server, &org).await,
+        Cmd::OtelHeaders { server, org, .. } => {
             memstore_client::init::otel_headers(&server, &org).await
         }
         Cmd::Hook {
