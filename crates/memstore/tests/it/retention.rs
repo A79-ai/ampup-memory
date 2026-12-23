@@ -18,6 +18,9 @@
 //! org that did, what aged out and what its source deleted leave every file once hidden for the grace, in the
 //! rewrites that compact the tables, though a member pinned the org's memory before (a pin never keeps it), and the
 //! org's audit says how much went; what is younger stays, and so does everything of an org that didn't turn it on.
+//!
+//! And a purge whose search index can't be deleted: it says so, its rows and bodies are gone and nothing is read from
+//! what is left of the index, and the server deletes that at its next index round, asked by no one.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -2162,4 +2165,301 @@ async fn an_answer_citing_a_superseded_version_leaves_the_carried_listing() {
         "the answer citing the superseded version is still listed: {now:?}"
     );
     assert_eq!(now, fresh().await);
+}
+
+/// A purge beside an index update another server has under way: the update writes nothing more, and the purge waits
+/// for it to stop. Its index then can't be deleted (a directory that can't be written): the caller is told, the audit
+/// says the purge is unfinished, the org's team is purged all the same, and searches answer from the tables. Once it
+/// can be, the server's index round deletes it, in an org nobody has used on it, and an update builds it again. A purge
+/// whose caller hangs up while it waits goes on. An org's delete that left its index never answers that it is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_a_purge_could_not_delete_is_deleted_by_the_next_index_round() {
+    if !crate::own_process(
+        "retention::an_index_a_purge_could_not_delete_is_deleted_by_the_next_index_round",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (warehouse, index_dir) = (dir.path().join("warehouse"), dir.path().join("index"));
+    std::fs::create_dir_all(&warehouse).unwrap();
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir);
+        std::env::set_var("AMPUP_MEMORY_CATALOG_REFRESH_SECS", "2");
+    }
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog.clone()),
+            token_auth: Some(TokenAuth::new(Some(&keys.to_string()), None).unwrap()),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while reqwest::get(s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "create_team", "org": "acme", "team": "a1"}),
+    ] {
+        admin(s, change).await;
+    }
+    let (acme, a1) = (
+        Scope::org("acme").unwrap(),
+        Scope::team("acme", "a1").unwrap(),
+    );
+    let update = async |scope: &Scope| {
+        memstore::search::update(&store, scope).await?;
+        memstore::search::passages::update(&store, scope).await
+    };
+    for (scope, gone, stays) in [
+        (&acme, "xqorggone", "xqorgstays"),
+        (&a1, "xqteamgone", "xqteamstays"),
+    ] {
+        seed(&store, scope, "slack:C1:1.0", gone, DAY).await;
+        seed(&store, scope, "slack:C1:2.0", stays, DAY).await;
+        update(scope).await.unwrap();
+        assert!(
+            !files_with(&index_dir, gone).is_empty(),
+            "{gone} is indexed"
+        );
+        store
+            .retract_episodes(
+                scope,
+                "connector",
+                &AclTarget::Source("slack:C1:1.0".into()),
+            )
+            .await
+            .unwrap();
+    }
+
+    let turn = memstore::writer::Turn::acquire(
+        &store,
+        &format!("index:{acme}"),
+        chrono::Utc::now() + chrono::Duration::seconds(60),
+    )
+    .await
+    .unwrap();
+    let purge = {
+        let s = s.to_string();
+        tokio::spawn(async move {
+            admin_as(
+                &s,
+                ADMIN_KEY,
+                json!({"op": "purge_retracted", "org": "acme"}),
+            )
+            .await
+        })
+    };
+    let ns = acme.namespace();
+    let t = Instant::now();
+    while !memstore::search::dropping::pending(&store, &ns)
+        .await
+        .unwrap()
+    {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "the purge never began"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    seed(&store, &acme, "slack:C1:3.0", "xqorglate", DAY).await;
+    update(&acme)
+        .await
+        .expect_err("an update wrote to an index being deleted");
+    assert_eq!(files_with(&index_dir, "xqorglate"), Vec::<PathBuf>::new());
+    // The directories `name` of every part of its indexes.
+    let each = |name: &str| -> Vec<PathBuf> {
+        std::fs::read_dir(index_dir.join(&ns))
+            .unwrap()
+            .map(|layout| layout.unwrap().path())
+            .filter(|layout| layout.is_dir())
+            .flat_map(|layout| std::fs::read_dir(layout).unwrap())
+            .map(|part| part.unwrap().path().join(name))
+            .filter(|dir| dir.is_dir())
+            .collect()
+    };
+    let set_mode = |name: &str, mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in each(name) {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    set_mode("data", 0o555);
+    set_mode("_versions", 0o555);
+    turn.finish(&store).await;
+    let (status, body) = purge.await.unwrap();
+    assert_eq!(
+        status, 503,
+        "a purge that left its index says it is done, or not what is left: {body}"
+    );
+    assert!(
+        !files_with(&index_dir, "xqorggone").is_empty(),
+        "the index was to be left"
+    );
+    assert_eq!(files_with(&warehouse, "xqorggone"), Vec::<PathBuf>::new());
+    for root in [&warehouse, &index_dir] {
+        assert_eq!(
+            files_with(root, "xqteamgone"),
+            Vec::<PathBuf>::new(),
+            "the team wasn't purged"
+        );
+    }
+    let audit = admin(s, json!({"op": "audit", "org": "acme"}))
+        .await
+        .to_string();
+    assert!(
+        audit.contains("purge retracted memory: unfinished"),
+        "{audit}"
+    );
+    // Half deleted: its versions are there and name data files that aren't.
+    for data in each("data") {
+        std::fs::rename(&data, data.with_file_name("moved")).unwrap();
+    }
+    // What is left of it is read by no search: the facts and the messages are, from their tables.
+    let who = memstore::Principal::new("bob@acme.com", &["all"]);
+    let found = async |q: &str| {
+        memstore::search::search(&store, &acme, memstore::MAIN, &who, q, 10, None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|h| h.fact.value.to_string())
+            .collect::<Vec<_>>()
+    };
+    let hits = found("xqorgstays xqorggone owner").await;
+    assert!(
+        hits.iter().any(|v| v.contains("xqorgstays"))
+            && !hits.iter().any(|v| v.contains("xqorggone")),
+        "{hits:?}"
+    );
+    let pin = store.pin(&acme, memstore::MAIN).await.unwrap();
+    let passages = memstore::search::passages::search(
+        &store,
+        &acme,
+        pin.vis(),
+        None,
+        &who,
+        Some("xqorgstays xqorggone"),
+        &[],
+        &Default::default(),
+        10,
+        memstore::search::Rank::plain(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        passages
+            .iter()
+            .any(|p| p.passage.text.contains("xqorgstays"))
+            && !passages
+                .iter()
+                .any(|p| p.passage.text.contains("xqorggone")),
+        "{} passages",
+        passages.len()
+    );
+
+    set_mode("moved", 0o755);
+    set_mode("_versions", 0o755);
+    let t = Instant::now();
+    while !files_with(&index_dir, "xqorggone").is_empty()
+        || memstore::search::dropping::pending(&store, &ns)
+            .await
+            .unwrap()
+    {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "no index round finished the delete: {:?}",
+            files_with(&index_dir, "xqorggone")
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    update(&acme).await.unwrap();
+    assert!(!files_with(&index_dir, "xqorgstays").is_empty());
+    let hits = found("xqorgstays xqorggone owner").await;
+    assert!(hits.iter().any(|v| v.contains("xqorgstays")), "{hits:?}");
+    for root in [&warehouse, &index_dir] {
+        assert_eq!(files_with(root, "xqorggone"), Vec::<PathBuf>::new());
+    }
+
+    // The caller hangs up while the purge waits for an update: it goes on without them.
+    store
+        .retract_episodes(
+            &acme,
+            "connector",
+            &AclTarget::Source("slack:C1:3.0".into()),
+        )
+        .await
+        .unwrap();
+    assert!(!files_with(&index_dir, "xqorglate").is_empty());
+    let turn = memstore::writer::Turn::acquire(
+        &store,
+        &format!("index:{acme}"),
+        chrono::Utc::now() + chrono::Duration::seconds(60),
+    )
+    .await
+    .unwrap();
+    let gone = tokio::time::timeout(
+        Duration::from_secs(3),
+        admin_as(
+            s,
+            ADMIN_KEY,
+            json!({"op": "purge_retracted", "org": "acme"}),
+        ),
+    )
+    .await;
+    assert!(gone.is_err(), "the purge was to be waiting: {gone:?}");
+    turn.finish(&store).await;
+    let t = Instant::now();
+    while [&warehouse, &index_dir]
+        .iter()
+        .any(|root| !files_with(root, "xqorglate").is_empty())
+    {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "a purge stopped where its caller hung up"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // An org's delete that left its index says so each time it is asked for, until the index is gone.
+    while memstore::search::dropping::pending(&store, &ns)
+        .await
+        .unwrap()
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    update(&acme).await.unwrap();
+    set_mode("data", 0o555);
+    let delete = json!({"op": "delete_org", "org": "acme", "confirm": "acme"});
+    for _ in 0..2 {
+        let (status, body) = admin_as(s, ADMIN_KEY, delete.clone()).await;
+        assert_eq!(
+            status, 503,
+            "an org's delete that left its index says it is done: {body}"
+        );
+        assert!(!files_with(&index_dir, "xqorgstays").is_empty());
+    }
+    set_mode("data", 0o755);
+    let (status, body) = admin_as(s, ADMIN_KEY, delete).await;
+    assert_eq!(status, 200, "{body}");
+    for root in [&warehouse, &index_dir] {
+        assert_eq!(files_with(root, "xqorgstays"), Vec::<PathBuf>::new());
+    }
 }

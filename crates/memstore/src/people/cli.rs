@@ -28,6 +28,10 @@ use crate::Store;
 use crate::people::client::{self, Config, Context, Credentials};
 use crate::people::directory::{self, Actor, Change, Directory, Profile, Role, SyncMember};
 
+/// How long a delete for good is waited for: paced to the catalog's update rate, it takes minutes on a busy one. The
+/// server finishes it even if this stops waiting.
+const DELETE_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 // A command line, parsed once a run: a big variant (the settings flags) costs nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
@@ -1271,9 +1275,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 }
                 None => {
                     let body = json!({"op": "clear_org", "org": org, "confirm": confirm});
-                    // Minutes on a busy catalog; the server finishes it even if this stops waiting.
-                    let wait = std::time::Duration::from_secs(30 * 60);
-                    client::call_waiting("POST", "/admin", Some(body), wait).await?
+                    client::call_waiting("POST", "/admin", Some(body), DELETE_WAIT).await?
                 }
             };
             print_json(&v)?;
@@ -1283,7 +1285,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 Some(store) => crate::offboard::purge_retracted(store, &owner(), org).await?,
                 None => {
                     let body = json!({"op": "purge_retracted", "org": org});
-                    client::call("POST", "/admin", Some(body)).await?
+                    client::call_waiting("POST", "/admin", Some(body), DELETE_WAIT).await?
                 }
             };
             print_json(&v)?;
@@ -1295,7 +1297,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 }
                 None => {
                     let body = json!({"op": "forget_user", "user": user, "org": org});
-                    client::call("POST", "/admin", Some(body)).await?
+                    client::call_waiting("POST", "/admin", Some(body), DELETE_WAIT).await?
                 }
             };
             for c in strings(&v["changes"]) {
@@ -2272,11 +2274,8 @@ impl Target<'_> {
                 body["dry_run"] = json!(dry_run);
                 let v = match &self.local {
                     Some(url) => self.local_admin(url, body).await?,
-                    // An org's purge is paced to the catalog's update rate: minutes, past the usual wait. The
-                    // server finishes it even if this stops waiting.
                     None if matches!(change, Change::DeleteOrg { .. }) && !dry_run => {
-                        let wait = std::time::Duration::from_secs(30 * 60);
-                        client::call_waiting("POST", "/admin", Some(body), wait).await?
+                        client::call_waiting("POST", "/admin", Some(body), DELETE_WAIT).await?
                     }
                     None => client::call("POST", "/admin", Some(body)).await?,
                 };

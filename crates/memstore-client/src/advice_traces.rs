@@ -244,9 +244,7 @@ type Part = (String, usize, Vec<Value>, Vec<Value>);
 /// Sends a part of the session's trace: what its transcripts gained since the last part, once they hold an answered
 /// call not sent yet.
 pub(super) async fn send(client: &Client, input: &Value, harness: Harness) -> Result<()> {
-    if harness != Harness::ClaudeCode
-        || std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() == "off"
-    {
+    if harness != Harness::ClaudeCode || !crate::settings::CAPTURE.get() {
         return Ok(());
     }
     let Some(main) = transcript_of(input).map(PathBuf::from) else {

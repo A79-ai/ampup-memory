@@ -12,6 +12,7 @@
 
 mod bm25f;
 mod cache;
+pub mod dropping;
 pub mod embed;
 pub mod embed_cache;
 pub mod graph;
@@ -1685,8 +1686,11 @@ async fn recheck(
     }
     let cached = current.or(cached);
     let dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
+    // Being deleted, or a delete of it stopped partway: nothing is read from it, the facts are read directly.
+    let deleting = dropping::marked(base, &scope.namespace()).await?;
     // The manifest version the handles are found current at, when they are.
     let unchanged = match &cached {
+        Some(_) if deleting => None,
         Some(o) => {
             // The manifest first, as in `load_index`.
             let manifest = manifest_version(&uri).await?;
@@ -1714,7 +1718,19 @@ async fn recheck(
             multi: o.multi.clone(),
         },
         (cached, _) => {
-            let fresh = load_index(base, scope, background, cached.as_deref()).await?;
+            let fresh = match deleting {
+                true => OpenIndex {
+                    checked: std::time::Instant::now(),
+                    loaded: std::time::Instant::now(),
+                    files_version: None,
+                    manifest_version: None,
+                    open: None,
+                    closed: None,
+                    held: Arc::default(),
+                    multi: Arc::default(),
+                },
+                false => load_index(base, scope, background, cached.as_deref()).await?,
+            };
             if let Some(o) = &cached {
                 forget_rebuilt_copies(&[(&o.open, &fresh.open), (&o.closed, &fresh.closed)]);
             }
@@ -2731,7 +2747,7 @@ async fn settled_segments(ds: &Dataset) -> Result<HashMap<String, (usize, uuid::
 /// update's rows wait (the next update rolls back to its last recorded chunk). Returns (indexes merged,
 /// parts compacted, rows dropped).
 pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
-    store.check_fence()?;
+    dropping::may_write(store, scope).await?;
     let base = store.index_base();
     let (mut merged, mut compacted, mut dropped) = (0, 0, 0);
     if !Progress::load(&base_uri(base, scope))
@@ -3764,7 +3780,7 @@ async fn reuse_facts(
 /// was interrupted, are never served. Returns (rows written, files marked).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     // A fenced store (a server's background work) stops between steps once it may no longer write.
-    store.check_fence()?;
+    dropping::may_write(store, scope).await?;
     crate::workspace::check_index(store, scope).await?;
     // Named in a memory jump's line while it runs ([`crate::running`]), each step as it starts.
     let running = crate::running::running(format!("fact index of {scope}: update"));
@@ -3844,7 +3860,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             Arc::new(fact_carry_targets(&files)),
             Arc::new(fresh.clone()),
         );
-        store.check_fence()?;
+        dropping::may_write(store, scope).await?;
         let mut failed = None;
         // In each part as it is (a part that isn't there has nothing to carry).
         for part in [Part::Open, Part::Closed] {
@@ -3899,7 +3915,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         );
     }
     if !clear.is_empty() {
-        store.check_fence()?;
+        dropping::may_write(store, scope).await?;
         for part in PARTS {
             if let Some(d) = open_part(base, scope, part).await? {
                 retrying(&format!("clear {}", part.uri(base, scope)), || {
@@ -3947,7 +3963,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
                 scope.namespace()
             );
             running.step(format!("fact index of {scope}: rows written twice"));
-            store.check_fence()?;
+            dropping::may_write(store, scope).await?;
             let mut dropped = 0;
             for part in [Part::Open, Part::Closed] {
                 if let Some(mut d) = open_part(base, scope, part).await? {
@@ -4034,7 +4050,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             progress.skip(&through(&chunk, |k| progress.written(k)));
             continue;
         }
-        store.check_fence()?;
+        dropping::may_write(store, scope).await?;
         append_part(base, scope, Part::Open, open_rows, lance_schema()).await?;
         append_part(base, scope, Part::Closed, closed_rows, lance_schema()).await?;
         let through = through(&chunk, |k| progress.written(k));
@@ -4045,7 +4061,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             resumed + n_rows
         );
     }
-    store.check_fence()?;
+    dropping::may_write(store, scope).await?;
     running.step(format!("fact index of {scope}: indexes"));
     let open = open_part(base, scope, Part::Open).await?;
     let closed = open_part(base, scope, Part::Closed).await?;
@@ -4119,6 +4135,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         ))],
     )?;
     running.step(format!("fact index of {scope}: marks and old versions"));
+    // The mark is the commit: not once a delete of this index began, however long the steps before it took.
+    dropping::may_write(store, scope).await?;
     append_part(base, scope, Part::Files, vec![marks], files_schema()).await?;
     progress.clear().await?;
     let dir = base_uri(base, scope);
@@ -7555,24 +7573,17 @@ pub async fn remove_dir(dir: &str) -> Result<()> {
     removed
 }
 
-/// Delete `dir` and everything under it; nothing there is fine.
+/// Delete `dir` and everything under it; nothing there is fine, nor is a file another process deleted first.
 async fn delete_tree(dir: &str) -> Result<()> {
     let local = dir.strip_prefix("file://").unwrap_or(dir);
-    if !local.contains("://") {
-        match std::fs::remove_dir_all(local) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(e).with_context(|| format!("delete index {local}"))
-            }
-            _ => Ok(()),
+    if local.contains("://") {
+        return dropping::delete_objects(dir).await;
+    }
+    match std::fs::remove_dir_all(local) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("delete index {local}"))
         }
-    } else {
-        let (os, path) = lance::io::ObjectStore::from_uri(dir).await?;
-        match os.remove_dir_all(path).await {
-            Err(e) if !e.to_string().to_lowercase().contains("not found") => {
-                Err(e).with_context(|| format!("delete index {dir}"))
-            }
-            _ => Ok(()),
-        }
+        _ => Ok(()),
     }
 }
 
@@ -7589,55 +7600,56 @@ fn forget_cached() {
     new_caches();
 }
 
-/// Delete every index of namespace `ns` under the store's index location (fact and passage indexes, every
-/// layout and embedding model), forget this process's open handles and cached vectors, and remove its local copies
-/// of the vectors (`rerank`). Indexes are derived data: the next `update` rebuilds them from the tables. Used when
-/// memory is deleted for good (`memstore org delete`, `memstore users forget`, every erasure), since a Lance dataset
-/// keeps deleted rows in older versions until it is compacted and cleaned up.
-pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
+fn check_ns(ns: &str) -> Result<()> {
     anyhow::ensure!(
         !ns.is_empty() && !ns.contains('/') && !ns.contains(".."),
         "bad namespace {ns:?}"
     );
-    let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
-    *TAIL_CACHE.lock().unwrap() = Default::default();
-    let removed = remove_dir(&dir).await;
-    // This process's local copies of its vectors (`rerank`) too, once nothing can read the index to copy it again,
-    // whether the index went or not.
-    rerank::forget_under(&dir)?;
-    removed
+    Ok(())
 }
 
-/// [`drop_namespace_index`] for an erasure: every index of `ns` goes but the vectors [`keep_fact_vectors`] kept of
-/// its facts, which hold no text and only the vectors of texts the facts table still holds.
-pub async fn drop_namespace_index_keeping_vectors(store: &Store, ns: &str) -> Result<()> {
-    anyhow::ensure!(
-        !ns.is_empty() && !ns.contains('/') && !ns.contains(".."),
-        "bad namespace {ns:?}"
-    );
+/// Delete every index of namespace `ns` under the store's index location (fact and passage indexes, every
+/// layout and embedding model), forget this process's open handles and cached vectors, and remove its local copies
+/// of the vectors (`rerank`); with `keep_vectors`, all but the vectors [`keep_fact_vectors`] kept of its facts, which
+/// hold no text and only the vectors of texts the facts table still holds. An error unless a listing afterwards holds
+/// none of their files ([`dropping::Dropping`] tries again). Indexes are derived data: the next `update` rebuilds them
+/// from the tables. Used when memory is deleted for good (`memstore org delete`, `memstore users forget`, every
+/// erasure), since a Lance dataset keeps deleted rows in older versions until it is compacted and cleaned up.
+async fn drop_files(store: &Store, ns: &str, keep_vectors: bool) -> Result<()> {
+    check_ns(ns)?;
     let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
     let kept = kept_name();
+    let left = async || {
+        let mut all = entries(&dir).await?;
+        all.retain(|(name, _)| !(keep_vectors && *name == kept));
+        anyhow::Ok(all)
+    };
     *TAIL_CACHE.lock().unwrap() = Default::default();
     forget_cached();
-    // Listed and deleted twice: what a first listing missed, or an update in flight wrote again meanwhile, goes too.
-    // Only the second pass's failures count: a directory an update was writing into fails to delete on the first.
-    let mut removed = Ok(());
-    for _ in 0..2 {
-        removed = Ok(());
-        for (name, file) in entries(&dir).await? {
-            if name == kept {
-                continue;
-            }
+    let removed = async {
+        // One that can't be deleted doesn't keep the others.
+        let mut failed = Ok(());
+        for (name, file) in left().await? {
             let r = match file {
                 true => delete_file(&format!("{dir}/{name}")).await,
                 false => delete_tree(&format!("{dir}/{name}")).await,
             };
-            if let Err(e) = r {
-                removed = Err(e);
-            }
+            failed = failed.and(r);
         }
+        failed?;
+        let still = left().await?;
+        anyhow::ensure!(
+            still.is_empty(),
+            "{dir} still holds {} entries",
+            still.len()
+        );
+        Ok(())
     }
+    .await;
+    // Again once the files are gone: a read during the delete may have opened and cached them meanwhile.
     forget_cached();
+    // This process's local copies of its vectors (`rerank`) too, once nothing can read the index to copy it again,
+    // whether the index went or not.
     rerank::forget_under(&dir)?;
     removed
 }
@@ -7728,7 +7740,7 @@ fn kept_schema() -> Arc<Schema> {
 const KEPT_FILE_ROWS: usize = 5_000;
 
 /// Keep the vectors of `ns`'s facts through an erasure, before it drops the namespace's indexes
-/// ([`drop_namespace_index_keeping_vectors`]): the update after an erasure builds the index again from the facts
+/// ([`dropping::Dropping`]): the update after an erasure builds the index again from the facts
 /// table, and with nothing left to reuse it embedded every fact again (a staging org of 615k facts, deleting a few
 /// sources every two minutes: an hour of model calls after each, searches unindexed meanwhile). Only the vectors of
 /// the texts of facts that stay (in the facts table, citing none of the episodes `gone`) are kept, by the text's

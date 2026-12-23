@@ -737,6 +737,9 @@ fn error_reply(e: anyhow::Error) -> Reply {
             json!({"error": p.0, "code": "tenant_purging", "purging": true}),
         );
     }
+    if e.is::<crate::search::dropping::Unfinished>() {
+        return super::index_left(&e);
+    }
     if memstore_core::is_transient(&e) {
         return json_reply(
             StatusCode::SERVICE_UNAVAILABLE,

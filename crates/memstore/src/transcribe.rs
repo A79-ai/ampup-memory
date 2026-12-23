@@ -7,10 +7,7 @@
 //!   default). Off, a recording is refused, saying audio and video aren't read.
 //! - `ELEVENLABS_API_KEY`: the service's key. Without it the switch is on but nothing is transcribed: said once at
 //!   start, and each recording is refused saying so.
-//! - `AMPUP_MEMORY_TRANSCRIBE_URL`: the service's base URL (default `https://api.elevenlabs.io`), for a stand-in.
 //! - `AMPUP_MEMORY_TRANSCRIBE_TIMEOUT_SECS`: how long one transcription may take (default 120).
-//! - `AMPUP_MEMORY_TRANSCRIBE_TOKENS_PER_MIN`: what a minute of audio counts as against its org's monthly model
-//!   tokens ([`tokens_for`]; default [`TOKENS_PER_MIN`]).
 //!
 //! Transcribing is a model call the org pays for like any other: it is refused once the org's allowance or plan has
 //! run out (`crate::limits::model_gate`), and its minutes count against the allowance afterwards.
@@ -24,7 +21,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-/// The default service URL.
+/// The service.
 const ELEVENLABS: &str = "https://api.elevenlabs.io";
 /// How long a turn of one speaker runs before it is split at the next sentence's end.
 const TURN_MS: u64 = 30_000;
@@ -35,22 +32,14 @@ const TURN_MS: u64 = 30_000;
 /// 4,000 rounds that down; Starter's 2M tokens then hold about 8 hours of audio if nothing else were read.
 pub const TOKENS_PER_MIN: u64 = 4_000;
 
-/// The model tokens `seconds` of audio count as (`AMPUP_MEMORY_TRANSCRIBE_TOKENS_PER_MIN`, default
-/// [`TOKENS_PER_MIN`]), each started second counted.
+/// The model tokens `seconds` of audio count as ([`TOKENS_PER_MIN`]), each started second counted.
 pub fn tokens_for(seconds: f64) -> u64 {
-    static RATE: LazyLock<u64> = LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_TRANSCRIBE_TOKENS_PER_MIN")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(TOKENS_PER_MIN)
-    });
-    (seconds.max(0.0).ceil() as u64 * *RATE).div_ceil(60)
+    (seconds.max(0.0).ceil() as u64 * TOKENS_PER_MIN).div_ceil(60)
 }
 
 /// A service that turns speech into text.
 pub struct Transcriber {
     key: String,
-    url: String,
     timeout: Duration,
 }
 
@@ -76,15 +65,8 @@ pub static TRANSCRIBER: LazyLock<Result<Option<Transcriber>, String>> =
 impl Transcriber {
     /// The transcriber the environment names (see the module), None where it is off.
     pub fn from_env() -> Result<Option<Self>, String> {
-        let which = std::env::var("AMPUP_MEMORY_TRANSCRIBE").unwrap_or_default();
-        match which.trim().to_ascii_lowercase().as_str() {
-            "" | "off" => return Ok(None),
-            "elevenlabs" => {}
-            other => {
-                return Err(format!(
-                    "AMPUP_MEMORY_TRANSCRIBE is elevenlabs or off, not {other:?}"
-                ));
-            }
+        if crate::settings::TRANSCRIBE.get() == "off" {
+            return Ok(None);
         }
         let key = std::env::var("ELEVENLABS_API_KEY").unwrap_or_default();
         if key.trim().is_empty() {
@@ -92,17 +74,9 @@ impl Transcriber {
                 "AMPUP_MEMORY_TRANSCRIBE is elevenlabs, but ELEVENLABS_API_KEY isn't set".into(),
             );
         }
-        let timeout = std::env::var("AMPUP_MEMORY_TRANSCRIBE_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(120u64);
+        let timeout = crate::settings::TRANSCRIBE_TIMEOUT_SECS.get();
         Ok(Some(Transcriber {
             key: key.trim().to_string(),
-            url: std::env::var("AMPUP_MEMORY_TRANSCRIBE_URL")
-                .ok()
-                .map(|u| u.trim().trim_end_matches('/').to_string())
-                .filter(|u| !u.is_empty())
-                .unwrap_or_else(|| ELEVENLABS.into()),
             timeout: Duration::from_secs(timeout.max(5)),
         }))
     }
@@ -147,7 +121,7 @@ impl Transcriber {
             .build()
             .map_err(|e| format!("transcription isn't available here: {e}"))?;
         let r = client
-            .post(format!("{}/v1/speech-to-text", self.url))
+            .post(format!("{ELEVENLABS}/v1/speech-to-text"))
             .header("xi-api-key", &self.key)
             .header(
                 "content-type",

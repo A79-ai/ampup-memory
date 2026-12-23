@@ -218,6 +218,11 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   a CRM). Those go with the source's own deletion (`POST /retract`) and a purge.
 - **Purge** deletes from storage what `POST /retract` hid and what aged out under retention.
   `set_settings {purge: true}` has the nightly window do it once hidden for `AMPUP_MEMORY_PURGE_GRACE` (7 days).
+- A forget, a purge or a delete waits up to 75 seconds for an index update of that memory to stop, rewrites the tables,
+  waits as long again if it has to, then deletes its search indexes until none of their files are left. Where the update
+  is still running, only the index is left: the caller is told, the audit says unfinished, searches read the tables, and
+  the server deletes the index at its next index round (every 5 minutes). A caller that hangs up doesn't stop any of
+  them.
 - **Delete** drops every table of the org's namespaces with purge, then its rows in the ledger, audit and key-usage
   tables.
 - Every step skips what is done, so a stopped forget or delete is finished by running it again.

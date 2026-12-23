@@ -5648,6 +5648,11 @@ async fn a_tenant_user_is_forgotten_and_a_tenant_deleted_for_good() {
         ACME_KEY, ADMIN_KEY, GLOBEX_KEY, platform_call, platform_servers, tags_in,
     };
     use reqwest::Method;
+    // Its flush would take the sessions other tests left, whose folders may be gone.
+    if !crate::own_process("offboarding::a_tenant_user_is_forgotten_and_a_tenant_deleted_for_good")
+    {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (servers, _store) = platform_servers(dir.path(), 1).await;
     let s = servers[0].as_str();

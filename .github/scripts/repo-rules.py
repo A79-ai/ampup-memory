@@ -56,8 +56,8 @@ UNIT_TESTS = {
 SETTINGS = "crates/memstore-client/src/settings.rs"
 SETTINGS_LEFT = {
     "crates/memstore/src/agent/support.rs":
-        "ADMIN_KEY API_KEYS CALLER_IDENTITY CATALOG_REFRESH_SECS EMBED EMBED_DIMS EMBED_KEY EMBED_KEY_FILE EMBED_MODEL "
-        "FLAG_FAST FLAG_SLOW FN_SECRET GLUE_DATABASE_PREFIX JWT_SECRET MAX_STALENESS_MS METRICS_PORT "
+        "ADMIN_KEY API_KEYS CALLER_IDENTITY CATALOG_REFRESH_SECS EMBED EMBED_DIMS EMBED_KEY EMBED_KEY_FILE "
+        "EMBED_MODEL FLAG_FAST FLAG_SLOW FN_SECRET GLUE_DATABASE_PREFIX JWT_SECRET MAX_STALENESS_MS METRICS_PORT "
         "MODEL_TIMEOUT_SECS OIDC_CLIENT_SECRET PLATFORM RATE_LIMIT SECRET_KEY TELEMETRY TELEMETRY_INTERVAL_SECS "
         "TELEMETRY_INVENTORY_SECS",
     "crates/memstore/src/agent.rs": "EMBED EMBED_DIMS EMBED_MODEL FLAG_ FLAG_{}",
@@ -80,13 +80,7 @@ SETTINGS_LEFT = {
     "crates/memstore/src/harness/dataset.rs": "DATASETS",
     "crates/memstore/src/mail.rs": "MAIL_FROM MAIL_URL",
     "crates/memstore/src/main.rs":
-        "AGENT_ADMIN_KEY_FILE AGENT_ALLOW_UNSIGNED AGENT_ALSO_DEPLOYMENTS AGENT_CONTAINER AGENT_COSIGN_KEY "
-        "AGENT_CREDENTIAL_SECRET AGENT_DEPLOYMENT AGENT_DRIFT_MODE AGENT_EMBED_PROVIDERS AGENT_ENGINE_URL "
-        "AGENT_HEALTH_TIMEOUT_SECONDS AGENT_HEALTH_TOKEN_FILE AGENT_HEALTH_URL AGENT_IMAGE_REPOSITORY AGENT_KUBE_API "
-        "AGENT_NAMESPACE AGENT_POLL_SECONDS AGENT_REGISTRY_AUTH AGENT_REGISTRY_URL AGENT_ROLLOUT_TIMEOUT_SECONDS "
-        "AGENT_SIGNATURE_REPOSITORY AGENT_STATE AGENT_SUPPORT_POLL_SECONDS AGENT_TARGET AGENT_TOFU BACKFILL_REDO "
-        "CLIENT_UPDATE CONTROL_PLANE_KEY CONTROL_PLANE_URL DREAM_SCHEDULE_TICK EVAL_GROUPS EXTRACT_PRICE SERVE_BIND "
-        "TELEMETRY_MIRROR TOKEN URL VERSION",
+        "BACKFILL_REDO DREAM_SCHEDULE_TICK EVAL_GROUPS EXTRACT_PRICE SERVE_BIND TELEMETRY_MIRROR TOKEN URL",
     "crates/memstore/src/people/cli.rs": "ADMIN_KEY API_KEY API_KEYS OIDC_CLIENT_SECRET",
     "crates/memstore/src/provision.rs": "CALLER_IDENTITY INDEX_URI PLATFORM SERVE_BIND WHOAMI_FUNCTION",
     "crates/memstore/src/server/join.rs": "PUBLIC_URL",
@@ -102,31 +96,23 @@ SETTINGS_LEFT = {
         "WHOAMI_FUNCTION WRITER_LEASE",
     "crates/memstore/src/server/ratelimit.rs": "RATE_LIMIT",
     "crates/memstore/src/server/wrapped_email.rs": "WRAPPED_HUBSPOT",
-    "crates/memstore/src/server/writer.rs": "WRITER_LEASE_IDENTITY_BUCKET",
     "crates/memstore/src/sources/github.rs": "GITHUB_API",
     "crates/memstore/src/sources/github_prs.rs": "GITHUB_API GITHUB_REVIEW_BOT",
     "crates/memstore/src/sources/sentry.rs": "SENTRY_TOKEN_FILE SENTRY_URL",
     "crates/memstore/src/sources/skills.rs": "GITHUB_API GITHUB_RAW",
     "crates/memstore/src/sources/slack.rs": "SLACK_API",
     "crates/memstore/src/telemetry.rs": "DEPLOYMENT_CREDENTIAL TELEMETRY TELEMETRY_MIRROR",
-    "crates/memstore/src/transcribe.rs": "TRANSCRIBE TRANSCRIBE_TIMEOUT_SECS TRANSCRIBE_TOKENS_PER_MIN TRANSCRIBE_URL",
-    "crates/memstore-client/src/advice_traces.rs": "CAPTURE",
-    "crates/memstore-client/src/aider.rs": "AIDER",
-    "crates/memstore-client/src/answer.rs": "AUTOANSWER AUTOANSWER_AWAY",
     "crates/memstore-client/src/client.rs": "CONFIG_DIR CONTEXT LAUNCHER LOGIN_PORT ORG TEAM TOKEN URL",
-    "crates/memstore-client/src/hook.rs":
-        "CAPTURE CONSOLE_URL HOOKS HOOK_DETACHED ORG QUICK_RATE RECALL SCOPE SPLIT STARTER TASK_CUTS TEAM TOKEN URL",
+    "crates/memstore-client/src/hook.rs": "CONSOLE_URL HOOK_DETACHED ORG SCOPE TEAM TOKEN URL",
     "crates/memstore-client/src/hook_install.rs": "ORG SCOPE TEAM TOKEN URL",
-    "crates/memstore-client/src/index.rs": "CAPTURE CONSOLE_URL",
-    "crates/memstore-client/src/init.rs": "MANAGED_SETTINGS OTEL_INIT",
-    "crates/memstore-client/src/init/telemetry.rs": "ORG TELEMETRY_MANAGED URL",
+    "crates/memstore-client/src/index.rs": "CONSOLE_URL",
+    "crates/memstore-client/src/init.rs": "OTEL_INIT",
+    "crates/memstore-client/src/init/telemetry.rs": "ORG URL",
     "crates/memstore-client/src/local.rs":
-        "AUTOSTART CLIENT_UPDATE CONFIG_DIR CONTEXT DEFAULT_SERVER EMBED INSTALL INSTALL_DIR LLM LLM_COMMAND LLM_KEY "
-        "LLM_MODEL LLM_URL LOCAL_PORT LOG_FILE ORG PERSONAL REPO SCOPE TEAM TELEMETRY TOKEN URL VERSION",
+        "CONFIG_DIR CONTEXT DEFAULT_SERVER EMBED INSTALL INSTALL_DIR LLM LLM_COMMAND LLM_KEY LLM_MODEL LLM_URL "
+        "LOG_FILE ORG REPO SCOPE TEAM TELEMETRY TOKEN URL",
     "crates/memstore-client/src/main.rs": "API_KEY HOOK_DETACHED",
-    "crates/memstore-client/src/team_skills.rs": "TEAM_SKILLS",
-    "crates/memstore-client/src/transcripts.rs": "CAPTURE",
-    "crates/memstore-client/src/update.rs": "CLIENT_REPO CLIENT_UPDATE CLIENT_UPDATED INSTALL INSTALL_DIR REPO VERSION",
+    "crates/memstore-client/src/update.rs": "CLIENT_UPDATED INSTALL INSTALL_DIR REPO",
     "crates/memstore-core/src/auth/fetch.rs": "PRIVATE_ISSUER_CA",
     "crates/memstore-core/src/auth/iap.rs": "IAP_AUDIENCE IAP_JWKS_URL IAP_KEYS_TTL_SECS",
     "crates/memstore-core/src/auth/oidc.rs": "OIDC_ISSUER",
@@ -144,8 +130,8 @@ SETTINGS_LEFT = {
     "crates/memstore-core/src/search/passages.rs": "CHUNK_BYTES CHUNK_OVERLAP",
     "crates/memstore-core/src/usage.rs": "BYOK",
     "crates/memstore-core/src/workspace.rs": "MAX_EPISODES",
+    "crates/memstore-core/src/writer.rs": "WRITER_LEASE_IDENTITY_BUCKET",
     "crates/memstore-front/src/engine.rs": "EMBED EXTRACT_GOAL_BLIND TELEMETRY",
-    "crates/memstore-front/src/front/tailscale.rs": "TAILSCALE",
     "crates/memstore-front/src/origins.rs": "ALLOWED_ORIGINS",
     "crates/memstore-front/src/personal/status.rs": "DEPLOYMENT_CREDENTIAL EMBED LOG_FILE TELEMETRY",
 }

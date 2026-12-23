@@ -68,6 +68,7 @@ pub mod shared;
 pub mod stage_timing;
 pub mod usage;
 pub mod workspace;
+pub mod writer;
 
 /// Installs the crypto storage request signing uses (reqsign: GCS's service-account JWTs, S3's SigV4, Azure's
 /// shared keys) as the process default. The reqsign revision this build pins resolves crypto through a provider

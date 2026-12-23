@@ -7,12 +7,10 @@
 //! helper ([`managed_headers`]) makes each person's key once they have signed in.
 
 use super::*;
+use crate::settings::TELEMETRY_MANAGED;
 
 /// Kept beside the sign-in once a person turns the export down, so the next sign-in doesn't ask again.
 const DECLINED_FILE: &str = "telemetry-declined";
-
-/// In the managed settings' `env`: an administrator sends the export for everyone, so nobody here is asked.
-const MANAGED: &str = "AMPUP_MEMORY_TELEMETRY_MANAGED";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
 pub enum Switch {
@@ -176,12 +174,11 @@ async fn off(settings: &Path) -> Result<()> {
 /// Whether an administrator's managed settings send the export for everyone: as Claude Code hands its commands their
 /// `env`, or, in a terminal, as the settings file on this machine or the ones claude.ai last delivered say.
 pub(super) fn managed() -> bool {
-    let set = |v: &Value| v["env"][MANAGED].as_str() == Some("1");
+    let set = |v: &Value| v["env"][TELEMETRY_MANAGED.name()].as_str() == Some("1");
     let delivered = crate::naming::home_dir()
         .map(|h| claude_settings(&h, false).with_file_name("remote-settings.json"));
-    std::env::var(MANAGED).is_ok_and(|v| v == "1")
-        || super::managed_settings()
-            .into_iter()
+    TELEMETRY_MANAGED.get()
+        || std::iter::once(super::managed_settings())
             .chain(delivered)
             .any(|p| hook_install::read_json(&p).is_ok_and(|v| set(&v)))
 }
@@ -218,7 +215,7 @@ pub fn managed_settings(export: bool) -> Result<()> {
         for name in std::iter::once(HEADERS).chain(SIGNAL_HEADERS) {
             env.insert(name.into(), json!(format!("x-memstore-org={}", p.org)));
         }
-        env.insert(MANAGED.into(), json!("1"));
+        env.insert(TELEMETRY_MANAGED.name().into(), json!("1"));
         doc[HELPER] = json!(managed_helper(&p.server, &p.org));
     }
     println!("{doc:#}");

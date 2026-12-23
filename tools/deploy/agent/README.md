@@ -128,17 +128,17 @@ agents never run at once.
 | `MEMSTORE_AGENT_TOFU` | `1`: with no key pinned, trust whoami's on first use (see above) |
 | `MEMSTORE_AGENT_STATE` | The agent's state (default: `agent.state.json` beside the telemetry spool) |
 | `MEMSTORE_TELEMETRY_MIRROR` | The engine's telemetry mirror on a volume the agent shares. This lets `drain_spool` and `clear_spool` act |
-| `MEMSTORE_AGENT_POLL_SECONDS`, `_ROLLOUT_TIMEOUT_SECONDS`, `_HEALTH_TIMEOUT_SECONDS` | 30, 1200, 120. Keep the rollout timeout above the deployments' `progressDeadlineSeconds` and the engine's warm-up |
+| `MEMSTORE_AGENT_ROLLOUT_TIMEOUT_SECONDS`, `_HEALTH_TIMEOUT_SECONDS` | 1200, 120. Keep the rollout timeout above the deployments' `progressDeadlineSeconds` and the engine's warm-up |
 | `MEMSTORE_AGENT_DRIFT_MODE` | `report` (default) or `repair`: report drift, or restore the accepted generation inside its maintenance windows |
 | `MEMSTORE_AGENT_EMBED_PROVIDERS` | Comma-separated providers the agent may choose; empty by default. Match the admission policy's `embedProviders` list, including the original provider for rollback |
-| `MEMSTORE_AGENT_TARGET` | `kubernetes`, the only one |
 | `MEMSTORE_AGENT_COSIGN_KEY` | A PEM P-256 public key: images must carry a cosign signature by it (see above) |
 | `MEMSTORE_AGENT_ALLOW_UNSIGNED` | `1`: with no key, apply images with no signature check (warned of) |
 | `MEMSTORE_AGENT_REGISTRY_AUTH` | `gcp-metadata`, `ecr`, `anonymous` or `none` (default by the registry's host) |
 | `MEMSTORE_AGENT_SIGNATURE_REPOSITORY` | Where the `.sig` manifests are, when images were signed with `COSIGN_REPOSITORY` (default: the image repository) |
 | `MEMSTORE_AGENT_ENGINE_URL` | The engine, for support diagnostics (default: the origin of the health URL) |
 | `MEMSTORE_AGENT_ADMIN_KEY_FILE` | The operator's admin key for the engine. Support diagnostics read `/telemetry` and `/metrics` with it, and support sessions are written to the engine's audit with it (see [Support sessions](#support-sessions)) |
-| `MEMSTORE_AGENT_SUPPORT_POLL_SECONDS` | How often an open support session is looked at (5) |
+
+By flag alone: `--poll-seconds` (30), and `--support-poll-seconds` (5), how often an open support session is looked at.
 
 ### What the agent may change
 

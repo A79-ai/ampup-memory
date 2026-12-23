@@ -365,7 +365,7 @@ async fn run() -> Result<()> {
                     "personal mode is on: the hooks and the MCP server use the local server ({}) whatever sign-in \
                      is saved; this one is kept for when it is off ({}=0, or no {} in {})",
                     local::url(),
-                    local::PERSONAL_VAR,
+                    memstore_client::settings::PERSONAL.name(),
                     local::PERSONAL_FILE,
                     local::data_dir().display()
                 );

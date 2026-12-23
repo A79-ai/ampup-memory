@@ -25,8 +25,9 @@ use std::time::{Duration, Instant};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use memstore::auth::{self, OidcConfig, TokenAuth};
+use memstore::search::passages::{self, PassageFilter};
 use memstore::server::{Options, serve_with};
-use memstore::{Episode, Fact, Principal, Scope, Store, platform};
+use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -2734,6 +2735,101 @@ async fn the_sources_index_answers_a_reader_nothing_of_others_and_drops_what_a_d
         assert_eq!(counts(gone), Some(false), "the counts outlived {gone}");
     }
     assert_eq!(counts("xqstaysabout"), Some(true));
+}
+
+/// What `who` finds for the tag, as (source, text).
+async fn passages_found(store: &Store, scope: &Scope, who: &Principal) -> Vec<(String, String)> {
+    let vis = store.visibility(scope, MAIN).await.unwrap();
+    let mut out: Vec<(String, String)> = passages::search(
+        store,
+        scope,
+        &vis,
+        None,
+        who,
+        Some("xqslips launch spring"),
+        &[],
+        &PassageFilter::default(),
+        10,
+        memstore::search::Rank::now(),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|h| (h.passage.source, h.passage.text))
+    .collect();
+    out.sort();
+    out
+}
+
+/// A sentence its sayer forgot leaves passage search too: of the passages that say it only the sayer's own are hidden,
+/// whether their rows are in memory or read from the index, and every hit shown has its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_sentence_leaves_passage_search() {
+    if !crate::own_process("org_retract::a_forgotten_sentence_leaves_passage_search") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    let alice = Principal::new("alice@acme.com", &["all"]);
+    let bob = Principal::new("bob@acme.com", &["all"]);
+    let sentence = "the xqslips launch moves to the spring";
+    let hers = "mcp:remember_memory:alice@acme.com";
+    let said = [
+        (hers, format!("alice said {sentence} today"), "*"),
+        (
+            hers,
+            "alice said the xqslips launch budget holds".into(),
+            "*",
+        ),
+        ("note:bob", format!("bob said {sentence} too"), "*"),
+        (
+            "note:private",
+            format!("bob alone says {sentence}"),
+            "user:bob@acme.com",
+        ),
+    ];
+    let hit = |i: usize| (said[i].0.to_string(), said[i].1.clone());
+    let sorted = |mut v: Vec<(String, String)>| {
+        v.sort();
+        v
+    };
+    let episodes: Vec<Episode> = said
+        .iter()
+        .map(|(source, body, acl)| Episode::new(source, body.as_bytes(), &[acl]))
+        .collect();
+    let fact = Fact::new("launch", "said", sentence).from_episodes(&[&episodes[0]]);
+    store
+        .commit(&scope, "test", &episodes, std::slice::from_ref(&fact))
+        .await
+        .unwrap();
+    passages::update(&store, &scope).await.unwrap();
+    assert_eq!(
+        passages_found(&store, &scope, &alice).await,
+        sorted(vec![hit(0), hit(1), hit(2)])
+    );
+    assert_eq!(
+        passages_found(&store, &scope, &bob).await,
+        sorted((0..4).map(hit).collect())
+    );
+
+    store
+        .forget_fact(&scope, "alice@acme.com", &fact.fact_id, Some(sentence))
+        .await
+        .unwrap();
+    // With the rows still in memory, then read from the index again.
+    for _ in 0..2 {
+        assert_eq!(
+            passages_found(&store, &scope, &alice).await,
+            sorted(vec![hit(1), hit(2)])
+        );
+        assert_eq!(
+            passages_found(&store, &scope, &bob).await,
+            sorted(vec![hit(1), hit(2), hit(3)])
+        );
+        passages::forget_open("");
+    }
 }
 
 /// An imported skill is deleted by whoever imported it or an admin, nobody else: deleted, no reader is served it, and

@@ -954,14 +954,12 @@ fn to_batch(rows: &[(String, String, Passage)], vecs: Vec<Vec<f32>>) -> Result<R
     )?)
 }
 
-/// Index rows as (data file, passage).
-/// The columns [`decode`] reads.
+/// The columns [`decode`] reads: a row's text is read apart ([`TEXTS`]), and its source's kind is its source's to say
+/// ([`source_kind`]).
 const COLUMNS: &[&str] = &[
     "data_file",
     "episode_id",
     "source",
-    "source_kind",
-    "text",
     "chunk",
     "occurred_at",
     "about",
@@ -974,11 +972,28 @@ fn passage_rows_cap() -> (usize, usize) {
     search::rows_cap(crate::settings::INDEX_PASSAGE_ROWS.get(), 2 << 10, 0.03)
 }
 
+/// Rows of the first layout without their text (empty here): a quarter of the room, [`TEXTS`] having the rest.
 static ROWS: std::sync::LazyLock<search::rows::RowCache<(String, Passage)>> =
     std::sync::LazyLock::new(|| {
         let (rows, bytes) = passage_rows_cap();
-        search::rows::RowCache::new(rows, bytes, |(file, p)| file.len() + passage_bytes(p))
+        search::rows::RowCache::new(rows, bytes / 4, |(file, p)| file.len() + passage_bytes(p))
     });
+
+/// The texts of the first layout's rows, by row id: those of the hits returned, and those that decide whether a row
+/// shows ([`Asked::text_decides`]).
+static TEXTS: std::sync::LazyLock<search::rows::RowCache<String>> =
+    std::sync::LazyLock::new(|| {
+        let (rows, bytes) = passage_rows_cap();
+        // The string's own size, the map entry and its Arc.
+        search::rows::RowCache::new(rows, bytes / 4 * 3, |t| t.len() + 88)
+    });
+
+/// The texts of rows `ids` of `ds` (of the first layout), in order, with how many were taken from it.
+async fn texts_counted(ds: &Dataset, ids: &[u64]) -> Result<(Vec<Arc<String>>, usize)> {
+    TEXTS
+        .get_counted(ds, ids, &["text"], |b| Ok(crate::strings(b, "text")))
+        .await
+}
 
 /// The bytes a decoded passage takes in memory, about: its strings, its list and the row itself.
 pub(super) fn passage_bytes(p: &Passage) -> usize {
@@ -992,15 +1007,11 @@ pub(super) fn passage_bytes(p: &Passage) -> usize {
         + 64
 }
 
+/// Index rows as (data file, passage), with the text when `b` has it, else an empty one.
 fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
     let s = |n: &str| crate::strings(b, n);
-    let (file, id, source, kind, text) = (
-        s("data_file"),
-        s("episode_id"),
-        s("source"),
-        s("source_kind"),
-        s("text"),
-    );
+    let (file, id, source) = (s("data_file"), s("episode_id"), s("source"));
+    let text = b.column_by_name("text").map(|_| s("text"));
     let chunk = b
         .column_by_name("chunk")
         .unwrap()
@@ -1025,10 +1036,10 @@ fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
                     episode_id: id[i].clone(),
                     chunk: chunk.value(i),
                     source: source[i].clone(),
-                    source_kind: kind[i].clone(),
+                    source_kind: source_kind(&source[i]),
                     occurred_at: at.value(i),
                     about: ids,
-                    text: text[i].clone(),
+                    text: text.as_ref().map(|t| t[i].clone()).unwrap_or_default(),
                 },
             )
         })
@@ -1160,7 +1171,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
 
 /// [`update`] of the first layout.
 async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     crate::workspace::check_index(store, scope).await?;
     // Named in a memory jump's line while it runs ([`crate::running`]), each step as it starts.
     let running = crate::running::running(format!("passage index of {scope}: update"));
@@ -1228,7 +1239,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     if CHECKED.lock().unwrap().insert(p_uri.clone())
         && let Some(mut d) = open(&p_uri).await?
     {
-        store.check_fence()?;
+        search::dropping::may_write(store, scope).await?;
         if search::drop_duplicates(&mut d, search::PASSAGE_KEY).await? > 0 {
             DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             OPEN.lock().unwrap().remove(&p_uri);
@@ -1401,6 +1412,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             fresh.iter().map(|(k, _)| k.as_str()),
         ))],
     )?;
+    search::dropping::may_write(store, scope).await?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
     progress.clear().await?;
     supersede(store, scope);
@@ -1523,7 +1535,7 @@ pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, u
 }
 
 async fn tidy_night_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     if !search::Progress::load(&dir_uri(store, scope))
         .await?
         .files()
@@ -1767,9 +1779,17 @@ async fn recheck(
         false => (dir_uri(store, scope), p_uri.clone(), f_uri, None),
     };
     // The manifest before the parts: a record that lands after them is seen as a change at the next check.
-    let manifest_version = search::manifest_version(&dir).await?;
+    // Being deleted, or a delete of it stopped partway: nothing is read from it, the episodes are read directly.
+    let deleting = search::dropping::pending(store, &scope.namespace()).await?;
+    let manifest_version = match deleting {
+        true => None,
+        false => search::manifest_version(&dir).await?,
+    };
     crate::phases::mark("passage index: manifest");
-    let files = open(&f_uri).await?;
+    let files = match deleting {
+        true => None,
+        false => open(&f_uri).await?,
+    };
     crate::phases::mark("passage index: files");
     let version = files.as_ref().map(|f| f.version().version);
     let version_of = |d: &Option<Dataset>| d.as_ref().map(|d| d.version().version);
@@ -2711,7 +2731,7 @@ async fn search_once(
                         continue;
                     };
                     let p = &p;
-                    if matches!(known.get(&id), Some(Cand::Placed(_))) {
+                    if matches!(known.get(&id), Some(Cand::Placed(_) | Cand::Bare(_))) {
                         unread_texts.insert((p.episode_id.clone(), p.chunk), id);
                     }
                     seen += 1;
@@ -2809,13 +2829,19 @@ async fn search_once(
             .unzip();
         if !ids.is_empty() {
             let timer = Stage::RowReads.start();
-            let (texts, n) = v2::text_rows_counted(ds, &ids).await?;
+            let (texts, n): (Vec<String>, usize) = if index.v2 {
+                let (t, n) = v2::text_rows_counted(ds, &ids).await?;
+                (t.iter().map(|t| t.1.clone()).collect(), n)
+            } else {
+                let (t, n) = texts_counted(ds, &ids).await?;
+                (t.iter().map(|t| t.as_ref().clone()).collect(), n)
+            };
             drop(timer);
             SEARCH_ROWS_READ
                 .with_label_values(&["texts"])
                 .inc_by(n as u64);
             for (i, t) in at.into_iter().zip(texts) {
-                out[i].passage.text = t.1.clone();
+                out[i].passage.text = t;
             }
             mark!(format!("{n} texts of {} hits", ids.len()));
         }
@@ -2849,7 +2875,9 @@ fn list_stage(by_vector: bool) -> Stage {
 /// What a row of the part searched by keyword and vector stands for: a passage of the first layout (its data
 /// file and the passage), or a text of the deduplicated one with every place it occurs, newest first.
 enum Cand {
-    One(Arc<(String, Passage)>),
+    One(Arc<(String, Passage)>, Arc<String>),
+    /// A passage of the first layout, its text not read: its source's sayer forgot nothing, or another check hides it.
+    Bare(Arc<(String, Passage)>),
     Many(Arc<(String, String)>, Arc<Vec<Arc<v2::Occ>>>),
     /// A text of the deduplicated layout with every place it occurs, its text not read: no
     /// place of the reader's is of a source whose text could keep it from them ([`Asked::text_decides`]).
@@ -2864,7 +2892,12 @@ impl Cand {
     /// its text. Each place is checked alone; none stands in for another.
     fn pick(&self, shown: &impl Fn(&str, &Passage, &str) -> bool) -> Option<Passage> {
         match self {
-            Cand::One(r) => shown(&r.0, &r.1, &r.1.text).then(|| r.1.clone()),
+            Cand::One(r, text) => shown(&r.0, &r.1, text).then(|| Passage {
+                text: text.as_ref().clone(),
+                ..r.1.clone()
+            }),
+            // As below: its text decides nothing here.
+            Cand::Bare(r) => shown(&r.0, &r.1, "").then(|| r.1.clone()),
             Cand::Many(t, occs) => {
                 occs.iter()
                     .find(|o| shown(&o.file, &o.passage, &t.1))
@@ -2892,7 +2925,8 @@ struct Asked<'a> {
     text_decides: &'a (dyn Fn(&Passage) -> bool + Sync),
 }
 
-/// Rows a search took from the index rather than from memory: texts (or first-layout passages) and occurrences.
+/// Rows a search took from the index rather than from memory: texts, and occurrences (or the first layout's
+/// rows without their text).
 #[derive(Clone, Copy, Default)]
 struct Taken {
     /// Texts' keys alone (of the deduplicated layout: read before deciding which texts to read).
@@ -2967,19 +3001,36 @@ async fn candidates_read(
     asked: Asked<'_>,
 ) -> Result<(HashMap<u64, Cand>, Taken)> {
     if !index.v2 {
+        // Every column but the text, and the text only of a row that passes every other check and is of a source whose
+        // text may still keep it from the reader. The hits returned are given theirs later.
         let at = std::time::Instant::now();
-        let (rows, n) = ROWS
+        let (rows, n_rows) = ROWS
             .get_counted(ds, ids, COLUMNS, |b| Ok(decode(b)))
             .await?;
+        let rows_ms = at.elapsed().as_millis();
+        let judged: Vec<u64> = ids
+            .iter()
+            .zip(&rows)
+            .filter(|(_, r)| keep(&r.0, &r.1) && (asked.text_decides)(&r.1))
+            .map(|(id, _)| *id)
+            .collect();
+        let at = std::time::Instant::now();
+        let (texts, n_texts) = texts_counted(ds, &judged).await?;
         let taken = Taken {
-            texts: n,
+            occurrences: n_rows,
+            occurrences_ms: rows_ms,
+            texts: n_texts,
             texts_ms: at.elapsed().as_millis(),
             ..Default::default()
         };
+        let texts: HashMap<u64, Arc<String>> = judged.into_iter().zip(texts).collect();
         return Ok((
             ids.iter()
-                .copied()
-                .zip(rows.into_iter().map(Cand::One))
+                .zip(rows)
+                .map(|(id, r)| match texts.get(id).cloned() {
+                    Some(text) => (*id, Cand::One(r, text)),
+                    None => (*id, Cand::Bare(r)),
+                })
                 .collect(),
             taken,
         ));
@@ -3547,7 +3598,7 @@ pub fn held() -> (usize, usize) {
 /// occurrences.
 pub fn held_bytes() -> (usize, usize, usize) {
     let (texts, occurrences) = v2::held_bytes();
-    (ROWS.bytes(), texts, occurrences)
+    (ROWS.bytes() + TEXTS.bytes(), texts, occurrences)
 }
 
 /// Take every passage of `ids` out of `scope`'s index now: versions a newer one holds whole that a prune retired
@@ -3557,7 +3608,7 @@ pub fn held_bytes() -> (usize, usize, usize) {
 /// is. Other servers open the new version once the manifest says so. Returns the rows deleted, of both layouts
 /// (the deduplicated one's occurrences, [`v2::drop_episodes`]). The caller holds the scope's index turn.
 pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Result<usize> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     let occurrences = v2::drop_episodes(store, scope, ids).await?;
     let p_uri = uri(store, scope, "passages");
     let Some(ds) = open(&p_uri).await? else {
@@ -3595,6 +3646,7 @@ pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Resu
         open.remove(&p_uri);
     }
     ROWS.clear();
+    TEXTS.clear();
     let gone: HashSet<&String> = ids.iter().collect();
     TAIL.lock()
         .unwrap()
@@ -3897,7 +3949,7 @@ pub async fn episode_meta(
 /// took out (`memstore::prune`). The update leaves them out of any file it writes again while the prune stands
 /// ([`pruned_copies`]). Returns the rows deleted. The caller holds the scope's index turn.
 pub async fn drop_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) -> Result<usize> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     let p_uri = uri(store, scope, "passages");
     let Some(ds) = open(&p_uri).await? else {
         return Ok(0);
@@ -3944,6 +3996,7 @@ pub async fn drop_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) -> 
         open.remove(&p_uri);
     }
     ROWS.clear();
+    TEXTS.clear();
     if dropped > 0 {
         let versions = [("passages".to_string(), d.version().version)].into();
         search::record_tidied(&dir_uri(store, scope), versions).await?;
@@ -3957,7 +4010,7 @@ pub async fn drop_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) -> 
 /// someone, in a file the index covers, is written (one in a file it doesn't is written by the next update); its
 /// chunks already there are written once. Returns the rows written. The caller holds the scope's index turn.
 pub async fn restore_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) -> Result<usize> {
-    store.check_fence()?;
+    search::dropping::may_write(store, scope).await?;
     let (p_uri, f_uri) = (uri(store, scope, "passages"), uri(store, scope, "files"));
     let Some(f) = open(&f_uri).await? else {
         return Ok(0);
@@ -4037,6 +4090,7 @@ pub async fn restore_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) 
         open.remove(&p_uri);
     }
     ROWS.clear();
+    TEXTS.clear();
     if let Some(d) = open(&p_uri).await? {
         let versions = [("passages".to_string(), d.version().version)].into();
         search::record_tidied(&dir_uri(store, scope), versions).await?;
@@ -4050,5 +4104,6 @@ pub fn forget_open(prefix: &str) {
     open.retain(|k, _| !k.starts_with(prefix));
     // Their rows (forgotten source text among them) leave memory with them.
     ROWS.clear();
+    TEXTS.clear();
     v2::clear_rows();
 }

@@ -6271,7 +6271,11 @@ pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<
             .is_some_and(|o| o.team_purged.contains_key(team) && !o.teams.contains_key(team))
     {
         plan(&Directory::fresh(store).await?, actor, change)?;
-        crate::offboard::purge_team_memory(store, org, team).await?;
+        // An index left to the next index round is read by no search until then.
+        match crate::offboard::purge_team_memory(store, org, team).await {
+            Err(e) if !e.is::<crate::search::dropping::Unfinished>() => return Err(e),
+            _ => {}
+        }
     }
     // Deleting an org rewrites the audit and key usage tables after the directory change: a catalog that
     // can't is refused before anything changes (once the change is known to be allowed), not halfway.

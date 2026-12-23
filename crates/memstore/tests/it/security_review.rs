@@ -1251,6 +1251,12 @@ async fn a_forgotten_import_leaves_its_owner_s_import_panel_and_no_one_else_sees
 /// from what was kept), for its owner and the admin alike.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_session_leaves_the_connectors_panel_for_everyone() {
+    // Its flush would take the sessions other tests left, whose folders may be gone.
+    if !crate::own_process(
+        "security_review::a_forgotten_session_leaves_the_connectors_panel_for_everyone",
+    ) {
+        return;
+    }
     let (s, issuer, _dir, catalog) = start_on(false).await;
     let (alice, bob, carol) = (
         id_token(&issuer, "alice@acme.com"),

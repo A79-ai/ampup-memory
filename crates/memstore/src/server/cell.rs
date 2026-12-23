@@ -65,15 +65,6 @@ pub fn unavailable(org: &str) -> Response<Full<Bytes>> {
     )
 }
 
-/// The writer lease's directory name: one lease per cell.
-pub fn lease_dir() -> String {
-    if is_default() {
-        "_writer".into()
-    } else {
-        format!("_writer-{}", me())
-    }
-}
-
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
