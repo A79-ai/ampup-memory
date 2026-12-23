@@ -47,7 +47,8 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   `conversation_so_far` sent whole, or the `transcript` of its end, is left out, and the end's record is written from
   the parts that are left. The answer says so: `{"forgotten": true, "why"}`, in `text` for a stop event. The session
   stays listed, and goes on where it is open, without the name, outcome and verdicts it had, and without its opening
-  ask where that was forgotten. Where it has ended, its record goes too.
+  ask where that was forgotten. It takes no `name` from its harness from then on. Where it has ended, its record goes
+  too. A forget fails when the session's row can't be written; asked again, it finishes.
 - `/sessions/live` is a session's heartbeat for the live feed: the tool its agent ran and on what (`target`, a file's
   path or a command's first word). Only the session's owner sends one (anyone else's gets 404), and who started it,
   its harness and its repository come from the session's own record. It is kept in the server's memory alone, for

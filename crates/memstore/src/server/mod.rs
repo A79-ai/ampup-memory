@@ -25468,6 +25468,7 @@ async fn forget(
                 false
             })
             .await?;
+        let kept = crate::sessions::session_of(session.vis(), &episode_id, me);
         // A failed look at the traces fails the forget, before anything is: once their record is gone, nothing
         // would lead a second forget to the traces.
         let (copies, mixed) = match of.into_inner().unwrap() {
@@ -25484,8 +25485,13 @@ async fn forget(
             // A session's conversation is kept in parts and whole, some holding the same words.
             crate::sessions::overlapping(session.vis(), &episode_id, me),
             // And copied into the session's record as it ended.
-            crate::sessions::records_of(store, scope, session.vis(), &episode_id, me).await?,
-            crate::sessions::session_of(session.vis(), &episode_id, me),
+            match &kept {
+                Some(of) => {
+                    crate::sessions::records_of(store, scope, session.vis(), of, me).await?
+                }
+                None => vec![],
+            },
+            kept,
             episode_id,
         )
     };
@@ -25538,17 +25544,37 @@ async fn forget(
         let records = go(from + overlapping.len(), &ended);
         crate::sessions::keep_without(store, scope, me, of, &going, &records).await?;
         crate::phases::mark("forget: session kept");
+        // Tests: time for something of the session to land now.
+        #[cfg(debug_assertions)]
+        if let Some(ms) = crate::settings::test("pause_before_forget") {
+            tokio::time::sleep(Duration::from_millis(ms.parse()?)).await;
+        }
     }
     if let Some(forgot) = store
         .forget_with(scope, me, episode_id, &mine, &also)
         .await?
     {
         crate::phases::mark("forget: committed");
-        // What landed of the session meanwhile.
-        if let Some(of) = &of
-            && let Err(e) = crate::sessions::keep_without(store, scope, me, of, &[], &[]).await
-        {
-            eprintln!("sessions {scope}: a step of one may be lost, some of it forgotten: {e:#}");
+        // What landed of the session meanwhile. A record of it on main by now may have been written before the forget:
+        // it goes too, and where the session has ended it is written again from what is left. A failure here fails the
+        // call, and asked again it finishes.
+        let mut late = vec![];
+        if let Some(of) = &of {
+            store.invalidate(&scope.namespace(), crate::EPISODES);
+            let vis = store.fresh_visibility(scope, MAIN).await?;
+            late = crate::sessions::records_of(store, scope, &vis, of, me).await?;
+            crate::sessions::keep_without(store, scope, me, of, &[], &late).await?;
+        }
+        if let Some((first, rest)) = late.split_first() {
+            let rest: Vec<_> = (rest.iter())
+                .map(|v| (v.clone(), &end as &crate::IsAuthor<'_>))
+                .collect();
+            store.forget_with(scope, me, first, &end, &rest).await?;
+            for id in &late {
+                if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", id).await {
+                    eprintln!("training log: not purged of episode {id}: {e:#}");
+                }
+            }
         }
         let more = forgot[..parts.len()].iter().filter(|f| **f).count();
         // The calls the training log kept that read it go with it, not at the next sweep.
@@ -25584,7 +25610,7 @@ async fn forget(
                 if shared == 1 { "" } else { "s" }
             );
         }
-        if ended > 0 {
+        if ended + late.len() > 0 {
             said += ", and the session's record, written from it as it ended";
         }
         if traces > 0 {

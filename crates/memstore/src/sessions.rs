@@ -4834,7 +4834,7 @@ fn conversation_in(doc: &str) -> Option<(&str, Option<Part>)> {
     crate::whole_conversation(doc).then_some((session, None))
 }
 
-/// When `person` forgets episode `id`, some of a session's conversation: their own records of that session
+/// When `person` forgets some of their session `session`'s conversation ([`session_of`]): their own records of it
 /// ([`transcript_episode`]), each written as it ended (one that ended idle and went on has more than one). A record
 /// copies the conversation, for everyone the session is shared with, so it goes in the same commit as the part, and
 /// with it the facts that cite it, as when the record itself is forgotten. The session stays ([`keep_without`]).
@@ -4842,12 +4842,9 @@ pub async fn records_of(
     store: &Store,
     scope: &Scope,
     vis: &crate::Vis,
-    id: &str,
+    session: &str,
     person: &str,
 ) -> Result<Vec<String>> {
-    let Some((session, _)) = vis.document_of(id).and_then(conversation_in) else {
-        return Ok(Default::default());
-    };
     let base = base_of(session, person);
     let ids = [base.to_string(), named_copy(base, person)];
     let theirs = |source: &str, _: Option<&str>| {
@@ -4880,7 +4877,7 @@ fn from_before(l: &Logged, now: &Logged) -> bool {
 }
 
 /// Row `l` of a session as it stands once `replaces` of it was forgotten, opened with `question`: how it was opened,
-/// what it was served, when and how it ended and what it used. Each of these is an id, a time, a count, or a value its
+/// what it was served, when and how it ended and what it used. Each of these is a key, an id, a time, a count, or a name its
 /// harness or the server set. Nothing else is kept: a name, outcome, reward, verdict, pull request or lookup is free
 /// text, written or read from the whole conversation, and nothing tells whether it says what was forgotten.
 fn without(l: &Logged, replaces: Vec<String>, question: String) -> Logged {
