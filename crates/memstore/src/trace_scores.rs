@@ -233,7 +233,7 @@ pub async fn on_stored(
         let wanted: HashSet<&str> = roots.iter().map(|r| r.trace_id.as_str()).collect();
         let mut seen = HashSet::new();
         for c in store
-            .otel_calls(scope)
+            .otel_calls(scope, |_| true)
             .await?
             .into_iter()
             .chain(calls.iter().cloned())
@@ -251,9 +251,9 @@ pub async fn on_stored(
     let score =
         |kind: &str, s: &SpanRow, rule: &Rule, value: f64, episodes: Vec<String>| ScoreRow {
             kind: kind.to_string(),
-            trace_id: s.trace_id.clone(),
+            trace_id: s.trace_id.to_string(),
             span_id: if kind == "span" {
-                s.span_id.clone()
+                s.span_id.to_string()
             } else {
                 String::new()
             },
@@ -269,7 +269,7 @@ pub async fn on_stored(
             .iter()
             .filter(|r| r.service.as_ref().is_none_or(|v| *v == s.service))
         {
-            let on_span = |value: f64| Some(("span", value, vec![s.episode.clone()]));
+            let on_span = |value: f64| Some(("span", value, vec![s.episode.to_string()]));
             let hit = match rule.check.as_str() {
                 "judge_confidence_under" => {
                     number(&a, &[memstore_core::genai_trace::JUDGE_CONFIDENCE])
@@ -287,12 +287,12 @@ pub async fn on_stored(
                     .and_then(on_span),
                 "latency_over" if s.parent_span_id.is_empty() => {
                     let ms = s.duration_ns as f64 / 1e6;
-                    (ms > rule.value).then(|| ("trace", ms, vec![s.episode.clone()]))
+                    (ms > rule.value).then(|| ("trace", ms, vec![s.episode.to_string()]))
                 }
                 "cost_over" if s.parent_span_id.is_empty() => {
                     // The calls the same readers read: those cited through this top span's episode.
                     let theirs: Vec<&CallRow> = trace_calls
-                        .get(&s.trace_id)
+                        .get(s.trace_id.as_str())
                         .into_iter()
                         .flatten()
                         .filter(|c| c.episode == s.episode)
@@ -303,7 +303,7 @@ pub async fn on_stored(
                         .filter(|c| seen.insert(c.call_id.as_str()))
                         .map(|c| c.cost)
                         .sum();
-                    (cost > rule.value).then(|| ("trace", cost, vec![s.episode.clone()]))
+                    (cost > rule.value).then(|| ("trace", cost, vec![s.episode.to_string()]))
                 }
                 _ => None,
             };

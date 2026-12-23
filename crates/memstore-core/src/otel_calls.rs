@@ -18,7 +18,7 @@ use arrow_array::{
 };
 use iceberg::spec::PrimitiveType;
 
-use crate::{Scope, Store, longs, now_micros, strings, timestamps};
+use crate::{Scope, SharedStr, Store, longs, now_micros, timestamps};
 
 /// The table of a scope's traced calls.
 pub const OTEL_CALLS: &str = "otel_calls";
@@ -56,13 +56,13 @@ pub(crate) fn otel_calls_schema() -> Result<iceberg::spec::Schema> {
 /// One traced call.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CallRow {
-    pub call_id: String,
-    pub episode: String,
-    pub service: String,
-    pub conversation: String,
+    pub call_id: SharedStr,
+    pub episode: SharedStr,
+    pub service: SharedStr,
+    pub conversation: SharedStr,
     /// "model" or "tool".
-    pub kind: String,
-    pub name: String,
+    pub kind: SharedStr,
+    pub name: SharedStr,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cost: f64,
@@ -71,10 +71,10 @@ pub struct CallRow {
     pub duration_ms: i64,
     pub error: bool,
     /// The prompt it was made from, and that prompt's version: empty where it says none.
-    pub prompt_name: String,
-    pub prompt_version: String,
+    pub prompt_name: SharedStr,
+    pub prompt_version: SharedStr,
     /// The id its answer came with, empty where it says none.
-    pub response_id: String,
+    pub response_id: SharedStr,
     /// An answer an earlier call already returned (the same `response_id`), served again from a cache: no model ran,
     /// so its tokens read 0 and count once, at the call that made the answer. What it cost is as its sender said.
     /// Never stored: [`mark_cached`] works it out among the rows one reader may read.
@@ -92,7 +92,7 @@ pub fn mark_cached(rows: &mut [CallRow]) {
     order.sort_by(|&a, &b| {
         (rows[a].started_at, &rows[a].call_id).cmp(&(rows[b].started_at, &rows[b].call_id))
     });
-    let mut made: HashMap<(String, String), String> = HashMap::new();
+    let mut made: HashMap<(SharedStr, SharedStr), SharedStr> = HashMap::new();
     for i in order {
         let c = &rows[i];
         if c.kind != "model" || c.response_id.is_empty() {
@@ -128,10 +128,14 @@ fn bools(b: &RecordBatch, col: &str) -> Vec<bool> {
 }
 
 impl Store {
-    /// Every traced call of `scope`, one per call and episode it is rendered in (the newest row of each), oldest
-    /// first. The same span ids sent again in another conversation (another sender's, other readers) are rows of
-    /// their own: each read only where its own episode is.
-    pub async fn otel_calls(&self, scope: &Scope) -> Result<Vec<CallRow>> {
+    /// Every traced call of `scope` rendered in an episode `reads` allows, one per call and episode (the newest row
+    /// of each), oldest first. The same span ids sent again in another conversation (another sender's, other readers)
+    /// are rows of their own: each read only where its own episode is.
+    pub async fn otel_calls(
+        &self,
+        scope: &Scope,
+        reads: impl Fn(&str) -> bool,
+    ) -> Result<Vec<CallRow>> {
         // The table's small files are merged during the day too, and the merge deletes the ones it replaced at once:
         // rows another server loaded just before find them gone ([`crate::retry::is_swept`]), loaded again they don't.
         let ns = scope.namespace();
@@ -146,16 +150,12 @@ impl Store {
                 r => break r?,
             }
         };
-        let mut newest: HashMap<(String, String), (i64, CallRow)> = HashMap::new();
+        let mut held = crate::Interner::default();
+        let mut found: Vec<(i64, CallRow)> = vec![];
         for b in rows.iter() {
-            let (id, eps, service, conv, kind, name) = (
-                strings(b, "call_id"),
-                strings(b, "episodes"),
-                strings(b, "service"),
-                strings(b, "conversation"),
-                strings(b, "call_type"),
-                strings(b, "name"),
-            );
+            let col = |c: &str| crate::string_column(b, c);
+            let (id, eps, service) = (col("call_id"), col("episodes"), col("service"));
+            let (conv, kind, name) = (col("conversation"), col("call_type"), col("name"));
             let (input, output, duration) = (
                 longs(b, "input_tokens"),
                 longs(b, "output_tokens"),
@@ -163,39 +163,45 @@ impl Store {
             );
             let (cost, error) = (doubles(b, "cost"), bools(b, "error"));
             let (started, recorded) = (timestamps(b, "started_at"), timestamps(b, "recorded_at"));
-            let (prompt, version) = (
-                crate::optional_strings(b, "prompt_name"),
-                crate::optional_strings(b, "prompt_version"),
-            );
-            let response = crate::optional_strings(b, "response_id");
-            for i in 0..b.num_rows() {
-                let at = recorded[i].unwrap_or_default();
-                let key = (id[i].clone(), eps[i].clone());
-                if newest.get(&key).is_some_and(|(t, _)| *t > at) {
-                    continue;
-                }
+            // Null, or missing, in rows from before these columns.
+            let prompt = crate::text(b, "prompt_name");
+            let version = crate::text(b, "prompt_version");
+            let response = crate::text(b, "response_id");
+            for i in (0..b.num_rows()).filter(|&i| reads(eps.value(i))) {
                 let row = CallRow {
-                    call_id: id[i].clone(),
-                    episode: eps[i].clone(),
-                    service: service[i].clone(),
-                    conversation: conv[i].clone(),
-                    kind: kind[i].clone(),
-                    name: name[i].clone(),
+                    call_id: id.value(i).into(),
+                    episode: held.at(eps, i),
+                    service: held.at(service, i),
+                    conversation: held.at(conv, i),
+                    kind: held.at(kind, i),
+                    name: held.at(name, i),
                     input_tokens: input[i].unwrap_or_default(),
                     output_tokens: output[i].unwrap_or_default(),
                     cost: cost[i],
                     started_at: started[i].unwrap_or_default(),
                     duration_ms: duration[i].unwrap_or_default(),
                     error: error[i],
-                    prompt_name: prompt[i].clone().unwrap_or_default(),
-                    prompt_version: version[i].clone().unwrap_or_default(),
-                    response_id: response[i].clone().unwrap_or_default(),
+                    prompt_name: prompt.map(|c| held.at(c, i)).unwrap_or_default(),
+                    prompt_version: version.map(|c| held.at(c, i)).unwrap_or_default(),
+                    response_id: response.map(|c| c.value(i).into()).unwrap_or_default(),
                     cached: false,
                 };
-                newest.insert(key, (at, row));
+                found.push((recorded[i].unwrap_or_default(), row));
             }
         }
-        let mut all: Vec<CallRow> = newest.into_values().map(|(_, r)| r).collect();
+        // The newest row of each call in each episode, of those recorded at once the last.
+        found.sort_by(|(a_at, a), (b_at, b)| {
+            (&a.call_id, &a.episode, a_at).cmp(&(&b.call_id, &b.episode, b_at))
+        });
+        found.dedup_by(|(later_at, later), (kept_at, kept)| {
+            let same = later.call_id == kept.call_id && later.episode == kept.episode;
+            if same {
+                std::mem::swap(later, kept);
+                std::mem::swap(later_at, kept_at);
+            }
+            same
+        });
+        let mut all: Vec<CallRow> = found.into_iter().map(|(_, r)| r).collect();
         all.sort_by(|a, b| (a.started_at, &a.call_id).cmp(&(b.started_at, &b.call_id)));
         Ok(all)
     }

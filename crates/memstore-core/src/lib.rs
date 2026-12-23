@@ -18904,6 +18904,11 @@ impl<'a> Interner<'a> {
             .clone()
     }
 
+    /// Row `i`'s value of a text column.
+    fn at(&mut self, c: Text<'a>, i: usize) -> SharedStr {
+        self.get(c.value(i))
+    }
+
     fn opt(&mut self, s: &'a Option<String>) -> Option<SharedStr> {
         s.as_deref().map(|s| self.get(s))
     }
@@ -19085,6 +19090,36 @@ pub async fn scan_rows(
     columns: Option<&[&str]>,
     filter: Option<iceberg::expr::Predicate>,
 ) -> Result<Vec<RecordBatch>> {
+    let tasks = scan_tasks(table, columns, filter).await?;
+    let reads = tasks.into_iter().map(|t| read_task(table, t));
+    Ok(futures::future::try_join_all(reads)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// Files [`scan_files`] reads at once.
+const SCAN_AT_ONCE: usize = 16;
+
+/// [`scan_rows`] a file at a time, in the same order, for a table too large to hold decoded whole: only
+/// [`SCAN_AT_ONCE`] files are held, and each is the caller's to drop.
+pub(crate) async fn scan_files(
+    table: &Table,
+    columns: Option<&[&str]>,
+    filter: Option<iceberg::expr::Predicate>,
+) -> Result<impl futures::Stream<Item = Result<Vec<RecordBatch>>>> {
+    let tasks = scan_tasks(table, columns, filter).await?;
+    Ok(futures::stream::iter(tasks)
+        .map(move |t| read_task(table, t))
+        .buffered(SCAN_AT_ONCE))
+}
+
+async fn scan_tasks(
+    table: &Table,
+    columns: Option<&[&str]>,
+    filter: Option<iceberg::expr::Predicate>,
+) -> Result<Vec<FileScanTask>> {
     if table.metadata().current_snapshot().is_none() {
         return Ok(vec![]);
     }
@@ -19092,16 +19127,10 @@ pub async fn scan_rows(
         Some(c) => table.scan().select(c.iter().copied()),
         None => table.scan().select_all(),
     };
-    let tasks = match filter {
-        Some(f) => planned(scan().with_filter(f).build()?).await?,
-        None => planned_whole(table, || Ok(scan().build()?)).await?,
-    };
-    let reads = tasks.into_iter().map(|t| read_task(table, t));
-    Ok(futures::future::try_join_all(reads)
-        .await?
-        .into_iter()
-        .flatten()
-        .collect())
+    match filter {
+        Some(f) => planned(scan().with_filter(f).build()?).await,
+        None => planned_whole(table, || Ok(scan().build()?)).await,
+    }
 }
 
 /// The directory's changes after `after` (none: all of them), in the order they apply: by time, and

@@ -884,13 +884,19 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .replace("6c9fa0c0f1e2d3b4a5968778695a4b3c", same_other)
         // A prompt version of its own: who reads Carol's version is checked below.
         .replace(r#""stringValue":"v7""#, r#""stringValue":"vsame""#);
-    for readers in ["user:carol@acme.com", "user:dan@acme.com"] {
+    // And two more spans of that trace sent to Dan alone: the list counts them in his, not in Carol's.
+    let dans = same.replace("eee19b7ec3c1b17", "eee19b7ec3c1b18");
+    for (readers, export) in [
+        ("user:carol@acme.com", &same),
+        ("user:dan@acme.com", &same),
+        ("user:dan@acme.com", &dans),
+    ] {
         let r = CLIENT
             .post(format!("{s}/v1/traces"))
             .bearer_auth(&a_ingest)
             .header("content-type", "application/json")
             .header("x-memstore-readers", readers)
-            .body(same.clone())
+            .body(export.clone())
             .send()
             .await
             .unwrap();
@@ -898,7 +904,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
     for (who, want) in [
         ("carol@acme.com", 2),
-        ("dan@acme.com", 2),
+        ("dan@acme.com", 4),
         ("bob@acme.com", 0),
         ("erin@globex.com", 0),
     ] {
@@ -921,6 +927,19 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+        // Listed with the spans they read counted, and to who reads none of it as if never sent.
+        let (status, raw) = post(
+            &format!("{s}/browse?org=acme"),
+            &person(who),
+            &json!({"op": "otel_traces"}),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let row = v["traces"]
+            .as_array()
+            .and_then(|t| t.iter().find(|t| t["trace_id"] == same_trace));
+        let counted = row.map_or(0, |t| t["spans"].as_u64().unwrap());
+        assert_eq!(counted, want as u64, "{who}'s list ({status}): {raw}");
     }
     // Aliases take names from everyone's: an org's own admin can't give it one, or point one at it.
     for (who, org) in [("alice@acme.com", "acme"), ("gary@globex.com", "globex")] {
@@ -12545,6 +12564,8 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
             ("AMPUP_MEMORY_TRAIN_LOG", log.display().to_string()),
             // What is held is written when this says so.
             ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600".into()),
+            // A server goes on from its last state after a write that only adds: nothing here waits for the next one.
+            ("AMPUP_MEMORY_TEST", "vis_refresh_ms=600000".into()),
         ] {
             std::env::set_var(k, v);
         }
@@ -12706,6 +12727,16 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     };
+    // The other server's state holds the forget of `tag`, so no removal makes it build another, then is from after
+    // session `id` opened and before anything said in it.
+    let settled = async |gone: &str, tag: &str, id: &str| {
+        let up = Instant::now();
+        while page(two, gone).await.contains(tag) {
+            assert!(up.elapsed() < Duration::from_secs(30), "never seen gone");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        page(two, id).await;
+    };
     let whole = |n: &str| {
         format!("User: xstays{n} is said\nUser: xback{n} is said\nUser: xagain{n} is said")
     };
@@ -12798,6 +12829,7 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     assert!(!kept.contains("xback"), "{kept}");
 
     // Forgetting a part takes the conversation kept whole with it, and the other way.
+    let mut last = String::new();
     for part in [true, false] {
         let both = start(&format!("draft the renewal, both {part}")).await;
         let tag = format!("xbackboth{part}");
@@ -12818,14 +12850,18 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         stop(one, &both, Some((2, 4)), &next).await;
         flush().await;
         assert_eq!(left(&both).await, [next], "{part}");
+        last = both;
     }
 
     // The conversation kept whole reached past the last part written: a part held on another server when it is
     // forgotten, and what its hook sends again from there, aren't kept. What it sends next is, whatever it repeats.
     let again = start("draft the renewal, again").await;
+    settled(&last, "xbackboth", &again).await;
     stop(one, &again, Some((0, 2)), "User: xbackfirst is said").await;
     stop(one, &again, None, "User: xbackagain is said\nUser: yes").await;
     flush().await;
+    let behind = page(two, &again).await;
+    assert!(!behind.contains("xbackagain"), "not behind: {behind}");
     let next = "User: xbackagain is said\nClaude: noted";
     stop(two, &again, Some((2, 4)), next).await;
     forget("xbackagain", false).await;
@@ -12844,6 +12880,19 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     assert_eq!(said["kept_to"], 6, "{said}");
     flush().await;
     assert_eq!(left(&again).await, Vec::<String>::new());
+
+    // Nor is a part another server holds that says a part forgotten since again, where nothing was kept whole.
+    let wide = start("draft the renewal, wide").await;
+    settled(&again, "xstaysagain", &wide).await;
+    stop(one, &wide, Some((0, 2)), "User: xbackwide is said").await;
+    flush().await;
+    let behind = page(two, &wide).await;
+    assert!(!behind.contains("xbackwide"), "not behind: {behind}");
+    let wider = "User: xbackwide is said\nUser: xagainwide is said";
+    stop(two, &wide, Some((0, 4)), wider).await;
+    forget("xbackwide", true).await;
+    flush().await;
+    assert_eq!(left(&wide).await, Vec::<String>::new(), "held, wider");
 
     // With no part written before the forget, nothing tells how far the whole text went: no part is kept after it.
     let only = start("draft the renewal, only whole").await;

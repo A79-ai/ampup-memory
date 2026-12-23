@@ -204,14 +204,14 @@ pub(crate) async fn episodes(
     }
     // A session's episodes are those its calls are rendered in ([`crate::otel_calls`]).
     let calls: Vec<(String, String)> = store
-        .otel_calls(scope)
+        .otel_calls(scope, |_| true)
         .await?
         .into_iter()
         .filter(|c| {
             c.conversation == target.conversation
                 && (target.service.is_empty() || c.service == target.service)
         })
-        .map(|c| (c.service, c.episode))
+        .map(|c| (c.service.into(), c.episode.into()))
         .collect();
     let mine: HashSet<String> = match giver {
         Giver::Reader(_) => calls

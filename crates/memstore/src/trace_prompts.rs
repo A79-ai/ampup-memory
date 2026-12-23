@@ -30,24 +30,23 @@ const MAX_VERSIONS: usize = 500;
 
 /// The model calls `who` may read that started at or after `since` and name a prompt, once per call (two copies of
 /// one call, sent to two sets of readers, are one call).
-pub(crate) fn readable_calls(
-    calls: Vec<CallRow>,
+pub(crate) async fn readable_calls(
+    store: &Store,
+    scope: &Scope,
     vis: &crate::Vis,
     who: &Principal,
     since: i64,
-) -> Vec<CallRow> {
+) -> Result<Vec<CallRow>> {
     let mut seen = HashSet::new();
-    let mut calls: Vec<CallRow> = calls
-        .into_iter()
-        .filter(|c| c.kind == "model")
-        .filter(|c| vis.can_see_episode(&c.episode, who))
-        .filter(|c| seen.insert(c.call_id.clone()))
-        .collect();
+    let mut calls = store
+        .otel_calls(scope, |e| vis.can_see_episode(e, who))
+        .await?;
+    calls.retain(|c| c.kind == "model" && seen.insert(c.call_id.clone()));
     // An answer served again from a cache counts its tokens once, among the calls this reader reads: marked before
     // the window narrows them, so a call is cached or not whatever window it is read in.
     crate::otel_calls::mark_cached(&mut calls);
     calls.retain(|c| c.started_at >= since);
-    calls
+    Ok(calls)
 }
 
 fn days(req: &Value, default: u64) -> Result<u64> {
@@ -94,7 +93,8 @@ pub async fn list(store: &Store, scope: &Scope, who: &Principal, req: &Value) ->
     let name = text_arg(req, "name")?;
     let since = crate::now_micros() - days as i64 * 86_400_000_000;
     let vis = store.visibility(scope, MAIN).await?;
-    let calls: Vec<CallRow> = readable_calls(store.otel_calls(scope).await?, &vis, who, since)
+    let calls: Vec<CallRow> = readable_calls(store, scope, &vis, who, since)
+        .await?
         .into_iter()
         .filter(|c| !c.prompt_name.is_empty())
         .filter(|c| {
@@ -106,7 +106,7 @@ pub async fn list(store: &Store, scope: &Scope, who: &Principal, req: &Value) ->
     let mut of_trace: HashMap<String, BTreeSet<(String, String)>> = HashMap::new();
     let mut of_span: HashMap<String, (String, String)> = HashMap::new();
     for c in &calls {
-        let key = (c.prompt_name.clone(), c.prompt_version.clone());
+        let key = (c.prompt_name.to_string(), c.prompt_version.to_string());
         let s = sums.entry(key.clone()).or_default();
         s.calls += 1;
         s.errors += c.error as u64;
@@ -120,10 +120,10 @@ pub async fn list(store: &Store, scope: &Scope, who: &Principal, req: &Value) ->
             s.first.min(c.started_at)
         };
         s.last = s.last.max(c.started_at);
-        s.services.insert(c.service.clone());
+        s.services.insert(c.service.to_string());
         let trace = c.call_id.split(':').next().unwrap_or_default().to_string();
         of_trace.entry(trace).or_default().insert(key.clone());
-        of_span.insert(c.call_id.clone(), key);
+        of_span.insert(c.call_id.to_string(), key);
     }
     // The feedback that stands, as this reader reads it, on these calls' spans and traces.
     let stands = crate::trace_feedback::standing(store.otel_feedback(scope).await?, |e| {
@@ -197,7 +197,7 @@ fn by_trace(calls: &[CallRow]) -> HashMap<String, Vec<Value>> {
         *counts
             .entry(trace)
             .or_default()
-            .entry((c.prompt_name.clone(), c.prompt_version.clone()))
+            .entry((c.prompt_name.to_string(), c.prompt_version.to_string()))
             .or_default() += 1;
     }
     counts
@@ -223,7 +223,7 @@ pub async fn on_traces(
 ) -> Result<Value> {
     let vis = store.visibility(scope, MAIN).await?;
     let since = crate::now_micros() - MAX_DAYS as i64 * 86_400_000_000;
-    let calls = readable_calls(store.otel_calls(scope).await?, &vis, who, since);
+    let calls = readable_calls(store, scope, &vis, who, since).await?;
     let of = by_trace(&calls);
     for key in ["traces", "linked"] {
         for row in answer[key].as_array_mut().into_iter().flatten() {
@@ -245,7 +245,8 @@ pub async fn on_trace(
         return Ok(answer);
     };
     let vis = store.visibility(scope, MAIN).await?;
-    let calls: Vec<CallRow> = readable_calls(store.otel_calls(scope).await?, &vis, who, 0)
+    let calls: Vec<CallRow> = readable_calls(store, scope, &vis, who, 0)
+        .await?
         .into_iter()
         .filter(|c| c.call_id.split(':').next() == Some(id.as_str()) && !c.prompt_name.is_empty())
         .collect();

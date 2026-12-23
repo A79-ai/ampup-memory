@@ -2476,11 +2476,12 @@ async fn commit_together(
     }
     let all: Vec<Episode> = still.iter().map(|t| (*t.ep).clone()).collect();
     let held = store.held_but_time(scope, &all).await?;
-    let taken = taken(store, scope, &all).await?;
     let made = still
         .iter()
         .map(|t| (&*t.ep, t.session.as_str(), t.asker.as_str(), &t.forgot));
+    // First: it reads every forget committed by now, on whichever server, so the state [`taken`] is served holds them.
     unwritten = outdated(store, scope, made).await?;
+    let taken = taken(store, scope, &all).await?;
     let rest: Vec<Episode> = all
         .into_iter()
         .filter(|e| {
@@ -3958,29 +3959,24 @@ pub const NOT_KEPT: &str = "The conversation sent with this call was not kept: p
 /// Those of `records` (each with its session, that session's asker, and what was forgotten of the session's
 /// conversation when the record was made, [`forgotten`]) made before something more of it was forgotten: they may say
 /// it. A part of the conversation is told from another by its entries ([`taken`]), so of it, only what was forgotten
-/// of the conversation kept whole counts. Read from the tables as they are now, since another server may have taken
-/// the forget; not where every record is a part of a session with nothing kept whole.
+/// of the conversation kept whole counts.
+///
+/// Read from the ledger and the episodes as they are now, the two tables a forget writes, since another server may have
+/// taken it. Never left out for what a state that may lag shows ([`Store::lagging_visibility`]): one from before a
+/// text was kept has neither that text nor its forget.
 async fn outdated<'a>(
     store: &Store,
     scope: &Scope,
     records: impl Iterator<Item = (&'a Episode, &'a str, &'a str, &'a BTreeSet<String>)>,
 ) -> Result<std::collections::HashSet<String>> {
     let part = |e: &Episode| e.document.as_deref().and_then(session_part).is_some();
-    let last = store.lagging_visibility(scope, MAIN).await?;
-    let records: Vec<_> = records
-        .filter(|(e, session, asker, _)| {
-            !part(e)
-                || said_in(&last, session, asker)
-                    .iter()
-                    .any(|(p, _)| p.is_none())
-        })
-        .collect();
-    if records.is_empty() {
-        return Ok(Default::default());
-    }
-    let vis = store.fresh_visibility(scope, MAIN).await?;
+    // The ledger first: the episodes of each commit it names are written by then.
+    store.side_rows_now(crate::SYSTEM_NS, crate::LEDGER).await?;
+    store
+        .side_rows_now(&scope.namespace(), crate::EPISODES)
+        .await?;
+    let vis = store.visibility(scope, MAIN).await?;
     Ok(records
-        .into_iter()
         .filter(|(e, session, asker, knew)| {
             said_in(&vis, session, asker).iter().any(|(p, v)| {
                 vis.is_forgotten(v) && !knew.contains(*v) && (p.is_none() || !part(e))
