@@ -6310,3 +6310,59 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         "a removed person's session is kept: {left:?}"
     );
 }
+
+/// What of a session had arrived before a delete by its source, and is written after it, is taken by it: the first time
+/// the source is deleted and when it is deleted again with nothing of it there. A commit that waits with it lands. What
+/// arrives after a delete is kept, though that delete was timed by a clock an hour ahead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_by_source_takes_a_part_on_its_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let acme = Scope::org("acme").unwrap();
+    for scope in [&Scope::Org, &acme] {
+        store.ensure_scope(scope).await.unwrap();
+    }
+    // Another server, its clock an hour ahead of this one's.
+    let other = Store::new(store.catalog()).with_clock_offset(Duration::from_secs(3600), true);
+    let of = "mcp:remember_memory:amy@acme.com:memstore:transcript:claude-code:launch:";
+    let (source, beside) = (format!("{of}s-way"), format!("{of}s-beside"));
+    let part = |source: &str, said: &str| {
+        let body = format!("User: xqway{said}");
+        Episode::sourced(source, body.as_bytes(), &["user:amy@acme.com"]).without_text_index()
+    };
+    // Which of the parts said so far another server's readers find, read afresh.
+    let found = async |ids: &[(String, String)]| -> Vec<String> {
+        let now = Store::new(store.catalog());
+        let kept = now.current_episodes(&acme).await.unwrap();
+        let found = ids.iter().filter(|(_, id)| kept.contains_key(id));
+        found.map(|(said, _)| said.clone()).collect()
+    };
+    let mut sent = vec![];
+    for round in ["first", "again"] {
+        let arrived = store.arrival(&acme, |s| s == source).await.unwrap();
+        let target = AclTarget::Source(source.clone());
+        other
+            .retract_episodes(&acme, "test", &target)
+            .await
+            .unwrap();
+        let (late, near) = (
+            part(&source, &format!("late{round}")),
+            part(&beside, &format!("beside{round}")),
+        );
+        let (gone, kept) = tokio::join!(
+            store.commit_arrived(&acme, "test", std::slice::from_ref(&late), &arrived),
+            store.commit(&acme, "test", std::slice::from_ref(&near), &[]),
+        );
+        kept.unwrap();
+        sent.push((format!("late{round}"), late.episode_id.clone()));
+        sent.push((format!("beside{round}"), near.episode_id.clone()));
+        assert_eq!(gone.unwrap(), None, "{round}: written after its delete");
+    }
+    assert_eq!(found(&sent).await, ["besidefirst", "besideagain"]);
+    let arrived = store.arrival(&acme, |s| s == source).await.unwrap();
+    let new = part(&source, "new");
+    let kept = store.commit_arrived(&acme, "test", std::slice::from_ref(&new), &arrived);
+    assert!(kept.await.unwrap().is_some(), "it arrived after the delete");
+    sent.push(("new".into(), new.episode_id.clone()));
+    assert_eq!(found(&sent).await, ["besidefirst", "besideagain", "new"]);
+}
