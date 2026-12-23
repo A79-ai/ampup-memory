@@ -1,5 +1,5 @@
-// What Studio calls the coding agent a session ran in. Feed and Open traces both show it, from the name the client
-// gives the session (`Harness::session_name` in crates/memstore-client/src/hook.rs).
+// What Studio calls the coding agent a session ran in, as Open traces shows it: from the name the client gives the
+// session (`Harness::session_name` in crates/memstore-client/src/hook.rs).
 
 import { plain } from "../memory/held";
 

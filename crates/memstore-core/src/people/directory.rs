@@ -1592,13 +1592,6 @@ pub struct Settings {
     /// (a team's is ignored); on unless set false, for an org that keeps people's questions to themselves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<bool>,
-    /// Whether the org's members read its live agent feed: which of the org's coding agent sessions are open now,
-    /// each with its person, harness, repo, a one-line task and its last action, and whether each agent is told at
-    /// its first prompt when a teammate's is on the same repo or task. Names only: never a prompt, a command's
-    /// arguments, a file's contents or a tool's result. An org setting (a team's is refused); off unless set true,
-    /// so no one sees a teammate's work before the org's admins or the operator turn it on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_feed: Option<bool>,
     /// Whether every member of the org reads every member's coding agent transcripts, read only and with no name on
     /// them (`crate::transcripts::open_list`): for an org people join to publish their traces. It opens what each
     /// person otherwise keeps to themselves and their admins, those kept before it was set too, so only the operator
@@ -1807,7 +1800,6 @@ impl Settings {
             && self.reads.is_none()
             && self.purge.is_none()
             && self.activity.is_none()
-            && self.live_feed.is_none()
             && self.open_traces.is_none()
             && self.session_branches.is_none()
             && self.auto_review.is_none()
@@ -1859,9 +1851,6 @@ impl Settings {
         }
         if other.activity.is_some() {
             self.activity = other.activity;
-        }
-        if other.live_feed.is_some() {
-            self.live_feed = other.live_feed;
         }
         if other.open_traces.is_some() {
             self.open_traces = other.open_traces;
@@ -3437,15 +3426,6 @@ impl Directory {
             .get(org)
             .and_then(|o| o.settings.activity)
             .unwrap_or(true)
-    }
-
-    /// Whether `org`'s members read its live agent feed (`Settings::live_feed`): off unless the org set it true. Off
-    /// for an org the directory doesn't hold: one deleted, or not made yet, has no feed, and nothing of an old org of
-    /// its name is shown. (Every directory holds the default org, `serve --local`'s included.)
-    pub fn shows_live_feed(&self, org: &str) -> bool {
-        self.orgs
-            .get(org)
-            .is_some_and(|o| o.settings.live_feed == Some(true))
     }
 
     /// Whether `org`'s members read each other's transcripts (`Settings::open_traces`): off unless it was set true,
@@ -5564,9 +5544,6 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             if team.is_some() && settings.activity.is_some() {
                 invalid!("activity is the org's setting, not a team's: set it without a team");
             }
-            if team.is_some() && settings.live_feed.is_some() {
-                invalid!("live_feed is the org's setting, not a team's: set it without a team");
-            }
             if team.is_some() && settings.open_traces.is_some() {
                 invalid!("open_traces is the org's setting, not a team's: set it without a team");
             }
@@ -5615,7 +5592,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"live_feed\": true|false, \"open_traces\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"transcripts_admins\": true|false, \"notes_admins\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"open_traces\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"transcripts_admins\": true|false, \"notes_admins\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
                 );
             }
             check_values(settings)?;

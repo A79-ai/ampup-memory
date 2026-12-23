@@ -1723,36 +1723,6 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let (status, body) = admin_as(s, &alice, on).await;
     assert_eq!(status, 200, "{body}");
 
-    // The live feed shows each member's open sessions to the whole org: off until the org's admins or the operator
-    // turn it on, never by a team, a plain member or another org's admin.
-    let feed = move || async move {
-        admin(s, json!({"op": "show", "org": "acme"})).await["view"]["settings"]["live_feed"]
-            .clone()
-    };
-    assert!(feed().await.is_null());
-    let live_on = json!({"op": "set_settings", "org": "acme", "settings": {"live_feed": true}});
-    let (status, body) = admin_as(
-        s,
-        &alice,
-        json!({"op": "set_settings", "org": "acme", "team": "a1", "settings": {"live_feed": true}}),
-    )
-    .await;
-    assert_ne!(status, 200, "{body}");
-    for who in [&bob, &gary] {
-        let (status, body) = admin_as(s, who, live_on.clone()).await;
-        assert_eq!(status, 403, "{body}");
-    }
-    assert!(feed().await.is_null());
-    let (status, body) = admin_as(s, &alice, live_on).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(feed().await, json!(true));
-    admin(
-        s,
-        json!({"op": "set_settings", "org": "acme", "settings": {"live_feed": false}}),
-    )
-    .await;
-    assert_eq!(feed().await, json!(false));
-
     // Carol is in a session as she is forgotten: its row is held for the next flush (`memstore::sessions`), not
     // committed yet. Acme gives each session a branch of its own: what she remembers in it is on that branch,
     // not yet merged, as she is forgotten.
@@ -4565,25 +4535,31 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .map(|(i, p)| copy(&format!("acme{i}"), p))
         .collect();
     let other_copy = copy("elsewhere", &warehouse);
-    // A session of Bob's in acme's live feed (`crate::live`) as acme is deleted, by another process: no acme of its
-    // name shows it after.
-    let on = json!({"op": "set_settings", "org": "acme", "settings": {"live_feed": true}});
-    admin(s, on.clone()).await;
-    let start = json!({"harness": "claude-code", "repo": "docs", "context": "tidy the docs"});
-    let (status, body) = post(&format!("{s}/sessions?org=acme"), &bob, &start).await;
-    assert_eq!(status, 200, "{body}");
-    let open = serde_json::from_str::<Value>(&body).unwrap()["session_id"].clone();
-    let beat = json!({"session_id": open, "tool": "Edit", "target": "docs/xqlivefeed.md"});
-    let (status, body) = post(&format!("{s}/sessions/live?org=acme"), &bob, &beat).await;
-    assert_eq!(status, 200, "{body}");
-    let (_, body) = post(
-        &format!("{s}/browse?org=acme"),
-        &alice,
-        &json!({"op": "live"}),
-    )
-    .await;
-    assert!(body.contains("xqlivefeed"), "{body}");
-    let beat_at = Instant::now();
+    // A session of Bob's running in acme as acme is deleted, by another process, which Alice's agent is told of as she
+    // starts on the same work (`memstore::same_work`): no acme of its name tells of it after.
+    let start = |bearer: &str, context: &str| {
+        let (bearer, context) = (bearer.to_string(), context.to_string());
+        async move {
+            let args = json!({"harness": "claude-code", "repo": "docs", "context": context});
+            let (_, raw) =
+                crate::isolation::mcp_call(s, "?org=acme", &bearer, "start_session", args).await;
+            serde_json::from_str::<Value>(&crate::isolation::tool_text(&raw).0)
+                .unwrap_or_else(|e| panic!("no start: {e}: {raw}"))
+        }
+    };
+    start(&bob, "xqsamework tidy the docs DOC-7").await;
+    let t = Instant::now();
+    loop {
+        let v = start(&alice, "the docs DOC-7 need tidying").await;
+        if v["working_now"].to_string().contains("bob@acme.com") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "alice was never told of bob's session: {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     // Home kept for its people as it is deleted.
     kept_home(s, "?org=acme", &alice, "/counts/sources").await;
     kept_home(s, "?org=acme", &bob, "/counts/sources").await;
@@ -4779,22 +4755,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             .is_some_and(|r| acme_tags.iter().chain(&carol_tags).all(|t| !r.contains(t)))
     })
     .await;
-    // Nor does its live feed show the old acme's sessions.
-    let (status, body) = admin_as(s, &zed, on).await;
-    assert_eq!(status, 200, "{body}");
-    let (status, body) = post(
-        &format!("{s}/browse?org=acme"),
-        &zed,
-        &json!({"op": "live"}),
-    )
-    .await;
+    // Nor is its agent told of the old acme's sessions.
+    let v = start(&zed, "the docs DOC-7 need tidying").await;
     assert!(
-        status == 200 && !body.contains("xqlivefeed") && !body.contains("bob@acme.com"),
-        "the old acme's session in the new acme's live feed: {status} {body}"
-    );
-    eprintln!(
-        "live feed: the new acme read {:?} after the old acme's last heartbeat",
-        beat_at.elapsed()
+        v["working_now"].is_null() && !v.to_string().contains("bob@acme.com"),
+        "the old acme's session told in the new acme: {v}"
     );
     // A server whose directory still held the old acme flushes what it recorded for it after the purge
     // and the new acme's creation: a sign-in, a refusal, a key's use and a person's, all this hour.
@@ -5450,25 +5415,31 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
     )
     .await;
     assert!(ended.contains("\"ended\""), "{ended}");
-    // A session of hers open in acme's live feed (`crate::live`), which Bob reads.
-    admin(
-        s,
-        json!({"op": "set_settings", "org": "acme", "settings": {"live_feed": true}}),
-    )
-    .await;
-    let start = json!({"harness": "claude-code", "repo": "docs", "context": "tidy the docs"});
-    let (status, body) = post(&format!("{s}/sessions?org=acme"), &carol, &start).await;
-    assert_eq!(status, 200, "{body}");
-    let open = serde_json::from_str::<Value>(&body).unwrap()["session_id"].clone();
-    let beat = json!({"session_id": open, "tool": "Edit", "target": "docs/xplivefeed.md"});
-    let (status, body) = post(&format!("{s}/sessions/live?org=acme"), &carol, &beat).await;
-    assert_eq!(status, 200, "{body}");
-    let live = || {
-        let (url, bob) = (format!("{s}/browse?org=acme"), bob.clone());
-        async move { post(&url, &bob, &json!({"op": "live"})).await }
+    // A session of hers running in acme, which Bob's agent is told of as he starts on the same work
+    // (`memstore::same_work`).
+    let start = |bearer: &str, context: &str| {
+        let (bearer, context) = (bearer.to_string(), context.to_string());
+        async move {
+            let args = json!({"harness": "claude-code", "repo": "docs", "context": context});
+            let (_, raw) =
+                crate::isolation::mcp_call(s, "?org=acme", &bearer, "start_session", args).await;
+            serde_json::from_str::<Value>(&crate::isolation::tool_text(&raw).0)
+                .unwrap_or_else(|e| panic!("no start: {e}: {raw}"))
+        }
     };
-    let (status, body) = live().await;
-    assert!(status == 200 && body.contains("xplivefeed"), "{body}");
+    start(&carol, "xpsamework tidy the docs DOC-7").await;
+    let t = Instant::now();
+    loop {
+        let v = start(&bob, "the docs DOC-7 need tidying").await;
+        if v["working_now"].to_string().contains("carol@acme.com") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "bob was never told of carol's session: {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let (status, body) = admin_as(
         s,
         &alice,
@@ -5476,16 +5447,12 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    // Forgotten, she is out of the live feed at once, and keeps nothing in it after.
-    let (status, body) = live().await;
+    // Forgotten, her session is told to no one, at once.
+    let v = start(&bob, "the docs DOC-7 still need tidying").await;
     assert!(
-        status == 200 && !body.contains("xplivefeed") && !body.contains("carol@acme.com"),
-        "her session outlived her forget in the live feed: {body}"
+        !v.to_string().contains("carol@acme.com") && !v.to_string().contains("xpsamework"),
+        "her session outlived her forget: {v}"
     );
-    let (status, body) = post(&format!("{s}/sessions/live?org=acme"), &carol, &beat).await;
-    assert_ne!(status, 200, "a forgotten person's heartbeat: {body}");
-    let (_, body) = live().await;
-    assert!(!body.contains("xplivefeed"), "{body}");
     // The flush after the forget writes nothing of hers: her held transcript is dropped, not committed.
     memstore::sessions::flush().await.unwrap();
     assert_eq!(

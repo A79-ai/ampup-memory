@@ -152,12 +152,6 @@ export interface Capabilities {
    */
   openTraces?: Capability;
   /**
-   * The live feed (`browse` `{op: "live"}`): Feed, the memory's open agent sessions right now. `"probe"`: where
-   * `/me` says the caller reads it (`live_feed`: the org's feed is on; on `serve --local`, its own caller), so the
-   * page appears once an admin turns it on. A server before the feed says nothing, and the page is hidden there.
-   */
-  live?: Capability;
-  /**
    * Removing one fact for every reader (`admin`'s `retract_facts`), only that fact: an entity page's "Remove this
    * fact". A local server's own caller's alone, on its local port; a console has none.
    */
@@ -398,8 +392,6 @@ export type Resolved = {
   context: boolean;
   /** Traces shows every member's: given, or `/me` says the caller reads them. */
   openTraces: boolean;
-  /** Feed: given, or `/me` says the caller reads the org's live feed. */
-  live: boolean;
 };
 
 /**
@@ -420,7 +412,6 @@ interface MeCapabilities {
       about?: boolean;
       context?: boolean;
       open_traces?: boolean;
-      live_feed?: boolean;
     }
   >;
 }
@@ -444,7 +435,6 @@ async function told(
       about: boolean;
       context: boolean;
       openTraces: boolean;
-      live: boolean;
     }
   | undefined
 > {
@@ -461,13 +451,12 @@ async function told(
   const write = inOrg(me?.memberships)?.role !== "viewer";
   const c = inOrg(me?.capabilities);
   if (!me?.capabilities || typeof me.capabilities !== "object")
-    return { write, everyone: false, about: false, context: false, openTraces: false, live: false };
+    return { write, everyone: false, about: false, context: false, openTraces: false };
   return {
     everyone: c?.advice_everyone === true,
     about: c?.about === true,
     context: c?.context === true,
     openTraces: c?.open_traces === true,
-    live: c?.live_feed === true,
     can: {
       admin: c?.admin === true && c.activity !== false,
       review: c?.review === true,
@@ -490,8 +479,7 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
     keys.some((k) => caps[k] === "probe") ||
     caps.about === "probe" ||
     caps.context === "probe" ||
-    caps.openTraces === "probe" ||
-    caps.live === "probe"
+    caps.openTraces === "probe"
       ? await told(t, sel)
       : undefined;
   const one = async (k: keyof typeof PROBES): Promise<boolean> => {
@@ -533,7 +521,6 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
     context:
       caps.context === "probe" ? (said?.context ?? false) : caps.context !== false,
     openTraces: caps.openTraces === "probe" ? (said?.openTraces ?? false) : caps.openTraces === true,
-    live: caps.live === "probe" ? (said?.live ?? false) : caps.live === true,
   };
 }
 
@@ -554,7 +541,6 @@ export function given(t: Transport): Resolved {
     about: c.about === true,
     context: c.context === undefined || c.context === true,
     openTraces: c.openTraces === true,
-    live: c.live === true,
   };
 }
 

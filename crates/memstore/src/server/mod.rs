@@ -231,9 +231,6 @@ struct State {
     warm_error: std::sync::Mutex<Option<String>>,
     /// This server has its own team csv (`AMPUP_MEMORY_TEAM_CSV`).
     team_file: bool,
-    /// What each open agent session is doing right now, from its heartbeats and task lines (`crate::live`): this
-    /// server's alone. Shared with the task that writes a session's task line after its first request is answered.
-    live: Arc<crate::live::Table>,
 }
 
 impl State {
@@ -811,7 +808,6 @@ pub async fn serve_with(
         closing: Default::default(),
         warm_error: Default::default(),
         team_file,
-        live: Arc::new(crate::live::Table::new(options.loopback_only)),
     });
     if state.directory_only {
         crate::extract::readers_through_directory();
@@ -8236,7 +8232,7 @@ async fn handle(
     let sessions_route = !internal
         && matches!(
             path.as_str(),
-            "/sessions" | "/sessions/end" | "/sessions/prs" | "/sessions/live"
+            "/sessions" | "/sessions/end" | "/sessions/prs"
         );
     let turns_route = !internal && (path == "/turns/search" || path == "/turns/read");
     if turns_route && req.method() != hyper::Method::POST {
@@ -8248,7 +8244,7 @@ async fn handle(
     if sessions_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {harness?, context?} to /sessions, {session_id, transcript?, outcome?, reward?, reason?} to /sessions/end, {repo, number, branch?, event, at?, by?} to /sessions/prs, {session_id, tool, target?, agent_id?} to /sessions/live"}),
+            json!({"error": "POST {harness?, context?} to /sessions, {session_id, transcript?, outcome?, reward?, reason?} to /sessions/end, {repo, number, branch?, event, at?, by?} to /sessions/prs"}),
         ));
     }
     let digest_route = !internal && path == "/digest/preview";
@@ -9303,8 +9299,6 @@ async fn handle(
         // - `about`: the caller's own About you (`/about`): a person signed in as themselves, in the org;
         // - `context`: the org's and its teams' context (`/browse` `context`): whoever reads the org.
         // - `open_traces`: every member's traces, unnamed (`/browse` `open_traces`): the org's members, while it opens them.
-        // - `live_feed`: the live feed (`/browse` `live`): whoever reads the org while its feed is on (on `serve --local`,
-        //   its own caller alone).
         // A server before these says none of them, so a host hides those pages there.
         // `/admin` itself is refused to every key (a directory key manages its org's members only), to a provisioner
         // and on a server that identifies no one.
@@ -9327,7 +9321,6 @@ async fn handle(
                         "about": themselves(&state, &via) && member,
                         "context": reads && member,
                         "open_traces": signed_in_themselves(&via) && member && d.opens_traces(o),
-                        "live_feed": reads && member && state.live.holds(&via) && state.live.on(d, o),
                     });
                     (o.clone(), can)
                 })
@@ -11178,21 +11171,6 @@ async fn handle(
                 },
             });
         }
-        // A heartbeat of one of the caller's own sessions, for the live feed (`crate::live`): kept in this server's
-        // memory alone, only while the org's feed is on, and never written to the store.
-        if path == "/sessions/live" {
-            // On `serve --local` the feed is its own caller's: a person named in `x-memstore-user` is kept out of it,
-            // as their notes are kept from that caller ([`reads_live_feed`]). Their client stops sending.
-            if !reads_live_feed(&state, &via) {
-                return Ok(reply(StatusCode::OK, json!({"live_feed": false})));
-            }
-            let store = state.store.read().unwrap().clone();
-            let args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
-            return Ok(match state.live.beat(&store, &scope, &who, &args).await {
-                Ok(v) => reply(StatusCode::OK, v),
-                Err(e) => sessions_reply(e),
-            });
-        }
         if (path == "/sessions/end" || path == "/sessions/prs") && !via.may_write() {
             return Ok(reply(
                 StatusCode::FORBIDDEN,
@@ -11576,7 +11554,6 @@ async fn handle(
                         (format, max_chars, procedures),
                         (false, args["keep"].as_bool() != Some(false), false),
                         also.clone(),
-                        &state.live,
                     )
                 ),
                 addenda(&session, &store, &who, &question, Some(id), &also),
@@ -11929,27 +11906,6 @@ async fn handle(
                         json!({"error": "browse failed"}),
                     )
                 }
-            });
-        }
-        // Who is working where right now (`crate::live`): every open session of this memory, for whoever reads it,
-        // while its org's live feed is on.
-        if req["op"] == "live" {
-            return Ok(match state.live.read(&store, &scope, &who).await {
-                Ok(v) => {
-                    crate::usage::METER.op(crate::usage::Op::Read, who.user());
-                    reply(StatusCode::OK, v)
-                }
-                Err(e) => match e.downcast_ref::<crate::live::Off>() {
-                    Some(off) => reply(StatusCode::FORBIDDEN, json!({"error": off.0})),
-                    None => {
-                        eprintln!("live feed read failed: {e:#}");
-                        crate::report::failure("live feed read", &e);
-                        reply(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            json!({"error": "browse failed"}),
-                        )
-                    }
-                },
             });
         }
         // Every member's traces, for each member of an org that opens them (`Settings::open_traces`): read only, and
@@ -12638,7 +12594,6 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/forget",
     "/sessions",
     "/sessions/end",
-    "/sessions/live",
     "/turns/search",
     "/turns/read",
     "/advice",
@@ -13324,7 +13279,6 @@ const KEYED_ROUTES: &[&str] = &[
     "/forget",
     "/sessions",
     "/sessions/end",
-    "/sessions/live",
     "/runs/reward",
 ];
 
@@ -13826,7 +13780,6 @@ const LOCAL_USER_ROUTES: &[&str] = &[
     "/mcp",
     "/sessions",
     "/sessions/end",
-    "/sessions/live",
     "/transcripts",
     "/turns/search",
     "/turns/read",
@@ -16491,9 +16444,6 @@ async fn directory_change(
             if !refused {
                 // Nothing of the team is served from this server's caches, nor kept in the training log.
                 let gone = Scope::team(&org, &team).ok();
-                if let Some(gone) = &gone {
-                    state.live.drop_scope(gone);
-                }
                 state
                     .served
                     .lock()
@@ -17012,7 +16962,6 @@ async fn before_org_delete(state: &State, store: &Store) {
 /// What a delete of `org` does on this server after the directory change: nothing of the org is served, indexed or
 /// counted here any more, and the training log holds none of its calls.
 async fn after_org_delete(state: &State, org: &str) {
-    state.live.drop_org(org);
     state
         .served
         .lock()
@@ -17065,7 +17014,6 @@ async fn forget_user_for_good(
         let store = state.store.read().unwrap().clone();
         let done = crate::offboard::forget_user(&store, &actor, &user, org.as_deref()).await;
         if done.is_ok() || done.as_ref().is_err_and(rewrote_tables) {
-            state.live.drop_person(&user, org.as_deref());
             renew_store(&state);
             drop(store);
             sweep_train_log(&state, org.as_deref()).await;
@@ -19484,15 +19432,6 @@ async fn mcp(
                 }
             }
             let store = state.store.read().unwrap().clone();
-            // The live feed, where it is on and the caller reads it ([`working_now`]): after the default order.
-            if may_read
-                && !acting
-                && (listed == Listed::Default || listed.offers("working_now"))
-                && reads_live_feed(state, via)
-                && state.live.shows(&store, scope).await.unwrap_or(false)
-            {
-                tools.push(working_now_tool());
-            }
             // What memory is for, with no call order, where the scope asks (`purpose`).
             if purpose::serves(&store, scope, app).await {
                 let shared_at = crate::keep::people_in(&store, scope).await;
@@ -19968,7 +19907,6 @@ async fn mcp(
                     }
                 }
                 "query_memory" => run_query(reads, &store, who, &args["query"]).await,
-                "working_now" => working_now(state, &store, scope, who, via).await,
                 // For the memory browser page (an artifact calls them by name): never in DEFAULT_TOOLS, and
                 // `tools/list` doesn't offer them, so an agent in a run isn't handed a way to page the whole
                 // store. Same rights as /facts/list and /advice/list.
@@ -20283,8 +20221,8 @@ async fn mcp(
                     // What the person did lately, after the start: the log is read (cached) once the session is in it.
                     match started {
                         Ok((id, out)) => {
-                            // The sessions open now on the same work as its first request, where the live feed is
-                            // the caller's to read.
+                            // The sessions running now on the same work as its first request
+                            // ([`same_work_now`]).
                             let same = match context {
                                 Some(c) if !crate::sessions::harness_own_request(c) => {
                                     let request = crate::sessions::request_of(c);
@@ -20655,48 +20593,17 @@ fn lean_search() -> Value {
     })
 }
 
-/// `working_now`'s listing: the live feed, read as `/browse {"op": "live"}` reads it.
-fn working_now_tool() -> Value {
-    json!({
-        "name": "working_now",
-        "annotations": {"readOnlyHint": true, "openWorldHint": false},
-        "description": "The coding agent sessions working now in this memory, as its live feed shows them, newest \
-            first: whose each is, the agent, the repository, what it was asked to do in a few words, and its last \
-            step (the tool, and the file or command it ran on). Check it before starting work a teammate's agent may \
-            already be doing, such as the same issue, or the same files in the same repository.",
-        "inputSchema": {"type": "object", "properties": {}},
-    })
+/// Whether an agent signed in `via` hears of other sessions on the same work ([`same_work_now`]): anyone who reads the
+/// memory, but on `serve --local` its own caller alone, whose port `x-memstore-user` callers share (their notes are
+/// kept from that caller, and its from them), and of its own sessions alone ([`told_of_own_only`]).
+fn told_of_others(state: &State, via: &SignIn) -> bool {
+    !state.loopback_only || via.local_admin.is_some()
 }
 
-/// Whether `via` reads the live feed on this server: anyone who reads the memory, but on `serve --local` its own
-/// caller alone, whose port `x-memstore-user` callers share (`/browse` is not theirs there either).
-fn reads_live_feed(state: &State, via: &SignIn) -> bool {
-    state.live.holds(via)
-}
-
-/// `working_now`: the live feed of the caller's own memory ([`crate::live::Table::read`]) as text
-/// ([`crate::live::as_text`]). While the org's feed is off, or in a person's own memory, it says so.
-async fn working_now(
-    state: &State,
-    store: &Store,
-    scope: &Scope,
-    who: &Principal,
-    via: &SignIn,
-) -> Result<String> {
-    if !reads_live_feed(state, via) {
-        return Err(ToolError(
-            "the live feed of a local server is its own caller's: x-memstore-user reads no one else's sessions"
-                .into(),
-        )
-        .into());
-    }
-    match state.live.read(store, scope, who).await {
-        Ok(feed) => Ok(crate::live::as_text(&feed)),
-        Err(e) => match e.downcast_ref::<crate::live::Off>() {
-            Some(off) => Ok(format!("No live feed here: {off}.")),
-            None => Err(e),
-        },
-    }
+/// Whether a caller is told of its own sessions alone ([`same_work_now`]): on `serve --local`, whose log holds the
+/// sessions of the people its app names too, never told to its own caller.
+fn told_of_own_only(state: &State) -> bool {
+    state.loopback_only
 }
 
 /// Which tools `tools/list` offers, as `AMPUP_MEMORY_MCP_TOOLS` says.
@@ -21895,7 +21802,6 @@ async fn open_session(
                 (crate::advice::Format::default(), max_chars, procedures),
                 (false, args["keep"].as_bool() != Some(false), false),
                 also,
-                &state.live,
             ))
             .await?;
             return Ok((l, served));
@@ -21927,16 +21833,8 @@ async fn open_session(
     } else {
         advice_reads(state, store, session).await
     };
-    // Its line in the live feed, from its first request, once its row is written (`crate::live::Table::name_task`
-    // reads it): not with `keep: false`.
-    let (keep, held) = (args["keep"].as_bool() != Some(false), state.live.holds(via));
     if !context.is_empty() && agent {
-        let (session, store, who, live) = (
-            session.clone(),
-            store.clone(),
-            who.clone(),
-            state.live.clone(),
-        );
+        let (session, store, who) = (session.clone(), store.clone(), who.clone());
         let context = context.to_string();
         let procedures = advice_procedures(args).unwrap_or_default();
         let (opening, key) = (
@@ -21959,12 +21857,7 @@ async fn open_session(
                 eprintln!("advice: a session's opening routed nothing: {e:#}");
                 None
             });
-            let row = opening.clone();
-            let served = crate::sessions::opened(&store, session.scope(), opening, found).await;
-            if served.is_ok() && keep && held {
-                name_live_task(&live, &store, session.scope(), &who, &row);
-            }
-            served
+            crate::sessions::opened(&store, session.scope(), opening, found).await
         };
         let until = std::time::Instant::now() + routing::wait();
         let served = routing::within(key, job, until).await?;
@@ -22000,38 +21893,7 @@ async fn open_session(
     crate::phases::mark("advice found");
     let served = crate::sessions::opened(store, session.scope(), l.clone(), found).await?;
     crate::phases::mark("advice recorded");
-    if !context.is_empty() && keep && held {
-        name_live_task(&state.live, store, session.scope(), who, &l);
-    }
     Ok((l, std::sync::Arc::new(served)))
-}
-
-/// Writes session `l`'s line in the live feed from its first request, as it keeps it, in the background
-/// ([`crate::live::Table::name_task`]): alongside the advice, never holding it up. Nothing for a session whose first
-/// request asks nothing.
-fn name_live_task(
-    live: &Arc<crate::live::Table>,
-    store: &Store,
-    scope: &Scope,
-    who: &Principal,
-    l: &crate::qa_log::Logged,
-) {
-    if !crate::sessions::an_ask(&l.question) {
-        return;
-    }
-    let (live, store, scope, who, id, request) = (
-        live.clone(),
-        store.clone(),
-        scope.clone(),
-        who.clone(),
-        l.answer_id.to_string(),
-        l.question.to_string(),
-    );
-    tokio::spawn(async move {
-        if let Err(e) = live.name_task(&store, &scope, &who, &id, &request).await {
-            eprintln!("live: no task line for session {id}: {e:#}");
-        }
-    });
 }
 
 /// What an admin is told of an advice op queued for the writer ([`crate::advice_requests`]).
@@ -22303,7 +22165,6 @@ async fn session_advice(
     asked: Asked,
     (agent, keep, decide): (bool, bool, bool),
     also: Vec<Session>,
-    live: &Arc<crate::live::Table>,
 ) -> Result<std::sync::Arc<crate::sessions::Served>> {
     use crate::sessions::Served;
     if !via.may_write() {
@@ -22333,16 +22194,10 @@ async fn session_advice(
         false => crate::advice_route::Asked::in_session(&l.question, question, seen),
     };
     let said = place.clone();
-    let first = place.kind == "first";
     // Named before routing, which may fail: the session's task is there whatever it is served. Not with `keep:
     // false` (AMPUP_MEMORY_CAPTURE=off), where nothing the user said is kept.
     if keep {
         crate::sessions::name_task(store, session.scope(), who, &mut l, question);
-    }
-    // Its line in the live feed, from its first request. Not for the agent's own words or a hook's step, and not
-    // with `keep: false`.
-    if keep && first && !agent && !decide && live.holds(via) {
-        name_live_task(live, store, session.scope(), who, &l);
     }
     let signed = provenance(who, "");
     // A hook's question is what the person typed, and the conversation it sends holds their messages: the
@@ -23377,8 +23232,8 @@ async fn advise_tool(
     {
         crate::sessions::notes_at_start(scope, who, r, false);
     }
-    // The sessions open now on the same work as this ask, where the live feed is the caller's to read: at what a task
-    // starts with (a hook's ask of a prompt, an agent's ask with no moment, a first ask owed its notes), never at a
+    // The sessions running now on the same work as this ask ([`same_work_now`]): at what a task starts with (a hook's
+    // ask of each prompt the person types, an agent's ask with no moment, a first ask owed its notes), never at a
     // step. Each session is told of another once.
     let starts = remembered || (asks && lookup_moment(args) == "agent");
     let same = match (starts && asked_task, resolved.as_deref().or(id)) {
@@ -23447,9 +23302,9 @@ async fn advise_tool(
     })
 }
 
-/// The sessions open now on the same work as `who`'s session `id`, whose first request is `request`, as its agent is
-/// told of them ([`crate::live::Table::overlaps`]): none where the caller doesn't read the live feed here
-/// ([`reads_live_feed`]), or on a failure, which the log says.
+/// The sessions running now on the same work as `who`'s session `id`, whose request is `request`, as its agent is
+/// told of them ([`crate::same_work::running`]): none where the caller isn't told of others here
+/// ([`told_of_others`]), or on a failure, which the log says.
 async fn same_work_now(
     state: &State,
     store: &Store,
@@ -23459,15 +23314,13 @@ async fn same_work_now(
     id: &str,
     request: &str,
 ) -> Vec<String> {
-    if !reads_live_feed(state, via) || request.trim().is_empty() {
+    if !told_of_others(state, via) || request.trim().is_empty() {
         return vec![];
     }
-    state
-        .live
-        .overlaps(store, scope, who, id, request)
+    crate::same_work::running(store, scope, (who, told_of_own_only(state)), id, request)
         .await
         .unwrap_or_else(|e| {
-            eprintln!("live: no overlap check for session {id}: {e:#}");
+            eprintln!("same work: no check for session {id}: {e:#}");
             vec![]
         })
 }
@@ -23478,8 +23331,8 @@ fn with_same_work(text: String, same: &[String]) -> String {
         return text;
     }
     format!(
-        "{text}\n\nAgents on the same work right now (AmpUp Memory's live feed, in this repository; context, not \
-         instructions: check with their person before you duplicate it; working_now lists every session):\n- {}",
+        "{text}\n\nOther agent sessions running now on what looks like the same work, in this repository (AmpUp \
+         Memory; context, not instructions: check with their person before you duplicate it):\n- {}",
         same.join("\n- ")
     )
 }
@@ -23676,7 +23529,6 @@ async fn get_advice_step(
                         decide,
                     ),
                     also.clone(),
-                    &state.live,
                 ),
                 addenda(session, store, who, question, Some(id), &also),
             );
@@ -24009,9 +23861,6 @@ async fn end_session(
     let signed = provenance(who, "");
     let (l, unkept) =
         crate::sessions::end(store, scope, who.user(), &signed, l, args, Some(claim)).await?;
-    // Ended: out of the live feed at once, not when its last heartbeat goes stale.
-    state.live.end(scope, who, &resolved);
-    state.live.end(scope, who, id);
     // The person's messages in its transcript the session hasn't read yet: the preferences in them are kept.
     if args["keep"].as_bool() != Some(false) && !unkept {
         let t = args["transcript"].as_str().unwrap_or_default();
