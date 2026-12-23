@@ -4017,36 +4017,19 @@ async fn outdated<'a>(
         .collect())
 }
 
-/// Whether `said`, a part of session `id`'s conversation as its hook sent it, says again some of what was forgotten of
-/// the conversation kept whole: a message of the person's or a telling line ([`TELLING`]) of its newest forgotten
-/// version. A whole text names no entries, so its own words are what tells; one whose text is gone tells nothing.
-async fn says_again(
-    store: &Store,
-    scope: &Scope,
-    asker: &str,
-    id: &str,
-    said: &str,
-) -> Result<bool> {
-    let vis = store.lagging_visibility(scope, MAIN).await?;
-    let newest = said_in(&vis, id, asker)
+/// Whether part `p` of session `id`'s conversation may say what was forgotten of the conversation kept whole, which
+/// names no entries. Forgetting it took every part with it ([`overlapping`]), and a hook sends the next from where the
+/// last part on main ends: the whole text may have held more than that, so a part from there or before it is left out,
+/// and one that starts later says only what came after. With no part taken, nothing tells how far the whole text went,
+/// and every part is left out from then on.
+fn in_forgotten_whole(vis: &crate::Vis, id: &str, asker: &str, p: Part) -> bool {
+    let gone: Vec<Option<Part>> = said_in(vis, id, asker)
         .into_iter()
-        .find(|(p, v)| p.is_none() && vis.is_forgotten(v))
-        .map(|(_, v)| v.to_string());
-    let Some(newest) = newest else {
-        return Ok(false);
-    };
-    let had = bodies(store, scope, vec![newest]).await?;
-    let had: Vec<String> = had
-        .into_values()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .filter(|(_, v)| vis.is_forgotten(v))
+        .map(|(part, _)| part)
         .collect();
-    let had: std::collections::HashSet<&str> =
-        had.iter().flat_map(|t| t.lines()).map(str::trim).collect();
-    Ok(said.lines().map(str::trim).any(|l| {
-        let tells = l.chars().count() >= TELLING
-            || l.starts_with("User: ") && l.split_whitespace().count() > 3;
-        tells && !cut_line(l) && had.contains(l)
-    }))
+    let furthest = gone.iter().flatten().map(|g| g.to).max();
+    gone.contains(&None) && furthest.is_none_or(|to| p.from <= to)
 }
 
 /// `ask`, a session's opening message, as a record of the session may say it: empty where it is in what was forgotten
@@ -5032,7 +5015,8 @@ pub async fn keep(
         Some(p) => {
             let said = crate::hook::redact(&both_ends_of(conversation.trim(), MAX_TRANSCRIPT));
             // Never kept, so its hook is told to go on after it.
-            if says_again(store, scope, who.user(), id, &said).await? {
+            let vis = store.lagging_visibility(scope, MAIN).await?;
+            if in_forgotten_whole(&vis, id, who.user(), p) {
                 Some(Placed {
                     fill: None,
                     gain: None,
