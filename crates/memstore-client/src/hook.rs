@@ -3655,6 +3655,9 @@ async fn report(client: &Client) -> Result<()> {
             },
             compiling
         );
+        for note in d["removed_settings"].as_array().into_iter().flatten() {
+            println!("settings: {}", note.as_str().unwrap_or("?"));
+        }
         // Searches ranking by keyword alone for want of embeddings; a server older than the check says nothing.
         if d["embeddings"]["ok"] == false {
             println!(

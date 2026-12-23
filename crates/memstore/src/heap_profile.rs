@@ -14,13 +14,10 @@ const SITE_FRAMES: usize = 3;
 const TOP: usize = 20;
 
 pub fn start() {
-    let Some(every) = std::env::var("AMPUP_MEMORY_HEAP_PROFILE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|s| *s > 0)
-    else {
+    let every = memstore_core::settings::HEAP_PROFILE_SECS.get();
+    if every == 0 {
         return;
-    };
+    }
     // SAFETY: opt.prof is a bool.
     if !matches!(
         unsafe { tikv_jemalloc_ctl::raw::read::<bool>(b"opt.prof\0") },

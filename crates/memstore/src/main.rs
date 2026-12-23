@@ -1593,6 +1593,13 @@ fn main() -> Result<()> {
     unsafe { memstore::naming::startup() };
     // An agent's hooks and MCP server run by this binary run the client beside it, which keeps itself current.
     client_runs_agents();
+    // Before anything reads a setting. Not for what an agent or a person's machine runs, which reads none of these.
+    if !matches!(
+        std::env::args().nth(1).as_deref(),
+        None | Some("hook" | "mcp" | "doctor" | "help" | "--help" | "-h" | "--version" | "-V")
+    ) {
+        memstore::settings::check().map_err(anyhow::Error::msg)?;
+    }
     // A slim build asked to reach cloud storage runs the cloud build in its place (src/cloud_build.rs).
     #[cfg(not(feature = "cloud"))]
     memstore::cloud_build::exec_if_needed();

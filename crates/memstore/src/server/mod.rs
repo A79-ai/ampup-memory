@@ -73,10 +73,7 @@ pub mod writer;
 /// Rebuild the catalog this often (`AMPUP_MEMORY_CATALOG_REFRESH_SECS`, default 300): inside SPCS its session
 /// token rotates, and catalog and storage tokens expire after about an hour.
 fn catalog_refresh() -> Duration {
-    std::env::var("AMPUP_MEMORY_CATALOG_REFRESH_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map_or(Duration::from_secs(300), Duration::from_secs)
+    Duration::from_secs(crate::settings::CATALOG_REFRESH_SECS.get())
 }
 const SNIPPET_EPISODES: usize = 8;
 const MAX_BODY: usize = 1 << 20;
@@ -1033,10 +1030,7 @@ pub async fn serve_with(
     // (`crate::sessions`; a small one, `AMPUP_MEMORY_JUDGE_MODEL`), every `AMPUP_MEMORY_SESSION_SWEEP_SECS` (default 60).
     {
         let st = state.clone();
-        let every = std::env::var("AMPUP_MEMORY_SESSION_SWEEP_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map_or(Duration::from_secs(60), Duration::from_secs);
+        let every = Duration::from_secs(crate::settings::SESSION_SWEEP_SECS.get());
         let judge = crate::extract::Extractor::judge_from_env().unwrap_or_else(|e| {
             eprintln!("sessions aren't judged: {e:#}");
             None
@@ -6152,10 +6146,7 @@ fn keep_warm_skips_full_cache() -> bool {
 }
 
 fn keep_warm_every() -> Option<Duration> {
-    let secs = std::env::var("AMPUP_MEMORY_KEEP_WARM_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(20);
+    let secs = crate::settings::KEEP_WARM_SECS.get();
     (secs > 0).then(|| Duration::from_secs(secs))
 }
 
@@ -21123,6 +21114,11 @@ async fn doctor_report(
         "user": who.user(),
         "scope": scope.to_string(),
         "may": may,
+        // The settings this server is given that are gone, for whoever runs it.
+        "removed_settings": match state.fixed() || operator_reads(via) {
+            true => crate::settings::removed_notes(),
+            false => &[],
+        },
         // Where the org's console is, for the client's links to its pages (`<console>/o/<org>/studio#/advice`).
         "console": console_url(),
         "extraction": set(Extractor::from_env()),

@@ -469,23 +469,13 @@ impl std::error::Error for Refused {}
 const MAX_TEXT: usize = 60_000;
 /// Requests in flight at once (`AMPUP_MEMORY_EXTRACT_PARALLEL`, default 8): a backlog of thousands of episodes goes
 /// faster with more, as far as the provider's rate limit allows.
-pub(crate) static PARALLEL: LazyLock<usize> = LazyLock::new(|| {
-    match std::env::var("AMPUP_MEMORY_EXTRACT_PARALLEL") {
-        Err(_) => 8,
-        Ok(v) => v.trim().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| {
-            eprintln!("AMPUP_MEMORY_EXTRACT_PARALLEL is a whole number above 0, not {v:?}: 8 requests in flight");
-            8
-        }),
-    }
-});
+pub(crate) static PARALLEL: LazyLock<usize> =
+    LazyLock::new(|| crate::settings::EXTRACT_PARALLEL.get());
 
 /// The longest one model request may take, reply included (`AMPUP_MEMORY_MODEL_TIMEOUT_SECS`, default 600): a compile
 /// batch's reply runs to 16,000 tokens and takes minutes; at 120 s one τ²-bench batch was cut off every time.
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    let secs = std::env::var("AMPUP_MEMORY_MODEL_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(600);
+    let secs = crate::settings::MODEL_TIMEOUT_SECS.get();
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(secs))
         .build()

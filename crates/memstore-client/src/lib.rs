@@ -10,6 +10,7 @@ pub mod hook_install;
 pub mod init;
 pub mod local;
 pub mod naming;
+pub mod settings;
 pub mod skills;
 pub mod update;
 

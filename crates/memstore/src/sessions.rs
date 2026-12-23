@@ -89,10 +89,7 @@ fn relay(e: anyhow::Error) -> anyhow::Error {
 
 /// Most sessions one person may start in a scope in a day: `AMPUP_MEMORY_SESSIONS_PER_DAY`, default 10,000.
 fn max_per_day() -> usize {
-    std::env::var("AMPUP_MEMORY_SESSIONS_PER_DAY")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(10_000)
+    crate::settings::SESSIONS_PER_DAY.get()
 }
 
 /// The server's share of new sessions in the holdout arm: `AMPUP_MEMORY_ADVICE_HOLDOUT`, 0 to 1, default 0. A
@@ -2159,13 +2156,7 @@ fn within_day(scope: &Scope, user: &str, what: Ceiling) -> bool {
 
 /// How often held session rows are committed: `AMPUP_MEMORY_SESSION_FLUSH_SECS`, default 60.
 pub fn flush_interval() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_SESSION_FLUSH_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(60),
-    )
+    Duration::from_secs(crate::settings::SESSION_FLUSH_SECS.get())
 }
 
 /// What one flush commits: per catalog (its index among the flush's), namespace and actor, the store, scope, rows,
@@ -3950,13 +3941,8 @@ pub(crate) async fn commit_unless_held(
 /// transcripts waits in its slot, so the ends behind it are refused for now ([`EndBusy`]) rather than queued. What
 /// the ends hold until the flush is bounded apart, in bytes ([`transcript_budget`]).
 fn ends_at_once() -> usize {
-    static AT_ONCE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_SESSION_ENDS_AT_ONCE")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(4)
-    });
+    static AT_ONCE: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| crate::settings::SESSION_ENDS_AT_ONCE.get());
     *AT_ONCE
 }
 

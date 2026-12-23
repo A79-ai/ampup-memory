@@ -395,7 +395,7 @@ impl std::fmt::Display for Scope {
 
 pub use fact_id::FactId;
 pub use fact_rows::{DecodedFact, FactRows};
-pub use memstore_client::{check_name, naming};
+pub use memstore_client::{check_name, naming, settings};
 pub(crate) use retry::with_retries;
 pub use retry::{is_transient, wait_hint};
 pub use shared_str::SharedStr;
@@ -6545,7 +6545,7 @@ impl Store {
         Store {
             catalog: Arc::new(std::sync::RwLock::new(catalog)),
             cache: Arc::default(),
-            max_staleness: env_millis("AMPUP_MEMORY_MAX_STALENESS_MS", 1000),
+            max_staleness: Duration::from_millis(settings::MAX_STALENESS_MS.get()),
             hard_staleness: env_millis("AMPUP_MEMORY_HARD_STALENESS_MS", 60_000),
             plans: Arc::default(),
             plan_generation: Arc::default(),
