@@ -86,7 +86,7 @@ const DOCUMENTS: &str = crate::extract::ADDED;
 /// rather than at its next tick.
 pub(super) static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
-/// Whether this server extracts at all (a model configured, `AMPUP_MEMORY_EXTRACT` not `off`), as it started.
+/// Whether this server extracts at all (a model configured, `AMPUP_MEMORY_LLM` not `off`), as it started.
 static EXTRACTS: LazyLock<bool> =
     LazyLock::new(|| crate::extract::Extractor::from_env().is_ok_and(|e| e.is_some()));
 

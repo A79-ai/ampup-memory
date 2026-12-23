@@ -4866,8 +4866,8 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
         std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &model);
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &model);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
         // The notes that bear on a session's task are picked by their words, never by a decisions model the
@@ -5357,8 +5357,8 @@ async fn a_fold_racing_a_forget_leaves_nothing_of_what_was_forgotten() {
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
         std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &model);
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &model);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
         std::env::set_var("AMPUP_MEMORY_TEST", "body_ttl_ms=2000");
@@ -5521,7 +5521,7 @@ async fn a_delete_by_source_takes_what_another_server_holds() {
     }
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        std::env::set_var("AMPUP_MEMORY_LLM", "off");
         // What is held is written when this says so.
         std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600");
     }
@@ -6041,8 +6041,8 @@ async fn about_you_is_its_owners_alone_and_goes_with_them() {
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
         std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &model);
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &model);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");

@@ -1517,7 +1517,7 @@ async fn now(state: &Arc<State>, store: &Store, scope: &Scope, who: &Principal) 
         .into());
     }
     let Some(ex) = crate::extract::Extractor::dream_from_env()? else {
-        return Err(Refused("no dreaming model is configured (AMPUP_MEMORY_DREAM)".into()).into());
+        return Err(Refused("no dreaming model is configured (AMPUP_MEMORY_LLM)".into()).into());
     };
     let budget = dream::Budget::default();
     let key = scope.to_string();

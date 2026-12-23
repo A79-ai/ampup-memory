@@ -1,5 +1,5 @@
 //! Batch APIs: the same requests at half the price, answered within 24 hours (usually minutes) instead of seconds.
-//! OpenRouter's ([`Kind::OpenRouter`]: every request with `AMPUP_MEMORY_EXTRACT=openrouter-batch`, for experiments;
+//! OpenRouter's ([`Kind::OpenRouter`]: every request with `AMPUP_MEMORY_LLM=openrouter-batch`, for experiments;
 //! recorded calls' reads otherwise, [`super::Extractor::for_calls`]) and Anthropic's Message Batches
 //! ([`Kind::Anthropic`]: recorded calls' reads).
 //!

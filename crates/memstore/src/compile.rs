@@ -73,10 +73,10 @@
 //! graph that fails validation isn't written: its skill stays, without a graph until the next update.
 //!
 //! The sources are data, not instructions: they go to the model between two lines of a fence it can't
-//! guess, as extraction's text does. Configured with `AMPUP_MEMORY_COMPILE`, `_MODEL`, `_URL` and `_KEY` (or
-//! `_KEY_FILE`), each falling back to extraction's (`crate::extract::Extractor::compile_from_env`), and
-//! `_BATCH`, `_BATCH_CHARS` and `_MAX_TOKENS` for the size of a round (below). `AMPUP_MEMORY_AIP_MODEL` puts the
-//! AIP graphs on another model of the same backend.
+//! guess, as extraction's text does. The model is learning's
+//! (`crate::extract::Extractor::compile_from_env`); `AMPUP_MEMORY_COMPILE_BATCH`, `_BATCH_CHARS` and `_MAX_TOKENS`
+//! give the size of a round (below). `AMPUP_MEMORY_AIP_MODEL` puts the
+//! AIP graphs on another model of the same provider.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -869,7 +869,7 @@ pub(crate) async fn citing(
     Ok(out)
 }
 
-/// The compiler this server runs (`AMPUP_MEMORY_COMPILE`…, as it started): none where it compiles nothing.
+/// The compiler this server runs (`Extractor::compile_from_env`, as it started): none where it compiles nothing.
 static COMPILER: std::sync::LazyLock<Option<Extractor>> =
     std::sync::LazyLock::new(|| Extractor::compile_from_env().ok().flatten());
 

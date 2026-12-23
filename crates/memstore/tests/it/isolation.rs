@@ -8023,8 +8023,8 @@ async fn an_agent_run_reads_only_what_its_caller_may() {
     let url = agent_model().await;
     // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -8238,8 +8238,8 @@ async fn a_persons_profile_reaches_no_one_else() {
     let url = profile_model(carol_doc.clone(), carol_profile.clone()).await;
     // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
         // The notes that bear on a session's task are picked by their words, never by a decisions model the
@@ -8917,8 +8917,8 @@ async fn a_task_line_reaches_only_the_sessions_readers() {
     // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
     unsafe {
         // The routing model is extraction's backend here: the stand-in.
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
@@ -10466,8 +10466,8 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
     let url = share_model().await;
     // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
@@ -10753,8 +10753,8 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
     .await;
     // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
     }

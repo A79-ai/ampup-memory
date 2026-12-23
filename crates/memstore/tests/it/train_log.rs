@@ -164,9 +164,9 @@ async fn forgotten_memory_leaves_the_training_log() {
     unsafe {
         std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", &log);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
         std::env::set_var("AMPUP_MEMORY_EXTRACT_GOAL_BLIND", "1");
     }
     assert!(train_log::enabled());
@@ -312,9 +312,9 @@ async fn advice_calls_are_logged_and_a_notes_outcome_is_joined() {
     unsafe {
         std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", dir.path().join("log"));
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
         // One recorder's runs: a team note needs no more people than that here.
         std::env::set_var("AMPUP_MEMORY_ADVICE_EVIDENCE", "0");
     }
@@ -480,9 +480,9 @@ async fn a_prompt_that_showed_another_episode_goes_with_it() {
     unsafe {
         std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", dir.path().join("log"));
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
         std::env::set_var("AMPUP_MEMORY_EXTRACT_GOAL_BLIND", "1");
     }
     let store = crate::local_store(&dir.path().join("store")).await;
@@ -583,9 +583,9 @@ async fn an_acl_narrowed_since_closes_the_export() {
     unsafe {
         std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", dir.path().join("log"));
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
         std::env::set_var("AMPUP_MEMORY_EXTRACT_GOAL_BLIND", "1");
     }
     let store = crate::local_store(&dir.path().join("store")).await;
@@ -644,9 +644,9 @@ async fn only_an_org_the_operator_turned_on_is_logged() {
         std::env::set_var("AMPUP_MEMORY_DECIDE_KEY", "local");
         std::env::set_var("AMPUP_MEMORY_DECIDE_URL", &url);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
         std::env::set_var("AMPUP_MEMORY_EXTRACT_GOAL_BLIND", "1");
     }
     let store = crate::local_store(&dir.path().join("store")).await;
@@ -779,9 +779,9 @@ async fn a_call_that_cannot_be_marked_is_not_logged() {
     unsafe {
         std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", &log);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
         std::env::set_var("AMPUP_MEMORY_EXTRACT_GOAL_BLIND", "1");
     }
     assert!(train_log::enabled());

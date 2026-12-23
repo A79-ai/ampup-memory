@@ -1409,25 +1409,25 @@ pub struct Settings {
     /// turns the goal-blind reads off everywhere, whatever the settings say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract: Option<bool>,
-    /// The model the scope's episodes are extracted with, on the server's extraction backend, instead of the
+    /// The model the scope's episodes are extracted with, on the server's provider, instead of the
     /// server's (`AMPUP_MEMORY_EXTRACT_MODEL`). The operator's to set: a model spends the platform's budget.
     /// Empty: back to the server's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract_model: Option<String>,
-    /// The model skill libraries are compiled with, on the compile backend (`AMPUP_MEMORY_COMPILE_MODEL`).
+    /// The model skill libraries are compiled with, on the server's provider (`AMPUP_MEMORY_ADVICE_MODEL`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_model: Option<String>,
-    /// The model each skill's AIP graph is compiled with, on the compile backend (`AMPUP_MEMORY_AIP_MODEL`).
+    /// The model each skill's AIP graph is compiled with, on the server's provider (`AMPUP_MEMORY_AIP_MODEL`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aip_model: Option<String>,
-    /// The model that learns advice from the scope's runs (`AMPUP_MEMORY_ADVICE_MODEL`), on the advice backend. The
+    /// The model that learns advice from the scope's runs (`AMPUP_MEMORY_ADVICE_MODEL`), on the server's provider. The
     /// operator's to set, as `extract_model` is. Empty: back to the server's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_model: Option<String>,
-    /// The model that routes the scope's `get_advice` calls (`AMPUP_MEMORY_ADVICE_ROUTE_MODEL`).
+    /// The model that routes the scope's `get_advice` calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_route_model: Option<String>,
-    /// The model that judges the scope's sessions and runs (`AMPUP_MEMORY_JUDGE_MODEL`).
+    /// The model that judges the scope's sessions and runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_model: Option<String>,
     /// Whether the server's training log (`AMPUP_MEMORY_TRAIN_LOG`) keeps the scope's model calls whole, prompts and

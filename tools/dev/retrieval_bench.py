@@ -125,9 +125,8 @@ def environment(root, store):
            if not k.startswith(("AMPUP_MEMORY_", "MEMSTORE_", "OPENROUTER_", "OPENAI_", "ANTHROPIC_", "SENTRY_"))}
     env.update(AMPUP_MEMORY_EMBED="local", AMPUP_MEMORY_INDEX_URI=str(store / "index"),
                AMPUP_MEMORY_EMBED_CACHE=str(root / "embeddings"),
-               AMPUP_MEMORY_CONFIG_DIR=str(root / "config"), AMPUP_MEMORY_EXTRACT="off",
-               AMPUP_MEMORY_COMPILE="off", AMPUP_MEMORY_ADVICE_SECS="0", AMPUP_MEMORY_DREAM="off",
-               AMPUP_MEMORY_MAINTAIN_SECS="0", AMPUP_MEMORY_STUDIO_PRELOAD="off",
+               AMPUP_MEMORY_CONFIG_DIR=str(root / "config"), AMPUP_MEMORY_LLM="off",
+               AMPUP_MEMORY_ADVICE_SECS="0", AMPUP_MEMORY_MAINTAIN_SECS="0", AMPUP_MEMORY_STUDIO_PRELOAD="off",
                AMPUP_MEMORY_CATALOG_REFRESH_SECS="86400", LANCE_CPU_THREADS="2")
     return env
 

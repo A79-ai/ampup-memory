@@ -15,8 +15,8 @@
 //! (on `serve --local`, its one caller); never a key, the application's ingest key and the operator's among them.
 //!
 //! The model is the engine's own, on its configured provider and credentials, never a key the caller gives: the
-//! models it may be asked on are those the engine's roles run on ([`offered`]: replay's own,
-//! `AMPUP_MEMORY_REPLAY`, then extraction's, routing's, judging's, grading's, learning's, compiling's and
+//! models it may be asked on are those the engine's roles run on ([`offered`]:
+//! extraction's, routing's, judging's, grading's, learning's, compiling's and
 //! dreaming's, each as the org or team names one in its settings), and on OpenRouter the models an agent run may
 //! ask for. A span's model is the default where it is one of them, else the first. The call is counted against the
 //! org's month and gated by its allowance as the engine's own calls are ([`crate::limits`]), and traced as one: its

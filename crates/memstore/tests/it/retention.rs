@@ -1648,8 +1648,8 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
         std::env::set_var("AMPUP_MEMORY_PURGE_GRACE", "8s");
         // Profiles are swept every second; folds ask the stand-in model.
         std::env::set_var("AMPUP_MEMORY_SESSION_SWEEP_SECS", "1");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &model);
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &model);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
         // The notes that bear on a session's task are picked by their words, never by a decisions model the

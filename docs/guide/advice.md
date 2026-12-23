@@ -383,11 +383,13 @@ ampup-memory compile org --sources kb: --local ./store                    # a la
 | Work | Default | Override |
 |---|---|---|
 | Learning advice (sort, link, write) | Claude Opus 5.5 | `AMPUP_MEMORY_ADVICE_MODEL` |
-| Compiling skills | Claude Opus 5.5 | `AMPUP_MEMORY_COMPILE_MODEL` |
+| Compiling skills | Claude Opus 5.5 | `AMPUP_MEMORY_ADVICE_MODEL` |
 | AIP graphs | the compile model | `AMPUP_MEMORY_AIP_MODEL` |
-| Routing `get_advice` | Claude Haiku 5.5 | `AMPUP_MEMORY_ADVICE_ROUTE_MODEL` |
-| Judging sessions and runs | Claude Haiku 5.5 | `AMPUP_MEMORY_JUDGE_MODEL` |
-| Grading each request by the person's next message | Claude Haiku 5.5 | `AMPUP_MEMORY_GRADE_MODEL` |
+| Routing `get_advice` | Claude Haiku 5.5 | `advice_route_model`, per org |
+| Judging sessions and runs | Claude Haiku 5.5 | `judge_model`, per org |
+| Grading each request by the person's next message | Claude Haiku 5.5 | |
+
+`AMPUP_MEMORY_LLM_MODEL` puts them all on one model.
 
 The learning models run rarely; what they write is read on every later task. Per-call work runs on the small model.
 Backends and credentials are in [configuration.md](configuration.md#models).

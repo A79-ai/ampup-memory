@@ -444,7 +444,7 @@ doesn't ask)."
     },
     /// Read the episodes the scope schema's `extract` section names that it hasn't read yet, and commit the
     /// facts found; the rest too unless the scope's `extract` setting is false or AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0.
-    /// AMPUP_MEMORY_EXTRACT picks the backend (default OpenRouter, Claude Haiku 5.5)
+    /// AMPUP_MEMORY_LLM names the provider (default OpenRouter, Claude Haiku 5.5)
     Extract {
         #[arg(default_value = "org")]
         scope: String,
@@ -464,8 +464,8 @@ doesn't ask)."
     },
     /// Dream over the scope's open facts: end values a newer fact replaced, link facts that say the same thing and
     /// link names of one thing as aliases, per shared audience, weighing only what came in since the last pass.
-    /// Writes only new rows (records, closures, links, aliases), all withdrawable as one actor. AMPUP_MEMORY_DREAM
-    /// picks the backend (else AMPUP_MEMORY_EXTRACT's; default OpenRouter, Claude Haiku 5.5)
+    /// Writes only new rows (records, closures, links, aliases), all withdrawable as one actor. AMPUP_MEMORY_LLM
+    /// names the provider (default OpenRouter, Claude Haiku 5.5)
     Dream {
         #[arg(default_value = "org")]
         scope: String,
@@ -490,7 +490,7 @@ doesn't ask)."
         #[arg(long, default_value_t = 10, requires = "report")]
         passes: usize,
         /// Dream over the scope's skills instead: revise each imported or repository skill with new evidence from
-        /// the sessions that used it, as the nightly window does (`AMPUP_MEMORY_ADVICE` picks the learning model).
+        /// the sessions that used it, as the nightly window does (`AMPUP_MEMORY_ADVICE_MODEL` names the learning model).
         /// With --dry-run, print each revision as a JSON line and keep nothing
         #[arg(long, conflicts_with_all = ["prune", "report", "calls"])]
         skills: bool,
@@ -500,7 +500,7 @@ doesn't ask)."
     },
     /// Compile the scope's skill library and their AIP step graphs (which subsumes corpus-to-skill) from the
     /// compile sources it hasn't yet, on a branch; `ampup-memory serve` does this on its own as sources come in.
-    /// Uses AMPUP_MEMORY_COMPILE (or AMPUP_MEMORY_EXTRACT; default OpenRouter, Claude Opus 5.5)
+    /// AMPUP_MEMORY_LLM names the provider (default OpenRouter, Claude Opus 5.5)
     Compile {
         scope: String,
         /// Source prefixes to compile (`kb:,file:`), or `*` for every source; else the scope's
@@ -537,7 +537,7 @@ doesn't ask)."
     },
     /// Read the history the scope schema's `extract` section names with what the schema offers now: episodes
     /// no version of it read are read whole, those an earlier version read are asked only what was added since.
-    /// Newest first, resumable; a second run reads nothing. Uses AMPUP_MEMORY_EXTRACT;
+    /// Newest first, resumable; a second run reads nothing. Uses AMPUP_MEMORY_LLM;
     /// AMPUP_MEMORY_EXTRACT_PRICE=<$/M in>,<$/M out> turns tokens into dollars
     Backfill {
         scope: String,
@@ -1732,10 +1732,10 @@ fn front_command(cli: Cli) -> std::result::Result<Cli, Result<()>> {
     })
 }
 
-/// What to say when no model is configured for extraction (and, through it, compiling).
+/// What to say when no model is configured.
 const NO_MODEL: &str = "set OPENROUTER_API_KEY for the default, OpenRouter with Claude Haiku 5.5 (or the model \
-AMPUP_MEMORY_EXTRACT_MODEL names), AMPUP_MEMORY_LLM=ollama for a local Ollama, or AMPUP_MEMORY_EXTRACT (openrouter, \
-openrouter-batch, openai, ollama, anthropic, bedrock, vertex or cortex)";
+AMPUP_MEMORY_LLM_MODEL names), AMPUP_MEMORY_LLM=ollama for a local Ollama, or AMPUP_MEMORY_LLM to another provider \
+(openai, anthropic, gemini, bedrock, vertex, cortex, claude, codex or command)";
 
 /// `memstore qa-log`: the answer log, as JSON lines.
 /// `memstore advice`.
@@ -1896,14 +1896,7 @@ async fn compile(
     how: CompileHow<'_>,
 ) -> Result<()> {
     let cx = memstore::extract::Extractor::compile_from_env()?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "no compile model: {}",
-            NO_MODEL.replacen(
-                "set AMPUP_MEMORY_EXTRACT (",
-                "set AMPUP_MEMORY_COMPILE or AMPUP_MEMORY_EXTRACT (",
-                1
-            )
-        )
+        anyhow::anyhow!("no compile model, or AMPUP_MEMORY_COMPILE=off: {NO_MODEL}")
     })?;
     let scope_ = Scope::parse(scope)?;
     let dir = memstore::people::directory::Directory::load(store)
@@ -2037,9 +2030,7 @@ async fn compile(
 
 async fn advice(store: &Store, scope: &str, acl: &[String], min_wrong: usize) -> Result<()> {
     let cx = memstore::extract::Extractor::advice_from_env()?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "no model to learn advice with: set AMPUP_MEMORY_ADVICE_MODEL (or OPENROUTER_API_KEY)"
-        )
+        anyhow::anyhow!("no model to learn advice with: set OPENROUTER_API_KEY or AMPUP_MEMORY_LLM")
     })?;
     let done = memstore::advice::learn(store, &Scope::parse(scope)?, &cx, acl, min_wrong).await?;
     let (tin, tout) = cx.usage();
@@ -2568,7 +2559,7 @@ async fn prune_plan(store: &Store, scope: &str) -> Result<()> {
 /// happened after a skill was loaded where the scope learns from its sessions.
 async fn dream_skills(store: &Store, scope: &str, dry_run: bool) -> Result<()> {
     let cx = memstore::extract::Extractor::advice_from_env()?
-        .ok_or_else(|| anyhow::anyhow!("no learning model is set here (AMPUP_MEMORY_ADVICE)"))?;
+        .ok_or_else(|| anyhow::anyhow!("no learning model is set here (AMPUP_MEMORY_LLM)"))?;
     let scope = Scope::parse(scope)?;
     let dir = memstore::people::directory::Directory::load(store)
         .await
