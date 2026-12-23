@@ -1257,9 +1257,9 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         |r| r.as_ref().is_none_or(|r| !r.contains("xqsessionold")),
     )
     .await;
-    unsafe { std::env::set_var("AMPUP_MEMORY_STOP_AFTER_REWRITE", "episodes") };
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "stop_after_rewrite=episodes") };
     let (ok, out, err) = memstore(&home, &["org", "purge", "acme"]);
-    unsafe { std::env::remove_var("AMPUP_MEMORY_STOP_AFTER_REWRITE") };
+    unsafe { std::env::remove_var("AMPUP_MEMORY_TEST") };
     assert!(!ok, "the purge should have stopped: {out}{err}");
     let episode_files = |id: &str| -> Vec<PathBuf> {
         in_files(id)
@@ -1763,7 +1763,7 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
     // Past the grace, the window's purge deletes both notes' and those versions' bodies and the indexes, and its
     // first try stops there, before the rows go.
     // SAFETY: this test runs in a process of its own (`own_process`); the server reads it only there.
-    unsafe { std::env::set_var("AMPUP_MEMORY_STOP_BEFORE_REWRITE", "episodes") };
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "stop_before_rewrite=episodes") };
     for t in ["xprofagednote", "xprofdeletednote"] {
         assert!(!in_files(t).is_empty(), "{t} is stored until the purge");
     }
@@ -1790,7 +1790,7 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
         "the stopped purge left the rows of the version naming them"
     );
     // SAFETY: as above.
-    unsafe { std::env::remove_var("AMPUP_MEMORY_STOP_BEFORE_REWRITE") };
+    unsafe { std::env::remove_var("AMPUP_MEMORY_TEST") };
 
     // The next night's purge finishes: once acme's audit says it went, both notes and every version naming them are
     // in no file.

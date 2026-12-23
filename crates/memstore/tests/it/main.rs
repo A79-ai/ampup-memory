@@ -58,11 +58,10 @@ mod train_log;
 /// server picks that provider's API over the stand-ins the tests set up (an `OPENAI_API_KEY` turns on OpenAI's
 /// decisions model, say), calls it with the caller's key and answers differently from CI. Embeddings stay on the local
 /// model (`AMPUP_MEMORY_EMBED=local`, as `.cargo/config.toml` sets it). Kept: what a test reads as its own fixture
-/// (`AMPUP_MEMORY_TEST_*`, `AMPUP_MEMORY_E2E_*`), where the local embedding model is cached
-/// (`AMPUP_MEMORY_MODEL_DIR`) and the plan check CI turns on (`AMPUP_MEMORY_CHECK_PLAN`). A test that wants a setting
-/// sets it itself (after [`own_process`]).
+/// (`AMPUP_MEMORY_TEST_*`, `AMPUP_MEMORY_E2E_*`) and where the local embedding model is cached
+/// (`AMPUP_MEMORY_MODEL_DIR`). A test that wants a setting sets it itself (after [`own_process`]).
 extern "C" fn clean_environment() {
-    const KEEP: [&str; 2] = ["AMPUP_MEMORY_MODEL_DIR", "AMPUP_MEMORY_CHECK_PLAN"];
+    const KEEP: &str = "AMPUP_MEMORY_MODEL_DIR";
     const KEEP_UNDER: [&str; 2] = ["AMPUP_MEMORY_TEST_", "AMPUP_MEMORY_E2E_"];
     let gone: Vec<std::ffi::OsString> = std::env::vars_os()
         .map(|(k, _)| k)
@@ -71,7 +70,7 @@ extern "C" fn clean_environment() {
             (k.starts_with("AMPUP_MEMORY_")
                 || k.starts_with("MEMSTORE_")
                 || k.ends_with("_API_KEY"))
-                && !KEEP.contains(&&*k)
+                && k != KEEP
                 && !KEEP_UNDER.iter().any(|p| k.starts_with(p))
         })
         .collect();

@@ -2350,33 +2350,17 @@ impl Drop for RequestWrites {
 }
 
 /// Whether each lagged visibility read is checked against a fresh build of the same tables, and fails if it held
-/// anything that build took away (`AMPUP_MEMORY_VIS_ORACLE`: `1` on, `0` off; on by default in debug builds, so
-/// every test that drives a lagged read checks it, and off in release builds).
+/// anything that build took away (debug builds alone, so every test that drives
+/// a lagged read checks it).
 fn vis_oracle() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(
-            || match std::env::var("AMPUP_MEMORY_VIS_ORACLE").as_deref() {
-                Ok("1") => true,
-                Ok("0") => false,
-                _ => cfg!(debug_assertions),
-            },
-        );
-    *ON
+    cfg!(debug_assertions)
 }
 
 /// Whether what main sees in a held ledger, carried from the last one ([`Store::ledger_held`]), is checked against a
-/// full walk of the ledger, and the walk's served if they differ (`AMPUP_MEMORY_OWNERS_ORACLE`: `1` on, `0` off; on by
-/// default in debug builds, so every test that reads owners after a commit checks it, and off in release builds).
+/// full walk of the ledger, and the walk's served if they differ (debug builds alone, so every test that
+/// reads owners after a commit checks it).
 fn owners_oracle() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(
-            || match std::env::var("AMPUP_MEMORY_OWNERS_ORACLE").as_deref() {
-                Ok("1") => true,
-                Ok("0") => false,
-                _ => cfg!(debug_assertions),
-            },
-        );
-    *ON
+    cfg!(debug_assertions)
 }
 
 /// `carried`, what main sees in `ledger` as carried from the last one, checked against a full walk: the walk's, and a
@@ -18231,11 +18215,11 @@ async fn plan_appended(
     Ok(Some((tasks, planned)))
 }
 
-/// AMPUP_MEMORY_CHECK_PLAN (set in CI's test run): every incremental plan is checked against a full plan, its files
+/// In a debug build every incremental plan is checked against a full plan, its files
 /// (`keys`, the files it holds) and how each new one (`added`) is read. A divergence aborts the process: a refresh in
 /// the background only logs its errors, and the test that hit it must fail.
 async fn check_plan(table: &Table, keys: &HashSet<String>, added: &[FileScanTask]) -> Result<()> {
-    if std::env::var_os("AMPUP_MEMORY_CHECK_PLAN").is_none() {
+    if !cfg!(debug_assertions) {
         return Ok(());
     }
     let full = plan_all(table).await?;
@@ -18251,7 +18235,7 @@ async fn check_plan(table: &Table, keys: &HashSet<String>, added: &[FileScanTask
     });
     if full_keys != *keys || misread.is_some() {
         eprintln!(
-            "AMPUP_MEMORY_CHECK_PLAN: the incremental plan of {} differs from the full plan: {} files only in it, \
+            "plan check: the incremental plan of {} differs from the full plan: {} files only in it, \
              {} only in the full plan, new file read differently: {:?} (the full plan holds {} files, the snapshot \
              says {:?})",
             table.metadata().location(),
