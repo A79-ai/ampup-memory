@@ -2994,7 +2994,7 @@ impl Store {
                     .collect(),
             );
         }
-        // The answers with a row citing what goes, every row of each: read before the log is rewritten.
+        // The answers with a row citing what goes, or one that replaces a record: read before the log is rewritten.
         if erasing
             && name == QA_LOG
             && let Some(e) = erasure.as_mut()
@@ -3005,22 +3005,15 @@ impl Store {
                 ))
                 .await?
         {
-            let (gone, stored) = (&e.gone, e.stored.as_ref());
-            let mut answers = HashSet::new();
-            for b in self
-                .rows_now(ns, QA_LOG, Some(&["answer_id", "episodes"]))
-                .await?
-            {
-                for (a, eps) in strings(&b, "answer_id")
-                    .into_iter()
-                    .zip(strings(&b, "episodes"))
-                {
-                    let mut of = eps.split(',').map(str::trim).filter(|e| !e.is_empty());
-                    if of.any(|e| gone.contains(e) || stored.is_some_and(|s| !s.contains(e))) {
-                        answers.insert(a);
-                    }
-                }
+            let mut columns = vec!["answer_id", "asker", "recorded_at", "episodes"];
+            // A log from before rows could replace a record has no such column.
+            let log = self.table(ns, QA_LOG).await?;
+            let schema = log.metadata().current_schema();
+            if schema.field_by_name("replaces").is_some() {
+                columns.push("replaces");
             }
+            let rows = self.rows_now(ns, QA_LOG, Some(&columns)).await?;
+            let answers = gone_answers(&rows, &e.gone, e.stored.as_ref());
             e.gone_answers = answers;
         }
         // The proposals citing what goes: read before the table is rewritten, so a decision's row goes with
@@ -3147,6 +3140,7 @@ pub const ERASED_TABLES: [&str; 15] = [
 /// what a note's writer was served naming any of them or the note ([`crate::SERVED_SOURCE_TAIL`]), the closures they
 /// are evidence for, the summaries drawing on
 /// any of them, the logged answers and the feedback citing any of them (or an episode no longer stored at all), the
+/// rows of a session from before its person forgot some of it ([`GoneAnswer`]), the
 /// review proposals citing any of them as evidence (their rows quote the proposed values) with the decisions on
 /// them, the episodes' bodies and the namespace's search indexes, and the episode rows themselves (all of a gone
 /// episode's,
@@ -3168,11 +3162,11 @@ pub struct Erasure<'a> {
     naming: Option<HashSet<String>>,
     /// The episode ids stored when the answer log is rewritten.
     stored: Option<HashSet<String>>,
-    /// The answers of the log with a row citing what goes (or what is no longer stored), read before the log is
-    /// rewritten: every row of each goes, not only the rows citing it. A session's rows from before its end cite
-    /// nothing, and one left would read as the session still open, which the sweep would end again, writing its
-    /// record back.
-    gone_answers: HashSet<String>,
+    /// The answers of the log with a row citing what goes (or what is no longer stored) or replacing a record, read
+    /// before the log is rewritten: every row of each goes, not only the rows citing it, but those that stand in for
+    /// all of it ([`GoneAnswer::replaced_by`]). A session's rows from before its end cite nothing, and one left would
+    /// read as the session still open, which the sweep would end again, writing its record back.
+    gone_answers: HashMap<String, GoneAnswer>,
     /// The review proposals citing a gone episode, read when the governance table is rewritten: they go, with
     /// the decisions on them.
     gone_proposals: HashSet<String>,
@@ -3191,7 +3185,7 @@ impl<'a> Erasure<'a> {
             dropped_records: HashSet::new(),
             naming: None,
             stored: None,
-            gone_answers: HashSet::new(),
+            gone_answers: HashMap::new(),
             gone_proposals: HashSet::new(),
             counts: Forgotten::default(),
         }
@@ -3276,10 +3270,15 @@ impl<'a> Erasure<'a> {
             QA_LOG => {
                 let answers = &self.gone_answers;
                 Some(Box::new(move |b| {
-                    Ok(strings(b, "answer_id")
-                        .iter()
-                        .map(|a| Some(!answers.contains(a)))
-                        .collect())
+                    let (ids, askers) = (strings(b, "answer_id"), strings(b, "asker"));
+                    let (eps, by) = (strings(b, "episodes"), optional_strings(b, "replaces"));
+                    let stays = |i: usize| {
+                        let by = by[i].as_deref().unwrap_or_default();
+                        answers
+                            .get(&ids[i])
+                            .is_none_or(|g| g.replaced_by(&askers[i], &eps[i], by))
+                    };
+                    Ok((0..b.num_rows()).map(|i| Some(stays(i))).collect())
                 }))
             }
             // And a traced call, a span, feedback on either, or an item of a test set or a review queue, goes with the
@@ -3354,6 +3353,75 @@ impl<'a> Erasure<'a> {
             _ => None,
         }
     }
+}
+
+/// What goes of an answer of the log ([`Erasure`]): whose it is, the asker of the first row written of it, and every
+/// record of it that goes or that a row of theirs replaces.
+#[derive(Default)]
+struct GoneAnswer {
+    asker: String,
+    records: HashSet<String>,
+}
+
+impl GoneAnswer {
+    /// Whether a row of `asker`'s citing `episodes` and replacing `by` stands in for all of it, as the log's readers
+    /// have it: a session whose person forgot some of its conversation goes on by such rows alone, and the ones from
+    /// before go, with what they say.
+    fn replaced_by(&self, asker: &str, episodes: &str, by: &str) -> bool {
+        let by: HashSet<&str> = ids_in(by).collect();
+        asker == self.asker
+            && self.records.iter().all(|e| by.contains(e.as_str()))
+            && !ids_in(episodes).any(|e| self.records.contains(e))
+    }
+}
+
+/// The ids a comma-joined column holds.
+fn ids_in(joined: &str) -> impl Iterator<Item = &str> {
+    joined.split(',').map(str::trim).filter(|e| !e.is_empty())
+}
+
+/// The answers of log `rows` an erasure takes rows of: those with a row citing an episode `gone` holds, or one not in
+/// `stored`, and those with a row of their asker's that replaces a record.
+fn gone_answers(
+    rows: &[RecordBatch],
+    gone: &HashSet<String>,
+    stored: Option<&HashSet<String>>,
+) -> HashMap<String, GoneAnswer> {
+    let mut out: HashMap<String, GoneAnswer> = HashMap::new();
+    let mut replaced: Vec<(String, String, String)> = vec![];
+    for b in rows {
+        let (ids, askers) = (strings(b, "answer_id"), strings(b, "asker"));
+        let (eps, by) = (strings(b, "episodes"), optional_strings(b, "replaces"));
+        for i in 0..b.num_rows() {
+            let goes = |e: &&str| gone.contains(*e) || stored.is_some_and(|s| !s.contains(*e));
+            for e in ids_in(&eps[i]).filter(goes) {
+                let of = out.entry(ids[i].clone()).or_default();
+                of.records.insert(e.to_string());
+            }
+            if let Some(by) = by[i].as_ref().filter(|by| !by.is_empty()) {
+                out.entry(ids[i].clone()).or_default();
+                replaced.push((ids[i].clone(), askers[i].clone(), by.clone()));
+            }
+        }
+    }
+    let mut first: HashMap<String, i64> = HashMap::new();
+    for b in rows {
+        let (ids, askers) = (strings(b, "answer_id"), strings(b, "asker"));
+        for ((id, asker), at) in ids.iter().zip(askers).zip(timestamps(b, "recorded_at")) {
+            let Some(of) = out.get_mut(id) else { continue };
+            let at = at.unwrap_or_default();
+            if first.get(id).is_none_or(|f| at < *f) {
+                first.insert(id.clone(), at);
+                of.asker = asker;
+            }
+        }
+    }
+    for (id, asker, by) in replaced {
+        if let Some(of) = out.get_mut(&id).filter(|of| of.asker == asker) {
+            of.records.extend(ids_in(&by).map(String::from));
+        }
+    }
+    out
 }
 
 /// The notes a profile version's body cites: every string of its JSON that is an episode id (64 hex digits), but in
