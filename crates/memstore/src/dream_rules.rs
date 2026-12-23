@@ -759,18 +759,25 @@ async fn merge(
                     store
                         .commit(scope, ACTOR, std::slice::from_ref(&ep), &facts)
                         .await?;
+                    // What backs it: n people's notes, or (fewer cite it) the shared rules it replaces, in their words.
+                    let (said, why_kept) = match who.len() >= n {
+                        true => (
+                            format!("what {} people said", who.len()),
+                            format!("{} people said the same", who.len()),
+                        ),
+                        false => (
+                            "what the shared rules it replaces said".to_string(),
+                            "the shared rules it replaces said it".to_string(),
+                        ),
+                    };
                     use crate::qa_log::StoreQaLog;
                     let why = crate::qa_log::Logged {
                         answer_id: ep.episode_id.clone(),
                         asker: crate::keep::SHARER.to_string(),
                         question: format!("{}{}", crate::keep::SHARED_KEY, ep.episode_id).into(),
                         answer: Some(
-                            format!(
-                                "{} people said the same; in place of {} shared notes",
-                                who.len(),
-                                replaces.len()
-                            )
-                            .into(),
+                            format!("{why_kept}; in place of {} shared notes", replaces.len())
+                                .into(),
                         ),
                         asked_at: crate::now_micros(),
                         kind: Some(crate::dream::REASON_KIND.into()),
@@ -779,11 +786,7 @@ async fn merge(
                     if let Err(e) = store.write_qa(scope, ACTOR, &why).await {
                         eprintln!("dream rules {scope}: why not kept: {e:#}");
                     }
-                    eprintln!(
-                        "dream rules: shared with {scope} what {} people said: {}",
-                        who.len(),
-                        p.text
-                    );
+                    eprintln!("dream rules: shared with {scope} {said}: {}", p.text);
                     written.push(Rule {
                         id: ep.episode_id.clone(),
                         text: p.text.clone(),
