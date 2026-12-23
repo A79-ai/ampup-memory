@@ -684,6 +684,10 @@ pub struct Org {
     /// again, nothing is written for it, and once it is, nothing from before its making.
     #[serde(skip)]
     pub team_purged: BTreeMap<String, i64>,
+    /// Of those, the ones made again since, and when each first was, µs: its memory is the name's own from there.
+    /// Kept when the team is deleted keeping its memory (`delete_team`), until it is purged again.
+    #[serde(skip)]
+    pub team_since_purge: BTreeMap<String, i64>,
     /// What people see it called (`set_names`). None: its name, which is what its memory is kept under and
     /// never changes.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -722,20 +726,23 @@ impl Org {
         self.created_at.max(self.cleared_at)
     }
 
+    /// Whether the last thing that ended `team` was a purge, and it wasn't made since: nothing under its name is
+    /// anyone's. False for a team made again and then deleted keeping its memory (`delete_team`).
+    pub fn team_is_purged(&self, team: &str) -> bool {
+        self.team_purged.contains_key(team) && !self.team_since_purge.contains_key(team)
+    }
+
     /// From when (µs) a team's rows in the shared ledger are its own: all of them for a team never purged (0); none
     /// while a purged team is gone (`i64::MAX`), a write that lagged its purge included; once re-created, those
-    /// from its making on. A purge leaves the rows to the ledger's next compaction, which drops the rest.
+    /// from its first making after the purge on, also through a delete that keeps its memory. A purge leaves the
+    /// rows to the ledger's next compaction, which drops the rest.
     pub fn ledger_since(&self, team: &str) -> i64 {
         let Some(purged) = self.team_purged.get(team) else {
             return 0;
         };
-        match self.teams.contains_key(team) {
-            true => self
-                .team_made_at
-                .get(team)
-                .map_or(*purged, |m| (*m).max(*purged)),
-            false => i64::MAX,
-        }
+        self.team_since_purge
+            .get(team)
+            .map_or(i64::MAX, |m| (*m).max(*purged))
     }
 
     /// Since when what is asked or written in `scope` (one of this org's) is still its: the org's [`Org::since`],
@@ -747,10 +754,14 @@ impl Org {
         let team = id.split_once('/').map_or(id.as_str(), |(_, t)| t);
         if !self.teams.contains_key(team) {
             // A purged team is gone; a scope the directory never held as a team (a local server's, the default
-            // org's) or one deleted keeping its memory (`delete_team`) is the org's as before.
-            return match self.team_purged.contains_key(team) {
+            // org's) or one deleted keeping its memory (`delete_team`) is the org's as before, from its making
+            // after a purge if there was one.
+            return match self.team_is_purged(team) {
                 true => None,
-                false => Some(self.since()),
+                false => Some(
+                    self.since()
+                        .max(self.team_since_purge.get(team).copied().unwrap_or(0)),
+                ),
             };
         }
         Some(
@@ -2064,6 +2075,8 @@ struct SnapOrg {
     team_made_at: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     team_purged: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    team_since_purge: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_by: Option<String>,
     #[serde(default, skip_serializing_if = "crate::limits::OrgLimits::is_empty")]
@@ -2184,7 +2197,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 21;
+pub const SNAPSHOT_FORMAT: i64 = 22;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -2515,6 +2528,11 @@ impl Directory {
                 ("org.cleared", _, _) => org.cleared_at = e.at,
                 ("team.purged", Some(t), _) => {
                     org.team_purged.insert(t.into(), e.at);
+                    // One that is there (made again just before this row landed) starts over from here.
+                    match org.teams.contains_key(t) {
+                        true => org.team_since_purge.insert(t.into(), e.at),
+                        false => org.team_since_purge.remove(t),
+                    };
                     // Nothing reads the purged team any more, nor a team made again under its name later:
                     // a read set for the old team doesn't carry over to it.
                     let named = format!("team:{}/{t}", e.org);
@@ -2533,6 +2551,9 @@ impl Directory {
                 ("team.create", Some(t), _) => {
                     org.teams.entry(t.into()).or_default();
                     org.team_made_at.insert(t.into(), e.at);
+                    if org.team_purged.contains_key(t) {
+                        org.team_since_purge.entry(t.into()).or_insert(e.at);
+                    }
                 }
                 ("team.delete", Some(t), _) => {
                     org.teams.remove(t);
@@ -2839,6 +2860,7 @@ impl Directory {
                     cleared_at: o.cleared_at,
                     team_made_at: o.team_made_at.clone(),
                     team_purged: o.team_purged.clone(),
+                    team_since_purge: o.team_since_purge.clone(),
                     created_by: o.created_by.clone(),
                     limits: o.own_limits.clone(),
                     workspace: o.workspace.clone(),
@@ -2929,6 +2951,7 @@ impl Directory {
                     cleared_at: o.cleared_at,
                     team_made_at: o.team_made_at,
                     team_purged: o.team_purged,
+                    team_since_purge: o.team_since_purge,
                     created_by: o.created_by,
                     limits: Default::default(),
                     workspace: o.workspace,
@@ -6262,13 +6285,14 @@ pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<
         crate::offboard::purge_memory(store, org).await?;
     }
     // A purged team's name taken again: whatever a lagging server wrote for the old team after its purge goes
-    // first, so the new team starts with nothing of the old one's.
+    // first, so the new team starts with nothing of the old one's. One made again since and deleted keeping its
+    // memory has it back.
     if let Change::CreateTeam { org, team } = change
         && Directory::fresh(store)
             .await?
             .orgs
             .get(org)
-            .is_some_and(|o| o.team_purged.contains_key(team) && !o.teams.contains_key(team))
+            .is_some_and(|o| o.team_is_purged(team))
     {
         plan(&Directory::fresh(store).await?, actor, change)?;
         // An index left to the next index round is read by no search until then.

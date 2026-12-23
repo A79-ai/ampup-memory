@@ -54,8 +54,9 @@ change it can't read: a newer version, or an op not in `directory::OPS` at any v
 | anything else | | Stops the fold, as a change of a newer version does | |
 
 The fold also keeps state that belongs to no single org: `retired_keys`, `purging`, `purged`, and each
-org's `removed`, `forgotten` and `created_at`. Snapshots keep all of it (`SnapOrg`, `SnapKey`,
-`Directory::snapshot_json`). `SNAPSHOT_FORMAT` is 15 (an imported key's user is kept since 9; since 10 an `org.create` while the name is purging isn't folded, and an unknown op stops the fold; since 15 it keeps the platforms' `templates`, the `tenants` mapping, each org's `tenant`, its members' `attrs` and its `forgotten`, and each org's own settings and limits apart from what it inherits).
+org's `removed`, `forgotten` and `created_at`, and for each team name when it was last purged (`team_purged`) and first
+made again since (`team_since_purge`, which `team.delete` keeps and `team.purged` clears). Snapshots keep all of it (`SnapOrg`, `SnapKey`,
+`Directory::snapshot_json`). `SNAPSHOT_FORMAT` is 22 (an imported key's user is kept since 9; since 10 an `org.create` while the name is purging isn't folded, and an unknown op stops the fold; since 15 it keeps the platforms' `templates`, the `tenants` mapping, each org's `tenant`, its members' `attrs` and its `forgotten`, and each org's own settings and limits apart from what it inherits; since 22 it keeps `team_since_purge`).
 
 ### Tenants
 

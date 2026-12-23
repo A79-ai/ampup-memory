@@ -4325,6 +4325,69 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         |r| r.as_ref().is_some_and(|r| r.contains("xqteamnew")),
     )
     .await;
+    // t2 is purged, and a server that lags the purge writes to it after: made again, t2 has none of that. It then
+    // remembers a note and is deleted keeping its memory, which stays its own: through the ledger's compaction, and
+    // when t2 is made again, as only a purge ends it.
+    let made_t2 = [
+        json!({"op": "create_team", "org": "initech", "team": "t2"}),
+        json!({"op": "add_to_team", "org": "initech", "team": "t2", "users": ["ike@initech.com"]}),
+    ];
+    for c in &made_t2 {
+        admin(s, c.clone()).await;
+    }
+    admin(
+        s,
+        json!({"op": "purge_team", "org": "initech", "team": "t2", "confirm": "t2"}),
+    )
+    .await;
+    let t2 = Scope::team("initech", "t2").unwrap();
+    let late = Episode::new("notes", b"xqteamlag the old t2 note", &["*"]);
+    let lagging = Store::new(catalog.clone());
+    lagging.ensure_scope(&t2).await.unwrap();
+    lagging.commit(&t2, "test", &[late], &[]).await.unwrap();
+    assert!(!in_files("xqteamlag").is_empty());
+    for c in &made_t2 {
+        admin(s, c.clone()).await;
+    }
+    assert_eq!(
+        in_files("xqteamlag"),
+        Vec::<PathBuf>::new(),
+        "t2 made again holds what was written after its purge"
+    );
+    let stays = remember(s, "?org=initech&team=t2", &ike, "xqteamstays the t2 note").await;
+    // By the directory as it is now: which rows are t2's goes by when it was made.
+    let t2_commits = async || -> HashSet<String> {
+        Directory::fresh(&store).await.unwrap();
+        let rows = store.ledger_rows(&t2).await.unwrap();
+        rows.into_iter().map(|r| r.0).collect()
+    };
+    let before = t2_commits().await;
+    assert!(!before.is_empty(), "t2's note committed nothing");
+    admin(
+        s,
+        json!({"op": "delete_team", "org": "initech", "team": "t2"}),
+    )
+    .await;
+    store
+        .compact_ledger(&memstore::offboard::quiet)
+        .await
+        .unwrap();
+    for c in &made_t2 {
+        admin(s, c.clone()).await;
+    }
+    assert!(
+        t2_commits().await.is_superset(&before),
+        "t2 deleted keeping its memory lost its ledger rows"
+    );
+    until(
+        s,
+        "?org=initech&team=t2",
+        &ike,
+        &[&stays],
+        "t2 made again after a delete that kept its memory",
+        |r| r.as_ref().is_some_and(|r| r.contains("xqteamstays")),
+    )
+    .await;
     assert!(
         reads(s, "?org=initech", &ivy, &[&again])
             .await
