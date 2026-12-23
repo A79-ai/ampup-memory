@@ -425,7 +425,8 @@ pub static LEDGER_COMPACTION_FAILURES: std::sync::LazyLock<IntCounter> = std::sy
     },
 );
 
-/// 1 while the ledger holds more data files than the timer compacts in one run: an operator runs `memstore compact-ledger` once.
+/// 1 while the ledger holds more data files than the timer compacts in one run: an operator runs `memstore
+/// compact-ledger` once.
 pub static LEDGER_COMPACTION_CLI_NEEDED: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(
     || {
         IntGauge::new(

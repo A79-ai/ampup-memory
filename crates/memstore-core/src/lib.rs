@@ -16981,15 +16981,16 @@ pub(crate) fn commit_state_unknown(e: &anyhow::Error) -> bool {
     text.contains("commit state is unknown") || text.contains("CommitStateUnknown")
 }
 
-/// How much of a table's Iceberg history is kept. Every commit adds a snapshot, and writes a new metadata file
-/// that lists every snapshot so far and a manifest list that names every manifest so far, so with nothing
-/// removed a table's metadata grows with the square of its commits: a replay's local ledger reached 2,500
-/// commits and 2.6 GB of metadata over 10 MB of manifests and 8 MB of rows, and past a catalog's limit on
-/// metadata size every write fails. What is kept: the newest [`MAINTAIN_KEEP`] snapshots and that many entries of the metadata log. The tables are append-only (no row deletes), so
-/// the newest snapshot names every manifest and data file, and an expired snapshot leaves behind only its manifest
-/// list; a rewrite (`offboard`) replaces the files in one commit and deletes the replaced manifests and data files
-/// itself, from the list it wrote before committing, whether or not this has expired their snapshots by then. That is deleted once the snapshot stopped being
-/// current [`EXPIRED_GRACE`] ago: a handle loaded before then may still plan a scan from it.
+/// How much of a table's Iceberg history is kept. Every commit adds a snapshot, and writes a new metadata file that
+/// lists every snapshot so far and a manifest list that names every manifest so far, so with nothing removed a table's
+/// metadata grows with the square of its commits: a replay's local ledger reached 2,500 commits and 2.6 GB of metadata
+/// over 10 MB of manifests and 8 MB of rows, and past a catalog's limit on metadata size every write fails. What is
+/// kept: the newest [`MAINTAIN_KEEP`] snapshots and that many entries of the metadata log. The tables are append-only
+/// (no row deletes), so the newest snapshot names every manifest and data file, and an expired snapshot leaves behind
+/// only its manifest list; a rewrite (`offboard`) replaces the files in one commit and deletes the replaced manifests
+/// and data files itself, from the list it wrote before committing, whether or not this has expired their snapshots by
+/// then. That is deleted once the snapshot stopped being current [`EXPIRED_GRACE`] ago: a handle loaded before then may
+/// still plan a scan from it.
 #[derive(Clone, Copy, Debug)]
 pub struct History {
     pub keep: usize,

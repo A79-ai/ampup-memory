@@ -825,11 +825,11 @@ async fn entities_kept(
     }
 }
 
-/// Listings worked out at once that read every fact or every episode the reader may read. One holds an async worker for its CPU for 1-3 s on a large
-/// org, decoding and copying each fact or episode, and a page asks for several at once. On staging ampup a burst of
-/// seven, when a new server met Studio with nothing kept, held all eight of the runtime's workers for 1.5-7 s, and
-/// every other request (`/ready` too) waited that long for a worker before it started. Past the cap a listing waits
-/// its turn without holding a worker, so the rest of the server keeps answering.
+/// Listings worked out at once that read every fact or every episode the reader may read. One holds an async worker for
+/// its CPU for 1-3 s on a large org, decoding and copying each fact or episode, and a page asks for several at once. On
+/// staging ampup a burst of seven, when a new server met Studio with nothing kept, held all eight of the runtime's
+/// workers for 1.5-7 s, and every other request (`/ready` too) waited that long for a worker before it started. Past
+/// the cap a listing waits its turn without holding a worker, so the rest of the server keeps answering.
 static WHOLE_LISTINGS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
 /// One read of every fact and of every episode a reader may see at one memory state, shared by the whole listings

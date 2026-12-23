@@ -6122,17 +6122,17 @@ fn skipped(skip: &[String], org: &str) -> bool {
 
 /// How often a server touches the scopes it serves so that a read never finds them cold (`AMPUP_MEMORY_KEEP_WARM_SECS`,
 /// default 20, 0 never). A scope's table plan and visibility state are kept for `AMPUP_MEMORY_MAX_STALENESS_MS` and
-/// refreshed behind a read, but past the hard limit ([`Store::hard_staleness`], 60 s by default) a read waits for them: on a busy org that
-/// is a catalog walk and the unindexed files read from object storage, 30 s on one production deployment. A scope read now and then
-/// went past 60 s between reads, so its next reader paid for it; touched every 20 s it never does. The scopes
-/// touched are the served one, and those a request selected within [`keep_warm_idle`] (or the start's warm-up loaded,
-/// within [`warm_grace`]: a new server, ready when it has warmed, is as warm for its first caller as the old one was
-/// for its last), a few at a time. A touch reloads from the catalog only the tables at least half way to the hard
-/// limit ([`Store::refreshing_after`]), not every table past `AMPUP_MEMORY_MAX_STALENESS_MS`: touching every scope
-/// ever selected, every table each time, spent a catalog's read quota on orgs nobody read (staging, Nov 2026: 2,800
-/// table loads a minute against a 3,000 limit, its test orgs among them).
-/// Whether keep-warm leaves a scope's search unwarmed while the index cache is full (`AMPUP_MEMORY_KEEP_WARM_FULL_CACHE`:
-/// `skip`, the default, or `run`).
+/// refreshed behind a read, but past the hard limit ([`Store::hard_staleness`], 60 s by default) a read waits for them:
+/// on a busy org that is a catalog walk and the unindexed files read from object storage, 30 s on one production
+/// deployment. A scope read now and then went past 60 s between reads, so its next reader paid for it; touched every 20
+/// s it never does. The scopes touched are the served one, and those a request selected within [`keep_warm_idle`] (or
+/// the start's warm-up loaded, within [`warm_grace`]: a new server, ready when it has warmed, is as warm for its first
+/// caller as the old one was for its last), a few at a time. A touch reloads from the catalog only the tables at least
+/// half way to the hard limit ([`Store::refreshing_after`]), not every table past `AMPUP_MEMORY_MAX_STALENESS_MS`:
+/// touching every scope ever selected, every table each time, spent a catalog's read quota on orgs nobody read
+/// (staging, Nov 2026: 2,800 table loads a minute against a 3,000 limit, its test orgs among them). Whether keep-warm
+/// leaves a scope's search unwarmed while the index cache is full (`AMPUP_MEMORY_KEEP_WARM_FULL_CACHE`: `skip`, the
+/// default, or `run`).
 fn keep_warm_skips_full_cache() -> bool {
     std::env::var("AMPUP_MEMORY_KEEP_WARM_FULL_CACHE").map_or(true, |v| v.trim() != "run")
 }

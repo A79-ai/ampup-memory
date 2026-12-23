@@ -52,8 +52,8 @@ async fn the_least_recently_read_scope_is_dropped_and_loaded_again() {
     let both = memstore::metrics::CACHE_BYTES.get();
     assert!(both > 0, "reading the scopes fills the cache");
 
-    // A budget of one byte: a store that reads a, then b, keeps only b.
-    // SAFETY: this test runs alone in its process (`own_process`).
+    // A budget of one byte: a store that reads a, then b, keeps only b. SAFETY: this test runs alone in its process
+    // (`own_process`).
     unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "cache_bytes=1") };
     let dir = tempfile::tempdir().unwrap();
     let store = seeded(dir.path()).await;

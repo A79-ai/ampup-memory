@@ -50,10 +50,10 @@
 //! Each scope's turn logs one line, counts only: `maintenance: {"night":...,"scope":...,"result":"done",
 //! "dream":{...},"rewrites":{"facts":{"result":"ok","data_files_before":...,"data_files_after":...,"rows":...},
 //! "episodes":{"result":"not_due","data_files":12},...},"reindex":{...},"index_tidy":{...},"sweep":{"tables":13,
-//! "snapshots_before":...,"snapshots_after":...},"duration_ms":...}`,
-//! a scope the night didn't reach `{"result":"skipped_for_budget"}`, and the night one more
-//! (`maintenance night: {...}`). The day's maintenance round (`AMPUP_MEMORY_MAINTAIN_SECS`) still expires snapshots of
-//! busy tables, which every write needs, and keeps the ledger's metrics; it rewrites nothing.
+//! "snapshots_before":...,"snapshots_after":...},"duration_ms":...}`, a scope the night didn't reach
+//! `{"result":"skipped_for_budget"}`, and the night one more (`maintenance night: {...}`). The day's maintenance round
+//! (`AMPUP_MEMORY_MAINTAIN_SECS`) still expires snapshots of busy tables, which every write needs, and keeps the
+//! ledger's metrics; it rewrites nothing.
 //!
 //! `AMPUP_MEMORY_MAINTAIN_WINDOW=always` keeps the window open: a pass every round, each one a "night" (to watch it
 //! work); `off` rewrites nothing on a timer (`memstore compact-ledger` still does by hand).

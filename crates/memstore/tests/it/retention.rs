@@ -1310,6 +1310,8 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_SECS", "1") };
     unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "maintain_pace_secs=0") };
     unsafe { std::env::set_var("AMPUP_MEMORY_PURGE_GRACE", "8s") };
+    // No table is compacted: what a delete rewrites, and what one cut short left, goes all the same.
+    unsafe { std::env::set_var("AMPUP_MEMORY_COMPACT", "off") };
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
         |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
@@ -1370,7 +1372,7 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
     let acme_young = seed(&store, &acme, "slack:C1:2.0", "xqpurgeyoungslack", DAY).await;
     let acme_deleted = seed(&store, &acme, "slack:C1:3.0", "xqpurgedeleted", DAY).await;
     seed(&store, &globex, "slack:G1:1.0", "xqkeptoldslack", 100 * DAY).await;
-    seed(&store, &globex, "slack:G1:3.0", "xqkeptdeleted", DAY).await;
+    let globex_deleted = seed(&store, &globex, "slack:G1:3.0", "xqkeptdeleted", DAY).await;
     // Bob pins acme's memory as it is now, every message in it, and keeps the pin live throughout: it never keeps
     // what the purge deletes.
     let (status, body) = post(
@@ -1519,6 +1521,24 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
     let (status, body) = admin_as(s, &gary, json!({"op": "audit", "org": "globex"})).await;
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains("scheduled purge"), "{body}");
+
+    // A purge of globex killed right after its episodes' rewrite committed leaves the files it replaced, the deleted
+    // message's row in them: the next night deletes them.
+    let fixed = |v: &str| unsafe { std::env::set_var("AMPUP_MEMORY_TEST", v) };
+    fixed("maintain_pace_secs=0;stop_after_rewrite=episodes");
+    let stopped = store.purge_retracted_in(&globex.namespace()).await;
+    fixed("maintain_pace_secs=0");
+    let e = format!("{:#}", stopped.unwrap_err());
+    assert!(e.contains("stopped after committing the rewrite"), "{e}");
+    let t = Instant::now();
+    while !episode_files(&globex_deleted).is_empty() {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "files a purge replaced outlived it: {:?}",
+            episode_files(&globex_deleted)
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// The retired counts of how often a lesson was said again (`memstore::advice_recur`) name the sessions they counted,

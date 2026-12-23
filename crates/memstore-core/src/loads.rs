@@ -10,10 +10,11 @@
 //! asks ([`throttled`]): a request's loads go on, so what someone is waiting for gets the quota that is left,
 //! rather than every loop asking again at once and spending the next minute's.
 //!
-//! A catalog may also limit how often one table's metadata changes (BigLake: 5 updates per table per 10 s, a 429
-//! "Too many requests updating the table" past it). Commits, drops and purges of a table are held to
-//! 4 per 10 s per process on `gcp` ([`UPDATES_PER_WINDOW`]; no limit elsewhere), and once the catalog has refused one for that, the table's next update waits the window out ([`pace_update`]), so a forget or an org
-//! delete, which commits to one table several times in a row, is spaced out rather than refused.
+//! A catalog may also limit how often one table's metadata changes (BigLake: 5 updates per table per 10 s, a 429 "Too
+//! many requests updating the table" past it). Commits, drops and purges of a table are held to 4 per 10 s per process
+//! on `gcp` ([`UPDATES_PER_WINDOW`]; no limit elsewhere), and once the catalog has refused one for that, the table's
+//! next update waits the window out ([`pace_update`]), so a forget or an org delete, which commits to one table several
+//! times in a row, is spaced out rather than refused.
 //!
 //! Loops' table reads can also be held to a rate, `AMPUP_MEMORY_BACKGROUND_CATALOG_READS_PER_MIN` a minute per
 //! process (default 0, no limit): where several servers share one quota, a rolling deploy's new servers warming
