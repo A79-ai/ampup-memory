@@ -242,7 +242,7 @@ const PROVIDER: Kind<&'static str> = Kind {
 
 /// Whether a role calls a model. A provider's name, which each role once took, reads as on: [`adopt_roles`] has
 /// refused one that isn't every role's.
-const ROLE: Kind<bool> = Kind {
+const ROLE_SWITCH: Kind<bool> = Kind {
     expected: "on or off",
     parse: |v| (SWITCH.parse)(v).or_else(|| (PROVIDER.parse)(v).map(|_| true)),
 };
@@ -402,12 +402,12 @@ settings! {
     EXTRACT = "AMPUP_MEMORY_EXTRACT": &'static str, PROVIDER, None, plain, "AMPUP_MEMORY_LLM by its first name, which installs in the field carry: with it, facts are judged by a decisions model alone.";
     EXTRACT_MODEL = "AMPUP_MEMORY_EXTRACT_MODEL": String, TEXT, None, plain, "The model that extracts, shares, compiles, dreams and replays, as installs in the field name it.";
     ADVICE_MODEL = "AMPUP_MEMORY_ADVICE_MODEL": String, TEXT, None, plain, "The model that learns advice and compiles skills; unset, AMPUP_MEMORY_LLM_MODEL, else the provider's strong one.";
-    ADVICE = "AMPUP_MEMORY_ADVICE": bool, ROLE, Some(true), plain, "Learn advice; off also stops judging, unless AMPUP_MEMORY_JUDGE is on.";
-    ADVICE_ROUTE = "AMPUP_MEMORY_ADVICE_ROUTE": bool, ROLE, Some(true), plain, "Route get_advice, keep what people say and fold profiles.";
-    COMPILE = "AMPUP_MEMORY_COMPILE": bool, ROLE, Some(true), plain, "Compile skills from documents.";
-    DREAM = "AMPUP_MEMORY_DREAM": bool, ROLE, Some(true), plain, "Dream, on a schedule or asked for.";
-    JUDGE = "AMPUP_MEMORY_JUDGE": bool, ROLE, None, plain, "Judge sessions and runs; unset, as AMPUP_MEMORY_ADVICE.";
-    GRADE = "AMPUP_MEMORY_GRADE": bool, ROLE, Some(true), plain, "Grade requests with the chat model; off, with the decisions model.";
+    ADVICE = "AMPUP_MEMORY_ADVICE": bool, ROLE_SWITCH, Some(true), plain, "Learn advice; off also stops judging, unless AMPUP_MEMORY_JUDGE is on.";
+    ADVICE_ROUTE = "AMPUP_MEMORY_ADVICE_ROUTE": bool, ROLE_SWITCH, Some(true), plain, "Route get_advice, keep what people say and fold profiles.";
+    COMPILE = "AMPUP_MEMORY_COMPILE": bool, ROLE_SWITCH, Some(true), plain, "Compile skills from documents.";
+    DREAM = "AMPUP_MEMORY_DREAM": bool, ROLE_SWITCH, Some(true), plain, "Dream, on a schedule or asked for.";
+    JUDGE = "AMPUP_MEMORY_JUDGE": bool, ROLE_SWITCH, None, plain, "Judge sessions and runs; unset, as AMPUP_MEMORY_ADVICE.";
+    GRADE = "AMPUP_MEMORY_GRADE": bool, ROLE_SWITCH, Some(true), plain, "Grade requests with the chat model; off, with the decisions model.";
     ANSWER = "AMPUP_MEMORY_ANSWER": &'static str, PROVIDER, None, plain, "Whose model answers ask_memory; unset or off, none does.";
     ANSWER_MODEL = "AMPUP_MEMORY_ANSWER_MODEL": String, TEXT, None, plain, "The model that answers ask_memory; alone, a Gemini model on Vertex AI.";
     DECIDE = "AMPUP_MEMORY_DECIDE": &'static str, DECISIONS, None, plain, "Whose decisions model is asked, or off; unset, the one on the route models take.";
