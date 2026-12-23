@@ -78,14 +78,6 @@ pub fn chosen_over_env(ctx: &Context) -> bool {
     !same
 }
 
-/// Set by the plugin's login when the org it passes came from AMPUP_MEMORY_ORG, not from the person.
-pub const ORG_FROM_ENV_VAR: &str = "AMPUP_MEMORY_LOGIN_ORG_FROM_ENV";
-
-/// Whether `join`'s org was named by the person (not filled in from the environment).
-fn named_by_person(org: Option<&str>) -> bool {
-    org.is_some() && std::env::var(ORG_FROM_ENV_VAR).is_err()
-}
-
 impl Context {
     pub fn get(&self, key: &str) -> Option<&str> {
         match key {
@@ -1099,7 +1091,7 @@ pub async fn join(
     create_org: bool,
 ) -> Result<()> {
     let server = server.trim_end_matches('/');
-    let chosen = named_by_person(org) || create_org;
+    let chosen = org.is_some() || create_org;
     let opts = LoginOptions {
         no_browser,
         org: org.map(String::from),
@@ -1233,7 +1225,7 @@ pub async fn join_with_key(
     key: &str,
 ) -> Result<()> {
     let server = server.trim_end_matches('/');
-    let chosen = named_by_person(org);
+    let chosen = org.is_some();
     let c = Credentials::api_key(server, key).await?;
     println!("Signed in to {server} as {} (API key)", c.user);
     let org = match org {

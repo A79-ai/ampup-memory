@@ -273,7 +273,8 @@ pub(super) fn watch_directory(st: &Arc<State>, c: Config) -> Result<()> {
             let _round = crate::running::running("directory_compaction round");
             let store = st.writing_store();
             if !exists {
-                match store.has_table(&ident).await {
+                let there = store.has_table(&ident);
+                match crate::rounds::tried("directory_compaction", table, there).await {
                     Ok(true) => exists = true,
                     Ok(false) => continue,
                     Err(e) => {
@@ -285,7 +286,8 @@ pub(super) fn watch_directory(st: &Arc<State>, c: Config) -> Result<()> {
             let t = Target { scope: None, table };
             let now = chrono::Utc::now().timestamp_millis();
             // A run logs its own line and audit row; not due, it says nothing.
-            if let Err(e) = run(&store, t, &c, now, None).await {
+            let ran = run(&store, t, &c, now, None);
+            if let Err(e) = crate::rounds::tried("directory_compaction", table, ran).await {
                 eprintln!("directory compaction: {}", super::writer::redacted(&e));
             }
         }
@@ -335,7 +337,8 @@ pub(super) fn watch_ledger_tail(
             let _round = crate::running::running("ledger_tail_compaction round");
             let store = st.writing_store();
             // A run logs its own line and audit row; not due, it says nothing.
-            let _ = tail(&store, None, crate::LEDGER, files, base_bytes).await;
+            let merged = tail(&store, None, crate::LEDGER, files, base_bytes);
+            let _ = crate::rounds::tried("ledger_tail_compaction", crate::LEDGER, merged).await;
         }
     });
     Ok(())
@@ -425,7 +428,11 @@ pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Wind
                 for table in TAIL_TABLES {
                     let r = crate::log_org::with(
                         scope.org_name(),
-                        tail(&store, Some(&scope), table, files, base_bytes),
+                        crate::rounds::tried(
+                            "facts_tail_compaction",
+                            &scope,
+                            tail(&store, Some(&scope), table, files, base_bytes),
+                        ),
                     )
                     .await;
                     match r {
@@ -700,9 +707,10 @@ pub(super) fn watch_scopes(
                     break;
                 }
                 round.step(format!("day_compaction {scope}"));
-                let (settled, throttled) =
-                    crate::log_org::with(scope.org_name(), day_turn(&store, &scope, &c, &tables))
-                        .await;
+                let ran = day_turn(&store, &scope, &c, &tables);
+                let ran = crate::rounds::caught("day_compaction", &scope, ran);
+                let ran = crate::log_org::with(scope.org_name(), ran).await;
+                let (settled, throttled) = ran.unwrap_or((false, false));
                 if settled {
                     walk.settled(&scope);
                 }

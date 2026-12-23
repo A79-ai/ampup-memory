@@ -157,13 +157,31 @@ enum Cmd {
         #[arg(long)]
         no_verify: bool,
     },
+    /// Claude Code's OpenTelemetry export to your org: whether it is on and what turning it on would change; `on` or
+    /// `off` switches it
+    Telemetry {
+        #[arg(value_enum)]
+        switch: Option<memstore_client::init::telemetry::Switch>,
+    },
+    /// The settings that set AmpUp Memory up for everyone in a company, to paste into Claude Code's managed settings
+    /// (claude.ai: Organization settings > Claude Code > Managed settings): the plugin, your org, and Claude Code's
+    /// OpenTelemetry sent as each person once they have signed in
+    ManagedSettings {
+        /// Leave Claude Code's OpenTelemetry export out
+        #[arg(long)]
+        no_telemetry: bool,
+    },
     /// The headers Claude Code's OpenTelemetry export sends (its `otelHeadersHelper`, as `init` sets it): your
-    /// sign-in to the org, as JSON
+    /// personal ingest key for the org, as JSON
     #[command(hide = true)]
     OtelHeaders {
         server: String,
         #[arg(long)]
         org: String,
+        /// Set for everyone by an administrator: makes the person's key when they have none, and says nothing while
+        /// nobody is signed in
+        #[arg(long)]
+        managed: bool,
     },
     /// One of the memory's named metrics as JSON, answered as you see the memory (AMPUP_MEMORY_URL, AMPUP_MEMORY_TOKEN
     /// and AMPUP_MEMORY_ORG sign a service in)
@@ -215,6 +233,9 @@ enum Cmd {
         /// --report-only), and do nothing
         #[arg(long)]
         estimate: bool,
+        /// With --estimate: tell and ask the memory nothing
+        #[arg(long, hide = true, requires = "estimate")]
+        local: bool,
         /// Your own skills (~/.claude/skills) to import as the team's, by folder name, comma-separated (`all`: every
         /// one `--estimate` lists); none unless named, since the whole org reads what is imported
         #[arg(long, value_delimiter = ',')]
@@ -389,7 +410,16 @@ async fn run() -> Result<()> {
             })
             .await
         }
-        Cmd::OtelHeaders { server, org } => {
+        Cmd::Telemetry { switch } => memstore_client::init::telemetry::run(switch).await,
+        Cmd::ManagedSettings { no_telemetry } => {
+            memstore_client::init::telemetry::managed_settings(!no_telemetry)
+        }
+        Cmd::OtelHeaders {
+            server,
+            org,
+            managed: true,
+        } => memstore_client::init::telemetry::managed_headers(&server, &org).await,
+        Cmd::OtelHeaders { server, org, .. } => {
             memstore_client::init::otel_headers(&server, &org).await
         }
         Cmd::Hook {
@@ -449,6 +479,7 @@ async fn run() -> Result<()> {
             model,
             notes_with,
             estimate,
+            local,
             personal_skills,
             share,
             open,
@@ -461,6 +492,7 @@ async fn run() -> Result<()> {
                 model,
                 notes_with,
                 estimate,
+                local,
                 personal_skills: personal_skills
                     .into_iter()
                     .map(|s| s.trim().to_string())

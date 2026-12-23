@@ -91,7 +91,7 @@ pub async fn concurrent_commits(
     }
     let mut ours = vec![];
     for task in tasks {
-        ours.extend(task.await??);
+        ours.extend(task.await.map_err(crate::crash::stopped)??);
     }
     let elapsed = started.elapsed();
     let rows = Store::new(catalog).ledger_rows(scope).await?;
@@ -399,7 +399,7 @@ pub async fn clock_skew(
         }));
     }
     for task in tasks {
-        task.await??;
+        task.await.map_err(crate::crash::stopped)??;
     }
     let rows = setup.ledger_rows(scope).await?;
     let at: HashMap<&str, i64> = rows.iter().map(|r| (r.0.as_str(), r.3)).collect();
@@ -685,7 +685,7 @@ pub async fn throughput(
     }
     let mut ms = vec![];
     for task in tasks {
-        ms.extend(task.await??);
+        ms.extend(task.await.map_err(crate::crash::stopped)??);
     }
     let secs = started.elapsed().as_secs_f64();
     ms.sort_by(f64::total_cmp);

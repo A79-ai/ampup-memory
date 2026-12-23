@@ -159,6 +159,11 @@ ampup-memory apikey revoke laptop
   profile or advice reads them. Their turns are searched by the person alone (`/turns/search`, `/turns/read`,
   `search_sessions`), in an index of their own: the caller's sign-in says whose, never the request. An org
   that opens its traces (below) opens none of that: each member still searches their own alone.
+- Whoever operates the server can read an org's transcripts too: AmpUp's staff on the service AmpUp hosts, your own
+  operator on one you host. Reading or exporting the text of someone else's transcript through the server or its CLI
+  is recorded in the audit log with who read it, whose it was and when (an operator's in the operator's view,
+  `ampup-memory audit --operator`, not in the org's). A list of sessions, with their titles and opening words, is not.
+  An open trace's row (below) names its author only where the org's admins may read transcripts.
 - An org made to publish traces (`open_traces: true`, which only the operator sets; its admins may set it false) shows
   each member's transcripts to every member signed in as themselves, never to a key (the operator's admin key included): read only, with no author, and
   with email addresses and home directories' names masked. Secrets are redacted as in every transcript; names, code

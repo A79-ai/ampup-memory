@@ -106,6 +106,16 @@ the plugin itself, in Claude Code's managed settings:
 }
 ```
 
+Once signed in, `/ampup-memory:login` asks two things, where they apply, and does only what you say yes to: whether to send
+Claude Code's own OpenTelemetry to the same org (each call's timings, tokens and cost; it carries your prompts, tool inputs
+and outputs and Claude's answers, read by you and the org's admins, and is set in Claude Code's `settings.json`), and, where
+the memory has none of your sessions yet, whether to index your last 30 days of them. `ampup-memory-client telemetry on|off`
+switches the first at any time, and `/ampup-memory:index` does the second.
+
+To set all of this up for everyone, telemetry included, an admin pastes what `ampup-memory-client managed-settings` prints into
+Claude Code's managed settings; each person then only signs in
+([the guide](../../../docs/guide/coding-agents.md#claude-codes-own-telemetry-as-well)).
+
 While nobody is signed in on a machine, a session's start tells Claude to say once that `/ampup-memory:login` turns
 memory on. `/ampup-memory:status` (`ampup-memory-client doctor` in a terminal) checks it all.
 

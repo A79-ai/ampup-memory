@@ -752,7 +752,7 @@ pub fn enabled() -> bool {
 
 /// The timer's period: `AMPUP_MEMORY_ADVICE_SECS`, default 600.
 pub fn every() -> Duration {
-    Duration::from_secs(env_secs("AMPUP_MEMORY_ADVICE_SECS", 600).max(1))
+    Duration::from_secs(crate::settings::ADVICE_SECS.get().max(1))
 }
 
 /// What a round's judging did.
@@ -787,8 +787,6 @@ pub struct Round {
     pub down: bool,
     /// People whose own advice was learned this round: a note of theirs written.
     pub personal: usize,
-    /// Ended sessions whose notes' lessons were checked for coming back ([`crate::advice_recur`]).
-    pub recurrence: crate::advice_recur::Checked,
 }
 
 impl Round {
@@ -797,7 +795,6 @@ impl Round {
         self.judged.runs + self.judged.unavailable > 0
             || self.learned.is_some()
             || self.personal > 0
-            || self.recurrence.sessions > 0
             || self.failed.is_some()
     }
 
@@ -833,7 +830,7 @@ pub async fn round(
     let (new, audience, unfinished) = unsorted(store, scope).await?;
     let fresh = new.iter().filter(|id| !tried.contains(*id)).count();
     done.new = new.len();
-    let min = env_secs("AMPUP_MEMORY_ADVICE_MIN_NEW", 10).max(1) as usize;
+    let min = crate::settings::ADVICE_MIN_NEW.get().max(1) as usize;
     // A learn that committed part of its work and stopped (a restart) is picked up at once, however few runs are new
     // (the map's `unfinished`); once it failed here for a reason other than the API being down, not again until
     // enough are.
@@ -879,8 +876,6 @@ pub async fn round(
         }
     }
     done.personal = personal(store, scope, cx, tried).await?;
-    // Whether the notes served stop the corrections they were learned from, session by session as they end.
-    done.recurrence = crate::advice_recur::check(store, scope).await;
     Ok(done)
 }
 
@@ -1018,9 +1013,8 @@ pub async fn personal_soon(store: &Store, scope: &Scope, cx: &Extractor) -> Resu
 /// none. Unset, everyone with enough new runs is learned the round they have them: with a cap, a busy day left people
 /// past it waiting round after round for a note their runs had earned.
 fn personal_max() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_PERSONAL_MAX")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
+    crate::settings::ADVICE_PERSONAL_MAX
+        .given()
         .unwrap_or(usize::MAX)
 }
 
@@ -1049,7 +1043,7 @@ fn tonight(scope: &Scope, fresh: usize, min: usize, resume: bool) -> Option<Opti
 
 /// `AMPUP_MEMORY_ADVICE_MIN_NEW` (default 10): the new rewarded runs a map waits for, where nothing lowers it.
 fn min_new() -> usize {
-    env_secs("AMPUP_MEMORY_ADVICE_MIN_NEW", 10).max(1) as usize
+    crate::settings::ADVICE_MIN_NEW.get().max(1) as usize
 }
 
 /// How a person's run is kept in a `tried` set: apart from the team's runs, which the team's learn marks.

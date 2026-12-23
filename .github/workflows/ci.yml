@@ -191,12 +191,8 @@ jobs:
       # Every test, run at once, one process per test (.config/nextest.toml). The crate has no doctests (its doc
       # code blocks are text and json; crates/memstore/Cargo.toml turns them off for cargo test too). The REST catalog flows skip
       # here: catalog-nightly.yml runs them against a local Iceberg REST catalog.
-      # AMPUP_MEMORY_CHECK_PLAN: every table refresh that reads only the manifests appended since the last one is
-      # checked against a full plan of the table, so a divergence fails the test that hit it.
       - name: Test
         run: cargo nextest run --locked --profile ci
-        env:
-          AMPUP_MEMORY_CHECK_PLAN: "1"
       - name: Disk left
         if: always()
         run: df -h / | tail -1

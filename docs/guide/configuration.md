@@ -4,6 +4,11 @@ Everything is configured from the environment. Defaults are in parentheses. Per-
 with `ampup-memory org settings <org> [--team <team>] --<setting> <value>` or `/admin {"op": "set_settings"}`, win
 over the server's variables where both exist; a team's setting wins over its org's.
 
+A blank value is an unset one. A value that can't be read (`AMPUP_MEMORY_EXTRACT_PARALLEL=lots`) stops the server at
+start, with the variable's name and what it takes; a few variables not checked this way yet still fall back to their
+default. A variable that is no longer a setting is named once at start, and in `ampup-memory doctor`, with what holds
+now; one that kept something from happening stops the server instead, saying what to set.
+
 ## Server
 
 | Variable | What it does |
@@ -18,6 +23,8 @@ over the server's variables where both exist; a team's setting wins over its org
 | `AMPUP_MEMORY_MAX_STALENESS_MS` (1000), `AMPUP_MEMORY_HARD_STALENESS_MS` (60000) | How stale a cached read may be before a background refresh, and before a read blocks. |
 | `AMPUP_MEMORY_CATALOG_REFRESH_SECS` (300) | How often the catalog connection is rebuilt for fresh tokens. |
 | `AMPUP_MEMORY_STORAGE_REQUESTS` (64) | Object-store requests in flight per process. |
+| `AMPUP_MEMORY_MEMORY_BYTES` | The memory the process may use, in bytes, which its caches are sized by (its container's limit, else none). |
+| `AMPUP_MEMORY_KEEP_WARM_SECS` (20) | How often scopes read lately are kept warm; 0 never. |
 | `AMPUP_MEMORY_MAX_BLOCKING_THREADS` (Tokio default, 512) | Optional positive limit on blocking threads for `serve`, in addition to async workers. Excess work queues. Very low limits can stall file I/O. The memory log reports total serving runtime threads, their peak, and how long its sample waited to start. |
 | `AMPUP_MEMORY_READY_TIMEOUT_SECS` (300) | Log a warning if startup takes this long. The server stays unready until required reads succeed. This also bounds how long a standalone loopback request can wait for startup. |
 | `AMPUP_MEMORY_STUDIO_PRELOAD` (on) | Preload Studio in the background after readiness. Set to `off` to skip the entire startup job, including reader priming. Studio then loads data on demand. Serving readiness checks are unchanged. |
@@ -25,6 +32,7 @@ over the server's variables where both exist; a team's setting wins over its org
 | `AMPUP_MEMORY_PRIME_AT_ONCE` (1), `AMPUP_MEMORY_PRIME_SECS` (60) | Number of Studio readers per background batch (0 disables reader priming) and the shared time budget to start priming additional scopes. The served scope and the cell's own org and teams are exempt from the time budget. |
 | `AMPUP_MEMORY_BACKGROUND_YIELD_MS` (1500) | How long background jobs pause at each checkpoint for active requests, including MCP calls. An operation already running can finish. Set to 0 to disable pauses. |
 | `AMPUP_MEMORY_BACKGROUND_HEAVY` (1), `AMPUP_MEMORY_BACKGROUND_LOADS` (4) | Limits on concurrent heavy background jobs and background table loads, shared with Studio. Each limit accepts 0 for unlimited. |
+| `AMPUP_MEMORY_BACKGROUND_CATALOG_READS_PER_MIN` (0) | Catalog loads background work may make a minute, to share a catalog's quota among servers; 0 for no limit. |
 | `AMPUP_MEMORY_WRITER_LEASE` | `off` skips the writer lease (one server per catalog only). |
 | `AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS` (5), `AMPUP_MEMORY_SHUTDOWN_WAIT_SECS` (60) | Drain and wait on SIGTERM. |
 | `AMPUP_MEMORY_SLOW_REQUEST_MS` (1000) | Log requests at least this slow. |
@@ -41,6 +49,8 @@ over the server's variables where both exist; a team's setting wins over its org
 | `AMPUP_MEMORY_HELD_DAYS` | How long a held key's writes wait for approval before they are dropped unread (default 14; fractions of a day are taken). |
 | `AMPUP_MEMORY_HELD_MAX` | The most writes one held key may have waiting (default 200): past it, its next write is refused until some are approved or rejected. |
 | `AMPUP_MEMORY_LOG_FILE` | Write the process's output to this file instead, appended, moved aside past 20 MB with three older ones kept. `service install` and `serve --local --background` set it. |
+| `AMPUP_MEMORY_AUDIT_SINK_TOKEN` | The bearer token sent with each audit record where `AMPUP_MEMORY_AUDIT_SINK` is an `https://` URL. |
+| `AMPUP_MEMORY_HEAP_PROFILE_SECS` (0) | Log the heap's largest allocation sites this often; 0 never. Needs `_RJEM_MALLOC_CONF=prof:true`. |
 
 ## Models
 
@@ -69,6 +79,7 @@ over the server's variables where both exist; a team's setting wins over its org
 | `AMPUP_MEMORY_TASK_CUT_MIN` (0.7) | How likely a new task a later message must be for the hooks to cut its conversation's session there. |
 | `AMPUP_MEMORY_DREAM_CHECK` | How likely the decisions model (on the extraction's route) must find an ending the dream proposed for it to apply; below it, the ending waits for a person. Default `0.6`; `off` applies what the dream decides unchecked. |
 | `AMPUP_MEMORY_MODEL_CACHE` | Where model replies are cached: a directory, `gs://`, `s3://`, `file://`, or `off`. |
+| `AMPUP_MEMORY_MODEL_TIMEOUT_SECS` (600) | The longest one model request, or one run of a CLI, may take, its reply included. |
 
 Backends and their defaults:
 
@@ -112,6 +123,8 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 | `HF_ENDPOINT`, `HF_HOME`, `HF_HUB_OFFLINE=1` | Where the local model is fetched from (a mirror), kept instead (over the above), or never fetched. Without it, search ranks by keyword alone. |
 | `AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS` | How long one try at embedding a search's query through an API may take (default `1000`), two tries at most. A search whose query isn't embedded in time ranks by keyword alone; when the API didn't answer, was rate limited or failed on its side, so do the next 10 s of searches, without trying. |
 | `AMPUP_MEMORY_EMBED_CACHE` | Where computed vectors are cached, or `off`. |
+| `AMPUP_MEMORY_INDEX_CACHE_BYTES` (1 GiB, or a tenth of the memory limit if that is less) | Memory for the search indexes' files. |
+| `AMPUP_MEMORY_INDEX_RQ_BITS` (0) | Bits a dimension takes in a compressed vector index, which is smaller and less exact; 0 builds the uncompressed kind. Every process that tidies an index needs the same value: a change rebuilds the indexes. |
 | `AMPUP_MEMORY_CHUNKING=off` | Index each episode whole: one passage per episode, with one keyword document and one vector made from its whole text, in an index of its own (`passages-v1…-whole`). A text longer than the embedding model takes is embedded in pieces whose vectors are averaged by length (`AMPUP_MEMORY_EMBED_INPUT_BYTES`), so pair it with a long-input model (`AMPUP_MEMORY_EMBED_MODEL=qwen/qwen3-embedding-8b` on OpenRouter reads about 32,000 tokens, a two-hour meeting, in one input). Reading a passage by id still returns a part at a time. Chunking is deprecated and will be removed once deployments have switched; see *Switching to whole episodes* below. |
 | `AMPUP_MEMORY_CHUNK_BYTES` (1500), `AMPUP_MEMORY_CHUNK_OVERLAP` (150) | Passage chunking (deprecated), while `AMPUP_MEMORY_CHUNKING` isn't `off`. |
 | `AMPUP_MEMORY_EMBED_INPUT_BYTES` | The most bytes one embedding input holds before it is cut into pieces: by default the model's input limit at 3 bytes a token (24,000 for text-embedding-3, 96,000 for Qwen3 Embedding), 1,500 for a local model. Lower it if a provider refuses or silently cuts long inputs. |
@@ -157,10 +170,9 @@ longer read.
 | `AMPUP_MEMORY_ADVICE_LEARN=off` | Stop the learning timer. |
 | `AMPUP_MEMORY_ADVICE_LEARN_PEOPLE` (3, never below 2) | People a team note's runs must come from, whatever rewarded them, for it to be learned and served. |
 | `AMPUP_MEMORY_ADVICE_EVIDENCE` (3) | People a note must have helped before it is reported ratified (a team note must also be backed by outcomes or people's responses). Reported only: every note is served. |
-| `AMPUP_MEMORY_ADVICE_HOLDOUT` (0) | Share of sessions handed nothing memory holds (no advice, kept notes, recall, error leads, scripts, answers given for the person or recent sessions; the agent's own searches still answer), to measure what memory does. Learning and grading run in both arms. An org's or team's `advice_holdout` setting wins over it. See [advice.md](advice.md#holdout-arm). |
+| `AMPUP_MEMORY_ADVICE_HOLDOUT` (0) | Share of sessions handed nothing memory holds (no advice, kept notes, recall, error leads, answers given for the person or recent sessions; the agent's own searches still answer), to measure what memory does. Learning and grading run in both arms. An org's or team's `advice_holdout` setting wins over it. See [advice.md](advice.md#holdout-arm). |
 | `AMPUP_MEMORY_HANDOVER_HOLDOUT` (0) | Share of sessions, drawn apart from the advice holdout, handed none of their person's recent sessions at their start, to measure the handover. An org's or team's `handover_holdout` setting wins over it. |
-| `AMPUP_MEMORY_ADVICE_RECUR_SESSIONS` (40), `AMPUP_MEMORY_ADVICE_RECUR_MIN` (0.7) | Ended sessions checked per round for a note's lessons said again, and how sure the model must be ([recurrence](advice.md#recurrence)); 0 sessions turns it off. |
-| `AMPUP_MEMORY_ADVICE_PERSONAL_MAX` (3) | People whose personal notes are learned per round; 0 turns personal notes off. |
+| `AMPUP_MEMORY_ADVICE_PERSONAL_MAX` | People whose personal notes are learned per round (everyone with enough new runs); 0 turns personal notes off. |
 | `AMPUP_MEMORY_ADVICE_JUDGE=off`, `AMPUP_MEMORY_ADVICE_JUDGE_AFTER_SECS` (1800), `AMPUP_MEMORY_ADVICE_JUDGE_MAX` (50) | Judging unrewarded runs. |
 | `AMPUP_MEMORY_ADVICE_FORMAT` | `notes` (default) or `checklist`. |
 | `AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST` (60) | Lines above which routing shortlists first; 0 never. |
@@ -169,6 +181,8 @@ longer read.
 | `AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS` (2000), `AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS` (800), `AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS` (6000) | How long a hook waits for its advice step, and how long an event waits for the router (including the separate final-answer wait). Late advice can reach the session's next hook. Optional public suggestions use only the time left in the hook's budget. |
 | `AMPUP_MEMORY_PUBLIC_CAPABILITIES=off` | No public skill or MCP server suggestions. |
 | `AMPUP_MEMORY_SESSION_IDLE_SECS` (1800), `AMPUP_MEMORY_SESSION_SWEEP_SECS` (60) | Ending idle sessions; judging ended ones. |
+| `AMPUP_MEMORY_SESSION_FLUSH_SECS` (60) | How often the session rows a server holds are committed. |
+| `AMPUP_MEMORY_SESSION_ENDS_AT_ONCE` (4) | Session ends, each with its whole conversation, read at once; the rest are asked to come back. |
 | `AMPUP_MEMORY_SESSION_JUDGE_RETRY_SECS` (3600) | How long after a judge that failed a session is judged again, doubled after each further failure (five tries in all). |
 | `AMPUP_MEMORY_RUNS_PER_DAY` (10,000), `AMPUP_MEMORY_LOG_PER_DAY` (50,000), `AMPUP_MEMORY_SESSIONS_PER_DAY` (10,000) | Per-person daily caps. Past sessions `ampup-memory-client index` sends have none and never count toward these. |
 | `AMPUP_MEMORY_STEP_KEEPS_PER_DAY` (20,000), `AMPUP_MEMORY_FIRES_PER_DAY` (2,000) | Per-person daily ceilings inside started sessions: past one, a step's mid-session conversation keep (or a fire's model call) is skipped quietly; the step itself, and its advice, never are. Guards a looping client only. |
