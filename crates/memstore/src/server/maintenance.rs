@@ -9,11 +9,10 @@
 //! `<HH:MM>-<HH:MM> [<IANA zone>]`, the zone America/Los_Angeles when not given; a window may cross midnight):
 //!
 //! - on the writer lease's holder only, through its fenced store (a server that lost the lease commits nothing);
-//! - one scope at a time, a pause of `AMPUP_MEMORY_MAINTAIN_PACE` (default `2s`; `0` for none) between two, within a
-//!   budget, `AMPUP_MEMORY_MAINTAIN_BUDGET` (default: until the window closes). Past it, or once the window closes,
-//!   nothing more starts, and a scope not reached is logged as skipped and waits for the next night;
+//! - one scope at a time, a pause of 2 s between two, until the window closes. Then nothing more starts, and a scope
+//!   not reached is logged as skipped and waits for the next night;
 //! - least recently maintained first: when the window last finished with a scope is a property of its episodes
-//!   table ([`crate::offboard::MAINTAINED_AT_PROP`]), so a scope the budget didn't reach goes first the next night,
+//!   table ([`crate::offboard::MAINTAINED_AT_PROP`]), so a scope the night didn't reach goes first the next night,
 //!   whatever restarts came between, and a scope finished earlier in the night isn't done twice;
 //! - a throttled catalog or store (429, 503) is backed off, not counted a failure: the scope goes to the back of
 //!   the night's queue, tried again after a longer pause (up to [`THROTTLE_TRIES`] times), and if it is still
@@ -23,7 +22,7 @@
 //!
 //! 1. the dream step ([`dream_step`], `crate::dream`, on the scopes `AMPUP_MEMORY_DREAM_ON` names): a pass over the
 //!    scope's memory before it is rewritten. It never holds back what follows: a failure, or a pass past its budget
-//!    (`AMPUP_MEMORY_DREAM_BUDGET`, default `10m`, and never past the night's), is logged and the rewrite and the sweep
+//!    ([`DREAM_BUDGET`], and never past the night's), is logged and the rewrite and the sweep
 //!    run anyway; no model call starts past 85% of it, so what the pass did by then is committed (and a pass commits
 //!    in batches as it goes, so one cut off keeps what it committed before). A pass cut off, or one that left work,
 //!    doesn't end the night's dreaming: once the window has closed, the dream's hourly look goes on with it until
@@ -45,14 +44,14 @@
 //!    `search::tidy_night`): the deltas the day's updates left beside each index merged into it, which an update
 //!    leaves alone (merging it every few updates rewrote one org's whole vector index, 1.2 GB, for a dozen rows),
 //!    their files compacted once there are too many, and rows written twice dropped;
-//! 3. the sweep: every table's snapshots past the newest `AMPUP_MEMORY_MAINTAIN_KEEP` expired, and the manifest lists
+//! 3. the sweep: every table's snapshots past the newest [`crate::MAINTAIN_KEEP`] expired, and the manifest lists
 //!    and metadata files only they named deleted.
 //!
 //! Each scope's turn logs one line, counts only: `maintenance: {"night":...,"scope":...,"result":"done",
 //! "dream":{...},"rewrites":{"facts":{"result":"ok","data_files_before":...,"data_files_after":...,"rows":...},
 //! "episodes":{"result":"not_due","data_files":12},...},"reindex":{...},"index_tidy":{...},"sweep":{"tables":13,
 //! "snapshots_before":...,"snapshots_after":...},"duration_ms":...}`,
-//! a scope the budget didn't reach `{"result":"skipped_for_budget"}`, and the night one more
+//! a scope the night didn't reach `{"result":"skipped_for_budget"}`, and the night one more
 //! (`maintenance night: {...}`). The day's maintenance round (`AMPUP_MEMORY_MAINTAIN_SECS`) still expires snapshots of
 //! busy tables, which every write needs, and keeps the ledger's metrics; it rewrites nothing.
 //!
@@ -63,7 +62,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use futures::FutureExt;
@@ -144,21 +143,21 @@ impl Window {
 
     /// The window from the environment.
     pub fn from_env() -> Result<Window> {
-        match std::env::var("AMPUP_MEMORY_MAINTAIN_WINDOW") {
-            Ok(v) if !v.trim().is_empty() => Window::parse(&v),
-            _ => Window::parse(DEFAULT_WINDOW),
+        match crate::settings::MAINTAIN_WINDOW.given() {
+            Some(v) => Window::parse(&v),
+            None => Window::parse(DEFAULT_WINDOW),
         }
     }
 
     /// The night's opening the window is in at `now`; None while it is closed (and always for `off`). When it
-    /// is always open, the opening starts now and lasts `budget`.
-    pub fn open_at(&self, now: DateTime<Utc>, budget: Option<Duration>) -> Option<Night> {
+    /// is always open, the opening starts now and lasts an hour.
+    pub fn open_at(&self, now: DateTime<Utc>) -> Option<Night> {
         match self {
             Window::Off => None,
             Window::Always => Some(Night {
                 name: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 opened: now,
-                closes: now + budget.unwrap_or(Duration::from_secs(3600)),
+                closes: now + Duration::from_secs(3600),
             }),
             Window::Daily { zone, .. } => {
                 let today = now.with_timezone(zone).date_naive();
@@ -244,20 +243,17 @@ fn local(zone: &Tz, day: NaiveDate, time: NaiveTime) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
-/// The window and what it does: `AMPUP_MEMORY_MAINTAIN_*`, `AMPUP_MEMORY_DREAM_BUDGET` and the compaction settings.
+/// The most the dream step may take in one scope.
+const DREAM_BUDGET: Duration = Duration::from_secs(600);
+
+/// The window and what it does.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub window: Window,
-    /// The most one night's pass may take (`AMPUP_MEMORY_MAINTAIN_BUDGET`); None: until the window closes.
-    pub budget: Option<Duration>,
-    /// The pause between two scopes (`AMPUP_MEMORY_MAINTAIN_PACE`).
+    /// The pause between two scopes.
     pub pace: Duration,
-    /// The most the dream step may take in one scope (`AMPUP_MEMORY_DREAM_BUDGET`).
-    pub dream: Duration,
-    /// Snapshots kept of each table by the sweep (`AMPUP_MEMORY_MAINTAIN_KEEP`).
-    pub keep: usize,
     pub ledger: compaction::Config,
-    /// Every other table's (`AMPUP_MEMORY_COMPACT*`).
+    /// Every other table's.
     pub tables: compaction::Config,
     /// How long what a scheduled purge deletes must have been hidden first (`AMPUP_MEMORY_PURGE_GRACE`).
     pub purge_grace: Duration,
@@ -265,44 +261,18 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let span = |k: &str| -> Result<Option<Duration>> {
-            var(k)
-                .map(|v| match v.trim() {
-                    "0" => Ok(Duration::ZERO),
-                    t => compaction::duration(t)
-                        .with_context(|| format!("{k} is like 4h, 90m or 30s, got {v:?}")),
-                })
-                .transpose()
-        };
         Ok(Config {
             window: Window::from_env()?,
-            budget: span("AMPUP_MEMORY_MAINTAIN_BUDGET")?.filter(|d| !d.is_zero()),
-            pace: span("AMPUP_MEMORY_MAINTAIN_PACE")?.unwrap_or(Duration::from_secs(2)),
-            dream: span("AMPUP_MEMORY_DREAM_BUDGET")?.unwrap_or(Duration::from_secs(600)),
-            keep: var("AMPUP_MEMORY_MAINTAIN_KEEP")
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(10usize)
-                .max(1),
-            ledger: compaction::Config::from_env()?,
-            tables: compaction::Config::tables_from_env()?,
-            purge_grace: span("AMPUP_MEMORY_PURGE_GRACE")?
-                .unwrap_or(Duration::from_secs(7 * 86_400)),
+            pace: Duration::from_secs(crate::settings::fixed("maintain_pace_secs", 2)),
+            ledger: compaction::Config::ledger(),
+            tables: compaction::Config::tables(),
+            purge_grace: crate::settings::PURGE_GRACE.get(),
         })
-    }
-
-    /// When a night's pass must stop starting work: the window's close, or the budget from when the pass
-    /// started, whichever is first.
-    fn deadline(&self, night: &Night, started: DateTime<Utc>) -> DateTime<Utc> {
-        match self.budget {
-            Some(b) => night.closes.min(started + b),
-            None => night.closes,
-        }
     }
 
     fn announce(&self, now: DateTime<Utc>) -> String {
         let mut line = format!("maintenance window: {}", self.window.describe());
-        if let Some(n) = self.window.open_at(now, self.budget) {
+        if let Some(n) = self.window.open_at(now) {
             line.push_str(&format!(
                 ", open now until {}",
                 n.closes.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -315,12 +285,10 @@ impl Config {
         }
         if self.window != Window::Off {
             line.push_str(&format!(
-                "; one scope at a time, {}s apart, budget {}, dream step up to {}s a scope; rewrites (table \
+                "; one scope at a time, {}s apart, until it closes, dream step up to {}s a scope; rewrites (table \
                  compaction) run only then, but the directory's past its file count",
                 self.pace.as_secs_f64(),
-                self.budget
-                    .map_or("until the window closes".into(), |b| format!("{}s", b.as_secs())),
-                self.dream.as_secs()
+                DREAM_BUDGET.as_secs()
             ));
         }
         line
@@ -487,7 +455,7 @@ async fn turn(
     if let Some(scope) = scope {
         o.insert(
             "dream".into(),
-            run_dream(store, scope, c.dream.min(left())).await,
+            run_dream(store, scope, DREAM_BUDGET.min(left())).await,
         );
         if let Some(k) = skills {
             o.insert(
@@ -608,7 +576,9 @@ async fn turn(
     // only they named deleted. (What an interrupted rewrite left was finished in step 2: a table marked so is
     // planned as a sweep.)
     let sweep = async {
-        let trimmed = store.trim_listed(scope, &tables, c.keep).await?;
+        let trimmed = store
+            .trim_listed(scope, &tables, crate::MAINTAIN_KEEP)
+            .await?;
         let (before, after) = trimmed
             .iter()
             .fold((0, 0), |(b, a), (_, x, y)| (b + x, a + y));
@@ -770,7 +740,7 @@ pub(super) fn start(st: &Arc<State>, c: Config, tick: Duration) {
                 continue;
             }
             let now = Utc::now();
-            let Some(night) = c.window.open_at(now, c.budget) else {
+            let Some(night) = c.window.open_at(now) else {
                 continue;
             };
             if finished.as_ref() == Some(&night.name) {
@@ -802,9 +772,8 @@ async fn pass(
     walk: &mut ScopeWalk,
     maintained: &mut HashMap<Scope, i64>,
 ) -> bool {
-    let started = Utc::now();
     let clock = Instant::now();
-    let deadline = c.deadline(night, started);
+    let deadline = night.closes;
     // Named in a memory jump's line while it runs ([`crate::running`]), each scope as it starts.
     let running = crate::running::running("maintenance night: system tables");
     let store = st.writing_store();

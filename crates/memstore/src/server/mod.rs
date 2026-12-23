@@ -2307,28 +2307,21 @@ pub async fn serve_with(
     // Table maintenance (`Store::maintain_over`): every commit adds an Iceberg snapshot to its table's
     // metadata, and past the catalog's limit on metadata size every write fails, so old snapshots are
     // expired on a timer: a first round a minute after start, then every `AMPUP_MEMORY_MAINTAIN_SECS`
-    // (default 600; 0: never), keeping the newest `AMPUP_MEMORY_MAINTAIN_KEEP` (default 10) of a table that
+    // (default 600; 0: never), keeping the newest [`crate::MAINTAIN_KEEP`] of a table that
     // holds twice that. Each round also reads the ledger's status for its metrics. Nothing is rewritten here: the
     // ledger's and each scope's tables' compaction run in the nightly maintenance window (`maintenance`,
     // `AMPUP_MEMORY_MAINTAIN_WINDOW`), which this timer's rounds open; the directory's also during the day
     // (`compaction::watch_directory`), the ledger's tail (`compaction::watch_ledger_tail`), each scope's facts' tail
     // (`compaction::watch_facts_tail`), and a scope's tables that no read's state is made from
     // (`compaction::watch_scopes`).
-    let compact = compaction::Config::from_env()?;
+    let compact = compaction::Config::ledger();
     let window = maintenance::Config::from_env()?;
-    let every = std::env::var("AMPUP_MEMORY_MAINTAIN_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(600u64);
+    let every = crate::settings::MAINTAIN_SECS.get();
     // Expiring snapshots and compacting are background writes, which a `serve` server leaves to its cell's worker:
     // both doing the rounds doubled the catalog reads, and the catalog throttles a burst (BigLake's per-minute
     // read quota, spent when a deploy restarts every pod at once).
     if every > 0 && state.role != Role::Serve {
-        let keep = std::env::var("AMPUP_MEMORY_MAINTAIN_KEEP")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10usize)
-            .max(1);
+        let keep = crate::MAINTAIN_KEEP;
         let st = state.clone();
         tokio::spawn(crate::loads::by("maintenance", async move {
             // The first round once the warm-up is done (it reads the same tables), and then after a random part
@@ -2394,17 +2387,13 @@ pub async fn serve_with(
                 let _ = crate::rounds::caught("maintenance", "the ledger's status", observed).await;
             }
         }));
-        compaction::watch_facts_tail(&state, window.window.clone())?;
-        compaction::watch_ledger_tail(
-            &state,
-            &compaction::Config::from_env()?,
-            window.window.clone(),
-        )?;
+        compaction::watch_facts_tail(&state, window.window.clone());
+        compaction::watch_ledger_tail(&state, window.window.clone());
         // The window is looked at as often as the rounds run, at least every minute.
         let day_window = window.window.clone();
         maintenance::start(&state, window, Duration::from_secs(every.min(60)));
-        compaction::watch_directory(&state, compaction::Config::directory_from_env()?)?;
-        compaction::watch_scopes(&state, compaction::Config::day_from_env()?, day_window)?;
+        compaction::watch_directory(&state);
+        compaction::watch_scopes(&state, day_window);
     }
     // A slow or failed startup must leave the previous replica serving traffic. Only the
     // successful serving pass opens admission. Optional Studio work follows it.
@@ -4323,9 +4312,9 @@ pub async fn identity_check() -> Vec<Check> {
     if let Some(detail) = file_keys {
         // Each key against the directory, as a server here would judge it, less the groups a server gives callers
         // (its `serve` groups, closures pushed while it runs), which only it knows.
-        let store = match std::env::var("AMPUP_MEMORY_PLATFORM") {
-            Ok(_) => platform::catalog_from_env().await.ok().map(Store::new),
-            Err(_) => None,
+        let store = match crate::settings::PLATFORM.given() {
+            Some(_) => platform::catalog_from_env().await.ok().map(Store::new),
+            None => None,
         };
         let dir = match &store {
             Some(s) => crate::people::directory::Directory::load(s)
@@ -4385,7 +4374,7 @@ async fn secrets_check() -> Vec<Check> {
             },
         });
     }
-    if std::env::var("AMPUP_MEMORY_PLATFORM").is_err() {
+    if crate::settings::PLATFORM.given().is_none() {
         return out;
     }
     let dir = match platform::catalog_from_env().await {
@@ -6132,7 +6121,7 @@ fn skipped(skip: &[String], org: &str) -> bool {
 
 /// How often a server touches the scopes it serves so that a read never finds them cold (`AMPUP_MEMORY_KEEP_WARM_SECS`,
 /// default 20, 0 never). A scope's table plan and visibility state are kept for `AMPUP_MEMORY_MAX_STALENESS_MS` and
-/// refreshed behind a read, but past `AMPUP_MEMORY_HARD_STALENESS_MS` (60 s) a read waits for them: on a busy org that
+/// refreshed behind a read, but past the hard limit ([`Store::hard_staleness`], 60 s by default) a read waits for them: on a busy org that
 /// is a catalog walk and the unindexed files read from object storage, 30 s on one production deployment. A scope read now and then
 /// went past 60 s between reads, so its next reader paid for it; touched every 20 s it never does. The scopes
 /// touched are the served one, and those a request selected within [`keep_warm_idle`] (or the start's warm-up loaded,

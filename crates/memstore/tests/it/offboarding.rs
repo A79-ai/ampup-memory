@@ -604,8 +604,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // in the night.
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_SECS", "1") };
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_WINDOW", "always") };
-    unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_PACE", "0") };
-    unsafe { std::env::set_var("AMPUP_MEMORY_LEDGER_COMPACT_FILES", "2") };
+    unsafe {
+        std::env::set_var(
+            "AMPUP_MEMORY_TEST",
+            "maintain_pace_secs=0;ledger_compact_files=2",
+        )
+    };
     // Who read a scope's Studio lately is written down every second (`memstore::recent_readers`).
     unsafe { std::env::set_var("AMPUP_MEMORY_HOME_READERS_SECS", "1") };
     // Each note without its fact is looked for every second (`memstore::note_facts::backfill`), not every six hours.
@@ -4726,7 +4730,7 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
         // A search may be served what it saw last while the next is built, a minute apart here: a search served
         // past a forget would stay wrong long enough to be seen below.
-        std::env::set_var("AMPUP_MEMORY_VIS_REFRESH_MS", "60000");
+        std::env::set_var("AMPUP_MEMORY_TEST", "vis_refresh_ms=60000");
     }
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
@@ -5212,7 +5216,7 @@ async fn a_fold_racing_a_forget_leaves_nothing_of_what_was_forgotten() {
         std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &model);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
-        std::env::set_var("AMPUP_MEMORY_BODY_TTL_MS", "2000");
+        std::env::set_var("AMPUP_MEMORY_TEST", "body_ttl_ms=2000");
     }
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =

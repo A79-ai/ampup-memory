@@ -825,20 +825,12 @@ async fn entities_kept(
     }
 }
 
-/// Listings worked out at once that read every fact or every episode the reader may read
-/// (`AMPUP_MEMORY_WHOLE_LISTINGS`, default 3; 0 no cap). One holds an async worker for its CPU for 1-3 s on a large
+/// Listings worked out at once that read every fact or every episode the reader may read. One holds an async worker for its CPU for 1-3 s on a large
 /// org, decoding and copying each fact or episode, and a page asks for several at once. On staging ampup a burst of
 /// seven, when a new server met Studio with nothing kept, held all eight of the runtime's workers for 1.5-7 s, and
 /// every other request (`/ready` too) waited that long for a worker before it started. Past the cap a listing waits
 /// its turn without holding a worker, so the rest of the server keeps answering.
-static WHOLE_LISTINGS: std::sync::LazyLock<Option<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| {
-        let n = std::env::var("AMPUP_MEMORY_WHOLE_LISTINGS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(3);
-        (n > 0).then(|| tokio::sync::Semaphore::new(n))
-    });
+static WHOLE_LISTINGS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
 /// One read of every fact and of every episode a reader may see at one memory state, shared by the whole listings
 /// worked out side by side ([`Pass::join`]): Studio asks for the entities, notes, sessions and sources and the root's
@@ -929,24 +921,21 @@ impl Pass {
     }
 }
 
-/// A turn at working out a listing of every fact or episode ([`WHOLE_LISTINGS`]), held while it is worked out: none
-/// with no cap. A wait for one is marked in the phases of the request, or of the background work it is
+/// A turn at working out a listing of every fact or episode ([`WHOLE_LISTINGS`]), held while it is worked
+/// out. A wait for one is marked in the phases of the request, or of the background work it is
 /// ([`crate::kept_answers`] logs slow work with its phases). None is started while memory is short: a
 /// [`crate::running::Shed`] error, which a request answers 429.
-pub(crate) async fn whole_listing_turn() -> Result<Option<tokio::sync::SemaphorePermit<'static>>> {
+pub(crate) async fn whole_listing_turn() -> Result<tokio::sync::SemaphorePermit<'static>> {
     if crate::running::shed("whole_listing") {
         return Err(crate::running::Shed.into());
     }
-    let Some(turns) = WHOLE_LISTINGS.as_ref() else {
-        return Ok(None);
-    };
-    if let Ok(turn) = turns.try_acquire() {
-        return Ok(Some(turn));
+    if let Ok(turn) = WHOLE_LISTINGS.try_acquire() {
+        return Ok(turn);
     }
     // Never closed, so acquire can't fail.
-    let turn = turns.acquire().await.unwrap();
+    let turn = WHOLE_LISTINGS.acquire().await.unwrap();
     crate::phases::mark("listing turn waited");
-    Ok(Some(turn))
+    Ok(turn)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -978,11 +967,11 @@ async fn ls(
     let _turn = match path.first().map(String::as_str) {
         Some("entities") if path.len() < 3 => {
             crate::phases::mark("ls entities");
-            whole_listing_turn().await?
+            Some(whole_listing_turn().await?)
         }
         Some("sources") => {
             crate::phases::mark("ls sources");
-            whole_listing_turn().await?
+            Some(whole_listing_turn().await?)
         }
         _ => None,
     };

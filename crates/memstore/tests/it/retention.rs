@@ -1308,7 +1308,7 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
     const GRACE: Duration = Duration::from_secs(8);
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_WINDOW", "always") };
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_SECS", "1") };
-    unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_PACE", "0") };
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "maintain_pace_secs=0") };
     unsafe { std::env::set_var("AMPUP_MEMORY_PURGE_GRACE", "8s") };
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
@@ -1621,7 +1621,7 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
         // The window held open, a pass every second; what is purged must have been hidden for 8 seconds first.
         std::env::set_var("AMPUP_MEMORY_MAINTAIN_WINDOW", "always");
         std::env::set_var("AMPUP_MEMORY_MAINTAIN_SECS", "1");
-        std::env::set_var("AMPUP_MEMORY_MAINTAIN_PACE", "0");
+        std::env::set_var("AMPUP_MEMORY_TEST", "maintain_pace_secs=0");
         std::env::set_var("AMPUP_MEMORY_PURGE_GRACE", "8s");
         // Profiles are swept every second; folds ask the stand-in model.
         std::env::set_var("AMPUP_MEMORY_SESSION_SWEEP_SECS", "1");
@@ -1836,7 +1836,12 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
     // Past the grace, the window's purge deletes both notes' and those versions' bodies and the indexes, and its
     // first try stops there, before the rows go.
     // SAFETY: this test runs in a process of its own (`own_process`); the server reads it only there.
-    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "stop_before_rewrite=episodes") };
+    unsafe {
+        std::env::set_var(
+            "AMPUP_MEMORY_TEST",
+            "maintain_pace_secs=0;stop_before_rewrite=episodes",
+        )
+    };
     for t in ["xprofagednote", "xprofdeletednote"] {
         assert!(!in_files(t).is_empty(), "{t} is stored until the purge");
     }
@@ -1863,7 +1868,7 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
         "the stopped purge left the rows of the version naming them"
     );
     // SAFETY: as above.
-    unsafe { std::env::remove_var("AMPUP_MEMORY_TEST") };
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "maintain_pace_secs=0") };
 
     // The next night's purge finishes: once acme's audit says it went, both notes and every version naming them are
     // in no file.

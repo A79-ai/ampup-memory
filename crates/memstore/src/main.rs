@@ -330,7 +330,7 @@ doesn't ask)."
     /// the rows and a checksum as read, as carried over and as committed, and commits nothing unless the new files
     /// hold exactly the rows read. Run again after an interrupted run: it finishes that one's deletes first.
     /// Logs each step (read, write, catch-up, swap, sweep) with its time to stderr. `serve` does this in its
-    /// nightly maintenance window up to AMPUP_MEMORY_LEDGER_COMPACT_MAX_FILES data files; past that, run this once
+    /// nightly maintenance window up to 100,000 data files; past that, run this once
     CompactLedger {
         /// Report the ledger's files now and what a compaction would leave, writing nothing
         #[arg(long)]
@@ -3394,7 +3394,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             facts_file,
             local: None,
             local_server,
-        } if local_server.is_some() || std::env::var_os("AMPUP_MEMORY_PLATFORM").is_none() => {
+        } if local_server.is_some() || memstore::settings::PLATFORM.given().is_none() => {
             anyhow::ensure!(
                 facts_file.is_none(),
                 "--facts-file retracts as the catalog's owner: with --local <DIR> (the server stopped) or a hosted catalog"
@@ -3459,7 +3459,9 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             compact,
         } => {
             anyhow::ensure!(
-                std::env::var("AMPUP_MEMORY_PLATFORM").is_ok_and(|p| p != "local"),
+                memstore::settings::PLATFORM
+                    .given()
+                    .is_some_and(|p| p != "local"),
                 "Kubernetes dream schedulers require a shared catalog"
             );
             let job = memstore::dream_jobs::kubernetes::schedule(
@@ -3483,7 +3485,9 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             execution,
         } => {
             anyhow::ensure!(
-                std::env::var("AMPUP_MEMORY_PLATFORM").is_ok_and(|p| p != "local"),
+                memstore::settings::PLATFORM
+                    .given()
+                    .is_some_and(|p| p != "local"),
                 "Kubernetes dream workers require a shared catalog, not a local platform"
             );
             let job = memstore::dream_jobs::kubernetes::worker(

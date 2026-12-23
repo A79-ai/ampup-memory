@@ -6,7 +6,7 @@
 //!
 //! A write that finds no room waits a moment for some, then is answered 429 with `Retry-After`, unread.
 //!
-//! The budget is `AMPUP_MEMORY_WRITE_BUDGET_BYTES` (0: none), by default 5% of the memory this process may use
+//! The budget is 5% of the memory this process may use
 //! ([`crate::metrics::memory_limit`]), at least 256 MiB; 1 GiB where no limit is known.
 
 use std::sync::{LazyLock, Mutex};
@@ -29,40 +29,31 @@ struct Budget {
     units: u32,
 }
 
-static BUDGET: LazyLock<Option<Budget>> = LazyLock::new(|| {
-    let bytes = match std::env::var("AMPUP_MEMORY_WRITE_BUDGET_BYTES")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-    {
-        Some(0) => return None,
-        Some(n) => n,
-        None => match crate::metrics::memory_limit() {
-            Some(limit) => ((limit as f64 * 0.05) as usize).max(FLOOR),
-            None => NO_LIMIT,
-        },
+static BUDGET: LazyLock<Budget> = LazyLock::new(|| {
+    let bytes = match crate::metrics::memory_limit() {
+        Some(limit) => ((limit as f64 * 0.05) as usize).max(FLOOR),
+        None => NO_LIMIT,
     };
     let units = bytes.div_ceil(UNIT).clamp(1, u32::MAX as usize) as u32;
-    Some(Budget {
+    Budget {
         room: Semaphore::new(units as usize),
         units,
-    })
+    }
 });
 
 /// A write's charge, given back when it is dropped (once the request is answered, or its caller goes away).
-pub(crate) struct Admitted(#[allow(dead_code)] Option<SemaphorePermit<'static>>);
+pub(crate) struct Admitted(#[allow(dead_code)] SemaphorePermit<'static>);
 
 /// Room for a write of `bytes` (a write larger than the whole budget is charged all of it), waited for up to
 /// [`WAIT`]; none when there is still none then.
 pub(crate) async fn admit(route: &str, bytes: usize) -> Option<Admitted> {
-    let Some(b) = BUDGET.as_ref() else {
-        return Some(Admitted(None));
-    };
+    let b = &*BUDGET;
     let units = bytes.div_ceil(UNIT).clamp(1, b.units as usize) as u32;
     if let Ok(p) = b.room.try_acquire_many(units) {
-        return Some(Admitted(Some(p)));
+        return Some(Admitted(p));
     }
     if let Ok(Ok(p)) = tokio::time::timeout(WAIT, b.room.acquire_many(units)).await {
-        return Some(Admitted(Some(p)));
+        return Some(Admitted(p));
     }
     say_full(route, bytes, b);
     None
@@ -93,9 +84,7 @@ fn say_full(route: &str, bytes: usize, b: &Budget) {
 /// The write bodies under way (charged against the budget) for the memory log, sized there
 /// ([`crate::metrics::sized_part`]).
 pub(crate) fn memory_report() -> String {
-    let Some(b) = BUDGET.as_ref() else {
-        return "write bodies under way: no budget".to_string();
-    };
+    let b = &*BUDGET;
     let held = (b.units as usize - b.room.available_permits()) * UNIT;
     crate::metrics::sized_part("write bodies under way", held);
     format!(

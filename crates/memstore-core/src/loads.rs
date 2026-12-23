@@ -12,8 +12,7 @@
 //!
 //! A catalog may also limit how often one table's metadata changes (BigLake: 5 updates per table per 10 s, a 429
 //! "Too many requests updating the table" past it). Commits, drops and purges of a table are held to
-//! `AMPUP_MEMORY_TABLE_UPDATES_PER_10S` per 10 s per process (default 4 on `gcp`, else no limit), and once the catalog
-//! has refused one for that, the table's next update waits the window out ([`pace_update`]), so a forget or an org
+//! 4 per 10 s per process on `gcp` ([`UPDATES_PER_WINDOW`]; no limit elsewhere), and once the catalog has refused one for that, the table's next update waits the window out ([`pace_update`]), so a forget or an org
 //! delete, which commits to one table several times in a row, is spaced out rather than refused.
 //!
 //! Loops' table reads can also be held to a rate, `AMPUP_MEMORY_BACKGROUND_CATALOG_READS_PER_MIN` a minute per
@@ -360,19 +359,15 @@ async fn paced<T>(
 /// The window a catalog limits one table's updates in (BigLake: 5 per 10 s).
 const UPDATE_WINDOW: Duration = Duration::from_secs(10);
 
-/// Updates of one table this process may send per [`UPDATE_WINDOW`]: `AMPUP_MEMORY_TABLE_UPDATES_PER_10S`, else 4
-/// on `gcp` (BigLake allows 5 a table, one left for other servers), else none counted (0).
-static UPDATES_PER_WINDOW: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("AMPUP_MEMORY_TABLE_UPDATES_PER_10S")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(
-            || match std::env::var("AMPUP_MEMORY_PLATFORM").is_ok_and(|p| p == "gcp") {
-                true => 4,
-                false => 0,
-            },
-        )
-});
+/// Updates of one table this process may send per [`UPDATE_WINDOW`]: 4 on `gcp` (BigLake allows 5 a table, one left
+/// for other servers), else none counted (0).
+static UPDATES_PER_WINDOW: LazyLock<usize> =
+    LazyLock::new(
+        || match crate::settings::PLATFORM.given().as_deref() == Some("gcp") {
+            true => 4,
+            false => 0,
+        },
+    );
 
 /// Per table (`ns.name`): when this process last sent its updates, and until when the next waits because the
 /// catalog refused one for the table's update rate.

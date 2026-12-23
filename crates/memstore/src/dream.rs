@@ -522,8 +522,7 @@ impl Gate {
     fn held(&self, now: i64) -> bool {
         self.fallback
             && self.window.as_ref().is_some_and(|w| {
-                chrono::DateTime::from_timestamp_micros(now)
-                    .is_some_and(|t| w.open_at(t, None).is_some())
+                chrono::DateTime::from_timestamp_micros(now).is_some_and(|t| w.open_at(t).is_some())
             })
     }
 }

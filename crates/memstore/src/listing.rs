@@ -240,7 +240,7 @@ pub async fn facts(
         let found = crate::running::cpu(rows.len() >= crate::running::CPU_ROWS, || {
             session.read_decoded(&rows, who, None)
         });
-        (found, turn)
+        (found, Some(turn))
     } else {
         let found = session
             .read_where(store, who, &Filter::And(all), None)

@@ -90,7 +90,8 @@ pub fn per_night() -> usize {
 pub fn budget() -> Duration {
     std::env::var("AMPUP_MEMORY_DREAM_SKILLS_BUDGET")
         .ok()
-        .and_then(|v| crate::server::compaction::duration(v.trim()).ok())
+        .and_then(|v| crate::settings::span(&v))
+        .filter(|d| !d.is_zero())
         .unwrap_or(Duration::from_secs(600))
 }
 

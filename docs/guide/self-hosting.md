@@ -282,7 +282,7 @@ Any number of servers may share a catalog.
   once the lease is lost. `AMPUP_MEMORY_WRITER_LEASE=off` skips it, for a catalog no other server shares. Alert on
   `sum(memstore_writer_lease_held) == 0` for 5 minutes.
 - **Freshness.** A server reads other servers' writes within `AMPUP_MEMORY_MAX_STALENESS_MS` (1000); a read blocks only
-  on a cold cache, right after its own write, or past `AMPUP_MEMORY_HARD_STALENESS_MS` (60000).
+  on a cold cache, right after its own write, or once what it holds is six times that old, a minute at least.
 - **Stopping.** On SIGTERM a server answers `/ready` with 503 but keeps answering for
   `AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS` (5), then finishes in-flight requests for up to `AMPUP_MEMORY_SHUTDOWN_WAIT_SECS` (60).
   A Kubernetes `terminationGracePeriodSeconds` must cover both plus about 30 seconds.
@@ -296,14 +296,15 @@ Any number of servers may share a catalog.
 
 ## Maintenance
 
-- Every commit expires its table's snapshots past `AMPUP_MEMORY_MAINTAIN_KEEP` (10). `ampup-memory maintain <scope> [keep]`
+- Every commit expires its table's snapshots past the newest 10. `ampup-memory maintain <scope> [keep]`
   does it at once.
 - Rewrites (table and ledger compaction, scheduled purges, dream passes) run only in a nightly window,
   `AMPUP_MEMORY_MAINTAIN_WINDOW` (default `02:00-06:00 America/Los_Angeles`; `always` or `off`), one scope at a time.
   Each scope's turn logs one `maintenance: {…}` line of counts.
 - `ampup-memory compact-ledger [--dry-run] [--local DIR]` compacts the ledger at once; the window does it up to
-  `AMPUP_MEMORY_LEDGER_COMPACT_MAX_FILES` (2000) data files and asks for the command past that
+  100,000 data files and asks for the command past that
   (`memstore_ledger_compaction_cli_needed`).
+- `AMPUP_MEMORY_COMPACT=off` stops every compaction, by night and by day.
 - Deletion never waits for the window: forget and retract take effect on request.
 
 ## Backup and restore

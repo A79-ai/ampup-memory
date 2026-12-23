@@ -1517,7 +1517,7 @@ impl Store {
         let props = tx
             .update_table_properties()
             .set(SWEEP_PROP.into(), sweep.clone());
-        // A tail compaction isn't the table's compaction: a nightly one due by age (`AMPUP_MEMORY_COMPACT_EVERY`)
+        // A tail compaction isn't the table's compaction: a nightly one due by age (the ledger's)
         // still runs.
         let props = match whole {
             true => props.set(
