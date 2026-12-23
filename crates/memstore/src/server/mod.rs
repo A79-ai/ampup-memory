@@ -11279,7 +11279,7 @@ async fn handle(
         // When a session happened and its name are the hook client's to say, here as over MCP: anyone else's end is
         // dated when it ends. What its model calls used a program may say here too ([`advice_calls::END_PROGRAM_MAY`]),
         // and that its reward is its grade ([`crate::sessions::BY_PROGRAM`]): no MCP host sends a model's call here,
-        // and a tool that posts here for a model (Dify's) declares neither.
+        // and a tool that posts here for a model declares neither.
         if !advice_calls::from_hook(&app)
             && let Some(o) = args.as_object_mut()
         {
