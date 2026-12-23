@@ -48,7 +48,6 @@
 //! nothing).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -210,7 +209,7 @@ pub async fn pass(
         let Some(skill) = rs::find(&session, store, &who, &listed.key).await? else {
             continue;
         };
-        match revise(store, scope, &who, cx, &skill, &all, excerpts, dry_run).await {
+        match revise(store, scope, &who, cx, &skill, excerpts, dry_run).await {
             Ok(p) if p["verdict"] == "revise" => r.revised += 1,
             Ok(_) => r.kept += 1,
             Err(e) => {
@@ -225,17 +224,16 @@ pub async fn pass(
     Ok(r)
 }
 
-/// Revise `skill` from the sessions in `all` that used it (newest first) and the votes on it, as `who` reads them:
+/// Revise `skill` from the sessions that used it (newest first), as the log has them now
+/// ([`crate::sessions::list_now`]), and the votes on it, as `who` reads them:
 /// reconcile, update its ledger, render it, and keep the result as its proposal (applied at once to an imported
 /// skill). Answers the proposal as kept. With `dry_run`, prints it and keeps nothing.
-#[allow(clippy::too_many_arguments)]
 pub async fn revise(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     cx: &crate::extract::Extractor,
     skill: &Skill,
-    all: &[Arc<Logged>],
     excerpts: bool,
     dry_run: bool,
 ) -> Result<Value> {
@@ -246,7 +244,9 @@ pub async fn revise(
             rs::MAX_SKILL
         );
     }
-    let (graded, used) = rs::grade(store, scope, who, skill, all).await?;
+    // What they asked, and how each went, goes to a model with what they said.
+    let all = crate::sessions::list_now(store, scope, |_| true).await?;
+    let (graded, used) = rs::grade(store, scope, who, skill, &all).await?;
     let used: Vec<&Logged> = used.into_iter().take(MAX_SESSIONS).collect();
     // What the sessions said and did is read only where the scope learns from its sessions (`excerpts`); elsewhere
     // a revision reads their outcomes, rewards and votes alone.
@@ -264,16 +264,20 @@ pub async fn revise(
         }
         false => BTreeMap::new(),
     };
-    // Each session by a label the model cites (`S1`...), and the episode it stands for.
-    let mut labels: BTreeMap<String, String> = BTreeMap::new();
+    // Each session by a label the model cites (`S1`...), and the episodes it is read from: its task and how it was
+    // judged come from all it said, not its last record alone.
+    let vis = store.visibility(scope, crate::MAIN).await?;
+    let mut labels: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let sessions: Vec<Value> = used
         .iter()
         .enumerate()
         .map(|(i, l)| {
             let label = format!("S{}", i + 1);
             let transcript = l.episodes.last().and_then(|e| transcripts.get(e));
-            if let Some(e) = l.episodes.last() {
-                labels.insert(label.clone(), e.clone());
+            let mut read = crate::sessions::read_from(&vis, l);
+            read.retain(|e| !vis.is_gone(e));
+            if !read.is_empty() {
+                labels.insert(label.clone(), read);
             }
             let outcome = match crate::sessions::checked_outcome(l) {
                 Some(true) => "succeeded",
@@ -480,7 +484,7 @@ pub async fn revise(
     });
     // What it rests on: the skill's version, the sessions read, and every session its ledger cites.
     let rests_on: Vec<String> = std::iter::once(skill.episode_id.clone())
-        .chain(labels.values().cloned())
+        .chain(labels.values().flatten().cloned())
         .chain(ledger.rests_on())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -542,6 +546,16 @@ pub async fn revise(
     if !held.is_null() {
         proposal["held"] = held;
     }
+    // Some of what it was written from forgotten while the model wrote it: it may say it, so it isn't kept.
+    let on: Vec<String> = rs::resting_on(&proposal).into_iter().collect();
+    if !store.forgotten_now(scope, &on).await?.is_empty() {
+        return Err(rs::Refused(format!(
+            "a session {}'s revision was written from was forgotten meanwhile: it isn't kept, and the next one is \
+             written from what is left",
+            skill.name
+        ))
+        .into());
+    }
     if dry_run {
         let mut shown = proposal.clone();
         shown["reconciliation"] = json!(note);
@@ -599,7 +613,7 @@ pub fn salvage(before: &Value, gone: &BTreeSet<String>) -> Value {
 pub fn apply(
     ledger: &mut Ledger,
     ops: &[Value],
-    labels: &BTreeMap<String, String>,
+    labels: &BTreeMap<String, Vec<String>>,
     known: &BTreeSet<String>,
     base: &str,
 ) -> Vec<Value> {
@@ -616,7 +630,9 @@ pub fn apply(
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter_map(|s| labels.get(s.trim()).cloned())
+            .filter_map(|s| labels.get(s.trim()))
+            .flatten()
+            .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();

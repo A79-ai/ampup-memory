@@ -12821,7 +12821,7 @@ async fn skill_review_op(
             },
         }
     };
-    // The scope's sessions, for a skill's own page and its review: a list is kept (`rs::list`), and reads them
+    // The scope's sessions, for a skill's own page: a list is kept (`rs::list`), and reads them
     // only when it is worked out.
     let sessions = || async {
         let t = std::time::Instant::now();
@@ -13088,8 +13088,7 @@ async fn skill_review_op(
             let Some(cx) = crate::extract::Extractor::advice_from_env()? else {
                 return Err(bad("no learning model is set here (AMPUP_MEMORY_LLM)"));
             };
-            let all = sessions().await?;
-            let mut p = rs::review(store, scope, who, &cx, &s, &all, learns)
+            let mut p = rs::review(store, scope, who, &cx, &s, learns)
                 .await
                 .map_err(refused)?;
             // The scope's kept answers (its Skills lists among them) are worked out again on their next read, so
@@ -25524,6 +25523,10 @@ async fn forget(
             .collect();
         if let Err(e) = crate::sessions::keep_without(store, scope, me, &sessions, &gone).await {
             eprintln!("sessions {scope}: one whose record was forgotten is listed no more: {e:#}");
+        }
+        // Listed still, so the training log's sweep would keep the calls that read it ([`crate::sessions::unlog`]).
+        for l in &sessions {
+            crate::sessions::unlog(scope, &l.answer_id).await;
         }
         let more = forgot[..parts.len()].iter().filter(|f| **f).count();
         // The calls the training log kept that read it go with it, not at the next sweep.

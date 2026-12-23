@@ -651,3 +651,104 @@ async fn a_promoted_team_note_holds_only_what_enough_peoples_notes_say() {
     );
     unsafe { std::env::remove_var("AMPUP_MEMORY_ADVICE_TEAM") };
 }
+
+/// [`answer`], its note saying again what of the runs it was shown is planted there.
+fn quoting(prompt: &str) -> String {
+    let note = answer(prompt);
+    match prompt.starts_with("You write advice") && prompt.contains("xforgotten") {
+        true => note.replace("check first", "check xforgotten first"),
+        false => note,
+    }
+}
+
+/// A note written from a run its person forgets while the learn is under way isn't kept: the next learn writes it from
+/// what is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_written_from_what_was_forgotten_meanwhile_is_not_kept() {
+    if !crate::own_process(
+        "personal_advice::a_note_written_from_what_was_forgotten_meanwhile_is_not_kept",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = stub(quoting).await;
+    let (gated, mut calls) = crate::offboarding::gate(&url).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &gated);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+        std::env::set_var("AMPUP_MEMORY_ADVICE_EVIDENCE", "0");
+    }
+    let store = crate::local_store(&dir.path().join("store")).await;
+    let ex = extract::Extractor::from_env().unwrap().unwrap();
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    for (i, who) in ["alice", "bob", "carol"].into_iter().enumerate() {
+        let runs: Vec<_> = (0..4)
+            .map(|n| {
+                let tag = if (i, n) == (0, 1) {
+                    "xforgotten"
+                } else {
+                    "the table"
+                };
+                serde_json::json!({"task": format!("Rank accounts by churn for week {i}{n}"),
+                    "trace": format!("queried {tag}"), "outcome": "done",
+                    "reward": if n == 0 { 1 } else { -1 }, "reason": "checked"})
+            })
+            .collect();
+        let who = Principal::new(who, &[]);
+        memstore::runs::load(&store, &scope, Some(&who), &[], &runs)
+            .await
+            .unwrap();
+    }
+    let texts = async |of: &str| -> Vec<(String, String)> {
+        let all = store.current_episodes(&scope).await.unwrap();
+        let ids = all.values().filter(|e| match e.document.as_deref() {
+            Some(d) => d == of,
+            None => of.is_empty(),
+        });
+        let ids = ids.map(|e| e.episode_id.clone()).collect();
+        let bodies = store.episode_bodies(&scope, ids).await.unwrap();
+        let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+        bodies.into_iter().map(|(id, b)| (id, text(b))).collect()
+    };
+    let traces = texts("").await;
+    let run = traces.iter().find(|(_, t)| t.contains("xforgotten"));
+    let run = &run.expect("the run's trace").0;
+    let everyone = ["*".to_string()];
+    let learn = async || {
+        memstore::advice::learn(&store, &scope, &ex, &everyone, 3)
+            .await
+            .unwrap()
+    };
+    // The first model call comes once the runs are read.
+    let lands = async {
+        let go = calls.recv().await.expect("a model is asked");
+        store
+            .forget_with(&scope, "alice", run, &|_| true, &[])
+            .await
+            .unwrap()
+            .expect("forgotten");
+        go.send(()).unwrap();
+        while let Some(go) = calls.recv().await {
+            go.send(()).unwrap();
+        }
+    };
+    let done = tokio::select! { d = learn() => d, _ = lands => unreachable!() };
+    assert_eq!((done.notes, done.dropped), (0, 1), "written, and not kept");
+    assert!(texts("advice/work/do-it").await.is_empty());
+    let go_on = async {
+        while let Some(go) = calls.recv().await {
+            go.send(()).unwrap();
+        }
+    };
+    tokio::select! { _ = learn() => {}, _ = go_on => {} }
+    let note = texts("advice/work/do-it").await;
+    assert!(
+        note.len() == 1 && note[0].1.contains("check first") && !note[0].1.contains("xforgotten"),
+        "{note:?}"
+    );
+}

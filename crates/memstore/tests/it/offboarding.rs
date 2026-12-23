@@ -5902,6 +5902,370 @@ async fn a_delete_by_source_takes_what_another_server_holds() {
     assert_eq!(read(&whole).await, ["User: xwholenew"], "a new version");
 }
 
+/// A stand-in for the model at `url`, whose calls each wait until the sender given for it says to go on.
+pub(crate) async fn gate(
+    url: &str,
+) -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = listener.local_addr().unwrap().to_string();
+    let to = url.split("://").nth(1).unwrap();
+    let to = to.split('/').next().unwrap().to_string();
+    let here = url.replace(&to, &here);
+    let (asked, calls) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let (to, asked) = (to.clone(), asked.clone());
+            tokio::spawn(async move {
+                let (go, told) = tokio::sync::oneshot::channel();
+                let _ = asked.send(go);
+                let _ = told.await;
+                let mut model = tokio::net::TcpStream::connect(&to).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut conn, &mut model).await;
+            });
+        }
+    });
+    (here, calls)
+}
+
+/// The grader's answer: a request that says "always" sets its own words as a rule.
+fn rule_said(prompt: &str) -> String {
+    let said = prompt
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("\"request\": \""));
+    match said
+        .map(|l| l.trim_end_matches([',', '"']))
+        .find(|l| l.contains("always"))
+    {
+        Some(rule) => json!({"1": {"why": "w", "grade": "corrected", "rule": rule}}).to_string(),
+        None => "{}".into(),
+    }
+}
+
+/// A standing rule a person's session set becomes a note of theirs only from what they haven't forgotten: not where a
+/// server whose tables are from before the forget grades the session, nor where the forget lands while the grader reads
+/// it. A session graded beside them gives its note.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_from_what_was_forgotten_is_never_kept() {
+    if !crate::own_process("offboarding::a_rule_from_what_was_forgotten_is_never_kept") {
+        return;
+    }
+    let url = crate::isolation::chat_stand_in(rule_said).await;
+    let (url, mut calls) = gate(&url).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        for (k, v) in [
+            // Only the grader asks the stand-in, and only as this test sweeps.
+            ("AMPUP_MEMORY_ADVICE", "off"),
+            ("AMPUP_MEMORY_ADVICE_ROUTE", "off"),
+            ("AMPUP_MEMORY_COMPILE", "off"),
+            ("AMPUP_MEMORY_DREAM", "off"),
+            ("AMPUP_MEMORY_DECIDE", "off"),
+            ("AMPUP_MEMORY_MODEL_CACHE", "off"),
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", &url),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+            ("AMPUP_MEMORY_SESSION_SWEEP_SECS", "3600"),
+            ("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0"),
+            // What is held is written when this says so.
+            ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let catalog = platform::local_dir(dir.path()).await.unwrap();
+    let base = dir.path().join("index").display().to_string();
+    // The tables as they are, none held from before.
+    let now = || Store::new(catalog.clone()).with_index_base(base.clone());
+    now().ensure_scope(&Scope::Org).await.unwrap();
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let options = Options {
+        listener: Some(listener),
+        catalog: Some(catalog.clone()),
+        index_base: Some(base.clone()),
+        token_auth: Some(auth),
+        ..Default::default()
+    };
+    tokio::spawn(serve_with(port, Scope::Org, vec![], options));
+    let s = format!("http://127.0.0.1:{port}");
+    let create = json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"});
+    admin(&s, create).await;
+    let scope = Scope::org("acme").unwrap();
+    now().ensure_scope(&scope).await.unwrap();
+    let alice = id_token(&issuer, "alice@acme.com");
+    let ask = async |path: &str, body: Value| -> Value {
+        let (status, said) = post(&format!("{s}{path}?org=acme"), &alice, &body).await;
+        assert_eq!(status, 200, "{path} {body}: {said}");
+        serde_json::from_str(&said).unwrap()
+    };
+    let ended = async |tag: &str| -> String {
+        let v = ask("/sessions", json!({"task": "draft the renewal"})).await;
+        let id = v["session_id"].as_str().unwrap().to_string();
+        let said = format!("User: always check {tag} first\n\nClaude: done\n\nUser: no, again");
+        let part = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": 0,
+                          "conversation_to": 3, "conversation_so_far": said});
+        ask("/advice", part).await;
+        memstore::sessions::flush().await.unwrap();
+        ask(
+            "/sessions/end",
+            json!({"session_id": id, "outcome": "sent it"}),
+        )
+        .await;
+        memstore::sessions::flush().await.unwrap();
+        id
+    };
+    let forget = async |id: &str| {
+        let all = now().current_episodes(&scope).await.unwrap();
+        let doc = format!("sessions/{id}/conversation/");
+        let of = |e: &&Episode| e.document.as_deref().is_some_and(|d| d.starts_with(&doc));
+        let part = all.values().find(of).expect("a part").episode_id.clone();
+        ask("/forget", json!({"episode_id": part})).await;
+    };
+    // The notes kept of rules, once one says `tag`: they are kept one after another, in the background.
+    let notes = async |tag: &str| -> String {
+        let up = std::time::Instant::now();
+        loop {
+            let store = now();
+            let all = store.current_episodes(&scope).await.unwrap();
+            let ids = all.values().filter(|e| e.source.contains(":keep:"));
+            let ids = ids.map(|e| e.episode_id.clone()).collect();
+            let bodies = store.episode_bodies(&scope, ids).await.unwrap();
+            let said = bodies.values().map(|b| String::from_utf8_lossy(b));
+            let said = said.collect::<Vec<_>>().join("\n");
+            if said.contains(tag) {
+                return said;
+            }
+            assert!(up.elapsed() < Duration::from_secs(30), "no {tag}: {said}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let hour = Duration::from_secs(3600);
+    let sweep = async |store: &Store| {
+        let signed = |a: &str| format!("mcp:remember_memory:{a}:");
+        let swept = memstore::sessions::sweep(store, &scope, None, true, hour, signed);
+        Store::refreshing_after(hour, swept).await.unwrap();
+        memstore::sessions::flush().await.unwrap();
+    };
+
+    let (_kept, gone) = (ended("xrulekept").await, ended("xrulegone").await);
+    let stale = now();
+    let listed = async || {
+        let log = memstore::qa_log::list(&stale, &scope, None);
+        let log = Store::refreshing_after(hour, log).await.unwrap();
+        let l = log.into_iter().find(|l| l.answer_id == gone);
+        !l.expect("listed").episodes.is_empty()
+    };
+    assert!(listed().await);
+    stale.visibility(&scope, memstore::MAIN).await.unwrap();
+    forget(&gone).await;
+    assert!(listed().await, "the copy is from before the forget");
+    let go_on = async {
+        let mut n = 0;
+        while let Some(go) = calls.recv().await {
+            n += 1;
+            assert!(n < 2, "the forgotten session was read");
+            go.send(()).unwrap();
+        }
+    };
+    tokio::select! { _ = sweep(&stale) => {}, _ = go_on => {} }
+    assert!(!notes("xrulekept").await.contains("xrulegone"));
+
+    let late = ended("xrulelate").await;
+    let lands = async {
+        let go = calls.recv().await.expect("the grader is asked");
+        forget(&late).await;
+        go.send(()).unwrap();
+    };
+    tokio::join!(sweep(&stale), lands);
+    // One graded after it, whose note is kept after any of its own would be.
+    ended("xrulelast").await;
+    let go_on = async {
+        while let Some(go) = calls.recv().await {
+            go.send(()).unwrap();
+        }
+    };
+    let last = now();
+    tokio::select! { _ = sweep(&last) => {}, _ = go_on => {} }
+    let said = notes("xrulelast").await;
+    assert!(
+        !said.contains("xrulelate") && !said.contains("xrulegone"),
+        "{said}"
+    );
+}
+
+/// The reviser's answer: a rule for each session it is shown whose conversation has a word starting `xback`, saying
+/// the rest of that word after `xlearned`.
+fn learned(prompt: &str) -> String {
+    if !prompt.starts_with("You maintain the rule ledger") {
+        return "noted".into();
+    }
+    let rule = |of: &str| {
+        let (_, label) = of.split_once("\"session\": \"")?;
+        let (label, _) = label.split_once('"')?;
+        let (_, said) = of.split_once("xback")?;
+        let name: String = said.chars().take_while(|c| c.is_alphanumeric()).collect();
+        let text = format!("Always check xlearned{name} first");
+        Some(
+            json!({"op": "add", "text": text, "section": "always", "status": "hypothesis",
+                    "sessions": [label], "because": "one session"}),
+        )
+    };
+    // Each session is an object of its own in the evidence.
+    let ops: Vec<Value> = prompt.split("\n    {\n").filter_map(rule).collect();
+    json!({"summary": "rules", "ops": ops}).to_string()
+}
+
+/// A skill's revision keeps nothing of a session some of whose conversation was forgotten while a model wrote it. One
+/// kept already is read by no one once a session it rests on is forgotten, and the next says only what the others show.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skills_revision_never_says_what_was_forgotten() {
+    use crate::isolation::{ACME_KEY, platform_call, platform_servers};
+    use memstore::skill_review as rs;
+    use reqwest::Method;
+    if !crate::own_process("offboarding::a_skills_revision_never_says_what_was_forgotten") {
+        return;
+    }
+    let url = crate::isolation::chat_stand_in(learned).await;
+    let (url, mut calls) = gate(&url).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+    }
+    let reviser = memstore::extract::Extractor::from_env().unwrap().unwrap();
+    // SAFETY: as above. The server runs with no model.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_LLM", "off");
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+        // What is held is written when this says so.
+        std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (servers, store) = platform_servers(dir.path(), 1).await;
+    let s = servers[0].as_str();
+    let user = [
+        ("x-memstore-tenant", "t_revised"),
+        ("x-memstore-user", "u1"),
+    ];
+    let ask = async |path: &str, body: Value| -> Value {
+        let (status, said) =
+            platform_call(s, Method::POST, path, ACME_KEY, &user, Some(&body)).await;
+        assert_eq!(status, 200, "{path}: {said}");
+        serde_json::from_str(&said).unwrap()
+    };
+    // A session that loaded the skill, then says `xback<name>`.
+    let begun = async |name: &str, task: &str| -> String {
+        let v = ask("/sessions", json!({"task": task})).await;
+        let id = v["session_id"].as_str().unwrap().to_string();
+        let skill = "User: go on\n\nClaude: on it\n  tool Skill {\"skill\":\"xrenew\"}";
+        for (from, said) in [
+            (0, skill),
+            (2, &format!("User: xback{name}")),
+            (4, "User: fine"),
+        ] {
+            let part = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": from,
+                              "conversation_to": from + 2, "conversation_so_far": said});
+            ask("/advice", part).await;
+            memstore::sessions::flush().await.unwrap();
+        }
+        id
+    };
+    let ended = async |name: &str| -> String {
+        let id = begun(name, "draft the renewal").await;
+        ask(
+            "/sessions/end",
+            json!({"session_id": id, "outcome": "sent"}),
+        )
+        .await;
+        memstore::sessions::flush().await.unwrap();
+        id
+    };
+    let (_stays, during) = (ended("one").await, ended("two").await);
+    let (_, body) = platform_call(s, Method::GET, "/tenants/t_revised", ACME_KEY, &[], None).await;
+    let org = serde_json::from_str::<Value>(&body).unwrap()["org"].clone();
+    let scope = Scope::org(org.as_str().unwrap()).unwrap();
+    // The tables as they are now, none held from before.
+    let now = || Store::new(store.catalog());
+    let key = "repo-skills/acme/api/skills/xrenew/SKILL.md";
+    let text = "---\nname: xrenew\ndescription: renewals\n---\nDraft it.\n";
+    let doc = crate::advice_versions::doc(key, text);
+    let skill = rs::Skill::of_document(key, doc.episode_id.clone(), 1, text.as_bytes()).unwrap();
+    now().commit(&scope, "test", &[doc], &[]).await.unwrap();
+    let forget = async |id: &str, part: &str| {
+        let all = now().current_episodes(&scope).await.unwrap();
+        let of = format!("sessions/{id}/conversation/{part}");
+        let part = all.values().find(|e| e.document.as_deref() == Some(&of));
+        let part = part.expect("a part").episode_id.clone();
+        ask("/forget", json!({"episode_id": part})).await;
+    };
+    let revise = async || {
+        let (store, who) = (now(), memstore::skill_dream::engine());
+        memstore::skill_dream::revise(&store, &scope, &who, &reviser, &skill, true, false).await
+    };
+    let second = "0000000002-0000000004";
+    // The revision as its readers are given it.
+    let read = async || -> Option<String> {
+        let store = now();
+        let session = store.pin(&scope, memstore::MAIN).await.unwrap();
+        let p = rs::proposal(&session, &store, &skill).await.unwrap()?;
+        Some(p["skill_md"].to_string())
+    };
+
+    let lands = async {
+        let go = calls.recv().await.expect("the reviser is asked");
+        forget(&during, second).await;
+        go.send(()).unwrap();
+        while let Some(go) = calls.recv().await {
+            go.send(()).unwrap();
+        }
+    };
+    let done = tokio::select! { d = revise() => d, _ = lands => unreachable!() };
+    assert!(done.is_err(), "{done:?}");
+    let written = |tag: &str| files_with(dir.path(), tag);
+    assert_eq!(written("xlearned"), Vec::<PathBuf>::new());
+    assert_eq!(read().await, None);
+
+    let later = ended("three").await;
+    tokio::spawn(async move {
+        while let Some(go) = calls.recv().await {
+            go.send(()).unwrap();
+        }
+    });
+    revise().await.unwrap();
+    let said = read().await.expect("a revision");
+    assert!(
+        said.contains("xlearnedone") && said.contains("xlearnedthree"),
+        "the control: {said}"
+    );
+    assert!(!written("xlearnedthree").is_empty(), "the control");
+    assert_eq!(written("xlearnedtwo"), Vec::<PathBuf>::new());
+    forget(&later, second).await;
+    assert_eq!(read().await, None, "it rests on a session forgotten since");
+    revise().await.unwrap();
+    let said = read().await.expect("a revision of what is left");
+    assert!(
+        said.contains("xlearnedone") && !said.contains("xlearnedthree"),
+        "{said}"
+    );
+}
+
 /// Forgetting a part of a session's conversation takes its author's own records of that session with it, every one
 /// written as it ended, and the facts drawn from them. A record of another session, or someone else's, stays. The
 /// session stays listed by a row that says nothing of what its record said, and one that went on after an idle end
@@ -5926,16 +6290,42 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let judge = memstore::extract::Extractor::from_env().unwrap().unwrap();
+    // The same model, each of whose calls waits for this test to let it go on ([`gate`]).
+    let (gated, mut calls) = gate(&url).await;
+    // SAFETY: as above.
+    unsafe { std::env::set_var("AMPUP_MEMORY_LLM_URL", &gated) };
+    let slow = memstore::extract::Extractor::from_env().unwrap().unwrap();
+    // The models the topic labels, the served-facts check and the skill dream ask, each prompt recorded.
+    let asked = Arc::new(std::sync::Mutex::new(vec![]));
+    let port = crate::advice_reads::router(asked.clone()).await;
+    // SAFETY: as above.
+    unsafe {
+        std::env::set_var(
+            "AMPUP_MEMORY_LLM_URL",
+            format!("http://127.0.0.1:{port}/v1"),
+        );
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "openrouter");
+        std::env::set_var(
+            "AMPUP_MEMORY_DECIDE_URL",
+            format!("http://127.0.0.1:{port}/v1/decisions"),
+        );
+        std::env::set_var("AMPUP_MEMORY_DECIDE_KEY", "stand-in");
+    }
+    let reviser = memstore::extract::Extractor::from_env().unwrap().unwrap();
+    let decider = memstore::decide::Decider::from_env().unwrap().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let log = tempfile::tempdir().unwrap();
     // SAFETY: as above.
     unsafe {
         std::env::set_var("AMPUP_MEMORY_LLM", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
         std::env::set_var("AMPUP_MEMORY_GRADE", "off");
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", log.path());
         std::env::set_var("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0");
         // What is held is written when this says so.
         std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600");
     }
-    let dir = tempfile::tempdir().unwrap();
     let (servers, store) = platform_servers(dir.path(), 1).await;
     let s = servers[0].as_str();
     let user = [("x-memstore-tenant", "t_ended"), ("x-memstore-user", "u1")];
@@ -5975,17 +6365,35 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         .unwrap_or_else(|| panic!("{body}"))
         .to_string();
     let scope = Scope::org(&org).unwrap();
+    // The kinds of task a session may be labelled with.
+    let map = json!({"categories": {"deals": {"description": "deals", "situations": {
+            "renewal": {"when": "a renewal is drafted", "skills": []}}}},
+        "assign": {}, "notes": {}, "acl": ["*"], "linked": "", "written": {}});
+    let map = crate::advice_versions::doc("advice/map", &map.to_string());
+    store.commit(&scope, "test", &[map], &[]).await.unwrap();
+    // The tables as another server reads them now, and its list of the sessions: every later read of them there takes
+    // that copy, however old, unless what reads asks for the tables as they are.
+    let hour = Duration::from_secs(3600);
+    let copy = async || {
+        let old = Store::new(store.catalog());
+        let list = memstore::qa_log::list(&old, &scope, None).await.unwrap();
+        old.visibility(&scope, memstore::MAIN).await.unwrap();
+        (old, list)
+    };
     memstore::sessions::sweep(&store, &scope, None, false, Duration::ZERO, |a| {
         format!("mcp:remember_memory:{a}:")
     })
     .await
     .unwrap();
     memstore::sessions::flush().await.unwrap();
+    // While it is ended: one that waits for a topic.
+    let (labels, idle_then) = copy().await;
     stop(&live, 4, "xendafterlive").await;
     let mut sessions = vec![];
     for n in ["one", "two"] {
         let id = start("draft the renewal").await;
-        stop(&id, 0, &format!("xendstays{n}")).await;
+        let skill = "Claude: on it\n  tool Skill {\"skill\":\"xrenew\"}";
+        stop(&id, 0, &format!("xendstays{n}\n\n{skill}")).await;
         stop(&id, 2, &format!("xendback{n}")).await;
         end(&id, &format!("sent it, as xendback{n} said")).await;
         sessions.push(id);
@@ -6029,6 +6437,24 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         .unwrap();
     let who = first.acl[0].strip_prefix("user:").expect("a person's own");
     let who = memstore::Principal::new(who, &[]);
+    // Another server's copy of the tables, read before the forget: every later read of it here takes that copy, however
+    // old, unless what reads asks for the tables as they are.
+    let stale = now();
+    let held = async |id: &str| -> Vec<String> {
+        let list = memstore::qa_log::list(&stale, &scope, None);
+        let list = Store::refreshing_after(Duration::from_secs(3600), list).await;
+        let l = list.unwrap().into_iter().find(|l| l.answer_id == id);
+        l.expect("listed").episodes.to_vec()
+    };
+    let sweep_held = async |judge: &memstore::extract::Extractor| {
+        let hour = Duration::from_secs(3600);
+        let signed = |a: &str| format!("mcp:remember_memory:{a}:");
+        let swept = memstore::sessions::sweep(&stale, &scope, Some(judge), true, hour, signed);
+        Store::refreshing_after(hour, swept).await.unwrap();
+        memstore::sessions::flush().await.unwrap();
+    };
+    assert_eq!(held(&sessions[0]).await, [first.episode_id.as_str()]);
+    stale.visibility(&scope, memstore::MAIN).await.unwrap();
     let known = async || -> Vec<String> {
         let facts = now().read(&scope, &who, None).await.unwrap();
         let mut values: Vec<String> = facts.iter().map(|f| f.value.to_string()).collect();
@@ -6036,6 +6462,7 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         values
     };
     assert_eq!(known().await, ["xendfact", "xotherfact"]);
+    let ((checks, before), (dreams, _)) = (copy().await, copy().await);
     ask("/forget", json!({"episode_id": back})).await;
     let vis = now()
         .fresh_visibility(&scope, memstore::MAIN)
@@ -6107,19 +6534,54 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     }
     assert!(l.episodes[0] != idle && !page(&live).await.contains("xendback"));
 
-    // The sweep judges the sessions that ended, and writes the record of the one that has none from what is left.
+    // What else shows a model a session, on a server whose tables are from before the forget: the topic labels its ask,
+    // the served-facts check its transcript, and the skill dream both.
+    let took = |tags: [&str; 2], what: &str| {
+        let said = std::mem::take(&mut *asked.lock().unwrap()).join("\n");
+        assert!(said.contains(tags[0]), "{what}, the control: {said}");
+        assert!(!said.contains(tags[1]), "{what}: {said}");
+    };
+    let label = memstore::session_topics::label(&labels, &scope, &decider, &idle_then, 100, false);
+    Store::refreshing_after(hour, label).await.unwrap();
+    took(["xendstayslive", "xendbacklive"], "a topic");
+    for id in &sessions {
+        let l = before.iter().find(|l| l.answer_id == *id).unwrap();
+        let mut l = memstore::qa_log::Logged::clone(l);
+        l.session.as_mut().unwrap().ended_at = Some(i64::MAX);
+        memstore::served_checks::note(&scope, &l.asker, &[facts[1].fact_id.clone()]);
+        let check = memstore::served_checks::check(&checks, &scope, &decider, &l, i64::MIN);
+        Store::refreshing_after(hour, check).await.unwrap();
+    }
+    took(["xendbacktwo", "xendbackone"], "a check of served facts");
+    let skill = b"---\nname: xrenew\ndescription: renewals\n---\nDraft it.\n";
+    let skill = memstore::skill_review::Skill::of_document(
+        "repo-skills/acme/api/skills/xrenew/SKILL.md",
+        "xrenew".into(),
+        1,
+        skill,
+    );
+    let (skill, reads) = (skill.unwrap(), memstore::skill_dream::engine());
+    let dream =
+        memstore::skill_dream::revise(&dreams, &scope, &reads, &reviser, &skill, true, true);
+    // The stand-in's answer revises nothing.
+    let _ = Store::refreshing_after(hour, dream).await;
+    took(["xendbacktwo", "xendbackone"], "a skill's revision");
+
+    // The sweep judges the sessions that ended, and writes the record of the one that has none from what is left: a
+    // server whose tables are from before the forget too, which lists the session with the record that went.
     assert!(row(&sessions[0]).await.episodes.is_empty());
-    memstore::sessions::sweep(
-        &now(),
-        &scope,
-        Some(&judge),
-        true,
-        Duration::from_secs(3600),
-        |a| format!("mcp:remember_memory:{a}:"),
-    )
-    .await
-    .unwrap();
-    memstore::sessions::flush().await.unwrap();
+    assert_eq!(held(&sessions[0]).await, [first.episode_id.as_str()]);
+    let change = json!({"op": "set_settings", "org": org, "settings": {"train_log": true}});
+    let (status, said) = post(&format!("{s}/admin"), ADMIN_KEY, &change).await;
+    assert_eq!(status, 200, "{said}");
+    let logs = || memstore::people::directory::Directory::fresh(&store);
+    memstore::extract::train_log::follow(logs().await.unwrap());
+    sweep_held(&judge).await;
+    let read = seen.lock().unwrap().join("\n");
+    assert!(
+        !read.contains("xendbackone") && !read.contains("xendbacklive"),
+        "{read}"
+    );
     let l = row(&sessions[0]).await;
     assert!(l.session.as_ref().unwrap().verdicts.is_some(), "{l:?}");
     let bodies = now().episode_bodies(&scope, l.episodes.to_vec()).await;
@@ -6139,15 +6601,52 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         assert!(up.elapsed() < Duration::from_secs(30), "{said}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let read = seen.lock().unwrap().join("\n");
+    let logged = |tag: &str| !files_with(log.path(), tag).is_empty();
     assert!(
-        read.contains("xendstaysone") && read.contains("xendbacktwo"),
+        read.contains("xendstaysone") && logged("xendstaysone") && logged("xendbacktwo"),
         "the control: {read}"
     );
+
+    // One forgotten while the judge reads it: nothing is kept of what the judge said, nor of what it was asked.
+    let id = start("draft the renewal").await;
+    stop(&id, 0, "xendstaysthree").await;
+    stop(&id, 2, "xendbackthree").await;
+    end(&id, "sent it").await;
+    let all = now().current_episodes(&scope).await.unwrap();
+    let third = |from_to: &str| {
+        let doc = format!("sessions/{id}/conversation/{from_to}");
+        let mut found = all.values();
+        let found = found.find(|e| e.document.as_deref() == Some(doc.as_str()));
+        found.expect("a part").episode_id.clone()
+    };
+    let forgets = async {
+        let go = calls.recv().await.expect("the judge is asked");
+        ask(
+            "/forget",
+            json!({"episode_id": third("0000000002-0000000004")}),
+        )
+        .await;
+        go.send(()).unwrap();
+    };
+    tokio::join!(sweep_held(&slow), forgets);
+    let read = seen.lock().unwrap().join("\n");
+    assert!(read.contains("xendbackthree"), "the control: {read}");
+    let l = row(&id).await;
     assert!(
-        !read.contains("xendbackone") && !read.contains("xendbacklive"),
-        "{read}"
+        l.episodes.is_empty() && l.session.as_ref().unwrap().verdicts.is_none(),
+        "{l:?}"
     );
+    assert!(!logged("xendbackthree") && logged("xendbacktwo"));
+    // Judged later on what is left; what the log keeps of that goes as more of it is forgotten.
+    sweep_held(&judge).await;
+    assert!(row(&id).await.session.as_ref().unwrap().verdicts.is_some());
+    assert!(logged("xendstaysthree"), "the control");
+    ask(
+        "/forget",
+        json!({"episode_id": third("0000000000-0000000002")}),
+    )
+    .await;
+    assert!(!logged("xendstaysthree") && logged("xendbacktwo"));
     // No request said what a row replaces.
     for (id, some) in [(&sessions[0], true), (&live, true), (&sessions[1], false)] {
         let l = row(id).await;

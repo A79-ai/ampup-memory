@@ -1523,10 +1523,9 @@ pub async fn review(
     who: &Principal,
     cx: &crate::extract::Extractor,
     skill: &Skill,
-    all: &[Arc<Logged>],
     excerpts: bool,
 ) -> Result<Value> {
-    crate::skill_dream::revise(store, scope, who, cx, skill, all, excerpts, false).await
+    crate::skill_dream::revise(store, scope, who, cx, skill, excerpts, false).await
 }
 
 /// `skills` as agents are served them: an imported skill whose revision the dream applied ([`crate::skill_dream`]) is
@@ -1655,6 +1654,20 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Every episode `proposal` rests on: what it says it does, and what it keeps of earlier revisions (the rejected ones,
+/// the one its pull request holds), whose words were drawn from their sessions, so they go with them.
+pub(crate) fn resting_on(proposal: &Value) -> std::collections::BTreeSet<String> {
+    let earlier = proposal["rejected"].as_array().into_iter().flatten();
+    let earlier = earlier.chain(std::iter::once(&proposal["pr"]["holds"]));
+    std::iter::once(proposal)
+        .chain(earlier)
+        .filter_map(|v| v["rests_on"].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
 /// Writes `proposal` as the newest version of `skill`'s proposal: the engine's own record, kept for it alone.
 pub(crate) async fn keep(
     store: &Store,
@@ -1662,28 +1675,8 @@ pub(crate) async fn keep(
     skill: &Skill,
     proposal: &Value,
 ) -> Result<()> {
-    // What it rests on covers what it keeps of earlier revisions too (the rejected ones, the one its pull request
-    // holds): their words were drawn from their sessions, so they go with them.
     let mut proposal = proposal.clone();
-    let ids = |v: &Value| -> Vec<String> {
-        v.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect()
-    };
-    let mut on: std::collections::BTreeSet<String> =
-        ids(&proposal["rests_on"]).into_iter().collect();
-    for earlier in proposal["rejected"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(std::iter::once(&proposal["pr"]["holds"]))
-    {
-        on.extend(ids(&earlier["rests_on"]));
-    }
-    proposal["rests_on"] = json!(on.into_iter().collect::<Vec<_>>());
+    proposal["rests_on"] = json!(resting_on(&proposal));
     let proposal = &proposal;
     let keeper = format!("user:{KEEPER}");
     let mut ep = Episode::sourced(REVIEW_SOURCE, &serde_json::to_vec(proposal)?, &[&keeper])

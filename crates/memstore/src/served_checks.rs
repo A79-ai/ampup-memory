@@ -252,7 +252,7 @@ pub async fn check(
         return Ok(Checked::default());
     };
     // Its transcript, held for the next flush when it ended a moment ago (the sweep that ended it idle checks it).
-    let body = crate::sessions::bodies(store, scope, vec![e.clone()])
+    let body = crate::sessions::unforgotten(store, scope, vec![e.clone()])
         .await?
         .remove(e)
         .map(|b| String::from_utf8_lossy(&b).into_owned())

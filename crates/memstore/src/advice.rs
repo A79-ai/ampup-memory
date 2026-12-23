@@ -1524,6 +1524,8 @@ struct Run {
     versions: BTreeMap<String, String>,
     /// The repository its session ran in, as its record names it ([`repo_in`]), by [`repo_key`].
     repo: Option<String>,
+    /// The episodes it was read from ([`crate::sessions::read_from`]).
+    read: Arc<Vec<String>>,
 }
 
 /// The key a repository is matched by: its name, lowercased, without its owner (`acme/API` is `api`). A session's
@@ -1958,7 +1960,7 @@ async fn runs_and_overrides(
 ) -> Result<(Vec<Run>, usize)> {
     // With the session rows this server holds still (`crate::sessions::list`): a session graded a moment ago
     // teaches by its graded requests here, not as a whole until a flush.
-    let mut logged: Vec<_> = crate::sessions::list(store, scope)
+    let mut logged: Vec<_> = crate::sessions::list_now(store, scope, |_| true)
         .await?
         .into_iter()
         .filter(|l| sorts(l))
@@ -1973,9 +1975,18 @@ async fn runs_and_overrides(
         .filter_map(|l| l.episodes.last().cloned())
         .collect();
     // A session ended a moment ago has its transcript held for the next flush: read from there.
-    let bodies = crate::sessions::bodies(store, scope, traces).await?;
+    let bodies = crate::sessions::unforgotten(store, scope, traces).await?;
+    let vis = store.visibility(scope, crate::MAIN).await?;
+    let read: HashMap<String, Arc<Vec<String>>> = logged
+        .iter()
+        .map(|l| {
+            let from = crate::sessions::read_from(&vis, l);
+            (l.answer_id.clone(), Arc::new(from))
+        })
+        .collect();
+    drop(vis);
     let mut overrides = 0;
-    let runs = logged
+    let mut runs: Vec<Run> = logged
         .into_iter()
         .flat_map(|l| {
             // What became of the PRs a session opened, the surest reward it can have: it teaches as a whole unless its requests were graded.
@@ -2135,9 +2146,15 @@ async fn runs_and_overrides(
                             .and_then(|e| bodies.get(e))
                             .and_then(|b| repo_in(&String::from_utf8_lossy(b)))
                     }),
+                read: Arc::default(),
             }]
         })
         .collect();
+    for r in &mut runs {
+        // A graded request's run is named by its session and where it starts.
+        let of = r.id.split('#').next().unwrap_or_default();
+        r.read = read.get(of).cloned().unwrap_or_default();
+    }
     Ok((runs, overrides))
 }
 
@@ -2364,6 +2381,8 @@ fn task_runs(
                     .as_ref()
                     .and_then(|s| s.repo.as_deref().map(String::from))
                     .or_else(|| repo_in(body)),
+                // The caller's to say: it knows what the session was read from.
+                read: Arc::default(),
             })
         })
         .collect()
@@ -4409,7 +4428,7 @@ async fn reflect(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let bodies = match crate::sessions::bodies(store, scope, ids).await {
+    let bodies = match crate::sessions::unforgotten(store, scope, ids).await {
         Ok(b) => b,
         Err(e) => {
             eprintln!("advice reflect: {e:#}");
@@ -7701,6 +7720,21 @@ async fn learn_space_with(
     let mut written = futures::stream::iter(calls).buffer_unordered(cx.parallel(PARALLEL));
     while let Some((k, h, w, ids, n, tokens)) = written.next().await {
         let mut docs = vec![];
+        // Some of what it was written from forgotten since the runs were read: it may say it, so it isn't kept. The
+        // note stays as it was, and the next learn asks for it again from what is left.
+        if matches!(n, Ok(Some(_))) {
+            let from = ids.iter().filter_map(|id| by_id.get(id.as_str()));
+            let from: Vec<String> = from.flat_map(|r| r.read.iter().cloned()).collect();
+            if !store.forgotten_now(scope, &from).await?.is_empty() {
+                eprintln!(
+                    "advice {}{k}: something it was written from was forgotten meanwhile: not kept, asked for again \
+                     at the next learn",
+                    space.tag()
+                );
+                done.dropped += 1;
+                continue;
+            }
+        }
         if n.is_ok() {
             map.refused_notes.remove(&k);
         }

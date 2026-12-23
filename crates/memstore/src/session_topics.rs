@@ -212,6 +212,10 @@ pub async fn label(
     if kinds.is_empty() {
         return Ok(counts);
     }
+    // Their asks go to a model: from the log as it is now ([`crate::sessions::list_now`]).
+    let ids: BTreeSet<&str> = sessions.iter().map(|l| l.answer_id.as_str()).collect();
+    let listed = |l: &Logged| ids.contains(l.answer_id.as_str());
+    let sessions = crate::sessions::list_now(store, scope, listed).await?;
     let mut waiting: Vec<&Arc<Logged>> = sessions
         .iter()
         .filter(|l| waits(l, Some(&sorted)))
