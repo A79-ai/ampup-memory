@@ -26,7 +26,9 @@ const UPDATED: &str = "AMPUP_MEMORY_CLIENT_UPDATED";
 
 /// The repository whose releases hold the client (`AMPUP_MEMORY_CLIENT_REPO`, for a fork).
 fn repo() -> String {
-    std::env::var("AMPUP_MEMORY_CLIENT_REPO").unwrap_or_else(|_| "A79-ai/ampup-memory".into())
+    crate::settings::CLIENT_REPO
+        .given()
+        .unwrap_or_else(|| "A79-ai/ampup-memory".into())
 }
 
 /// The tag prefix of a client release.
@@ -93,8 +95,8 @@ fn newest_client(releases: &serde_json::Value) -> Option<(String, (u64, u64, u64
 fn enabled(current: &str) -> bool {
     current.starts_with('v')
         && !current.contains('-')
-        && std::env::var_os("AMPUP_MEMORY_VERSION").is_none()
-        && std::env::var("AMPUP_MEMORY_CLIENT_UPDATE").as_deref() != Ok("off")
+        && crate::settings::VERSION.given().is_none()
+        && crate::settings::CLIENT_UPDATE.get()
         && std::env::var_os(UPDATED).is_none()
         && !crate::local::personal()
 }
@@ -154,10 +156,10 @@ fn install(tag: &str, dir: &Path) -> bool {
     sh.args(["-c", &script]);
     // By both names: the plugin's copy of install.sh may be from before the rename, and read only the old.
     for (name, value) in [
-        ("AMPUP_MEMORY_VERSION", OsStr::new(tag)),
+        (crate::settings::VERSION.name(), OsStr::new(tag)),
         ("AMPUP_MEMORY_INSTALL", OsStr::new("client")),
         ("AMPUP_MEMORY_REPO", OsStr::new(&repo)),
-        ("AMPUP_MEMORY_CLIENT_REPO", OsStr::new(&repo)),
+        (crate::settings::CLIENT_REPO.name(), OsStr::new(&repo)),
         ("AMPUP_MEMORY_INSTALL_DIR", dir.as_os_str()),
     ] {
         sh.env(name, value);

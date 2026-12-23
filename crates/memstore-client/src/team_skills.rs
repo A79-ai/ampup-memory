@@ -19,18 +19,11 @@ use serde_json::{Value, json};
 
 use super::Client;
 
-/// `off` (or `0`, `false`, `no`): no team skill is written.
-pub(super) const OFF_VAR: &str = "AMPUP_MEMORY_TEAM_SKILLS";
 /// In each folder written: which memory it came from and the version written.
 pub(crate) const MARK: &str = ".ampup-memory.json";
 
 fn off() -> bool {
-    std::env::var(OFF_VAR).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "off" | "0" | "false" | "no"
-        )
-    })
+    !crate::settings::TEAM_SKILLS.get()
 }
 
 /// Where Claude Code loads a person's own skills from.

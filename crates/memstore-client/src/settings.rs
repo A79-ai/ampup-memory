@@ -101,6 +101,68 @@ const DEDUPE: Kind<&'static str> = Kind {
     },
 };
 
+/// One of `WORDS`, in any case.
+const fn word(
+    expected: &'static str,
+    parse: fn(&str) -> Option<&'static str>,
+) -> Kind<&'static str> {
+    Kind { expected, parse }
+}
+
+const SPLITS: Kind<&'static str> = word("train or test", |v| {
+    ["train", "test"]
+        .into_iter()
+        .find(|w| v.eq_ignore_ascii_case(w))
+});
+
+const RATE: Kind<&'static str> = word("on, quiet or off", |v| {
+    match v.eq_ignore_ascii_case("quiet") {
+        true => Some("quiet"),
+        false => (SWITCH.parse)(v).map(|on| if on { "on" } else { "off" }),
+    }
+});
+
+const ANSWERS: Kind<&'static str> = word("on, shadow or off", |v| {
+    match v.eq_ignore_ascii_case("shadow") {
+        true => Some("shadow"),
+        false => (SWITCH.parse)(v).map(|on| if on { "on" } else { "off" }),
+    }
+});
+
+/// On, off, or `sessions`: what a plugin's MCP entry sets for the bridge, which leaves the hooks on.
+const HOOKS_SWITCH: Kind<bool> = Kind {
+    expected: "on or off",
+    parse: |v| match v.eq_ignore_ascii_case("sessions") {
+        true => Some(true),
+        false => (SWITCH.parse)(v),
+    },
+};
+
+const RECALLS: Kind<&'static str> = word("first or every", |v| {
+    ["first", "every"]
+        .into_iter()
+        .find(|w| v.eq_ignore_ascii_case(w))
+});
+
+/// Minutes, none for off.
+const MINUTES_OR_OFF: Kind<Option<u64>> = Kind {
+    expected: "a whole number of minutes, or off",
+    parse: |v| match v.eq_ignore_ascii_case("off") {
+        true => Some(None),
+        false => v.parse().ok().map(|m: u64| (m > 0).then_some(m)),
+    },
+};
+
+/// `1`, the one value `managed-settings` writes.
+const ONE: Kind<bool> = Kind {
+    expected: "1 or 0",
+    parse: |v| match v {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    },
+};
+
 /// A share of something, from none to all of it.
 const SHARE: Kind<f64> = Kind {
     expected: "a number from 0 to 1",
@@ -115,6 +177,12 @@ const TEAM_NOTES: Kind<&'static str> = Kind {
         _ => None,
     },
 };
+
+const TRANSCRIBER: Kind<&'static str> = word("elevenlabs or off", |v| {
+    ["elevenlabs", "off"]
+        .into_iter()
+        .find(|w| v.eq_ignore_ascii_case(w))
+});
 
 const PRUNING: Kind<&'static str> = Kind {
     expected: "on, dry-run or off",
@@ -320,6 +388,33 @@ settings! {
     DREAM_SCHEDULER = "AMPUP_MEMORY_DREAM_SCHEDULER": &'static str, SCHEDULER, Some("internal"), plain, "What starts passes: internal, this server; kubernetes, a CronJob.";
     DREAM_JOB_TEMPLATE = "AMPUP_MEMORY_DREAM_JOB_TEMPLATE": String, TEXT, None, plain, "The pod template file dreams are launched from as Kubernetes Jobs.";
     PRUNE = "AMPUP_MEMORY_PRUNE": &'static str, PRUNING, Some("on"), plain, "Retire stored text its replacement holds whole: on, dry-run (plan and log) or off.";
+    // Recordings.
+    TRANSCRIBE = "AMPUP_MEMORY_TRANSCRIBE": &'static str, TRANSCRIBER, Some("off"), plain, "The service that transcribes recordings added in Studio: elevenlabs, with ELEVENLABS_API_KEY, or off.";
+    TRANSCRIBE_TIMEOUT_SECS = "AMPUP_MEMORY_TRANSCRIBE_TIMEOUT_SECS": u64, whole(), Some(120), plain, "How long transcribing a recording added in one request may take; at least 5.";
+    // The deployment agent. Its command line reads these (`env =` in AgentArgs), and says what is wrong with one.
+    AGENT_STATE = "AMPUP_MEMORY_AGENT_STATE": String, TEXT, None, plain, "Where the agent keeps its state.";
+    AGENT_CREDENTIAL_SECRET = "AMPUP_MEMORY_AGENT_CREDENTIAL_SECRET": String, TEXT, None, plain, "The Kubernetes Secret the credential is mounted from.";
+    AGENT_TOFU = "AMPUP_MEMORY_AGENT_TOFU": String, TEXT, None, plain, "Trust the control plane's key on first use where none is pinned.";
+    AGENT_IMAGE_REPOSITORY = "AMPUP_MEMORY_AGENT_IMAGE_REPOSITORY": String, TEXT, None, plain, "The only repository the engine may run from.";
+    AGENT_EMBED_PROVIDERS = "AMPUP_MEMORY_AGENT_EMBED_PROVIDERS": String, TEXT, None, plain, "The embeddings backends the control plane may choose.";
+    AGENT_DRIFT_MODE = "AMPUP_MEMORY_AGENT_DRIFT_MODE": String, TEXT, None, plain, "Report workload drift, or repair it.";
+    AGENT_NAMESPACE = "AMPUP_MEMORY_AGENT_NAMESPACE": String, TEXT, None, plain, "The engine's namespace; unset, the agent's own.";
+    AGENT_DEPLOYMENT = "AMPUP_MEMORY_AGENT_DEPLOYMENT": String, TEXT, None, plain, "The engine's Deployment.";
+    AGENT_CONTAINER = "AMPUP_MEMORY_AGENT_CONTAINER": String, TEXT, None, plain, "The engine's container.";
+    AGENT_ALSO_DEPLOYMENTS = "AMPUP_MEMORY_AGENT_ALSO_DEPLOYMENTS": String, TEXT, None, plain, "More Deployments given the engine's version and flags.";
+    AGENT_KUBE_API = "AMPUP_MEMORY_AGENT_KUBE_API": String, TEXT, None, plain, "A Kubernetes API other than the in-cluster one, for tests.";
+    AGENT_HEALTH_URL = "AMPUP_MEMORY_AGENT_HEALTH_URL": String, TEXT, None, plain, "The engine's health address.";
+    AGENT_HEALTH_TOKEN_FILE = "AMPUP_MEMORY_AGENT_HEALTH_TOKEN_FILE": String, TEXT, None, plain, "A file with an admin key for the health address.";
+    AGENT_ENGINE_URL = "AMPUP_MEMORY_AGENT_ENGINE_URL": String, TEXT, None, plain, "The engine's address, for support diagnostics.";
+    AGENT_ADMIN_KEY_FILE = "AMPUP_MEMORY_AGENT_ADMIN_KEY_FILE": String, TEXT, None, plain, "A file with the engine's admin key, for support diagnostics.";
+    AGENT_ROLLOUT_TIMEOUT_SECONDS = "AMPUP_MEMORY_AGENT_ROLLOUT_TIMEOUT_SECONDS": String, TEXT, None, plain, "Seconds a rollout may take before it is rolled back.";
+    AGENT_HEALTH_TIMEOUT_SECONDS = "AMPUP_MEMORY_AGENT_HEALTH_TIMEOUT_SECONDS": String, TEXT, None, plain, "Seconds the engine may take to be healthy after a rollout before it is rolled back.";
+    AGENT_COSIGN_KEY = "AMPUP_MEMORY_AGENT_COSIGN_KEY": String, TEXT, None, plain, "The public key images must be signed with.";
+    AGENT_ALLOW_UNSIGNED = "AMPUP_MEMORY_AGENT_ALLOW_UNSIGNED": String, TEXT, None, plain, "Apply images with no signature check where no key is pinned.";
+    AGENT_REGISTRY_AUTH = "AMPUP_MEMORY_AGENT_REGISTRY_AUTH": String, TEXT, None, plain, "How signatures are read from the registry.";
+    AGENT_REGISTRY_URL = "AMPUP_MEMORY_AGENT_REGISTRY_URL": String, TEXT, None, plain, "A registry API other than the repository's host, for tests.";
+    AGENT_SIGNATURE_REPOSITORY = "AMPUP_MEMORY_AGENT_SIGNATURE_REPOSITORY": String, TEXT, None, plain, "The repository the images' signatures are in.";
+    CONTROL_PLANE_KEY = "AMPUP_MEMORY_CONTROL_PLANE_KEY": String, TEXT, None, plain, "The control plane's public key, where the credential doesn't pin it.";
     // Memory of what users say.
     KEEP = "AMPUP_MEMORY_KEEP": bool, SWITCH, Some(true), plain, "Keep the preferences and decisions people state, and share what enough of them said.";
     AGGREGATE_SECS = "AMPUP_MEMORY_AGGREGATE_SECS": u64, positive(), Some(3600), plain, "How often what enough people said is shared in a scope.";
@@ -327,6 +422,97 @@ settings! {
     TRAIN_LOG = "AMPUP_MEMORY_TRAIN_LOG": String, TEXT, None, plain, "Where the model calls of orgs that turned train_log on are kept whole; unset or off, nowhere.";
     PROFILE = "AMPUP_MEMORY_PROFILE": bool, SWITCH, Some(false), plain, "Fold each person's notes into a profile where no org or team says.";
     TRANSCRIPTS = "AMPUP_MEMORY_TRANSCRIPTS": bool, SWITCH, Some(true), plain, "Keep coding-agent sessions' whole transcripts where no org or team says.";
+}
+
+/// A setting of what runs on a person's machine, which no command checks first: a value that can't be read stops
+/// nothing. It is said on stderr at the start ([`say_unreadable`]), and `unreadable` holds instead: for a switch that
+/// limits what is captured, sent or done for the person, the side that does less.
+pub struct ClientSetting<T: 'static> {
+    setting: Setting<T>,
+    /// None: as if it weren't set.
+    unreadable: Option<T>,
+    /// `unreadable`, as it is said.
+    taken_as: &'static str,
+}
+
+impl<T: Clone> ClientSetting<T> {
+    /// The variable, `AMPUP_MEMORY_…`.
+    pub const fn name(&self) -> &'static str {
+        self.setting.name
+    }
+
+    /// Its value, none where it isn't set (or is blank).
+    pub fn given(&self) -> Option<T> {
+        self.setting
+            .read()
+            .unwrap_or_else(|_| self.unreadable.clone())
+    }
+
+    /// Its value, else its default: for a setting whose row has one.
+    pub fn get(&self) -> T {
+        self.given()
+            .or_else(|| self.setting.default.clone())
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} has no default of its own: read it with given()",
+                    self.setting.name
+                )
+            })
+    }
+}
+
+impl<T: Clone + Sync> Row for ClientSetting<T> {
+    fn name(&self) -> &'static str {
+        self.setting.name
+    }
+    fn wrong(&self) -> Option<String> {
+        let e = self.setting.read().err()?;
+        Some(format!("{e}: taken as {}", self.taken_as))
+    }
+}
+
+/// A row as in [`TABLE`], none of them a secret, with what a value that can't be read is taken as.
+macro_rules! client_settings {
+    ($($id:ident = $name:literal: $t:ty, $kind:expr, $default:expr, unreadable $un:expr, $taken:literal, $doc:literal;)*) => {
+        $(#[doc = $doc] pub static $id: ClientSetting<$t> = ClientSetting {
+            setting: Setting { name: $name, kind: $kind, default: $default, doc: $doc, secret: false },
+            unreadable: $un,
+            taken_as: $taken,
+        };)*
+        /// Every setting of a person's machine read here. [`check`] leaves them out: a server started from an agent's
+        /// environment has them in its own.
+        static CLIENT_TABLE: &[&dyn Row] = &[$(&$id),*];
+    };
+}
+
+client_settings! {
+    HOOKS = "AMPUP_MEMORY_HOOKS": bool, HOOKS_SWITCH, Some(true), unreadable Some(false), "off", "Whether the hooks do anything at all.";
+    CAPTURE = "AMPUP_MEMORY_CAPTURE": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether sessions are remembered.";
+    STARTER = "AMPUP_MEMORY_STARTER": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether CLAUDE.md, AGENTS.md and rules files are imported.";
+    TASK_CUTS = "AMPUP_MEMORY_TASK_CUTS": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether a conversation is cut into one session per task, which sends its earlier messages with each new one.";
+    SPLIT = "AMPUP_MEMORY_SPLIT": &'static str, SPLITS, None, unreadable Some("test"), "test", "For an eval harness: test sessions read advice and teach nothing; train ones teach.";
+    RECALL = "AMPUP_MEMORY_RECALL": &'static str, RECALLS, Some("first"), unreadable None, "first", "Which prompts of a session recall facts: first or every.";
+    QUICK_RATE = "AMPUP_MEMORY_QUICK_RATE": &'static str, RATE, Some("on"), unreadable Some("off"), "off", "Whether a bare + or - rates the session (off: it goes to the agent) and whether Stop says so (quiet: not).";
+    AUTOANSWER = "AMPUP_MEMORY_AUTOANSWER": &'static str, ANSWERS, None, unreadable Some("off"), "off", "Whether the memory answers in the person's place: on, shadow or off; unset, the saved choice, else shadow.";
+    AUTOANSWER_AWAY = "AMPUP_MEMORY_AUTOANSWER_AWAY": Option<u64>, MINUTES_OR_OFF, None, unreadable Some(None), "off", "Minutes without a reply before Claude goes ahead with what it offered, or off; unset, the saved choice, else 10.";
+    TEAM_SKILLS = "AMPUP_MEMORY_TEAM_SKILLS": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether the team's skills are written into Claude Code's skills folder.";
+    AIDER = "AMPUP_MEMORY_AIDER": String, TEXT, None, unreadable None, "unset", "The command that runs Aider; unset, aider.";
+    AUTOSTART = "AMPUP_MEMORY_AUTOSTART": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether a session's start may start the local server.";
+    PERSONAL = "AMPUP_MEMORY_PERSONAL": bool, SWITCH, None, unreadable None, "unset", "Personal mode, on or off; unset, on where personal.json is.";
+    LOCAL_PORT = "AMPUP_MEMORY_LOCAL_PORT": u16, positive(), None, unreadable None, "unset", "The local server's port; unset, personal.json's, else 8080.";
+    CLIENT_UPDATE = "AMPUP_MEMORY_CLIENT_UPDATE": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether the client keeps itself current.";
+    VERSION = "AMPUP_MEMORY_VERSION": String, TEXT, None, unreadable Some(String::new()), "a pinned release", "The release the installers install, which also stops the client updating itself.";
+    CLIENT_REPO = "AMPUP_MEMORY_CLIENT_REPO": String, TEXT, None, unreadable None, "unset", "The repository client releases come from; unset, A79-ai/ampup-memory.";
+    TELEMETRY_MANAGED = "AMPUP_MEMORY_TELEMETRY_MANAGED": bool, ONE, Some(false), unreadable Some(false), "0", "1 in managed settings: an administrator sends everyone's OpenTelemetry export, so nobody is asked.";
+}
+
+/// Says each of a person's settings whose value can't be read, once, on stderr.
+pub(crate) fn say_unreadable() {
+    for s in CLIENT_TABLE {
+        if let Some(wrong) = s.wrong() {
+            eprintln!("{}: {wrong}", crate::naming::BIN);
+        }
+    }
 }
 
 /// The least [`EMBED_INPUT_BYTES`] may be.
@@ -860,6 +1046,42 @@ static REMOVED: &[(&str, Gone)] = &[
             off: "none",
             into: "AMPUP_MEMORY_COMPACT",
         },
+    ),
+    (
+        "AMPUP_MEMORY_MANAGED_SETTINGS",
+        Gone::Now("Claude Code's own path for this system is read"),
+    ),
+    (
+        "AMPUP_MEMORY_TAILSCALE",
+        Gone::Now("the tailscale on the PATH is run, else the macOS app's"),
+    ),
+    (
+        "AMPUP_MEMORY_AGENT_TARGET",
+        Gone::Now("the engine runs on kubernetes"),
+    ),
+    (
+        "AMPUP_MEMORY_AGENT_POLL_SECONDS",
+        Gone::Now("30 s, unless the agent is given --poll-seconds"),
+    ),
+    (
+        "AMPUP_MEMORY_AGENT_SUPPORT_POLL_SECONDS",
+        Gone::Now("5 s, unless the agent is given --support-poll-seconds"),
+    ),
+    (
+        "AMPUP_MEMORY_CONTROL_PLANE_URL",
+        Gone::Now("give preflight --control-plane"),
+    ),
+    (
+        "AMPUP_MEMORY_TRANSCRIBE_URL",
+        // Recordings would go somewhere other than where this sent them.
+        Gone::Refused {
+            restricts: |v| v.trim_end_matches('/') != "https://api.elevenlabs.io",
+            instead: "recordings go to https://api.elevenlabs.io alone: remove it, with AMPUP_MEMORY_TRANSCRIBE=off where they must not",
+        },
+    ),
+    (
+        "AMPUP_MEMORY_TRANSCRIBE_TOKENS_PER_MIN",
+        Gone::Now("a minute of audio counts as 4,000 tokens"),
     ),
     (
         "AMPUP_MEMORY_ADVICE_STATE_DAYS",

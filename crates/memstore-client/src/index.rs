@@ -311,7 +311,7 @@ pub async fn run(opts: Options) -> Result<()> {
     // What the memory holds already, before anything is sent: each connector's sources, how far back they go.
     let held = holdings(&client, since).await;
     let indexed = match opts.send {
-        true if std::env::var("AMPUP_MEMORY_CAPTURE").is_ok_and(|v| v == "off") => Indexed {
+        true if !crate::settings::CAPTURE.get() => Indexed {
             skipped: Some("AMPUP_MEMORY_CAPTURE=off".into()),
             ..Default::default()
         },
