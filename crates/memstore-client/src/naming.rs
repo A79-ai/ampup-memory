@@ -262,6 +262,7 @@ pub unsafe fn startup() {
     }
     // SAFETY: the caller's. After the old names, so either spelling of a setting that is gone is found.
     unsafe { crate::settings::adopt_removed() };
+    crate::settings::say_unreadable();
     // A state directory named outright is used as it is.
     if std::env::var_os("AMPUP_MEMORY_CONFIG_DIR").is_some_and(|d| !d.is_empty()) {
         return;

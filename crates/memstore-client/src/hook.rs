@@ -61,7 +61,7 @@
 //! output. Nor does it wait on the memory: `session-start`, `prompt`, `pre-tool` and `post-tool` answer at once
 //! from what is on the machine and hand their calls to a copy of themselves, whose answer (the recall, the
 //! advice) reaches the agent with the session's next hook. A step's advice that waited there longer than
-//! `AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS` (1,800; `0` or `off`, no limit) is dropped, not handed on ([`take_inbox`]).
+//! [`STEP_ADVICE_MAX_AGE`] is dropped, not handed on ([`take_inbox`]).
 //! Where the memory is and who calls it come from the CLI's context and sign-in (`memstore join`),
 //! renewed as needed; `AMPUP_MEMORY_URL` and `AMPUP_MEMORY_TOKEN` (a bearer token, such as a CI key) override them
 //! (`AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM` name the org and team there), and with neither, or in personal mode
@@ -492,7 +492,7 @@ impl Client {
             org,
             team,
             scope,
-            hooks: var("AMPUP_MEMORY_HOOKS"),
+            hooks: var(crate::settings::HOOKS.name()),
             from,
             http: std::sync::OnceLock::new(),
             timeout,
@@ -2464,7 +2464,7 @@ fn hooks_ran_for(client: &str) -> bool {
 /// checks for an update or calls anything. For a harness run as a tool (a benchmark's `claude -p`, the engine's own
 /// model calls), where `AMPUP_MEMORY_CAPTURE=off` still opens a session and waits on its advice. `status` still answers.
 pub fn hooks_off() -> bool {
-    std::env::var("AMPUP_MEMORY_HOOKS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+    !crate::settings::HOOKS.get()
 }
 
 /// Run one hook for `harness`.
@@ -2935,12 +2935,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let prompt = masked.as_str();
             let session = session_of(&input);
             // The first prompt of a session by default; every prompt with AMPUP_MEMORY_RECALL=every.
-            let every = std::env::var("AMPUP_MEMORY_RECALL").is_ok_and(|v| v == "every");
+            let every = crate::settings::RECALL.get() == "every";
             if prompt.trim().is_empty() {
                 return Ok(());
             }
             let retry = event == "advice-only";
-            if !retry && std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() != "off" {
+            if !retry && crate::settings::CAPTURE.get() {
                 note_said(&input, prompt);
             }
             let tries = tries && first("tried", session);
@@ -3551,7 +3551,7 @@ pub async fn status_report() -> Result<()> {
         };
         row("Learning", &format!("{facts} · {advice}"));
     }
-    let capture = std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() != "off";
+    let capture = crate::settings::CAPTURE.get();
     row(
         "Sessions",
         match (capture, tools.contains(&"remember_memory")) {
@@ -3641,7 +3641,7 @@ async fn report(client: &Client) -> Result<()> {
                 let auto = match client.local_by_default() {
                     true => format!(
                         "the next session's start starts it in the background (unless {}=0), or ",
-                        crate::local::AUTOSTART_VAR
+                        crate::settings::AUTOSTART.name()
                     ),
                     false => String::new(),
                 };
@@ -3805,7 +3805,7 @@ async fn report(client: &Client) -> Result<()> {
         );
     }
     println!("tools: {}", tools.join(", "));
-    let capture = std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() != "off";
+    let capture = crate::settings::CAPTURE.get();
     println!(
         "sessions are {}",
         match (capture, tools.contains(&"remember_memory")) {
@@ -4034,8 +4034,7 @@ fn starter_files(input: &Value) -> Vec<(bool, String, std::path::PathBuf)> {
 /// schema doesn't read is, so the next session recalls them. `AMPUP_MEMORY_STARTER=off` (or `AMPUP_MEMORY_CAPTURE=off`)
 /// imports nothing.
 async fn import_starter(client: &Client, input: &Value) -> Result<()> {
-    let off = |v: &str| std::env::var(v).is_ok_and(|s| s == "off");
-    if off("AMPUP_MEMORY_CAPTURE") || off("AMPUP_MEMORY_STARTER") {
+    if !crate::settings::CAPTURE.get() || !crate::settings::STARTER.get() {
         return Ok(());
     }
     // The same text under two names (GEMINI.md linking to CLAUDE.md) is imported once, under the first.
@@ -4264,7 +4263,7 @@ fn start_local() -> Option<String> {
                 "ampup-memory-client: starting the local server on {} in the background (pid {pid}; \
                  {}=0 turns this off)",
                 crate::local::url(),
-                crate::local::AUTOSTART_VAR
+                crate::settings::AUTOSTART.name()
             );
             crate::local::started_line(&model)
         }
@@ -4302,7 +4301,7 @@ fn say(harness: Harness, input: &Value, event: &str, parts: &[Option<String>]) -
 }
 
 /// [`say`] for a step's advice ([`decide_advice`]): from a copy it goes to the inbox marked as a step's, so the hook
-/// that would hand it on drops it once it is older than [`step_advice_max_age`].
+/// that would hand it on drops it once it is older than [`STEP_ADVICE_MAX_AGE`].
 fn say_step(harness: Harness, input: &Value, event: &str, advice: Option<String>) -> Result<()> {
     match (advice, std::env::var_os(DETACHED).is_some()) {
         (Some(text), true) => post_inbox(session_of(input), &text, STEP_SUFFIX),
@@ -4781,22 +4780,11 @@ fn post_inbox(session: &str, text: &str, suffix: &str) -> Result<()> {
 /// How an inbox entry holding a step's advice ([`say_step`]) ends its name.
 const STEP_SUFFIX: &str = ".step";
 
-/// How old a step's advice may be when a hook would hand it on: `AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS` (default
-/// 1,800; `0` or `off`, no limit). A turn's last step is checked at its Stop, so its advice reaches the agent with
-/// the person's next message, however much later that comes. Past half an hour, that message had moved on to
-/// something else more often than not, and the advice is about a step the agent finished long ago.
-fn step_advice_max_age() -> Option<Duration> {
-    let v = std::env::var("AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS").unwrap_or_default();
-    let v = v.trim();
-    if v.eq_ignore_ascii_case("off") {
-        return None;
-    }
-    match v.parse::<u64>() {
-        Ok(0) => None,
-        Ok(secs) => Some(Duration::from_secs(secs)),
-        Err(_) => Some(Duration::from_secs(1_800)),
-    }
-}
+/// How old a step's advice may be when a hook would hand it on. A turn's last step is checked at its Stop, so its
+/// advice reaches the agent with the person's next message, however much later that comes. Past half an hour, that
+/// message had moved on to something else more often than not, and the advice is about a step the agent finished
+/// long ago.
+const STEP_ADVICE_MAX_AGE: Duration = Duration::from_secs(1_800);
 
 /// How long ago inbox entry `rest` (its name past the session's prefix: `<nanos>.<pid>.step`) was kept, if it holds
 /// a step's advice; None for any other answer, which is handed on whatever its age.
@@ -4813,7 +4801,7 @@ fn step_entry_age(rest: &str) -> Option<Duration> {
 
 /// What the session's inbox holds, oldest first, taken out of it, up to `budget` characters (an answer larger
 /// than the whole context goes alone): the rest waits for the next hook. Each answer is taken by one hook alone
-/// (the harness runs the hooks of parallel tool calls at once). A step's advice older than [`step_advice_max_age`]
+/// (the harness runs the hooks of parallel tool calls at once). A step's advice older than [`STEP_ADVICE_MAX_AGE`]
 /// is taken out and dropped, and said so on stderr and in the hook's run as `memstore doctor` shows it.
 fn take_inbox(session: &str, budget: usize) -> Option<String> {
     let first = marker("inbox", &format!("{session}."))?;
@@ -4825,20 +4813,18 @@ fn take_inbox(session: &str, budget: usize) -> Option<String> {
         .filter(|n| n.starts_with(&prefix))
         .collect();
     names.sort();
-    let max_age = step_advice_max_age();
     let (mut texts, mut used) = (vec![], 0);
     for name in names {
         let age = step_entry_age(&name[prefix.len()..]);
-        if let (Some(age), Some(max)) = (age, max_age)
-            && age > max
+        if let Some(age) = age
+            && age > STEP_ADVICE_MAX_AGE
         {
             let key = name.strip_prefix("inbox-").unwrap_or(&name);
             if claim_or_read("inbox", key, true).is_some() {
                 warn(format!(
-                    "a step's advice was dropped, not handed on: it is {} s old, past \
-                     AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS ({} s)",
+                    "a step's advice was dropped, not handed on: it is {} s old, past {} s",
                     age.as_secs(),
-                    max.as_secs()
+                    STEP_ADVICE_MAX_AGE.as_secs()
                 ));
             }
             continue;
@@ -5096,11 +5082,8 @@ async fn open_session_from(
     }
     // `AMPUP_MEMORY_SPLIT=train|test`, for an eval harness that runs its agent through the plugin: a test session
     // reads advice and teaches nothing, so held-out tasks stay held out.
-    if let Ok(split) = std::env::var("AMPUP_MEMORY_SPLIT") {
-        let split = split.trim().to_ascii_lowercase();
-        if split == "train" || split == "test" {
-            args["split"] = json!(split);
-        }
+    if let Some(split) = crate::settings::SPLIT.given() {
+        args["split"] = json!(split);
     }
     // The next task of a conversation cut into one session per task ([`cut_task`]): the session it follows, and the
     // transcript entry it starts at.
@@ -5688,9 +5671,7 @@ const KEEP_HEAD: usize = 5_000;
 /// Whether this Stop sends the conversation: the session is open and none was sent in the last [`KEEP_EVERY`].
 /// Marks it sent when due, so two Stops close together send it once.
 fn keep_due(input: &Value) -> bool {
-    if std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() == "off"
-        || session_id(input).is_none()
-    {
+    if !crate::settings::CAPTURE.get() || session_id(input).is_none() {
         return false;
     }
     let Some(m) = marker("kept", session_of(input)) else {
@@ -5708,9 +5689,7 @@ fn keep_due(input: &Value) -> bool {
 /// copy waits until the next send is due and sends it then. A later Stop takes the wait over, and this copy leaves.
 /// Nobody waits on the copy.
 async fn keep_trailing(client: &Client, input: &Value, harness: Harness) -> Result<()> {
-    if std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() == "off"
-        || session_id(input).is_none()
-    {
+    if !crate::settings::CAPTURE.get() || session_id(input).is_none() {
         return Ok(());
     }
     let (Some(kept), Some(next)) = (
@@ -5865,7 +5844,7 @@ fn with_repo(args: &mut Value, input: &Value) {
 /// A session call's `args`, with `keep: false` under AMPUP_MEMORY_CAPTURE=off: the server then keeps nothing the user
 /// said in it either (what it would otherwise take from a prompt or a task as their memory).
 fn kept_unless_off(mut args: Value) -> Value {
-    if std::env::var("AMPUP_MEMORY_CAPTURE").is_ok_and(|v| v == "off") {
+    if !crate::settings::CAPTURE.get() {
         args["keep"] = json!(false);
     }
     args
@@ -5882,7 +5861,7 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
     let Some(id) = session_id(input) else {
         return Ok(());
     };
-    let capture = std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() != "off";
+    let capture = crate::settings::CAPTURE.get();
     let seg = capture.then(|| trace_since(input, harness));
     let args = end_args(input, harness, &id, seg);
     let call = tool_call("end_session", &args);
@@ -5992,8 +5971,7 @@ const TURN_ANSWER: usize = 1_500;
 /// entry the message starts at, where the session would be cut. None where nothing came before it in the session
 /// (no transcript to read), with capture off, or with `AMPUP_MEMORY_TASK_CUTS=off`.
 fn task_turn(input: &Value, harness: Harness, prompt: &str) -> Option<(Value, usize)> {
-    let off = |k: &str| std::env::var(k).is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
-    if off("AMPUP_MEMORY_CAPTURE") || off("AMPUP_MEMORY_TASK_CUTS") {
+    if !crate::settings::CAPTURE.get() || !crate::settings::TASK_CUTS.get() {
         return None;
     }
     let entries = transcript_entries(input, harness);
@@ -6301,13 +6279,8 @@ enum QuickRate {
 }
 
 fn quick_rate() -> QuickRate {
-    match std::env::var("AMPUP_MEMORY_QUICK_RATE")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "off" | "0" | "false" | "no" => QuickRate::Off,
+    match crate::settings::QUICK_RATE.get() {
+        "off" => QuickRate::Off,
         "quiet" => QuickRate::Quiet,
         _ => QuickRate::On,
     }
@@ -7741,7 +7714,7 @@ async fn remember_session(
     new: usize,
     harness: Harness,
 ) -> Result<()> {
-    if std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() == "off" {
+    if !crate::settings::CAPTURE.get() {
         return Ok(());
     }
     let session = session_of(input);

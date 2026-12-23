@@ -10,8 +10,7 @@
 //! remove every handler on the port). It never runs `tailscale funnel reset` or `serve reset`, never sets a mapping
 //! over a handler that isn't its own, and never removes one that isn't.
 //!
-//! The CLI is found as `AMPUP_MEMORY_TAILSCALE` (a path; used alone when set, for tests), else `tailscale` on the
-//! PATH, else inside the macOS app. Every call has stdin closed and a time limit: the CLI turns interactive
+//! The CLI is `tailscale` on the PATH, else inside the macOS app. Every call has stdin closed and a time limit: the CLI turns interactive
 //! (opening a browser to enable HTTPS or Funnel) when a feature is missing, so the preflight checks those first.
 
 use std::io::Read;
@@ -23,8 +22,6 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A path to the Tailscale CLI, used instead of looking for it (tests point it at a stub).
-pub const CLI_VAR: &str = "AMPUP_MEMORY_TAILSCALE";
 /// Where the macOS app (App Store or Standalone) keeps the binary that is also its CLI.
 pub const MAC_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 /// The HTTPS port tailscaled serves: one of Funnel's three (443, 8443, 10000), and the one Claude requires.
@@ -109,13 +106,8 @@ fn problem(why: impl Into<String>, fix: impl Into<String>) -> Problem {
     }
 }
 
-/// The Tailscale CLI: the override where set (even when it doesn't exist: never another binary), else on the
-/// PATH, else the macOS app's.
+/// The Tailscale CLI: on the PATH, else the macOS app's.
 pub fn find_cli() -> Option<PathBuf> {
-    if let Some(v) = std::env::var_os(CLI_VAR).filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(v);
-        return p.is_file().then_some(p);
-    }
     if let Some(path) = std::env::var_os("PATH") {
         for d in std::env::split_paths(&path) {
             let p = d.join("tailscale");
@@ -129,12 +121,6 @@ pub fn find_cli() -> Option<PathBuf> {
 }
 
 fn no_cli() -> Problem {
-    if let Some(v) = std::env::var_os(CLI_VAR).filter(|v| !v.is_empty()) {
-        return problem(
-            format!("{CLI_VAR}={} isn't a file", v.to_string_lossy()),
-            format!("point {CLI_VAR} at the Tailscale CLI, or unset it"),
-        );
-    }
     problem(
         format!("Tailscale isn't installed: no `tailscale` on the PATH and no {MAC_APP_CLI}"),
         "install Tailscale (https://tailscale.com/download/mac), open it and log in",

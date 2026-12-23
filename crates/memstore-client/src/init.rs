@@ -522,9 +522,8 @@ fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
                 .into(),
         ));
     }
-    if let Some(path) = managed_settings()
-        && let Ok(doc) = hook_install::read_json(&path)
-    {
+    let path = managed_settings();
+    if let Ok(doc) = hook_install::read_json(&path) {
         let env = env_of(&doc);
         let off = env
             .get("CLAUDE_CODE_ENABLE_TELEMETRY")
@@ -627,11 +626,8 @@ fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
     )))
 }
 
-/// Claude Code's managed settings on this OS (`AMPUP_MEMORY_MANAGED_SETTINGS` names another file).
-fn managed_settings() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("AMPUP_MEMORY_MANAGED_SETTINGS") {
-        return (!p.is_empty()).then(|| PathBuf::from(p));
-    }
+/// Claude Code's managed settings on this OS.
+fn managed_settings() -> PathBuf {
     let p = if cfg!(target_os = "macos") {
         "/Library/Application Support/ClaudeCode/managed-settings.json"
     } else if cfg!(windows) {
@@ -639,7 +635,7 @@ fn managed_settings() -> Option<PathBuf> {
     } else {
         "/etc/claude-code/managed-settings.json"
     };
-    Some(PathBuf::from(p))
+    PathBuf::from(p)
 }
 
 /// `init --remove`: the plugin out of each agent, `init`'s export settings out of Claude Code's, and its key revoked.

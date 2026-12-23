@@ -693,7 +693,7 @@ enum PreflightCmd {
         #[arg(long, value_name = "C0...")]
         vendor_customer_id: Option<String>,
         /// The control plane the agent will reach, for the egress check
-        #[arg(long, env = "AMPUP_MEMORY_CONTROL_PLANE_URL")]
+        #[arg(long)]
         control_plane: Option<String>,
         /// The image registry host the nodes will pull from, for the egress check
         #[arg(long, value_name = "HOST")]
@@ -863,92 +863,88 @@ struct AgentArgs {
     credential: Option<PathBuf>,
     /// Where the agent keeps the generation it applied and the actions it ran (default: beside the
     /// telemetry spool, `agent.state.json`)
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_STATE")]
+    #[arg(long, env = memstore::settings::AGENT_STATE.name)]
     state: Option<PathBuf>,
     /// The Kubernetes Secret the credential is mounted from, read-only (an AWS stack's memstore-deployment):
     /// rotate_key keeps the new key beside the state file, then writes it to this Secret. Unset: the credential
     /// file is rotated in place
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_CREDENTIAL_SECRET")]
+    #[arg(long, env = memstore::settings::AGENT_CREDENTIAL_SECRET.name)]
     credential_secret: Option<String>,
     /// The engine's telemetry mirror, on a volume shared with it: lets drain_spool and clear_spool act
     #[arg(long, env = "AMPUP_MEMORY_TELEMETRY_MIRROR")]
     telemetry_mirror: Option<PathBuf>,
     /// The control plane's public key (base64), when the credential doesn't pin it
-    #[arg(long, env = "AMPUP_MEMORY_CONTROL_PLANE_KEY")]
+    #[arg(long, env = memstore::settings::CONTROL_PLANE_KEY.name)]
     control_plane_key: Option<String>,
     /// With no key pinned (credential or --control-plane-key), trust the one /v1/whoami gives on first
     /// use and keep it; its fingerprint is logged for you to check
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_TOFU", action = clap::ArgAction::SetTrue,
+    #[arg(long, env = memstore::settings::AGENT_TOFU.name, action = clap::ArgAction::SetTrue,
           value_parser = clap::builder::BoolishValueParser::new())]
     trust_control_plane_key_on_first_use: bool,
     /// Where the engine runs: kubernetes
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_TARGET", default_value = "kubernetes")]
+    #[arg(long, default_value = "kubernetes")]
     target: String,
     /// The image repository the engine runs from; the control plane names only a tag and a digest
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_IMAGE_REPOSITORY")]
+    #[arg(long, env = memstore::settings::AGENT_IMAGE_REPOSITORY.name)]
     image_repository: String,
     /// The embeddings backends the control plane may switch the engine to (comma-separated: local, openai,
     /// openrouter). None by default: a switch to an API sends the deployment's text to that vendor
     #[arg(
         long,
-        env = "AMPUP_MEMORY_AGENT_EMBED_PROVIDERS",
+        env = memstore::settings::AGENT_EMBED_PROVIDERS.name,
         value_delimiter = ','
     )]
     embed_providers: Vec<String>,
     /// Report workload drift, or repair it within maintenance windows (a local operator choice)
     #[arg(
         long,
-        env = "AMPUP_MEMORY_AGENT_DRIFT_MODE",
+        env = memstore::settings::AGENT_DRIFT_MODE.name,
         value_enum,
         default_value = "report"
     )]
     drift_mode: memstore::agent::DriftMode,
     /// The engine's namespace (default: the agent's own)
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_NAMESPACE")]
+    #[arg(long)]
     namespace: Option<String>,
     /// The engine's Deployment
     #[arg(
         long,
-        env = "AMPUP_MEMORY_AGENT_DEPLOYMENT",
+        env = memstore::settings::AGENT_DEPLOYMENT.name,
         default_value = "memstore"
     )]
     deployment: String,
     /// The engine's container in it
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_CONTAINER", default_value = "memstore")]
+    #[arg(long, env = memstore::settings::AGENT_CONTAINER.name, default_value = "memstore")]
     container: String,
     /// More Deployments running the same engine (cells), given the same version and flags (comma-separated)
     #[arg(
         long,
-        env = "AMPUP_MEMORY_AGENT_ALSO_DEPLOYMENTS",
+        env = memstore::settings::AGENT_ALSO_DEPLOYMENTS.name,
         value_delimiter = ','
     )]
     also_deployments: Vec<String>,
     /// The Kubernetes API, instead of the in-cluster one (https, or http to this machine only)
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_KUBE_API", hide = true)]
+    #[arg(long, env = memstore::settings::AGENT_KUBE_API.name, hide = true)]
     kube_api: Option<String>,
     /// The engine's health: `/healthz`, or `/telemetry` with --health-token-file (default:
     /// http://<deployment>.<namespace>.svc:8080/healthz)
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_HEALTH_URL")]
+    #[arg(long, env = memstore::settings::AGENT_HEALTH_URL.name)]
     health_url: Option<String>,
     /// An admin key for --health-url, read from this file
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_HEALTH_TOKEN_FILE")]
+    #[arg(long, env = memstore::settings::AGENT_HEALTH_TOKEN_FILE.name)]
     health_token_file: Option<PathBuf>,
     /// The engine, for support diagnostics (default: the origin of --health-url)
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_ENGINE_URL")]
+    #[arg(long, env = memstore::settings::AGENT_ENGINE_URL.name)]
     engine_url: Option<String>,
     /// The operator's admin key for the engine, read from this file: support diagnostics read
     /// /telemetry and /metrics with it, and support sessions are written to the engine's audit with it
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_ADMIN_KEY_FILE")]
+    #[arg(long, env = memstore::settings::AGENT_ADMIN_KEY_FILE.name)]
     admin_key_file: Option<PathBuf>,
     /// Seconds between looks at an open support session
-    #[arg(
-        long,
-        env = "AMPUP_MEMORY_AGENT_SUPPORT_POLL_SECONDS",
-        default_value_t = 5
-    )]
+    #[arg(long, default_value_t = 5)]
     support_poll_seconds: u64,
     /// Seconds between rounds (each give or take a fifth)
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_POLL_SECONDS", default_value_t = 30)]
+    #[arg(long, default_value_t = 30)]
     poll_seconds: u64,
     /// Seconds a rollout may take before it is rolled back. Longer than a rollout Kubernetes still counts as
     /// progressing (`progressDeadlineSeconds`, e.g. 900): an engine is ready only once the ledger has
@@ -956,38 +952,34 @@ struct AgentArgs {
     /// a stall is caught as `rollout_stalled` anyway
     #[arg(
         long,
-        env = "AMPUP_MEMORY_AGENT_ROLLOUT_TIMEOUT_SECONDS",
+        env = memstore::settings::AGENT_ROLLOUT_TIMEOUT_SECONDS.name,
         default_value_t = 1200
     )]
     rollout_timeout_seconds: u64,
     /// Seconds a rolled-out engine has to answer healthy before it is rolled back
-    #[arg(
-        long,
-        env = "AMPUP_MEMORY_AGENT_HEALTH_TIMEOUT_SECONDS",
-        default_value_t = 120
-    )]
+    #[arg(long, default_value_t = 120)]
     health_timeout_seconds: u64,
     /// The PEM public key (P-256) an image's cosign signature must verify with before it is run
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_COSIGN_KEY")]
+    #[arg(long, env = memstore::settings::AGENT_COSIGN_KEY.name)]
     cosign_key: Option<PathBuf>,
     /// With no --cosign-key, run images with no signature check (warned of at start and each upgrade).
     /// Without either, no upgrade is applied
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_ALLOW_UNSIGNED", action = clap::ArgAction::SetTrue,
+    #[arg(long, env = memstore::settings::AGENT_ALLOW_UNSIGNED.name, action = clap::ArgAction::SetTrue,
           value_parser = clap::builder::BoolishValueParser::new())]
     allow_unsigned_images: bool,
     /// How signatures are read from the registry: gcp-metadata, ecr, anonymous or none (default:
     /// gcp-metadata for *-docker.pkg.dev and gcr.io, ecr for *.dkr.ecr.<region>.amazonaws.com, else anonymous)
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_REGISTRY_AUTH")]
+    #[arg(long, env = memstore::settings::AGENT_REGISTRY_AUTH.name)]
     registry_auth: Option<String>,
     /// The registry's API, instead of https://<the repository's host> (https, or http to this machine)
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_REGISTRY_URL", hide = true)]
+    #[arg(long, env = memstore::settings::AGENT_REGISTRY_URL.name, hide = true)]
     registry_url: Option<String>,
     /// The GCE metadata server's host
     #[arg(long, env = "GCE_METADATA_HOST", hide = true)]
     metadata_host: Option<String>,
     /// The repository the images' cosign signatures are in, when they were signed with
     /// COSIGN_REPOSITORY (default: the image repository)
-    #[arg(long, env = "AMPUP_MEMORY_AGENT_SIGNATURE_REPOSITORY")]
+    #[arg(long, env = memstore::settings::AGENT_SIGNATURE_REPOSITORY.name)]
     signature_repository: Option<String>,
     /// One round, then exit
     #[arg(long)]
@@ -1545,8 +1537,8 @@ fn client_runs_agents() {
     let v = memstore::naming::SERVER_VERSION;
     if !v.starts_with('v')
         || v.contains('-')
-        || std::env::var_os("AMPUP_MEMORY_VERSION").is_some()
-        || std::env::var("AMPUP_MEMORY_CLIENT_UPDATE").as_deref() == Ok("off")
+        || memstore::settings::VERSION.given().is_some()
+        || !memstore::settings::CLIENT_UPDATE.get()
     {
         return;
     }

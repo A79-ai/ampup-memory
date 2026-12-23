@@ -932,9 +932,7 @@ pub(super) async fn send_queued(client: &Client, item: &Value, lock: Lock) -> Re
 
 /// Sends what the session's transcript gained since the last part the memory took, in parts.
 pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: Due) -> Result<()> {
-    if !harness.keeps_transcript()
-        || std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() == "off"
-    {
+    if !harness.keeps_transcript() || !crate::settings::CAPTURE.get() {
         return Ok(());
     }
     let session = session_of(input);

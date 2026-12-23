@@ -116,14 +116,8 @@ SETTINGS_LEFT = {
     "crates/memstore/src/learned_from.rs": "SOURCES_INDEX_BYTES",
     "crates/memstore/src/mail.rs": "MAIL_FROM MAIL_URL",
     "crates/memstore/src/main.rs":
-        "AGENT_ADMIN_KEY_FILE AGENT_ALLOW_UNSIGNED AGENT_ALSO_DEPLOYMENTS AGENT_CONTAINER AGENT_COSIGN_KEY "
-        "AGENT_CREDENTIAL_SECRET AGENT_DEPLOYMENT AGENT_DRIFT_MODE AGENT_EMBED_PROVIDERS AGENT_ENGINE_URL "
-        "AGENT_HEALTH_TIMEOUT_SECONDS AGENT_HEALTH_TOKEN_FILE AGENT_HEALTH_URL AGENT_IMAGE_REPOSITORY "
-        "AGENT_KUBE_API AGENT_NAMESPACE AGENT_POLL_SECONDS AGENT_REGISTRY_AUTH AGENT_REGISTRY_URL "
-        "AGENT_ROLLOUT_TIMEOUT_SECONDS AGENT_SIGNATURE_REPOSITORY AGENT_STATE AGENT_SUPPORT_POLL_SECONDS "
-        "AGENT_TARGET AGENT_TOFU BACKFILL_REDO CLIENT_UPDATE CONTROL_PLANE_KEY CONTROL_PLANE_URL "
-        "DREAM_SCHEDULE_TICK EVAL_GROUPS EXTRACT_PRICE KEYED_PORT LOCAL_INDEX_URI PLATFORM SERVE_BIND "
-        "TELEMETRY_MIRROR TOKEN URL VERSION",
+        "BACKFILL_REDO DREAM_SCHEDULE_TICK EVAL_GROUPS EXTRACT_PRICE KEYED_PORT LOCAL_INDEX_URI PLATFORM "
+        "SERVE_BIND TELEMETRY_MIRROR TOKEN URL",
     "crates/memstore/src/note_facts.rs": "NOTE_FACTS_SECS",
     "crates/memstore/src/people/cli.rs": "ADMIN_KEY API_KEY API_KEYS OIDC_CLIENT_SECRET",
     "crates/memstore/src/profile.rs": "PROFILE_MODEL",
@@ -190,27 +184,17 @@ SETTINGS_LEFT = {
     "crates/memstore/src/telemetry.rs": "DEPLOYMENT_CREDENTIAL DEPLOYMENT_ID PLATFORM TELEMETRY TELEMETRY_MIRROR",
     "crates/memstore/src/trace_alerts.rs": "TRACE_ALERTS_SECS",
     "crates/memstore/src/train_data.rs": "TRAIN_LOG_UNTRACKED_DAYS",
-    "crates/memstore/src/transcribe.rs":
-        "TRANSCRIBE TRANSCRIBE_TIMEOUT_SECS TRANSCRIBE_TOKENS_PER_MIN TRANSCRIBE_URL",
-    "crates/memstore-client/src/advice_traces.rs": "CAPTURE",
-    "crates/memstore-client/src/aider.rs": "AIDER",
-    "crates/memstore-client/src/answer.rs": "AUTOANSWER AUTOANSWER_AWAY",
     "crates/memstore-client/src/client.rs": "CONFIG_DIR CONTEXT LAUNCHER LOGIN_PORT ORG TEAM TOKEN URL",
-    "crates/memstore-client/src/hook.rs":
-        "CAPTURE CONSOLE_URL HOOKS HOOK_DETACHED ORG QUICK_RATE RECALL SCOPE SPLIT STARTER "
-        "STEP_ADVICE_MAX_AGE_SECS TASK_CUTS TEAM TOKEN URL",
+    "crates/memstore-client/src/hook.rs": "CONSOLE_URL HOOK_DETACHED ORG SCOPE TEAM TOKEN URL",
     "crates/memstore-client/src/hook_install.rs": "ORG SCOPE TEAM TOKEN URL",
-    "crates/memstore-client/src/index.rs": "CAPTURE CONSOLE_URL",
-    "crates/memstore-client/src/init.rs": "MANAGED_SETTINGS OTEL_INIT",
-    "crates/memstore-client/src/init/telemetry.rs": "ORG TELEMETRY_MANAGED URL",
+    "crates/memstore-client/src/index.rs": "CONSOLE_URL",
+    "crates/memstore-client/src/init.rs": "OTEL_INIT",
+    "crates/memstore-client/src/init/telemetry.rs": "ORG URL",
     "crates/memstore-client/src/local.rs":
-        "AUTOSTART CLIENT_UPDATE CONFIG_DIR CONTEXT DEFAULT_SERVER EMBED INSTALL INSTALL_DIR LLM LLM_COMMAND "
-        "LLM_KEY LLM_MODEL LLM_URL LOCAL_PORT LOG_FILE ORG PERSONAL REPO SCOPE TEAM TELEMETRY TOKEN URL VERSION",
+        "CONFIG_DIR CONTEXT DEFAULT_SERVER EMBED INSTALL INSTALL_DIR LLM LLM_COMMAND LLM_KEY LLM_MODEL LLM_URL "
+        "LOG_FILE ORG REPO SCOPE TEAM TELEMETRY TOKEN URL",
     "crates/memstore-client/src/main.rs": "API_KEY HOOK_DETACHED",
-    "crates/memstore-client/src/team_skills.rs": "TEAM_SKILLS",
-    "crates/memstore-client/src/transcripts.rs": "CAPTURE",
-    "crates/memstore-client/src/update.rs":
-        "CLIENT_REPO CLIENT_UPDATE CLIENT_UPDATED INSTALL INSTALL_DIR REPO VERSION",
+    "crates/memstore-client/src/update.rs": "CLIENT_UPDATED INSTALL INSTALL_DIR REPO",
     "crates/memstore-core/src/audit.rs": "AUDIT_FLUSH_SECS",
     "crates/memstore-core/src/auth/fetch.rs": "PRIVATE_ISSUER_CA",
     "crates/memstore-core/src/auth/iap.rs": "IAP_AUDIENCE IAP_JWKS_URL IAP_KEYS_TTL_SECS",
@@ -245,7 +229,6 @@ SETTINGS_LEFT = {
     "crates/memstore-core/src/usage.rs": "BYOK",
     "crates/memstore-core/src/workspace.rs": "MAX_EPISODES",
     "crates/memstore-front/src/engine.rs": "EMBED EXTRACT_GOAL_BLIND TELEMETRY",
-    "crates/memstore-front/src/front/tailscale.rs": "TAILSCALE",
     "crates/memstore-front/src/origins.rs": "ALLOWED_ORIGINS",
     "crates/memstore-front/src/personal/status.rs": "DEPLOYMENT_CREDENTIAL EMBED LOG_FILE TELEMETRY",
 }

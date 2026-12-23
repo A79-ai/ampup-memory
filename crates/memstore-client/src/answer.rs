@@ -166,12 +166,9 @@ fn dir() -> PathBuf {
 
 /// The mode and where it came from: `AMPUP_MEMORY_AUTOANSWER`, else the saved choice, else shadow.
 fn mode_from() -> (Mode, &'static str) {
-    if let Some(m) = std::env::var("AMPUP_MEMORY_AUTOANSWER")
-        .ok()
-        .as_deref()
-        .and_then(Mode::parse)
-    {
-        return (m, "AMPUP_MEMORY_AUTOANSWER");
+    let set = &crate::settings::AUTOANSWER;
+    if let Some(m) = set.given().and_then(Mode::parse) {
+        return (m, set.name());
     }
     match std::fs::read_to_string(dir().join("mode"))
         .ok()
@@ -801,12 +798,9 @@ fn away_from() -> (Option<u64>, &'static str) {
             .ok()
             .map(|m| Some(m.clamp(1, AWAY_MAX_MINUTES)))
     };
-    if let Some(m) = std::env::var("AMPUP_MEMORY_AUTOANSWER_AWAY")
-        .ok()
-        .as_deref()
-        .and_then(parse)
-    {
-        return (m, "AMPUP_MEMORY_AUTOANSWER_AWAY");
+    let set = &crate::settings::AUTOANSWER_AWAY;
+    if let Some(m) = set.given() {
+        return (m.map(|m| m.clamp(1, AWAY_MAX_MINUTES)), set.name());
     }
     match std::fs::read_to_string(dir().join("away"))
         .ok()

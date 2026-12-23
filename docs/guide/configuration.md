@@ -294,14 +294,59 @@ its answer. Monitor `memstore_training_log_queue_total` by `outcome` (`written`,
 lose unwritten examples. Calls referencing episodes or runs, learning jobs and offline tools still
 write inline so deletion and replay can find their records immediately.
 
+## Recordings
+
+| Variable | What it does |
+|---|---|
+| `AMPUP_MEMORY_TRANSCRIBE` (off) | `elevenlabs`: transcribe audio and video added in Studio with ElevenLabs, which needs `ELEVENLABS_API_KEY`. Off, a recording is refused. |
+| `AMPUP_MEMORY_TRANSCRIBE_TIMEOUT_SECS` (120) | How long transcribing a recording added in one request may take, at least 5. One sent in parts has 30 minutes. |
+
+## Deployment agent
+
+Each has a flag of `ampup-memory agent` too, and
+[the agent's own page](../../tools/deploy/agent/README.md) says more.
+
+| Variable | What it does |
+|---|---|
+| `AMPUP_MEMORY_AGENT_IMAGE_REPOSITORY` | The only repository the engine may run from. Required. |
+| `AMPUP_MEMORY_AGENT_DEPLOYMENT`, `AMPUP_MEMORY_AGENT_CONTAINER` | The engine's Deployment and its container (both `memstore`). |
+| `AMPUP_MEMORY_AGENT_ALSO_DEPLOYMENTS` | More Deployments given the same version and flags, comma-separated. |
+| `AMPUP_MEMORY_AGENT_STATE` | Where the agent keeps its state (`agent.state.json` beside the telemetry spool). |
+| `AMPUP_MEMORY_AGENT_CREDENTIAL_SECRET` | The Kubernetes Secret the credential is mounted from, to rotate its key there. |
+| `AMPUP_MEMORY_CONTROL_PLANE_KEY`, `AMPUP_MEMORY_AGENT_TOFU` | The control plane's public key where the credential pins none; or `1`, to trust the first one seen. |
+| `AMPUP_MEMORY_AGENT_COSIGN_KEY`, `AMPUP_MEMORY_AGENT_ALLOW_UNSIGNED` | The public key images must be signed with; or `1`, to apply them unchecked. With neither, no upgrade is applied. |
+| `AMPUP_MEMORY_AGENT_SIGNATURE_REPOSITORY`, `AMPUP_MEMORY_AGENT_REGISTRY_AUTH` | Where the signatures are (the image repository), and how it is read: `gcp-metadata`, `ecr`, `anonymous` or `none` (by the registry's host). |
+| `AMPUP_MEMORY_AGENT_HEALTH_URL`, `AMPUP_MEMORY_AGENT_HEALTH_TOKEN_FILE` | The engine's health address, and a file with an admin key for it. |
+| `AMPUP_MEMORY_AGENT_ENGINE_URL`, `AMPUP_MEMORY_AGENT_ADMIN_KEY_FILE` | For support diagnostics: the engine (the health address's origin) and a file with its admin key. |
+| `AMPUP_MEMORY_AGENT_ROLLOUT_TIMEOUT_SECONDS` (1200) | How long a rollout may take before it is rolled back. Keep it above the Deployment's `progressDeadlineSeconds`. |
+| `AMPUP_MEMORY_AGENT_DRIFT_MODE` (`report`) | `repair` undoes changes others made to the workload. |
+| `AMPUP_MEMORY_AGENT_EMBED_PROVIDERS` (none) | The embeddings backends the control plane may choose. |
+| `AMPUP_MEMORY_AGENT_KUBE_API`, `AMPUP_MEMORY_AGENT_REGISTRY_URL` | For tests: another Kubernetes API or registry. |
+
 ## Client and hooks
+
+These are read on each person's machine, where a value that can't be read stops nothing: it is said on stderr, and a
+switch that limits something is taken as `off`.
 
 | Variable | What it does |
 |---|---|
 | `AMPUP_MEMORY_URL`, `AMPUP_MEMORY_ORG`, `AMPUP_MEMORY_TOKEN`, `AMPUP_MEMORY_SCOPE` | Where the hooks and `ampup-memory mcp` send, and as whom. |
-| `AMPUP_MEMORY_CAPTURE=off`, `AMPUP_MEMORY_RECALL=every`, `AMPUP_MEMORY_STARTER=off`, `AMPUP_MEMORY_TASK_CUTS=off` | What the hooks send. |
+| `AMPUP_MEMORY_CAPTURE=off` | Sessions aren't remembered: no trace, no transcript, no rules files. Advice and recall still work. |
+| `AMPUP_MEMORY_STARTER=off` | `CLAUDE.md`, `AGENTS.md` and rules files aren't imported. |
+| `AMPUP_MEMORY_TASK_CUTS=off` | A conversation stays one session, and its earlier messages aren't sent with each new one to see whether it starts a new task. |
+| `AMPUP_MEMORY_RECALL=every` | Recall facts on every prompt, not only a session's first (`first`, the default). |
+| `AMPUP_MEMORY_SPLIT` | For an eval harness: `test` sessions read advice and teach nothing, `train` ones teach. |
+| `AMPUP_MEMORY_AUTOANSWER` (the saved choice, else `shadow`) | Whether the memory answers in the person's place: `on`, `shadow` or `off`. Wins over `/ampup-memory:autoanswer`. |
+| `AMPUP_MEMORY_AUTOANSWER_AWAY` (the saved choice, else 10) | Minutes without a reply before Claude goes ahead with what it offered, 1 to 55, or `off`. |
+| `AMPUP_MEMORY_TEAM_SKILLS=off` | The team's skills aren't written into Claude Code's skills folder. |
+| `AMPUP_MEMORY_AIDER` (`aider`) | The command `ampup-memory-client aider` runs. |
+| `AMPUP_MEMORY_PERSONAL` | `1` or `0`: personal mode ([personal.md](personal.md)) on or off, whatever `personal.json` says. |
+| `AMPUP_MEMORY_LOCAL_PORT` | The local server's port (`personal.json`'s, else 8080). |
+| `AMPUP_MEMORY_CLIENT_UPDATE=off` | The client doesn't update itself. |
+| `AMPUP_MEMORY_VERSION` | The release the installers install; set, the client doesn't update itself. |
+| `AMPUP_MEMORY_CLIENT_REPO` (`A79-ai/ampup-memory`) | The repository client releases come from. |
+| `AMPUP_MEMORY_TELEMETRY_MANAGED=1` | In managed settings, as `ampup-memory-client managed-settings` writes it: an administrator sends everyone's OpenTelemetry export, so nobody is asked. |
 | `AMPUP_MEMORY_HOOKS=off` | The hooks do nothing at all (no session, advice, update check or call to any server); `status` still answers. For a harness run as a tool, such as a benchmark's `claude -p`. |
-| `AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS` (1800) | The oldest a step's advice may be when a hook hands it on. A turn's last step is checked at its Stop, so its advice waits for the person's next message; past this it is dropped, with a line on stderr and in `memstore doctor`'s last hook. `0` or `off`: no limit. Prompt advice and the notes handed at a session's start are not affected. |
 | `AMPUP_MEMORY_QUICK_RATE` (on) | A bare `+` or `-` typed as a prompt in Claude Code or Codex rates the session (never reaching the agent), and Stop tells the person so once a session, after a turn of five tool calls or more. `quiet`: no telling. `off`: neither; `+` and `-` go to the agent. The rating commands work either way. |
 | `AMPUP_MEMORY_AUTOSTART=0` | Never start the local server. Otherwise, where nothing names a server (no `AMPUP_MEMORY_URL`, no sign-in), a session's start and `ampup-memory-client mcp` start `ampup-memory serve --local --background` when nothing answers on 127.0.0.1:8080. Where `~/.ampup-memory/llm.json` doesn't exist, the first start saves the model the agent's environment names there first (as `service save-model`); the server never gets the key in its environment. |
 | `AMPUP_MEMORY_CONFIG_DIR` | Where contexts and sign-ins are kept (`~/.ampup-memory`). |

@@ -1107,14 +1107,9 @@ fn resolve_dir(dir: Option<&Path>) -> Result<PathBuf> {
 /// default, as a session's start finds it.
 fn local_port(flag: Option<u16>, dir: &Path) -> u16 {
     use memstore_client::local;
-    flag.or_else(|| {
-        std::env::var(local::PORT_VAR)
-            .ok()
-            .and_then(|p| p.trim().parse().ok())
-            .filter(|p: &u16| *p > 0)
-    })
-    .or_else(|| local::personal_file_in(dir).and_then(|f| f.port))
-    .unwrap_or(local::PORT)
+    flag.or_else(|| crate::settings::LOCAL_PORT.given())
+        .or_else(|| local::personal_file_in(dir).and_then(|f| f.port))
+        .unwrap_or(local::PORT)
 }
 
 /// Where a local store's search index lives, as `serve --local` puts it: `index` in its directory, or
