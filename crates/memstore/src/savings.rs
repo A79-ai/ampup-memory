@@ -319,7 +319,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
             trend,
         )
     })
-    .await?;
+    .await.map_err(crate::crash::stopped)?;
     let (
         saved,
         quality_answer,

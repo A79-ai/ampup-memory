@@ -1041,7 +1041,8 @@ pub(crate) async fn learn(
         all.extend(cards_from(&by_run, min_people, eval));
         all
     })
-    .await?;
+    .await
+    .map_err(crate::crash::stopped)?;
     let mut rows = vec![];
     for (s, episodes) in &scripts {
         rows.push(memstore_core::scripts::ScriptRow {

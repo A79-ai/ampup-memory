@@ -274,7 +274,7 @@ async fn rescore(
     .await;
     let (mut found, mut missing) = (vec![], 0);
     for r in read {
-        let (f, m) = r?;
+        let (f, m) = r.map_err(crate::crash::stopped)?;
         found.extend(f);
         missing += m;
     }

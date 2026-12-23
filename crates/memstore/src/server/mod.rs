@@ -16495,7 +16495,10 @@ async fn directory_change(
             }
             done
         });
-        return purging.await.context("the purge stopped")?;
+        return purging
+            .await
+            .map_err(crate::crash::stopped)
+            .context("the purge stopped")?;
     }
     if req["op"] == "clear_org" {
         // The operator empties an org's memory and keeps the org (`crate::offboard::clear_org`).
@@ -16542,7 +16545,10 @@ async fn directory_change(
             }
             done
         });
-        return clearing.await.context("the clear stopped")?;
+        return clearing
+            .await
+            .map_err(crate::crash::stopped)
+            .context("the clear stopped")?;
     }
     if req["op"] == "retract_facts" {
         return fact_retract::handle(state, &store, via, &req).await;
@@ -16612,7 +16618,10 @@ async fn directory_change(
             sweep_train_log(&state, Some(&org)).await;
             Ok(done)
         });
-        return deleting.await.context("the delete stopped")?;
+        return deleting
+            .await
+            .map_err(crate::crash::stopped)
+            .context("the delete stopped")?;
     }
     if req["op"] == "forget_repo_seeds" {
         // What repository seeding (removed) left in one scope, deleted for good: each person's copy of a repository's
@@ -16872,6 +16881,7 @@ async fn directory_change(
             done
         })
         .await
+        .map_err(crate::crash::stopped)
         .unwrap_or_else(|e| Err(anyhow::anyhow!("the delete stopped: {e}")))?
     } else {
         apply(&store, &actor, &change).await?
@@ -17312,7 +17322,7 @@ async fn export_telemetry(
                     *state.inventory.lock().unwrap() = Some(e);
                 }
                 Ok(Err(err)) => eprintln!("telemetry: no inventory: {err:#}"),
-                Err(err) => eprintln!("telemetry: no inventory: {err}"),
+                Err(err) => eprintln!("telemetry: no inventory: {}", crate::crash::stopped(err)),
             }
         }
         match telemetry_state(&state) {
