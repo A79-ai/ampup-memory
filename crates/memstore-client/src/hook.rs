@@ -190,6 +190,8 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
     // Whether the agent's `initialize` was answered here ([`unsigned_answer`]), and the sign-in it was answered for:
     // each one since is told to the agent, which then asks for the tools.
     let unsigned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Whether the server answered it: a sign-in lost after that leaves the agent the tools it has.
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut told = sign_in_at();
     loop {
         let line = tokio::select! {
@@ -257,15 +259,19 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
                 Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
             );
         }
-        let (client, out, unsigned) = (client.clone(), out.clone(), unsigned.clone());
+        let (client, out) = (client.clone(), out.clone());
+        let (unsigned, served) = (unsigned.clone(), served.clone());
         let answer = async move {
             let answer = match client.send("/mcp", &msg).await {
-                Ok(a) => a.filter(|_| asks),
-                // Only where the agent started so: a sign-in lost later leaves the tools it already has.
+                Ok(a) => {
+                    if msg["method"] == "initialize" {
+                        served.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    a.filter(|_| asks)
+                }
                 Err(e)
                     if !tool_call
-                        && (msg["method"] == "initialize"
-                            || unsigned.load(std::sync::atomic::Ordering::Relaxed))
+                        && !served.load(std::sync::atomic::Ordering::Relaxed)
                         && (client.unsigned_remote() || signed_out(&e)) =>
                 {
                     if msg["method"] == "initialize" {
