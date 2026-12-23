@@ -111,6 +111,10 @@ pub const ABOUT_SOURCE_TAIL: &str = "memstore:about";
 /// quote a session, so a purge of any of them takes it, as it takes a profile version ([`is_profile_source`]).
 pub const NOTES_DREAM_SOURCE_TAIL: &str = "memstore:dream";
 
+/// The source of the retired counts of how often a lesson was said again (`memstore::advice_recur`). They name
+/// sessions without saying whose, so forgetting anyone deletes them.
+pub const RECURRENCE_SOURCE: &str = "advice:recurrence";
+
 /// What follows a person in the source of their session transcripts' parts
 /// (`mcp:remember_memory:<them>:memstore:transcript:<harness>:<repo>:<session>`, `memstore::transcripts`): no note may
 /// take it. A retention rule whose prefix starts with it is for transcripts alone ([`retention::Retention`]).

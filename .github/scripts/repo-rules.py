@@ -65,7 +65,6 @@ SETTINGS_LEFT = {
     "crates/memstore/src/advice_generic.rs": "ADVICE_GENERIC_GATE",
     "crates/memstore/src/advice_loop.rs": "ADVICE_JUDGE ADVICE_JUDGE_AFTER_SECS ADVICE_JUDGE_MAX ADVICE_LEARN",
     "crates/memstore/src/advice_merge.rs": "ADVICE_MERGE",
-    "crates/memstore/src/advice_recur.rs": "ADVICE_RECUR_MIN ADVICE_RECUR_SESSIONS",
     "crates/memstore/src/advice_requests.rs": "ADVICE_REQUESTS_SECS",
     "crates/memstore/src/advice_route.rs":
         "ADVICE_ARRIVAL_MIN ADVICE_DECIDE_KINDS ADVICE_DECIDE_WAIT_SECS ADVICE_FIT_MIN ADVICE_FIT_ORDERS "
@@ -206,6 +205,7 @@ SETTINGS_LEFT = {
     "crates/memstore-client/src/hook_install.rs": "ORG SCOPE TEAM TOKEN URL",
     "crates/memstore-client/src/index.rs": "CAPTURE CONSOLE_URL",
     "crates/memstore-client/src/init.rs": "MANAGED_SETTINGS OTEL_INIT",
+    "crates/memstore-client/src/init/telemetry.rs": "ORG TELEMETRY_MANAGED URL",
     "crates/memstore-client/src/local.rs":
         "AUTOSTART CLIENT_UPDATE CONFIG_DIR CONTEXT DEFAULT_SERVER EMBED INSTALL INSTALL_DIR LLM LLM_COMMAND "
         "LLM_KEY LLM_MODEL LLM_URL LOCAL_PORT LOG_FILE ORG PERSONAL REPO SCOPE TEAM TELEMETRY TOKEN URL VERSION",

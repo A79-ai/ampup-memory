@@ -2274,6 +2274,8 @@ impl Store {
         let episodes = self.table(ns, EPISODES).await?;
         let rows = read_files(&episodes, HashMap::new()).await?;
         let (mut theirs_ids, mut others) = (HashSet::new(), HashSet::new());
+        // The retired recurrence counts, which may name their sessions: gone whoever is forgotten.
+        let mut counts = HashSet::new();
         // Ids with a row only they may read, and ids with a row someone else may read too.
         let (mut sole, mut shared) = (HashSet::new(), HashSet::new());
         for b in rows.values().flat_map(|v| v.iter()) {
@@ -2288,6 +2290,10 @@ impl Store {
                         false => shared.insert(id.clone()),
                     };
                 }
+                if source == crate::RECURRENCE_SOURCE {
+                    counts.insert(id);
+                    continue;
+                }
                 match authored(&source) {
                     true => theirs_ids.insert(id),
                     false => others.insert(id),
@@ -2297,7 +2303,7 @@ impl Store {
         // Theirs alone in every row: gone whoever wrote it.
         let sole: HashSet<String> = sole.difference(&shared).cloned().collect();
         let theirs = theirs_ids;
-        if theirs.is_empty() && sole.is_empty() {
+        if theirs.is_empty() && sole.is_empty() && counts.is_empty() {
             return Ok(Forgotten {
                 answers: asked,
                 feedback: voted,
@@ -2308,8 +2314,9 @@ impl Store {
         // An id another source shares (an episode written before `remember_memory` ids covered their
         // source, whose body someone else wrote too) stays, with its body; only the rows this person wrote go.
         let mut gone: HashSet<String> = theirs.difference(&others).cloned().collect();
-        gone.extend(sole.iter().cloned());
-        let authored_rows = |id: &str, source: &str| authored(source) || sole.contains(id);
+        gone.extend(sole.iter().chain(&counts).cloned());
+        let authored_rows =
+            |id: &str, source: &str| authored(source) || sole.contains(id) || counts.contains(id);
         let mut out = self
             .erase_in(ns, Erasure::rows(gone, &authored_rows), &quiet)
             .await?;

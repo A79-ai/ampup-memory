@@ -34,8 +34,7 @@
 //! `"trail"?: <entries>` lists at most that many of each lesson's trail entries per side (1 to 200), of the `limit`
 //! read, each trail counting the rest it left out in `cut`: a list shows the newest few, and a read of the lesson
 //! (`key`) the rest, from the same kept answer. `"light": true` leaves out what only a lesson's own page shows: its
-//! text (`lesson`) and how often its situation recurs (`recurrence`), most of a long list's bytes; a read of the
-//! lesson (`key`) brings them.
+//! text (`lesson`), most of a long list's bytes; a read of the lesson (`key`) brings it.
 //!
 //! Counted as the Advice page counts (`/browse {op: "advice_usage"}`): `"days"?: <1 to 3650>` counts only the
 //! sessions asked in the last that many days (all of them when absent), by the same cut `advice_usage` makes, so a
@@ -186,7 +185,6 @@ pub async fn run(
             }
             if light && let Some(o) = v.as_object_mut() {
                 o.remove("lesson");
-                o.remove("recurrence");
             }
             Ok(v)
         })
@@ -642,8 +640,8 @@ pub async fn again_after_changes(store: impl Fn() -> std::sync::Arc<Store>) {
 const PEOPLE_PARALLEL: usize = 8;
 
 /// Every lesson `reader` reads of `want`, each with its trails of the runs and sessions asked at `since` (µs) or
-/// later, as [`Full`] holds them. The sessions log and each person's lessons, the team's lessons with their evidence,
-/// and the lessons' recurrence are read side by side: none waits for another.
+/// later, as [`Full`] holds them. The sessions log and each person's lessons, and the team's lessons with their
+/// evidence, are read side by side: neither waits for the other.
 async fn full(
     store: &Store,
     session: &Session,
@@ -712,14 +710,7 @@ async fn full(
         );
         Ok::<_, anyhow::Error>(Some((listed, assigned, bar, tallies, line)))
     };
-    // Whether each lesson stops coming back where it is served ([`crate::advice_recur`]).
-    let recurrence_read = async {
-        crate::advice_recur::read(store, scope)
-            .await
-            .unwrap_or_default()
-    };
-    let (people_read, team_read, recurrence) =
-        tokio::join!(people_read, team_read, recurrence_read);
+    let (people_read, team_read) = tokio::join!(people_read, team_read);
     let (log, log_took, people, each, people_took) = people_read?;
     let team_read = team_read?;
     let read_took = build_started.elapsed();
@@ -731,13 +722,7 @@ async fn full(
         read.add(&owner, times, took);
         let runs = runs_of(&assigned);
         for l in listed.iter().filter(|l| want.holds(l)) {
-            if let Some(mut v) = lesson(l, Some(&owner), &runs, &trails, &me, reader, limit, since)
-            {
-                if let Some(r) =
-                    recurrence.get(&crate::advice_recur::note_ref(Some(&owner), &l.key))
-                {
-                    v["recurrence"] = crate::advice_recur::view(r);
-                }
+            if let Some(v) = lesson(l, Some(&owner), &runs, &trails, &me, reader, limit, since) {
                 owners.insert(owner.clone());
                 out.push(v);
             }
@@ -766,9 +751,6 @@ async fn full(
                     v["evidence"] = e;
                 } else if tallies.contains_key(&l.key) {
                     v["evidence"] = json!({"ratified": ratified});
-                }
-                if let Some(r) = recurrence.get(&l.key) {
-                    v["recurrence"] = crate::advice_recur::view(r);
                 }
                 out.push(v);
             }

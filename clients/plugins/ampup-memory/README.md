@@ -112,6 +112,10 @@ and outputs and Claude's answers, read by you and the org's admins, and is set i
 the memory has none of your sessions yet, whether to index your last 30 days of them. `ampup-memory-client telemetry on|off`
 switches the first at any time, and `/ampup-memory:index` does the second.
 
+To set all of this up for everyone, telemetry included, an admin pastes what `ampup-memory-client managed-settings` prints into
+Claude Code's managed settings; each person then only signs in
+([the guide](../../../docs/guide/coding-agents.md#claude-codes-own-telemetry-as-well)).
+
 While nobody is signed in on a machine, a session's start tells Claude to say once that `/ampup-memory:login` turns
 memory on. `/ampup-memory:status` (`ampup-memory-client doctor` in a terminal) checks it all.
 

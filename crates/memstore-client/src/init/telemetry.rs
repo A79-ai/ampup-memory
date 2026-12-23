@@ -2,11 +2,17 @@
 //! plugin already. `/ampup-memory:login` runs it after a sign-in: bare, to learn whether to ask the person and what
 //! would change; then `on` or `off` as they answer. The settings and the key are `init`'s own ([`super`]), so
 //! `init --remove` takes out what this put in, and the other way round.
+//!
+//! An administrator turns it on for everyone instead with what `managed-settings` prints ([`managed_settings`]): its
+//! helper ([`managed_headers`]) makes each person's key once they have signed in.
 
 use super::*;
 
 /// Kept beside the sign-in once a person turns the export down, so the next sign-in doesn't ask again.
 const DECLINED_FILE: &str = "telemetry-declined";
+
+/// In the managed settings' `env`: an administrator sends the export for everyone, so nobody here is asked.
+const MANAGED: &str = "AMPUP_MEMORY_TELEMETRY_MANAGED";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
 pub enum Switch {
@@ -49,6 +55,12 @@ fn goes_to(settings: &Path) -> Option<(String, String)> {
 /// One line on how it stands, starting `Telemetry: on`, `off`, `elsewhere` or `not offered`; for `off` and
 /// `elsewhere`, the ones to ask the person about, what it carries and the change to the settings follow.
 fn say(settings: &Path) -> Result<()> {
+    if managed() {
+        println!(
+            "Telemetry: on for everyone, set by your organization's administrator.\n{CARRIES}"
+        );
+        return Ok(());
+    }
     let p = match place() {
         Ok(p) => p,
         Err(why) => {
@@ -141,6 +153,11 @@ async fn on(settings: &Path) -> Result<()> {
 
 /// Turns the export off where `init` or this turned it on, revokes its key, and remembers the answer.
 async fn off(settings: &Path) -> Result<()> {
+    if managed() {
+        bail!(
+            "your organization's administrator sends telemetry for everyone: only they turn it off"
+        );
+    }
     client::write_private(DECLINED_FILE, "")?;
     let (was, old) = (goes_to(settings), older_key(settings));
     otel_remove(settings, None, false)?;
@@ -152,6 +169,106 @@ async fn off(settings: &Path) -> Result<()> {
         && let Some(k) = take_key(&server, &org)?
     {
         revoke(&server, &org, &k.name).await;
+    }
+    Ok(())
+}
+
+/// Whether an administrator's managed settings send the export for everyone: as Claude Code hands its commands their
+/// `env`, or, in a terminal, as the settings file on this machine or the ones claude.ai last delivered say.
+pub(super) fn managed() -> bool {
+    let set = |v: &Value| v["env"][MANAGED].as_str() == Some("1");
+    let delivered = crate::naming::home_dir()
+        .map(|h| claude_settings(&h, false).with_file_name("remote-settings.json"));
+    std::env::var(MANAGED).is_ok_and(|v| v == "1")
+        || super::managed_settings()
+            .into_iter()
+            .chain(delivered)
+            .any(|p| hook_install::read_json(&p).is_ok_and(|v| set(&v)))
+}
+
+/// `managed-settings`: Claude Code's managed settings that give everyone the plugin and the memory in use here and,
+/// with `export`, send each person's OpenTelemetry to it as theirs. Printed to be pasted, never written.
+pub fn managed_settings(export: bool) -> Result<()> {
+    let p = place().map_err(|why| anyhow::anyhow!("sign in to the org first: {why}"))?;
+    // Both go into a command every machine in the company runs.
+    let plain = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._:/[]".contains(c))
+    };
+    if !plain(&p.server) || !plain(&p.org) {
+        bail!("{} on {} can't be named in a command", p.org, p.server);
+    }
+    let mut doc = json!({
+        "extraKnownMarketplaces": {"ampup-memory": {
+            "source": {"source": "github", "repo": "A79-ai/ampup-memory"}, "autoUpdate": true,
+        }},
+        "enabledPlugins": {"ampup-memory@ampup-memory": true},
+        "env": {"AMPUP_MEMORY_URL": p.server, "AMPUP_MEMORY_ORG": p.org},
+    });
+    if export {
+        let env = doc["env"].as_object_mut().expect("an object above");
+        for (name, value) in otel_env(&p.server) {
+            env.insert(name.into(), json!(value));
+        }
+        // Each signal's own endpoint, and the headers, so that one a person has set for another backend neither takes
+        // this export elsewhere nor sends that backend's secret here.
+        for (name, path) in SIGNAL_ENDPOINTS.into_iter().zip(["/v1/traces", "/v1/logs"]) {
+            env.insert(name.into(), json!(format!("{}{path}", p.server)));
+        }
+        for name in std::iter::once(HEADERS).chain(SIGNAL_HEADERS) {
+            env.insert(name.into(), json!(format!("x-memstore-org={}", p.org)));
+        }
+        env.insert(MANAGED.into(), json!("1"));
+        doc[HELPER] = json!(managed_helper(&p.server, &p.org));
+    }
+    println!("{doc:#}");
+    eprintln!(
+        "\nPaste it into Claude Code's managed settings (claude.ai: Organization settings > Claude Code > Managed \
+         settings; an Owner can), merged with what is there. Each person then restarts Claude Code once, which loads the plugin, and runs \
+         /ampup-memory:login once.{}",
+        match export {
+            true => format!(
+                "\nNobody is asked about telemetry then, so tell people what is sent. {CARRIES}"
+            ),
+            false => String::new(),
+        }
+    );
+    Ok(())
+}
+
+/// The helper for every machine: the client where the plugin installs it, as a POSIX shell finds it, else as
+/// Windows' cmd does; before it is installed, no headers rather than an error in each session. cmd expands no `${HOME:?}`,
+/// and `?` is in no Windows file's name: a plain `$HOME` there would be a folder of that name in the repository the
+/// session runs in, and what it holds would run.
+fn managed_helper(server: &str, org: &str) -> String {
+    let args = format!("otel-headers {server} --org {org} --managed");
+    format!(
+        "\"${{HOME:?}}/.local/bin/ampup-memory-client\" {args} || \"%USERPROFILE%\\.local\\bin\\ampup-memory-client.exe\" \
+         {args} || echo {{}}"
+    )
+}
+
+/// `otel-headers --managed`: the headers with the signed-in person's own key, made the first time (their
+/// administrator turned the export on, so they aren't asked). Signed out, or where the server makes them no key, no
+/// headers: the server refuses the export, and it starts on its own once they sign in.
+pub async fn managed_headers(server: &str, org: &str) -> Result<()> {
+    let person = client::Credentials::load_for(server, Some(org))
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.api_key.is_none());
+    let key = match person {
+        true => own_key(server, org, false).await,
+        false => Err(anyhow::anyhow!("nobody is signed in to {org} on {server}")),
+    };
+    match key {
+        Ok(k) => println!(
+            "{}",
+            json!({"Authorization": format!("Bearer {}", k.key), "x-memstore-org": org})
+        ),
+        Err(e) => {
+            eprintln!("no telemetry: {e:#}");
+            println!("{{}}");
+        }
     }
     Ok(())
 }

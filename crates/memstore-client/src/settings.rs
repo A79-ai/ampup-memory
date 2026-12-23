@@ -336,6 +336,14 @@ static REMOVED: &[(&str, Gone)] = &[
         "AMPUP_MEMORY_AGGREGATES_KEEP_SECS",
         Gone::Now("nothing writes per-subject summaries"),
     ),
+    (
+        "AMPUP_MEMORY_ADVICE_RECUR_SESSIONS",
+        Gone::Now("nothing counts a note's lessons said again"),
+    ),
+    (
+        "AMPUP_MEMORY_ADVICE_RECUR_MIN",
+        Gone::Now("nothing counts a note's lessons said again"),
+    ),
 ];
 
 /// What the process's environment holds of [`REMOVED`].
