@@ -12680,9 +12680,19 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     };
     let page = async |s: &str, id: &str| -> String {
         let page = json!({"op": "conversation", "org": "acme", "id": id, "full": true});
-        let (status, said) = post(&format!("{s}/admin"), ADMIN_KEY, &page).await;
-        assert_eq!(status, 200, "{id}: {said}");
-        said
+        // The server lists what it just wrote once it has read it back.
+        let up = Instant::now();
+        loop {
+            let (status, said) = post(&format!("{s}/admin"), ADMIN_KEY, &page).await;
+            if status == 200 {
+                return said;
+            }
+            assert!(
+                up.elapsed() < Duration::from_secs(30),
+                "{id}: {status} {said}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     };
     let whole = |n: &str| {
         format!("User: xstays{n} is said\nUser: xback{n} is said\nUser: xagain{n} is said")
