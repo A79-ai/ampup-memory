@@ -3847,7 +3847,15 @@ async fn keep_conversation(
             }
         };
         // Whole text comes here only where nothing of the conversation was forgotten ([`forgot_some`]).
-        hold_record(store, scope, who.user(), asked_at, id, ep, BTreeSet::new()).await?;
+        let forgot = match part {
+            Some(_) => forgotten(
+                &*store.lagging_visibility(scope, MAIN).await?,
+                id,
+                who.user(),
+            ),
+            None => BTreeSet::new(),
+        };
+        hold_record(store, scope, who.user(), asked_at, id, ep, forgot).await?;
         s.conversation = Some(ep_id.into());
     }
     // The PRs it opened or pushed to so far, so what becomes of one finds the session while it is still open.
@@ -3899,27 +3907,36 @@ async fn taken(
     Ok(taken)
 }
 
-/// What their person forgot of session `id`'s conversation: every version of it kept whole ([`conversation_key`]) and
-/// every part of it ([`part_key`]) that its author forgot, under each id the session of `asker`'s goes by (a copy
-/// another server opened of it, [`named_copy`]). Not what a delete by source or retention took: what is sent after
-/// those is kept.
-pub(crate) fn forgotten(vis: &crate::Vis, id: &str, asker: &str) -> BTreeSet<String> {
+/// Every version on main of session `id`'s conversation, each with the part of it that it is, none where it is the
+/// conversation kept whole ([`conversation_key`]): under each id the session of `asker`'s goes by (a copy another server
+/// opened of it, [`named_copy`]).
+fn said_in<'a>(vis: &'a crate::Vis, id: &str, asker: &str) -> Vec<(Option<Part>, &'a str)> {
     let base = id
         .rsplit_once('.')
         .map(|(b, _)| b)
         .filter(|b| named_copy(b, asker) == id)
         .unwrap_or(id);
-    let mut out = BTreeSet::new();
+    let mut out = vec![];
     for id in [base, &named_copy(base, asker)] {
         let whole = conversation_key(id);
         for (k, versions) in vis.document_versions(&whole) {
-            if k == whole || part_of(id, k).is_some() {
-                let gone = versions.into_iter().filter(|v| vis.is_forgotten(v));
-                out.extend(gone.map(String::from));
+            let part = part_of(id, k);
+            if k == whole || part.is_some() {
+                out.extend(versions.into_iter().map(|v| (part, v)));
             }
         }
     }
     out
+}
+
+/// What their person forgot of session `id`'s conversation ([`said_in`]). Not what a delete by source or retention
+/// took: what is sent after those is kept.
+pub(crate) fn forgotten(vis: &crate::Vis, id: &str, asker: &str) -> BTreeSet<String> {
+    said_in(vis, id, asker)
+        .into_iter()
+        .filter(|(_, v)| vis.is_forgotten(v))
+        .map(|(_, v)| v.to_string())
+        .collect()
 }
 
 /// Whether some of session `id`'s conversation was forgotten ([`forgotten`]). From then on the memory takes no whole
@@ -3940,25 +3957,69 @@ pub const NOT_KEPT: &str = "The conversation sent with this call was not kept: p
 
 /// Those of `records` (each with its session, that session's asker, and what was forgotten of the session's
 /// conversation when the record was made, [`forgotten`]) made before something more of it was forgotten: they may say
-/// it. A part of the conversation is told by its entries instead ([`taken`]). Read from the tables as they are now:
-/// another server may have taken the forget.
+/// it. A part of the conversation is told from another by its entries ([`taken`]), so of it, only what was forgotten
+/// of the conversation kept whole counts. Read from the tables as they are now, since another server may have taken
+/// the forget; not where every record is a part of a session with nothing kept whole.
 async fn outdated<'a>(
     store: &Store,
     scope: &Scope,
     records: impl Iterator<Item = (&'a Episode, &'a str, &'a str, &'a BTreeSet<String>)>,
 ) -> Result<std::collections::HashSet<String>> {
-    let whole: Vec<_> = records
-        .filter(|(e, ..)| e.document.as_deref().and_then(session_part).is_none())
+    let part = |e: &Episode| e.document.as_deref().and_then(session_part).is_some();
+    let last = store.lagging_visibility(scope, MAIN).await?;
+    let records: Vec<_> = records
+        .filter(|(e, session, asker, _)| {
+            !part(e)
+                || said_in(&last, session, asker)
+                    .iter()
+                    .any(|(p, _)| p.is_none())
+        })
         .collect();
-    if whole.is_empty() {
+    if records.is_empty() {
         return Ok(Default::default());
     }
     let vis = store.fresh_visibility(scope, MAIN).await?;
-    Ok(whole
+    Ok(records
         .into_iter()
-        .filter(|(_, session, asker, knew)| !forgotten(&vis, session, asker).is_subset(knew))
+        .filter(|(e, session, asker, knew)| {
+            said_in(&vis, session, asker).iter().any(|(p, v)| {
+                vis.is_forgotten(v) && !knew.contains(*v) && (p.is_none() || !part(e))
+            })
+        })
         .map(|(e, ..)| e.episode_id.clone())
         .collect())
+}
+
+/// Whether `said`, a part of session `id`'s conversation as its hook sent it, says again some of what was forgotten of
+/// the conversation kept whole: a message of the person's or a telling line ([`TELLING`]) of its newest forgotten
+/// version. A whole text names no entries, so its own words are what tells; one whose text is gone tells nothing.
+async fn says_again(
+    store: &Store,
+    scope: &Scope,
+    asker: &str,
+    id: &str,
+    said: &str,
+) -> Result<bool> {
+    let vis = store.lagging_visibility(scope, MAIN).await?;
+    let newest = said_in(&vis, id, asker)
+        .into_iter()
+        .find(|(p, v)| p.is_none() && vis.is_forgotten(v))
+        .map(|(_, v)| v.to_string());
+    let Some(newest) = newest else {
+        return Ok(false);
+    };
+    let had = bodies(store, scope, vec![newest]).await?;
+    let had: Vec<String> = had
+        .into_values()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .collect();
+    let had: std::collections::HashSet<&str> =
+        had.iter().flat_map(|t| t.lines()).map(str::trim).collect();
+    Ok(said.lines().map(str::trim).any(|l| {
+        let tells = l.chars().count() >= TELLING
+            || l.starts_with("User: ") && l.split_whitespace().count() > 3;
+        tells && !cut_line(l) && had.contains(l)
+    }))
 }
 
 /// `ask`, a session's opening message, as a record of the session may say it: empty where it is in what was forgotten
@@ -4655,30 +4716,31 @@ fn past_cut<'a>(said: &'a str, had: &[String]) -> Option<&'a str> {
     Some(rest.trim())
 }
 
-/// When a person forgets episode `id` (`forget_memory`): where it is a part of a session's conversation, the other
-/// parts holding some of the same entries ([`placed`] keeps one whole that it can't cut), and where it is a version of
-/// a conversation kept as one document, its other versions, each the conversation up to an earlier point. They go with
-/// it in the same commit. [`is_theirs`] says which are the person's own.
-pub fn overlapping(vis: &crate::Vis, id: &str) -> Vec<String> {
+/// When `person` forgets episode `id` (`forget_memory`), what else of the same session's conversation says some of it:
+/// of a part, the other parts holding some of the same entries ([`placed`] keeps one whole that it can't cut) and every
+/// version of the conversation kept whole; of a version kept whole, the other versions and every part, since nothing in
+/// a whole text tells which entries it holds. They go with it in the same commit. [`is_theirs`] says which are the
+/// person's own.
+pub fn overlapping(vis: &crate::Vis, id: &str, person: &str) -> Vec<String> {
     let Some(doc) = vis.document_of(id) else {
         return vec![];
     };
-    let same = match session_part(doc) {
-        Some((session, part)) => vis
-            .document_versions(&format!("{}/", conversation_key(session)))
-            .into_iter()
-            .filter(|(k, _)| part_of(session, k).is_some_and(|p| p.overlaps(&part)))
-            .flat_map(|(_, v)| v)
-            .collect(),
-        None if crate::whole_conversation(doc) => vis
-            .document_versions(doc)
-            .into_iter()
-            .filter(|(k, _)| *k == doc)
-            .flat_map(|(_, v)| v)
-            .collect(),
-        None => vec![],
+    let (session, of) = match session_part(doc) {
+        Some((session, part)) => (session, Some(part)),
+        None if crate::whole_conversation(doc) => {
+            let session = doc.strip_prefix("sessions/");
+            let session = session.and_then(|d| d.strip_suffix("/conversation"));
+            (session.unwrap_or_default(), None)
+        }
+        None => return vec![],
     };
-    same.into_iter()
+    said_in(vis, session, person)
+        .into_iter()
+        .filter(|(part, _)| match (of, part) {
+            (Some(of), Some(p)) => p.overlaps(&of),
+            _ => true,
+        })
+        .map(|(_, v)| v)
         .filter(|v| *v != id && !vis.is_gone(v))
         .map(String::from)
         .collect()
@@ -4942,7 +5004,16 @@ pub async fn keep(
     let placed = match part {
         Some(p) => {
             let said = crate::hook::redact(&both_ends_of(conversation.trim(), MAX_TRANSCRIPT));
-            Some(Box::pin(placed(store, scope, who, id, p, said)).await?)
+            // Never kept, so its hook is told to go on after it.
+            if says_again(store, scope, who.user(), id, &said).await? {
+                Some(Placed {
+                    fill: None,
+                    gain: None,
+                    kept_to: p.to,
+                })
+            } else {
+                Some(Box::pin(placed(store, scope, who, id, p, said)).await?)
+            }
         }
         None => None,
     };
