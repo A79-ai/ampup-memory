@@ -121,6 +121,15 @@ const MEANWHILE_TRIES: u32 = 5;
 #[derive(Debug)]
 struct RewrittenMeanwhile(String);
 
+/// `e`, met by a pass of `ident` that has committed nothing: a file of the table that is gone was replaced by another
+/// rewrite, whose sweep deletes what it replaced at once.
+fn meanwhile(ident: &TableIdent, e: anyhow::Error) -> anyhow::Error {
+    match crate::retry::is_swept(&e) {
+        true => e.context(RewrittenMeanwhile(ident.to_string())),
+        false => e,
+    }
+}
+
 impl std::fmt::Display for RewrittenMeanwhile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -223,6 +232,8 @@ struct Rewritten {
     after: Digest,
     /// Rows carried over as they were committed meanwhile that `keep` drops: another pass removes them.
     late_dropped: usize,
+    /// Another rewrite landed on this one before the rows carried over were read: another pass checks them.
+    replaced: bool,
     /// Passes started again from a fresh read because another rewrite landed first.
     restarts: u32,
     /// Commit tries of the swap (1: the first landed; each more one lost to a writer's commit).
@@ -891,6 +902,27 @@ impl Store {
         }))
     }
 
+    /// The rows of `ns.name` as the catalog holds them now (`columns` of them; none: all), never this server's cached
+    /// ones: loaded and read again when a rewrite takes its files meanwhile.
+    async fn rows_now(
+        &self,
+        ns: &str,
+        name: &str,
+        columns: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>> {
+        crate::with_reloads(|| async {
+            let table = self.table(ns, name).await?;
+            match columns {
+                Some(_) => crate::scan_rows(&table, columns, None).await,
+                None => {
+                    let files = read_files(&table, HashMap::new()).await?;
+                    Ok(files.values().flat_map(|v| v.iter().cloned()).collect())
+                }
+            }
+        })
+        .await
+    }
+
     async fn load_fresh(&self, ident: &TableIdent) -> Result<iceberg::table::Table> {
         crate::with_retries(|| async { Ok(self.catalog().load_table(ident).await?) })
             .await
@@ -974,7 +1006,7 @@ impl Store {
             let swept = self.sweep_rewrite(&ident).await?;
             forget(self);
             step(&format!("sweep: deleted {swept} files; done"));
-            let again = r.late_dropped > 0;
+            let again = r.late_dropped > 0 || r.replaced;
             out = Some(match out {
                 None => r,
                 Some(o) => Rewritten {
@@ -1022,7 +1054,8 @@ impl Store {
         let Some(read_at) = table.metadata().current_snapshot().cloned() else {
             return Ok(None);
         };
-        let Some(list) = crate::manifest_list(&table, &read_at).await? else {
+        let lost = |e| meanwhile(ident, e);
+        let Some(list) = crate::manifest_list(&table, &read_at).await.map_err(lost)? else {
             anyhow::bail!("{ident} is encrypted: it can't be rewritten");
         };
         // Every manifest read, the base's too: one of them gone by the swap means another rewrite landed.
@@ -1033,13 +1066,13 @@ impl Store {
             .collect();
         let split = match tail {
             None => None,
-            Some(t) => match split_tail(&table, list.entries(), t).await? {
+            Some(t) => match split_tail(&table, list.entries(), t).await.map_err(lost)? {
                 Some(s) => Some(s),
                 None => return Ok(None),
             },
         };
         // The files are planned here and read as they are written (`stream_rows`), never held whole.
-        let (tasks, planned) = crate::plan_full(&table).await?;
+        let (tasks, planned) = crate::plan_full(&table).await.map_err(lost)?;
         let tasks = match &split {
             None => tasks,
             // The tail's files alone: the base is planned (its files listed), never read.
@@ -1083,7 +1116,8 @@ impl Store {
         // Not a compaction: whether anything goes is found out first, by a read that writes nothing.
         if !compact
             && stream_rows(&table, &tasks, &mut masks, keep, None)
-                .await?
+                .await
+                .map_err(lost)?
                 .dropped
                 .rows
                 == 0
@@ -1105,6 +1139,7 @@ impl Store {
         let io = table.file_io().clone();
         // Give up on this pass for sure (nothing of it can land): its files and its name go.
         let abandon = async |why: anyhow::Error| -> anyhow::Error {
+            let why = lost(why);
             let gone = async {
                 io.delete_prefix(format!("{dir}/")).await?;
                 self.update_props(ident, &[], std::slice::from_ref(&pending))
@@ -1139,7 +1174,11 @@ impl Store {
             kept.rows,
             written.len()
         ));
-        if !self.props_of(ident).await?.contains_key(&pending) {
+        let props = match self.props_of(ident).await {
+            Ok(p) => p,
+            Err(e) => return Err(abandon(e).await),
+        };
+        if !props.contains_key(&pending) {
             anyhow::bail!(
                 "{ident}: this rewrite was taken for one that died (not refreshed for an hour) and its files may be \
                  gone: nothing was committed"
@@ -1154,69 +1193,70 @@ impl Store {
         let mut swap_tries = 0u32;
         for attempt in 0u32.. {
             swap_tries = attempt + 1;
-            // Another rewrite committed and isn't swept yet: its sweep first (its mark names what it replaced).
-            if now.metadata().properties().contains_key(SWEEP_PROP) {
-                self.sweep_rewrite_but(ident, Some(&rewrite_id)).await?;
-            }
-            // Refreshed before each try (a pass not refreshed for an hour is taken for one that died), and checked:
-            // if a sweep took it for dead, its files may be gone, so nothing is committed.
-            // Only while the name is still there: a pass a sweep took for dead never names itself again.
-            let at = chrono::Utc::now().timestamp_millis().to_string();
-            let refreshed = match self.refresh_pending(ident, &pending, &at).await {
-                Ok(r) => r,
-                // Fenced (the writer lease lost) or the catalog failing: nothing of this try was sent.
-                Err(e) => {
-                    return Err(match unsure {
-                        true => e,
-                        false => abandon(e).await,
-                    });
+            // The table as it is now, and what was appended to it since the read.
+            let look = async {
+                // Another rewrite committed and isn't swept yet: its sweep first (its mark names what it replaced).
+                if now.metadata().properties().contains_key(SWEEP_PROP) {
+                    self.sweep_rewrite_but(ident, Some(&rewrite_id)).await?;
                 }
-            };
-            now = self.load_fresh(ident).await?;
-            if !refreshed || now.metadata().properties().get(&pending) != Some(&at) {
-                return Err(anyhow::anyhow!(
-                    "{ident}: this rewrite was taken for one that died (not refreshed for an hour) and its files may \
-                     be gone: nothing was committed"
-                ));
-            }
-            let current = now
-                .metadata()
-                .current_snapshot()
-                .context("the table lost its snapshots")?;
-            let list = crate::manifest_list(&now, current)
-                .await?
-                .context("the table is encrypted")?;
-            let paths: HashSet<&String> = list.entries().iter().map(|m| &m.manifest_path).collect();
-            carried = list
-                .entries()
-                .iter()
-                .filter(|m| !read.contains(&m.manifest_path))
-                .cloned()
-                .collect();
-            // Only appends since the read: every manifest read is still there, and none since deletes a file.
-            if !read.iter().all(|m| paths.contains(m))
-                || carried
+                // Refreshed before each try (a pass not refreshed for an hour is taken for one that died), and
+                // checked: if a sweep took it for dead, its files may be gone, so nothing is committed.
+                // Only while the name is still there: a pass a sweep took for dead never names itself again.
+                // An error: fenced (the writer lease lost) or the catalog failing, and nothing of this try was sent.
+                let at = chrono::Utc::now().timestamp_millis().to_string();
+                let refreshed = self.refresh_pending(ident, &pending, &at).await?;
+                now = self.load_fresh(ident).await?;
+                if !refreshed || now.metadata().properties().get(&pending) != Some(&at) {
+                    anyhow::bail!(
+                        "{ident}: this rewrite was taken for one that died (not refreshed for an hour) and its \
+                         files may be gone: nothing was committed"
+                    );
+                }
+                let current = now
+                    .metadata()
+                    .current_snapshot()
+                    .context("the table lost its snapshots")?;
+                let list = crate::manifest_list(&now, current)
+                    .await?
+                    .context("the table is encrypted")?;
+                let paths: HashSet<&String> =
+                    list.entries().iter().map(|m| &m.manifest_path).collect();
+                carried = list
+                    .entries()
                     .iter()
-                    .any(|m| m.content != ManifestContentType::Data || m.has_deleted_files())
-            {
-                // Started again from a fresh read only when nothing of this pass can land (its answer was never
-                // lost): a typed error says so.
+                    .filter(|m| !read.contains(&m.manifest_path))
+                    .cloned()
+                    .collect();
+                // Only appends since the read: every manifest read is still there, and none since deletes a file.
+                if !read.iter().all(|m| paths.contains(m))
+                    || carried
+                        .iter()
+                        .any(|m| m.content != ManifestContentType::Data || m.has_deleted_files())
+                {
+                    return Err(RewrittenMeanwhile(ident.to_string()).into());
+                }
+                for m in &carried {
+                    if !loaded.contains_key(&m.manifest_path) {
+                        let manifest = m
+                            .load_manifest(now.file_io())
+                            .await
+                            .with_context(|| format!("read {}", m.manifest_path))?;
+                        loaded.insert(m.manifest_path.clone(), manifest);
+                    }
+                }
+                anyhow::Ok(())
+            };
+            if let Err(e) = look.await {
+                // Started again from a fresh read ([`RewrittenMeanwhile`]) only when nothing of this pass can land
+                // (its answer was never lost).
                 return Err(match unsure {
-                    true => anyhow::anyhow!(
+                    true if e.is::<RewrittenMeanwhile>() => anyhow::anyhow!(
                         "{ident} was rewritten by something else meanwhile, and whether this rewrite's own commit \
                          landed is unknown: its new files were kept for a later sweep"
                     ),
-                    false => abandon(RewrittenMeanwhile(ident.to_string()).into()).await,
+                    true => e,
+                    false => abandon(e).await,
                 });
-            }
-            for m in &carried {
-                if !loaded.contains_key(&m.manifest_path) {
-                    let manifest = m
-                        .load_manifest(now.file_io())
-                        .await
-                        .with_context(|| format!("read {}", m.manifest_path))?;
-                    loaded.insert(m.manifest_path.clone(), manifest);
-                }
             }
             let late: Vec<&iceberg::spec::DataFile> = carried
                 .iter()
@@ -1315,106 +1355,119 @@ impl Store {
             .filter(|e| e.status() != ManifestStatus::Deleted)
             .map(|e| e.data_file().clone())
             .collect();
-        let committed = self.load_fresh(ident).await?;
-        let template = match planned.template {
-            Some(t) => Some(t),
-            None => crate::plan_full(&committed).await?.1.template,
-        };
-        let late_read = stream_rows(
-            &committed,
-            &scan_tasks(template.as_ref(), &late)?,
-            &mut vec![None; late.len()],
-            keep,
-            None,
-        )
-        .await?;
-        let late_digest = late_read.kept.plus(late_read.dropped);
-        let late_dropped = late_read.dropped.rows;
-        // A compaction reads the snapshot it committed back whole: exactly the rows read plus those carried over.
-        let after = kept.plus(late_digest);
-        // A tail compaction reads back all of it but the base, which must be there as it was: its manifests, and
-        // besides them exactly the files written and those carried over.
-        if let Some(s) = &split {
-            let ours = committed
-                .metadata()
-                .snapshots()
-                .find(|snap| {
+        // Read back from the table as committed. None: another rewrite of the table landed since and took this one's
+        // snapshot and files, so they can't be read.
+        let read_back = async {
+            let committed = self.load_fresh(ident).await?;
+            let template = match planned.template {
+                Some(t) => Some(t),
+                None => crate::plan_full(&committed).await?.1.template,
+            };
+            let late_read = stream_rows(
+                &committed,
+                &scan_tasks(template.as_ref(), &late)?,
+                &mut vec![None; late.len()],
+                keep,
+                None,
+            )
+            .await?;
+            let late_digest = late_read.kept.plus(late_read.dropped);
+            let late_dropped = late_read.dropped.rows;
+            // A compaction reads the snapshot it committed back whole: exactly the rows read plus those carried over.
+            let after = kept.plus(late_digest);
+            // A tail compaction reads back all of it but the base, which must be there as it was: its manifests, and
+            // besides them exactly the files written and those carried over.
+            if let Some(s) = &split {
+                let ours = committed.metadata().snapshots().find(|snap| {
                     snap.summary().additional_properties.get(REWRITE_ID_PROP) == Some(&rewrite_id)
-                })
-                .context("the committed snapshot is gone")?;
-            let list = crate::manifest_list(&committed, ours)
-                .await?
-                .context("the table is encrypted")?;
-            let listed: HashSet<&String> =
-                list.entries().iter().map(|m| &m.manifest_path).collect();
-            let mut merged: Vec<iceberg::spec::DataFile> = vec![];
-            for m in list.entries() {
-                if s.manifests
-                    .iter()
-                    .any(|b| b.manifest_path == m.manifest_path)
-                {
-                    continue;
-                }
-                let manifest = m
-                    .load_manifest(committed.file_io())
-                    .await
-                    .with_context(|| format!("read {}", m.manifest_path))?;
-                merged.extend(
-                    manifest
-                        .entries()
+                });
+                let Some(ours) = ours else {
+                    return Ok(None);
+                };
+                let list = crate::manifest_list(&committed, ours)
+                    .await?
+                    .context("the table is encrypted")?;
+                let listed: HashSet<&String> =
+                    list.entries().iter().map(|m| &m.manifest_path).collect();
+                let mut merged: Vec<iceberg::spec::DataFile> = vec![];
+                for m in list.entries() {
+                    if s.manifests
                         .iter()
-                        .filter(|e| e.status() != ManifestStatus::Deleted)
-                        .map(|e| e.data_file().clone()),
-                );
-            }
-            let paths: HashSet<&str> = merged.iter().map(|f| f.file_path()).collect();
-            let expected: HashSet<&str> =
-                written.iter().chain(&late).map(|f| f.file_path()).collect();
-            let base_there = s
-                .manifests
-                .iter()
-                .all(|b| listed.contains(&b.manifest_path));
-            let part = digest_files(&committed, template.as_ref(), &merged).await?;
-            if !base_there || paths != expected || part != after {
-                self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
-                    .await?;
-                anyhow::bail!(
-                    "the rewritten {ident} holds {part} besides its base (base kept: {base_there}), not the {kept} \
+                        .any(|b| b.manifest_path == m.manifest_path)
+                    {
+                        continue;
+                    }
+                    let manifest = m
+                        .load_manifest(committed.file_io())
+                        .await
+                        .with_context(|| format!("read {}", m.manifest_path))?;
+                    merged.extend(
+                        manifest
+                            .entries()
+                            .iter()
+                            .filter(|e| e.status() != ManifestStatus::Deleted)
+                            .map(|e| e.data_file().clone()),
+                    );
+                }
+                let paths: HashSet<&str> = merged.iter().map(|f| f.file_path()).collect();
+                let expected: HashSet<&str> =
+                    written.iter().chain(&late).map(|f| f.file_path()).collect();
+                let base_there = s
+                    .manifests
+                    .iter()
+                    .all(|b| listed.contains(&b.manifest_path));
+                let part = digest_files(&committed, template.as_ref(), &merged).await?;
+                if !base_there || paths != expected || part != after {
+                    self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
+                        .await?;
+                    anyhow::bail!(
+                        "the rewritten {ident} holds {part} besides its base (base kept: {base_there}), not the {kept} \
                      read plus the {late_digest} carried over: its replaced snapshots and files were kept, so it can \
                      be rolled back to them"
-                );
-            }
-        } else if compact {
-            let ours = committed
-                .metadata()
-                .snapshots()
-                .find(|s| {
+                    );
+                }
+            } else if compact {
+                let ours = committed.metadata().snapshots().find(|s| {
                     s.summary().additional_properties.get(REWRITE_ID_PROP) == Some(&rewrite_id)
-                })
-                .context("the committed snapshot is gone")?;
-            // Batch by batch, never the whole table at once.
-            let mut batches = committed
-                .scan()
-                .snapshot_id(ours.snapshot_id())
-                .select_all()
-                .build()?
-                .to_arrow()
-                .await?;
-            let mut whole = Digest::default();
-            while let Some(b) = batches.try_next().await? {
-                whole = whole.plus(digest_of(b).await?);
-            }
-            drop(batches);
-            if whole != after {
-                // Its files stay: the replaced snapshots keep theirs until someone looks.
-                self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
+                });
+                let Some(ours) = ours else {
+                    return Ok(None);
+                };
+                // Batch by batch, never the whole table at once.
+                let mut batches = committed
+                    .scan()
+                    .snapshot_id(ours.snapshot_id())
+                    .select_all()
+                    .build()?
+                    .to_arrow()
                     .await?;
-                anyhow::bail!(
-                    "the rewritten {ident} holds {whole}, not the {kept} read plus the {late_digest} carried over: \
+                let mut whole = Digest::default();
+                while let Some(b) = batches.try_next().await? {
+                    whole = whole.plus(digest_of(b).await?);
+                }
+                drop(batches);
+                if whole != after {
+                    // Its files stay: the replaced snapshots keep theirs until someone looks.
+                    self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
+                        .await?;
+                    anyhow::bail!(
+                        "the rewritten {ident} holds {whole}, not the {kept} read plus the {late_digest} carried over: \
                      its replaced snapshots and files were kept, so it can be rolled back to them"
-                );
+                    );
+                }
             }
-        }
+            anyhow::Ok(Some((late_digest, late_dropped)))
+        };
+        let checked = match read_back.await {
+            Err(e)
+                if crate::retry::is_swept(&e)
+                    && !has_rewrite(&self.load_fresh(ident).await?, &rewrite_id) =>
+            {
+                None
+            }
+            r => r?,
+        };
+        let (late_digest, late_dropped) = checked.unwrap_or_default();
         step(&format!(
             "catch-up: {} rows in {} files committed meanwhile, carried over as they are",
             late_digest.rows,
@@ -1431,8 +1484,9 @@ impl Store {
             files_after: written.len() + late.len() + split.as_ref().map_or(0, |s| s.base.len()),
             kept,
             late: late_digest,
-            after,
+            after: kept.plus(late_digest),
             late_dropped,
+            replaced: checked.is_none(),
             restarts: 0,
             swap_tries,
             base_files: split.as_ref().map_or(0, |s| s.base.len()),
@@ -1778,7 +1832,14 @@ impl Store {
     }
 
     /// [`Store::sweep_rewrite`], leaving the pass `own` (the caller's, still running) alone.
+    ///
+    /// Two may sweep one rewrite at once (the process that made it, and a server's maintenance that found its mark), and
+    /// another rewrite may land meanwhile: a file gone under this one means the table is loaded and looked at again.
     async fn sweep_rewrite_but(&self, ident: &TableIdent, own: Option<&str>) -> Result<usize> {
+        crate::with_reloads(|| self.sweep_rewrite_once(ident, own)).await
+    }
+
+    async fn sweep_rewrite_once(&self, ident: &TableIdent, own: Option<&str>) -> Result<usize> {
         let table = self.load_fresh(ident).await?;
         let io = table.file_io().clone();
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -2271,14 +2332,13 @@ impl Store {
             let entries = crate::split_list(acl);
             !entries.is_empty() && entries.iter().all(|e| theirs.contains(e))
         };
-        let episodes = self.table(ns, EPISODES).await?;
-        let rows = read_files(&episodes, HashMap::new()).await?;
+        let rows = self.rows_now(ns, EPISODES, None).await?;
         let (mut theirs_ids, mut others) = (HashSet::new(), HashSet::new());
         // The retired recurrence counts, which may name their sessions: gone whoever is forgotten.
         let mut counts = HashSet::new();
         // Ids with a row only they may read, and ids with a row someone else may read too.
         let (mut sole, mut shared) = (HashSet::new(), HashSet::new());
-        for b in rows.values().flat_map(|v| v.iter()) {
+        for b in &rows {
             for ((id, source), acl) in strings(b, "episode_id")
                 .into_iter()
                 .zip(strings(b, "source"))
@@ -2334,10 +2394,10 @@ impl Store {
         if !self.catalog().table_exists(&ident).await? {
             return Ok(vec![]);
         }
-        let files = read_files(&self.table(ns, name).await?, HashMap::new()).await?;
-        Ok(files
-            .values()
-            .flat_map(|v| v.iter())
+        Ok(self
+            .rows_now(ns, name, None)
+            .await?
+            .iter()
             .flat_map(|b| strings(b, "commit_id").into_iter().zip(strings(b, "body")))
             .collect())
     }
@@ -2367,8 +2427,7 @@ impl Store {
         if bodies.is_empty() {
             return Ok(());
         }
-        let ledger = read_files(&self.table(SYSTEM_NS, LEDGER).await?, HashMap::new()).await?;
-        let ledger: Vec<RecordBatch> = ledger.values().flat_map(|v| v.iter().cloned()).collect();
+        let ledger = self.rows_now(SYSTEM_NS, LEDGER, None).await?;
         let ledger = Ledger::from_batches(&ledger, ns);
         let (on_main, times) = (ledger.visible(MAIN), ledger.times());
         let named: Vec<_> = bodies
@@ -2462,7 +2521,7 @@ impl Store {
             return Ok(HashSet::new());
         }
         let mut lensed = HashSet::new();
-        for b in crate::scan_rows(&facts, Some(&["fact_id", "tags"]), None).await? {
+        for b in self.rows_now(ns, FACTS, Some(&["fact_id", "tags"])).await? {
             for (id, tags) in strings(&b, "fact_id")
                 .into_iter()
                 .zip(optional_strings(&b, "tags"))
@@ -2478,16 +2537,14 @@ impl Store {
             return Ok(HashSet::new());
         }
         // Read fresh, as [`Store::purgeable_in`] reads them.
-        let ledger = read_files(&self.table(SYSTEM_NS, LEDGER).await?, HashMap::new()).await?;
-        let ledger: Vec<RecordBatch> = ledger.values().flat_map(|v| v.iter().cloned()).collect();
+        let ledger = self.rows_now(SYSTEM_NS, LEDGER, None).await?;
         let ledger = Ledger::from_batches(&ledger, ns);
         let (committed, times) = (ledger.visible(MAIN), ledger.times());
         let cutoff = chrono::Utc::now().timestamp_micros() - grace.as_micros() as i64;
         let settled = |c: &str| {
             committed.contains(c) && (grace.is_zero() || times.get(c).is_some_and(|t| *t <= cutoff))
         };
-        let rows = read_files(&self.table(ns, RETRACTIONS).await?, HashMap::new()).await?;
-        let rows: Vec<RecordBatch> = rows.values().flat_map(|v| v.iter().cloned()).collect();
+        let rows = self.rows_now(ns, RETRACTIONS, None).await?;
         let (retracted, _) = crate::retracted_writes(&rows, &settled);
         // The erasure matches the ids as stored, text to text ([`Erasure::keep`]).
         lensed.retain(|f: &String| retracted.contains(&crate::FactId::from(f)));
@@ -2509,8 +2566,7 @@ impl Store {
             return Ok(HashSet::new());
         }
         // Read fresh, not from a cached snapshot: a retraction committed just now is purged too.
-        let ledger = read_files(&self.table(SYSTEM_NS, LEDGER).await?, HashMap::new()).await?;
-        let ledger: Vec<RecordBatch> = ledger.values().flat_map(|v| v.iter().cloned()).collect();
+        let ledger = self.rows_now(SYSTEM_NS, LEDGER, None).await?;
         let ledger = Ledger::from_batches(&ledger, ns);
         let committed = ledger.visible(MAIN);
         let times = ledger.times();
@@ -2520,8 +2576,7 @@ impl Store {
             if !self.catalog().table_exists(&ident).await? {
                 return Ok(vec![]);
             }
-            let files = read_files(&self.table(ns, name).await?, HashMap::new()).await?;
-            Ok(files.values().flat_map(|v| v.iter().cloned()).collect())
+            self.rows_now(ns, name, None).await
         };
         let (retractions, episodes) = (read(RETRACTIONS).await?, read(EPISODES).await?);
         let now = chrono::Utc::now().timestamp_micros();
@@ -2638,11 +2693,7 @@ impl Store {
         }
         let table = self.table(ns, EPISODES).await?;
         let mut records = vec![];
-        for b in read_files(&table, HashMap::new())
-            .await?
-            .values()
-            .flat_map(|v| v.iter())
-        {
+        for b in &self.rows_now(ns, EPISODES, None).await? {
             let (ids, sources) = (strings(b, "episode_id"), strings(b, "source"));
             for ((id, source), document) in ids
                 .into_iter()
@@ -2712,12 +2763,9 @@ impl Store {
             return Ok(HashSet::new());
         }
         // The two columns alone, never the whole table's rows.
-        let rows = crate::scan_rows(
-            &self.table(ns, EPISODES).await?,
-            Some(&["episode_id", "source"]),
-            None,
-        )
-        .await?;
+        let rows = self
+            .rows_now(ns, EPISODES, Some(&["episode_id", "source"]))
+            .await?;
         let matcher = crate::Targets::new(targets);
         Ok(rows
             .iter()
@@ -2737,12 +2785,7 @@ impl Store {
         if ids.is_empty() || !self.catalog().table_exists(&ident).await? {
             return Ok(0);
         }
-        let rows = crate::scan_rows(
-            &self.table(ns, FACTS).await?,
-            Some(&["source_episodes"]),
-            None,
-        )
-        .await?;
+        let rows = self.rows_now(ns, FACTS, Some(&["source_episodes"])).await?;
         Ok(rows
             .iter()
             .flat_map(|b| strings(b, "source_episodes"))
@@ -2892,9 +2935,8 @@ impl Store {
             && let Some(e) = erasure.as_mut()
             && e.stored.is_none()
         {
-            let episodes = self.table(ns, EPISODES).await?;
             e.stored = Some(
-                crate::scan_rows(&episodes, Some(&["episode_id"]), None)
+                self.rows_now(ns, EPISODES, Some(&["episode_id"]))
                     .await?
                     .iter()
                     .flat_map(|b| strings(b, "episode_id"))
@@ -2912,10 +2954,12 @@ impl Store {
                 ))
                 .await?
         {
-            let log = self.table(ns, QA_LOG).await?;
             let (gone, stored) = (&e.gone, e.stored.as_ref());
             let mut answers = HashSet::new();
-            for b in crate::scan_rows(&log, Some(&["answer_id", "episodes"]), None).await? {
+            for b in self
+                .rows_now(ns, QA_LOG, Some(&["answer_id", "episodes"]))
+                .await?
+            {
                 for (a, eps) in strings(&b, "answer_id")
                     .into_iter()
                     .zip(strings(&b, "episodes"))
@@ -3851,14 +3895,15 @@ async fn referenced(
     let reads = futures::stream::iter(out.lists.iter().cloned().map(|list| {
         let io = io.clone();
         async move {
-            if lenient && !io.exists(&list).await? {
-                return anyhow::Ok(vec![]);
-            }
-            let bytes = io
+            let bytes = match io
                 .new_input(&list)?
                 .read()
                 .await
-                .with_context(|| format!("read {list}"))?;
+                .map_err(anyhow::Error::from)
+            {
+                Err(e) if lenient && crate::retry::is_swept(&e) => return anyhow::Ok(vec![]),
+                r => r.with_context(|| format!("read {list}"))?,
+            };
             Ok(iceberg::spec::ManifestList::parse_with_version(&bytes, fv)?
                 .consume_entries()
                 .into_iter()
@@ -3874,14 +3919,10 @@ async fn referenced(
     let loads = futures::stream::iter(manifests.into_values().map(|m| {
         let io = io.clone();
         async move {
-            let io = &io;
-            if lenient && !io.exists(&m.manifest_path).await? {
-                return anyhow::Ok(vec![]);
-            }
-            let manifest = m
-                .load_manifest(io)
-                .await
-                .with_context(|| format!("read {}", m.manifest_path))?;
+            let manifest = match m.load_manifest(&io).await.map_err(anyhow::Error::from) {
+                Err(e) if lenient && crate::retry::is_swept(&e) => return anyhow::Ok(vec![]),
+                r => r.with_context(|| format!("read {}", m.manifest_path))?,
+            };
             Ok(manifest
                 .entries()
                 .iter()
@@ -4729,11 +4770,10 @@ async fn export_facts(
     vis: &crate::Vis,
     reader: Option<&crate::Principal>,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
-    let table = store.table(ns, FACTS).await?;
-    let rows = read_files(&table, HashMap::new()).await?;
+    let rows = store.rows_now(ns, FACTS, None).await?;
     let mut facts = vec![];
     let mut entities: BTreeMap<String, (Option<String>, usize)> = BTreeMap::new();
-    for b in rows.values().flat_map(|v| v.iter()) {
+    for b in &rows {
         for (commit, f) in crate::decode_facts(b, "source_episodes") {
             let shown = match reader {
                 None => {
@@ -4796,10 +4836,10 @@ async fn export_episodes(
     reader: Option<&crate::Principal>,
 ) -> Result<Vec<Value>> {
     let table = store.table(ns, EPISODES).await?;
-    let rows = read_files(&table, HashMap::new()).await?;
+    let rows = store.rows_now(ns, EPISODES, None).await?;
     // The newest committed row of each episode (an ACL change adds a row).
     let mut newest: BTreeMap<String, (i64, Value)> = BTreeMap::new();
-    for b in rows.values().flat_map(|v| v.iter()) {
+    for b in &rows {
         let (commit, id, source) = (
             strings(b, "commit_id"),
             strings(b, "episode_id"),

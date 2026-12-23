@@ -902,7 +902,7 @@ async fn token_request(endpoint: &str, form: &[(&str, String)]) -> Result<Value>
     Ok(body)
 }
 
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     let r = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).status()
     } else if cfg!(windows) {

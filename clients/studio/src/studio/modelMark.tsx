@@ -1,6 +1,9 @@
 // A model as a list shows it: its maker's mark and its version as words, "Opus 5.5" for claude-opus-5-5. The raw
 // name stays in the title, for whoever needs the exact id.
 
+import { useState } from "react";
+import { useSaved } from "../memory/saved";
+
 /** The makers' marks, from the shared app-assets bucket the welcome mail also draws its agents' marks from. */
 const ICONS = "https://storage.googleapis.com/app-assets-a79";
 export const CLAUDE_ICON = `${ICONS}/memory-agent-claude.png`;
@@ -47,12 +50,14 @@ export function versionOf(model: string): string {
 /** The mark and the version, with the raw id and the rest of its models on hover. */
 export function ModelMark({ models, compact }: { models: string[]; compact?: boolean }) {
   const [first, ...rest] = models;
+  // The marks are on the internet: where the reader has none, or in a saved page (it loads nothing), the plain one.
+  const [lost, setLost] = useState(!!useSaved());
   if (!first) return null;
   const maker = makerOf(first);
   return (
     <span className={`mm${compact ? " mm-compact" : ""}`} title={models.join("\n")} data-maker={maker?.id}>
-      {maker ? (
-        <img className="mm-icon" src={maker.icon} alt={maker.name} width={16} height={16} />
+      {maker && !lost ? (
+        <img className="mm-icon" src={maker.icon} alt={maker.name} width={16} height={16} onError={() => setLost(true)} />
       ) : (
         <span className="mm-icon mm-none" aria-hidden />
       )}

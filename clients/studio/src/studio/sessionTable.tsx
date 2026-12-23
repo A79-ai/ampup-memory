@@ -74,7 +74,8 @@ export function SessionTable({
   me: string;
   /** The chip column's heading ("Helped", "Outcome"). */
   chip: string;
-  onTrace: (id: string) => void;
+  /** Opens a session's trace; none, its request is plain text. */
+  onTrace?: (id: string) => void;
 }) {
   const graded = rows.some((r) => r.gradedBy !== undefined);
   return (
@@ -92,9 +93,13 @@ export function SessionTable({
         {rows.map((r) => (
           <tr key={r.id}>
             <td>
-              <button className="ap-link lv-q" onClick={() => onTrace(r.id)} title={r.question}>
-                {r.question || r.id.slice(0, 12)}
-              </button>
+              {onTrace ? (
+                <button className="ap-link lv-q" onClick={() => onTrace(r.id)} title={r.question}>
+                  {r.question || r.id.slice(0, 12)}
+                </button>
+              ) : (
+                <span title={r.id}>{r.question || r.id.slice(0, 12)}</span>
+              )}
               {r.aside && <span className="ap-muted ap-small"> · {r.aside}</span>}
             </td>
             <td>{r.user ? <Person id={r.user} you={same(r.user, me)} /> : <span className="ap-muted">—</span>}</td>

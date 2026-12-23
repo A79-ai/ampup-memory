@@ -1,7 +1,8 @@
 # The on-prem image, us-docker.pkg.dev/devragapp/onprem/ampup-memory:<tag> for linux/amd64 and linux/arm64: the
-# server, its model and a forwarder to its API-key-only port in one container (tools/deploy/docker/onprem.Dockerfile),
-# for a customer's VM. Built from a server release's own Linux archives (ampup-memory-cloud-<target>.tar.gz, as
-# published), never compiled again.
+# server, its model, its client (the CLI an admin runs it with) and a forwarder to its API-key-only port in one container
+# (tools/deploy/docker/onprem.Dockerfile), for a customer's VM. Built from a server release's own Linux archives
+# (ampup-memory-cloud-<target>.tar.gz, and the client in ampup-memory-<target>.tar.gz, as published), never compiled
+# again.
 #
 # It runs two ways:
 # - from release.yml, after each server release is published;
@@ -102,19 +103,24 @@ jobs:
       - name: Build, check and push by digest
         run: |
           archive=ampup-memory-cloud-${{ matrix.target }}.tar.gz
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D dist -p "$archive" -p "$archive.sha256" -p "$archive.sig"
-          (cd dist && sha256sum -c "$archive.sha256")
+          # The client of the same release: a server's archives other than the cloud one carry it.
+          client=ampup-memory-${{ matrix.target }}.tar.gz
           # A release's sha256 comes from the release itself, so only its signature (release.yml's publish job, with
           # the key install.sh carries the public half of) tells the archive it built from one swapped in afterwards.
           # No signature, or one that doesn't verify: no image.
           sed -n "/^release_key='/,/-----END PUBLIC KEY-----'/p" install.sh | sed "s/^release_key='//; s/'\$//" \
             > "$RUNNER_TEMP/release-key.pub.pem"
-          test -s "dist/$archive.sig"
-          openssl dgst -sha256 -verify "$RUNNER_TEMP/release-key.pub.pem" -signature "dist/$archive.sig" "dist/$archive"
+          for a in "$archive" "$client"; do
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D dist -p "$a" -p "$a.sha256" -p "$a.sig"
+            (cd dist && sha256sum -c "$a.sha256")
+            test -s "dist/$a.sig"
+            openssl dgst -sha256 -verify "$RUNNER_TEMP/release-key.pub.pem" -signature "dist/$a.sig" "dist/$a"
+          done
           ctx=$RUNNER_TEMP/image
           mkdir -p "$ctx/bin/${{ matrix.arch }}" "$ctx/doc"
           tar -xzf "dist/$archive" -C "$ctx/bin/${{ matrix.arch }}" ampup-memory
           ln -s ampup-memory "$ctx/bin/${{ matrix.arch }}/memstore"
+          tar -xzf "dist/$client" -C "$ctx/bin/${{ matrix.arch }}" ampup-memory-client
           tar -xzf "dist/$archive" -C "$ctx/doc" LICENSE NOTICE THIRD-PARTY-NOTICES.txt
           cp tools/deploy/docker/onprem-SOURCE-OFFER.txt "$ctx/doc/"
           cp tools/deploy/docker/onprem-entrypoint.sh "$ctx/"
@@ -122,10 +128,12 @@ jobs:
           docker buildx create --use --driver docker-container
           docker buildx build --platform "linux/${{ matrix.arch }}" --load -t onprem:check "${labels[@]}" \
             -f tools/deploy/docker/onprem.Dockerfile "$ctx"
-          # As it ships: the version, the model with no network, the package list and source offer, and the server
-          # answering through the forwarder on 8090 from a fresh data folder (any HTTP answer is the server's: the
-          # forwarder alone gives none).
+          # As it ships: the server's and the client's version, the model with no network, the package list and source
+          # offer, and the server answering through the forwarder on 8090 from a fresh data folder (any HTTP answer is
+          # the server's: the forwarder alone gives none), then signed in to from inside the container, as its admin does.
           v=$(docker run --rm --network none onprem:check --version | cut -d' ' -f2)
+          test "$v" = "$TAG"
+          v=$(docker run --rm --network none --entrypoint ampup-memory-client onprem:check --version | cut -d' ' -f2)
           test "$v" = "$TAG"
           docker run --rm --network none onprem:check embed offline check
           docker run --rm --entrypoint /bin/sh onprem:check -c \
@@ -138,6 +146,11 @@ jobs:
           done
           docker logs onprem-check
           test "$code" != 000
+          # A release from before the client had `admin` ships it without.
+          if docker exec onprem-check ampup-memory-client admin --help > /dev/null 2>&1; then
+            docker exec onprem-check ampup-memory-client admin login --url http://127.0.0.1:8081 --key-file /data/admin.key
+            docker exec onprem-check ampup-memory-client admin status
+          fi
           docker rm -f onprem-check
           token=$(.github/scripts/gcp-token.sh "$GCP_PROVIDER" "$GCP_SA")
           echo "::add-mask::$token"

@@ -164,6 +164,61 @@ ampup-memory workspace gc                                   # delete those past 
 
 `ampup-memory-client` has `join`, `hook`, `mcp`, `doctor` and `metric`.
 
+### Administering a local server: `ampup-memory-client admin`
+
+A `serve --local` server with a keyed port writes an admin key to `DIR/admin.key` (mode 0600) at its first start, and
+logs only where it is. The key is named `admin` (`admin_2`, ... where a key of that name is there already). It is taken
+on the keyed port alone, where it also reaches the management routes (`/admin`, `/browse`, `/learn`, `/skills/review`,
+`/about`) and the empty page `--html` saves into (`/studio/saved.html`); reader and writer keys are refused there (403). Lost, make another on the server's own port: `ampup-memory
+apikey create --name N --role admin --local-server http://127.0.0.1:<port>`; `revoke` the old one.
+`AMPUP_MEMORY_ADMIN_KEY` sets the first key instead of a generated one. The first key is made once
+(`DIR/admin.key.made`): a later start never makes another, nor brings back a revoked one. `login` refuses plain `http://`
+to another machine unless given `--allow-http` (`AMPUP_MEMORY_ADMIN_ALLOW_HTTP=1`): use https or an ssh tunnel to
+`127.0.0.1`.
+
+The console's pages are commands of the same names. A page's name alone is its list. Output is a table at a terminal
+(times in UTC), and JSON otherwise or with `--json`: a list is always an array. Exit codes: 2 usage, 3 refused, 4 not
+found, 5 can't connect. A change that can't be undone asks first; without a terminal it needs `--yes`.
+
+| Command | What it does |
+|---|---|
+| `admin login --url U (--key-file F \| --key-stdin) [--name N]`, `logout`, `status` | Save a server and its admin key (`~/.ampup-memory/admin.json`, 0600), checked first. `AMPUP_MEMORY_ADMIN_URL` with `AMPUP_MEMORY_ADMIN_KEY` take its place. |
+| `admin overview [--days D] [--daily]` | What the memory holds, how its sessions went, and what waits for you. |
+| `admin import FILE\|URL... [--wait]` | Add files (text, Markdown, CSV, JSON, YAML, PDF, Word) or public https pages, which the server fetches. `--wait` says how many facts each gave. |
+| `admin search WORDS... [--limit N]` | Search as an agent does. No model is asked. |
+| `admin advice [list [--status served\|unserved\|held\|ratified\|review] [--sort served\|helped\|recent] [--days D] [--search T]]`, `show KEY`, `edit KEY [--file F]`, `hold\|release\|ratify KEY...` | What it learned. KEY is `category/situation`. `hold`, `release` and `ratify` are for shared org advice. |
+| `admin skills [list [--proposed]]`, `show\|review\|approve\|undo NAME` | Skills, how the sessions that used them went, and revisions. `review` needs a learning model. |
+| `admin facts [list [--entity E] [--type T] [--predicate P] [--source S] [--search T] [--status open\|ended] [--since DATE] [--limit N]]`, `entities [TYPE]`, `show ENTITY`, `add ENTITY PREDICATE VALUE [--note N]`, `retract ID... [--reason R]` | What it knows. |
+| `admin episodes [list [--kind K] [--source S] [--about E] [--since DATE] [--until DATE] [--limit N]]`, `show ID` | The source records it was given. |
+| `admin traces [list [--days D] [--type session\|model] [--outcome good\|bad\|unclear\|open] [--agent A] [--person P] [--by person\|script] [--search T] [--limit N]]`, `show ID`, `review ID --good\|--bad [--reason R]` | Agents' sessions and OpenTelemetry model calls. `review` grades a session for advice to learn from. |
+| `admin feed` | The agent sessions open now (the `live_feed` setting turns it on). |
+| `admin review`, `review conflicts [resolve A B --keep A \| --value V]`, `review dream [apply\|undo\|dismiss ID \| now]`, `review proposals [show\|approve\|reject ID]` | What waits for a decision. |
+| `admin context [show]`, `edit [--file F]`, `history`, `approve [--file F]`, `reject` | Who you are, read by the models before they learn. |
+| `admin models [list]`, `set JOB=MODEL... [--dry-run]`, `reset JOB...` | The model each job uses, by the name the server's own gateway knows (`AMPUP_MEMORY_LLM_URL`). |
+| `admin ontology` | The types facts are about. |
+| `admin about [show]`, `set [--name N] [--call-me C] [--work W]`, `add TEXT`, `forget LINE` | What agents are told about you. On a local server every key's agents are told it. |
+| `admin keys list\|create --name N --role reader\|writer\|admin\|revoke N` | The server's keys; a new key is printed once. |
+| `admin settings get\|keys\|set k=v... [--dry-run]\|diff -f F\|apply -f F [--dry-run]\|edit` | The server's settings, applied on the next request with no restart. `apply` sets what the file names and never unsets. `advice` and `skill_review` are always on locally and refused. |
+| `admin forget source PREFIX [--dry-run]` | Forget what a source taught. |
+| `admin api admin\|browse OP [JSON \| @file]` | Any other op, as JSON. |
+
+With the `activity` setting off, sessions and what is counted from them are hidden from the admin too: `overview` leaves
+them out and `traces list` lists model calls alone.
+
+`advice list|show` and `traces list|show` also save what they read as a page, the Studio's own Advice or Traces page
+with nothing to change in it:
+
+```bash
+ampup-memory-client admin traces show ID --html trace.html                    # one file, to open in any browser
+ampup-memory-client admin advice list --web [--port P]                        # the same page, on 127.0.0.1 until Ctrl-C
+docker exec ampup-memory ampup-memory-client admin advice list --html - > advice.html   # from inside a container
+```
+
+The file holds the data, so it needs no server, key or network, and it is as private as what it shows: it is written
+0600. A list's page opens each item it lists (`--limit` for traces, 50 by default); a session's full transcript and a
+note's earlier versions are saved by `show`. The Advice page sorts, filters and searches itself, so `--status`, `--sort`
+and `--search` are refused with it. It needs a server built with the Studio, as the releases are.
+
 ## People, orgs and access
 
 | Command | What it does |

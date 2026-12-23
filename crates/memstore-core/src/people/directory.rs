@@ -154,10 +154,10 @@ pub const INSTRUCTIONS: &[&str] = &["", "default", "purpose"];
 /// version: an older reader that meets it stops folding there (it serves the directory as of the change
 /// before, signs no one in, refuses directory writes, and raises `memstore_directory_blocked`). Only a
 /// change that needs it is written at it ([`SOURCES_VERSION`], [`PURGE_VERSION`], [`USERS_VERSION`],
-/// [`PERSONAL_VERSION`], [`SIGNIN_VERSION`], [`TENANTS_VERSION`], [`READERS_VERSION`]); every
+/// [`PERSONAL_VERSION`], [`SIGNIN_VERSION`], [`TENANTS_VERSION`], [`READERS_VERSION`], [`ADMIN_KEY_VERSION`]); every
 /// other change stays at 1, so an older reader folds on until a change it would get wrong. An op this
 /// engine doesn't know stops the fold too, whatever its version ([`OPS`]).
-pub const EVENT_VERSION: i64 = 8;
+pub const EVENT_VERSION: i64 = 9;
 
 /// The version of a change whose op is newer than this engine ([`OPS_VERSION`] and up). From this engine on,
 /// every engine stops folding at an op it doesn't know, at any version; an engine before it reads at most
@@ -294,6 +294,10 @@ pub const TENANTS_VERSION: i64 = 7;
 /// The version of a `key.create` whose ingest key is made with readers ([`ServiceKey::readers`]): an engine before it
 /// would fold the key without them, and pass what it sends to readers its maker didn't name.
 pub const READERS_VERSION: i64 = 8;
+
+/// The version of a `key.create` that makes an admin key ([`KeyRole::Admin`]): an engine before it can't read the
+/// role, and must stop folding there rather than skip the key or take it for another role.
+pub const ADMIN_KEY_VERSION: i64 = 9;
 
 /// The longest a personal key may live, in seconds: it is a person's bearer, so it always expires.
 pub const PERSONAL_KEY_MAX_SECS: i64 = 365 * 24 * 3600;
@@ -851,6 +855,11 @@ pub enum KeyRole {
     /// sessions only (a CI job recording a pull request's review as the request's author): the request is then
     /// that member's. As itself it reads and writes nothing.
     Recorder,
+    /// A local server's own admin (`serve --local`), taken on its keyed port only: it reads and writes the whole
+    /// memory and runs the local caller's `/admin` and `/browse` ops, as the server's own port does for whoever
+    /// reaches it. Org-wide only: no team, sources, readers or hold. Never taken anywhere else. Written at
+    /// [`ADMIN_KEY_VERSION`].
+    Admin,
 }
 
 impl KeyRole {
@@ -861,6 +870,7 @@ impl KeyRole {
             KeyRole::Ingest => "ingest",
             KeyRole::Directory => "directory",
             KeyRole::Recorder => "recorder",
+            KeyRole::Admin => "admin",
         }
     }
 
@@ -871,8 +881,9 @@ impl KeyRole {
             "ingest" => Ok(KeyRole::Ingest),
             "directory" => Ok(KeyRole::Directory),
             "recorder" => Ok(KeyRole::Recorder),
+            "admin" => Ok(KeyRole::Admin),
             _ => anyhow::bail!(
-                "a key's role is reader, writer, ingest, directory or recorder, got {s:?}"
+                "a key's role is reader, writer, ingest, directory, recorder or admin, got {s:?}"
             ),
         }
     }
@@ -1171,9 +1182,10 @@ pub struct SignIn {
     /// the member's work, never the member's own words, so nothing is kept as theirs from it (`memstore::keep`).
     pub recorded: bool,
     /// The one caller of a `serve --local` server, which owns the data directory it serves: the admin of this org
-    /// (the one it serves), as if the directory said so, and of no other. The directory holds no such org: a
-    /// local store has no people to list, so its settings stay the defaults and nobody else is a member. Only
-    /// the server sets it, for its fixed caller on a loopback-only server; nothing a request says sets it.
+    /// (the one it serves), as if the directory said so, and of no other. The directory holds that org (the default
+    /// one) with no people, so nobody else is a member; its settings and keys are that caller's to set. Only
+    /// the server sets it, for its fixed caller on a loopback-only server, and for its keyed port's admin key
+    /// ([`KeyRole::Admin`]), the one key that stands for that caller; nothing else a request says sets it.
     pub local_admin: Option<String>,
     /// Signed in with a provisioner key (the keys file's `"provisioner": true`): a sign-up service's, named by its
     /// keys-file row's id. It creates orgs, finishes setting up those it created (a built-in schema too, while one
@@ -5927,6 +5939,11 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     "a directory key manages the whole org's members and teams: leave out the team"
                 );
             }
+            if *role == KeyRole::Admin && (team.is_some() || *held) {
+                invalid!(
+                    "an admin key manages a local server's whole memory on its keyed port: no team, and not held"
+                );
+            }
             if let Some(t) = team {
                 has_team(t)?;
             }
@@ -5984,6 +6001,9 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if !detail.readers.is_empty() {
                 e.version = READERS_VERSION;
+            }
+            if *role == KeyRole::Admin {
+                e.version = e.version.max(ADMIN_KEY_VERSION);
             }
             if detail.owner.is_some() {
                 e.user = detail.owner.clone();

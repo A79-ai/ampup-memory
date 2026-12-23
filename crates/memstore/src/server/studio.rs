@@ -27,6 +27,10 @@ const CSP: &str = "default-src 'self'; connect-src 'self'; \
                    img-src 'self' data: https://storage.googleapis.com/app-assets-a79/; style-src 'self'; \
                    font-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
+/// The page the client writes an admin's reads into, whole in one file with no data of its own
+/// (`clients/studio/vite.saved.config.ts`): the one file of the Studio's the keyed port answers, to its admin key.
+pub(super) const SAVED: &str = "/studio/saved.html";
+
 /// Whether this binary carries a build of the Studio.
 pub fn built() -> bool {
     !FILES.is_empty()

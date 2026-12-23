@@ -400,8 +400,8 @@ impl std::fmt::Display for Scope {
 pub use fact_id::FactId;
 pub use fact_rows::{DecodedFact, FactRows};
 pub use memstore_client::{check_name, naming, settings};
-pub(crate) use retry::with_retries;
 pub use retry::{is_transient, wait_hint};
+pub(crate) use retry::{with_reloads, with_retries};
 pub use shared_str::SharedStr;
 
 /// Who is reading. Groups come from the customer's IdP (SCIM); the engine defines none. They are the
@@ -4657,6 +4657,12 @@ impl Vis {
         };
         let text = forgettable(text);
         theirs.iter().any(|q| text.contains(q.as_str()))
+    }
+
+    /// Whether a text from `source` may hold a sentence its sayer forgot ([`Vis::holds_forgotten`]): its sayer forgot
+    /// something. Of any other source no text does, whatever it says, so it is shown without reading it to know.
+    pub fn may_hold_forgotten(&self, source: &str) -> bool {
+        !self.forgotten.is_empty() && self.forgotten.contains_key(&origin::sayer_id(source))
     }
 
     pub fn episode_sayer(&self, episode: &str) -> Option<u64> {
@@ -17434,7 +17440,8 @@ async fn refresh(catalog: &dyn Catalog, cache: &Cache, ns: &str, name: &str) -> 
     let _running = running::running(format!("table load {ns}.{name}"));
     let waited = Instant::now();
     loop {
-        match with_retries(|| refresh_once(catalog, cache, ns, name)).await {
+        let load = || with_retries(|| refresh_once(catalog, cache, ns, name));
+        match with_reloads(load).await {
             Err(e)
                 if ns == SYSTEM_NS
                     && name == LEDGER
@@ -17668,7 +17675,7 @@ async fn load_plan(
 ) -> Result<Plan> {
     // Named in a memory jump's line while it loads.
     let _running = running::running(format!("facts plan {ns} ({why})"));
-    with_retries(|| load_plan_once(catalog, ns, base, why)).await
+    with_reloads(|| with_retries(|| load_plan_once(catalog, ns, base, why))).await
 }
 
 async fn load_plan_once(
@@ -18858,14 +18865,14 @@ pub async fn scan_rows(
     if table.metadata().current_snapshot().is_none() {
         return Ok(vec![]);
     }
-    let mut scan = match columns {
+    let scan = || match columns {
         Some(c) => table.scan().select(c.iter().copied()),
         None => table.scan().select_all(),
     };
-    if let Some(f) = filter {
-        scan = scan.with_filter(f);
-    }
-    let tasks = planned(scan.build()?).await?;
+    let tasks = match filter {
+        Some(f) => planned(scan().with_filter(f).build()?).await?,
+        None => planned_whole(table, || Ok(scan().build()?)).await?,
+    };
     let reads = tasks.into_iter().map(|t| read_task(table, t));
     Ok(futures::future::try_join_all(reads)
         .await?

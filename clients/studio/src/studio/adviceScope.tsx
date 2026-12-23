@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import "./advice-page.css";
 import { useChoice, useOption } from "../memory/hashOptions";
+import { useSaved } from "../memory/saved";
 
 // What every total in Advice is counted over: one window (`days` in the link: 7, 30, 90 or all; 30 when it names none)
 // and one set of notes (the team's and the reader's own, or for the org's admins one person's own in the reader's
@@ -37,7 +38,9 @@ const ME = "me";
 export function useAdviceScope(admin: boolean, everyone = false) {
   const [range, setRange] = useChoice("days", RANGE_IDS, "30");
   const [picked, setPicked] = useOption("person", everyone ? EVERYONE : "");
-  const days = (RANGES.find((r) => r.id === range) ?? RANGES[1]).days;
+  // A saved page counts over the window it was saved with.
+  const saved = useSaved();
+  const days = saved ? saved.days : (RANGES.find((r) => r.id === range) ?? RANGES[1]).days;
   const person =
     picked === ME ? "" : picked === EVERYONE ? (everyone ? EVERYONE : "") : admin ? picked : "";
   // The reader's own (null or empty): `me` in the link where everyone's is the default, else nothing.
