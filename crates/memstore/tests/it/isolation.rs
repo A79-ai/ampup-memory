@@ -12704,6 +12704,11 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         .forget_with(&scope, "carol@acme.com", &part, &mine, &[])
         .await;
     assert!(done.unwrap().is_some());
+    let up = Instant::now();
+    while page(one, &mixed).await.contains("xback") {
+        assert!(up.elapsed() < Duration::from_secs(30), "never seen gone");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     ask(one, "/sessions/end", json!({"session_id": mixed})).await;
     flush().await;
     let kept = record(&mixed).await.expect("the end's record");
