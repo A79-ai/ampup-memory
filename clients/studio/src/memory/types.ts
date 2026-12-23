@@ -132,6 +132,20 @@ export type EpisodeView = {
   readers?: string[];
 };
 
+/** What a record's text says of it, where it says (the server's `arrivals::Says`). */
+export type EpisodeSays = {
+  title?: string;
+  /** Who wrote it or took part, its author first; `name` is empty where only their id is known. */
+  people?: { id?: string; name: string }[];
+  /** A pull request's or ticket's state, a CRM record's stage. */
+  state?: string;
+  priority?: string;
+  /** The company a ticket reports for. */
+  customer?: string;
+  minutes?: number;
+  amount?: number;
+};
+
 /** A source record as the Episodes page lists it (`/browse {op: "episodes"}`). */
 export type EpisodeRow = {
   episode_id: string;
@@ -147,6 +161,9 @@ export type EpisodeRow = {
   about: string[];
   /** The facts citing it that the reader may read. */
   facts: number;
+  says?: EpisodeSays | null;
+  /** The ids of a pull request's reviews and review threads, oldest first. */
+  parts?: string[] | null;
 };
 
 /** A page of source records, with what the filters take in all. */
@@ -162,6 +179,8 @@ export type EpisodeList = {
   /** The sources holding the most of them, each a source without its last segment. */
   groups: { source: string; count: number }[];
   cursor: string | null;
+  /** The account most of the last seven days' records are about. */
+  busiest?: { about: string[] } | null;
 };
 
 export type Me = {

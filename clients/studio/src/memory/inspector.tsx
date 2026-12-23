@@ -1071,7 +1071,7 @@ function FilesChanged({ paths }: { paths: string[] }) {
 }
 
 /** Initials for an avatar: a name's first two words' first letters, or a single word's first two. */
-const initials = (name: string) => {
+export const initials = (name: string) => {
   const w = name.trim().split(/\s+/);
   return (w.length > 1 ? w[0]![0]! + w[1]![0]! : (w[0] ?? "").slice(0, 2)) || "?";
 };

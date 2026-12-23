@@ -143,6 +143,7 @@
   min-width: 0;
   padding: 18px 20px 18px 0;
   border: 0;
+  border-radius: 0;
   background: none;
   transition: background 0.15s;
 }
@@ -189,6 +190,21 @@
   text-decoration: underline;
   text-decoration-color: var(--line);
   text-underline-offset: 3px;
+}
+
+/* Too narrow for columns: one under another. */
+@media (max-width: 640px) {
+  .wl .wl-ruled {
+    --cols: 1;
+  }
+  .wl-ruled-i + .wl-ruled-i {
+    padding-left: 0;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  .wl-ruled-i.is-on::before {
+    inset-inline-start: -12px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

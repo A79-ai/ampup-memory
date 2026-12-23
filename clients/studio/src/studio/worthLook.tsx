@@ -63,19 +63,19 @@ function Go({ w, children, className }: { w: Worth; children: ReactNode; classNa
     <div className={className}>{children}</div>
   );
 }
-const goSay = (w: Worth) =>
+const goSay = (w: Worth, what: string) =>
   !w.go ? null : w.on ? (
     <span className="wl-go wl-go-on">
-      <span className="wl-go-state">Showing its sessions</span>
+      <span className="wl-go-state">Showing {what}</span>
       <span className="wl-clear">
         Clear <span aria-hidden="true">×</span>
       </span>
     </span>
   ) : (
-    <span className="wl-go">Show its sessions</span>
+    <span className="wl-go">Show {what}</span>
   );
 
-function Ruled({ list }: { list: Worth[] }) {
+function Ruled({ list, what }: { list: Worth[]; what: string }) {
   return (
     <div className="wl-ruled" data-n={list.length}>
       {list.map((w) => (
@@ -87,7 +87,7 @@ function Ruled({ list }: { list: Worth[] }) {
             <span className="wl-say">{w.bigSay}</span>
             <span className="wl-title">{w.title}</span>
             <span className="wl-line">{w.line}</span>
-            {goSay(w)}
+            {goSay(w, what)}
           </span>
         </Go>
       ))}
@@ -95,13 +95,13 @@ function Ruled({ list }: { list: Worth[] }) {
   );
 }
 
-/** The section: its heading, and a column for each kind of task worth a look. */
-export function WorthALook({ list }: { list: Worth[] }) {
+/** The section: its heading, and a column for each thing worth a look. `what`: what a click on one shows. */
+export function WorthALook({ list, what = "its sessions" }: { list: Worth[]; what?: string }) {
   if (!list.length) return null;
   return (
     <section className="trs-ins wl" aria-label="Worth a look">
       <h2 className="wl-h">Worth a look</h2>
-      <Ruled list={list} />
+      <Ruled list={list} what={what} />
     </section>
   );
 }

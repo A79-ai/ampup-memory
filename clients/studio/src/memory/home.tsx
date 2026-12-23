@@ -1,7 +1,7 @@
 import "./home.css";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, browse, call } from "./api";
-import { usd } from "./format";
+import { plain, usd } from "./format";
 import { InfoTip } from "./InfoTip";
 import { needsMe, review, type DreamList } from "./review-api";
 import type { Branch, Child, Focus, Listing, Selection } from "./types";
@@ -966,9 +966,6 @@ function tokens(n: number): string {
   if (n >= 1e3) return `${Math.round(n / 1e3)}k`;
   return n.toLocaleString();
 }
-
-/** A connector's name and a source's, as the two are matched: letters and digits only, lower case. */
-const plain = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 
 /**
  * What the agents paid connectors to read (`connector_answers`), costliest first: each connector's answers, their

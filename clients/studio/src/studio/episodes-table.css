@@ -1,0 +1,526 @@
+/* The Episodes page (EpisodesPage.tsx): the lists' table (learned.css, trace-table.css), with a row per source record.
+   Its dark colours are the design's own; in light it wears the theme's. */
+
+.ep-page,
+.ep-table,
+.ep-pop {
+  --ep-ink: light-dark(var(--ink), #ecebe6);
+  --ep-strong: light-dark(var(--ink), #ffffff);
+  --ep-soft: light-dark(var(--ink-2), #cfcec9);
+  --ep-muted: light-dark(var(--muted), #a3a29e);
+  --ep-line: light-dark(var(--line), #34343a);
+  --ep-hair: light-dark(color-mix(in srgb, var(--line) 70%, transparent), #262628);
+  --ep-edge: light-dark(var(--line), #45454b);
+  --ep-table: light-dark(var(--surface), #151517);
+  --ep-field: light-dark(var(--surface), #212124);
+  --ep-head: light-dark(color-mix(in srgb, var(--line) 30%, var(--surface)), #212124);
+  --ep-hover: light-dark(color-mix(in srgb, var(--ink) 4%, transparent), #1e1e21);
+  --ep-pill: light-dark(color-mix(in srgb, var(--ink) 8%, transparent), #323236);
+  --ep-chip: light-dark(color-mix(in srgb, var(--ink) 10%, transparent), #3a3a3f);
+}
+.ep-page {
+  /* The page's edges, 22px and 28px in from the shell's own, which the lists' bleed reaches over. */
+  --lv-in: max(0px, 22px - var(--lv-bleed-left, 0px));
+  --ep-right: max(0px, 28px - var(--lv-bleed-right, 0px));
+  color: var(--ep-ink);
+  font-size: 14px;
+  line-height: 1.4;
+  -webkit-font-smoothing: auto;
+}
+
+/* ---------- The heading and the tabs ---------- */
+.studio.ep-page .lv-top.ep-top {
+  padding-block: 20px 0;
+}
+.ep-page .ep-top h1 {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+}
+.ep-page .ep-top p {
+  margin-top: 2px;
+  color: var(--ep-muted);
+  font-size: 15px;
+}
+.ep-page .ep-tabs {
+  gap: 0 24px;
+  margin: 14px calc(-1 * var(--lv-bleed-right, 0px)) 0 calc(-1 * var(--lv-bleed-left, 0px));
+  padding: 0 28px 0 22px;
+  border-color: var(--ep-line);
+  flex-wrap: wrap;
+  overflow: visible;
+}
+.ep-page .ep-tabs .lv-tab {
+  padding-bottom: 11px;
+  color: light-dark(var(--muted), #c4c3be);
+  font-size: 14px;
+  font-weight: 500;
+}
+.ep-page .ep-tabs .lv-tab.on {
+  color: var(--ep-strong);
+}
+.ep-page .ep-tabs .lv-tab-n {
+  margin-left: 6px;
+  color: light-dark(var(--muted), #8f8e8a);
+  font-size: 12px;
+  font-weight: 400;
+}
+.ep-page .ep-tabs .lv-tab.on .lv-tab-n {
+  color: var(--ep-soft);
+}
+
+/* "Worth a look" (worthLook.tsx), ending where the table's columns do. */
+.ep-page .wl {
+  --warn: light-dark(#b07a2e, #dcaa60);
+  padding-right: var(--ep-right);
+  padding-bottom: 0;
+}
+.ep-hold {
+  visibility: hidden;
+}
+.ep-page .wl-h {
+  margin-bottom: 0;
+}
+
+/* ---------- The search and its filters ---------- */
+.studio.ep-page > .lv-tools.lv-bar {
+  position: relative;
+  padding: 18px var(--ep-right) 16px var(--lv-in);
+  background: none;
+}
+.ep-page .lv-bar .lv-search {
+  gap: 8px;
+  padding-inline: 11px 6px;
+  border-color: var(--ep-line);
+}
+.ep-page .lv-bar .lv-sf-btn {
+  gap: 8px;
+  padding-inline: 13px;
+  border-color: var(--ep-line);
+  font-weight: 500;
+}
+.ep-page .lv-bar .lv-sf-btn.on,
+.ep-page .lv-bar .lv-sf-btn[aria-expanded="true"] {
+  border-color: var(--ep-ink);
+}
+.ep-token {
+  all: unset;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--ep-chip);
+  color: var(--ep-strong);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ep-token:focus-visible {
+  outline: 2px solid var(--accent);
+}
+
+/* What it opens is the lists' own, at their size. */
+.ep-page .lv-sf-pop {
+  font-size: 15px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---------- The table ---------- */
+.ep-page .lv-split {
+  --lv-xr: 28px;
+  --lv-head-bg: var(--ep-head);
+  border-color: var(--ep-line);
+  box-shadow: none;
+}
+.lv-list.ep-table {
+  border-color: var(--ep-line);
+  background: var(--ep-table);
+}
+.lv-list.ep-table .lv-thead {
+  min-height: 37px;
+  border-color: var(--ep-line);
+  color: var(--ep-muted);
+  font-size: 12.5px;
+}
+.ep-table .tt-sort {
+  gap: 6px;
+  padding: 6px 0;
+}
+.ep-table .tt-sort.on {
+  font-weight: 600;
+}
+.ep-table .tt-sort:hover,
+.ep-table .tt-sort:focus-visible {
+  color: var(--ep-strong);
+}
+.ep-table .lv-item {
+  position: relative;
+  /* Its cells' layers stay in the row, under the heading that sticks. */
+  isolation: isolate;
+  border-color: var(--ep-hair);
+}
+.ep-table .lv-item:hover {
+  background: var(--ep-hover);
+}
+/* A row's own records branch off a line that comes down from its mark. */
+.lv-list.ep-table .ep-kid {
+  padding-left: 50px;
+}
+.ep-kid::before,
+li:has(+ li > .ep-kid) > .ep-kid::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 31px;
+  border-left: 1px solid var(--ep-edge);
+  pointer-events: none;
+}
+.ep-kid::before {
+  width: 13px;
+  height: 22px;
+  border-bottom: 1px solid var(--ep-edge);
+  border-bottom-left-radius: 7px;
+}
+li:has(+ li > .ep-kid) > .ep-kid::after {
+  bottom: -1px;
+}
+.ep-what {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ep-mark {
+  display: flex;
+  flex: none;
+}
+.ep-t-slack {
+  color: light-dark(#6b4fb8, #b7a3ea);
+}
+.ep-t-call {
+  color: light-dark(#b0582b, #e59a72);
+}
+.ep-t-email {
+  color: light-dark(#145a65, #79bfc9);
+}
+.ep-t-doc {
+  color: light-dark(#4f7040, #9db98c);
+}
+.ep-t-code {
+  color: light-dark(#5c5b57, #c4c3be);
+}
+.ep-t-ticket {
+  color: light-dark(#8a6d12, #dcb765);
+}
+.ep-t-crm {
+  color: light-dark(#2f5f9e, #8fb4e0);
+}
+.ep-t-merged {
+  color: light-dark(#6f4fd8, #a78bfa);
+}
+.ep-t-good {
+  color: light-dark(#3d7a32, #7fb873);
+}
+.ep-t-review {
+  color: light-dark(#2f6db5, #6fa3e0);
+}
+.ep-t-triage {
+  color: light-dark(#96660c, #d9a441);
+}
+.ep-t-todo path {
+  stroke-dasharray: 2.2 1.9;
+}
+.ep-t-todo {
+  color: light-dark(#73726e, #8e8d89);
+}
+.ep-t-gone {
+  color: light-dark(#8b8a86, #6d6c69);
+}
+.ep-t-lost {
+  color: light-dark(#b04a3a, #e09887);
+}
+.ep-cut {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The row opens wherever it is clicked: its button is stretched over it, the cells that filter above that. */
+.ep-open {
+  all: unset;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ep-open::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.ep-open:focus-visible::after {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.ep-pre {
+  flex: none;
+  color: var(--ep-muted);
+  font-weight: 500;
+}
+.ep-n {
+  flex: none;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--ep-pill);
+  color: var(--ep-soft);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+}
+.ep-all {
+  flex: none;
+  padding: 0 8px;
+  border: 1px solid var(--ep-edge);
+  border-radius: 6px;
+  color: var(--ep-soft);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+}
+.ep-cell {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+}
+button.ep-cell {
+  position: relative;
+  z-index: 1;
+  max-width: calc(100% + 8px);
+  margin-left: -8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+button.ep-cell:hover,
+button.ep-cell:focus-visible {
+  background: var(--ep-pill);
+  color: var(--ep-strong);
+}
+.ep-plus,
+.ep-off {
+  flex: none;
+  color: var(--ep-muted);
+}
+.ep-off {
+  font-size: 12.5px;
+}
+.ep-face {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: light-dark(#e4e3de, #3b3b41);
+  color: light-dark(#4c4c4a, #dddcd7);
+  font-size: 9px;
+  font-weight: 600;
+}
+.ep-face.ep-out {
+  background: light-dark(#f6dcc9, #553a29);
+  color: light-dark(#7a3d18, #f6cdb1);
+}
+.ep-face.ep-square {
+  border-radius: 5px;
+}
+.ep-note {
+  margin: 0;
+  padding: 16px var(--lv-xr) 16px var(--lv-x);
+  color: var(--ep-muted);
+  font-size: 13px;
+}
+.ep-none {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 72px 24px;
+  text-align: center;
+}
+.ep-none > svg {
+  box-sizing: border-box;
+  width: 48px;
+  height: 48px;
+  padding: 13px;
+  border: 1px solid var(--ep-line);
+  border-radius: 12px;
+  background: var(--ep-field);
+  color: var(--ep-soft);
+}
+.ep-none h2 {
+  margin: 16px 0 0;
+  color: var(--ep-strong);
+  font-size: 16px;
+  font-weight: 600;
+}
+.ep-none p {
+  max-width: 420px;
+  margin: 6px 0 0;
+  color: var(--ep-muted);
+  text-wrap: balance;
+}
+.ep-none button {
+  all: unset;
+  margin-top: 18px;
+  padding: 7px 14px;
+  border: 1px solid var(--ep-edge);
+  border-radius: 8px;
+  background: var(--ep-field);
+  color: var(--ep-strong);
+  font-weight: 500;
+  cursor: pointer;
+}
+.ep-none button:hover {
+  background: var(--ep-pill);
+}
+.ep-none button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* The table, edge to edge: a cell that filters keeps its hover's padding inside the column. */
+@container lv-list (min-width: 820px) {
+  .lv-list.ep-table .lv-item {
+    min-height: 47px;
+    padding-block: 0;
+  }
+  .lv-list.ep-table .lv-item.ep-kid {
+    min-height: 41px;
+    padding-left: 22px;
+  }
+  .ep-kid::before,
+  li:has(+ li > .ep-kid) > .ep-kid::after {
+    left: 29px;
+  }
+  .ep-table li:nth-last-child(2) > .lv-item {
+    border-bottom: 0;
+  }
+  .ep-table .ep-kid .ep-what {
+    padding-left: 26px;
+  }
+  .lv-list.ep-table .lv-item-title {
+    line-height: inherit;
+  }
+  .lv-list.ep-table .lv-item-ago {
+    font-size: 13px;
+  }
+  .lv-list.ep-table .lv-item-meta > .lv-c {
+    margin-left: -8px;
+    padding-left: 8px;
+    color: var(--ep-soft);
+    font-size: 14px;
+  }
+}
+/* ---------- What a heading or a cell opens ---------- */
+.ep-pop {
+  position: fixed;
+  width: 256px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid var(--ep-edge);
+  border-radius: 10px;
+  background: light-dark(var(--surface), #2a2a2d);
+  color: var(--ep-ink);
+  font-size: 14px;
+  box-shadow: 0 14px 36px light-dark(rgb(0 0 0 / 0.18), rgb(0 0 0 / 0.5));
+}
+.ep-pop::backdrop {
+  background: transparent;
+}
+.ep-pop p {
+  margin: 0;
+  padding: 5px 10px 6px;
+  color: var(--ep-muted);
+  font-size: 12.5px;
+}
+.ep-pop .ep-nope {
+  padding: 7px 10px 9px;
+  font-size: 13px;
+}
+.ep-opts {
+  max-height: 292px;
+  overflow-y: auto;
+}
+.ep-pop input {
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--ep-edge);
+  border-radius: 6px;
+  background: light-dark(var(--surface), #1c1c1e);
+  color: var(--ep-ink);
+  font: inherit;
+  font-size: 13px;
+}
+.ep-pop input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.ep-pop input[type="search"] {
+  width: calc(100% - 8px);
+  margin: 2px 4px 8px;
+}
+.ep-pop input::placeholder {
+  color: var(--ep-muted);
+}
+.ep-opt {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.ep-opt > .ep-cut {
+  flex: 1;
+}
+.ep-opt:hover,
+.ep-opt:focus-visible {
+  background: var(--ep-chip);
+}
+.ep-dates {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 10px 8px;
+}
+.ep-date {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ep-soft);
+}
+.ep-date > span {
+  flex: none;
+  width: 34px;
+}
+.ep-date > input {
+  flex: 1;
+  min-width: 0;
+}

@@ -97,11 +97,17 @@ export function SearchBox({
   value,
   onChange,
   label,
+  hint = true,
+  children,
 }: {
   value: string;
   onChange: (v: string) => void;
   /** What it searches, as its placeholder says it ("Search advice"). */
   label: string;
+  /** Whether that shows in the empty box: not beside the filters on. */
+  hint?: boolean;
+  /** What is before the words: the filters on, each with its remove. */
+  children?: React.ReactNode;
 }) {
   return (
     <label className="lv-search">
@@ -109,9 +115,10 @@ export function SearchBox({
         <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
         <path d="M10.5 10.5L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
       </svg>
+      {children}
       <input
         type="search"
-        placeholder={label}
+        placeholder={hint ? label : undefined}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         aria-label={label}
