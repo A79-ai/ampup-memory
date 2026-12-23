@@ -145,8 +145,8 @@ type Tile = Omit<Worth, "go" | "on"> & {
 const seenTiles = new Map<string, Tile[]>();
 /** A choice in a heading's or a cell's list. */
 type Choice = { key: string; label: string; on: boolean; face?: boolean; outside?: boolean; square?: boolean; pick: () => void };
-/** `live`: a heading's people or deals, more of them read while it is open. */
-type PopAt = { title: string; find?: string; items: Choice[]; live?: "people" | "deals"; dates?: boolean; x: number; y: number };
+/** `live`: a heading's people, deals or sources, more of them read while it is open. */
+type PopAt = { title: string; find?: string; items: Choice[]; live?: "people" | "deals" | "sources"; dates?: boolean; x: number; y: number };
 
 export function EpisodesPage({
   sel,
@@ -289,38 +289,57 @@ export function EpisodesPage({
     if (sorted && !q && !cur?.stuck) showMore(200);
   }, [sorted, q, cur]);
 
-  // The channels' names (their sources carry only an id): from a permalink's newest record, else where the host gives
-  // their folders one.
-  const unnamed = [
-    ...new Set(
-      (list?.groups ?? [])
-        .map((g) => g.source)
-        .filter((s) => kindIn(s) === "slack" && !/:#/.test(s))
-        .map((s) => (s.includes("://") ? s : groupOf(s))),
-    ),
-  ].sort();
+  // The channels' names (their sources carry only an id): a permalink's from its records' titles, those read already
+  // first; else where the host gives their folders one.
+  const learn = (records: EpisodeRow[]) => {
+    const said = records.flatMap((r): [string, string][] => {
+      const name = channelIn(r);
+      return name ? [[groupOf(r.source), name]] : [];
+    });
+    if (said.some(([s]) => !channels.has(s))) setChannels((was) => new Map([...said.reverse(), ...was]));
+    return new Set(said.map(([s]) => s));
+  };
+  useEffect(() => void learn([...(whole?.episodes ?? []), ...(cur?.rows ?? [])]), [whole, cur]);
+  const slack = [...new Set([...(whole?.groups ?? []), ...(list?.groups ?? [])].map((g) => g.source))].filter((s) => kindIn(s) === "slack");
+  const unnamed = [...new Set(slack.filter((s) => !/:#|:\/\//.test(s)).map(groupOf))].sort();
   useEffect(() => {
     if (!unnamed.length) return;
     let live = true;
-    const namesIn = async (p: string): Promise<[string, string][]> => {
-      if (p.includes("://")) {
-        if (channels.has(p)) return [];
-        const { episodes } = await browse<EpisodeList>({ op: "episodes", source: p, limit: 1 }, sel);
-        const said = episodes[0] && channelIn(episodes[0]);
-        return said ? [[p, said]] : [];
-      }
-      const { children } = await browse<Listing>({ op: "ls", path: ["sources", ...p.split(":")] }, sel);
-      return (children ?? []).flatMap((c): [string, string][] => (c.title ? [[c.path.slice(1).join(":"), c.title]] : []));
-    };
-    Promise.allSettled(unnamed.map(namesIn)).then((read) => {
+    Promise.allSettled(unnamed.map((p) => browse<Listing>({ op: "ls", path: ["sources", ...p.split(":")] }, sel))).then((read) => {
       if (!live) return;
-      const said = read.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+      const folders = read.flatMap((r) => (r.status === "fulfilled" ? (r.value.children ?? []) : []));
+      const said = folders.flatMap((c): [string, string][] => (c.title ? [[c.path.slice(1).join(":"), c.title]] : []));
       if (said.length) setChannels((was) => new Map([...was, ...said]));
     });
     return () => {
       live = false;
     };
   }, [who, unnamed.join(",")]);
+  // Permalinks' channels no row has named, read once the Source list is opened: the newest Slack records and the busiest
+  // channels, then the newest of those still unnamed. One read at a time: each goes over the whole memory on the server.
+  const linked = slack.filter((s) => s.includes("://"));
+  const linksRead = useRef(false);
+  const [naming, setNaming] = useState(false);
+  useEffect(() => {
+    if (pop?.live !== "sources" || !whole || !linked.length || linksRead.current) return;
+    linksRead.current = true;
+    setNaming(true);
+    const read = async () => {
+      let left: string[] | undefined;
+      for (;;) {
+        const l = await browse<EpisodeList>({ op: "episodes", limit: 200, ...(left ? { source: left } : { kind: "slack" }) }, sel);
+        const said = learn(l.episodes);
+        const next = (left ?? [...new Set([...linked, ...l.groups.map((g) => g.source).filter((s) => s.includes("://"))])].slice(0, 50)).filter(
+          (s) => !said.has(s) && !channels.has(s),
+        );
+        if (!next.length || next.length === left?.length) return;
+        left = next;
+      }
+    };
+    read()
+      .catch(() => (linksRead.current = false))
+      .finally(() => setNaming(false));
+  }, [pop?.live, whole, linked.length]);
 
   // Searching: the memory's search, its source records alone, best match first.
   const searchKey = JSON.stringify([who, q]);
@@ -426,7 +445,7 @@ export function EpisodesPage({
   const [meeting, setMeeting] = useState(0);
   const metOn = useRef(new Set<string>());
   useEffect(() => {
-    if (!pop?.live || !kinds.length || metOn.current.has(tab)) return;
+    if (!pop?.live || pop.live === "sources" || !kinds.length || metOn.current.has(tab)) return;
     metOn.current.add(tab);
     for (const t of [...TABS, OTHER].filter((t) => !tab || t.id === tab)) {
       const kind = kinds.map((k) => k.kind).filter((k) => tabOf(k) === t);
@@ -547,7 +566,7 @@ export function EpisodesPage({
     amount: { id: "amount", label: sortHead("Amount", "amount") },
     priority: { label: filterHead("Priority", { title: "Filter by priority", items: priorities }) },
     deal: { label: filterHead("Deal", { title: "Filter by deal", find: "Filter deals", items: deals, live: "deals" }) },
-    source: { label: filterHead("Source", { title: "Filter by source", find: "Filter sources", items: sources }) },
+    source: { label: filterHead("Source", { title: "Filter by source", find: "Filter sources", items: sources, live: "sources" }) },
     who: { label: filterHead("People", { title: "Filter by person or company", find: "Filter people", items: people, live: "people" }) },
   };
   const cols =
@@ -906,8 +925,8 @@ export function EpisodesPage({
       )}
       {pop && (
         <Pop
-          at={pop.live ? { ...pop, items: pop.live === "people" ? people : deals } : pop}
-          reading={!!pop.live && (meeting > 0 || !whole)}
+          at={pop.live ? { ...pop, items: { people, deals, sources }[pop.live] } : pop}
+          reading={!!pop.live && ((pop.live === "sources" ? naming : meeting > 0) || !whole)}
           onClose={() => setPop(null)}
         >
           {pop.dates && (
