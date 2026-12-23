@@ -3991,26 +3991,29 @@ async fn outdated<'a>(
 }
 
 /// Whether part `p` of session `id`'s conversation may say what was forgotten of the conversation kept whole, which
-/// names no entries. Forgetting it took every part with it ([`overlapping`]), and a hook sends the next from where the
-/// last part on main ends: a whole text that arrived after that part may have held more, so a part from there or before
-/// it is left out, and one that starts later says only what came after. One that arrived before it held no more than
-/// the parts, whose entries tell ([`placed`]). With no part taken, nothing tells how far the whole text went, and every
-/// part is left out from then on.
+/// names no entries. Forgetting it took every part with it ([`overlapping`]), and a hook sends each part from where the
+/// last on main ends to its transcript's end. So each forgotten whole text is judged by the forgotten parts around it:
+/// it may reach past those that arrived by the time it did, and the next one after it, from where they end, holds all
+/// it held, so entries tell from there ([`placed`]). With no such part, one that starts where they end or before is
+/// left out, and one that starts later says only what came after; where none had arrived either, every part is left
+/// out. A part forgotten later that doesn't follow on from them changes nothing.
 fn in_forgotten_whole(vis: &crate::Vis, id: &str, asker: &str, p: Part) -> bool {
     let at = |v: &str| vis.version_occurred(vis.document_of(v)?, v);
-    let (mut whole, mut furthest) = (None, None);
+    let (mut wholes, mut parts) = (vec![], vec![]);
     for (part, v) in said_in(vis, id, asker) {
         match part {
             _ if !vis.is_forgotten(v) => {}
-            None => whole = whole.max(Some(at(v).unwrap_or(i64::MAX))),
-            Some(g) => furthest = furthest.max(Some((g.to, at(v).unwrap_or(i64::MIN)))),
+            None => wholes.push(at(v).unwrap_or(i64::MAX)),
+            Some(g) => parts.push((g, at(v).unwrap_or(i64::MIN))),
         }
     }
-    match (whole, furthest) {
-        (None, _) => false,
-        (Some(_), None) => true,
-        (Some(whole), Some((to, at))) => whole >= at && p.from <= to,
-    }
+    wholes.into_iter().any(|whole| {
+        let by_then = parts.iter().filter(|(_, at)| *at <= whole);
+        let reached = by_then.map(|(g, _)| g.to).max();
+        let follows = |from: u64| reached.is_none_or(|to| from <= to);
+        let held_since = parts.iter().any(|(g, at)| *at > whole && follows(g.from));
+        !held_since && follows(p.from)
+    })
 }
 
 /// `ask`, a session's opening message, as a record of the session may say it: empty where it is in what was forgotten
