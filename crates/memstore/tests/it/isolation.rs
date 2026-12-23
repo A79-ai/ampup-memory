@@ -12667,16 +12667,23 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     assert_eq!(record(&asked).await, None);
 
     // One of a hook's parts forgotten, then all of it sent whole, a wider part of it, and its end with a transcript:
-    // what is left is the other part.
+    // what is left is the other part, and what the wider one says after the entries forgotten.
     let parts = start("draft the renewal, in parts").await;
     stop(one, &parts, Some((0, 2)), "User: xstaysparts is said").await;
     stop(one, &parts, Some((2, 4)), "User: xbackparts is said").await;
     flush().await;
     forget("xbackparts", true).await;
     stop(one, &parts, None, &whole("parts")).await;
-    let wider = "User: xbackparts is said\nUser: xagainwider is said";
+    let wider = "User: xbackparts is said\nUser: xstayswider is said";
     stop(one, &parts, Some((2, 6)), wider).await;
     flush().await;
+    let kept = left(&parts).await;
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    let kept = kept.join("\n");
+    assert!(
+        kept.contains("xstaysparts") && kept.contains("xstayswider") && !kept.contains("xback"),
+        "{kept}"
+    );
     let end = json!({"session_id": parts, "transcript": whole("parts"), "outcome": "sent it"});
     ask(one, "/sessions/end", end).await;
     flush().await;
@@ -12796,6 +12803,12 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         start("draft the renewal, control").await,
     );
     stop(one, &advised, None, "User: xbackadvised is said").await;
+    // Read for notes in the background: that prompt is before the forget.
+    let up = Instant::now();
+    while !(seen.lock().unwrap().iter()).any(|p| p.contains("xbackadvised")) {
+        assert!(up.elapsed() < Duration::from_secs(30), "never read");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     flush().await;
     forget("xbackadvised", false).await;
     let sent = seen.lock().unwrap().len();
@@ -12867,7 +12880,6 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         "xagaindoc",
         "xagainasked",
         "xagainparts",
-        "xagainwider",
         "xagainmore",
         "xagainonly",
         "xagainadvised",
