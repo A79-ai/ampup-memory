@@ -61,12 +61,13 @@ const API_ATTEMPTS: u32 = 5;
 /// tokens, under the 8,191-token limit of the OpenAI models), and the pieces' vectors are averaged, each weighted by
 /// its length. A model the engine knows takes pieces sized to its limit ([`Provider::input_bytes`]).
 pub const MAX_INPUT_BYTES: usize = 24_000;
-/// Bytes allowed per token of a model's input limit: 24,000 bytes for 8,191 tokens, so text that tokenizes densely
-/// (diffs, JSON, ids) still fits.
+/// Bytes allowed per token of a model's input limit: 24,000 bytes for 8,191 tokens, so most text fits whole. Text
+/// that tokenizes more densely (diffs, JSON, ids, hashes) is cut where the API refuses it ([`embed_batch`]).
 const BYTES_PER_TOKEN: usize = 3;
 /// The local models' inputs are cut at 512 tokens; a piece of this many bytes is about that much prose.
 const LOCAL_INPUT_BYTES: usize = 1_500;
-/// The smallest pieces an input is cut into when the API says a piece is too long ([`embed_api`]).
+/// A piece of at most this many bytes isn't cut again when the API refuses it as too long ([`embed_batch`]); also the
+/// least `AMPUP_MEMORY_EMBED_INPUT_BYTES` takes.
 const MIN_INPUT_BYTES: usize = 3_000;
 /// Qwen3's embedding models were trained with a one-line task before each query and nothing before a document;
 /// their makers measure 1-5% worse retrieval without it. Only queries get it ([`query_text`]).
@@ -852,114 +853,149 @@ fn floats(v: &serde_json::Value) -> Vec<f32> {
         .collect()
 }
 
-/// `texts` through an embeddings API (OpenAI's or OpenRouter's): long texts in pieces, requests
-/// within the input and character budgets, a few requests in flight, replies matched by
-/// `index`, every vector checked against the layout width. Pieces are sized to the model's input limit
-/// ([`Provider::input_bytes`]: 24,000 bytes, about 6k tokens of prose, for the OpenAI models' 8,191), but text that
-/// tokenizes densely (diffs, JSON, ids, hashes) passes the limit in fewer bytes: when the API refuses a piece as too
-/// long, the texts are cut into pieces half as long and sent again, down to [`MIN_INPUT_BYTES`]. Texts it took whole
-/// are embedded as before.
+/// `texts` through an embeddings API (OpenAI's or OpenRouter's): long texts in pieces sized to the model's input
+/// limit ([`Provider::input_bytes`]), requests within the input and character budgets, a few requests in flight,
+/// replies matched by `index`, every vector checked against the layout width. The limit is in tokens and pieces are
+/// sized in bytes, so a piece of text that tokenizes densely (diffs, JSON, ids, hashes) can pass it: when the API
+/// refuses a request as too long, only the piece it refused is cut ([`embed_batch`]), and every other text is
+/// embedded as it was.
 pub async fn embed_api(
     provider: &Provider,
     key: &str,
     texts: Vec<String>,
 ) -> Result<Vec<Vec<f32>>> {
-    let mut max_bytes = provider.input_bytes();
-    loop {
-        match embed_api_in(provider, key, &texts, max_bytes).await {
-            Err(e) if too_long(&e) && max_bytes / 2 >= MIN_INPUT_BYTES => {
-                let longest = texts.iter().map(String::len).max().unwrap_or_default();
-                eprintln!(
-                    "embeddings: a piece of at most {max_bytes} bytes was too long for the model (longest text \
-                     {longest} bytes): cutting into pieces of {} bytes",
-                    max_bytes / 2
-                );
-                max_bytes /= 2;
-            }
-            other => return other,
-        }
-    }
-}
-
-/// Whether the API refused an input as longer than the model takes: OpenRouter's `maximum input length`,
-/// OpenAI's `maximum context length`.
-fn too_long(e: &anyhow::Error) -> bool {
-    let m = format!("{e:#}");
-    m.contains("maximum input length") || m.contains("maximum context length")
-}
-
-/// [`embed_api`] with texts cut into pieces of at most `max_bytes`.
-async fn embed_api_in(
-    provider: &Provider,
-    key: &str,
-    texts: &[String],
-    max_bytes: usize,
-) -> Result<Vec<Vec<f32>>> {
-    let (model, dims, base_url, label, openrouter) = match provider {
-        Provider::OpenAI {
-            model,
-            dims,
-            base_url,
-        } => (model, dims, base_url, "OpenAI embeddings", false),
-        Provider::OpenRouter {
-            model,
-            dims,
-            base_url,
-        } => (model, dims, base_url, "OpenRouter embeddings", true),
-        Provider::Local { .. } => anyhow::bail!("not an API provider"),
-    };
-    let url = format!("{base_url}/embeddings");
-    let (counts, inputs) = split_into_pieces(texts, max_bytes);
+    let api = Api::of(provider, key)?;
+    let (counts, inputs) = split_into_pieces(&texts, provider.input_bytes());
     let batches = budget_batches(inputs, MAX_INPUTS, MAX_CHARS);
     let out: Vec<Vec<Vec<f32>>> = futures::stream::iter(batches)
-        .map(|batch| {
-            let url = url.clone();
-            async move {
-                let mut body = serde_json::json!({"model": model, "input": batch, "encoding_format": "float"});
-                // Only the text-embedding-3 models take a width; the others are always their own.
-                if base_model(model).starts_with("text-embedding-3")
-                    || Some(*dims) != known_dims(model)
-                {
-                    body["dimensions"] = (*dims).into();
-                }
-                let out = post_json(&url, key, &body, label, openrouter).await?;
-                // What it cost us, by org. Not the org's model tokens: how often a text is embedded is the engine's
-                // doing, not the org's, so an embedding uses up no credits and no model allowance.
-                crate::limits::spent(model, &out["usage"]);
-                let data = out["data"]
-                    .as_array()
-                    .with_context(|| format!("{label}: no data in the reply"))?;
-                // Replies carry each vector's input index; they need not come back in order.
-                let mut vecs: Vec<Option<Vec<f32>>> = vec![None; batch.len()];
-                for d in data {
-                    let i = d["index"]
-                        .as_u64()
-                        .with_context(|| format!("{label}: a vector without an index"))?
-                        as usize;
-                    let slot = vecs.get_mut(i).with_context(|| {
-                        format!("{label}: index {i} out of range")
-                    })?;
-                    *slot = Some(floats(&d["embedding"]));
-                }
-                let vecs = vecs
-                    .into_iter()
-                    .map(|v| v.with_context(|| format!("{label}: an input without a vector")))
-                    .collect::<Result<Vec<_>>>()?;
-                for v in &vecs {
-                    anyhow::ensure!(
-                        v.len() == *dims as usize,
-                        "{label}: the model returned {} dims, the index expects {dims}; set AMPUP_MEMORY_EMBED_DIMS={} and rebuild the index",
-                        v.len(),
-                        v.len()
-                    );
-                }
-                Ok::<_, anyhow::Error>(vecs)
-            }
-        })
+        .map(|batch| embed_batch(&api, batch))
         .buffered(API_CONCURRENCY)
         .try_collect()
         .await?;
     Ok(fold_pieces(&counts, out.concat()))
+}
+
+/// Whether the API refused an input as longer than the model takes: OpenRouter's `maximum input length`, OpenAI's
+/// `maximum context length`, or `Invalid embedding request (input)`, all that the provider serving Qwen3's embeddings
+/// on OpenRouter (Nebius) says of an input past the model's 32,768 tokens (60 KB of hex refused so, 30 KB taken).
+fn too_long(e: &anyhow::Error) -> bool {
+    let m = format!("{e:#}");
+    m.contains("maximum input length")
+        || m.contains("maximum context length")
+        || m.contains("Invalid embedding request (input)")
+}
+
+/// The embeddings endpoint and model [`embed_api`] sends to.
+struct Api<'a> {
+    url: String,
+    key: &'a str,
+    model: &'a str,
+    dims: i32,
+    label: &'static str,
+    openrouter: bool,
+}
+
+impl<'a> Api<'a> {
+    fn of(provider: &'a Provider, key: &'a str) -> Result<Self> {
+        let (model, dims, base_url, label, openrouter) = match provider {
+            Provider::OpenAI {
+                model,
+                dims,
+                base_url,
+            } => (model, dims, base_url, "OpenAI embeddings", false),
+            Provider::OpenRouter {
+                model,
+                dims,
+                base_url,
+            } => (model, dims, base_url, "OpenRouter embeddings", true),
+            Provider::Local { .. } => anyhow::bail!("not an API provider"),
+        };
+        Ok(Self {
+            url: format!("{base_url}/embeddings"),
+            key,
+            model,
+            dims: *dims,
+            label,
+            openrouter,
+        })
+    }
+
+    /// One request: a vector per input of `batch`, in its order.
+    async fn request(&self, batch: &[String]) -> Result<Vec<Vec<f32>>> {
+        let (model, dims, label) = (self.model, self.dims, self.label);
+        let mut body =
+            serde_json::json!({"model": model, "input": batch, "encoding_format": "float"});
+        // Only the text-embedding-3 models take a width; the others are always their own.
+        if base_model(model).starts_with("text-embedding-3") || Some(dims) != known_dims(model) {
+            body["dimensions"] = dims.into();
+        }
+        let out = post_json(&self.url, self.key, &body, label, self.openrouter).await?;
+        // What it cost us, by org. Not the org's model tokens: how often a text is embedded is the engine's
+        // doing, not the org's, so an embedding uses up no credits and no model allowance.
+        crate::limits::spent(model, &out["usage"]);
+        let data = out["data"]
+            .as_array()
+            .with_context(|| format!("{label}: no data in the reply"))?;
+        // Replies carry each vector's input index; they need not come back in order.
+        let mut vecs: Vec<Option<Vec<f32>>> = vec![None; batch.len()];
+        for d in data {
+            let i = d["index"]
+                .as_u64()
+                .with_context(|| format!("{label}: a vector without an index"))?
+                as usize;
+            let slot = vecs
+                .get_mut(i)
+                .with_context(|| format!("{label}: index {i} out of range"))?;
+            *slot = Some(floats(&d["embedding"]));
+        }
+        let vecs = vecs
+            .into_iter()
+            .map(|v| v.with_context(|| format!("{label}: an input without a vector")))
+            .collect::<Result<Vec<_>>>()?;
+        for v in &vecs {
+            anyhow::ensure!(
+                v.len() == dims as usize,
+                "{label}: the model returned {} dims, the index expects {dims}; set AMPUP_MEMORY_EMBED_DIMS={} and rebuild the index",
+                v.len(),
+                v.len()
+            );
+        }
+        Ok(vecs)
+    }
+}
+
+/// [`Api::request`] for `batch`, cutting only what the API refuses as too long ([`too_long`]): a refused batch is
+/// halved and each half sent on its own, so the inputs the model takes go as they are; an input refused on its own is
+/// cut in two (at a line or a word, as [`pieces`] cuts) and its vector is its halves' ([`fold_pieces`]), a half cut
+/// again if it is refused too. An input of at most [`MIN_INPUT_BYTES`] isn't cut: its refusal is the error.
+fn embed_batch<'a>(
+    api: &'a Api<'a>,
+    mut batch: Vec<String>,
+) -> futures::future::BoxFuture<'a, Result<Vec<Vec<f32>>>> {
+    Box::pin(async move {
+        let refused = match api.request(&batch).await {
+            Err(e) if too_long(&e) => e,
+            other => return other,
+        };
+        if batch.len() > 1 {
+            let rest = batch.split_off(batch.len() / 2);
+            let mut out = embed_batch(api, batch).await?;
+            out.extend(embed_batch(api, rest).await?);
+            return Ok(out);
+        }
+        let text = batch.pop().unwrap_or_default();
+        if text.len() <= MIN_INPUT_BYTES {
+            return Err(refused);
+        }
+        eprintln!(
+            "embeddings: the model refused a piece of {} bytes as too long: cutting it in two",
+            text.len()
+        );
+        let (counts, halves) =
+            split_into_pieces(std::slice::from_ref(&text), text.len().div_ceil(2));
+        let vecs = embed_batch(api, halves).await?;
+        Ok(fold_pieces(&counts, vecs))
+    })
 }
 
 /// The largest byte index at or below `max` that is a char boundary of `s`.
