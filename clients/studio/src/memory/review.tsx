@@ -1077,8 +1077,6 @@ function NeedsYou({
 
 /* ---------- the dream ---------- */
 
-const counted = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-
 /** How long one pass lasts at most, for a last run whose records name no pass: is it the one that last changed
  * something? */
 const PASS_US = 3_600_000_000;

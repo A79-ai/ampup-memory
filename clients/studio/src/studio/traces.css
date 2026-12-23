@@ -101,35 +101,6 @@
   font-size: 12px;
   line-height: 16px;
 }
-.trs-fig small.trs-ok {
-  color: var(--ok);
-}
-.trs-fig small.trs-bad {
-  color: var(--error);
-}
-.trs-bars {
-  display: flex;
-  flex: 1 1 0;
-  align-items: flex-end;
-  gap: 1px;
-  min-width: 40px;
-  max-width: 96px;
-  height: 36px;
-  overflow: hidden;
-}
-.trs-bar {
-  flex: 1 1 0;
-  min-width: 0;
-  background: var(--line-strong, var(--line));
-  border-radius: 2px 2px 0 0;
-}
-.trs-bar-none {
-  height: 2px;
-  background: var(--line);
-}
-.trs-bar-last {
-  background: var(--ink);
-}
 
 .trs-mono {
   font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
@@ -229,55 +200,6 @@
   font-size: 15px;
   font-weight: 600;
 }
-.trs-ins-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 12px;
-}
-.trs-ins-card {
-  min-width: 0;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 14px 16px;
-  color: var(--ink);
-  font: inherit;
-  text-align: left;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  cursor: pointer;
-}
-.trs-ins-card:hover {
-  border-color: var(--line-strong, var(--line));
-}
-.trs-ins-tag {
-  padding: 1px 8px;
-  font-size: 11px;
-  font-weight: 600;
-  border-radius: 6px;
-  background: var(--accent-soft);
-}
-.trs-ins-warn {
-  color: var(--warn, var(--ink));
-  background: var(--warn-soft, var(--accent-soft));
-}
-.trs-ins-bad {
-  color: var(--error);
-  background: var(--error-soft, var(--accent-soft));
-}
-.trs-ins-title {
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 20px;
-}
-.trs-ins-line {
-  font-size: 13px;
-  line-height: 18px;
-}
 /* "Show them too", under the list, where scripted runs are left out. */
 .trs-show {
   background: none;
@@ -287,21 +209,6 @@
   color: var(--ink);
   text-decoration: underline;
   cursor: pointer;
-}
-.trs-ins-go {
-  margin-top: 2px;
-  font-size: 12px;
-  font-weight: 500;
-  text-decoration: underline;
-}
-.trs-err {
-  color: var(--error);
-}
-.trs-ins-still {
-  cursor: default;
-}
-.trs-ins-still:hover {
-  border-color: var(--line);
 }
 
 /* The Filter alone in its bar (an admin with no sessions of their own): at the right, as beside a search, so its
@@ -313,15 +220,6 @@
   text-decoration: underline;
   text-underline-offset: 2px;
   color: var(--ink);
-}
-
-/* An org admin's tabs, Sessions and Overview: Advice's tabs (.lv-tab), under the heading and in line with it. */
-.trc-views {
-  display: flex;
-  gap: 26px;
-  margin: 12px var(--lv-in, 24px) 0;
-  border-bottom: 1px solid var(--line);
-  overflow-x: auto;
 }
 
 /* Traces' Overview (TeamOverview.tsx): the tiles, then a section per table, each under its heading. */
@@ -432,16 +330,6 @@
   font-family: var(--mono);
   font-size: 13px;
 }
-.trs-otel-tag {
-  display: block;
-  margin-top: 2px;
-  font-family: var(--sans);
-  font-size: 11px;
-  color: var(--faint);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 /* What the list says of the OpenTelemetry traces it holds: their window, and how many it leaves out. */
 .trs-otel-note {
   margin: 0 0 8px;
@@ -451,23 +339,6 @@
 .lv-item-meta .lv-chip.trs-type {
   margin-left: 0;
   color: var(--ink-2);
-}
-.trs-summary {
-  font-size: 12px;
-  line-height: 1.35;
-  color: var(--ink-2);
-}
-/* In the table it reads in two lines at most, where a part beside it reads in one. */
-@container lv-list (min-width: 820px) {
-  .lv-list .lv-item-meta > .lv-c.trs-summary {
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    white-space: normal;
-  }
-}
-.trs-failed {
-  color: color-mix(in srgb, var(--out) 80%, var(--ink));
 }
 
 /* What a row says of the feedback on its trace: "1 marked wrong", else "has feedback". */
@@ -484,52 +355,6 @@
 .trs-fb-wrong {
   background: color-mix(in srgb, var(--out) 10%, var(--sheet));
   color: color-mix(in srgb, var(--out) 80%, var(--ink));
-}
-
-/* A sub-agent in the conversation: its Task, its own steps and its answer, set apart from the agent that started it. */
-.tr-sub {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 6px 0;
-  padding: 8px 0 8px 12px;
-  border-left: 2px solid var(--rule);
-}
-
-/* The list: a trace still under way, and the tick boxes that pick two to compare. */
-.trs-running {
-  color: var(--watch);
-  font-weight: 600;
-}
-.trs-tickable {
-  position: relative;
-}
-.trs-tick {
-  position: absolute;
-  left: -5px;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 12px;
-  height: 12px;
-  margin: 0;
-  opacity: 0;
-  z-index: 1;
-}
-.trs-tickable:hover > .trs-tick,
-.trs-tick:focus-visible,
-.trs-ticked > .trs-tick {
-  opacity: 1;
-}
-.trs-compare {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  margin: 0;
-  background: var(--sheet, var(--bg));
-  border-bottom: 1px solid var(--line);
 }
 
 /* A trace being read: the page's shape, faint and shimmering, under a bar running across the top. */

@@ -48,20 +48,6 @@
   .hm-panel:hover {
     border-color: var(--line-strong);
   }
-  .hm-stat-label {
-    font-family: var(--mono);
-    font-size: var(--t-xs);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-  .hm-n {
-    font-family: var(--mono);
-    font-size: 2rem;
-    font-weight: 500;
-    line-height: 1.1;
-    letter-spacing: -0.02em;
-  }
   .hm-note {
     margin-top: auto;
     font-size: var(--t-xs);

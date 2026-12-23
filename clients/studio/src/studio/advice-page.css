@@ -4,42 +4,14 @@
   flex-direction: column;
   min-width: 0;
 }
-.ap-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 16px 20px;
-  border-bottom: 1px solid var(--line);
-}
-.ap-head h1 {
-  margin: 0;
-  font-size: 18px;
-}
 .ap-muted {
   color: var(--muted);
 }
 .ap-small {
   font-size: 12px;
 }
-.ap-caps {
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-.ap-nowrap {
-  white-space: nowrap;
-}
 .ap-pad {
   padding: 16px 20px;
-}
-.ap-pad-y {
-  padding: 12px 0;
-}
-.ap-ok {
-  color: var(--ok);
-}
-.ap-bad {
-  color: var(--error);
 }
 .ap-error {
   color: var(--error);
@@ -47,10 +19,6 @@
 .ap-said {
   color: var(--ok);
   margin: 4px 0 8px;
-}
-.ap-num {
-  font-variant-numeric: tabular-nums;
-  color: var(--muted);
 }
 
 .ap-seg {
@@ -60,9 +28,7 @@
   border-radius: 8px;
   overflow: hidden;
 }
-.ap-seg button,
-.ap-chips button,
-.ap-tabs button {
+.ap-seg button {
   background: none;
   border: 0;
   color: var(--muted);
@@ -77,258 +43,6 @@
   color: var(--ink);
 }
 
-.ap-detail .ap-tiles {
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-}
-.ap-sessions {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  border-top: 1px solid var(--line);
-}
-.ap-sessions li {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--line);
-}
-.ap-session {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  flex: 1;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.ap-session-q {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-  color: var(--link);
-}
-.ap-session:hover .ap-session-q {
-  text-decoration: underline;
-}
-.ap-session-out {
-  flex: none;
-  white-space: nowrap;
-  font-size: 13px;
-}
-.ap-tiles {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 10px;
-  padding: 14px 20px;
-  margin: 0;
-}
-.ap-tiles > div,
-.ap-tile-btn {
-  background: var(--code-bg);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 10px 12px;
-  text-align: left;
-  font: inherit;
-  color: inherit;
-}
-.ap-tile-btn {
-  cursor: pointer;
-  border-color: var(--accent-soft);
-}
-.ap-tile-btn.on {
-  border-color: var(--accent);
-}
-.ap-tiles dt {
-  color: var(--muted);
-  font-size: 12px;
-}
-.ap-tiles dd {
-  margin: 2px 0 0;
-  font-size: 18px;
-  font-weight: 700;
-}
-.ap-tiles-4 {
-  padding: 12px 0;
-}
-
-.ap-split {
-  display: grid;
-  /* The detail may shrink to its column: nothing in it pushes the page wider than the window. */
-  grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
-  align-items: start;
-  border-top: 1px solid var(--line);
-  min-height: 520px;
-}
-/* The notes, one row each across the page; the page scrolls them, never a box of its own. Picking one opens it
-   in their place (.ap-one), with a link back. */
-.ap-list {
-  min-width: 0;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--surface);
-  overflow: hidden;
-}
-.ap-one {
-  min-width: 0;
-}
-.ap-back {
-  border: 0;
-  background: none;
-  padding: 4px 0;
-  margin-bottom: 8px;
-  color: var(--muted);
-  font: inherit;
-  font-size: 14px;
-  cursor: pointer;
-}
-.ap-back:hover {
-  color: var(--ink);
-}
-.ap-filter {
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.ap-filter input {
-  width: 100%;
-  padding: 6px 9px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--surface);
-  color: var(--ink);
-  font: inherit;
-}
-.ap-chips {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin: 4px 0 8px;
-}
-.ap-chips button {
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: 2px 10px;
-  font-size: 12px;
-}
-.ap-chips button.on {
-  background: var(--accent-soft);
-  border-color: var(--accent-soft);
-  color: var(--accent-text);
-}
-.ap-item {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  width: 100%;
-  padding: 10px 14px;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.ap-item:hover {
-  background: var(--code-bg);
-}
-.ap-item.on {
-  background: var(--code-bg);
-  box-shadow: inset 3px 0 0 var(--accent);
-}
-.ap-item-top,
-.ap-item-sub {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-/* A long situation wraps; its count stays beside it. */
-.ap-item-top b {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.ap-item-top .ap-num {
-  flex: none;
-}
-/* The category line gives way to the bar: cut short, never wider than the row. */
-.ap-item-sub > span:first-child {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ap-bar {
-  display: flex;
-  flex: none;
-  width: 96px;
-  height: 6px;
-  border-radius: 3px;
-  overflow: hidden;
-  background: var(--line);
-}
-.ap-bar i {
-  background: var(--ok);
-}
-.ap-bar u {
-  background: var(--error);
-}
-
-/* The note picked, on a page of its own: the page scrolls it. */
-.ap-detail {
-  padding: 4px 0 16px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-/* A host's page may say `nowrap` of every button: a row's text wraps here whatever it says. */
-.ap-item,
-.ap-session {
-  white-space: normal;
-}
-.ap-title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin: 4px 0 8px;
-}
-.ap-title h2 {
-  margin: 0;
-  font-size: 18px;
-}
-.ap-actions {
-  margin-left: auto;
-}
-.ap-badge {
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: 2px 9px;
-  font-size: 12px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-.ap-badge-ok {
-  border-color: transparent;
-  background: color-mix(in srgb, var(--ok) 18%, transparent);
-  color: var(--ok);
-}
-.ap-badge-held {
-  border-color: transparent;
-  background: color-mix(in srgb, var(--error) 16%, transparent);
-  color: var(--error);
-}
 .ap-btn {
   background: var(--accent);
   color: var(--accent-ink);
@@ -353,38 +67,6 @@
   opacity: 0.6;
   cursor: default;
 }
-.ap-tabs {
-  display: flex;
-  gap: 18px;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 10px;
-}
-.ap-tabs button {
-  padding: 7px 0;
-  border-bottom: 2px solid transparent;
-}
-.ap-tabs button.on {
-  color: var(--ink);
-  font-weight: 600;
-  border-bottom-color: var(--accent);
-}
-.ap-table {
-  width: 100%;
-  border-collapse: collapse;
-}
-.ap-table th {
-  text-align: left;
-  color: var(--muted);
-  font-weight: 500;
-  font-size: 12px;
-  padding: 6px 10px 6px 0;
-  border-bottom: 1px solid var(--line);
-}
-.ap-table td {
-  padding: 9px 10px 9px 0;
-  border-bottom: 1px solid var(--line);
-  vertical-align: top;
-}
 .ap-link {
   background: none;
   border: 0;
@@ -397,30 +79,7 @@
 .ap-link:hover {
   text-decoration: underline;
 }
-.ap-note {
-  background: var(--code-bg);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 12px 16px;
-}
-.ap-diag {
-  padding: 14px 20px;
-  border-top: 1px solid var(--line);
-}
-/* Its toggle wraps on a narrow screen rather than widening the page. */
-.ap-diag > .ap-btn2 {
-  max-width: 100%;
-  white-space: normal;
-  text-align: left;
-}
-.ap-diag-in {
-  margin-top: 12px;
-}
-
 @media (max-width: 760px) {
-  .ap-split {
-    grid-template-columns: 1fr;
-  }
   .ap-seg {
     margin-left: 0;
   }
@@ -431,32 +90,9 @@
    not Studio's paper. */
 .memory-studio[data-navigation="host"] .ap {
   background: none;
-  > .ap-scope,
-  > .ap-tiles,
   > .lr-list {
     padding-left: 0;
     padding-right: 0;
   }
-  .ap-head {
-    padding: 0 0 20px;
-    border-bottom: 0;
-    row-gap: 4px;
-  }
-  .ap-head h1 {
-    font-size: 22px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
-    flex: 1 0 100%;
-    order: -1;
-  }
-  .ap-head > .ap-muted {
-    order: 0;
-    flex: 1 1 auto;
-  }
 }
 
-/* What every total in Advice is counted over (adviceScope.tsx): a line under the header. */
-.ap-scope {
-  margin: 0;
-  padding: 8px 20px 0;
-}

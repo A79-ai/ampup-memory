@@ -22,7 +22,7 @@ import { isOtel, isOtelSession,
   bySessionPart, otelSessionId, type OtelListed, type OtelTracesAnswer } from "./otelSteps";
 import { OtelSession } from "./OtelSession";
 import { OtelCompare } from "./OtelCompare";
-import { isOtelCompare, otelCompareId } from "./traceCompare";
+import { isOtelCompare } from "./traceCompare";
 import { isListedRunning, LIST_EVERY_MS } from "./traceLive";
 import { feedbackIndex, wrongOf, type FeedbackCounts } from "./traceFeedback";
 import { useFeedbackTraces } from "./traceFeedbackUi";
@@ -467,7 +467,7 @@ export function telemetryHashOf(hash: string): string | null {
   return `#/telemetry${rest ? `?${rest}` : ""}`;
 }
 
-export function Traces(p: Omit<TracesProps, "tabs">) {
+export function Traces(p: TracesProps) {
   const moved = telemetryHashOf(location.hash);
   useEffect(() => {
     if (moved) location.replace(`${location.pathname}${location.search}${moved}`);
@@ -488,7 +488,6 @@ function TraceSessions({
   onAgent,
   onWhose,
   onAdvice,
-  tabs,
 }: {
   sel: Selection;
   whose: Whose;
@@ -499,8 +498,8 @@ function TraceSessions({
   onEpisode: (id: string) => void;
   /** A person picked (`all` or `team`), or none for everyone. */
   onUser: (user: string | undefined) => void;
-  /** Opens a session's trace, as a page of its own: at one of its steps (1-based), when one is picked. */
-  onTrace: (id: string, step?: number) => void;
+  /** Opens a session's trace, as a page of its own. */
+  onTrace: (id: string) => void;
   /** Lists another agent's sessions (`mine`). */
   onAgent: (agent: string) => void;
   /**
@@ -510,8 +509,6 @@ function TraceSessions({
   onWhose?: (whose: Whose) => void;
   /** Opens a note on the Advice page, from the trace open beside the list. */
   onAdvice?: (note: string) => void;
-  /** The page's tabs, drawn under its title. */
-  tabs?: React.ReactNode;
 }) {
   const mine = whose === "mine";
   const overview = whose === "overview";
@@ -1180,7 +1177,6 @@ function TraceSessions({
           <p className="ap-muted">{lede}</p>
         </div>
       </header>
-      {tabs}
       {overview ? (
         <>
           <ListBar>

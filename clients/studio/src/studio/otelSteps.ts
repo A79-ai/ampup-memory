@@ -886,28 +886,6 @@ export function summary(
   };
 }
 
-/** The spans as a tree, flattened in the order it reads: each span after its parent, siblings by start. */
-export function tree(spans: Span[]): { s: Span; depth: number }[] {
-  const ids = new Set(spans.map((s) => s.id));
-  const kids = new Map<string, Span[]>();
-  for (const s of spans) {
-    if (!s.parent || !ids.has(s.parent)) continue;
-    kids.set(s.parent, [...(kids.get(s.parent) ?? []), s]);
-  }
-  const out: { s: Span; depth: number }[] = [];
-  const seen = new Set<Span>();
-  const walk = (s: Span, depth: number) => {
-    if (seen.has(s)) return;
-    seen.add(s);
-    out.push({ s, depth });
-    for (const k of kids.get(s.id) ?? []) walk(k, depth + 1);
-  };
-  for (const r of roots(spans)) walk(r, 0);
-  // A cycle of parents (a malformed trace) leaves spans no root reaches: they come last, flat.
-  for (const s of spans) walk(s, 0);
-  return out;
-}
-
 /** The trace as an OTLP JSON export (`ExportTraceServiceRequest`), as its spans were received: grouped by their
  * resource, then their scope, every span as it was kept, each copy once. */
 export function otlpExport(rows: OtelRow[]): { resourceSpans: unknown[] } {
