@@ -12641,17 +12641,34 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         };
         all.into_values().map(said).collect()
     };
-    let forget = async |tag: &str| {
-        let all = texts().await;
-        let newest = all
-            .iter()
-            .filter(|(e, t)| t.contains(tag) && e.source.ends_with(":conversation"))
-            .max_by_key(|(e, _)| e.occurred_at);
-        let id = &newest
+    // The newest episode that says `tag`: a part of a conversation, or one kept whole.
+    let newest = async |tag: &str, part: bool| -> Episode {
+        let all = texts().await.into_iter();
+        let of = all.filter(|(e, t)| {
+            let whole = e.document.as_deref().map(|d| d.ends_with("/conversation"));
+            t.contains(tag) && whole == Some(!part)
+        });
+        of.map(|(e, _)| e)
+            .max_by_key(|e| e.occurred_at)
             .unwrap_or_else(|| panic!("nothing kept says {tag}"))
-            .0
-            .episode_id;
+    };
+    let forget = async |tag: &str, part: bool| {
+        let id = newest(tag, part).await.episode_id;
         ask(one, "/forget", json!({"episode_id": id})).await;
+    };
+    // The texts of session `id`'s conversation still read, parts and whole.
+    let left = async |id: &str| -> Vec<String> {
+        let store = store();
+        let vis = store
+            .fresh_visibility(&scope, memstore::MAIN)
+            .await
+            .unwrap();
+        let of = format!("sessions/{id}/conversation");
+        let all = texts().await.into_iter();
+        all.filter(|(e, _)| e.document.as_deref().is_some_and(|d| d.starts_with(&of)))
+            .filter(|(e, _)| !vis.is_gone(&e.episode_id))
+            .map(|(_, t)| t)
+            .collect()
     };
     // The end's record of session `id`, if one was written.
     let record = async |id: &str| -> Option<String> {
@@ -12677,7 +12694,7 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     let said = stop(one, &doc, None, "User: xbackdoc is said").await;
     assert!(!not_kept(&said), "{said}");
     flush().await;
-    forget("xbackdoc").await;
+    forget("xbackdoc", false).await;
     let said = stop(one, &doc, None, &whole("doc")).await;
     assert!(not_kept(&said), "a stop says so: {said}");
     assert!(!page(one, &doc).await.contains("xagain"), "held");
@@ -12697,7 +12714,7 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     let asked = start("xbackasked for the renewal").await;
     stop(one, &asked, None, "User: xbackasked for the renewal").await;
     flush().await;
-    forget("xbackasked").await;
+    forget("xbackasked", false).await;
     let end = json!({"session_id": asked, "transcript": whole("asked"), "outcome": "sent it"});
     ask(one, "/sessions/end", end).await;
     flush().await;
@@ -12709,7 +12726,7 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     stop(one, &parts, Some((0, 2)), "User: xstaysparts is said").await;
     stop(one, &parts, Some((2, 4)), "User: xbackparts is said").await;
     flush().await;
-    forget("xbackparts").await;
+    forget("xbackparts", true).await;
     stop(one, &parts, None, &whole("parts")).await;
     let wider = "User: xbackparts is said\nUser: xagainwider is said";
     stop(one, &parts, Some((2, 6)), wider).await;
@@ -12726,13 +12743,65 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     // Kept whole at a step, then as a part that was forgotten: its end takes neither.
     let mixed = start("draft the renewal, mixed").await;
     stop(one, &mixed, None, "User: xbackmixed is said").await;
-    stop(one, &mixed, Some((0, 2)), "User: xbackmixed is said").await;
+    stop(
+        one,
+        &mixed,
+        Some((0, 2)),
+        "User: xbackmixed is said\nClaude: noted",
+    )
+    .await;
     flush().await;
-    forget("xbackmixed").await;
+    // That part alone, as a store may hold it.
+    let part = newest("xbackmixed", true).await.episode_id;
+    let mine = |_: &str| true;
+    let done = store()
+        .forget_with(&scope, "carol@acme.com", &part, &mine, &[])
+        .await;
+    assert!(done.unwrap().is_some());
     ask(one, "/sessions/end", json!({"session_id": mixed})).await;
     flush().await;
     let kept = record(&mixed).await.expect("the end's record");
     assert!(!kept.contains("xback"), "{kept}");
+
+    // Forgetting a part takes the conversation kept whole with it, and the other way.
+    for part in [true, false] {
+        let both = start(&format!("draft the renewal, both {part}")).await;
+        let tag = format!("xbackboth{part}");
+        stop(one, &both, None, &format!("User: {tag} is said")).await;
+        stop(
+            one,
+            &both,
+            Some((0, 2)),
+            &format!("User: {tag} is said\nClaude: noted"),
+        )
+        .await;
+        flush().await;
+        assert_eq!(left(&both).await.len(), 2);
+        forget(&tag, part).await;
+        assert_eq!(left(&both).await, Vec::<String>::new(), "{part}");
+    }
+
+    // A part held on another server when the conversation kept whole is forgotten, and sent again after: neither is
+    // kept, and what its hook sends from there on is.
+    let again = start("draft the renewal, again").await;
+    stop(one, &again, None, "User: xbackagain is said").await;
+    flush().await;
+    stop(
+        two,
+        &again,
+        Some((0, 2)),
+        "User: xbackagain is said\nClaude: noted",
+    )
+    .await;
+    forget("xbackagain", false).await;
+    flush().await;
+    assert_eq!(left(&again).await, Vec::<String>::new(), "held");
+    let more = "User: xbackagain is said\nUser: xagainmore is said";
+    let said = stop(one, &again, Some((0, 4)), more).await;
+    assert_eq!(said["kept_to"], 4, "{said}");
+    stop(one, &again, Some((4, 6)), "User: xstaysagain is said").await;
+    flush().await;
+    assert_eq!(left(&again).await, ["User: xstaysagain is said"]);
 
     // What another server holds when the forget comes: a whole conversation, and an end's record.
     let (held, ended) = (
@@ -12752,8 +12821,8 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         page(two, &ended).await.contains("xagainended"),
         "held there"
     );
-    forget("xbackheld").await;
-    forget("xbackended").await;
+    forget("xbackheld", false).await;
+    forget("xbackended", false).await;
     flush().await;
     for id in [&held, &ended] {
         assert!(!page(two, id).await.contains("xagain"), "{id}");
@@ -12768,7 +12837,7 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     );
     stop(one, &advised, None, "User: xbackadvised is said").await;
     flush().await;
-    forget("xbackadvised").await;
+    forget("xbackadvised", false).await;
     let sent = seen.lock().unwrap().len();
     for (id, n, gone) in [(&advised, "advised", true), (&control, "control", false)] {
         let args =
@@ -12839,6 +12908,7 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         "xagainasked",
         "xagainparts",
         "xagainwider",
+        "xagainmore",
         "xagainadvised",
     ] {
         for (what, said) in [("a prompt", &prompts), ("the training log", &logged())] {

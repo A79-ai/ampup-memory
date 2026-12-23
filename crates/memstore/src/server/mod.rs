@@ -25308,8 +25308,8 @@ async fn forget(
             crate::transcripts::other_versions(session.vis(), &episode_id),
             crate::echo::versions(session.vis(), &episode_id),
             (copies, mixed),
-            // A session's conversation is kept in parts too, some holding the same words.
-            crate::sessions::overlapping(session.vis(), &episode_id),
+            // A session's conversation is kept in parts and whole, some holding the same words.
+            crate::sessions::overlapping(session.vis(), &episode_id, me),
             episode_id,
         )
     };
