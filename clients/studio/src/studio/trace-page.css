@@ -787,7 +787,6 @@ a.tr-repo:hover {
 .tr-judge-why { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); resize: vertical; }
 .tr-judge .btn.btn-primary { background: var(--ink); border-color: var(--ink); color: var(--bg); }
 .tr-judge .btn.btn-primary:disabled { opacity: 0.55; }
-.tr-judge > h2 { flex-basis: 100%; }
 
 /* An OpenTelemetry span's detail. */
 .ot-span-detail {

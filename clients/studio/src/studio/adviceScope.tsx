@@ -2,12 +2,11 @@ import { useCallback } from "react";
 import "./advice-page.css";
 import { useChoice, useOption } from "../memory/hashOptions";
 
-// What every total in Advice is counted over, shared by its Advice and Serving tabs: one window (`days` in the link:
-// 7, 30, 90 or all; 30 when it names none) and one set of notes (the team's and the reader's own, or for the org's
-// admins one person's own in the reader's place: `person` in the link), shown all at once or only the reader's own or
-// the team's (`show`: the All / Mine / Team pill above both tabs). Moving between the tabs keeps all three. The
-// platform's operator counts every person's own notes at once on Serving (`person=*`), and Serving opens there for
-// them; "Yours" is `person=me` in the link. Learned, for an admin who names no one, already lists every person's own.
+// What every total in Advice is counted over: one window (`days` in the link: 7, 30, 90 or all; 30 when it names none)
+// and one set of notes (the team's and the reader's own, or for the org's admins one person's own in the reader's
+// place: `person` in the link), shown all at once or only the reader's own or the team's (`show`). The platform's
+// operator counts every person's own notes at once (`person=*`), which is where Advice opens for them; `person=me` in
+// the link is their own.
 
 /** The windows, as the link names them (`#/advice?days=7`; 30 days when it names none). */
 export const RANGES = [

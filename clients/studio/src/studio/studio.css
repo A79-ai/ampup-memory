@@ -388,7 +388,7 @@
   margin: 0;
 }
 
-/* Admin panes (Admin.tsx): People, Advice, Branches. Same sheet, same table. */
+/* Admin panes (Admin.tsx): Not answered, Owners. Same sheet, same table. */
 .st-admin .st-banner {
   gap: 12px 24px;
 }
@@ -803,7 +803,7 @@ button.st-step-n:hover {
   border-radius: 4px;
 }
 
-/* With the host drawing the sections, an admin page (People, Not answered, Owners, Branches, Serving) opens as the
+/* With the host drawing the sections, an admin page (Not answered, Owners) opens as the
    host's other pages do: its title at page size with its window on the right, its figures as tiles under it, and
    what follows aligned to the page, not inset in a bar. */
 .memory-studio[data-navigation="host"] .studio.st-admin {
