@@ -653,7 +653,7 @@ pub fn build(
                 built
                     .cited
                     .extend(spans.iter().map(|s| crate::otel_spans::SpanRow {
-                        episode: episode.clone(),
+                        episode: episode.into(),
                         ..s.row(writer, false)
                     }));
                 let ai: Vec<Span> = spans.iter().filter(|s| s.is_ai()).cloned().collect();
@@ -663,7 +663,7 @@ pub fn build(
                     .cited_calls
                     .extend(
                         calls(&ai, &service, &conv).map(|c| crate::otel_calls::CallRow {
-                            episode: episode.clone(),
+                            episode: episode.into(),
                             ..c
                         }),
                     );
@@ -688,7 +688,7 @@ pub fn build(
                             built
                                 .cited
                                 .extend(spans.iter().map(|s| crate::otel_spans::SpanRow {
-                                    episode: episode.clone(),
+                                    episode: episode.into(),
                                     ..s.row(writer, true)
                                 }));
                             let ai: Vec<Span> =
@@ -697,7 +697,7 @@ pub fn build(
                                 .cited_calls
                                 .extend(calls(&ai, CLAUDE_CODE, &name(&session)).map(|c| {
                                     crate::otel_calls::CallRow {
-                                        episode: episode.clone(),
+                                        episode: episode.into(),
                                         ..c
                                     }
                                 }));
@@ -1247,7 +1247,7 @@ fn stored(row: &crate::otel_spans::SpanRow) -> Option<Span> {
         .filter(|e| e["name"] == TOOL_OUTPUT)
         .map(|e| json_attrs(&e["attributes"]));
     Some(Span {
-        name: row.name.clone(),
+        name: row.name.to_string(),
         attrs: with_tool_output(json_attrs(&span["attributes"]), outputs),
         ..Default::default()
     })
@@ -1325,22 +1325,22 @@ impl Span {
     /// Its row in [`memstore_core::otel_spans`], to cite its episode once that is committed.
     fn row(&self, writer: &str, listed: bool) -> crate::otel_spans::SpanRow {
         crate::otel_spans::SpanRow {
-            writer: writer.to_string(),
+            writer: writer.into(),
             listed,
-            trace_id: self.trace.clone(),
-            span_id: self.id.clone(),
-            parent_span_id: self.whole.parent.clone(),
-            episode: String::new(),
-            service: self.service.clone(),
-            name: self.name.clone(),
+            trace_id: (&self.trace).into(),
+            span_id: (&self.id).into(),
+            parent_span_id: (&self.whole.parent).into(),
+            episode: Default::default(),
+            service: (&self.service).into(),
+            name: (&self.name).into(),
             kind: self.whole.kind,
             status_code: self.whole.status,
             started_at: (self.start / 1000) as i64,
             duration_ns: self.end.saturating_sub(self.start) as i64,
-            span: self.whole.span.clone(),
-            resource: self.whole.resource.to_string(),
-            scope: self.whole.scope.to_string(),
-            listed_attrs: self.listed_attrs(),
+            span: (&self.whole.span).into(),
+            resource: self.whole.resource.as_str().into(),
+            scope: self.whole.scope.as_str().into(),
+            listed_attrs: self.listed_attrs().into(),
         }
     }
 
@@ -1463,32 +1463,35 @@ impl Span {
         let (input, output) = self.tokens_in_out();
         let tool = self.is_tool() && !self.is_call();
         crate::otel_calls::CallRow {
-            call_id: format!("{}:{}", self.trace, self.id),
-            episode: String::new(),
-            service: service.to_string(),
-            conversation: conv.to_string(),
-            kind: if tool { "tool" } else { "model" }.to_string(),
+            call_id: format!("{}:{}", self.trace, self.id).into(),
+            episode: Default::default(),
+            service: service.into(),
+            conversation: conv.into(),
+            kind: if tool { "tool" } else { "model" }.into(),
             name: first(
                 &match tool {
                     true => self.tool(),
                     false => self.model().unwrap_or_default(),
                 },
                 MAX_NAME,
-            ),
+            )
+            .into(),
             input_tokens: input as i64,
             output_tokens: output as i64,
             cost: self.cost(),
             started_at: (self.start / 1000) as i64,
             duration_ms: (self.end.saturating_sub(self.start) / 1_000_000) as i64,
             error: self.error.is_some(),
-            prompt_name: first(&self.attr_of(&PROMPT_NAME).unwrap_or_default(), MAX_NAME),
-            prompt_version: first(&self.attr_of(&PROMPT_VERSION).unwrap_or_default(), MAX_NAME),
+            prompt_name: first(&self.attr_of(&PROMPT_NAME).unwrap_or_default(), MAX_NAME).into(),
+            prompt_version: first(&self.attr_of(&PROMPT_VERSION).unwrap_or_default(), MAX_NAME)
+                .into(),
             response_id: match tool {
-                true => String::new(),
+                true => Default::default(),
                 false => first(
                     &self.attr("gen_ai.response.id").unwrap_or_default(),
                     MAX_NAME,
-                ),
+                )
+                .into(),
             },
             cached: false,
         }
@@ -2255,7 +2258,7 @@ fn row_says(row: &Value, q: &str) -> bool {
 /// Each model call's tokens, reported cost, model and whether its answer came from a cache
 /// ([`crate::otel_calls::CallRow::cached`]) by `trace:span`, as stored for it at ingest ([`Span::call`]); a tool
 /// run's row says only that it is one (`None`).
-type Usage = HashMap<String, Option<(i64, i64, f64, String, bool)>>;
+type Usage = HashMap<crate::SharedStr, Option<(i64, i64, f64, crate::SharedStr, bool)>>;
 
 /// One trace as a list says it, from the `spans` of it a reader may read (at least one), their heads alone.
 fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) -> Value {
@@ -2292,7 +2295,7 @@ fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) 
     let mut models: HashMap<&str, usize> = HashMap::new();
     for row in unique
         .iter()
-        .filter_map(|id| usage.get(&format!("{trace}:{id}")))
+        .filter_map(|id| usage.get(format!("{trace}:{id}").as_str()))
     {
         match row {
             Some((i, o, c, m, from_cache)) => {
@@ -2379,15 +2382,9 @@ async fn list_traces(
     narrow: Narrow<'_>,
 ) -> Result<Value> {
     let since = crate::now_micros() - days as i64 * 86_400_000_000;
-    let heads = store.otel_span_heads(scope, since).await?;
-    crate::phases::mark("otel span heads read");
-    // The heads carry no attributes: usage is read from the rows kept of each call.
-    let mut readable: Vec<crate::otel_calls::CallRow> = store
-        .otel_calls(scope)
-        .await?
-        .into_iter()
-        .filter(|c| vis.can_see_episode(&c.episode, who))
-        .collect();
+    let reads = |e: &str| vis.can_see_episode(e, who);
+    // The spans' heads carry no attributes: usage is read from the rows kept of each call.
+    let mut readable = store.otel_calls(scope, reads).await?;
     // Before the window narrows them: a call is cached or not whatever window it is read in, as its own page says.
     crate::otel_calls::mark_cached(&mut readable);
     let usage: Usage = readable
@@ -2405,12 +2402,8 @@ async fn list_traces(
         })
         .collect();
     // Every span the reader may read, by trace: all that is listed, linked to or counted comes from these.
-    let mut by_trace: BTreeMap<String, Vec<crate::otel_spans::SpanRow>> = BTreeMap::new();
-    for s in heads {
-        if vis.can_see_episode(&s.episode, who) {
-            by_trace.entry(s.trace_id.clone()).or_default().push(s);
-        }
-    }
+    let by_trace = store.otel_span_heads(scope, since, reads).await?;
+    crate::phases::mark("otel span heads read");
     let links: HashMap<&str, Vec<Link>> = by_trace
         .iter()
         .map(|(trace, spans)| (trace.as_str(), links_of(trace, spans)))
@@ -2447,39 +2440,46 @@ async fn list_traces(
         row["links"] = json!(links_json(named, |t| by_trace.contains_key(t)));
         row
     };
-    let mut list: Vec<Value> = Vec::new();
+    // Of one service: its spans alone, as the trace is listed for it.
+    let of_service = |spans: &[crate::otel_spans::SpanRow]| -> Vec<crate::otel_spans::SpanRow> {
+        let of = |s: &&crate::otel_spans::SpanRow| narrow.service.is_none_or(|v| s.service == v);
+        spans.iter().filter(of).cloned().collect()
+    };
+    // The traces listed, each by when it started (to the millisecond its row says): a row is made for the few the
+    // list holds, and let go at once where only its words are looked at, never kept for every trace of the window.
+    let mut found: Vec<(i64, &str)> = Vec::new();
     for (trace, spans) in &by_trace {
-        // Of one service: its spans alone, as the trace is listed for it.
-        let of_service: Vec<crate::otel_spans::SpanRow>;
-        let spans = match narrow.service {
-            Some(v) => {
-                of_service = spans.iter().filter(|s| s.service == v).cloned().collect();
-                &of_service
-            }
-            None => spans,
-        };
-        if spans.is_empty() {
+        let spans = of_service(spans);
+        let Some(start) = spans.iter().map(|s| s.started_at).min() else {
             continue;
+        };
+        if narrow.session.is_some() || narrow.q.is_some() {
+            let row = row(trace, &spans);
+            if !(narrow.session.is_none_or(|id| {
+                row["session"].as_str() == Some(id) || row["sessions"].get(id).is_some()
+            }) && narrow.q.is_none_or(|q| row_says(&row, q)))
+            {
+                continue;
+            }
         }
-        let row = row(trace, spans);
-        if narrow.session.is_none_or(|id| {
-            row["session"].as_str() == Some(id) || row["sessions"].get(id).is_some()
-        }) && narrow.q.is_none_or(|q| row_says(&row, q))
-        {
-            list.push(row);
-        }
+        found.push((start.max(0) / 1000, trace));
     }
-    let started = |v: &Value| v["started_at"].as_str().unwrap_or_default().to_string();
+    // One session's in the order they ran, any other list newest first.
+    match narrow.session {
+        Some(_) => found.sort_by_key(|(start, _)| *start),
+        None => found.sort_by_key(|(start, _)| std::cmp::Reverse(*start)),
+    }
+    let total = found.len();
+    found.truncate(MAX_TRACES);
+    let list: Vec<Value> = found
+        .iter()
+        .map(|(_, trace)| row(trace, &of_service(&by_trace[*trace])))
+        .collect();
     let Some(session) = narrow.session else {
-        list.sort_by_key(|v| std::cmp::Reverse(started(v)));
-        let total = list.len();
-        list.truncate(MAX_TRACES);
         return Ok(json!({"days": days, "traces": list, "total": total}));
     };
-    // One session's, in the order they ran, with the traces linked to them either way, and on from those.
-    list.sort_by_key(started);
-    let total = list.len();
-    list.truncate(MAX_TRACES);
+    // With the traces linked to them either way, and on from those.
+    let started = |v: &Value| v["started_at"].as_str().unwrap_or_default().to_string();
     let of_session: HashSet<&str> = list.iter().filter_map(|v| v["trace_id"].as_str()).collect();
     let mut reached: HashSet<&str> = HashSet::new();
     let mut frontier: Vec<&str> = of_session.iter().copied().collect();
@@ -2576,12 +2576,9 @@ pub async fn trace(
     let cached: HashSet<String> = match with_spans {
         false => HashSet::new(),
         true => {
-            let mut readable: Vec<crate::otel_calls::CallRow> = store
-                .otel_calls(scope)
-                .await?
-                .into_iter()
-                .filter(|c| vis.can_see_episode(&c.episode, who))
-                .collect();
+            let mut readable = store
+                .otel_calls(scope, |e| vis.can_see_episode(e, who))
+                .await?;
             crate::otel_calls::mark_cached(&mut readable);
             readable
                 .into_iter()
@@ -2603,7 +2600,7 @@ pub async fn trace(
             "resource": parse(&s.resource),
             "scope": parse(&s.scope),
         }));
-        if cached.contains(&s.span_id) {
+        if cached.contains(s.span_id.as_str()) {
             spans.last_mut().expect("pushed")["cached"] = json!(true);
         }
     }
@@ -2667,12 +2664,10 @@ pub async fn trace(
         false => None,
         true => {
             let since = crate::now_micros() - LINKED_DAYS * 86_400_000_000;
-            let mut by_trace: BTreeMap<String, Vec<crate::otel_spans::SpanRow>> = BTreeMap::new();
-            for s in store.otel_span_heads(scope, since).await? {
-                if s.trace_id != id && vis.can_see_episode(&s.episode, who) {
-                    by_trace.entry(s.trace_id.clone()).or_default().push(s);
-                }
-            }
+            let mut by_trace = store
+                .otel_span_heads(scope, since, |e| vis.can_see_episode(e, who))
+                .await?;
+            by_trace.remove(id.as_str());
             let mut from: Vec<Value> = by_trace
                 .iter()
                 .filter_map(|(trace, theirs)| {

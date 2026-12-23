@@ -175,23 +175,18 @@ pub(crate) async fn points_keys(
 ) -> Result<(BTreeMap<String, BTreeMap<i64, Point>>, BTreeSet<String>)> {
     let vis = store.visibility(scope, MAIN).await?;
     let reads = |e: &str| vis.can_see_episode(e, who);
-    let mut by_trace: BTreeMap<String, Vec<SpanRow>> = BTreeMap::new();
-    for s in store.otel_span_heads(scope, since).await? {
-        if s.started_at < until && reads(&s.episode) {
-            by_trace.entry(s.trace_id.clone()).or_default().push(s);
-        }
-    }
+    let mut by_trace = store.otel_span_heads(scope, since, reads).await?;
+    by_trace.retain(|_, spans| {
+        spans.retain(|s| s.started_at < until);
+        !spans.is_empty()
+    });
     // The model calls of the window the reader reads, once each, by trace.
     let mut seen = HashSet::new();
     let mut calls: HashMap<String, Vec<memstore_core::otel_calls::CallRow>> = HashMap::new();
     let mut tools: HashSet<String> = HashSet::new();
     // An answer served again from a cache counts its tokens once, among the calls this reader reads.
-    let mut readable: Vec<memstore_core::otel_calls::CallRow> = store
-        .otel_calls(scope)
-        .await?
-        .into_iter()
-        .filter(|c| reads(&c.episode))
-        .collect();
+    let mut readable: Vec<memstore_core::otel_calls::CallRow> =
+        store.otel_calls(scope, reads).await?;
     // Before the window narrows them: a call is cached or not whatever window it is read in.
     memstore_core::otel_calls::mark_cached(&mut readable);
     for c in readable {
@@ -235,8 +230,11 @@ pub(crate) async fn points_keys(
                 .service
                 .clone()
         };
-        let its_calls = calls.get(trace).map(Vec::as_slice).unwrap_or_default();
-        let acts = !its_calls.is_empty() && tools.contains(trace);
+        let its_calls = calls
+            .get(trace.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let acts = !its_calls.is_empty() && tools.contains(trace.as_str());
         let kind = crate::trace_queues::kind_of(&heads, acts);
         let models: BTreeSet<&str> = its_calls.iter().map(|c| c.name.as_str()).collect();
         if ask.service.as_ref().is_some_and(|v| *v != service)
@@ -260,7 +258,7 @@ pub(crate) async fn points_keys(
         let bucket = since + (start - since) / step * step;
         let failed = heads.iter().any(|s| s.status_code == 2);
         let groups: Vec<String> = match ask.by.as_deref() {
-            Some("service") => vec![service.clone()],
+            Some("service") => vec![service.to_string()],
             Some("kind") => vec![kind.clone()],
             Some("model") => models.iter().map(|m| m.to_string()).collect(),
             _ => vec![String::new()],

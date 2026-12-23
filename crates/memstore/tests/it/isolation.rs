@@ -884,13 +884,19 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .replace("6c9fa0c0f1e2d3b4a5968778695a4b3c", same_other)
         // A prompt version of its own: who reads Carol's version is checked below.
         .replace(r#""stringValue":"v7""#, r#""stringValue":"vsame""#);
-    for readers in ["user:carol@acme.com", "user:dan@acme.com"] {
+    // And two more spans of that trace sent to Dan alone: the list counts them in his, not in Carol's.
+    let dans = same.replace("eee19b7ec3c1b17", "eee19b7ec3c1b18");
+    for (readers, export) in [
+        ("user:carol@acme.com", &same),
+        ("user:dan@acme.com", &same),
+        ("user:dan@acme.com", &dans),
+    ] {
         let r = CLIENT
             .post(format!("{s}/v1/traces"))
             .bearer_auth(&a_ingest)
             .header("content-type", "application/json")
             .header("x-memstore-readers", readers)
-            .body(same.clone())
+            .body(export.clone())
             .send()
             .await
             .unwrap();
@@ -898,7 +904,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
     for (who, want) in [
         ("carol@acme.com", 2),
-        ("dan@acme.com", 2),
+        ("dan@acme.com", 4),
         ("bob@acme.com", 0),
         ("erin@globex.com", 0),
     ] {
@@ -921,6 +927,19 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+        // Listed with the spans they read counted, and to who reads none of it as if never sent.
+        let (status, raw) = post(
+            &format!("{s}/browse?org=acme"),
+            &person(who),
+            &json!({"op": "otel_traces"}),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let row = v["traces"]
+            .as_array()
+            .and_then(|t| t.iter().find(|t| t["trace_id"] == same_trace));
+        let counted = row.map_or(0, |t| t["spans"].as_u64().unwrap());
+        assert_eq!(counted, want as u64, "{who}'s list ({status}): {raw}");
     }
     // Aliases take names from everyone's: an org's own admin can't give it one, or point one at it.
     for (who, org) in [("alice@acme.com", "acme"), ("gary@globex.com", "globex")] {

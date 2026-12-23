@@ -410,8 +410,8 @@ fn call_of(row: &SpanRow) -> Option<Call> {
         temperature,
         max_tokens,
         original,
-        service: row.service.clone(),
-        name: row.name.clone(),
+        service: row.service.to_string(),
+        name: row.name.to_string(),
     })
 }
 
@@ -436,7 +436,7 @@ async fn readable_call(
         .await?;
     let call = rows
         .iter()
-        .filter(|r| r.span_id == target.span_id && episodes.contains(&r.episode))
+        .filter(|r| r.span_id == target.span_id && episodes.iter().any(|e| r.episode == e))
         .find_map(call_of)
         .ok_or_else(|| {
             bad(format!(
