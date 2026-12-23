@@ -15,6 +15,8 @@ installed Codex hooks and the proxy:
 - end on the other engine 0.5, 3 and 10 s after the start: one session each, ended by the agent;
 - a session ended on the other engine, then resumed and discarded: one session, ended by the agent (as on one
   engine, where the discard comes after the end);
+- a session opened and ended with nothing asked, or discarded, beside the copy a step made of it on the other engine:
+  neither row is listed, within the sweep's time and not the idle limit's;
 - a session ended on the other engine, then resumed (the client sends the ended session as `after`): a new session,
   and the agent's call naming the ended one (its id is in the resumed conversation) reaches it, not refused;
 - a task then three `resume`s, through the hooks: one session per turn, none refused as ended;
@@ -284,6 +286,17 @@ def flows(sb, fails):
     sb.open_session(0, "", th)
     sb.tool(0, "end_session", {"session_id": discarded, "harness": "codex", "discard": True})
 
+    # Opened with nothing asked and ended at once, or discarded (a run that kept no transcript), after a step of the
+    # harness's own ("-", as the hooks send one) opened a copy on the other engine: neither row stays listed. The one
+    # whose copy was asked something keeps that copy, which shows the steps do open copies.
+    blank = {}
+    for how, q, end in (("ended", "-", {}), ("discarded", "-", {"discard": True}),
+                        ("asked", "Fix the billing export", {"discard": True})):
+        blank[how] = sb.open_session(0, "")
+        sb.tool(1, "get_advice", {"session_id": blank[how], "harness": "codex", "question": q})
+        sb.tool(0, "end_session", {"session_id": blank[how], "harness": "codex", **end})
+    asked = blank.pop("asked")
+
     # The hooks end a session on one engine; the agent, still in the conversation, calls with its thread on both.
     th = str(uuid.uuid4())
     after = sb.open_session(0, "Write notes.md", th)
@@ -321,7 +334,8 @@ def flows(sb, fails):
         r = sb.rows()
         one = lambda s: len(mine(r, s)) == 1 and ended(mine(r, s)) == ["agent"]
         ok = all(one(s) for s in [*split.values(), discarded, after, mention]) \
-            and len(mine(r, resumed)) == 1
+            and len(mine(r, resumed)) == 1 and not any(mine(r, s) for s in blank.values()) \
+            and mine(r, asked)
         return r if ok else None
     try:
         rows = check.wait_for("each session to come to one row", settled, 300, 5)
@@ -336,6 +350,13 @@ def flows(sb, fails):
     fails.check(len(m) == 1 and ended(m) == ["agent"],
                 f"{name}: a session ended on the other engine, then resumed and discarded, should be one row ended by "
                 f"the agent; got {len(m)}: {ended(m)}")
+    for how, sid in blank.items():
+        m = mine(rows, sid)
+        fails.check(not m, f"{name}: a session {how} with nothing asked, and its copy on the other engine, should not "
+                           f"be listed; got {sorted(m)}: {ended(m)}")
+    q = [str(v.get("question") or "") for v in mine(rows, asked).values()]
+    fails.check(q == ["Fix the billing export"], f"{name}: a discarded session's copy that was asked something should "
+                                                 f"stay listed; got {q}")
     m = mine(rows, after)
     lookups = [len((v.get("session") or {}).get("lookups") or []) for v in m.values()]
     fails.check(len(m) == 1 and ended(m) == ["agent"] and lookups and lookups[0] >= 1,

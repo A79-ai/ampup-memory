@@ -8514,17 +8514,21 @@ pub async fn sweep(
         .filter_map(|l| Some((l.answer_id.as_str(), l.session.as_ref()?.ended_at?)))
         .collect();
     // The other way round: a session its harness ended where it was opened, beside an open copy another server
-    // opened by its id for a step that reached it first. The copy joins it at this sweep too.
+    // opened by its id for a step that reached it first. The copy joins it at this sweep too. A session that ended
+    // empty or discarded is listed nowhere, so only a copy nothing was asked in joins it early (`copy_end`): one with
+    // a request in it waits for the idle limit, as any open session does.
     let copied: std::collections::HashSet<&str> = sessions
         .iter()
         .filter(|l| l.session.as_ref().is_some_and(|s| s.ended_at.is_none()))
         .filter_map(|l| copy_of(l))
         .collect();
-    let ended_bases: std::collections::HashMap<&str, i64> = sessions
+    let ended_bases: std::collections::HashMap<&str, (i64, bool)> = sessions
         .iter()
-        .filter(|l| copied.contains(l.answer_id.as_str()))
-        .filter(|l| l.session.as_ref().is_some_and(ended_by_harness))
-        .filter_map(|l| Some((l.answer_id.as_str(), l.session.as_ref()?.ended_at?)))
+        .filter(|l| copied.contains(l.answer_id.as_str()) && ended_final(l))
+        .filter_map(|l| {
+            let at = l.session.as_ref()?.ended_at?;
+            Some((l.answer_id.as_str(), (at, discarded(l))))
+        })
         .collect();
     // A first index's sessions, to grade and judge together once the rest are gone over.
     let mut later = vec![];
@@ -8555,7 +8559,10 @@ pub async fn sweep(
                 None => ended_copies
                     .get(named_copy(&l.answer_id, &l.asker).as_str())
                     .map(|&ended| ended.max(l.updated_at)),
-                Some(base) => ended_bases.get(base).map(|&ended| ended.max(l.updated_at)),
+                Some(base) => ended_bases
+                    .get(base)
+                    .filter(|&&(_, unlisted)| !unlisted || !an_ask(&l.question))
+                    .map(|&(ended, _)| ended.max(l.updated_at)),
             };
             let copy_ended = copy_end.is_some_and(|at| {
                 at <= seen_all || BUFFER.lock().contains_key(&key(store, scope, &l.answer_id))
