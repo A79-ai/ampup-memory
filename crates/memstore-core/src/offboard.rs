@@ -39,6 +39,7 @@ use crate::people::directory::{
     Actor, Busy, Directory, Event, Forgotten, Invalid, Refused, user_id,
 };
 use crate::search::dropping::{self, Dropping, Unfinished};
+use crate::stored_bodies::StoredBodies;
 use crate::team_purge::{For, TeamPurge, while_held};
 use crate::{
     AGG_REQUESTS, AGGREGATES, CLOSURES, DEFAULT_ORG, DIRECTORY, DIRECTORY_SNAPSHOT, EPISODES,
@@ -89,6 +90,7 @@ pub const MAINTAINED_AT_PROP: &str = "memstore.maintained-at";
 /// what hangs off them, summaries, logged answers, feedback) before the episodes themselves, so a pass that stops
 /// halfway finds the same episodes again the next night, as an erasure does ([`Store::erase_in`]).
 pub const SCOPE_TABLES: [&str; 23] = [
+    EXTRACTIONS,
     FACTS,
     QUOTES,
     CLOSURES,
@@ -103,7 +105,6 @@ pub const SCOPE_TABLES: [&str; 23] = [
     crate::otel_lists::OTEL_LISTS,
     crate::otel_scores::OTEL_SCORES,
     crate::otel_scores::OTEL_MONITORS,
-    EXTRACTIONS,
     SCHEMAS,
     RETENTION,
     RETRACTIONS,
@@ -2668,15 +2669,24 @@ impl Store {
             .collect())
     }
 
-    /// The ids of the review proposals of `ns` citing any of the episodes `gone`.
-    async fn proposals_citing(&self, ns: &str, gone: &HashSet<String>) -> Result<HashSet<String>> {
+    /// The ids of the review proposals of `ns` citing any of the episodes `gone`; of those `released` names, only by a
+    /// commit that had landed as they were picked.
+    async fn proposals_citing(
+        &self,
+        ns: &str,
+        gone: &HashSet<String>,
+        released: &Released,
+    ) -> Result<HashSet<String>> {
+        let goes = |commit: &String, e: &String| {
+            gone.contains(e) && (released.landed.contains(commit) || !released.ids.contains(e))
+        };
         Ok(self
             .governance_bodies(ns)
             .await?
             .iter()
-            .filter_map(|(_, b)| crate::governance::names(b))
-            .filter(|n| n.is_proposal && n.evidence.iter().any(|e| gone.contains(e)))
-            .filter_map(|n| n.proposal)
+            .filter_map(|(c, b)| crate::governance::names(b).map(|n| (c, n)))
+            .filter(|(c, n)| n.is_proposal && n.evidence.iter().any(|e| goes(c, e)))
+            .filter_map(|(_, n)| n.proposal)
             .collect())
     }
 
@@ -2749,17 +2759,29 @@ impl Store {
     /// ([`Store::purgeable_in`], an [`Erasure`]), with a grace and inside its compactions.
     pub async fn purge_retracted_in(&self, ns: &str) -> Result<Forgotten> {
         self.sweep_rewrites(ns).await?;
-        let gone = self.purgeable_in(ns, std::time::Duration::ZERO).await?;
+        let Picked {
+            gone,
+            released,
+            left,
+        } = self.picked_in(ns, std::time::Duration::ZERO).await?;
+        let waiting = released.waiting(&left);
         let facts = self
             .purgeable_lens_facts(ns, std::time::Duration::ZERO)
             .await?;
         if gone.is_empty() && facts.is_empty() {
             // An earlier purge's rows went and its indexes didn't.
             dropping::finish_one(self, ns).await?;
-            return Ok(Forgotten::default());
+            return Ok(waiting);
         }
-        self.erase_in(ns, Erasure::of_deleted(gone).with_facts(facts), &quiet)
-            .await
+        let mut out = self
+            .erase_in(
+                ns,
+                Erasure::of(gone).with_facts(facts).releasing(released),
+                &quiet,
+            )
+            .await?;
+        out.add(&waiting);
+        Ok(out)
     }
 
     /// The team lenses' facts of `ns` a purge deletes, those still stored: the ones retracted by id (a purged
@@ -2825,15 +2847,23 @@ impl Store {
         ns: &str,
         grace: std::time::Duration,
     ) -> Result<HashSet<String>> {
+        Ok(self.picked_in(ns, grace).await?.gone)
+    }
+
+    /// [`Store::purgeable_in`], and those of them that may be current once written again ([`Released`]), with what was
+    /// stored then.
+    async fn picked_in(&self, ns: &str, grace: std::time::Duration) -> Result<Picked> {
         let episodes_ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
         if !self.catalog().table_exists(&episodes_ident).await? {
-            return Ok(HashSet::new());
+            return Ok(Default::default());
         }
+        let files = self.logged_files(ns).await?;
         // Read fresh, not from a cached snapshot: a retraction committed just now is purged too.
         let ledger = self.rows_now(SYSTEM_NS, LEDGER, None).await?;
         let ledger = Ledger::from_batches(&ledger, ns);
         let committed = ledger.visible(MAIN);
         let times = ledger.times();
+        let landed: HashSet<String> = times.keys().map(|c| c.to_string()).collect();
         // A side table a scope predates holds nothing.
         let read = async |name: &str| -> Result<Vec<RecordBatch>> {
             let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
@@ -2853,6 +2883,7 @@ impl Store {
         let crate::Retracted {
             hidden: mut gone,
             superseded,
+            released: mut again,
             ..
         } = crate::retracted(&retractions, &episodes, &settled, &|c| {
             times.get(c).copied()
@@ -2872,21 +2903,70 @@ impl Store {
             crate::newest_retention(&retention, &settled)?,
         );
         let expired_then = crate::expired(&episodes, &then_policy, cutoff).0;
-        gone.extend(
-            crate::expired(&episodes, &now_policy, cutoff)
-                .0
-                .into_iter()
-                .filter(|id| expired_then.contains(id)),
-        );
+        let expired: Vec<String> = crate::expired(&episodes, &now_policy, cutoff)
+            .0
+            .into_iter()
+            .filter(|id| expired_then.contains(id))
+            .collect();
+        // What a delete holds goes whole, past its retention or not. The rest may be written again and be current: one
+        // released, and one past its retention, by a new time.
+        again.retain(|id, _| gone.contains(id));
+        let mut again: HashSet<String> = again.into_keys().collect();
+        again.extend(expired.into_iter().filter(|id| !gone.contains(id)));
+        gone.extend(again.iter().cloned());
+        let due = due(&retractions, &episodes, &now_policy, &times, &again);
+        // One whose body was put lately stays whole, for a later purge: a write of it may be under way.
+        let left = self.young_of(ns, due.keys().cloned().collect()).await?;
+        again.retain(|id| !left.contains(id));
+        gone.retain(|id| !left.contains(id));
         // A person's profile version that names any of them goes with them (its lines hold their notes' words), as
         // does one an earlier purge should have taken and didn't finish.
         gone.extend(self.profiles_naming(ns, &episodes, &gone).await?);
         // Only those still stored: a purge run again finds the rest of what it left, nothing more.
-        Ok(episodes
+        let stored: HashSet<String> = episodes
             .iter()
             .flat_map(|b| strings(b, "episode_id"))
             .filter(|id| gone.contains(id))
-            .collect())
+            .collect();
+        again.retain(|id| stored.contains(id));
+        Ok(Picked {
+            gone: stored,
+            released: Released {
+                ids: again,
+                landed,
+                files,
+                due,
+            },
+            left,
+        })
+    }
+
+    /// Those of the episodes `ids` of `ns` whose body was put less than an hour ago.
+    async fn young_of(&self, ns: &str, ids: Vec<String>) -> Result<HashSet<String>> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
+        let bodies = StoredBodies::of(&self.load_fresh(&ident).await?).await?;
+        let now = bodies.now().await?;
+        let mut there = bodies.look_at(&ids).await?;
+        there.retain(|_, b| b.young(now));
+        if !there.is_empty() {
+            eprintln!(
+                "memstore: purge of {ns}: {} records stay for a later purge, their text put lately",
+                there.len()
+            );
+        }
+        Ok(there.into_keys().collect())
+    }
+
+    /// The data files the tables whose rows aren't commits of the ledger hold now ([`Released::files`]).
+    async fn logged_files(&self, ns: &str) -> Result<HashMap<&'static str, HashSet<String>>> {
+        let mut out = HashMap::new();
+        for table in CITING_TABLES.into_iter().chain([QA_LOG]) {
+            out.insert(table, self.files_now(ns, table).await?);
+        }
+        Ok(out)
     }
 
     /// The versions of people's profiles (`crate::is_profile_source`) among `episodes` of `ns`, forgotten or not,
@@ -2952,7 +3032,7 @@ impl Store {
     ) -> Result<HashSet<String>> {
         use futures::StreamExt;
         let mut out = HashSet::new();
-        if gone.is_empty() {
+        if gone.is_empty() && dropped.is_empty() {
             return Ok(out);
         }
         let table = self.table(ns, EPISODES).await?;
@@ -2993,6 +3073,10 @@ impl Store {
                     }
                 };
             }
+        }
+        // A body names episodes alone.
+        if gone.is_empty() {
+            return Ok(out);
         }
         // Many bodies at once: one at a time, each a round trip to the object store, a scope with many such records
         // spent minutes here.
@@ -3081,25 +3165,35 @@ impl Store {
     }
 
     /// The nightly window's scheduled purge of `scope` ([`Store::purgeable_in`] with its grace), as an [`Erasure`]
-    /// for the window's rewrites to leave out; None when there is nothing to purge.
+    /// for the window's rewrites to leave out; None when there is nothing to purge, and one that
+    /// [`Erasure::takes_nothing`] when all of it waits for a later purge.
     pub async fn purge_plan(
         &self,
         scope: &Scope,
         grace: std::time::Duration,
     ) -> Result<Option<Erasure<'static>>> {
         let ns = scope.namespace();
-        let gone = self.purgeable_in(&ns, grace).await?;
+        let Picked {
+            gone,
+            released,
+            left,
+        } = self.picked_in(&ns, grace).await?;
+        let waiting = released.waiting(&left);
         let facts = self.purgeable_lens_facts(&ns, grace).await?;
-        Ok((!gone.is_empty() || !facts.is_empty())
-            .then(|| Erasure::of_deleted(gone).with_facts(facts)))
+        if gone.is_empty() && facts.is_empty() && left.is_empty() {
+            return Ok(None);
+        }
+        let mut erasure = Erasure::of(gone).with_facts(facts).releasing(released);
+        erasure.counts.add(&waiting);
+        Ok(Some(erasure))
     }
 
     /// Delete what `erasure` names from one namespace ([`Erasure`]): a table at a time, each rewritten leaving its
     /// rows out, the facts first and the episodes last, so a run stopped halfway finds the same episodes again.
     /// A record written again while it runs is taken by another pass over the tables, [`ERASE_PASSES`] in all; one
     /// still written again in the last keeps its rows, for the next purge to find, and the answer is
-    /// [`WrittenAgain`]. A purge leaves one that is current again by then ([`Erasure::of_deleted`]). `episodes` is
-    /// left as the erasure holds it.
+    /// [`WrittenAgain`]. Those of [`Erasure::released`]
+    /// are new records then, and stay.
     async fn erase_in(
         &self,
         ns: &str,
@@ -3115,14 +3209,23 @@ impl Store {
                     .await?;
             }
             counts.add(&erasure.counts);
+            episodes -= erasure.left.len();
             let mut again = self.written_since(ns, &erasure).await?;
-            // And whatever has a row now, read from the catalog once every body this pass deletes is gone. One of a pair
-            // with the look a commit takes at its bodies ([`Store::check_bodies`]): a commit writes its row and then
-            // looks for the body, a pass deletes the body and then looks for rows, so one of the two sees the other.
-            // Nothing may delete a body between this look and the answer.
-            let rows = self.rows_taken(ns, &erasure).await?.by_id;
+            // And whatever has a row now, read from the catalog once every body this pass deletes is gone. Of a record
+            // that goes for good (forgotten, or deleted by source), this is one of a pair with the look a commit takes at
+            // its bodies ([`Store::check_bodies`]): a commit writes its row and then looks for the body, a pass deletes
+            // the body and then looks for rows, so one of the two sees the other. Nothing may delete a body between this
+            // look and the answer. A released record is no part of it: what it has since is a new record's, whose body
+            // [`Store::delete_released`] leaves, so with nothing else to erase there is no look.
+            let released = &erasure.released.ids;
+            let for_good =
+                erasure.rows.is_some() || erasure.gone.iter().any(|id| !released.contains(id));
+            let mut rows = match for_good {
+                true => self.rows_taken(ns, &erasure).await?.by_id,
+                false => HashMap::new(),
+            };
+            rows.retain(|id, _| !released.contains(id));
             again.extend(rows.keys().cloned());
-            episodes -= self.leave_current(ns, &erasure, &mut again).await?;
             if again.is_empty() {
                 break;
             }
@@ -3139,23 +3242,6 @@ impl Store {
         }
         counts.episodes = episodes;
         Ok(counts)
-    }
-
-    /// Takes out of `ids` those stored that a purge no longer deletes, as they were written again since: how many.
-    async fn leave_current(
-        &self,
-        ns: &str,
-        erasure: &Erasure<'_>,
-        ids: &mut HashSet<String>,
-    ) -> Result<usize> {
-        if !erasure.deleted_only || ids.is_empty() {
-            return Ok(0);
-        }
-        let stored = self.rows_taken(ns, erasure).await?.by_id;
-        let deleted = self.purgeable_in(ns, std::time::Duration::ZERO).await?;
-        let before = ids.len();
-        ids.retain(|id| !stored.contains_key(id) || deleted.contains(id));
-        Ok(before - ids.len())
     }
 
     /// The rows of the episodes table of `ns` that `erasure` takes, by episode: the commits that wrote them.
@@ -3214,7 +3300,7 @@ impl Store {
         Ok(())
     }
 
-    /// The episodes `erasure` takes that something was written of since it began, after the tables before may have
+    /// The episodes `erasure` takes whole that something was written of since it began, after the tables before may have
     /// been rewritten: a commit of theirs landed since, or a fact cites one.
     async fn written_since(&self, ns: &str, erasure: &Erasure<'_>) -> Result<HashSet<String>> {
         let mut out = HashSet::new();
@@ -3235,6 +3321,7 @@ impl Store {
                 }
             }
         }
+        out.retain(|id| !erasure.released.ids.contains(id));
         Ok(out)
     }
 
@@ -3251,8 +3338,8 @@ impl Store {
                     .map(|(id, _)| id.clone()),
             );
         }
-        // One no row is left of has nothing to be found by.
-        kept.retain(|id| taken.by_id.contains_key(id));
+        // One no row is left of has nothing to be found by, and what is written again of a released one is a new record.
+        kept.retain(|id| taken.by_id.contains_key(id) && !erasure.released.ids.contains(id));
         erasure.shared = taken.shared;
         erasure.kept = kept;
         Ok(())
@@ -3276,21 +3363,8 @@ impl Store {
         let Some(erasure) = erasure else {
             return self.rewrite_ns(&ns, name, compact, None, progress).await;
         };
-        let done = self
-            .rewrite_ns(&ns, name, compact, Some(&mut *erasure), progress)
-            .await?;
-        if name == EPISODES {
-            let mut left = std::mem::take(&mut erasure.kept);
-            let was = left.clone();
-            if let Err(e) = self.leave_current(&ns, erasure, &mut left).await {
-                eprintln!("memstore: {ns}: not known which records are current again: {e:#}");
-            }
-            for current in was.difference(&left) {
-                erasure.gone.remove(current);
-            }
-            erasure.kept = left;
-        }
-        Ok(done)
+        self.rewrite_ns(&ns, name, compact, Some(erasure), progress)
+            .await
     }
 
     /// Delete the bodies of the episodes `ids` of `ns`, those still there. One gone already, or deleted between a
@@ -3319,6 +3393,80 @@ impl Store {
         .try_collect::<Vec<()>>()
         .await?;
         Ok(())
+    }
+
+    /// The ids of the episodes of `ns` with a row of a commit that isn't in `landed`: written since those were listed.
+    async fn rows_since(&self, ns: &str, landed: &HashSet<String>) -> Result<HashSet<String>> {
+        Ok(self
+            .rows_now(ns, EPISODES, Some(&["commit_id", "episode_id"]))
+            .await?
+            .iter()
+            .flat_map(|b| {
+                strings(b, "commit_id")
+                    .into_iter()
+                    .zip(strings(b, "episode_id"))
+            })
+            .filter(|(commit, _)| !landed.contains(commit))
+            .map(|(_, id)| id)
+            .collect())
+    }
+
+    /// [`Store::delete_bodies`] of released records, which may be written again meanwhile and then share their body:
+    /// the rows are looked at just before each few are deleted, and the body of one with a row since stays. So
+    /// does one put less than an hour ago or since it was looked at, a write's whose row may still be coming. Those are
+    /// answered: their rows stay too, so a later purge finds them.
+    ///
+    /// The bodies are looked at before the rows: a write puts its body, then its row, and puts an old body again
+    /// before it lands, so what neither look finds was put since, and the delete doesn't take it.
+    async fn delete_released(
+        &self,
+        ns: &str,
+        ids: &HashSet<String>,
+        landed: &HashSet<String>,
+    ) -> Result<HashSet<String>> {
+        use futures::{StreamExt, TryStreamExt};
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
+        let (mut left, mut now) = (HashSet::new(), None);
+        // The snapshot the rows were last read at, and what they said.
+        let mut read: Option<(Option<i64>, HashSet<String>)> = None;
+        let ids: Vec<String> = ids.iter().cloned().collect();
+        for some in ids.chunks(BODY_IO) {
+            let bodies = StoredBodies::of(&self.load_fresh(&ident).await?).await?;
+            if now.is_none() {
+                now = Some(bodies.now().await?);
+            }
+            let seen = bodies.look_at(some).await?;
+            let table = self.load_fresh(&ident).await?;
+            let at = table.metadata().current_snapshot_id();
+            if read.as_ref().is_none_or(|(of, _)| *of != at) {
+                read = Some((at, self.rows_since(ns, landed).await?));
+            }
+            let since = &read.as_ref().unwrap().1;
+            let some: Vec<String> = some
+                .iter()
+                .filter(|id| !since.contains(*id))
+                .cloned()
+                .collect();
+            let bodies = &StoredBodies::of(&table).await?;
+            let went: Vec<Option<String>> = futures::stream::iter(some.into_iter().map(|id| {
+                let (body, path) = (seen.get(&id).cloned(), body_path(&table, &id));
+                async move {
+                    let Some(body) = body else {
+                        return anyhow::Ok(None);
+                    };
+                    let stays = body.young(now.unwrap()) || !bodies.delete_seen(&id, &body).await?;
+                    if !stays {
+                        crate::bodies::forget(&path);
+                    }
+                    Ok(stays.then_some(id))
+                }
+            }))
+            .buffer_unordered(BODY_IO)
+            .try_collect()
+            .await?;
+            left.extend(went.into_iter().flatten());
+        }
+        Ok(left)
     }
 
     /// [`Store::rewrite_in`] of `ns.name`. An erasure's rewrite of the episodes deletes the namespace's search indexes
@@ -3356,25 +3504,77 @@ impl Store {
         );
         progress(&format!("{ns}.{name}: waiting for the index update"));
         let mut dropping = Dropping::begin(self, ns, true).await?;
-        let done = dropping
-            .store()
-            .clone()
+        let store = dropping.store().clone();
+        let mut done = store
             .rewrite_ns_with(
                 ns,
                 name,
                 compact,
-                Some(erasure),
+                Some(&mut *erasure),
                 progress,
                 Some(&mut dropping),
             )
             .await;
-        match done {
+        // One whose rows stayed for its text and that a new row is of by now: that row finds it, and the ones from
+        // before, which would hide it, go.
+        for _ in 0..ERASE_PASSES {
+            let more = match &done {
+                Ok(_) => store.left_since(ns, erasure).await,
+                Err(_) => break,
+            };
+            match more {
+                Ok(false) => break,
+                Err(e) => done = Err(e),
+                Ok(true) => {
+                    let again = store
+                        .rewrite_ns_with(
+                            ns,
+                            name,
+                            false,
+                            Some(&mut *erasure),
+                            progress,
+                            Some(&mut dropping),
+                        )
+                        .await;
+                    done = done.and_then(|first| Ok(again?.or(first)));
+                }
+            }
+        }
+        let done = match done {
             Ok(done) => dropping.finish().await.map(|()| done),
             Err(e) => {
                 dropping.release().await;
                 Err(e)
             }
+        }?;
+        self.count_left(ns, erasure).await?;
+        Ok(done)
+    }
+
+    /// Whether something was written since the pick of a record `erasure` left whole for its text.
+    async fn left_since(&self, ns: &str, erasure: &Erasure<'_>) -> Result<bool> {
+        if erasure.left.is_empty() {
+            return Ok(false);
         }
+        let since = self.rows_since(ns, &erasure.released.landed).await?;
+        Ok(!erasure.left.is_disjoint(&since))
+    }
+
+    /// Counts what `erasure` leaves to a later purge: the records left for their text, and those written again since the
+    /// pick that are still not current (an old time sent again).
+    async fn count_left(&self, ns: &str, erasure: &mut Erasure<'_>) -> Result<()> {
+        if !erasure.released.ids.is_empty() {
+            let mut since = self.rows_since(ns, &erasure.released.landed).await?;
+            since.retain(|id| erasure.released.ids.contains(id));
+            if !since.is_empty() {
+                let now = self.picked_in(ns, std::time::Duration::ZERO).await?;
+                since.retain(|id| now.gone.contains(id) || now.left.contains(id));
+                erasure.left.extend(since);
+            }
+        }
+        let waiting = erasure.released.waiting(&erasure.left);
+        erasure.counts.add(&waiting);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3407,11 +3607,6 @@ impl Store {
             {
                 eprintln!("memstore: index of {ns}: not all deleted before the rewrite: {e:#}");
             }
-        }
-        // Tests: a run killed before this table's rewrite (the episodes': after their bodies went, before their rows).
-        #[cfg(debug_assertions)]
-        if erasing && crate::settings::test("stop_before_rewrite").is_some_and(|t| t == name) {
-            anyhow::bail!("stopped before rewriting {ns}.{name} (stop_before_rewrite)");
         }
         // A logged answer or feedback citing an episode no longer stored at all (logged while an earlier erasure
         // ran) goes too: what is stored is read once the tables before them are rewritten, and what the tables hold
@@ -3450,7 +3645,10 @@ impl Store {
                 .flat_map(|b| strings(b, "episode_id"))
                 .collect();
             // The answers with a row citing what goes, or one that replaces a record.
-            e.gone_answers = gone_answers(&logged, &e.gone, Some(&stored));
+            e.gone_answers = gone_answers(&logged, &e.held(), Some(&stored));
+            if !e.released.ids.is_empty() {
+                e.released_answers = gone_answers(&logged, &e.released.ids, None);
+            }
             e.stored = Some(stored);
         }
         // The proposals citing what goes: read before the table is rewritten, so a decision's row goes with
@@ -3459,7 +3657,7 @@ impl Store {
             && name == crate::governance::TABLE
             && let Some(e) = erasure.as_mut()
         {
-            e.gone_proposals = self.proposals_citing(ns, &e.gone).await?;
+            e.gone_proposals = self.proposals_citing(ns, &e.gone, &e.released).await?;
         }
         // The records of restatements and of what a note's writer was served that name what goes: read before the
         // episodes table is rewritten (only a body says what the latter name), their bodies deleted before their rows
@@ -3472,13 +3670,37 @@ impl Store {
             progress(&format!(
                 "{ns}.{name}: finding the records that name what goes"
             ));
-            let naming = self.records_naming(ns, &e.gone, &e.dropped_facts).await?;
+            let dropped = e.dropped_facts.difference(&e.kept_facts).cloned().collect();
+            let naming = self.records_naming(ns, &e.held(), &dropped).await?;
+            if !e.released.ids.is_empty() {
+                let none = HashSet::new();
+                let mut again = self.records_naming(ns, &e.released.ids, &none).await?;
+                again.retain(|id| !naming.contains(id) && !e.gone.contains(id));
+                e.released_naming = again;
+            }
             progress(&format!(
                 "{ns}.{name}: {} records name what goes",
                 naming.len()
             ));
             self.delete_bodies(ns, &naming).await?;
             e.naming = Some(naming);
+        }
+        // The released records' bodies, before their rows as well. A record that names one goes by the rows alone: once
+        // what it names is gone, no later purge would find it.
+        if dropping.is_some()
+            && let Some(e) = erasure.as_mut()
+            && !e.released.ids.is_empty()
+        {
+            let (of, naming) = (&e.released, &e.released_naming);
+            e.left = self.delete_released(ns, &of.ids, &of.landed).await?;
+            let since = self.rows_since(ns, &of.landed).await?;
+            let naming = naming.difference(&since).cloned().collect();
+            self.delete_bodies(ns, &naming).await?;
+        }
+        // Tests: a run killed before this table's rewrite (the episodes': after their bodies went, before their rows).
+        #[cfg(debug_assertions)]
+        if erasing && crate::settings::test("stop_before_rewrite").is_some_and(|t| t == name) {
+            anyhow::bail!("stopped before rewriting {ns}.{name} (stop_before_rewrite)");
         }
         let mut erased = erasure.as_mut().and_then(|e| e.keep(name));
         if !compact && erased.is_none() {
@@ -3517,6 +3739,21 @@ impl Store {
             }
             // Last: left unfinished, a server's next index round finishes it, and nothing else is left.
             dropping.delete().await?;
+            if let Some(e) = erasure.as_ref() {
+                if !e.kept_rows.is_empty() {
+                    eprintln!(
+                        "memstore: erasure in {ns}: {} rows of records written again since they were deleted, or \
+                         that can't be told from those, stay",
+                        e.kept_rows.len()
+                    );
+                }
+                if !e.left.is_empty() {
+                    eprintln!(
+                        "memstore: erasure in {ns}: {} records stay for a later purge, their text put lately",
+                        e.left.len()
+                    );
+                }
+            }
         }
         let Some(r) = r else {
             return Ok(None);
@@ -3546,6 +3783,89 @@ impl Store {
             base_files: r.base_files,
             base_rows: r.base_rows,
         }))
+    }
+}
+
+/// What a purge found to delete ([`Store::picked_in`]).
+#[derive(Default)]
+struct Picked {
+    gone: HashSet<String>,
+    released: Released,
+    /// Those that stay whole for a later purge, their text put lately.
+    left: HashSet<String>,
+}
+
+/// Since when a purge may take each of `ids` still stored: when it was released, or was past its retention.
+fn due(
+    retractions: &[RecordBatch],
+    episodes: &[RecordBatch],
+    policy: &crate::retention::Retention,
+    times: &HashMap<&str, i64>,
+    ids: &HashSet<String>,
+) -> HashMap<String, i64> {
+    let mut released: HashMap<String, i64> = HashMap::new();
+    for b in retractions {
+        let commits = strings(b, "commit_id");
+        for (id, c) in optional_strings(b, "episode_id").into_iter().zip(&commits) {
+            if let (Some(id), Some(at)) = (id, times.get(c.as_str())) {
+                let last = released.entry(id).or_insert(*at);
+                *last = (*last).max(*at);
+            }
+        }
+    }
+    let mut out: HashMap<String, i64> = HashMap::new();
+    for b in episodes {
+        let (of, sources) = (strings(b, "episode_id"), strings(b, "source"));
+        for ((id, source), at) in of
+            .into_iter()
+            .zip(sources)
+            .zip(timestamps(b, "occurred_at"))
+        {
+            if !ids.contains(&id) {
+                continue;
+            }
+            let aged = policy.max_age_us(&source);
+            let aged = aged.map(|age| at.unwrap_or_default().saturating_add(age));
+            let since = [released.get(&id).copied(), aged];
+            let since = since.into_iter().flatten().min().unwrap_or(i64::MAX);
+            let first = out.entry(id).or_insert(since);
+            *first = (*first).min(since);
+        }
+    }
+    out
+}
+
+/// Those of a purge's episodes that are current again once written again, and what was stored when they were picked: the
+/// ones a delete took without holding them back (`"hold": false`), and the ones past their retention, which a new time
+/// brings back. What was written since is a new record, so of these only the rows from before go. Told by commit, or by
+/// data file where a row's commit isn't the ledger's, never by time. A row that can't be told (its commit hadn't landed
+/// by then, its file was merged since) stays, and is counted.
+#[derive(Clone, Default)]
+struct Released {
+    ids: HashSet<String>,
+    /// The commits the ledger held.
+    landed: HashSet<String>,
+    /// The data files of the answer log and of each of [`CITING_TABLES`]. Listed before the ledger is read: what
+    /// cites a record is stored after it, so a row in one of them cites what had been committed by then.
+    files: HashMap<&'static str, HashSet<String>>,
+    /// Since when a purge may take each of them, and of those that stayed ([`due`]).
+    due: HashMap<String, i64>,
+}
+
+impl Released {
+    /// The count of `left`, and how long the first of them has been due.
+    fn waiting(&self, left: &HashSet<String>) -> Forgotten {
+        let now = chrono::Utc::now().timestamp_micros();
+        let secs = |id| {
+            self.due
+                .get(id)
+                .map_or(0, |at| (now - at).max(0) / 1_000_000)
+        };
+        Forgotten {
+            left_for_later: left.len(),
+            oldest_left_secs: left.iter().map(secs).max().unwrap_or_default() as usize,
+            ..Default::default()
+        }
     }
 }
 
@@ -3600,8 +3920,10 @@ const CITING_TABLES: [&str; 7] = [
     crate::otel_scores::OTEL_SCORES,
 ];
 
-/// The tables an erasure rewrites, in its order: what cites an episode first, the episodes last.
+/// The tables an erasure rewrites, in its order: what cites an episode first, the episodes last. The records of what
+/// extractors read before the facts they read: stopped between the two, an episode written again is read again.
 pub const ERASED_TABLES: [&str; 15] = [
+    EXTRACTIONS,
     FACTS,
     QUOTES,
     CLOSURES,
@@ -3614,7 +3936,6 @@ pub const ERASED_TABLES: [&str; 15] = [
     crate::otel_feedback::OTEL_FEEDBACK,
     crate::otel_lists::OTEL_LISTS,
     crate::otel_scores::OTEL_SCORES,
-    EXTRACTIONS,
     crate::governance::TABLE,
     EPISODES,
 ];
@@ -3638,6 +3959,17 @@ pub struct Erasure<'a> {
     /// ([`Store::purgeable_lens_facts`]), whose episodes are the org's and stay.
     facts: HashSet<String>,
     rows: Option<&'a RowsGone<'a>>,
+    /// Those of `gone` that may be written again meanwhile.
+    released: Released,
+    /// [`Erasure::naming`] and [`Erasure::gone_answers`] of those alone.
+    released_naming: HashSet<String>,
+    /// Those of `released` whose body and rows stay for a later purge ([`Store::delete_released`]).
+    left: HashSet<String>,
+    released_answers: HashMap<String, GoneAnswer>,
+    /// Facts whose row stays as one written since the pick: what names them stays too.
+    kept_facts: HashSet<String>,
+    /// The rows citing one of `released` that stay.
+    kept_rows: HashSet<u64>,
     /// Facts left out so far: their quotes go too, and the records of conflicts naming them.
     dropped_facts: HashSet<String>,
     /// The records of conflicts left out of the episodes table: their bodies go once it is rewritten.
@@ -3668,9 +4000,6 @@ pub struct Erasure<'a> {
     shared: HashSet<String>,
     /// A table's rewrite failed.
     stopped: bool,
-    /// Only what is still deleted goes: a record a delete held nothing back of (`"hold": false`) that is written again
-    /// meanwhile is current again.
-    deleted_only: bool,
     /// What went, as the audit and `org purge` report it (`episodes` as the caller counts them).
     pub counts: Forgotten,
 }
@@ -3682,6 +4011,12 @@ impl<'a> Erasure<'a> {
             gone,
             facts: HashSet::new(),
             rows: None,
+            released: Released::default(),
+            released_naming: HashSet::new(),
+            left: HashSet::new(),
+            released_answers: HashMap::new(),
+            kept_facts: HashSet::new(),
+            kept_rows: HashSet::new(),
             dropped_facts: HashSet::new(),
             dropped_records: HashSet::new(),
             naming: None,
@@ -3694,16 +4029,7 @@ impl<'a> Erasure<'a> {
             kept: HashSet::new(),
             shared: HashSet::new(),
             stopped: false,
-            deleted_only: false,
             counts: Forgotten::default(),
-        }
-    }
-
-    /// [`Erasure::of`] what a purge found deleted, for as long as it is.
-    fn of_deleted(gone: HashSet<String>) -> Self {
-        Erasure {
-            deleted_only: true,
-            ..Erasure::of(gone)
         }
     }
 
@@ -3712,7 +4038,6 @@ impl<'a> Erasure<'a> {
         again.retain(|id| self.gone.contains(id) || !self.shared.contains(id));
         Erasure {
             rows: self.rows,
-            deleted_only: self.deleted_only,
             ..Erasure::of(again)
         }
     }
@@ -3725,9 +4050,16 @@ impl<'a> Erasure<'a> {
         }
     }
 
-    /// The episodes whose bodies go.
+    /// Those of [`Erasure::held`] whose bodies go.
     fn bodies(&self) -> HashSet<String> {
-        self.gone.difference(&self.kept).cloned().collect()
+        let mut out = self.held();
+        out.retain(|id| !self.kept.contains(id));
+        out
+    }
+
+    /// Whether all it found waits for a later purge.
+    pub fn takes_nothing(&self) -> bool {
+        self.gone.is_empty() && self.facts.is_empty()
     }
 
     /// A table was not rewritten: the episodes stay.
@@ -3754,31 +4086,67 @@ impl<'a> Erasure<'a> {
         self
     }
 
+    /// And of those `released` names, only what was stored when they were picked.
+    fn releasing(mut self, released: Released) -> Self {
+        self.released = released;
+        self
+    }
+
+    /// The episodes that go whole, whenever a row of theirs was written.
+    fn held(&self) -> HashSet<String> {
+        self.gone.difference(&self.released.ids).cloned().collect()
+    }
+
     /// How many episodes it deletes.
     pub fn episodes(&self) -> usize {
-        self.gone.difference(&self.kept).count()
+        self.gone
+            .iter()
+            .filter(|id| !self.kept.contains(*id) && !self.left.contains(*id))
+            .count()
     }
 
     /// Which rows of `table` stay, as a `keep` for [`Store::rewrite`]; None if it takes nothing from the table.
     fn keep(&mut self, table: &str) -> Option<Box<Keep<'_>>> {
-        let gone = &self.gone;
-        let cites = move |eps: &str, stored: Option<&HashSet<String>>| {
-            let mut of = eps.split(',').map(str::trim).filter(|e| !e.is_empty());
-            of.any(|e| gone.contains(e) || stored.is_some_and(|s| !s.contains(e)))
+        let (gone, released, left) = (&self.gone, &self.released, &mut self.kept_rows);
+        // Whether a row citing `eps`, stored before the pick or not, goes with one of them.
+        let goes = move |eps: &str, before: bool| {
+            ids_in(eps).any(|e| gone.contains(e) && (before || !released.ids.contains(e)))
+        };
+        // One that stays though it cites one of them.
+        let mut stays = move |table: &str, file: &str, i: usize, eps: &str| {
+            use std::hash::{Hash, Hasher};
+            if ids_in(eps).any(|e| gone.contains(e)) {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (table, file, i, eps).hash(&mut h);
+                left.insert(h.finish());
+            }
+        };
+        let landed = move |b: &RecordBatch| -> Vec<bool> {
+            strings(b, "commit_id")
+                .iter()
+                .map(|c| released.landed.contains(c))
+                .collect()
+        };
+        let old_file = move |table: &str, file: &str| {
+            released.files.get(table).is_some_and(|t| t.contains(file))
         };
         match table {
             FACTS => {
                 let (dropped, facts) = (&mut self.dropped_facts, &self.facts);
-                Some(Box::new(move |b, _| {
-                    let ids = strings(b, "fact_id");
+                let kept = &mut self.kept_facts;
+                Some(Box::new(move |b, file| {
+                    let (ids, landed) = (strings(b, "fact_id"), landed(b));
                     Ok(strings(b, "source_episodes")
                         .iter()
                         .zip(ids)
-                        .map(|(src, id)| {
-                            let cited = facts.contains(&id)
-                                || src.split(',').any(|e| gone.contains(e.trim()));
+                        .enumerate()
+                        .map(|(i, (src, id))| {
+                            let cited = facts.contains(&id) || goes(src, landed[i]);
                             if cited {
                                 dropped.insert(id);
+                            } else if ids_in(src).any(|e| gone.contains(e)) {
+                                stays(FACTS, file, i, src);
+                                kept.insert(id);
                             }
                             Some(!cited)
                         })
@@ -3786,44 +4154,65 @@ impl<'a> Erasure<'a> {
                 }))
             }
             QUOTES => {
-                let dropped = &self.dropped_facts;
+                let (dropped, kept) = (&self.dropped_facts, &self.kept_facts);
                 Some(Box::new(move |b, _| {
                     Ok(strings(b, "fact_id")
                         .iter()
-                        .map(|f| Some(!dropped.contains(f)))
+                        .zip(landed(b))
+                        .map(|(f, before)| {
+                            Some(!dropped.contains(f) || (!before && kept.contains(f)))
+                        })
                         .collect())
                 }))
             }
             // And the record that an extractor read it: the facts it read went, so the same episode written again
             // (one a delete by prefix held nothing back for) is read again.
-            CLOSURES | EXTRACTIONS => Some(Box::new(move |b, _| {
-                Ok(strings(b, "episode_id")
-                    .iter()
-                    .map(|e| Some(!gone.contains(e)))
-                    .collect())
-            })),
-            // Summaries paraphrase every episode of their batch: a row drawn from one of them goes too.
-            AGGREGATES => Some(Box::new(move |b, _| {
-                Ok(strings(b, "episodes")
-                    .iter()
-                    .map(|eps| Some(!eps.split(',').any(|e| gone.contains(e.trim()))))
-                    .collect())
-            })),
+            CLOSURES | EXTRACTIONS | AGGREGATES => {
+                // Summaries paraphrase every episode of their batch: a row drawn from one of them goes too.
+                let (name, column) = match table {
+                    CLOSURES => (CLOSURES, "episode_id"),
+                    EXTRACTIONS => (EXTRACTIONS, "episode_id"),
+                    _ => (AGGREGATES, "episodes"),
+                };
+                Some(Box::new(move |b, file| {
+                    Ok(strings(b, column)
+                        .iter()
+                        .zip(landed(b))
+                        .enumerate()
+                        .map(|(i, (eps, before))| {
+                            let gone = goes(eps, before);
+                            if !gone {
+                                stays(name, file, i, eps);
+                            }
+                            Some(!gone)
+                        })
+                        .collect())
+                }))
+            }
             // A logged answer cited facts of its episodes, and feedback is on a fact of its episodes: each goes
             // with them, as does one citing an episode no longer stored at all. So does a learned script, which
             // quotes the code of the transcripts it was drawn from.
             QA_LOG => {
-                let answers = &self.gone_answers;
-                Some(Box::new(move |b, _| {
+                let (answers, again) = (&self.gone_answers, &self.released_answers);
+                Some(Box::new(move |b, file| {
+                    let before = old_file(QA_LOG, file);
                     let (ids, askers) = (strings(b, "answer_id"), strings(b, "asker"));
                     let (eps, by) = (strings(b, "episodes"), optional_strings(b, "replaces"));
-                    let stays = |i: usize| {
+                    let mut keeps = |i: usize| {
                         let by = by[i].as_deref().unwrap_or_default();
-                        answers
-                            .get(&ids[i])
-                            .is_none_or(|g| g.replaced_by(&askers[i], &eps[i], by))
+                        let stands = |of: &HashMap<String, GoneAnswer>| {
+                            of.get(&ids[i])
+                                .is_none_or(|g| g.replaced_by(&askers[i], &eps[i], by))
+                        };
+                        // One logged since the log was read may cite what goes too.
+                        let keep =
+                            !goes(&eps[i], before) && stands(answers) && (!before || stands(again));
+                        if keep {
+                            stays(QA_LOG, file, i, &eps[i]);
+                        }
+                        keep
                     };
-                    Ok((0..b.num_rows()).map(|i| Some(stays(i))).collect())
+                    Ok((0..b.num_rows()).map(|i| Some(keeps(i))).collect())
                 }))
             }
             // And a traced call, a span, feedback on either, or an item of a test set or a review queue, goes with the
@@ -3836,13 +4225,23 @@ impl<'a> Erasure<'a> {
             | crate::otel_lists::OTEL_LISTS
             | crate::otel_scores::OTEL_SCORES => {
                 let (stored, there) = (self.stored.as_ref(), self.there.get(table));
+                let name = table.to_string();
                 Some(Box::new(move |b, file| {
                     // A record is stored before a row cites it, so only a row that was there before what is stored
                     // was read tells of a record no longer stored: a newer one may cite a newer record.
                     let stored = stored.filter(|_| there.is_some_and(|t| t.contains(file)));
+                    let before = old_file(&name, file);
                     Ok(strings(b, "episodes")
                         .iter()
-                        .map(|eps| Some(!cites(eps, stored)))
+                        .enumerate()
+                        .map(|(i, eps)| {
+                            let gone = goes(eps, before)
+                                || stored.is_some_and(|s| ids_in(eps).any(|e| !s.contains(e)));
+                            if !gone {
+                                stays(&name, file, i, eps);
+                            }
+                            Some(!gone)
+                        })
                         .collect())
                 }))
             }
@@ -3866,38 +4265,54 @@ impl<'a> Erasure<'a> {
             // that name what goes, read before the rewrite (`Store::records_naming`).
             EPISODES => {
                 let (rows, seen, kept) = (self.rows, self.seen.as_ref(), &mut self.kept);
+                let facts = &self.kept_facts;
                 let (dropped, records) = (&self.dropped_facts, &mut self.dropped_records);
-                let naming = self.naming.as_ref();
-                Some(Box::new(move |b, _| {
+                let (naming, again) = (self.naming.as_ref(), &self.released_naming);
+                let left = &self.left;
+                Some(Box::new(move |b, file| {
                     let (ids, sources) = (strings(b, "episode_id"), strings(b, "source"));
                     let documents = optional_strings(b, "document");
                     let commits = strings(b, "commit_id");
+                    let landed = landed(b);
                     Ok(ids
                         .iter()
                         .zip(sources)
                         .zip(documents)
                         .zip(commits)
-                        .map(|(((id, source), document), commit)| {
+                        .enumerate()
+                        .map(|(i, (((id, source), document), commit))| {
+                            let went = |f: &str| dropped.contains(f) && !facts.contains(f);
                             let record = (source.starts_with(crate::conflicts::SOURCE)
                                 && document
                                     .as_deref()
                                     .and_then(crate::conflicts::named)
-                                    .is_some_and(|(a, b)| {
-                                        dropped.contains(a) || dropped.contains(b)
-                                    }))
+                                    .is_some_and(|(a, b)| went(a) || went(b)))
                                 || naming.is_some_and(|n| n.contains(id.as_str()));
                             if record {
                                 records.insert(id.clone());
                             }
                             let taken = match rows {
                                 Some(f) => f(id, &source),
-                                None => gone.contains(id),
+                                None => goes(id, landed[i]) && !left.contains(id),
                             };
                             // One written since the look before this rewrite stays, for the next to find.
-                            if taken && seen.is_some_and(|s| !s.contains(&commit)) {
+                            if taken
+                                && !released.ids.contains(id)
+                                && seen.is_some_and(|s| !s.contains(&commit))
+                            {
                                 kept.insert(id.clone());
                             }
-                            Some(!(record || (taken && !kept.contains(id))))
+                            let gone = record
+                                || (landed[i] && again.contains(id))
+                                || (taken && !kept.contains(id));
+                            if !gone
+                                && rows.is_none()
+                                && released.ids.contains(id)
+                                && !left.contains(id)
+                            {
+                                stays(EPISODES, file, i, id);
+                            }
+                            Some(!gone)
                         })
                         .collect())
                 }))

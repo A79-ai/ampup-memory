@@ -43,6 +43,7 @@ aws-sigv4.workspace = true
 iceberg-storage-opendal.workspace = true
 parquet.workspace = true
 opendal.workspace = true
+opendal-conditional.workspace = true
 lance.workspace = true
 datafusion.workspace = true
 lance-index.workspace = true

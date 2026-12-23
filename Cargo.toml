@@ -61,6 +61,9 @@ iceberg-storage-opendal = { version = "0.10.1", default-features = false, featur
 # azdls for abfss:// catalogs): the opendal iceberg-storage-opendal already builds.
 # The cloud services (gcs, s3, azdls) only with memstore-core's `cloud` feature.
 opendal = { version = "0.57", features = ["services-fs"] }
+# The one lance builds, for its deletes on condition (crates/memstore-core/src/stored_bodies.rs), which 0.57 doesn't
+# have. Only with memstore-core's `cloud` feature, as its services.
+opendal-conditional = { package = "opendal", version = "0.59.4" }
 # Only the object stores memstore keeps indexes in (a local path, and gs://, s3://, abfss:// with memstore-core's
 # `cloud` feature). Lance's defaults add OSS, COS, TOS, GooseFS, Hugging Face and geo: 113 build units, about an
 # eighth of a cold build.

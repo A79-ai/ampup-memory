@@ -551,34 +551,56 @@ type Built = (u64, Arc<dyn Storage>);
 impl OwnTokenStorage {
     /// The storage for the own token held now, built again when a new one has been taken.
     async fn current(&self) -> iceberg::Result<Arc<dyn Storage>> {
-        let own = match own_token_held() {
-            Some(t) => Some(t),
-            // The metadata server is asked off the async threads.
-            None => tokio::task::spawn_blocking(own_token)
-                .await
-                .ok()
-                .and_then(|r| {
-                    r.map_err(|e| eprintln!("memstore: no storage token taken: {e:#}"))
-                        .ok()
-                }),
-        };
+        let own = own_token_now().await;
         let generation = own.as_ref().map_or(0, |t| t.generation);
         if let Some((g, s)) = self.built.read().unwrap().as_ref()
             && *g == generation
         {
             return Ok(s.clone());
         }
-        let mut props = self.props.clone();
-        if let Some(t) = own {
-            props.insert(iceberg::io::GCS_TOKEN.into(), t.token);
-            props.insert(
-                GCS_TOKEN_EXPIRES_AT.into(),
-                t.expires.timestamp_millis().to_string(),
-            );
-        }
+        let props = with_own_token(&self.props, own);
         let s = OpenDalResolvingStorageFactory::new().build(&StorageConfig::from_props(props))?;
         *self.built.write().unwrap() = Some((generation, s.clone()));
         Ok(s)
+    }
+}
+
+/// The workload's own token as this process holds it now, a new one taken if it holds none. None if it can't.
+async fn own_token_now() -> Option<OwnToken> {
+    match own_token_held() {
+        Some(t) => Some(t),
+        // The metadata server is asked off the async threads.
+        None => tokio::task::spawn_blocking(own_token)
+            .await
+            .ok()
+            .and_then(|r| {
+                r.map_err(|e| eprintln!("memstore: no storage token taken: {e:#}"))
+                    .ok()
+            }),
+    }
+}
+
+/// `props` with the own token `own` in place of the one they were given with.
+fn with_own_token(
+    props: &HashMap<String, String>,
+    own: Option<OwnToken>,
+) -> HashMap<String, String> {
+    let mut props = props.clone();
+    if let Some(t) = own {
+        props.insert(iceberg::io::GCS_TOKEN.into(), t.token);
+        props.insert(
+            GCS_TOKEN_EXPIRES_AT.into(),
+            t.expires.timestamp_millis().to_string(),
+        );
+    }
+    props
+}
+
+/// A file IO's properties as good now: with the workload's own token of now where they hold one.
+pub(crate) async fn fresh_props(props: &HashMap<String, String>) -> HashMap<String, String> {
+    match props.contains_key(GCS_OWN_TOKEN) {
+        true => with_own_token(props, own_token_now().await),
+        false => props.clone(),
     }
 }
 

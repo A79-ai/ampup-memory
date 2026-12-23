@@ -221,6 +221,11 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   a CRM). Those go with the source's own deletion (`POST /retract`) and a purge.
 - **Purge** deletes from storage what `POST /retract` hid and what aged out under retention.
   `set_settings {purge: true}` has the nightly window do it once hidden for `AMPUP_MEMORY_PURGE_GRACE` (7 days).
+  A record hidden with `"hold": false`, or past its retention, may be written again while a purge runs, and is then
+  kept (with a time inside the retention). One whose text was stored within the last hour waits, hidden, for a later
+  purge. On Google Cloud Storage and Azure the store itself refuses to delete text put again; on S3 and in a local
+  directory the purge looks once more just before each delete, so text written again in that instant can go with the
+  old. Sending the record again with a newer time stores its text again.
 - **Files no table names:** a save that is interrupted can leave a file that never became part of a table, and that file
   can hold text from the save that stopped. No read reaches it, and a forget or a purge doesn't open or delete it. Both
   answer with `leftover_files`, how many such files their tables held when they began, saves under way included; it is
@@ -240,8 +245,9 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   written then is left for the next run. The answer is a 409 with
   `"finished": false` and how many are left (`left_for_later`), and the audit says unfinished: stop what sends them and
   run it again. The nightly window goes over the tables once and leaves the rest to the next night, and says so in the
-  audit. What is sent as one ends can land after it: a record deleted for good stays hidden, and the next purge deletes
-  its text; one deleted by source is a new record again.
+  audit. What is sent as one ends can land after it, and is in neither its answer nor the audit's count: a record
+  deleted for good stays hidden, and the next purge (the next night, where the nightly window purges) deletes its text;
+  one deleted by source is a new record again.
 - Before the first forget or delete, the server checks the catalog can rewrite and purge tables, and refuses with
   nothing changed if it can't (for example Apache Polaris without `ALLOW_TABLE_LOCATION_OVERLAP` and
   `DROP_WITH_PURGE_ENABLED`).

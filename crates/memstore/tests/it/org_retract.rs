@@ -703,6 +703,7 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
     values(&["login redirect"], &[]).await;
     // A purge erases the one not sent again, and keeps the one that came back.
     let ns = acme.namespace();
+    crate::put_long_ago(dir.path());
     let purgeable = store.purgeable_in(&ns, Duration::ZERO).await.unwrap();
     assert!(
         purgeable.contains(&pr2) && !purgeable.contains(&pr1),

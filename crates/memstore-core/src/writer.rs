@@ -904,6 +904,21 @@ async fn probe(op: &opendal::Operator) -> opendal::Result<()> {
 pub(crate) fn operator(dir: &str, props: &HashMap<String, String>) -> Result<opendal::Operator> {
     crate::platform::cloud_build_needed(dir)?;
     opendal::init_default_registry();
+    let (service, config) = service(dir, props)?;
+    // Bounded: a request that hangs fails (the lease's own loop retries; a conditional create is never retried
+    // blind, which could take an epoch twice over).
+    crate::install_crypto();
+    Ok(opendal::Operator::via_iter(service, config)
+        .with_context(|| format!("the writer lease's object store {dir}"))?
+        .layer(opendal::layers::TimeoutLayer::new().with_timeout(BEAT)))
+}
+
+/// The opendal service of the store at `dir`, and its configuration there with `props` ([`operator`]).
+#[allow(clippy::type_complexity)]
+pub(crate) fn service(
+    dir: &str,
+    props: &HashMap<String, String>,
+) -> Result<(&'static str, Vec<(String, String)>)> {
     let prop = |k: &str| props.get(k).filter(|v| !v.is_empty()).cloned();
     let truthy = |k: &str| {
         prop(k)
@@ -1029,14 +1044,9 @@ pub(crate) fn operator(dir: &str, props: &HashMap<String, String>) -> Result<ope
             set("authority_host", prop("adls.authority-host"));
             "azdls"
         }
-        other => anyhow::bail!("{other}:// can't hold the writer lease"),
+        other => anyhow::bail!("{other}:// is no object store this server reaches"),
     };
-    // Bounded: a request that hangs fails (the lease's own loop retries; a conditional create is never retried
-    // blind, which could take an epoch twice over).
-    crate::install_crypto();
-    Ok(opendal::Operator::via_iter(service, config)
-        .with_context(|| format!("the writer lease's object store {dir}"))?
-        .layer(opendal::layers::TimeoutLayer::new().with_timeout(BEAT)))
+    Ok((service, config))
 }
 
 fn epoch(n: u64) -> String {

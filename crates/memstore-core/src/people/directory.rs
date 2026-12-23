@@ -524,6 +524,17 @@ pub struct Forgotten {
     /// Feedback they gave on facts (`feedback_memory`).
     #[serde(default)]
     pub feedback: usize,
+    /// Records a purge left, their text stored less than an hour ago (one released or past its retention, which may be
+    /// written again just then): a later purge takes them. No reader sees them meanwhile.
+    #[serde(default, skip_serializing_if = "none")]
+    pub left_for_later: usize,
+    /// How long ago the first of those was released or ran out of its retention: one sent again all the time waits on.
+    #[serde(default, skip_serializing_if = "none")]
+    pub oldest_left_secs: usize,
+}
+
+fn none(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Forgotten {
@@ -534,6 +545,8 @@ impl Forgotten {
         self.facts += o.facts;
         self.quotes += o.quotes;
         self.closures += o.closures;
+        self.left_for_later += o.left_for_later;
+        self.oldest_left_secs = self.oldest_left_secs.max(o.oldest_left_secs);
     }
 }
 
