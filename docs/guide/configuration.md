@@ -298,7 +298,7 @@ Each has a flag of `ampup-memory agent` too, and
 | Variable | What it does |
 |---|---|
 | `AMPUP_MEMORY_AGENT_IMAGE_REPOSITORY` | The only repository the engine may run from. Required. |
-| `AMPUP_MEMORY_AGENT_DEPLOYMENT`, `AMPUP_MEMORY_AGENT_CONTAINER` | The engine's Deployment and its container (both `memstore`). |
+| `AMPUP_MEMORY_AGENT_NAMESPACE`, `AMPUP_MEMORY_AGENT_DEPLOYMENT`, `AMPUP_MEMORY_AGENT_CONTAINER` | The engine's namespace (the agent's own), Deployment and container (both `memstore`). |
 | `AMPUP_MEMORY_AGENT_ALSO_DEPLOYMENTS` | More Deployments given the same version and flags, comma-separated. |
 | `AMPUP_MEMORY_AGENT_STATE` | Where the agent keeps its state (`agent.state.json` beside the telemetry spool). |
 | `AMPUP_MEMORY_AGENT_CREDENTIAL_SECRET` | The Kubernetes Secret the credential is mounted from, to rotate its key there. |
@@ -308,6 +308,7 @@ Each has a flag of `ampup-memory agent` too, and
 | `AMPUP_MEMORY_AGENT_HEALTH_URL`, `AMPUP_MEMORY_AGENT_HEALTH_TOKEN_FILE` | The engine's health address, and a file with an admin key for it. |
 | `AMPUP_MEMORY_AGENT_ENGINE_URL`, `AMPUP_MEMORY_AGENT_ADMIN_KEY_FILE` | For support diagnostics: the engine (the health address's origin) and a file with its admin key. |
 | `AMPUP_MEMORY_AGENT_ROLLOUT_TIMEOUT_SECONDS` (1200) | How long a rollout may take before it is rolled back. Keep it above the Deployment's `progressDeadlineSeconds`. |
+| `AMPUP_MEMORY_AGENT_HEALTH_TIMEOUT_SECONDS` (120) | How long the engine may then take to be healthy before it is rolled back. |
 | `AMPUP_MEMORY_AGENT_DRIFT_MODE` (`report`) | `repair` undoes changes others made to the workload. |
 | `AMPUP_MEMORY_AGENT_EMBED_PROVIDERS` (none) | The embeddings backends the control plane may choose. |
 | `AMPUP_MEMORY_AGENT_KUBE_API`, `AMPUP_MEMORY_AGENT_REGISTRY_URL` | For tests: another Kubernetes API or registry. |

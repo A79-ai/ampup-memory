@@ -903,7 +903,7 @@ struct AgentArgs {
     )]
     drift_mode: memstore::agent::DriftMode,
     /// The engine's namespace (default: the agent's own)
-    #[arg(long)]
+    #[arg(long, env = memstore::settings::AGENT_NAMESPACE.name)]
     namespace: Option<String>,
     /// The engine's Deployment
     #[arg(
@@ -956,7 +956,7 @@ struct AgentArgs {
     )]
     rollout_timeout_seconds: u64,
     /// Seconds a rolled-out engine has to answer healthy before it is rolled back
-    #[arg(long, default_value_t = 120)]
+    #[arg(long, env = memstore::settings::AGENT_HEALTH_TIMEOUT_SECONDS.name, default_value_t = 120)]
     health_timeout_seconds: u64,
     /// The PEM public key (P-256) an image's cosign signature must verify with before it is run
     #[arg(long, env = memstore::settings::AGENT_COSIGN_KEY.name)]

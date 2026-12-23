@@ -366,6 +366,7 @@ settings! {
     AGENT_IMAGE_REPOSITORY = "AMPUP_MEMORY_AGENT_IMAGE_REPOSITORY": String, TEXT, None, plain, "The only repository the engine may run from.";
     AGENT_EMBED_PROVIDERS = "AMPUP_MEMORY_AGENT_EMBED_PROVIDERS": String, TEXT, None, plain, "The embeddings backends the control plane may choose.";
     AGENT_DRIFT_MODE = "AMPUP_MEMORY_AGENT_DRIFT_MODE": String, TEXT, None, plain, "Report workload drift, or repair it.";
+    AGENT_NAMESPACE = "AMPUP_MEMORY_AGENT_NAMESPACE": String, TEXT, None, plain, "The engine's namespace; unset, the agent's own.";
     AGENT_DEPLOYMENT = "AMPUP_MEMORY_AGENT_DEPLOYMENT": String, TEXT, None, plain, "The engine's Deployment.";
     AGENT_CONTAINER = "AMPUP_MEMORY_AGENT_CONTAINER": String, TEXT, None, plain, "The engine's container.";
     AGENT_ALSO_DEPLOYMENTS = "AMPUP_MEMORY_AGENT_ALSO_DEPLOYMENTS": String, TEXT, None, plain, "More Deployments given the engine's version and flags.";
@@ -375,6 +376,7 @@ settings! {
     AGENT_ENGINE_URL = "AMPUP_MEMORY_AGENT_ENGINE_URL": String, TEXT, None, plain, "The engine's address, for support diagnostics.";
     AGENT_ADMIN_KEY_FILE = "AMPUP_MEMORY_AGENT_ADMIN_KEY_FILE": String, TEXT, None, plain, "A file with the engine's admin key, for support diagnostics.";
     AGENT_ROLLOUT_TIMEOUT_SECONDS = "AMPUP_MEMORY_AGENT_ROLLOUT_TIMEOUT_SECONDS": String, TEXT, None, plain, "Seconds a rollout may take before it is rolled back.";
+    AGENT_HEALTH_TIMEOUT_SECONDS = "AMPUP_MEMORY_AGENT_HEALTH_TIMEOUT_SECONDS": String, TEXT, None, plain, "Seconds the engine may take to be healthy after a rollout before it is rolled back.";
     AGENT_COSIGN_KEY = "AMPUP_MEMORY_AGENT_COSIGN_KEY": String, TEXT, None, plain, "The public key images must be signed with.";
     AGENT_ALLOW_UNSIGNED = "AMPUP_MEMORY_AGENT_ALLOW_UNSIGNED": String, TEXT, None, plain, "Apply images with no signature check where no key is pinned.";
     AGENT_REGISTRY_AUTH = "AMPUP_MEMORY_AGENT_REGISTRY_AUTH": String, TEXT, None, plain, "How signatures are read from the registry.";
@@ -849,24 +851,12 @@ static REMOVED: &[(&str, Gone)] = &[
         Gone::Now("the engine runs on kubernetes"),
     ),
     (
-        "AMPUP_MEMORY_AGENT_NAMESPACE",
-        // Without it the agent would look after another namespace's engine, or none.
-        Gone::Refused {
-            restricts: |_| true,
-            instead: "give the agent --namespace, or leave it out where the agent runs in the engine's own",
-        },
-    ),
-    (
         "AMPUP_MEMORY_AGENT_POLL_SECONDS",
         Gone::Now("30 s, unless the agent is given --poll-seconds"),
     ),
     (
         "AMPUP_MEMORY_AGENT_SUPPORT_POLL_SECONDS",
         Gone::Now("5 s, unless the agent is given --support-poll-seconds"),
-    ),
-    (
-        "AMPUP_MEMORY_AGENT_HEALTH_TIMEOUT_SECONDS",
-        Gone::Now("120 s, unless the agent is given --health-timeout-seconds"),
     ),
     (
         "AMPUP_MEMORY_CONTROL_PLANE_URL",
