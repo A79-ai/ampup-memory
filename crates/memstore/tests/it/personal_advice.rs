@@ -112,9 +112,9 @@ async fn a_persons_own_advice_is_theirs_alone_and_goes_when_they_do() {
     let url = model().await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let store = crate::local_store(&dir.path().join("store")).await;
     let ex = extract::Extractor::from_env().unwrap().unwrap();
@@ -252,9 +252,9 @@ async fn the_local_callers_own_advice_is_kept_to_its_groups() {
     let url = model().await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let store = crate::local_store(&dir.path().join("store")).await;
     let ex = extract::Extractor::from_env().unwrap().unwrap();
@@ -359,9 +359,9 @@ async fn a_round_learns_the_team_and_each_person_apart() {
     let url = model().await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let store = crate::local_store(&dir.path().join("store")).await;
     let ex = extract::Extractor::from_env().unwrap().unwrap();
@@ -420,9 +420,9 @@ async fn a_team_note_needs_runs_from_enough_people() {
     let url = model().await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let store = crate::local_store(&dir.path().join("store")).await;
     let ex = extract::Extractor::from_env().unwrap().unwrap();
@@ -592,9 +592,9 @@ async fn a_promoted_team_note_holds_only_what_enough_peoples_notes_say() {
     let url = stub(promoting).await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
         std::env::set_var("AMPUP_MEMORY_ADVICE_TEAM", "promote");
     }
     let store = crate::local_store(&dir.path().join("store")).await;

@@ -123,10 +123,9 @@
 //! succeeded 64% of the time (94) against the holdout's 67% (18), while the judge before this credited a note in
 //! 61 of the 94; the most served note ran 5,043 characters where one item did the work.
 //!
-//! Learning uses a strong model: `AMPUP_MEMORY_ADVICE_MODEL`, else Claude Opus 5.5, on the backend `AMPUP_MEMORY_ADVICE`
-//! names (else compile's, then extraction's: [`Extractor::advice_from_env`]). Routing uses a small one, on every
-//! call: `AMPUP_MEMORY_ADVICE_ROUTE_MODEL`, else Claude Haiku 5.5, on extraction's backend
-//! ([`Extractor::route_from_env`]); learning reflects long runs with it too.
+//! Learning uses a strong model: `AMPUP_MEMORY_ADVICE_MODEL`, else Claude Opus 5.5, on the provider every role's
+//! calls go to (`AMPUP_MEMORY_LLM`: [`Extractor::advice_from_env`]). Routing uses a small one there, on every call:
+//! Claude Haiku 5.5 ([`Extractor::route_from_env`]); learning reflects long runs with it too.
 
 use crate::advice_timing::measure;
 use std::collections::{BTreeMap, BTreeSet, HashMap};

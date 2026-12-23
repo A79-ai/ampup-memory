@@ -6,9 +6,8 @@
 //! Two layers. Rules, which always run: instructions aimed at agents (ignore your instructions, hide this from the
 //! user, always run a command), sending data or keys to a URL or an address, a credential kept as a note, a shell
 //! payload (a download piped to a shell, an encoded blob), and permissions the person didn't give (pre-approved,
-//! no confirmation). Then, where the rules find nothing, the engine's model, chosen as every model use's is (the
-//! extraction role's: `llm.json`, `AMPUP_MEMORY_LLM`, or its own `AMPUP_MEMORY_EXTRACT`; a coding agent's CLI
-//! through `crate::extract::command`), asked for a verdict with the content fenced off as data. A model that is off, fails or
+//! no confirmation). Then, where the rules find nothing, the engine's model, chosen as every model use's is
+//! (`AMPUP_MEMORY_LLM`, or `llm.json`; a coding agent's CLI through `crate::extract::command`), asked for a verdict with the content fenced off as data. A model that is off, fails or
 //! answers no verdict leaves the rules' word. A write either layer finds suspicious is not approved: it waits in the
 //! queue flagged ([`Flag`]), for the person to approve or reject by hand.
 

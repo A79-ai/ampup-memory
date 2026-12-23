@@ -249,14 +249,14 @@ org, its provider, teams, group mapping and members from the CLI: [customer-host
 
 ## Model providers
 
-Extraction, compiling, advice, judging, routing and dreaming all call a model through one backend
-(`AMPUP_MEMORY_EXTRACT`, with per-job overrides). OpenRouter is the default; Amazon Bedrock, Vertex AI, Snowflake
+Extraction, compiling, advice, judging, routing and dreaming all call a model through one provider
+(`AMPUP_MEMORY_LLM`). OpenRouter is the default; Amazon Bedrock, Vertex AI, Snowflake
 Cortex, Anthropic, and any OpenAI-compatible API (OpenAI, vLLM, Ollama) are direct options for requests that must
 stay in a cloud or on a machine. See [configuration.md](configuration.md#models).
 
 ```bash
 # a local model through Ollama
-AMPUP_MEMORY_EXTRACT=openai AMPUP_MEMORY_EXTRACT_URL=http://localhost:11434/v1 AMPUP_MEMORY_EXTRACT_MODEL=qwen3 ampup-memory serve --local
+AMPUP_MEMORY_LLM=ollama AMPUP_MEMORY_LLM_MODEL=qwen3 ampup-memory serve --local
 ```
 
 ## Several servers on one catalog

@@ -100,7 +100,7 @@ AMPUP_MEMORY_LLM=ollama AMPUP_MEMORY_CLIENT_UPDATE=off ampup-memory serve --loca
 
 - `AMPUP_MEMORY_LLM=ollama` sends every role to Ollama, on one model: `AMPUP_MEMORY_LLM_MODEL` names another
   (`qwen2.5:7b` or larger learns better advice, where the machine has the memory), `AMPUP_MEMORY_LLM_URL` another
-  address. A role's own variables (`AMPUP_MEMORY_EXTRACT`, `AMPUP_MEMORY_ADVICE_MODEL`, ...) still win.
+  address.
 - Ollama is called through its own API with a 32,768-token context (`AMPUP_MEMORY_LLM_CONTEXT`), so the longest
   prompts (60,000 characters) aren't cut off: its OpenAI-compatible endpoint ignores a request's context size, and
   its default is as low as 4,096 tokens on a machine with little memory.

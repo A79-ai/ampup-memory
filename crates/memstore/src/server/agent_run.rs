@@ -5,7 +5,7 @@
 //! The caller names the tools; the model is offered only those of [`READS`] among them, and a call of any other
 //! (one it was not offered, a write) is answered as refused, never run. Every tool runs as the caller, read-only
 //! (`Writes::No`: `get_advice` opens no session), through the same `tools/call` an agent's MCP client reaches, so
-//! its ACLs, metering and limits are those of `/mcp`. The model is the server's own (`AMPUP_MEMORY_EXTRACT`, an
+//! its ACLs, metering and limits are those of `/mcp`. The model is the server's own (`AMPUP_MEMORY_LLM`, an
 //! OpenAI-compatible backend), one of [`MODELS`]; a run stops at its tool-call cap or its time budget
 //! (`AMPUP_MEMORY_AGENT_BUDGET_SECS`, default 45: under the console's 60 s proxy) with what it has.
 //!

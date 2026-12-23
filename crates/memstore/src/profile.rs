@@ -154,8 +154,8 @@ pub async fn on(store: &Store, scope: &Scope) -> bool {
     }
 }
 
-/// The model profiles are folded with: the one the server keeps what users say with (`AMPUP_MEMORY_ADVICE_ROUTE`, else
-/// extraction's backend, a small model).
+/// The model profiles are folded with: the one the server keeps what users say with (a small one;
+/// `AMPUP_MEMORY_ADVICE_ROUTE=off` turns it off).
 pub fn model() -> Result<Option<Extractor>> {
     Extractor::route_from_env()
 }

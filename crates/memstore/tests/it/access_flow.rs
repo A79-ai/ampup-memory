@@ -2149,7 +2149,7 @@ async fn a_conflict_reaches_only_readers_of_both_facts_and_goes_with_either() {
     }
     // The server extracts nothing itself: the test runs extraction, against the stand-in.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        std::env::set_var("AMPUP_MEMORY_LLM", "off");
         std::env::set_var("AMPUP_MEMORY_CONFLICTS", "1");
     }
     let env = start().await;
@@ -2175,10 +2175,10 @@ async fn a_conflict_reaches_only_readers_of_both_facts_and_goes_with_either() {
     .await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_KEY", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
         std::env::set_var("AMPUP_MEMORY_EXTRACT_GOAL_BLIND", "1");
     }
     let (eng, sales) = ("group:o1.eng", "group:o1.sales");
@@ -3036,7 +3036,7 @@ async fn a_meetings_notes_are_read_once_where_one_covers_their_readers() {
     }
     // The server extracts nothing itself: the test runs extraction, against the stand-in.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        std::env::set_var("AMPUP_MEMORY_LLM", "off");
     }
     let env = start().await;
     let (url, asked) = stand_in_model(|prompt| {
@@ -3057,10 +3057,10 @@ async fn a_meetings_notes_are_read_once_where_one_covers_their_readers() {
     .await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_KEY", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
         std::env::set_var("AMPUP_MEMORY_EXTRACT_GOAL_BLIND", "1");
     }
     let (alice, bob, carol) = ("user:alice@x.com", "user:bob@x.com", "user:carol@x.com");

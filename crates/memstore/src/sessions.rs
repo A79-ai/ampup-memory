@@ -7727,7 +7727,7 @@ const SURE_OF_NEXT: f64 = 0.7;
 /// What grades a session's requests ([`grade_tasks`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Grader<'a> {
-    /// The grading model (`AMPUP_MEMORY_GRADE_MODEL`, Claude Haiku 5.5 by default), asked for each request's grade.
+    /// The grading model (Claude Haiku 5.5 by default), asked for each request's grade.
     Chat(&'a Extractor),
     /// The decisions model, where there is no grading model: a grade it is at least [`SURE_OF_NEXT`] sure of.
     Decided(&'a crate::decide::Decider),
