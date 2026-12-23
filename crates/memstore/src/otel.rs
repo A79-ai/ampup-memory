@@ -381,6 +381,179 @@ pub fn writer(sender: &str, meta: &Meta) -> String {
     format!("{sender} to {}", readers.join(","))
 }
 
+/// The [`writer`] of what `owner`'s own trace keys send to an org that opens its members' traces: the person, to
+/// them alone, whichever of their keys sent it. Only the server writes it, by the key's owner, so it says whose a
+/// session is where its spans may not (`user.email` is their agent's account, not who they are here).
+pub fn own_writer(org: &str, owner: &str) -> String {
+    let user = memstore_core::people::directory::user_id(owner);
+    format!("own:{org}/{user} to user:{user}")
+}
+
+/// The Claude Code session that document `doc`, read by `acl`, is of, and whose it is, where that person's own key
+/// sent it to `org` ([`own_writer`]).
+pub fn own_session<'a>(org: &str, doc: &'a str, acl: &'a [String]) -> Option<(&'a str, &'a str)> {
+    let [reader] = acl else {
+        return None;
+    };
+    let owner = reader.strip_prefix("user:")?;
+    let mut at = doc.strip_prefix("otel/")?.split('/').skip(1);
+    let (service, session, copy) = (at.next()?, at.next()?, at.next()?);
+    // `spans`: those that name no session.
+    (service == CLAUDE_CODE && session != "spans" && copy == copy_of(&own_writer(org, owner)))
+        .then_some((owner, session))
+}
+
+/// A Claude Code session's spans (OTLP JSON, as stored) as a kept transcript's paragraphs
+/// ([`memstore_client::hook::paragraphs`]), in the order they happened: what was asked and answered, each
+/// tool's call and what it returned. Nothing else a span says is in it: not the account, the organization or the
+/// machine that sent it.
+pub fn session_text(spans: &[String]) -> Vec<String> {
+    /// What one span says: when (ns, then its event's place), and its heading and words, a call's result after it.
+    enum Said {
+        Turn(&'static str, String),
+        Call(&'static str, String, String, Option<(bool, String)>),
+    }
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let all: Vec<(Value, Map<String, Value>)> = spans
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|s| {
+            let id = |k: &str| s[k].as_str().unwrap_or_default().to_string();
+            seen.insert((id("traceId"), id("spanId")))
+        })
+        .map(|s| {
+            let mut attrs = json_attrs(&s["attributes"]);
+            // What a call returned, in its output event beside its input again (the command, the path).
+            let returned: Vec<String> = s["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| e["name"] == TOOL_OUTPUT)
+                .filter_map(|e| {
+                    let o = json_attrs(&e["attributes"]);
+                    ["output", "content", "diff"]
+                        .iter()
+                        .find_map(|k| text(o.get(*k)))
+                })
+                .collect();
+            if !returned.is_empty() {
+                attrs.insert("gen_ai.tool.call.result".into(), json!(returned.join("\n")));
+            }
+            (s, attrs)
+        })
+        .collect();
+    let say = |a: &Map<String, Value>, k: &str| {
+        text(a.get(k)).filter(|t| !t.trim().is_empty() && t != "<REDACTED>")
+    };
+    // Why a call failed: its execution's span says it, by the call's id.
+    let failed: HashMap<String, String> = all
+        .iter()
+        .filter(|(s, a)| {
+            s["name"] == "claude_code.tool.execution"
+                && say(a, "success").as_deref() == Some("false")
+        })
+        .filter_map(|(_, a)| {
+            let why = say(a, "error").unwrap_or_else(|| "failed".into());
+            Some((say(a, "tool_use_id")?, why))
+        })
+        .collect();
+    let event = |a: &Map<String, Value>| a.get(LOG_EVENT) == Some(&Value::Bool(true));
+    // A turn whose prompt came as an event says it again on its span.
+    let prompted: HashSet<&str> = all
+        .iter()
+        .filter(|(_, a)| event(a) && a.contains_key("prompt"))
+        .filter_map(|(s, _)| s["traceId"].as_str())
+        .collect();
+    let mut said: Vec<((u64, u64), Said)> = vec![];
+    for (s, a) in &all {
+        let at = (
+            crate::otlp::u64_text(&s["startTimeUnixNano"]),
+            say(a, "event.sequence")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0),
+        );
+        if event(a) {
+            if let Some(t) = say(a, "prompt") {
+                said.push((at, Said::Turn("User:", t)));
+            } else if let Some(t) = say(a, "response") {
+                // A sub-agent's names it; the main thread's, or an SDK's run, doesn't.
+                let main = say(a, "query_source")
+                    .is_none_or(|q| q.starts_with("repl_main_thread") || q.starts_with("sdk"));
+                said.push((
+                    at,
+                    Said::Turn(if main { "Claude:" } else { "Sub agent:" }, t),
+                ));
+            }
+        } else if s["name"] == "claude_code.interaction" {
+            if let Some(t) = say(a, "user_prompt")
+                && !s["traceId"].as_str().is_some_and(|t| prompted.contains(t))
+            {
+                said.push((at, Said::Turn("User:", t)));
+            }
+        } else if s["name"] == "claude_code.tool" {
+            let tool = say(a, "tool_name")
+                .or_else(|| say(a, "gen_ai.tool.name"))
+                .unwrap_or_else(|| "a tool".into());
+            let input = [
+                "tool_input",
+                "full_command",
+                "file_path",
+                "skill_name",
+                "subagent_type",
+            ]
+            .iter()
+            .find_map(|k| say(a, k))
+            .unwrap_or_default();
+            let result = say(a, "tool_use_id")
+                .and_then(|id| failed.get(&id))
+                .map(|why| (true, why.clone()))
+                .or_else(|| Some((false, say(a, "gen_ai.tool.call.result")?)));
+            let who = match a.contains_key("agent_id") {
+                true => "Sub agent",
+                false => "Claude",
+            };
+            said.push((
+                at,
+                Said::Call(who, first(&tool.replace('\n', " "), 100), input, result),
+            ));
+        }
+    }
+    said.sort_by_key(|(at, _)| *at);
+    let mut out = vec![];
+    let mut calls = 0;
+    for (_, s) in said {
+        let paragraphs = memstore_client::hook::paragraphs;
+        match s {
+            Said::Turn(head, t) => paragraphs(head, &t, &mut out),
+            Said::Call(who, tool, input, result) => {
+                calls += 1;
+                paragraphs(
+                    &format!("{who} called {tool} (call {calls}):"),
+                    &input,
+                    &mut out,
+                );
+                if let Some((failed, t)) = result {
+                    let how = if failed { "Error from" } else { "Result of" };
+                    paragraphs(&format!("{how} {tool} (call {calls}):"), &t, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// OTLP JSON attributes by key.
+fn json_attrs(v: &Value) -> Map<String, Value> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            let value = a["value"].as_object()?.values().next()?.clone();
+            Some((a["key"].as_str()?.to_string(), value))
+        })
+        .collect()
+}
+
 /// An export as an `/ingest` body, its parts' documents under `otel/<namespace>/`: the key that sent it. Its
 /// conversations each become an episode, and the spans of none (an application's HTTP handlers and database calls,
 /// a gateway's spans with no words) one more per service, listing them; every span is kept whole, citing one of them.
@@ -633,7 +806,8 @@ pub fn session_documents(namespace: &str, writer: &str, session: &str) -> String
 /// a member's personal one, read by them alone), never a signed-in person's, and a session's id is anyone's to write
 /// in a transcript of their own: what says whose a copy is is
 /// what its spans say, of every one of them. A copy whose spans name someone else, no one, or more than one person
-/// is not in the answer, and nothing says it exists. With no `person` (a server whose every request is one fixed
+/// is not in the answer, and nothing says it exists, but one their own key sent ([`own_session`]), whatever account
+/// its spans name. With no `person` (a server whose every request is one fixed
 /// caller: there is no one else's), every copy with a span is. Beside them, how many of the session's copies hold
 /// spans naming `person` and spans that don't: those stay, and the caller is told so (they are theirs in part).
 pub async fn session_copies(
@@ -670,6 +844,18 @@ pub async fn session_copies(
         let e = theirs.entry(episode).or_insert((true, false));
         e.0 &= is;
         e.1 |= is;
+    }
+    if let (Some(p), Some(org)) = (person, scope.org_name()) {
+        let me = memstore_core::people::directory::user_id(p);
+        for (doc, versions) in vis.document_versions("otel/") {
+            for id in versions {
+                if let Some(acl) = vis.acls.get(id)
+                    && own_session(org, doc, acl) == Some((me.as_str(), name(session).as_str()))
+                {
+                    theirs.insert(id.to_string(), (true, true));
+                }
+            }
+        }
     }
     let mixed = theirs.values().filter(|(all, one)| !all && *one).count();
     let copies = candidates
@@ -1047,34 +1233,15 @@ fn with_tool_output(
 /// ([`Span::is_call`], [`Span::is_tool`]).
 fn stored(row: &crate::otel_spans::SpanRow) -> Option<Span> {
     let span: Value = serde_json::from_str(&row.span).ok()?;
-    let attrs = span["attributes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| {
-            let value = a["value"].as_object()?.values().next()?.clone();
-            Some((a["key"].as_str()?.to_string(), value))
-        })
-        .collect();
-    let pairs = |v: &Value| -> Map<String, Value> {
-        v.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|a| {
-                let value = a["value"].as_object()?.values().next()?.clone();
-                Some((a["key"].as_str()?.to_string(), value))
-            })
-            .collect()
-    };
     let outputs = span["events"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|e| e["name"] == TOOL_OUTPUT)
-        .map(|e| pairs(&e["attributes"]));
+        .map(|e| json_attrs(&e["attributes"]));
     Some(Span {
         name: row.name.clone(),
-        attrs: with_tool_output(attrs, outputs),
+        attrs: with_tool_output(json_attrs(&span["attributes"]), outputs),
         ..Default::default()
     })
 }

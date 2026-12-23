@@ -7243,9 +7243,13 @@ async fn ingest_traces(
     // To the readers the export names, each one of its key's when the key names any; naming none, to the key's.
     let meta = &crate::otel::with_key_readers(meta, key.map_or(&[][..], |k| &k.readers))
         .map_err(Forbidden)?;
-    let pii = {
+    let (pii, opens) = {
         let store = state.store.read().unwrap().clone();
-        store.directory().await?.dir.redacts_pii(scope)
+        let dir = &store.directory().await?.dir;
+        (
+            dir.redacts_pii(scope),
+            scope.org_name().is_some_and(|o| dir.opens_traces(o)),
+        )
     };
     let bad = |e: anyhow::Error| BadRequest(format!("{e:#}"));
     let mut decoded = crate::otel::decode(raw, meta, pii).map_err(bad)?;
@@ -7253,13 +7257,18 @@ async fn ingest_traces(
     // Who sent the spans, to whom: a key's org and name (or the caller), and the readers it names. A trace whose
     // conversation the same sender sent before to the same readers has its late spans (a root that ended last) read
     // through that conversation's episode; to other readers, they are listed as any span of no conversation is.
-    let writer = crate::otel::writer(
-        &match key {
-            Some(k) => format!("key:{}/{}", k.org, k.name),
-            None => format!("caller:{actor}"),
-        },
-        meta,
-    );
+    // A member's own key in an org that opens its members' traces: the member, whichever key of theirs it is, so
+    // what they sent is known as theirs to open and to delete ([`crate::otel::own_writer`]).
+    let writer = match key.and_then(|k| Some((k, k.owner.as_deref()?))) {
+        Some((k, owner)) if opens => crate::otel::own_writer(&k.org, owner),
+        _ => crate::otel::writer(
+            &match key {
+                Some(k) => format!("key:{}/{}", k.org, k.name),
+                None => format!("caller:{actor}"),
+            },
+            meta,
+        ),
+    };
     // A span this sender stored before (an exporter's retry, or the same span again in a batch grouped otherwise) is
     // the same span: it is left out, so it is neither stored nor counted twice.
     let already = {
@@ -25501,10 +25510,25 @@ async fn forget_trace(
     who: &Principal,
     trace: &str,
 ) -> Result<()> {
-    let parts = crate::transcripts::own_parts(store, scope, who, trace).await?;
+    let (sent, parts) = crate::transcripts::own_parts(store, scope, who, trace).await?;
     let Some((first, rest)) = parts.split_first() else {
         return Err(ToolError(format!("no trace {trace} of yours in {scope}")).into());
     };
+    // One their own trace key sent: every episode of it, in one commit.
+    if sent {
+        let copy = |source: &str| crate::otel::is_session_copy(source);
+        let also: Vec<(String, &crate::IsAuthor<'_>)> = rest
+            .iter()
+            .map(|id| (id.clone(), &copy as &crate::IsAuthor<'_>))
+            .collect();
+        return match store
+            .forget_with(scope, who.user(), first, &copy, &also)
+            .await?
+        {
+            Some(_) => Ok(()),
+            None => Err(ToolError(format!("no trace {trace} of yours in {scope}")).into()),
+        };
+    }
     if !rest.is_empty() {
         let vis = store.fresh_visibility(scope, MAIN).await?;
         let mut ids: Vec<String> = vec![];

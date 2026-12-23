@@ -1580,8 +1580,9 @@ pub struct Settings {
     /// Whether every member of the org reads every member's coding agent transcripts, read only and with no name on
     /// them (`crate::transcripts::open_list`): for an org people join to publish their traces. It opens what each
     /// person otherwise keeps to themselves and their admins, those kept before it was set too, so only the operator
-    /// turns it on; the org's admins may turn it off. An org setting (a team's is refused); off unless set true, and
-    /// off while `activity` is.
+    /// turns it on; the org's admins may turn it off. What a member's own trace key sends from then on is opened with
+    /// them (`crate::otel`), and no advice is learned in the org while it is on. An org setting (a team's is refused);
+    /// off unless set true, and off while `activity` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_traces: Option<bool>,
     /// Whether each session that writes gets a branch of its own (`crate::sessions`): what it remembers lands
@@ -3335,9 +3336,11 @@ impl Directory {
     /// Whether the engine learns advice in `scope` on its own and judges its unrewarded runs
     /// (`crate::advice_loop`): its team's `advice` setting, else its org's; on where neither sets it (the
     /// sessions its people end teach advice, served to everyone it is learned for; `advice: false` turns it off),
-    /// and off in a scope the directory doesn't hold.
+    /// off in a scope the directory doesn't hold, and off, whatever `advice` says, in an org that opens its traces
+    /// ([`Directory::opens_traces`]): people publish there, and nothing one of them ran is to steer another's agent.
     pub fn learns_advice(&self, scope: &crate::Scope) -> bool {
         self.setting(scope, |s| s.advice, self.holds(scope))
+            && !scope.org_name().is_some_and(|o| self.opens_traces(o))
     }
 
     /// Whether a session in `org` that writes gets a branch of its own (its `session_branches` setting): off unless
