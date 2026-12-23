@@ -4,7 +4,7 @@
 //! IVF_SQ's index cache, but ranks its candidates by an estimated distance. With `AMPUP_MEMORY_INDEX_RERANK=<n>` a
 //! search asks the index for `n` times the rows it wants, scores those again by their distance from the query's
 //! vector at half precision, and keeps the nearest. The half-precision vectors are a file per data fragment on local
-//! disk (`AMPUP_MEMORY_INDEX_RERANK_DIR`, default the temporary directory), read a row at a time: a candidate costs
+//! disk (under the temporary directory), read a row at a time: a candidate costs
 //! one 2-bytes-a-dimension read, from the page cache once read before. They are not held in process memory, and the
 //! kernel drops their pages first when memory is short.
 //!
@@ -48,7 +48,7 @@ type F16 = <arrow_array::types::Float16Type as arrow_array::ArrowPrimitiveType>:
 /// copy (`AMPUP_MEMORY_INDEX_RERANK`); 0, the default, is off.
 pub fn factor() -> usize {
     static FACTOR: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| super::index_knob("RERANK", 0));
+        std::sync::LazyLock::new(|| crate::settings::INDEX_RERANK.get());
     *FACTOR
 }
 
@@ -57,12 +57,13 @@ pub fn fetch(k: usize) -> usize {
     k * factor().max(1)
 }
 
-/// Where the copies are kept (`AMPUP_MEMORY_INDEX_RERANK_DIR`): a directory per part, a file per fragment.
+/// Where the copies are kept: a directory per part, a file per fragment.
 fn dir() -> &'static Path {
     static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
-        std::env::var_os("AMPUP_MEMORY_INDEX_RERANK_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("ampup-memory-vectors"))
+        crate::settings::fixed(
+            "index_rerank_dir",
+            std::env::temp_dir().join("ampup-memory-vectors"),
+        )
     });
     &DIR
 }
@@ -667,18 +668,13 @@ pub fn forget_part(ds: &Dataset) -> Result<bool> {
     removing(|| remove_tree(&path)).with_context(|| format!("remove {}", path.display()))
 }
 
-/// How often a process sweeps the copies of namespaces gone ([`keep_namespaces`]):
-/// `AMPUP_MEMORY_INDEX_RERANK_SWEEP_SECS`, 600 by default.
-fn sweep_every() -> std::time::Duration {
-    static SECS: std::sync::LazyLock<u64> =
-        std::sync::LazyLock::new(|| super::index_knob("RERANK_SWEEP_SECS", 600) as u64);
-    std::time::Duration::from_secs(*SECS)
-}
+/// How often a process sweeps the copies of namespaces gone ([`keep_namespaces`]).
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// When this process's next sweep is due (none yet: at its first index read).
 static NEXT_SWEEP: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-/// Whether a sweep is due and there are copies to sweep; taking it, so the next one is [`sweep_every`] away (a
+/// Whether a sweep is due and there are copies to sweep; taking it, so the next one is [`SWEEP_EVERY`] away (a
 /// minute, once one fails: [`sweep_failed`]).
 pub fn sweep_due() -> bool {
     let mut next = NEXT_SWEEP.lock().unwrap();
@@ -686,7 +682,7 @@ pub fn sweep_due() -> bool {
     if next.is_some_and(|t| now < t) || !dir().is_dir() {
         return false;
     }
-    *next = Some(now + sweep_every());
+    *next = Some(now + SWEEP_EVERY);
     true
 }
 

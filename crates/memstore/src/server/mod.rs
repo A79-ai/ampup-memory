@@ -19071,7 +19071,7 @@ async fn missed_json(
 
 /// Whether a fact search's hit matches its query only weakly: it holds none of the query's informative words
 /// ([`search::fact_terms`]) and its meaning is no nearer the query's than what an unrelated text reaches with the
-/// embedding model (`unrelated_similarity`, or `AMPUP_MEMORY_RANK_WEAK_SIMILARITY`). A search always answers its best
+/// embedding model (`unrelated_similarity`). A search always answers its best
 /// `k` and ranks them against each other, so a query nothing in memory matches still answers facts that score well;
 /// this says which are only the nearest of nothing. Said, never dropped: a paraphrase's best hit sits close above a
 /// nonsense word's. With OpenAI's text-embedding-3-small over one team's memory of 11k sources, a nonsense word's
@@ -19079,12 +19079,7 @@ async fn missed_json(
 fn weak_match(terms_matched: usize, distance: Option<f32>) -> bool {
     // Squared L2 between unit vectors: cosine is 1 - d/2.
     let similarity = distance.map(|d| (1.0 - d / 2.0).max(0.0));
-    let floor = || {
-        search::knob(
-            "WEAK_SIMILARITY",
-            search::embed::provider().unrelated_similarity(),
-        )
-    };
+    let floor = || search::embed::provider().unrelated_similarity();
     terms_matched == 0 && similarity.is_none_or(|s| s < floor())
 }
 

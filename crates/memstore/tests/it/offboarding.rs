@@ -590,7 +590,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir) };
     // The local copies of index vectors a rerank reads (`search::rerank`), here for the server and the CLI alike.
     let vectors_dir = dir.path().join("vectors");
-    unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_RERANK_DIR", &vectors_dir) };
+    unsafe {
+        std::env::set_var(
+            "AMPUP_MEMORY_TEST",
+            format!("index_rerank_dir={}", vectors_dir.display()),
+        )
+    };
     // Every audit event is also appended to this file as it is flushed (the SIEM sink).
     let sink_file = dir.path().join("audit-sink.ndjson");
     unsafe {

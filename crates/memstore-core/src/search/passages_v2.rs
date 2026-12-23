@@ -23,10 +23,10 @@
 use super::*;
 
 const LAYOUT_V2: &str = "passages-v2";
-/// An update of this layout writes for at most this long (`AMPUP_MEMORY_INDEX_PASSAGE_DEDUPE_BUDGET_SECS`), then
+/// An update of this layout writes for at most this long, then
 /// leaves the rest to the next: the scope's index turn is held meanwhile, and the first layout's update waits for
 /// it, so a first build of a large scope goes a part at a time between them.
-const BUDGET_SECS: usize = 120;
+const BUDGET_SECS: u64 = 120;
 
 /// Whether this layout is built, and read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,14 +37,11 @@ pub enum Mode {
 }
 
 /// `AMPUP_MEMORY_PASSAGE_DEDUPE`: `build` (kept up to date beside the first layout, not read), `on` (read once
-/// built), anything else off.
+/// built), else off.
 pub fn mode() -> Mode {
-    match std::env::var("AMPUP_MEMORY_PASSAGE_DEDUPE")
-        .unwrap_or_default()
-        .trim()
-    {
+    match crate::settings::PASSAGE_DEDUPE.get() {
         "build" => Mode::Build,
-        "on" | "1" | "true" => Mode::On,
+        "on" => Mode::On,
         _ => Mode::Off,
     }
 }
@@ -130,20 +127,16 @@ pub(super) const OCC_COLUMNS: &[&str] = &[
     "key",
 ];
 
-/// Occurrences read from the index, by row id (`AMPUP_MEMORY_INDEX_PASSAGE_OCC_ROWS`, and its bytes
-/// `AMPUP_MEMORY_INDEX_PASSAGE_OCC_ROWS_BYTES`: by default those rows at 512 bytes, or 1% of the container's memory if
-/// that is less): a few hundred bytes each.
+/// Occurrences read from the index, by row id (200,000 at 512 bytes, or 1% of the container's memory if that is
+/// less): a few hundred bytes each.
 static OCC_ROWS: std::sync::LazyLock<search::rows::RowCache<Occ>> =
     std::sync::LazyLock::new(|| {
-        let (rows, bytes) = search::rows_cap("PASSAGE_OCC_ROWS", 200_000, 512, 0.01);
+        let (rows, bytes) = search::rows_cap(200_000, 512, 0.01);
         search::rows::RowCache::new(rows, bytes, |o| {
             o.file.len() + o.key.len() + passage_bytes(&o.passage)
         })
     });
 
-/// Texts read from the index, by row id, as (key, text): as many as the first layout's rows
-/// (`AMPUP_MEMORY_INDEX_PASSAGE_ROWS`, and its bytes `AMPUP_MEMORY_INDEX_PASSAGE_ROWS_BYTES`), which a server reading
-/// this layout no longer fills.
 /// Scopes whose last update of this layout stopped at its budget with chunks left (see [`unfinished`]).
 static UNFINISHED: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
@@ -154,9 +147,11 @@ pub fn unfinished(scope: &Scope) -> bool {
     UNFINISHED.lock().unwrap().contains(&scope.namespace())
 }
 
+/// Texts read from the index, by row id, as (key, text): as many as the first layout's rows ([`passage_rows_cap`]),
+/// which a server reading this layout no longer fills.
 static TEXT_ROWS: std::sync::LazyLock<search::rows::RowCache<(String, String)>> =
     std::sync::LazyLock::new(|| {
-        let (rows, bytes) = search::rows_cap("PASSAGE_ROWS", ROWS_MAX, 2 << 10, 0.03);
+        let (rows, bytes) = passage_rows_cap();
         search::rows::RowCache::new(rows, bytes, |(k, t)| k.len() + t.len() + 112)
     });
 
@@ -587,10 +582,10 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     let running = crate::running::running(format!("deduplicated passage index of {scope}: update"));
     UNFINISHED.lock().unwrap().remove(&scope.namespace());
     let started = std::time::Instant::now();
-    let budget = std::time::Duration::from_secs(search::index_knob(
-        "PASSAGE_DEDUPE_BUDGET_SECS",
+    let budget = std::time::Duration::from_secs(crate::settings::fixed(
+        "passage_dedupe_budget_secs",
         BUDGET_SECS,
-    ) as u64);
+    ));
     let heads = store.branch_heads(scope).await?;
     let (t_uri, o_uri, f_uri) = (
         uri(store, scope, "texts"),
