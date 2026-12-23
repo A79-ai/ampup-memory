@@ -1788,6 +1788,9 @@ fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
     if let Some(h) = buffer.get(&key(store, scope, &l.answer_id)) {
         // Read before some of its conversation was forgotten: the log would never read it.
         if from_before(&l, &h.l) {
+            let mut now = h.l.clone();
+            carry(&l, &mut now);
+            hold(&mut buffer, store, scope, actor, now);
             return;
         }
         // A routing job or idle sweep can finish after its snapshot's owner returned or ended the session.
@@ -2262,6 +2265,15 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     }
     let mut written = 0;
     for ((_, ns, actor), (store, scope, rows, keys)) in groups {
+        // Rows that can't be checked stay for the next flush, as those that fail do.
+        let rows = match carried(&store, &scope, rows).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                eprintln!("memstore: session rows in {ns} not written yet (kept): {e:#}");
+                failed = Some(e);
+                continue;
+            }
+        };
         // One org's commit failing, a panic included, leaves the others' to land.
         let write = store.write_qa_rows(&scope, &actor, &rows);
         match crate::rounds::tried("session_flush", &scope, write).await {
@@ -2293,6 +2305,35 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
         Some(e) if written == 0 && transcripts == 0 => Err(e),
         _ => Ok(written),
     }
+}
+
+/// `rows`, held for a flush, as it writes them: one read before some of its session was forgotten, by this server or
+/// another ([`from_before`]), is what it did, on the row that stands since ([`carry`]).
+async fn carried(store: &Store, scope: &Scope, mut rows: Vec<Logged>) -> Result<Vec<Logged>> {
+    let vis = store.lagging_visibility(scope, MAIN).await?;
+    let some = |l: &&mut Logged| {
+        l.kind.as_deref() == Some(KIND) && !forgotten(&vis, &l.answer_id, &l.asker).is_empty()
+    };
+    let mut rows_of: Vec<&mut Logged> = rows.iter_mut().filter(some).collect();
+    if rows_of.is_empty() {
+        return Ok(rows);
+    }
+    // As they are now: the row that stands may be another server's.
+    store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
+    store.invalidate(&scope.namespace(), crate::QA_LOG);
+    store.fresh_visibility(scope, MAIN).await?;
+    let ids: Vec<String> = rows_of.iter().map(|l| l.answer_id.clone()).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let log = crate::qa_log::list_ids(store, scope, &ids).await?;
+    for l in &mut rows_of {
+        let now = log.iter().find(|n| n.answer_id == l.answer_id);
+        if let Some(now) = now.filter(|n| n.asker == l.asker && from_before(l, n)) {
+            let mut now = Logged::clone(now);
+            carry(l, &mut now);
+            **l = now;
+        }
+    }
+    Ok(rows)
 }
 
 /// The catalogs a flush writes to, each with its directory as it is now (none: it can't be read).
@@ -3082,7 +3123,13 @@ async fn over(
         let Some(mut h) = at.get(&l.answer_id).and_then(|i| held[*i].take()) else {
             continue;
         };
-        if end_rank(l) > end_rank(&h) || from_before(&h, l) {
+        if from_before(&h, l) {
+            let mut now = Logged::clone(l);
+            carry(&h, &mut now);
+            *l = Arc::new(now);
+            continue;
+        }
+        if end_rank(l) > end_rank(&h) {
             continue;
         }
         // The PRs another pod's rows added since this one was read stay ([`crate::session_prs::merge`]).
@@ -4790,15 +4837,14 @@ fn conversation_in(doc: &str) -> Option<(&str, Option<Part>)> {
 /// When `person` forgets episode `id`, some of a session's conversation: their own records of that session
 /// ([`transcript_episode`]), each written as it ended (one that ended idle and went on has more than one). A record
 /// copies the conversation, for everyone the session is shared with, so it goes in the same commit as the part, and
-/// with it the facts that cite it, as when the record itself is forgotten. With them, where there are any, the
-/// session's rows as they stand, which [`keep_without`] keeps without what the records said.
+/// with it the facts that cite it, as when the record itself is forgotten. The session stays ([`keep_without`]).
 pub async fn records_of(
     store: &Store,
     scope: &Scope,
     vis: &crate::Vis,
     id: &str,
     person: &str,
-) -> Result<(Vec<String>, Vec<Arc<Logged>>)> {
+) -> Result<Vec<String>> {
     let Some((session, _)) = vis.document_of(id).and_then(conversation_in) else {
         return Ok(Default::default());
     };
@@ -4815,15 +4861,13 @@ pub async fn records_of(
     let found = store
         .current_episodes_seen_where(scope, vis, theirs)
         .await?;
-    let records: Vec<String> = found.into_keys().filter(|id| !vis.is_gone(id)).collect();
-    let rows = match records.is_empty() {
-        true => vec![],
-        false => {
-            let theirs = |l: &Logged| l.asker == person && l.kind.as_deref() == Some(KIND);
-            list_ids_where(store, scope, &[&ids[0], &ids[1]], theirs).await?
-        }
-    };
-    Ok((records, rows))
+    Ok(found.into_keys().filter(|id| !vis.is_gone(id)).collect())
+}
+
+/// The session of `person`'s whose conversation episode `id` holds some of, by the id it was opened under.
+pub fn session_of(vis: &crate::Vis, id: &str, person: &str) -> Option<String> {
+    let (session, _) = vis.document_of(id).and_then(conversation_in)?;
+    Some(base_of(session, person).to_string())
 }
 
 /// Whether `l` is a row of its session from before a forget that `now`, another row of it, comes after
@@ -4835,79 +4879,160 @@ fn from_before(l: &Logged, now: &Logged) -> bool {
     now.replaces.iter().any(|e| !s.replaces.contains(e))
 }
 
-/// Holds the rows that stand for sessions `rows` ([`records_of`]) of `person` once their records `gone` were forgotten
-/// with some of their conversation: each names them ([`SessionPart::replaces`]), so the log lists the session by this
-/// row and what is made from it, never by one from before. Written after the forget: a server that stops between the
-/// two leaves the session listed nowhere.
+/// Row `l` of a session as it stands once `replaces` of it was forgotten, opened with `question`: how it was opened,
+/// what it was served, when and how it ended and what it used. Each of these is an id, a time, a count, or a value its
+/// harness or the server set. Nothing else is kept: a name, outcome, reward, verdict, pull request or lookup is free
+/// text, written or read from the whole conversation, and nothing tells whether it says what was forgotten.
+fn without(l: &Logged, replaces: Vec<String>, question: String) -> Logged {
+    let s = l.session.clone().unwrap_or_default();
+    Logged {
+        answer_id: l.answer_id.clone(),
+        asker: l.asker.clone(),
+        question: question.into(),
+        asked_at: l.asked_at,
+        kind: l.kind.clone(),
+        session: Some(SessionPart {
+            harness: s.harness,
+            arm: s.arm,
+            served: s.served,
+            withheld: s.withheld,
+            served_versions: s.served_versions,
+            arm_version: s.arm_version,
+            acl: s.acl,
+            ended_at: s.ended_at,
+            ended_by: s.ended_by,
+            branch: s.branch,
+            thread: s.thread,
+            split: s.split,
+            repo: s.repo,
+            span: s.span,
+            usage: s.usage,
+            replaces: Arc::new(replaces),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// What row `l`, from before a forget ([`from_before`]), did that `now`, the session's row since, doesn't have, of what
+/// [`without`] keeps: what it was served, its place in its conversation, its branch, what it used, and an end that is
+/// final. An idle end isn't: the sweep makes it again where the session is still idle. Taken twice, it is taken once.
+pub(crate) fn carry(l: &Logged, now: &mut Logged) {
+    let ends = ended_final(l) && !ended_final(now);
+    let (Some(s), Some(n)) = (l.session.as_ref(), now.session.as_mut()) else {
+        return;
+    };
+    for (to, from) in [(&mut n.served, &s.served), (&mut n.withheld, &s.withheld)] {
+        for x in from.iter() {
+            if !to.contains(x) {
+                Arc::make_mut(to).push(x.clone());
+            }
+        }
+    }
+    for (k, v) in s.served_versions.iter() {
+        if !n.served_versions.contains_key(k) {
+            Arc::make_mut(&mut n.served_versions).insert(k.clone(), v.clone());
+        }
+    }
+    if n.branch.is_none() {
+        n.branch = s.branch.clone();
+    }
+    // Where the next task cut it off.
+    if n.span.as_ref().is_none_or(|p| p.to.is_none()) && s.span.is_some() {
+        n.span = s.span.clone();
+    }
+    if n.usage.is_none() || ends && s.usage.is_some() {
+        n.usage = s.usage.clone();
+    }
+    if ends {
+        (n.ended_at, n.ended_by) = (s.ended_at, s.ended_by.clone());
+    }
+}
+
+/// How often [`keep_without`] writes a session's row again where another server's landed beside it.
+const KEEP_TRIES: usize = 8;
+
+/// Keeps the rows of `person`'s session `session` ([`session_of`]) as they stand without what they forgot of it: all
+/// that is forgotten so far, and of what is about to be, `going` of its conversation and `records` of its own
+/// ([`records_of`]). Each row names every one ([`SessionPart::replaces`]), so the log lists the session by this row and
+/// what is made from it, never by one from before. Its opening ask stays where that isn't in any of the conversation
+/// that went or is about to ([`ask_unforgotten`]).
 ///
-/// Such a row has what the session was opened with, what it was served, when and how it ended and what it used, and
-/// nothing read from its conversation: not its name, outcome, reward, verdicts, pull requests or lookups, each a
-/// model's or its agent's words on all of it, or read from its text, so that nothing tells whether they say what was
-/// forgotten. Its opening ask stays where that isn't in what was forgotten ([`ask_unforgotten`]). One that has ended is
-/// judged again, on a record written from the parts that are left ([`judge`]).
+/// Written before the forget, and read back: when this returns, a row that names them all stands, and two servers
+/// forgetting at once each wait until one names both. So a server that stops between the row and the forget leaves the
+/// session listed without its ask and its record, and nothing forgotten: asked again, the forget is made. Called again
+/// after the forget with nothing more to go, for what landed meanwhile: a version forgotten that the row doesn't name,
+/// or a row another server wrote from the one before ([`carry`]).
+///
+/// A session that has ended is judged again, on a record written from the parts that are left ([`judge`]).
 pub async fn keep_without(
     store: &Store,
     scope: &Scope,
     person: &str,
-    rows: &[Arc<Logged>],
-    gone: &[String],
+    session: &str,
+    going: &[String],
+    records: &[String],
 ) -> Result<()> {
-    if gone.is_empty() || rows.is_empty() {
-        return Ok(());
-    }
-    let vis = store.fresh_visibility(scope, MAIN).await?;
-    for l in rows.iter().filter(|l| l.asker == person) {
-        let forgot = forgotten(&vis, &l.answer_id, person);
-        let asked = match forgot.is_empty() {
-            true => String::new(),
-            false => ask_unforgotten(store, scope, &forgot, &l.question).await,
-        };
-        let k = key(store, scope, &l.answer_id);
+    let ids = [session.to_string(), named_copy(session, person)];
+    let ids = [ids[0].as_str(), ids[1].as_str()];
+    let theirs = |l: &Logged| l.asker == person && l.kind.as_deref() == Some(KIND);
+    for _ in 0..KEEP_TRIES {
+        // The tables as they are now: another server may have written either.
+        store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
+        store.invalidate(&scope.namespace(), crate::QA_LOG);
+        let vis = store.fresh_visibility(scope, MAIN).await?;
+        let mut forgot = forgotten(&vis, session, person);
+        forgot.extend(going.iter().cloned());
+        if forgot.is_empty() {
+            return Ok(());
+        }
+        let rows = list_ids_where(store, scope, &ids, theirs).await?;
+        let log = crate::qa_log::list_ids(store, scope, &ids).await?;
+        let mut write = vec![];
+        for l in rows {
+            let stands = log.iter().find(|s| s.answer_id == l.answer_id && theirs(s));
+            let names =
+                |l: &Logged, e: &String| l.session.as_ref().is_some_and(|s| s.replaces.contains(e));
+            let all = || forgot.iter().chain(records);
+            let mut now = match stands {
+                Some(s) if all().all(|e| names(s, e)) => Logged::clone(s),
+                _ => {
+                    let was = l.session.as_ref().map(|s| s.replaces.to_vec());
+                    let mut replaces = was.unwrap_or_default();
+                    replaces.extend(all().filter(|e| !names(&l, e)).cloned());
+                    let asked = ask_unforgotten(store, scope, &forgot, &l.question).await;
+                    without(&l, replaces, asked)
+                }
+            };
+            let as_it_was = now.clone();
+            crate::qa_log::replaced_by(store, scope, &as_it_was, |l| carry(l, &mut now)).await?;
+            if stands.is_none_or(|s| **s != now) {
+                write.push(now);
+            }
+        }
+        if write.is_empty() {
+            return Ok(());
+        }
+        store.write_qa_rows(scope, person, &write).await?;
+        // Held rows are made from it from now on.
         {
             let mut buffer = BUFFER.lock();
-            // As it stands now: a step may have landed since it was read.
-            let held = buffer.get(&k).map(|h| &h.l);
-            let newer = |h: &&Logged| {
-                h.asker == person && !from_before(h, l) && !(ended_final(l) && !ended_final(h))
-            };
-            let l = held.filter(newer).unwrap_or(l);
-            let Some(s) = l.session.as_ref() else {
-                continue;
-            };
-            let mut replaces = s.replaces.to_vec();
-            replaces.extend(gone.iter().filter(|e| !s.replaces.contains(e)).cloned());
-            let kept = Logged {
-                answer_id: l.answer_id.clone(),
-                asker: l.asker.clone(),
-                question: asked.into(),
-                asked_at: l.asked_at,
-                kind: l.kind.clone(),
-                session: Some(SessionPart {
-                    harness: s.harness.clone(),
-                    arm: s.arm.clone(),
-                    served: s.served.clone(),
-                    withheld: s.withheld.clone(),
-                    served_versions: s.served_versions.clone(),
-                    arm_version: s.arm_version,
-                    acl: s.acl.clone(),
-                    ended_at: s.ended_at,
-                    ended_by: s.ended_by.clone(),
-                    branch: s.branch.clone(),
-                    thread: s.thread.clone(),
-                    split: s.split.clone(),
-                    repo: s.repo.clone(),
-                    span: s.span.clone(),
-                    usage: s.usage.clone(),
-                    replaces: Arc::new(replaces),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            hold(&mut buffer, store, scope, person, kept);
+            for now in &write {
+                let held = buffer.get(&key(store, scope, &now.answer_id));
+                let held = held.filter(|h| from_before(&h.l, now)).map(|h| h.l.clone());
+                if let Some(h) = held {
+                    let mut now = now.clone();
+                    carry(&h, &mut now);
+                    hold(&mut buffer, store, scope, person, now);
+                }
+            }
         }
-        commit_soon(k);
+        // As a flush's rows are: a forget of the person that ran meanwhile found none of them.
+        RECHECK
+            .lock()
+            .push((store.clone(), scope.clone(), Arc::new(write)));
     }
-    Ok(())
+    anyhow::bail!("session {session} in {scope} is being written by others: ask again")
 }
 
 /// Whether `source` is that of a record of `person`'s own session, written as it ended ([`records_of`]).
@@ -5078,7 +5203,8 @@ fn reader(asker: &str, acl: &[String]) -> Principal {
 /// Writes `kept` as session `id`'s conversation on its row as it stands now, as fire writes it: a step or an end
 /// that landed during the commit keeps its changes. `reopen` reopens a session the server ended idle
 /// ([`reopen_idle`]); any other ended session is refused, never brought back. A `name` its hook sent with it
-/// ([`name_arg`]) is the session's name from then on, and its `usage` so far the session's.
+/// ([`name_arg`]) is the session's name from then on, unless some of it was forgotten ([`without`]): its harness names
+/// it from the whole conversation. Its `usage` so far is the session's.
 #[allow(clippy::too_many_arguments)]
 async fn write_conversation(
     store: &Store,
@@ -5099,7 +5225,7 @@ async fn write_conversation(
         return Err(refuse(format!("session {id} has ended")));
     }
     fs.conversation = kept.map(crate::SharedStr::from);
-    if name.is_some() {
+    if name.is_some() && fs.replaces.is_empty() {
         fs.name = name.map(crate::SharedStr::from);
     }
     // What its model calls used so far: the latest replaces the last, and an end that brings none keeps it.
@@ -6819,7 +6945,10 @@ pub async fn end(
         Err(e) => eprintln!("sessions {scope}: session {id} ended with usage left out: {e}"),
     }
     // The name its harness gave the conversation, from its hook client: an end naming none keeps the one it had.
-    if let Some(n) = name_arg(args) {
+    // None once some of it was forgotten: a harness names a conversation from all of it, and sends the name again.
+    if let Some(n) = name_arg(args)
+        && s.replaces.is_empty()
+    {
         s.name = Some(n.into());
     }
     // What memory's reads stood in for in it: its person's reads this server served from its start to its end

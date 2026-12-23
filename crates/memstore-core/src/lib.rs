@@ -14002,6 +14002,30 @@ impl Store {
         also: &[(String, &IsAuthor<'_>)],
     ) -> Result<Option<Vec<bool>>> {
         let _losing = Losing::of(scope.namespace());
+        let Some(flags) = self.may_forget(scope, episode_id, is_author, also).await? else {
+            return Ok(None);
+        };
+        let mut targets = vec![AclTarget::Episode(episode_id.to_string())];
+        targets.extend(
+            also.iter()
+                .zip(&flags)
+                .filter(|(_, f)| **f)
+                .map(|((id, _), _)| AclTarget::Episode(id.clone())),
+        );
+        self.change_acl_all(scope, actor, &targets, &[FORGOTTEN.to_string()])
+            .await?;
+        Ok(Some(flags))
+    }
+
+    /// What [`Store::forget_with`] would answer, by the same check and forgetting nothing: `None` where `episode_id`
+    /// isn't its author's to forget, else which of `also` are.
+    pub async fn may_forget(
+        &self,
+        scope: &Scope,
+        episode_id: &str,
+        is_author: &IsAuthor<'_>,
+        also: &[(String, &IsAuthor<'_>)],
+    ) -> Result<Option<Vec<bool>>> {
         let ns = scope.namespace();
         self.invalidate(SYSTEM_NS, LEDGER);
         self.invalidate(&ns, EPISODES);
@@ -14039,15 +14063,6 @@ impl Store {
             .iter()
             .map(|(id, _)| id != episode_id && ok(id))
             .collect();
-        let mut targets = vec![AclTarget::Episode(episode_id.to_string())];
-        targets.extend(
-            also.iter()
-                .zip(&flags)
-                .filter(|(_, f)| **f)
-                .map(|((id, _), _)| AclTarget::Episode(id.clone())),
-        );
-        self.change_acl_all(scope, actor, &targets, &[FORGOTTEN.to_string()])
-            .await?;
         Ok(Some(flags))
     }
 
@@ -16462,8 +16477,8 @@ fn qa_log_schema() -> Result<Schema> {
         // is handed nothing memory holds (none: no holdout ran, or a row from before, whose holdout withheld the
         // team's notes alone).
         ("arm_version", false, PrimitiveType::String),
-        // The session's own records its person forgot with some of its conversation (comma-joined ids), on the row the
-        // server wrote then and every later row of the session: only such rows stand once a record is forgotten.
+        // What its person forgot of the session (comma-joined ids: its conversation's versions, its own records), on the
+        // row the server wrote then and every later row of the session: only such rows stand from then on.
         ("replaces", false, PrimitiveType::String),
     ])
 }

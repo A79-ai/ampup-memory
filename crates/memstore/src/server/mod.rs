@@ -25448,7 +25448,7 @@ async fn forget(
     let asked = episode_id;
     // Whether it is a note (not a record AmpUp Memory keeps of a session): records of their sessions may quote it.
     let note = std::sync::Mutex::new(false);
-    let (parts, records, (copies, mixed), overlapping, (ended, sessions), episode_id) = {
+    let (parts, records, (copies, mixed), overlapping, ended, of, episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
         let session = store.pin(scope, MAIN).await?;
@@ -25485,6 +25485,7 @@ async fn forget(
             crate::sessions::overlapping(session.vis(), &episode_id, me),
             // And copied into the session's record as it ended.
             crate::sessions::records_of(store, scope, session.vis(), &episode_id, me).await?,
+            crate::sessions::session_of(session.vis(), &episode_id, me),
             episode_id,
         )
     };
@@ -25522,19 +25523,32 @@ async fn forget(
         )
         .collect();
     let mine = |source: &str| remembered_by(source) == Some(me);
+    // Its session stays listed, by a row without what goes, written first and only where the forget will be made: where
+    // it can't be, nothing is forgotten.
+    if let Some(of) = &of
+        && let Some(will) = store.may_forget(scope, episode_id, &mine, &also).await?
+    {
+        let from = also.len() - ended.len() - overlapping.len();
+        let go = |n: usize, ids: &[String]| -> Vec<String> {
+            let will = ids.iter().zip(&will[n..]).filter(|(_, w)| **w);
+            will.map(|(id, _)| id.clone()).collect()
+        };
+        let mut going = go(from, &overlapping);
+        going.push(episode_id.to_string());
+        let records = go(from + overlapping.len(), &ended);
+        crate::sessions::keep_without(store, scope, me, of, &going, &records).await?;
+        crate::phases::mark("forget: session kept");
+    }
     if let Some(forgot) = store
         .forget_with(scope, me, episode_id, &mine, &also)
         .await?
     {
         crate::phases::mark("forget: committed");
-        // The session whose record went stays listed, without what the record said.
-        let gone: Vec<String> = (ended.iter())
-            .zip(&forgot[also.len() - ended.len()..])
-            .filter(|(_, f)| **f)
-            .map(|(id, _)| id.clone())
-            .collect();
-        if let Err(e) = crate::sessions::keep_without(store, scope, me, &sessions, &gone).await {
-            eprintln!("sessions {scope}: one whose record was forgotten is listed no more: {e:#}");
+        // What landed of the session meanwhile.
+        if let Some(of) = &of
+            && let Err(e) = crate::sessions::keep_without(store, scope, me, of, &[], &[]).await
+        {
+            eprintln!("sessions {scope}: a step of one may be lost, some of it forgotten: {e:#}");
         }
         let more = forgot[..parts.len()].iter().filter(|f| **f).count();
         // The calls the training log kept that read it go with it, not at the next sweep.
