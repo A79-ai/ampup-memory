@@ -250,7 +250,7 @@ pub fn metric_families(text: &str) -> BTreeMap<String, f64> {
 const SHOWN: [&str; 14] = [
     settings::PLATFORM.name,
     settings::GLUE_DATABASE_PREFIX.name,
-    "AMPUP_MEMORY_CALLER_IDENTITY",
+    settings::CALLER_IDENTITY.name,
     settings::EMBED.name,
     settings::EMBED_MODEL.name,
     settings::EMBED_DIMS.name,
@@ -267,13 +267,13 @@ const SHOWN: [&str; 14] = [
 /// Secrets: always listed, as `set` or `unset`, never their value.
 const SECRETS: [&str; 16] = [
     settings::ADMIN_KEY.name,
-    "AMPUP_MEMORY_API_KEYS",
+    settings::API_KEYS.name,
     settings::EMBED_KEY.name,
     settings::EMBED_KEY_FILE.name,
-    "AMPUP_MEMORY_JWT_SECRET",
-    "AMPUP_MEMORY_SECRET_KEY",
-    "AMPUP_MEMORY_FN_SECRET",
-    "AMPUP_MEMORY_OIDC_CLIENT_SECRET",
+    settings::JWT_SECRET.name,
+    settings::SECRET_KEY.name,
+    settings::FN_SECRET.name,
+    settings::OIDC_CLIENT_SECRET.name,
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
     "ANTHROPIC_API_KEY",

@@ -566,8 +566,7 @@ pub async fn serve_with(
     crate::absence::register();
     let role = role().map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
-        !(role == Role::Serve
-            && std::env::var("AMPUP_MEMORY_WRITER_LEASE").is_ok_and(|v| v == "off")),
+        !(role == Role::Serve && !crate::settings::WRITER_LEASE.get()),
         "AMPUP_MEMORY_ROLE=serve with AMPUP_MEMORY_WRITER_LEASE=off: a server that never writes in the background can't \
          be its catalog's only writer"
     );
@@ -612,15 +611,18 @@ pub async fn serve_with(
             }
         }
     }
-    let spec = options
-        .identity
-        .or_else(|| std::env::var("AMPUP_MEMORY_CALLER_IDENTITY").ok());
+    let spec = match options.identity {
+        Some(i) => Some(i),
+        None => named(&crate::settings::CALLER_IDENTITY)?,
+    };
     let sources = sources_from(spec.as_deref(), options.token_auth).await?;
     // Loopback unless told otherwise: the caller identity header is only trustworthy behind
     // Snowflake's service-function ingress (a non-public SPCS endpoint sets AMPUP_MEMORY_SERVE_BIND).
     let bind = match options.bind {
         Some(b) => b,
-        None => std::env::var("AMPUP_MEMORY_SERVE_BIND").unwrap_or_else(|_| "127.0.0.1".into()),
+        None => crate::settings::SERVE_BIND
+            .given()
+            .unwrap_or_else(|| "127.0.0.1".into()),
     };
     let shown_port = public
         .as_ref()
@@ -628,11 +630,9 @@ pub async fn serve_with(
         .map_or(port, |a| a.port());
     let token_on = sources.iter().any(|i| matches!(i, Identity::Token(_)));
     let public_url = public_url(&bind, shown_port, token_on)?;
-    let disabled_file = options.disabled_file.or_else(|| {
-        std::env::var("AMPUP_MEMORY_DISABLED_FILE")
-            .ok()
-            .map(Into::into)
-    });
+    let disabled_file = options
+        .disabled_file
+        .or_else(|| crate::settings::DISABLED_FILE.given().map(Into::into));
     let closures = match disabled_file {
         Some(path) => auth::ClosureStore::with_disabled_file(path)?,
         None => {
@@ -644,9 +644,10 @@ pub async fn serve_with(
             Default::default()
         }
     };
-    let team_path = options
-        .team_csv
-        .or_else(|| std::env::var("AMPUP_MEMORY_TEAM_CSV").ok().map(Into::into));
+    let team_path = match options.team_csv {
+        Some(p) => Some(p),
+        None => named(&crate::settings::TEAM_CSV)?.map(Into::into),
+    };
     let team_file = team_path.is_some();
     if let Some(path) = team_path {
         let text = std::fs::read_to_string(&path)
@@ -661,11 +662,9 @@ pub async fn serve_with(
         closures.set_team(team.closures().into_iter().collect());
     }
     let snowflake_callers = sources.iter().any(|i| matches!(i, Identity::Snowflake));
-    let fn_secret = std::env::var("AMPUP_MEMORY_FN_SECRET")
-        .ok()
-        .filter(|s| s.len() >= 16);
+    let fn_secret = crate::settings::FN_SECRET.given().filter(|s| s.len() >= 16);
     anyhow::ensure!(
-        !snowflake_callers || std::env::var("AMPUP_MEMORY_FN_PORT").is_err() || fn_secret.is_some(),
+        !snowflake_callers || crate::settings::FN_PORT.given().is_none() || fn_secret.is_some(),
         "AMPUP_MEMORY_FN_PORT needs AMPUP_MEMORY_FN_SECRET (16+ chars)"
     );
     let limiter = ratelimit::Limiter::configured(options.rate_limit)?;
@@ -754,8 +753,7 @@ pub async fn serve_with(
             .sources_dir
             .as_ref()
             .map(|d| held::Queue::new(d.join("held"))),
-        any_scope: options.any_scope
-            || std::env::var("AMPUP_MEMORY_SERVE_ANY_SCOPE").is_ok_and(|v| v == "1"),
+        any_scope: options.any_scope || crate::settings::SERVE_ANY_SCOPE.get(),
         workspaces: options.workspaces,
         store: RwLock::new(store),
         scope,
@@ -770,8 +768,7 @@ pub async fn serve_with(
         callers: Default::default(),
         closures,
         catalog,
-        directory_only: options.directory_only
-            || std::env::var("AMPUP_MEMORY_DIRECTORY").is_ok_and(|v| v == "required"),
+        directory_only: options.directory_only || crate::settings::DIRECTORY.get(),
         served: Default::default(),
         serving: Default::default(),
         read_at: Default::default(),
@@ -900,7 +897,7 @@ pub async fn serve_with(
         );
         // Where this engine is reached, for the console's sign-in command (not telemetry: that contract carries no
         // addresses).
-        if let Ok(url) = std::env::var("AMPUP_MEMORY_PUBLIC_URL")
+        if let Some(url) = crate::settings::PUBLIC_URL.given()
             && url.starts_with("https://")
             && let Some(credential) = crate::settings::DEPLOYMENT_CREDENTIAL.given()
         {
@@ -2575,10 +2572,7 @@ pub async fn serve_with(
             }
         });
     }
-    if let Some(fn_port) = std::env::var("AMPUP_MEMORY_FN_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-    {
+    if let Some(fn_port) = crate::settings::FN_PORT.given() {
         let (state, bind) = (state.clone(), bind.clone());
         tokio::spawn(async move {
             if let Err(e) = listen(state, &bind, fn_port, Port::Internal, None).await {
@@ -3860,14 +3854,21 @@ fn token_principal(state: &State, user: String, token_groups: Vec<String>) -> Pr
     Principal::from_parts(user, groups)
 }
 
+/// What `s` is set to. Set but blank is refused, not taken as unset: it says who is let in, and unset lets in more.
+fn named(s: &crate::settings::Setting<String>) -> Result<Option<String>> {
+    anyhow::ensure!(!s.blank(), "{} is set but empty", s.name);
+    Ok(s.given())
+}
+
 /// `AMPUP_MEMORY_CALLER_IDENTITY=token`'s configuration, from the environment.
 async fn token_auth_from_env() -> Result<auth::TokenAuth> {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let need = |k: &str| var(k).ok_or_else(|| anyhow::anyhow!("{k} is not set"));
+    use crate::settings;
+    let need =
+        |name: &str, v: Option<String>| v.ok_or_else(|| anyhow::anyhow!("{name} is not set"));
     let keys = match (
-        var("AMPUP_MEMORY_JWT_SECRET"),
-        var("AMPUP_MEMORY_JWT_PUBLIC_KEY"),
-        var("AMPUP_MEMORY_JWT_JWKS_URL"),
+        settings::JWT_SECRET.given(),
+        settings::JWT_PUBLIC_KEY.given(),
+        settings::JWT_JWKS_URL.given(),
     ) {
         (None, None, None) => None,
         (Some(s), None, None) => Some(auth::KeySource::Secret(s)),
@@ -3881,34 +3882,34 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
         None => None,
         Some(keys) => {
             let mut opts = auth::JwtOptions::new(
-                &need("AMPUP_MEMORY_JWT_ISSUER")?,
-                &need("AMPUP_MEMORY_JWT_AUDIENCE")?,
+                &need(settings::JWT_ISSUER.name, settings::JWT_ISSUER.given())?,
+                &need(settings::JWT_AUDIENCE.name, settings::JWT_AUDIENCE.given())?,
             );
             // Bound to one org by a claim, unless the issuer has none (`AMPUP_MEMORY_JWT_ORG_CLAIM=none`).
-            let claim = var("AMPUP_MEMORY_JWT_ORG_CLAIM").unwrap_or_else(|| "org".into());
+            let claim = settings::JWT_ORG_CLAIM
+                .given()
+                .unwrap_or_else(|| "org".into());
             if claim != "none" {
-                opts = opts.with_org(&claim, &need("AMPUP_MEMORY_ORG")?);
+                opts = opts.with_org(&claim, &need(settings::ORG.name(), settings::ORG.given())?);
             }
-            if let Some(c) = var("AMPUP_MEMORY_JWT_GROUPS_CLAIM") {
+            if let Some(c) = settings::JWT_GROUPS_CLAIM.given() {
                 opts.groups_claim = c;
             }
-            if let Some(c) = var("AMPUP_MEMORY_JWT_USER_CLAIMS") {
+            if let Some(c) = settings::JWT_USER_CLAIMS.given() {
                 opts.user_claims = c.split(',').map(|c| c.trim().to_string()).collect();
             }
-            opts.require_verified_email =
-                var("AMPUP_MEMORY_JWT_REQUIRE_VERIFIED_EMAIL").as_deref() != Some("false");
             Some(auth::JwtConfig::new(keys, opts)?)
         }
     };
     // Read again whenever it changes (`keys_file_watch`): a key taken out of it stops working with no restart.
-    let mut auth = match var("AMPUP_MEMORY_API_KEYS") {
+    let mut auth = match settings::API_KEYS.given() {
         Some(path) => auth::TokenAuth::from_keys_file(std::path::Path::new(&path), jwt)?,
         None => auth::TokenAuth::new(None, jwt)?,
     };
-    if var("AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS").is_some_and(|v| v == "1") {
+    if settings::ALLOW_LOCAL_ISSUERS.get() {
         auth = auth.allow_local_issuers();
     }
-    let ca = match var("AMPUP_MEMORY_PRIVATE_ISSUER_CA") {
+    let ca = match settings::PRIVATE_ISSUER_CA.given() {
         Some(path) => Some(
             std::fs::read(&path)
                 .with_context(|| format!("AMPUP_MEMORY_PRIVATE_ISSUER_CA {path}"))?,
@@ -3916,7 +3917,7 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
         None => None,
     };
     let private = auth::fetch::PrivateIssuers::new(
-        &var("AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS").unwrap_or_default(),
+        &settings::PRIVATE_ISSUER_HOSTS.given().unwrap_or_default(),
         ca.as_deref(),
     )?;
     if !private.is_empty() {
@@ -3926,22 +3927,23 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
         );
         auth = auth.allow_private_issuers(private);
     }
-    if let Some(issuer) = var("AMPUP_MEMORY_OIDC_ISSUER") {
-        let audiences = crate::split_list(&var("AMPUP_MEMORY_OIDC_AUDIENCE").unwrap_or_default());
+    if let Some(issuer) = settings::OIDC_ISSUER.given() {
+        let audiences = crate::split_list(&settings::OIDC_AUDIENCE.given().unwrap_or_default());
         auth = auth.with_oidc(auth::OidcConfig::discover(&issuer, audiences).await?);
     }
     // The platform's Auth0 tenant: unset, its tokens are nobody's. Its other settings without it are a
     // mistake, not a no-op.
-    let client_ids = crate::split_list(&var("AMPUP_MEMORY_AUTH0_CLIENT_IDS").unwrap_or_default());
-    let operators = var("AMPUP_MEMORY_AUTH0_OPERATORS_ORG");
-    match var("AMPUP_MEMORY_AUTH0_ISSUER") {
+    let client_ids = crate::split_list(&settings::AUTH0_CLIENT_IDS.given().unwrap_or_default());
+    let operators = settings::AUTH0_OPERATORS_ORG.given();
+    match settings::AUTH0_ISSUER.given() {
         Some(issuer) => {
-            let local = var("AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS").is_some_and(|v| v == "1");
+            let local = settings::ALLOW_LOCAL_ISSUERS.get();
             // This deployment as the resource MCP clients ask the tenant for (what the protected-resource
             // metadata names): an access token for it signs in like an ID token for the CLI's client.
             // TODO: confirm with the tenant's owner that resource-audience tokens from dynamically
             // registered clients are wanted on every deployment, not just a staging one.
-            let resources = var("AMPUP_MEMORY_PUBLIC_URL")
+            let resources = settings::PUBLIC_URL
+                .given()
                 .map(|u| vec![format!("{}/mcp", u.trim_end_matches('/'))])
                 .unwrap_or_default();
             let auth0 =
@@ -3975,7 +3977,7 @@ pub struct Check {
 const IAP_WITHOUT_GOOGLE: &str = "AMPUP_MEMORY_IAP_AUDIENCE is set but AMPUP_MEMORY_CALLER_IDENTITY has no `google`: the proxy's header would be ignored";
 
 fn iap_set() -> bool {
-    std::env::var("AMPUP_MEMORY_IAP_AUDIENCE").is_ok_and(|a| !a.is_empty())
+    crate::settings::IAP_AUDIENCE.given().is_some()
 }
 
 pub async fn identity_check() -> Vec<Check> {
@@ -3991,8 +3993,11 @@ pub async fn identity_check() -> Vec<Check> {
             detail: r.unwrap_or_else(|e| format!("{e:#}")),
         });
     };
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let spec = std::env::var("AMPUP_MEMORY_CALLER_IDENTITY").ok();
+    use crate::settings;
+    let spec = match settings::CALLER_IDENTITY.blank() {
+        true => Some(String::new()),
+        false => settings::CALLER_IDENTITY.given(),
+    };
     let names: Vec<Option<&str>> = match spec.as_deref() {
         None => vec![None],
         Some(s) => s.split(',').map(str::trim).map(Some).collect(),
@@ -4013,7 +4018,7 @@ pub async fn identity_check() -> Vec<Check> {
     }
     if iap_set() && !names.contains(&Some("google")) {
         check(
-            "AMPUP_MEMORY_IAP_AUDIENCE",
+            settings::IAP_AUDIENCE.name,
             Err(anyhow::anyhow!(IAP_WITHOUT_GOOGLE)),
         );
     }
@@ -4031,8 +4036,8 @@ pub async fn identity_check() -> Vec<Check> {
                 Ok("snowflake: the caller is the Snowflake user SPCS proves".into()),
             );
             check(
-                "AMPUP_MEMORY_FN_SECRET",
-                match var("AMPUP_MEMORY_FN_SECRET") {
+                settings::FN_SECRET.name,
+                match settings::FN_SECRET.given() {
                     Some(s) if s.len() >= 16 => {
                         Ok("set: the app's wrappers may name callers on the internal port".into())
                     }
@@ -4049,16 +4054,16 @@ pub async fn identity_check() -> Vec<Check> {
                 Ok("google: the caller is the Google identity in the ID token".into()),
             );
             check(
-                "AMPUP_MEMORY_ID_AUDIENCE",
-                match var("AMPUP_MEMORY_ID_AUDIENCE") {
+                settings::ID_AUDIENCE.name,
+                match settings::ID_AUDIENCE.given() {
                     None => Ok("unset: only tokens minted for this service's own URL".into()),
                     Some(a) => Ok(a),
                 },
             );
             match auth::Iap::from_env() {
                 Ok(None) => {}
-                Ok(Some(iap)) => check("AMPUP_MEMORY_IAP_AUDIENCE", iap.probe().await),
-                Err(e) => check("AMPUP_MEMORY_IAP_AUDIENCE", Err(e)),
+                Ok(Some(iap)) => check(settings::IAP_AUDIENCE.name, iap.probe().await),
+                Err(e) => check(settings::IAP_AUDIENCE.name, Err(e)),
             }
             check(
                 "Cloud Run IAM",
@@ -4082,7 +4087,7 @@ pub async fn identity_check() -> Vec<Check> {
                 Err(e) => check("token auth", Err(e)),
                 Ok(auth) => {
                     let (keys, admins) = auth.key_counts();
-                    if let Some(p) = var("AMPUP_MEMORY_API_KEYS").filter(|_| keys > admins) {
+                    if let Some(p) = settings::API_KEYS.given().filter(|_| keys > admins) {
                         file_keys = Some(format!(
                             "{p} holds {} non-admin keys: they read this server's own scope only, and a server reading every request through the directory (AMPUP_MEMORY_DIRECTORY=required) takes none; an org's keys are directory keys (`ampup-memory apikey import --org <org> --from {p}` moves them)",
                             keys - admins
@@ -4090,8 +4095,8 @@ pub async fn identity_check() -> Vec<Check> {
                         file_rows = auth.file_key_callers();
                     }
                     check(
-                        "AMPUP_MEMORY_API_KEYS",
-                        match var("AMPUP_MEMORY_API_KEYS") {
+                        settings::API_KEYS.name,
+                        match settings::API_KEYS.given() {
                             None => Ok("unset: no API keys".into()),
                             Some(p) if admins == 0 => Err(anyhow::anyhow!(
                                 "{p}: {keys} keys, none admin: /closure, /acl, /team and creating orgs have no caller"
@@ -4107,7 +4112,7 @@ pub async fn identity_check() -> Vec<Check> {
                         },
                     );
                     check(
-                        "AMPUP_MEMORY_OIDC_ISSUER",
+                        settings::OIDC_ISSUER.name,
                         match auth.oidc() {
                             None => Ok("unset: no server-wide identity provider (orgs may still connect their own)".into()),
                             Some(o) => Ok(format!(
@@ -4124,7 +4129,7 @@ pub async fn identity_check() -> Vec<Check> {
                         None => None,
                     };
                     check(
-                        "AMPUP_MEMORY_AUTH0_ISSUER",
+                        settings::AUTH0_ISSUER.name,
                         match (auth.auth0(), auth0_keys) {
                             (Some(a), Some(Err(e))) => Err(anyhow::anyhow!(
                                 "{} discovered, but its signing keys couldn't be read: {e:#}",
@@ -4142,17 +4147,17 @@ pub async fn identity_check() -> Vec<Check> {
                 }
             }
             check(
-                "AMPUP_MEMORY_DISABLED_FILE",
-                match var("AMPUP_MEMORY_DISABLED_FILE") {
+                settings::DISABLED_FILE.name,
+                match settings::DISABLED_FILE.given() {
                     None => Err(anyhow::anyhow!(
                         "unset: disabled users are forgotten on restart"
                     )),
                     Some(p) => auth::ClosureStore::with_disabled_file(p.clone().into()).map(|_| p),
                 },
             );
-            if let Some(p) = var("AMPUP_MEMORY_TEAM_CSV") {
+            if let Some(p) = settings::TEAM_CSV.given() {
                 check(
-                    "AMPUP_MEMORY_TEAM_CSV",
+                    settings::TEAM_CSV.name,
                     std::fs::read_to_string(&p)
                         .map_err(|e| anyhow::anyhow!("{p}: {e}"))
                         .and_then(|t| crate::people::team::Team::parse(&t))
@@ -4182,8 +4187,7 @@ pub async fn identity_check() -> Vec<Check> {
         };
         match dir {
             Some((store, dir)) => {
-                let through =
-                    std::env::var("AMPUP_MEMORY_DIRECTORY").is_ok_and(|v| v == "required");
+                let through = crate::settings::DIRECTORY.get();
                 let ever = file_keys::ever_directory_keys(store)
                     .await
                     .unwrap_or_default();
@@ -4220,7 +4224,7 @@ async fn secrets_check() -> Vec<Check> {
     use auth::secret::{KEY_ENV, SecretKey};
     let mut out = Vec::new();
     let key = SecretKey::from_env();
-    if std::env::var(KEY_ENV).is_ok_and(|v| !v.is_empty()) || key.is_err() {
+    if !matches!(key, Ok(None)) {
         out.push(Check {
             what: KEY_ENV.into(),
             ok: key.is_ok(),
@@ -4396,9 +4400,10 @@ async fn sources_from(
             "snowflake" => Identity::Snowflake,
             "google" => Identity::Google {
                 iap: auth::Iap::from_env()?,
-                bigquery: std::env::var("AMPUP_MEMORY_BIGQUERY_CALLER").ok(),
+                bigquery: crate::settings::BIGQUERY_CALLER.given(),
                 // This service's URLs, comma-separated: intact tokens must be minted for one of them.
-                audiences: std::env::var("AMPUP_MEMORY_ID_AUDIENCE")
+                audiences: crate::settings::ID_AUDIENCE
+                    .given()
                     .unwrap_or_default()
                     .split(',')
                     .map(|a| a.trim().trim_end_matches('/').to_string())
@@ -5610,7 +5615,7 @@ fn writer_lease(role: Role) -> Arc<writer::Lease> {
         );
         return writer::Lease::reader();
     }
-    if std::env::var("AMPUP_MEMORY_WRITER_LEASE").is_ok_and(|v| v == "off") {
+    if !crate::settings::WRITER_LEASE.get() {
         eprintln!(
             "AMPUP_MEMORY_WRITER_LEASE=off: this server does the background writing as the only server on its catalog"
         );
@@ -6749,11 +6754,9 @@ async fn digest_preview(
     };
     let unsubscribe = match (
         state.secret_key.as_ref(),
-        std::env::var("AMPUP_MEMORY_PUBLIC_URL"),
+        crate::settings::PUBLIC_URL.given(),
     ) {
-        (Some(k), Ok(base)) if !base.trim().is_empty() => {
-            Some(digest::unsubscribe_link(k, &base, org.as_deref(), &person))
-        }
+        (Some(k), Some(base)) => Some(digest::unsubscribe_link(k, &base, org.as_deref(), &person)),
         _ => None,
     };
     let p = digest::preview_in(
@@ -7923,7 +7926,7 @@ async fn handle(
         let own_port = state.loopback_only && keyed.is_none();
         let allowed = match own_port {
             true => String::new(),
-            false => std::env::var("AMPUP_MEMORY_ALLOWED_ORIGINS").unwrap_or_default(),
+            false => crate::settings::ALLOWED_ORIGINS.given().unwrap_or_default(),
         };
         // A page this local server served itself (Studio): its origin is exactly the address the request was sent
         // to, a loopback one (`addressed_to_this_machine` above). A page of any other origin, another port on
@@ -12105,9 +12108,9 @@ fn addressed_to_this_machine(headers: &hyper::HeaderMap) -> bool {
 /// `Host`, which whoever sends it sets. Required with token auth, but on a loopback address (`serve --local`),
 /// where only this machine reaches the server: there it is `http://127.0.0.1:<port>`.
 fn public_url(bind: &str, port: u16, token_auth: bool) -> Result<String> {
-    if let Some(u) = std::env::var("AMPUP_MEMORY_PUBLIC_URL")
-        .ok()
-        .map(|u| u.trim().trim_end_matches('/').to_string())
+    if let Some(u) = crate::settings::PUBLIC_URL
+        .given()
+        .map(|u| u.trim_end_matches('/').to_string())
         .filter(|u| !u.is_empty())
     {
         anyhow::ensure!(
@@ -12333,12 +12336,13 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
                 "memstore_org": org,
             })
         };
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    use crate::settings;
     // The platform's Auth0 tenant, through the CLI's own Auth0 application: for an org bound to an Auth0
     // Organization, a sign-in into that Organization (the only kind that counts there).
     let auth0_meta = |a: &auth::tokens::Auth0, org: Option<(&str, &str)>| {
-        let client_id =
-            var("AMPUP_MEMORY_AUTH0_CLI_CLIENT_ID").or_else(|| a.client_ids().first().cloned());
+        let client_id = settings::AUTH0_CLI_CLIENT_ID
+            .given()
+            .or_else(|| a.client_ids().first().cloned());
         let mut m = meta(a.issuer(), client_id, None, org.map(|(o, _)| o));
         m["memstore_auth0_organization"] = json!(org.map(|(_, id)| id));
         // Where a person this tenant signed in, in no org yet, makes their own (`POST` with the sign-in's ID
@@ -12346,9 +12350,7 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
         if let Some(url) = signup_url() {
             m["memstore_signup_url"] = json!(url);
         }
-        if let Some(port) =
-            var("AMPUP_MEMORY_AUTH0_CLI_CALLBACK_PORT").and_then(|p| p.parse::<u16>().ok())
-        {
+        if let Some(port) = settings::AUTH0_CLI_CALLBACK_PORT.given() {
             m["memstore_cli_callback_port"] = json!(port);
         }
         m
@@ -12411,19 +12413,18 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
         // No sign-in of the server's own: the tenant's, where Auth0 asks which Organization.
         return auth.auth0().map(|a| auth0_meta(a, None));
     };
-    let client_id =
-        var("AMPUP_MEMORY_OIDC_CLI_CLIENT_ID").or_else(|| oidc.audiences.first().cloned());
+    let client_id = settings::OIDC_CLI_CLIENT_ID
+        .given()
+        .or_else(|| oidc.audiences.first().cloned());
     let mut m = meta(
         &oidc.issuer,
         client_id,
-        var("AMPUP_MEMORY_OIDC_CLI_CLIENT_SECRET"),
+        settings::OIDC_CLI_CLIENT_SECRET.given(),
         None,
     );
     // For providers that only take registered redirect URIs (Auth0, Okta): the loopback port the CLI's
     // client has registered, `http://127.0.0.1:<port>/callback`. Unset, the CLI takes any free port (RFC 8252).
-    if let Some(port) =
-        var("AMPUP_MEMORY_OIDC_CLI_CALLBACK_PORT").and_then(|p| p.parse::<u16>().ok())
-    {
+    if let Some(port) = settings::OIDC_CLI_CALLBACK_PORT.given() {
         m["memstore_cli_callback_port"] = json!(port);
     }
     Some(m)
@@ -12432,8 +12433,8 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
 /// Where a person signed in through the platform's Auth0 tenant, in no org yet, makes their own org
 /// (`AMPUP_MEMORY_SIGNUP_URL`): an https URL, or http on this machine. Anything else is left out.
 fn signup_url() -> Option<String> {
-    let v = std::env::var("AMPUP_MEMORY_SIGNUP_URL").ok()?;
-    let u = reqwest::Url::parse(v.trim()).ok()?;
+    let v = crate::settings::SIGNUP_URL.given()?;
+    let u = reqwest::Url::parse(&v).ok()?;
     let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     (u.scheme() == "https" || (u.scheme() == "http" && local)).then(|| u.to_string())
 }
@@ -20339,21 +20340,17 @@ impl std::error::Error for ToolError {}
 /// `AMPUP_MEMORY_WHOAMI_FUNCTION`: `project.dataset.function`, a BigQuery remote function (one STRING argument) on
 /// this service's `/whoami`.
 fn whoami_function() -> Option<String> {
-    std::env::var("AMPUP_MEMORY_WHOAMI_FUNCTION")
-        .ok()
-        .filter(|t| {
-            !t.is_empty()
-                && t.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-        })
+    crate::settings::WHOAMI_FUNCTION.given().filter(|t| {
+        t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    })
 }
 
 /// `AMPUP_MEMORY_INBOX_TABLE` (GCP: `project.dataset.table` of the BigQuery inbox) turns on `remember_memory`.
 fn inbox_table() -> Option<String> {
-    std::env::var("AMPUP_MEMORY_INBOX_TABLE").ok().filter(|t| {
-        !t.is_empty()
-            && t.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    crate::settings::INBOX_TABLE.given().filter(|t| {
+        t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
     })
 }
 

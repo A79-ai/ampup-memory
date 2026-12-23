@@ -19,7 +19,7 @@ use crate::engine::{self, State};
 use crate::{files, front};
 
 /// The engine's variable.
-pub const ENV: &str = "AMPUP_MEMORY_ALLOWED_ORIGINS";
+pub const ENV: &str = memstore_client::settings::ALLOWED_ORIGINS.name;
 
 const SHAPES: &str = "chrome-extension://<the extension's id: 32 letters a to p>, moz-extension://<its UUID>, or \
                       https://<host>[:port]";

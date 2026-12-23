@@ -49,43 +49,23 @@ UNIT_TESTS = {
     "crates/memstore/src/sessions.rs": 7,
 }
 
-# The settings read outside the one reader (crates/memstore-client/src/settings.rs), by file: what the tree has today.
-# This list only shrinks: a new setting goes in the reader's table, and one moved there or removed leaves this list
-# (a name left here after its read is gone is no error, so that two changes at once don't fail each other). Each name
-# is without its AMPUP_MEMORY_; one in {braces} is built where it is read.
+# The names outside the one reader (crates/memstore-client/src/settings.rs), by file, each without its AMPUP_MEMORY_; one
+# in {braces} is built where it is read. None is a setting a person makes there: they are what a build fixes, what one of
+# our programs tells another it starts (the installer, a hook run apart, the engine the deployment agent or `provision`
+# sets up), and IDP_SECRET_, the start of the names an org's directory entry gives its provider's secret. A setting goes
+# in the reader's table.
 SETTINGS = "crates/memstore-client/src/settings.rs"
 SETTINGS_LEFT = {
-    "crates/memstore-client/src/client.rs": "LAUNCHER LOGIN_PORT",
+    "crates/memstore-client/src/client.rs": "LAUNCHER",
     "crates/memstore-client/src/hook.rs": "HOOK_DETACHED",
     "crates/memstore-client/src/init.rs": "OTEL_INIT",
     "crates/memstore-client/src/local.rs": "DEFAULT_SERVER INSTALL REPO",
-    "crates/memstore-client/src/main.rs": "API_KEY HOOK_DETACHED",
+    "crates/memstore-client/src/main.rs": "HOOK_DETACHED",
     "crates/memstore-client/src/update.rs": "CLIENT_UPDATED INSTALL REPO",
-    "crates/memstore-core/src/auth/fetch.rs": "PRIVATE_ISSUER_CA",
-    "crates/memstore-core/src/auth/iap.rs": "IAP_AUDIENCE IAP_JWKS_URL IAP_KEYS_TTL_SECS",
-    "crates/memstore-core/src/auth/oidc.rs": "OIDC_ISSUER",
-    "crates/memstore-core/src/auth/secret.rs": "IDP_SECRET_ SECRET_KEY",
-    "crates/memstore-core/src/auth/tokens.rs": "API_KEYS AUTH0_ISSUER JWT_PUBLIC_KEY SUPER_ADMINS",
-    "crates/memstore-core/src/writer.rs": "WRITER_LEASE_IDENTITY_BUCKET",
-    "crates/memstore-front/src/origins.rs": "ALLOWED_ORIGINS",
+    "crates/memstore-core/src/auth/secret.rs": "IDP_SECRET_",
     "crates/memstore/src/agent.rs": "EMBED EMBED_DIMS EMBED_MODEL FLAG_ FLAG_{}",
-    "crates/memstore/src/agent/support.rs":
-        "API_KEYS CALLER_IDENTITY FN_SECRET JWT_SECRET OIDC_CLIENT_SECRET SECRET_KEY",
     "crates/memstore/src/cloud_build.rs": "TARGET",
-    "crates/memstore/src/digest.rs": "PUBLIC_URL",
-    "crates/memstore/src/extract/mod.rs": "DIRECTORY",
-    "crates/memstore/src/main.rs": "SERVE_BIND",
-    "crates/memstore/src/people/cli.rs": "API_KEY API_KEYS OIDC_CLIENT_SECRET",
     "crates/memstore/src/provision.rs": "CALLER_IDENTITY INDEX_URI PLATFORM SERVE_BIND WHOAMI_FUNCTION",
-    "crates/memstore/src/server/join.rs": "PUBLIC_URL",
-    "crates/memstore/src/server/lobby.rs": "PUBLIC_URL",
-    "crates/memstore/src/server/mod.rs":
-        "ALLOWED_ORIGINS ALLOW_LOCAL_ISSUERS API_KEYS AUTH0_CLIENT_IDS AUTH0_CLI_CALLBACK_PORT AUTH0_CLI_CLIENT_ID "
-        "AUTH0_ISSUER AUTH0_OPERATORS_ORG BIGQUERY_CALLER CALLER_IDENTITY DIRECTORY DISABLED_FILE FN_PORT FN_SECRET "
-        "IAP_AUDIENCE ID_AUDIENCE INBOX_TABLE JWT_AUDIENCE JWT_GROUPS_CLAIM JWT_ISSUER JWT_JWKS_URL JWT_ORG_CLAIM "
-        "JWT_PUBLIC_KEY JWT_REQUIRE_VERIFIED_EMAIL JWT_SECRET JWT_USER_CLAIMS OIDC_AUDIENCE OIDC_CLI_CALLBACK_PORT "
-        "OIDC_CLI_CLIENT_ID OIDC_CLI_CLIENT_SECRET OIDC_ISSUER ORG PRIVATE_ISSUER_CA PRIVATE_ISSUER_HOSTS PUBLIC_URL "
-        "SERVE_ANY_SCOPE SERVE_BIND SIGNUP_URL TEAM_CSV WHOAMI_FUNCTION WRITER_LEASE",
 }
 SETTINGS_GUIDE = "docs/guide/configuration.md"
 
@@ -256,7 +236,7 @@ def settings_reader():
             for n in sorted(settings_in(f.read_text()) - set(SETTINGS_LEFT.get(rel(f), "").split())):
                 error(rel(f), f"AMPUP_MEMORY_{n} is read here: give it a row in {SETTINGS} (its type, default and what "
                       f"it does) and read it with `settings::{n}.get()`, or leave it a constant. SETTINGS_LEFT in "
-                      ".github/scripts/repo-rules.py only shrinks")
+                      ".github/scripts/repo-rules.py is for names that are no setting")
     guide = (ROOT / SETTINGS_GUIDE).read_text()
     rows = re.findall(r'^\s+([A-Z0-9_]+) = "AMPUP_MEMORY_([A-Z0-9_]+)": ', (ROOT / SETTINGS).read_text(), re.M)
     if not rows:

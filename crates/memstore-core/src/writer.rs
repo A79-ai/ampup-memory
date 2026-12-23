@@ -841,10 +841,9 @@ async fn locate(store: &Store, leaf: &str) -> Result<Located> {
 /// endpoint, region or identity-provider setting, so the server's own tokens go only to the store's own
 /// endpoint for that bucket.
 fn identity_operator(dir: &str) -> Result<Option<opendal::Operator>> {
-    let Ok(allowed) = std::env::var("AMPUP_MEMORY_WRITER_LEASE_IDENTITY_BUCKET") else {
+    let Some(allowed) = crate::settings::WRITER_LEASE_IDENTITY_BUCKET.given() else {
         return Ok(None);
     };
-    let allowed = allowed.trim();
     let Some((scheme, rest)) = dir.split_once("://") else {
         return Ok(None);
     };

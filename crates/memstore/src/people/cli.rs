@@ -730,7 +730,7 @@ pub enum AuthCmd {
         #[arg(long)]
         server: Option<String>,
         /// Sign in with an API key instead (service callers, CI, a platform admin)
-        #[arg(long, env = "AMPUP_MEMORY_API_KEY", hide_env_values = true)]
+        #[arg(long, env = crate::settings::API_KEY.name(), hide_env_values = true)]
         api_key: Option<String>,
         /// The identity provider, when the server doesn't publish it (e.g. https://accounts.google.com)
         #[arg(long)]
@@ -738,7 +738,7 @@ pub enum AuthCmd {
         #[arg(long)]
         client_id: Option<String>,
         /// Only for providers that give public (installed-app) clients one, like Google
-        #[arg(long, env = "AMPUP_MEMORY_OIDC_CLIENT_SECRET", hide_env_values = true)]
+        #[arg(long, env = crate::settings::OIDC_CLIENT_SECRET.name, hide_env_values = true)]
         client_secret: Option<String>,
         /// Print the sign-in URL instead of opening a browser
         #[arg(long)]
@@ -2399,10 +2399,7 @@ impl Target<'_> {
 /// sha256 of the keys in this machine's keys file (`AMPUP_MEMORY_API_KEYS`), if it names one: what a key made with
 /// --direct may not be. A keys file named but unreadable refuses the change, rather than skipping the check.
 fn direct_file_keys() -> Result<std::collections::BTreeSet<String>> {
-    let Some(path) = std::env::var("AMPUP_MEMORY_API_KEYS")
-        .ok()
-        .filter(|p| !p.is_empty())
-    else {
+    let Some(path) = crate::settings::API_KEYS.given() else {
         return Ok(Default::default());
     };
     let text =
