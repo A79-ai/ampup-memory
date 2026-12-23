@@ -47,7 +47,7 @@
   "scripts": {
     "dev": "vite",
     "build": "npm run build:app && npm run build:lib && npm run build:types",
-    "build:app": "vite build",
+    "build:app": "vite build && vite build --config vite.saved.config.ts",
     "build:lib": "vite build --config vite.lib.config.ts",
     "build:types": "tsc -p tsconfig.types.json",
     "typecheck": "tsc -p tsconfig.json"

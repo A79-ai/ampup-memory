@@ -16,6 +16,7 @@ use crate::client::{config_dir, write_private};
 
 /// The admin's saved servers, beside the client's other config (mode 0600: it holds keys).
 mod pages;
+mod saved;
 
 const FILE: &str = "admin.json";
 
@@ -295,7 +296,7 @@ async fn call(s: &Server, route: &str, body: &Value) -> Result<Value, Exit> {
     }
     let http = http.build().map_err(anyhow::Error::from)?;
     let req = match route {
-        "/me" => http.get(&url),
+        "/me" | saved::PAGE => http.get(&url),
         _ => http.post(&url).json(body),
     };
     let r = req

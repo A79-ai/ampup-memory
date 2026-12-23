@@ -150,7 +150,7 @@ jobs:
         run: |
           npm --prefix clients/studio ci
           npm --prefix clients/studio run build
-          test -s clients/studio/dist/index.html
+          test -s clients/studio/dist/index.html && test -s clients/studio/dist/saved.html
           du -sh clients/studio/dist
           find clients/studio/dist -type f | sort
 
