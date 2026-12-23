@@ -3,8 +3,8 @@
 //! is sent again each time its recorder changes it, and Granola, installed once for an org, sends every attendee's
 //! own note of a meeting. So they are read for less than other episodes:
 //!
-//! - Settled ([`Waiting`]): the server's rounds read a call once its version has stood unchanged for [`settle`]
-//!   (`AMPUP_MEMORY_CALL_SETTLE_MINUTES`, default 30). Versions that arrive meanwhile replace each other unread. A
+//! - Settled ([`Waiting`]): the server's rounds read a call once its version has stood unchanged for [`SETTLE`].
+//!   Versions that arrive meanwhile replace each other unread. A
 //!   run of its own (`memstore extract`, a test's) reads every call at once.
 //! - Once per meeting ([`meeting_key`], [`same_meeting`]): a note is left unread while another note of the same
 //!   meeting has been read and everyone who may read this one may read that one ([`crate::Store::to_extract_once_on`]).
@@ -36,15 +36,8 @@ pub(crate) fn recorded_source(source: &str) -> bool {
         && !source.starts_with("calendar:")
 }
 
-/// How long a call's version must stand unchanged before it is read (`AMPUP_MEMORY_CALL_SETTLE_MINUTES`, default 30;
-/// 0 reads it at once).
-pub(crate) fn settle() -> Duration {
-    let minutes = std::env::var("AMPUP_MEMORY_CALL_SETTLE_MINUTES")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(30);
-    Duration::from_secs(minutes * 60)
-}
+/// How long a call's version must stand unchanged before it is read.
+pub(crate) const SETTLE: Duration = Duration::from_secs(30 * 60);
 
 /// Which episodes a server's round reads ([`in_part`]): its recorded calls only once settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +89,7 @@ impl Waiting {
     pub(crate) fn new() -> Self {
         Waiting {
             part: PART.try_with(|p| *p).ok(),
-            settle_us: settle().as_micros() as i64,
+            settle_us: SETTLE.as_micros() as i64,
             now: crate::now_micros(),
             due: AtomicI64::new(i64::MAX),
             theirs: AtomicUsize::new(0),

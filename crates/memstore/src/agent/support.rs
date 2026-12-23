@@ -30,6 +30,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Agent, Kind, Outcome, SupportMode};
 use crate::deployment::Credential;
+use crate::settings;
 use crate::telemetry::{Envelope, Payload};
 
 pub use crate::audit::DIAGNOSTICS;
@@ -247,28 +248,28 @@ pub fn metric_families(text: &str) -> BTreeMap<String, f64> {
 
 /// Variables whose values are shown: closed sets, numbers and model names, never a secret.
 const SHOWN: [&str; 14] = [
-    "AMPUP_MEMORY_PLATFORM",
-    "AMPUP_MEMORY_GLUE_DATABASE_PREFIX",
+    settings::PLATFORM.name,
+    settings::GLUE_DATABASE_PREFIX.name,
     "AMPUP_MEMORY_CALLER_IDENTITY",
-    "AMPUP_MEMORY_EMBED",
-    "AMPUP_MEMORY_EMBED_MODEL",
-    "AMPUP_MEMORY_EMBED_DIMS",
-    "AMPUP_MEMORY_METRICS_PORT",
-    "AMPUP_MEMORY_TELEMETRY",
-    "AMPUP_MEMORY_TELEMETRY_INTERVAL_SECS",
-    "AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS",
-    "AMPUP_MEMORY_CATALOG_REFRESH_SECS",
-    "AMPUP_MEMORY_RATE_LIMIT",
-    "AMPUP_MEMORY_MAX_STALENESS_MS",
-    "AMPUP_MEMORY_MODEL_TIMEOUT_SECS",
+    settings::EMBED.name,
+    settings::EMBED_MODEL.name,
+    settings::EMBED_DIMS.name,
+    settings::METRICS_PORT.name,
+    settings::TELEMETRY.name,
+    settings::TELEMETRY_INTERVAL_SECS.name,
+    settings::TELEMETRY_INVENTORY_SECS.name,
+    settings::CATALOG_REFRESH_SECS.name,
+    settings::RATE_LIMIT.name,
+    settings::MAX_STALENESS_MS.name,
+    settings::MODEL_TIMEOUT_SECS.name,
 ];
 
 /// Secrets: always listed, as `set` or `unset`, never their value.
 const SECRETS: [&str; 16] = [
-    "AMPUP_MEMORY_ADMIN_KEY",
+    settings::ADMIN_KEY.name,
     "AMPUP_MEMORY_API_KEYS",
-    "AMPUP_MEMORY_EMBED_KEY",
-    "AMPUP_MEMORY_EMBED_KEY_FILE",
+    settings::EMBED_KEY.name,
+    settings::EMBED_KEY_FILE.name,
     "AMPUP_MEMORY_JWT_SECRET",
     "AMPUP_MEMORY_SECRET_KEY",
     "AMPUP_MEMORY_FN_SECRET",

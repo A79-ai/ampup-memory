@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use memstore_client::settings;
 
 /// The schemes of the cloud object stores only the cloud build can open.
 const CLOUD_SCHEMES: [&str; 8] = [
@@ -25,9 +26,8 @@ pub fn needed() -> Option<String> {
     let local = std::env::args()
         .skip(1)
         .any(|a| a == "--local" || a.starts_with("--local="));
-    if let Ok(p) = std::env::var("AMPUP_MEMORY_PLATFORM")
+    if let Some(p) = settings::PLATFORM.readable()
         && !local
-        && !p.is_empty()
         && p != "local"
     {
         return Some(format!("AMPUP_MEMORY_PLATFORM={p}"));
@@ -92,15 +92,13 @@ fn is_release(version: &str) -> bool {
         })
 }
 
-/// The cloud build's binary: `AMPUP_MEMORY_CLOUD_BIN`, else the one fetched before, else fetched now.
+/// The cloud build's binary: the one a setting names, else the one fetched before, else fetched now.
 fn locate(why: &str) -> Result<PathBuf> {
-    if let Some(own) = std::env::var_os("AMPUP_MEMORY_CLOUD_BIN").filter(|v| !v.is_empty()) {
+    if let Some(own) = settings::CLOUD_BIN.readable() {
         return Ok(own.into());
     }
     let version = memstore_client::naming::SERVER_VERSION;
-    let mirror = std::env::var("AMPUP_MEMORY_CLOUD_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
+    let mirror = settings::CLOUD_URL.readable();
     if mirror.is_none() && !is_release(version) {
         bail!(
             "{version} is a build from a checkout, with no release to fetch the cloud build from: build one with the \

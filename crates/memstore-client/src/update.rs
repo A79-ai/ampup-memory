@@ -160,7 +160,7 @@ fn install(tag: &str, dir: &Path) -> bool {
         ("AMPUP_MEMORY_INSTALL", OsStr::new("client")),
         ("AMPUP_MEMORY_REPO", OsStr::new(&repo)),
         (crate::settings::CLIENT_REPO.name(), OsStr::new(&repo)),
-        ("AMPUP_MEMORY_INSTALL_DIR", dir.as_os_str()),
+        (crate::settings::INSTALL_DIR.name(), dir.as_os_str()),
     ] {
         sh.env(name, value);
         sh.env(crate::naming::old_env_name(name).as_ref(), value);

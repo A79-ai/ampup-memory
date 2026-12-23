@@ -5,9 +5,9 @@ with `ampup-memory org settings <org> [--team <team>] --<setting> <value>` or `/
 over the server's variables where both exist; a team's setting wins over its org's.
 
 A blank value is an unset one. A value that can't be read (`AMPUP_MEMORY_EXTRACT_PARALLEL=lots`) stops the server at
-start, with the variable's name and what it takes; a few variables not checked this way yet still fall back to their
-default. A variable that is no longer a setting is named once at start, and in `ampup-memory doctor`, with what holds
-now; one that kept something from happening stops the server instead, saying what to set.
+start, with the variable's name and what it takes; a few of those for sign-in are not checked this way yet. A variable
+that is no longer a setting is named once at start, and in `ampup-memory doctor`, with what holds now; one that kept
+something from happening stops the server instead, saying what to set.
 
 ## Server
 
@@ -15,6 +15,7 @@ now; one that kept something from happening stops the server instead, saying wha
 |---|---|
 | `AMPUP_MEMORY_PLATFORM` | The catalog: `local`, `rest`, `gcp`, `aws`, `snowflake`, `databricks` ([self-hosting.md](self-hosting.md)). Not needed with `serve --local`. |
 | `AMPUP_MEMORY_WAREHOUSE`, `AMPUP_MEMORY_REST_URI`, `AMPUP_MEMORY_REST_PROPS` | The `rest` (and `local`) catalog. |
+| `AMPUP_MEMORY_GLUE_DATABASE_PREFIX` | With `aws`: what each Glue database's name starts with (or `AMPUP_MEMORY_GLUE_DATABASE_PREFIX_FILE`, a file that holds it), so two installs can share an account. |
 | `AMPUP_MEMORY_INDEX_URI` | Where search indexes live: a path, `gs://…`, `s3://…` (`~/.cache/memstore/index`). |
 | `AMPUP_MEMORY_SERVE_BIND` | The address to listen on (127.0.0.1). `serve --local` refuses anything else. |
 | `AMPUP_MEMORY_PUBLIC_URL` | The server's public URL (like `https://memory.example.com`), named in sign-in discovery and every 401's `WWW-Authenticate`; never taken from a request's `Host`. With `token` identity a server that listens beyond loopback refuses to start without it. |
@@ -31,7 +32,7 @@ now; one that kept something from happening stops the server instead, saying wha
 | `AMPUP_MEMORY_WARM_SKIP` | Orgs a start never loads ahead, comma-separated, a trailing `*` matching any ending (`e2e_*`): their first read loads them. |
 | `AMPUP_MEMORY_BACKGROUND_CATALOG_READS_PER_MIN` (0) | Catalog loads background work may make a minute, to share a catalog's quota among servers; 0 for no limit. |
 | `AMPUP_MEMORY_WRITER_LEASE` | `off` skips the writer lease (one server per catalog only). |
-| `AMPUP_MEMORY_MAX_EPISODES` | Cap the episodes a deployment holds. |
+| `AMPUP_MEMORY_MAX_EPISODES` | The most episodes the deployment holds, across every org and team. A write past it is refused; reads still work. Unset: no cap. |
 | `AMPUP_MEMORY_RATE_LIMIT` | Per-caller token bucket, e.g. `60/min:120`; none unless set. An ingest key gets ten times it. A batch costs a token per item. `off` also lifts the limit on the sessions memstore's hook client may start for one person (6 a minute after a burst of 20), past which a start is answered that it isn't recorded and that agent's session goes without memory. |
 | `AMPUP_MEMORY_HEADER_TIMEOUT_SECS` (660) | How long a connection may take to send a request's headers, idle keep-alive ones too. Keep it above the load balancer's idle timeout. `off`: no limit. |
 | `serve --local --keyed-port PORT` | Also listen on 127.0.0.1 at this port for callers with one of the org's reader or writer keys only, for a front proxy on this machine to forward to. A request there without a valid key is refused (401), never taken as the local caller. Reader and writer keys are never the org's admin, and get only the memory routes (`/mcp`, `/search`, `/query`, `/episode`, `/advice`, `/me`, `/remember`, `/forget`, `/sessions`, `/sessions/end`, `/runs/reward`); the server's admin key (`DIR/admin.key`, written at the first start, `ampup-memory-client admin`) is the local caller there, on those routes and on `/admin`, `/browse`, `/learn`, `/learn/status`, `/skills/review`, `/about` and `/studio/saved.html` (the empty page `admin ... --html` saves into), which no other key reaches. The local caller makes and revokes the keys: `apikey create --name N --role reader\|writer --local-server http://127.0.0.1:<port>` (`list`, `revoke` likewise), or `/admin` `create_key` / `revoke_key` / `show` on its own port. A **held** reader key (`apikey create --role reader --held --local-server ...`, or `create_key` with `"held": true`) is for an app paired from elsewhere: it reads as a reader does, and what it remembers (`remember_memory`, `/remember`) and the sessions it records (`start_session` writes nothing; `end_session`'s transcript, outcome and reward) wait in `DIR/held/` for the local caller's approval, never searched or served before it; what isn't approved in 14 days is dropped unread, and past 200 waiting its next write is refused. `ampup-memory held list\|approve ID\|reject ID` (or `/admin` `held_list` / `held_approve` / `held_reject` on the local port) decides them; approved, a note is written as the local caller's, dated when the app sent it, under the source `app:<key name>:<source>`, and a session as one that ran then under the app's name. Its other writes (forget, close, runs, feedback) are refused. An app the person trusts can skip the queue: `ampup-memory held auto on --app NAME` (NAME the key's name, with or without `oauth_`; no `--app` for every app; `off` to stop; no argument shows the setting, as `held list` does), or `/admin` `{"op":"held_auto","app"?:NAME,"on"?:bool}` on the local port, answered with the setting (`{"auto":{"all":bool,"apps":[...]}}`; turning it on also answers the ids it `approved` and `flagged`). It is kept in `DIR/held/auto.json`. Each write of a covered app is then checked and, safe, approved as it arrives, as the local caller's approval would write it: a note at once (the tool answers that it was remembered), a session at `end_session`, or 6 hours after it started if the app never ends it (found within 30 seconds: the server looks every 30 seconds, and on the next held write, `held list` or `held auto`). Turning it on approves what already waits from that app the same way (a write still being checked, once its check ends), but sessions open under 6 hours. Every held write is checked as it arrives, auto or not: rules (instructions aimed at agents, data or keys sent to a URL or address, credentials, shell payloads, permissions the person didn't give), then the engine's model, the one every model use goes to (`llm.json` / `service save-model`, `AMPUP_MEMORY_LLM`: claude, codex, gemini, openai, anthropic, ollama; off or failing, the rules decide alone). What it finds suspicious is never approved automatically: it waits with `flag` `{"verdict":"suspicious","reason":"...","by":"rules"\|"model","at":"<RFC 3339>"}`, shown by `held list` and Studio, for the person to approve or reject by hand, and the server logs one line naming it (never its content). In personal mode `ampup-memory front` also tells the person of each flagged write once (it looks every 30 seconds): a log line and, on macOS, a notification naming the app and the reason, the ids told kept in `DIR/held/notified.json`. `/admin` `{"op":"held_check","text":"..."}` on the local port runs the same check on any text and answers `{"verdict":"safe"\|"suspicious","reason":"...","by":"rules"\|"model"}`. |
@@ -40,6 +41,7 @@ now; one that kept something from happening stops the server instead, saying wha
 | `AMPUP_MEMORY_AUDIT_SINK` | Copy audit events, one JSON object a line, to `stdout`, `file:<path>` or an `https://` URL. |
 | `AMPUP_MEMORY_AUDIT_SINK_TOKEN` | The bearer token sent with each audit record where `AMPUP_MEMORY_AUDIT_SINK` is an `https://` URL. |
 | `AMPUP_MEMORY_HEAP_PROFILE_SECS` (0) | Log the heap's largest allocation sites this often; 0 never. Needs `_RJEM_MALLOC_CONF=prof:true`. |
+| `AMPUP_MEMORY_CLOUD_BIN`, `AMPUP_MEMORY_CLOUD_URL` | A small build asked to reach cloud storage fetches the release's cloud build once and runs it: the build to run instead, and where to fetch it from (GitHub). |
 
 ## Models
 
@@ -95,23 +97,27 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 | Variable | What it does |
 |---|---|
 | `AMPUP_MEMORY_EXTRACT_GOAL_BLIND` | Whether a model reads episodes for facts on every scope. Unset: each scope's `extract` setting says, and it is off unless an org or team sets `set_settings {extract: true}` (`ampup-memory org settings <org> --extract true`); a `serve --local` server's is off until its admin sets it (`ampup-memory-client admin settings set extract=true`), and while off episodes are kept and searched as text, and only the facts an episode's type writes with no model (a meeting's attendees, a record's fields) are written. `1` (or `on`, `true`): on every scope, a person's own included, whatever the settings say: what the schema's `extract` section names, and everything else goal-blind. `0` (or `off`, `false`): the goal-blind reads on no scope, whatever the settings say, so where a scope's `extract` setting is true only what the schema names, starter documents and ended sessions' records are read (`AMPUP_MEMORY_LLM=off` stops every model call). Personal mode passes it to the engine it starts. |
-| `AMPUP_MEMORY_EXTRACT_SESSIONS` | Which of a session's episodes are read for facts, where a model reads the scope's episodes at all (`AMPUP_MEMORY_EXTRACT_GOAL_BLIND`). Unset: the record of each one that ended in the last week, once, for its author, told what memory already holds. `all`: every record and the conversation so far too, where goal-blind extraction is on. `off`: neither, so a session teaches advice and keeps notes, not facts. |
-| `AMPUP_MEMORY_EXTRACT_SECS` (5) | How soon after landing an episode is read. |
+| `AMPUP_MEMORY_EXTRACT_SESSIONS=off` | A session teaches advice and keeps notes, not facts. Otherwise, where a model reads the scope's episodes at all (`AMPUP_MEMORY_EXTRACT_GOAL_BLIND`), the record of each session that ended in the last week is read for facts once, for its author, told what memory already holds. |
 | `AMPUP_MEMORY_EXTRACT_PARALLEL` (8) | Requests in flight. |
 | `AMPUP_MEMORY_EXTRACT_THINKING=off` | Claude models answer without thinking first, on every call through the Anthropic API, OpenRouter or Bedrock; those that always think (Opus 5.5 and later, Fable, Mythos) are asked for low effort, and Sonnet 5.5 for `between_tools` (low effort on OpenRouter). |
-| `AMPUP_MEMORY_CALL_SETTLE_MINUTES` (30) | How long a recorded call (Granola, Gong, Fireflies, Fathom, a meeting recorder's; not a calendar's event) must stand unchanged before the server reads it, so the versions its recorder sends while notes are edited replace each other unread. `0`: read at once. `memstore extract` reads every call at once. Recorded calls are also read once per meeting (an attendee's Granola note isn't read while a note of the same meeting and title, readable by everyone who may read it, has been), without thinking whatever `AMPUP_MEMORY_EXTRACT_THINKING` says, and without the turns that are only noises or audio checks. |
-| `AMPUP_MEMORY_CALL_BATCH=off` | Recorded calls are read with everything else. Otherwise, where the model is on Anthropic's or OpenRouter's own API, the server reads them in a round of their own through the API's batches, at half the price, answered within a day (usually minutes). |
-| `AMPUP_MEMORY_EXTRACT_PRICE` | `<$/M in>,<$/M out>`, for `backfill --max-usd` and estimates. |
-| `AMPUP_MEMORY_BATCH_GATHER_SECS` (5), `AMPUP_MEMORY_BATCH_MAX_REQUESTS` (5000), `AMPUP_MEMORY_BATCH_MAX_MB` (100) | Batch API gathering. |
+| `AMPUP_MEMORY_CALL_BATCH=off` | Recorded calls (Granola, Gong, Fireflies, Fathom, a meeting recorder's; not a calendar's event) are read with everything else. Otherwise, where the model is on Anthropic's or OpenRouter's own API, the server reads them in a round of their own through the API's batches, at half the price, answered within a day (usually minutes). |
+| `AMPUP_MEMORY_EXTRACT_JUDGE=off` | Keep every extracted fact. Otherwise a decisions model drops the ones not worth keeping ([models.md](models.md)). |
+
+The server reads a recorded call once it has stood unchanged for 30 minutes, so the versions its recorder sends while
+notes are edited replace each other unread; `ampup-memory extract` reads every call at once. Calls are also read once per
+meeting (an attendee's Granola note isn't read while a note of the same meeting and title, readable by everyone who may
+read it, has been), without thinking whatever `AMPUP_MEMORY_EXTRACT_THINKING` says, and without the turns that are only
+noises or audio checks.
 
 ## Embeddings and search
 
 | Variable | What it does |
 |---|---|
 | `AMPUP_MEMORY_EMBED` | `local`, `openai` or `openrouter` (chosen from the keys present when unset), or `off`: searches rank by keyword alone, and no model is fetched and no embeddings API called, whatever keys are set. |
-| `AMPUP_MEMORY_EMBED_MODEL`, `AMPUP_MEMORY_EMBED_DIMS`, `AMPUP_MEMORY_EMBED_URL`, `AMPUP_MEMORY_EMBED_KEY` (or `_KEY_FILE`) | The embedding model and API. |
+| `AMPUP_MEMORY_EMBED_MODEL`, `AMPUP_MEMORY_EMBED_DIMS`, `AMPUP_MEMORY_EMBED_URL`, `AMPUP_MEMORY_EMBED_KEY` (or `AMPUP_MEMORY_EMBED_KEY_FILE`, a file that holds it) | The embedding model, its width, and the API's address and key. |
 | `AMPUP_MEMORY_MODEL_DIR` | Where local embedding models are kept (`~/.cache/memstore/models`). `ampup-memory embed warmup` fetches the model there ahead of time. |
 | `HF_ENDPOINT`, `HF_HOME`, `HF_HUB_OFFLINE=1` | Where the local model is fetched from (a mirror), kept instead (over the above), or never fetched. Without it, search ranks by keyword alone. |
+| `ORT_DYLIB_PATH` | The ONNX Runtime library the local model runs on, where this machine can't fetch it from GitHub (a small build does, once): with it nothing is fetched. |
 | `AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS` | How long one try at embedding a search's query through an API may take (default `1000`), two tries at most. A search whose query isn't embedded in time ranks by keyword alone; when the API didn't answer, was rate limited or failed on its side, so do the next 10 s of searches, without trying. |
 | `AMPUP_MEMORY_EMBED_CACHE` | Where computed vectors are cached, or `off`. |
 | `AMPUP_MEMORY_INDEX_CACHE_BYTES` (1 GiB, or a tenth of the memory limit if that is less) | Memory for the search indexes' files. |
@@ -120,9 +126,9 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 | `AMPUP_MEMORY_INDEX_PASSAGE_ROWS` (50000) | Passage rows kept in memory, at about 2 KB each and at most 3% of the memory limit. |
 | `AMPUP_MEMORY_PASSAGE_DEDUPE` (`off`) | `on` keeps a second passage index that holds each text once, and reads it for a scope once it is built; `build` keeps it without reading it. Every process that updates an index needs the same value. |
 | `AMPUP_MEMORY_CHUNKING=off` | Index each episode whole: one passage per episode, with one keyword document and one vector made from its whole text, in an index of its own (`passages-v1…-whole`). A text longer than the embedding model takes is embedded in pieces whose vectors are averaged by length (`AMPUP_MEMORY_EMBED_INPUT_BYTES`), so pair it with a long-input model (`AMPUP_MEMORY_EMBED_MODEL=qwen/qwen3-embedding-8b` on OpenRouter reads about 32,000 tokens, a two-hour meeting, in one input). Reading a passage by id still returns a part at a time. Chunking is deprecated and will be removed once deployments have switched; see *Switching to whole episodes* below. |
-| `AMPUP_MEMORY_CHUNK_BYTES` (1500), `AMPUP_MEMORY_CHUNK_OVERLAP` (150) | Passage chunking (deprecated), while `AMPUP_MEMORY_CHUNKING` isn't `off`. |
 | `AMPUP_MEMORY_EMBED_INPUT_BYTES` | The most bytes one embedding input holds before it is cut into pieces: by default the model's input limit at 3 bytes a token (24,000 for text-embedding-3, 96,000 for Qwen3 Embedding), 1,500 for a local model. Lower it if a provider refuses or silently cuts long inputs. |
-| `AMPUP_MEMORY_FRESHNESS=1`, `AMPUP_MEMORY_FRESHNESS_MARKS` | Mark stale and restated values at read time. |
+| `AMPUP_MEMORY_FRESHNESS=1`, `AMPUP_MEMORY_FRESHNESS_MARKS` (`later,overdue`) | Mark restated, overdue and (where named) `stale` values at read time, where no org's or team's `freshness` says. |
+| `AMPUP_MEMORY_CONFLICTS=1` | Record facts that disagree and mark them at read time, where no org's or team's `conflicts` says. |
 
 ### Switching to whole episodes
 
@@ -191,6 +197,7 @@ It is off unless `AMPUP_MEMORY_DIGEST=on`, so a server set up to mail invites se
 | `AMPUP_MEMORY_MAIL_FROM` | The sender, like `AmpUp Memory <memory@example.com>`. Without it no mail is sent: join requests are logged instead, and there is no digest. |
 | `RESEND_API_KEY` or `MAILERSEND_API_KEY` | The mail provider. |
 | `AMPUP_MEMORY_MAIL_URL` | Send the provider's request here instead (a relay, or a sink when checking locally). |
+| `AMPUP_MEMORY_WRAPPED_HUBSPOT` | The HubSpot form (`<portal>/<form>`) the email addresses confirmed for Wrapped go to. Unset: they are only logged. |
 | `AMPUP_MEMORY_DIGEST=on` | Send the weekly digest (off by default). It also needs mail (above), `AMPUP_MEMORY_PUBLIC_URL` (its unsubscribe links) and `AMPUP_MEMORY_SECRET_KEY` (to seal them); without either the server logs why there is none. |
 | `AMPUP_MEMORY_EXPLORER_URL` | The Explorer the digest links into, `{org}` standing for the org: `https://console.example.com/o/{org}/studio`. A lesson or session opens as `#/x/<episode id>`, a team's with `?team=<team>`. Without it the digest has no links but its unsubscribe one. |
 
@@ -229,6 +236,7 @@ and `activity: false` turns it off too. An org-wide setting only: a team can't s
 | `AMPUP_MEMORY_PURGE_GRACE` (`7d`) | How long a deleted or aged-out episode stays hidden before a scheduled purge. |
 | `AMPUP_MEMORY_DREAM_ON`, `AMPUP_MEMORY_DREAM_FACTS` (20 an audience), `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (2000 a scope) | Dreaming. `AMPUP_MEMORY_DREAM_ON` lists scopes; an org's scope (`org:acme`) covers its teams, and an entry starting `-` (`-team:acme/eng`, `-team:acme/*`) leaves scopes out. A night's pass that was cut off or left work goes on in later passes that day (hourly, once the window has closed) until nothing is left or the scope's passes made `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` calls that day. Once a night the dream also merges a team's standing rules that say the same thing and rewrites garbled ones, each new sentence held to the share pass's check (words used by `share_people` of the people whose notes it cites); replaced rules end for everyone, restorable, never deleted. Then items of the team's task notes that only restate a standing rule are taken out, as a new version of each note (the old one stays). |
 | `AMPUP_MEMORY_DREAM_SCHEDULER` (`internal`), `AMPUP_MEMORY_DREAM_JOB_TEMPLATE` | What starts passes: `internal`, this server; `kubernetes`, a CronJob. The template is the pod template file dreams are launched from as Kubernetes Jobs, in the pod's own namespace. |
+| `AMPUP_MEMORY_DREAM_SCHEDULE_TICK` | `ampup-memory dream-schedule`'s `--tick`: what names a scheduled pass (the CronJob's job), so a retry isn't a second one. |
 | `AMPUP_MEMORY_PRUNE` (`on`) | Retire stored text that its replacement holds whole, with 30 days to undo it: `on`, `dry-run` (plan and log only) or `off`. An org's or team's `prune` turns it on or off for them, but not over `off`. |
 | `AMPUP_MEMORY_DREAM_WAIT_DAYS` (7) | How long a decision the dream was unsure of waits for review. Once it has waited this long with no one applying or dismissing it, it applies on its own, recorded on Review as applied automatically (by `memstore:dream-wait`, with when and the days it waited); an admin may still undo it. `0` or `off`: it waits for a person however long. |
 
@@ -255,7 +263,11 @@ and `activity: false` turns it off too. An org-wide setting only: a team can't s
 | `AMPUP_MEMORY_TRAIN_LOG` | Keep model calls for organizations the operator enables (`ampup-memory train-log export`). Off unless named. Servers log advice routing in the background as described below. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Export a span for each model call the engine makes (extraction, judges, advice and learning, decisions, a CLI's runs) in OpenTelemetry's GenAI conventions, over OTLP/HTTP (JSON) to this URL as it is (`.../v1/traces`; an AmpUp Memory server's own `/v1/traces` renders them as conversations). Off unless set. `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (`key=value,...`, percent-decoded) go with each export, `OTEL_SERVICE_NAME` names the service (`memstore` when unset) and `OTEL_RESOURCE_ATTRIBUTES` adds to it. A span carries the model, tokens, cost, the instructions and messages sent and answered (each text cut at 32,000 characters), `memstore.org` and `memstore.task`; a piece of work's calls share a trace and its `gen_ai.conversation.id` (the episode or session). A trace's root span names what kind of work it is (`ampup.trace.kind`: `extraction`, `judge`, `request`, else `generic`), which Studio's Traces lists it by and opens it as; any sender's root may name one, and an OpenInference agent's trace is an `agent`'s without it. Spans are batched on a thread of their own and dropped rather than waited for: a request is never slowed by them. Batching and sending follow OpenTelemetry's own variables and defaults: `OTEL_BSP_SCHEDULE_DELAY` (5000 ms), `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` (512), `OTEL_BSP_MAX_QUEUE_SIZE` (2048) and `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` or `OTEL_EXPORTER_OTLP_TIMEOUT` (10000 ms, each send). An export the receiver couldn't take (unreached, no answer in time, a 408, 429, 502, 503 or 504) is sent again, unchanged, as the OTLP spec says: after the receiver's `Retry-After` in seconds, else after a backoff with jitter (5 s, growing 1.5 times to 30 s, varied by half either way), for up to 5 minutes; spans a receiver rejects in a partial success are counted, not sent again. A receiver that takes longer than the timeout to store an export never stores it: raise the timeout to what it takes. Calls answered from the model-call cache make none, and embeddings make none (an indexed trace would be embedded and traced again where one server both sends and receives). |
 | `AMPUP_MEMORY_TRACE_ORGS` | With `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`: trace only the calls made for these orgs (comma-separated). What a call is sent and answers reaches whoever reads the traces, so a server serving many orgs names the ones whose calls may go there. Unset: every call. |
+| `AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL` | The file `ampup-memory deployment enroll` wrote, by which the deployment reports counts and conditions, never memory, to its control plane. Unset: it reports nothing. |
 | `AMPUP_MEMORY_TELEMETRY=off` | Send and write no telemetry. |
+| `AMPUP_MEMORY_TELEMETRY_MIRROR` | A copy of each report sent, with the spool beside it (`telemetry.jsonl` beside the credential). |
+| `AMPUP_MEMORY_TELEMETRY_INTERVAL_SECS` (60), `AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS` (3600) | How often the deployment reports its state (5 at least), and counts what it holds (60 at least). |
+| `AMPUP_MEMORY_BYOK=on` | The deployment's model calls run on the customer's own key: their tokens and answers are counted as such. |
 | `SENTRY_DSN`, `SENTRY_ENVIRONMENT` | Error reports. |
 
 **Advice routing logs.** The server queues decision and chat routing records with their outcomes.
@@ -272,6 +284,23 @@ write inline so deletion and replay can find their records immediately.
 |---|---|
 | `AMPUP_MEMORY_TRANSCRIBE` (off) | `elevenlabs`: transcribe audio and video added in Studio with ElevenLabs, which needs `ELEVENLABS_API_KEY`. Off, a recording is refused. |
 | `AMPUP_MEMORY_TRANSCRIBE_TIMEOUT_SECS` (120) | How long transcribing a recording added in one request may take, at least 5. One sent in parts has 30 minutes. |
+
+## Sources
+
+| Variable | What it does |
+|---|---|
+| `AMPUP_MEMORY_GITHUB_API`, `AMPUP_MEMORY_GITHUB_RAW` | GitHub's API (`https://api.github.com`) and its raw files (`https://raw.githubusercontent.com`), for a GitHub Enterprise server. |
+| `AMPUP_MEMORY_GITHUB_REVIEW_BOT` | How a review bot that posts from a person's account opens its reviews, so they are read as a bot's. |
+| `AMPUP_MEMORY_SLACK_API` (`https://slack.com`) | Slack's address, for a proxy. |
+| `AMPUP_MEMORY_SENTRY_URL`, `AMPUP_MEMORY_SENTRY_TOKEN_FILE` | Sentry's address where `SENTRY_URL` is unset, and a file that holds the token where `SENTRY_AUTH_TOKEN` is ([cli.md](cli.md)). |
+
+## Jobs and measurements
+
+| Variable | What it does |
+|---|---|
+| `AMPUP_MEMORY_BACKFILL_REDO` | `ampup-memory backfill-quotes`' `--redo`: recompute the quotes that are there. |
+| `AMPUP_MEMORY_DATASETS` | Where eval datasets are kept: `gs://bucket/prefix`. |
+| `AMPUP_MEMORY_EVAL_GROUPS` | The groups `ampup-memory search-batch` searches in, comma-separated (none). |
 
 ## Deployment agent
 
@@ -303,7 +332,7 @@ switch that limits something is taken as `off`.
 
 | Variable | What it does |
 |---|---|
-| `AMPUP_MEMORY_URL`, `AMPUP_MEMORY_ORG`, `AMPUP_MEMORY_TOKEN`, `AMPUP_MEMORY_SCOPE` | Where the hooks and `ampup-memory mcp` send, and as whom. |
+| `AMPUP_MEMORY_URL`, `AMPUP_MEMORY_ORG`, `AMPUP_MEMORY_TEAM`, `AMPUP_MEMORY_TOKEN`, `AMPUP_MEMORY_SCOPE` | Where the hooks and `ampup-memory mcp` send, and as whom. |
 | `AMPUP_MEMORY_CAPTURE=off` | Sessions aren't remembered: no trace, no transcript, no rules files. Advice and recall still work. |
 | `AMPUP_MEMORY_STARTER=off` | `CLAUDE.md`, `AGENTS.md` and rules files aren't imported. |
 | `AMPUP_MEMORY_TASK_CUTS=off` | A conversation stays one session, and its earlier messages aren't sent with each new one to see whether it starts a new task. |
@@ -323,5 +352,6 @@ switch that limits something is taken as `off`.
 | `AMPUP_MEMORY_QUICK_RATE` (on) | A bare `+` or `-` typed as a prompt in Claude Code or Codex rates the session (never reaching the agent), and Stop tells the person so once a session, after a turn of five tool calls or more. `quiet`: no telling. `off`: neither; `+` and `-` go to the agent. The rating commands work either way. |
 | `AMPUP_MEMORY_AUTOSTART=0` | Never start the local server. Otherwise, where nothing names a server (no `AMPUP_MEMORY_URL`, no sign-in), a session's start and `ampup-memory-client mcp` start `ampup-memory serve --local --background` when nothing answers on 127.0.0.1:8080. Where `~/.ampup-memory/llm.json` doesn't exist, the first start saves the model the agent's environment names there first (as `service save-model`); the server never gets the key in its environment. |
 | `AMPUP_MEMORY_CONFIG_DIR` | Where contexts and sign-ins are kept (`~/.ampup-memory`). |
+| `AMPUP_MEMORY_INSTALL_DIR` | Where the installers put the binaries, and a session's start looks for the server's (`~/.local/bin`). |
 | `AMPUP_MEMORY_CONTEXT` | The context for one command (as `--context`). |
 | `AMPUP_MEMORY_LOGIN_PORT` | The loopback port for browser sign-in. |

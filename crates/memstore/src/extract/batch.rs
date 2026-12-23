@@ -4,9 +4,8 @@
 //! ([`Kind::Anthropic`]: recorded calls' reads).
 //!
 //! A caller asks as it would synchronously ([`super::Extractor::complete_with`]) and waits for its own reply.
-//! Everything asked of one model within a short window (`AMPUP_MEMORY_BATCH_GATHER_SECS`, default 5) goes to
-//! OpenRouter as one batch, up to `AMPUP_MEMORY_BATCH_MAX_REQUESTS` requests (default 5,000) and
-//! `AMPUP_MEMORY_BATCH_MAX_MB` of request bodies (default 100); a run that asks more fills several batches at once.
+//! Everything asked of one model within a short window ([`GATHER`]) goes to OpenRouter as one batch, up to
+//! [`MAX_REQUESTS`] requests and [`MAX_BYTES`] of request bodies; a run that asks more fills several batches at once.
 //! In batch mode the extractor and the compiler put every request of a run in flight together
 //! ([`super::Extractor::parallel`]), so a run's requests share batches.
 //!
@@ -65,13 +64,12 @@ impl Failure {
 static QUEUES: LazyLock<Mutex<HashMap<String, mpsc::UnboundedSender<Job>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn setting(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(default)
-}
+/// How long requests gather into one batch.
+const GATHER: Duration = Duration::from_secs(5);
+/// The most requests a batch holds.
+const MAX_REQUESTS: usize = 5_000;
+/// The most bytes of request bodies a batch holds.
+const MAX_BYTES: usize = 100_000_000;
 
 /// The reply to one request `body` (as `kind`'s synchronous API takes it), through a batch at `url` (`…/api/v1`,
 /// `…/v1`).
@@ -137,11 +135,8 @@ async fn drain(
     model: String,
     mut rx: mpsc::UnboundedReceiver<Job>,
 ) {
-    let gather = Duration::from_secs(setting("AMPUP_MEMORY_BATCH_GATHER_SECS", 5));
-    let max_requests = setting("AMPUP_MEMORY_BATCH_MAX_REQUESTS", 5_000) as usize;
-    let max_bytes = setting("AMPUP_MEMORY_BATCH_MAX_MB", 100) as usize * 1_000_000;
     while let Some(first) = rx.recv().await {
-        let until = tokio::time::Instant::now() + gather;
+        let until = tokio::time::Instant::now() + GATHER;
         let mut jobs = vec![first];
         while let Ok(Some(j)) = tokio::time::timeout_at(until, rx.recv()).await {
             jobs.push(j);
@@ -151,7 +146,7 @@ async fn drain(
         let mut bytes = 0;
         for j in jobs {
             let n = j.body.to_string().len();
-            if !batch.is_empty() && (batch.len() >= max_requests || bytes + n > max_bytes) {
+            if !batch.is_empty() && (batch.len() >= MAX_REQUESTS || bytes + n > MAX_BYTES) {
                 tokio::spawn(send(
                     kind,
                     url.clone(),

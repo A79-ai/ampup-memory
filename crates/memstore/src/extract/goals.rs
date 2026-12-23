@@ -2951,9 +2951,7 @@ pub async fn backfill(
         .collect();
     let g = versions[0].clone();
     if opts.max_usd.is_some() && opts.price.is_none() {
-        bail!(
-            "a dollar budget needs a price (AMPUP_MEMORY_EXTRACT_PRICE=<$ per M input>,<$ per M output>)"
-        );
+        bail!("a dollar budget needs a price (--price <$ per M input>,<$ per M output>)");
     }
     let base = store.schema(scope, MAIN).await?;
     let vk = version_key(g.version);

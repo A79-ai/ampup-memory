@@ -364,7 +364,7 @@ pub async fn aws() -> Result<Arc<dyn Catalog>> {
         if let Some(id) = secret("GLUE_CATALOG_ID") {
             props.insert(GLUE_CATALOG_PROP_CATALOG_ID.into(), id);
         }
-        if let Some(prefix) = secret("AMPUP_MEMORY_GLUE_DATABASE_PREFIX") {
+        if let Some(prefix) = secret(settings::GLUE_DATABASE_PREFIX.name) {
             anyhow::ensure!(
                 prefix.len() <= 64
                     && prefix

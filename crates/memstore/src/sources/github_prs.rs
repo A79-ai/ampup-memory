@@ -281,11 +281,9 @@ struct Graphql {
 
 impl Graphql {
     fn new(token: String) -> Self {
-        let base = std::env::var("AMPUP_MEMORY_GITHUB_API")
-            .unwrap_or_else(|_| "https://api.github.com".into());
         Graphql {
             token,
-            url: format!("{}/graphql", base.trim_end_matches('/')),
+            url: format!("{}/graphql", super::github::api()),
             remaining: None,
         }
     }
@@ -479,9 +477,7 @@ fn login(a: Option<&Author>) -> &str {
 
 /// The opening a team's own review bot gives its reviews, when it posts from a person's account.
 fn review_bot() -> Option<String> {
-    std::env::var("AMPUP_MEMORY_GITHUB_REVIEW_BOT")
-        .ok()
-        .filter(|m| !m.trim().is_empty())
+    crate::settings::GITHUB_REVIEW_BOT.given()
 }
 
 /// Whether a pull request, review or comment is a bot's. `review` is a comment's review: a comment of a bot's

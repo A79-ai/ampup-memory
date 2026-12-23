@@ -7,8 +7,6 @@
 //! isn't fetched (`super::embed`).
 //!
 //! `ORT_DYLIB_PATH` names a library of one's own instead (ort reads the same variable): nothing is downloaded.
-//! `AMPUP_MEMORY_ORT_URL` is where the archive is fetched from instead of github.com (a mirror); its sha256 must
-//! still be the pinned one.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -82,13 +80,10 @@ pub fn ensure(offline: bool) -> Result<PathBuf> {
             dir().display()
         );
     }
-    let base = std::env::var("AMPUP_MEMORY_ORT_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| {
-            format!("https://github.com/microsoft/onnxruntime/releases/download/v{VERSION}")
-        });
-    let url = format!("{}/{}", base.trim_end_matches('/'), dist.asset);
+    let url = format!(
+        "https://github.com/microsoft/onnxruntime/releases/download/v{VERSION}/{}",
+        dist.asset
+    );
     eprintln!(
         "ampup-memory: downloading ONNX Runtime {VERSION} for the local embedding model, once, from {url} into {}",
         dir().display()

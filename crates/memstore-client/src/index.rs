@@ -1641,8 +1641,8 @@ impl Console {
             // The console the server names: it holds this sign-in already. One named here instead
             // (`AMPUP_MEMORY_CONSOLE_URL`, which anything that sets this process's environment can) is told only
             // on this machine, so a sign-in never goes to a host the server didn't name.
-            let base = match std::env::var("AMPUP_MEMORY_CONSOLE_URL") {
-                Ok(v) if !v.trim().is_empty() && on_this_machine(&v) => v,
+            let base = match crate::settings::CONSOLE_URL.readable() {
+                Some(v) if on_this_machine(&v) => v,
                 _ => tokio::time::timeout(TELL_WAIT, client.get("/doctor"))
                     .await
                     .ok()?

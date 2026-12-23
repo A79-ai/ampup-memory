@@ -46,6 +46,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::hook::Harness;
+use crate::settings;
 
 pub mod skills;
 
@@ -304,10 +305,8 @@ fn ours_command(cmd: &str) -> bool {
     }
     while words.first().is_some_and(|w| {
         w.split_once('=').is_some_and(|(k, _)| {
-            matches!(
-                crate::naming::env_name(k).as_ref(),
-                "AMPUP_MEMORY_URL" | "AMPUP_MEMORY_ORG"
-            )
+            [settings::URL.name(), settings::ORG.name()]
+                .contains(&crate::naming::env_name(k).as_ref())
         })
     }) {
         words.remove(0);
@@ -705,22 +704,23 @@ fn prune(doc: &mut Value, key: &str) {
 /// `AMPUP_MEMORY_URL`, else the local one, and
 /// a server on this machine gets no org, team or scope from the environment.
 fn mcp_url(url: Option<&str>, org: Option<&str>) -> Result<String> {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let ctx = match crate::local::personal() {
         true => None,
         false => crate::client::Config::load().ok().map(|c| c.context()),
     };
     // An org the person named at sign-in sets aside the memory the environment names, as the hooks do.
     let chosen = ctx.as_ref().is_some_and(crate::client::chosen_over_env);
-    let var = |k: &str| match chosen && crate::client::MEMORY_VARS.contains(&k) {
+    let var = |s: &settings::ClientSetting<String>| match chosen
+        && crate::client::MEMORY_VARS.contains(&s.name())
+    {
         true => None,
-        false => var(k),
+        false => s.given(),
     };
     let ctx_get = |k: &str| ctx.as_ref().and_then(|c| c.get(k)).map(str::to_string);
     let ctx_server = ctx_get("server").map(|s| s.trim_end_matches('/').to_string());
     let base = url
         .map(String::from)
-        .or_else(|| var("AMPUP_MEMORY_URL"))
+        .or_else(|| var(&settings::URL))
         .or_else(|| ctx_server.clone())
         .or_else(crate::local::default_server)
         .context("no server to write in: pass --url <server>, or sign in first with `join <server> --org <org>`")?;
@@ -732,19 +732,19 @@ fn mcp_url(url: Option<&str>, org: Option<&str>) -> Result<String> {
     };
     // In personal mode a server on this machine is the person's own, serving its one org: the environment's org,
     // team and scope are dropped for it, as the hooks drop them ([`crate::local::loopback`]).
-    let inherit = |k: &str| match crate::local::personal() && crate::local::loopback(base) {
+    let inherit = |s| match crate::local::personal() && crate::local::loopback(base) {
         true => None,
-        false => var(k),
+        false => var(s),
     };
     let org = org
         .map(String::from)
-        .or_else(|| inherit("AMPUP_MEMORY_ORG"))
+        .or_else(|| inherit(&settings::ORG))
         .or_else(|| theirs("org"));
-    let team = inherit("AMPUP_MEMORY_TEAM").or_else(|| theirs("team"));
+    let team = inherit(&settings::TEAM).or_else(|| theirs("team"));
     let query: Vec<String> = [
         ("org", org),
         ("team", team),
-        ("scope", inherit("AMPUP_MEMORY_SCOPE")),
+        ("scope", inherit(&settings::SCOPE)),
     ]
     .into_iter()
     .filter_map(|(param, v)| v.map(|v| format!("{param}={v}")))
@@ -876,9 +876,7 @@ pub fn apply_with(
         true => vec![],
         false => hooks_for(harness, url, org),
     };
-    let token = std::env::var("AMPUP_MEMORY_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty() && !signed_in);
+    let token = settings::TOKEN.given().filter(|_| !signed_in);
     let mut out = vec![];
     let mut done = |path: PathBuf, changed: bool, what: &str| {
         if changed {
@@ -1481,10 +1479,10 @@ fn remove_servers(servers: &mut serde_json::Map<String, Value>) {
 /// The variable an agent reads the token from: `AMPUP_MEMORY_TOKEN`, or `MEMSTORE_TOKEN` where that is what this
 /// machine sets (the agent reads it itself, so it must be the name its environment has).
 fn token_var() -> std::borrow::Cow<'static, str> {
-    const TOKEN: &str = "AMPUP_MEMORY_TOKEN";
-    match crate::naming::set_by_old_name(TOKEN) {
-        true => crate::naming::old_env_name(TOKEN),
-        false => TOKEN.into(),
+    let token = settings::TOKEN.name();
+    match crate::naming::set_by_old_name(token) {
+        true => crate::naming::old_env_name(token),
+        false => token.into(),
     }
 }
 
@@ -1526,7 +1524,7 @@ pub fn cli(
     };
     // No server named: the hooks and the MCP server follow the context `join` makes (before or after this), as
     // `setup` installs them; a server named (`--url`, or AMPUP_MEMORY_URL) is written in.
-    let named = url.is_some() || std::env::var("AMPUP_MEMORY_URL").is_ok_and(|u| !u.is_empty());
+    let named = url.is_some() || settings::URL.given().is_some();
     let mcp = match named {
         true => Mcp::Http,
         false => Mcp::SignedIn,
@@ -1556,7 +1554,7 @@ pub fn cli(
     if h == Harness::Codex && !remove && changes.iter().any(|c| c.path.ends_with("hooks.json")) {
         println!("note: {CODEX_TRUST}");
     }
-    let token = std::env::var("AMPUP_MEMORY_TOKEN").is_ok_and(|t| !t.is_empty());
+    let token = settings::TOKEN.given().is_some();
     if !remove && writes_token(h) && token {
         println!(
             "note: {} can't read AMPUP_MEMORY_TOKEN from the environment, so its MCP entry holds the token",

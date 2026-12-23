@@ -45,6 +45,8 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result};
 use futures::{StreamExt, TryStreamExt};
 
+use crate::settings;
+
 pub const DEFAULT_LOCAL_MODEL: &str = "Xenova/bge-small-en-v1.5";
 pub const DEFAULT_OPENAI_MODEL: &str = "text-embedding-3-small";
 pub const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1";
@@ -97,90 +99,73 @@ pub enum Provider {
 }
 
 impl Provider {
-    /// The provider named by environment-like pairs (see the module doc).
-    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Provider> {
-        let var = |k: &str| {
-            get(k)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
+    /// The provider the settings name (see the module doc).
+    fn from_env() -> Result<Provider> {
+        let key = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
         let own_key =
-            var("AMPUP_MEMORY_EMBED_KEY").is_some() || var("AMPUP_MEMORY_EMBED_KEY_FILE").is_some();
-        let choice = match var("AMPUP_MEMORY_EMBED").map(|c| c.to_ascii_lowercase()) {
+            settings::EMBED_KEY.given().is_some() || settings::EMBED_KEY_FILE.given().is_some();
+        let api = match settings::EMBED.given() {
             // Nothing embedded ([`off`]); the default local model's width and layout, never an API's, whatever
             // keys are set.
-            Some(c) if c == "off" => "local".into(),
+            Some("off") => "local",
             Some(c) => c,
-            None if own_key => "openai".into(),
-            None if var("OPENROUTER_API_KEY").is_some() => "openrouter".into(),
-            None if var("OPENAI_API_KEY").is_some() => "openai".into(),
-            None => "local".into(),
+            None if own_key => "openai",
+            None if key("OPENROUTER_API_KEY") => "openrouter",
+            None if key("OPENAI_API_KEY") => "openai",
+            None => "local",
         };
-        let model = var("AMPUP_MEMORY_EMBED_MODEL");
-        let dims = match var("AMPUP_MEMORY_EMBED_DIMS") {
-            Some(d) => Some(d.parse::<i32>().ok().filter(|d| *d > 0).with_context(|| {
-                format!("AMPUP_MEMORY_EMBED_DIMS must be a positive integer, not {d:?}")
-            })?),
-            None => None,
-        };
-        match choice.as_str() {
-            "local" => {
-                let code = model.unwrap_or_else(|| DEFAULT_LOCAL_MODEL.into());
-                let info = local_model(&code)?;
-                anyhow::ensure!(
-                    dims.is_none_or(|d| d as usize == info.dim),
-                    "AMPUP_MEMORY_EMBED_DIMS does not apply to the local model {code} ({} dims)",
-                    info.dim
-                );
-                Ok(Provider::Local {
-                    model: info.model.clone(),
-                    code: info.model_code.clone(),
-                    dims: info.dim as i32,
-                })
-            }
-            api @ ("openai" | "openrouter") => {
-                let (key_var, default_model, default_url) = if api == "openai" {
-                    ("OPENAI_API_KEY", DEFAULT_OPENAI_MODEL, DEFAULT_OPENAI_URL)
-                } else {
-                    (
-                        "OPENROUTER_API_KEY",
-                        DEFAULT_OPENROUTER_MODEL,
-                        DEFAULT_OPENROUTER_URL,
-                    )
-                };
-                anyhow::ensure!(
-                    own_key || var(key_var).is_some(),
-                    "AMPUP_MEMORY_EMBED={api} needs AMPUP_MEMORY_EMBED_KEY, AMPUP_MEMORY_EMBED_KEY_FILE or {key_var}"
-                );
-                let model = model.unwrap_or_else(|| default_model.into());
-                let dims = dims.or_else(|| known_dims(&model)).with_context(|| {
-                    format!(
-                        "set AMPUP_MEMORY_EMBED_DIMS: the engine doesn't know the width of {model}"
-                    )
-                })?;
-                let base_url = var("AMPUP_MEMORY_EMBED_URL")
-                    .map(|u| u.trim_end_matches('/').to_string())
-                    .unwrap_or_else(|| default_url.into());
-                Ok(if api == "openai" {
-                    Provider::OpenAI {
-                        model,
-                        dims,
-                        base_url,
-                    }
-                } else {
-                    Provider::OpenRouter {
-                        model,
-                        dims,
-                        base_url,
-                    }
-                })
-            }
-            other => {
-                anyhow::bail!(
-                    "AMPUP_MEMORY_EMBED must be local, openai, openrouter or off, not {other:?}"
-                )
-            }
+        let model = settings::EMBED_MODEL.given();
+        let dims = settings::EMBED_DIMS.given();
+        if api == "local" {
+            let code = model.unwrap_or_else(|| DEFAULT_LOCAL_MODEL.into());
+            return Provider::local(&code, dims);
         }
+        let (key_var, default_model, default_url) = match api {
+            "openai" => ("OPENAI_API_KEY", DEFAULT_OPENAI_MODEL, DEFAULT_OPENAI_URL),
+            _ => (
+                "OPENROUTER_API_KEY",
+                DEFAULT_OPENROUTER_MODEL,
+                DEFAULT_OPENROUTER_URL,
+            ),
+        };
+        anyhow::ensure!(
+            own_key || key(key_var),
+            "AMPUP_MEMORY_EMBED={api} needs AMPUP_MEMORY_EMBED_KEY, AMPUP_MEMORY_EMBED_KEY_FILE or {key_var}"
+        );
+        let model = model.unwrap_or_else(|| default_model.into());
+        let dims = dims.or_else(|| known_dims(&model)).with_context(|| {
+            format!("set AMPUP_MEMORY_EMBED_DIMS: the engine doesn't know the width of {model}")
+        })?;
+        let base_url = settings::EMBED_URL
+            .given()
+            .map(|u| u.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| default_url.into());
+        Ok(match api {
+            "openai" => Provider::OpenAI {
+                model,
+                dims,
+                base_url,
+            },
+            _ => Provider::OpenRouter {
+                model,
+                dims,
+                base_url,
+            },
+        })
+    }
+
+    fn local(code: &str, dims: Option<i32>) -> Result<Provider> {
+        let info = local_model(code)?;
+        anyhow::ensure!(
+            dims.is_none_or(|d| d as usize == info.dim),
+            "AMPUP_MEMORY_EMBED_DIMS does not apply to the local model {code} ({} dims)",
+            info.dim
+        );
+        Ok(Provider::Local {
+            model: info.model.clone(),
+            code: info.model_code.clone(),
+            dims: info.dim as i32,
+        })
     }
 
     pub fn dims(&self) -> i32 {
@@ -330,9 +315,10 @@ fn known_input_tokens(model: &str) -> Option<usize> {
 }
 
 static PROVIDER: LazyLock<Provider> = LazyLock::new(|| {
-    Provider::from_env(|k| std::env::var(k).ok()).unwrap_or_else(|e| {
+    Provider::from_env().unwrap_or_else(|e| {
         eprintln!("embeddings: {e:#}; using the default local model");
-        Provider::from_env(|_| None).expect("the default local model is always listed")
+        Provider::local(DEFAULT_LOCAL_MODEL, None)
+            .expect("the default local model is always listed")
     })
 });
 
@@ -340,9 +326,7 @@ static PROVIDER: LazyLock<Provider> = LazyLock::new(|| {
 /// (nor ONNX Runtime), and no embeddings API is called, whatever keys are set: a memory that never leaves the
 /// machine and needs nothing past its own binary.
 pub fn off() -> bool {
-    static OFF: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_EMBED").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
-    });
+    static OFF: LazyLock<bool> = LazyLock::new(|| settings::EMBED.given() == Some("off"));
     *OFF
 }
 
@@ -379,10 +363,10 @@ pub async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
 /// (mounted secrets), or the provider's own variable (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
 fn api_key(provider: &Provider) -> Result<String> {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    if let Some(k) = var("AMPUP_MEMORY_EMBED_KEY") {
-        return Ok(k.trim().to_string());
+    if let Some(k) = settings::EMBED_KEY.given() {
+        return Ok(k);
     }
-    if let Some(f) = var("AMPUP_MEMORY_EMBED_KEY_FILE") {
+    if let Some(f) = settings::EMBED_KEY_FILE.given() {
         return Ok(std::fs::read_to_string(&f)
             .with_context(|| format!("AMPUP_MEMORY_EMBED_KEY_FILE {f}"))?
             .trim()
@@ -472,7 +456,7 @@ fn split_into_pieces(texts: &[String], max_bytes: usize) -> (Vec<Vec<usize>>, Ve
 pub fn model_dir() -> std::path::PathBuf {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     var("HF_HOME")
-        .or_else(|| var("AMPUP_MEMORY_MODEL_DIR"))
+        .or_else(|| settings::MODEL_DIR.given())
         .unwrap_or_else(|| {
             format!(
                 "{}/.cache/memstore/models",

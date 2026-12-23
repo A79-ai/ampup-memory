@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::settings::{AUTOSTART, CLIENT_UPDATE, LOCAL_PORT, PERSONAL, VERSION};
+use crate::settings::{self, AUTOSTART, CLIENT_UPDATE, LOCAL_PORT, PERSONAL, VERSION};
 
 /// The local server's port unless [`LOCAL_PORT`] or personal mode's file names another ([`port`]).
 pub const PORT: u16 = 8080;
@@ -194,7 +194,7 @@ pub fn loopback(url: &str) -> bool {
 }
 /// Names a file a process writes its output (stdout and stderr) to, capped: set by the service's unit and by
 /// `serve --local --background`.
-pub const LOG_VAR: &str = "AMPUP_MEMORY_LOG_FILE";
+pub const LOG_VAR: &str = settings::LOG_FILE.name;
 /// Held while a start is under way, by the starter `serve --local --background` until its server is ready (or it
 /// gives up), so sessions starting at once start one server between them.
 const LOCK: &str = "autostart.lock";
@@ -209,20 +209,20 @@ pub const SOURCE_TOKENS: &[&str] = &["SLACK_BOT_TOKEN"];
 /// model's (kept in `llm.json`), the client's own and the installer's; and the names of those left out as secrets.
 pub fn carried_env() -> (Vec<(String, String)>, Vec<String>) {
     const NOT_THE_SERVERS: &[&str] = &[
-        "AMPUP_MEMORY_LLM",
-        "AMPUP_MEMORY_LLM_URL",
-        "AMPUP_MEMORY_LLM_MODEL",
-        "AMPUP_MEMORY_LLM_KEY",
-        crate::settings::LLM_KEY_FILE.name,
-        "AMPUP_MEMORY_LLM_COMMAND",
-        "AMPUP_MEMORY_URL",
-        "AMPUP_MEMORY_TOKEN",
-        "AMPUP_MEMORY_CONTEXT",
-        "AMPUP_MEMORY_ORG",
-        "AMPUP_MEMORY_TEAM",
-        "AMPUP_MEMORY_CONFIG_DIR",
+        settings::LLM.name,
+        settings::LLM_URL.name,
+        settings::LLM_MODEL.name,
+        settings::LLM_KEY.name,
+        settings::LLM_KEY_FILE.name,
+        settings::LLM_COMMAND.name,
+        settings::URL.name(),
+        settings::TOKEN.name(),
+        settings::CONTEXT.name(),
+        settings::ORG.name(),
+        settings::TEAM.name(),
+        settings::CONFIG_DIR.name(),
         CLIENT_UPDATE.name(),
-        "AMPUP_MEMORY_SCOPE",
+        settings::SCOPE.name(),
         VERSION.name(),
         "AMPUP_MEMORY_REPO",
         AUTOSTART.name(),
@@ -299,8 +299,8 @@ fn personal_kept(name: &str) -> bool {
 
 /// Set on a server started from here in personal mode: embeddings computed on this machine, no telemetry.
 pub const PERSONAL_SETTINGS: &[(&str, &str)] = &[
-    ("AMPUP_MEMORY_EMBED", "local"),
-    ("AMPUP_MEMORY_TELEMETRY", "off"),
+    (settings::EMBED.name, "local"),
+    (settings::TELEMETRY.name, "off"),
 ];
 
 /// Whether a session's start may start the local server: on unless [`AUTOSTART`] says no (in personal mode too:
@@ -328,15 +328,15 @@ fn server_bin() -> Option<PathBuf> {
         return Some(me);
     }
     let file = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file());
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-    let install_dir = var("AMPUP_MEMORY_INSTALL_DIR")
+    let install_dir = settings::INSTALL_DIR
+        .given()
         .map(PathBuf::from)
         .or_else(|| crate::naming::home_dir().map(|h| h.join(".local").join("bin")));
     let installed = install_dir.map(|d| d.join(crate::naming::BIN));
     if let Some(b) = installed.filter(|b| file(b)) {
         return Some(b);
     }
-    std::env::split_paths(&var("PATH")?)
+    std::env::split_paths(&std::env::var_os("PATH").filter(|p| !p.is_empty())?)
         .map(|d| d.join(crate::naming::BIN))
         .find(|b| file(b))
 }

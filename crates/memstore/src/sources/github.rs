@@ -96,6 +96,15 @@ struct Login {
     login: String,
 }
 
+/// Where GitHub's API is, with no slash at its end.
+pub(super) fn api() -> String {
+    crate::settings::GITHUB_API
+        .given()
+        .unwrap_or_else(|| "https://api.github.com".into())
+        .trim_end_matches('/')
+        .to_string()
+}
+
 /// One page of a repository's issues and pull requests changed since `since`, oldest first.
 async fn issues_since(
     repo: &str,
@@ -103,13 +112,8 @@ async fn issues_since(
     since: &str,
     page: u32,
 ) -> Result<Vec<Issue>> {
-    let base = std::env::var("AMPUP_MEMORY_GITHUB_API")
-        .unwrap_or_else(|_| "https://api.github.com".into());
     let mut req = http()
-        .get(format!(
-            "{}/repos/{repo}/issues",
-            base.trim_end_matches('/')
-        ))
+        .get(format!("{}/repos/{repo}/issues", api()))
         .query(&[
             ("state", "all"),
             ("sort", "updated"),

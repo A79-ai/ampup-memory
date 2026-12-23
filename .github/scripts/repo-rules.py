@@ -55,79 +55,37 @@ UNIT_TESTS = {
 # is without its AMPUP_MEMORY_; one in {braces} is built where it is read.
 SETTINGS = "crates/memstore-client/src/settings.rs"
 SETTINGS_LEFT = {
-    "crates/memstore/src/agent/support.rs":
-        "ADMIN_KEY API_KEYS CALLER_IDENTITY CATALOG_REFRESH_SECS EMBED EMBED_DIMS EMBED_KEY EMBED_KEY_FILE "
-        "EMBED_MODEL FLAG_FAST FLAG_SLOW FN_SECRET GLUE_DATABASE_PREFIX JWT_SECRET MAX_STALENESS_MS METRICS_PORT "
-        "MODEL_TIMEOUT_SECS OIDC_CLIENT_SECRET PLATFORM RATE_LIMIT SECRET_KEY TELEMETRY TELEMETRY_INTERVAL_SECS "
-        "TELEMETRY_INVENTORY_SECS",
-    "crates/memstore/src/agent.rs": "EMBED EMBED_DIMS EMBED_MODEL FLAG_ FLAG_{}",
-    "crates/memstore/src/answer.rs": "ANSWER_AT",
-    "crates/memstore/src/cloud_build.rs": "CLOUD_BIN CLOUD_URL PLATFORM TARGET",
-    "crates/memstore/src/deployment.rs": "DEPLOYMENT_CREDENTIAL",
-    "crates/memstore/src/digest.rs": "PUBLIC_URL",
-    "crates/memstore/src/extract/batch.rs": "BATCH_GATHER_SECS BATCH_MAX_MB BATCH_MAX_REQUESTS",
-    "crates/memstore/src/extract/cache.rs": "MODEL_CACHE",
-    "crates/memstore/src/extract/calls.rs": "CALL_SETTLE_MINUTES",
-    "crates/memstore/src/extract/command.rs": "LLM_PARALLEL",
-    "crates/memstore/src/extract/mod.rs":
-        "CALL_BATCH DIRECTORY EXTRACT_GOAL_BLIND EXTRACT_SESSIONS EXTRACT_THINKING EXTRACT_WHAT_HAPPENED",
-    "crates/memstore/src/extract/worth.rs": "EXTRACT_JUDGE",
-    "crates/memstore/src/harness/dataset.rs": "DATASETS",
-    "crates/memstore/src/mail.rs": "MAIL_FROM MAIL_URL",
-    "crates/memstore/src/main.rs":
-        "BACKFILL_REDO DREAM_SCHEDULE_TICK EVAL_GROUPS EXTRACT_PRICE SERVE_BIND TELEMETRY_MIRROR TOKEN URL",
-    "crates/memstore/src/people/cli.rs": "ADMIN_KEY API_KEY API_KEYS OIDC_CLIENT_SECRET",
-    "crates/memstore/src/provision.rs": "CALLER_IDENTITY INDEX_URI PLATFORM SERVE_BIND WHOAMI_FUNCTION",
-    "crates/memstore/src/server/join.rs": "PUBLIC_URL",
-    "crates/memstore/src/server/lobby.rs": "PUBLIC_URL",
-    "crates/memstore/src/server/mod.rs":
-        "ALLOWED_ORIGINS ALLOW_LOCAL_ISSUERS API_KEYS AUTH0_CLIENT_IDS AUTH0_CLI_CALLBACK_PORT AUTH0_CLI_CLIENT_ID "
-        "AUTH0_ISSUER AUTH0_OPERATORS_ORG BIGQUERY_CALLER BYOK CALLER_IDENTITY DEPLOYMENT_CREDENTIAL DIRECTORY "
-        "DISABLED_FILE EXTRACT_SECS FN_PORT FN_SECRET IAP_AUDIENCE ID_AUDIENCE INBOX_TABLE JWT_AUDIENCE "
-        "JWT_GROUPS_CLAIM JWT_ISSUER JWT_JWKS_URL JWT_ORG_CLAIM JWT_PUBLIC_KEY JWT_REQUIRE_VERIFIED_EMAIL JWT_SECRET "
-        "JWT_USER_CLAIMS OIDC_AUDIENCE OIDC_CLI_CALLBACK_PORT OIDC_CLI_CLIENT_ID OIDC_CLI_CLIENT_SECRET OIDC_ISSUER "
-        "ORG PRIVATE_ISSUER_CA PRIVATE_ISSUER_HOSTS PUBLIC_URL SERVE_ANY_SCOPE SERVE_BIND SIGNUP_URL TEAM_CSV "
-        "TELEMETRY_INTERVAL_SECS TELEMETRY_INVENTORY_SECS WHOAMI_FUNCTION WRITER_LEASE",
-    "crates/memstore/src/server/ratelimit.rs": "RATE_LIMIT",
-    "crates/memstore/src/server/wrapped_email.rs": "WRAPPED_HUBSPOT",
-    "crates/memstore/src/sources/github.rs": "GITHUB_API",
-    "crates/memstore/src/sources/github_prs.rs": "GITHUB_API GITHUB_REVIEW_BOT",
-    "crates/memstore/src/sources/sentry.rs": "SENTRY_TOKEN_FILE SENTRY_URL",
-    "crates/memstore/src/sources/skills.rs": "GITHUB_API GITHUB_RAW",
-    "crates/memstore/src/sources/slack.rs": "SLACK_API",
-    "crates/memstore/src/telemetry.rs": "DEPLOYMENT_CREDENTIAL TELEMETRY TELEMETRY_MIRROR",
-    "crates/memstore-client/src/client.rs": "CONFIG_DIR CONTEXT LAUNCHER LOGIN_PORT ORG TEAM TOKEN URL",
-    "crates/memstore-client/src/hook.rs": "CONSOLE_URL HOOK_DETACHED ORG SCOPE TEAM TOKEN URL",
-    "crates/memstore-client/src/hook_install.rs": "ORG SCOPE TEAM TOKEN URL",
-    "crates/memstore-client/src/index.rs": "CONSOLE_URL",
+    "crates/memstore-client/src/client.rs": "LAUNCHER LOGIN_PORT",
+    "crates/memstore-client/src/hook.rs": "HOOK_DETACHED",
     "crates/memstore-client/src/init.rs": "OTEL_INIT",
-    "crates/memstore-client/src/init/telemetry.rs": "ORG URL",
-    "crates/memstore-client/src/local.rs":
-        "CONFIG_DIR CONTEXT DEFAULT_SERVER EMBED INSTALL INSTALL_DIR LLM LLM_COMMAND LLM_KEY LLM_MODEL LLM_URL "
-        "LOG_FILE ORG REPO SCOPE TEAM TELEMETRY TOKEN URL",
+    "crates/memstore-client/src/local.rs": "DEFAULT_SERVER INSTALL REPO",
     "crates/memstore-client/src/main.rs": "API_KEY HOOK_DETACHED",
-    "crates/memstore-client/src/update.rs": "CLIENT_UPDATED INSTALL INSTALL_DIR REPO",
+    "crates/memstore-client/src/update.rs": "CLIENT_UPDATED INSTALL REPO",
     "crates/memstore-core/src/auth/fetch.rs": "PRIVATE_ISSUER_CA",
     "crates/memstore-core/src/auth/iap.rs": "IAP_AUDIENCE IAP_JWKS_URL IAP_KEYS_TTL_SECS",
     "crates/memstore-core/src/auth/oidc.rs": "OIDC_ISSUER",
     "crates/memstore-core/src/auth/secret.rs": "IDP_SECRET_ SECRET_KEY",
     "crates/memstore-core/src/auth/tokens.rs": "API_KEYS AUTH0_ISSUER JWT_PUBLIC_KEY SUPER_ADMINS",
-    "crates/memstore-core/src/conflicts.rs": "CONFLICTS",
-    "crates/memstore-core/src/freshness.rs": "FRESHNESS FRESHNESS_MARKS",
-    "crates/memstore-core/src/genai_trace.rs": "TRACE_ORGS",
-    "crates/memstore-core/src/platform.rs": "GLUE_DATABASE_PREFIX",
-    "crates/memstore-core/src/search/embed.rs":
-        "EMBED EMBED_DIMS EMBED_KEY EMBED_KEY_FILE EMBED_MODEL EMBED_URL MODEL_DIR",
-    "crates/memstore-core/src/search/embed_cache.rs": "EMBED_CACHE",
-    "crates/memstore-core/src/search/mod.rs": "EMBED_DELAY_MS",
-    "crates/memstore-core/src/search/ort_lib.rs": "ORT_URL",
-    "crates/memstore-core/src/search/passages.rs": "CHUNK_BYTES CHUNK_OVERLAP",
-    "crates/memstore-core/src/usage.rs": "BYOK",
-    "crates/memstore-core/src/workspace.rs": "MAX_EPISODES",
     "crates/memstore-core/src/writer.rs": "WRITER_LEASE_IDENTITY_BUCKET",
-    "crates/memstore-front/src/engine.rs": "EMBED EXTRACT_GOAL_BLIND TELEMETRY",
     "crates/memstore-front/src/origins.rs": "ALLOWED_ORIGINS",
-    "crates/memstore-front/src/personal/status.rs": "DEPLOYMENT_CREDENTIAL EMBED LOG_FILE TELEMETRY",
+    "crates/memstore/src/agent.rs": "EMBED EMBED_DIMS EMBED_MODEL FLAG_ FLAG_{}",
+    "crates/memstore/src/agent/support.rs":
+        "API_KEYS CALLER_IDENTITY FN_SECRET JWT_SECRET OIDC_CLIENT_SECRET SECRET_KEY",
+    "crates/memstore/src/cloud_build.rs": "TARGET",
+    "crates/memstore/src/digest.rs": "PUBLIC_URL",
+    "crates/memstore/src/extract/mod.rs": "DIRECTORY",
+    "crates/memstore/src/main.rs": "SERVE_BIND",
+    "crates/memstore/src/people/cli.rs": "API_KEY API_KEYS OIDC_CLIENT_SECRET",
+    "crates/memstore/src/provision.rs": "CALLER_IDENTITY INDEX_URI PLATFORM SERVE_BIND WHOAMI_FUNCTION",
+    "crates/memstore/src/server/join.rs": "PUBLIC_URL",
+    "crates/memstore/src/server/lobby.rs": "PUBLIC_URL",
+    "crates/memstore/src/server/mod.rs":
+        "ALLOWED_ORIGINS ALLOW_LOCAL_ISSUERS API_KEYS AUTH0_CLIENT_IDS AUTH0_CLI_CALLBACK_PORT AUTH0_CLI_CLIENT_ID "
+        "AUTH0_ISSUER AUTH0_OPERATORS_ORG BIGQUERY_CALLER CALLER_IDENTITY DIRECTORY DISABLED_FILE FN_PORT FN_SECRET "
+        "IAP_AUDIENCE ID_AUDIENCE INBOX_TABLE JWT_AUDIENCE JWT_GROUPS_CLAIM JWT_ISSUER JWT_JWKS_URL JWT_ORG_CLAIM "
+        "JWT_PUBLIC_KEY JWT_REQUIRE_VERIFIED_EMAIL JWT_SECRET JWT_USER_CLAIMS OIDC_AUDIENCE OIDC_CLI_CALLBACK_PORT "
+        "OIDC_CLI_CLIENT_ID OIDC_CLI_CLIENT_SECRET OIDC_ISSUER ORG PRIVATE_ISSUER_CA PRIVATE_ISSUER_HOSTS PUBLIC_URL "
+        "SERVE_ANY_SCOPE SERVE_BIND SIGNUP_URL TEAM_CSV WHOAMI_FUNCTION WRITER_LEASE",
 }
 SETTINGS_GUIDE = "docs/guide/configuration.md"
 
@@ -281,7 +239,8 @@ SETTING_GIVEN = re.compile(r"\.env(?:_remove)?\(\s*$")
 
 
 def settings_in(src):
-    """The settings `src` names in code, without their prefix."""
+    """The settings `src` names in code, without their prefix: not in its tests, which name them as a person does."""
+    src = src.split("\n#[cfg(test)]\nmod tests {")[0]
     src = re.sub(r"^\s*//.*$", "", src, flags=re.M)
     names = {m.group(1) for m in SETTING.finditer(src) if not SETTING_GIVEN.search(src[max(0, m.start() - 60):m.start()])}
     return names - {""}

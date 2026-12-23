@@ -9,6 +9,8 @@
 use anyhow::{Context, Result};
 use serde_json::json;
 
+use crate::settings;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
     Resend,
@@ -26,7 +28,7 @@ pub struct Mailer {
 /// The sender the environment configures, if it configures one.
 pub fn from_env() -> Option<Mailer> {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let from = var("AMPUP_MEMORY_MAIL_FROM")?;
+    let from = settings::MAIL_FROM.given()?;
     let (provider, key) = var("RESEND_API_KEY")
         .map(|k| (Provider::Resend, k))
         .or_else(|| var("MAILERSEND_API_KEY").map(|k| (Provider::MailerSend, k)))?;
@@ -82,10 +84,7 @@ impl Mailer {
                        "text": text, "html": html}),
             ),
         };
-        let url = std::env::var("AMPUP_MEMORY_MAIL_URL")
-            .ok()
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| url.to_string());
+        let url = settings::MAIL_URL.given().unwrap_or_else(|| url.into());
         let mut req = crate::deployment::client()
             .post(&url)
             .bearer_auth(&self.key)

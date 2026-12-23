@@ -22,14 +22,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest;
 
+use crate::settings;
+
 /// The settings of a context.
 pub const KEYS: [&str; 4] = ["server", "org", "team", "user"];
 
 pub fn config_dir() -> PathBuf {
-    match std::env::var("AMPUP_MEMORY_CONFIG_DIR") {
-        Ok(d) if !d.is_empty() => PathBuf::from(d),
-        _ => crate::naming::current_state_dir(),
-    }
+    settings::CONFIG_DIR
+        .given()
+        .map_or_else(crate::naming::current_state_dir, PathBuf::from)
 }
 
 static CONTEXT_OVERRIDE: OnceLock<String> = OnceLock::new();
@@ -59,10 +60,10 @@ pub struct Context {
 
 /// The environment variables that name a memory: where, whose, and the token for it.
 pub const MEMORY_VARS: [&str; 4] = [
-    "AMPUP_MEMORY_URL",
-    "AMPUP_MEMORY_ORG",
-    "AMPUP_MEMORY_TEAM",
-    "AMPUP_MEMORY_TOKEN",
+    settings::URL.name(),
+    settings::ORG.name(),
+    settings::TEAM.name(),
+    settings::TOKEN.name(),
 ];
 
 /// Whether `ctx`, an org the person named at sign-in, sets aside the memory the environment names
@@ -72,9 +73,10 @@ pub fn chosen_over_env(ctx: &Context) -> bool {
     let (true, Some(server), Some(org)) = (ctx.chosen, ctx.get("server"), ctx.get("org")) else {
         return false;
     };
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let same = var("AMPUP_MEMORY_URL").is_some_and(|u| u.trim_end_matches('/') == server)
-        && var("AMPUP_MEMORY_ORG").is_none_or(|o| o == org);
+    let same = settings::URL
+        .given()
+        .is_some_and(|u| u.trim_end_matches('/') == server)
+        && settings::ORG.given().is_none_or(|o| o == org);
     !same
 }
 
@@ -161,11 +163,7 @@ impl Config {
         CONTEXT_OVERRIDE
             .get()
             .cloned()
-            .or_else(|| {
-                std::env::var("AMPUP_MEMORY_CONTEXT")
-                    .ok()
-                    .filter(|c| !c.is_empty())
-            })
+            .or_else(|| settings::CONTEXT.given())
             .or_else(|| self.current.clone())
     }
 
@@ -446,9 +444,8 @@ fn claims(jwt: &str) -> Value {
 pub fn join_target(addr: Option<&str>, org: Option<String>) -> Result<(String, Option<String>)> {
     let addr = match addr.map(str::trim).filter(|a| !a.is_empty()) {
         Some(a) => a.to_string(),
-        None => std::env::var("AMPUP_MEMORY_URL")
-            .ok()
-            .filter(|u| !u.trim().is_empty())
+        None => settings::URL
+            .given()
             .or_else(crate::local::default_server)
             .context("name the team's server: join <server> --org <org>")?,
     };
@@ -1287,11 +1284,10 @@ fn use_context(server: &str, org: &str, team: Option<&str>, chosen: bool) -> Res
     config.put_context(&name, ctx.clone());
     config.save()?;
     println!("Switched to context {name}");
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let Some(url) = var("AMPUP_MEMORY_URL") else {
+    let Some(url) = settings::URL.given() else {
         return Ok(());
     };
-    let here = var("AMPUP_MEMORY_ORG");
+    let here = settings::ORG.given();
     if url.trim_end_matches('/') == server && here.as_deref().is_none_or(|h| h == org) {
         return Ok(());
     }

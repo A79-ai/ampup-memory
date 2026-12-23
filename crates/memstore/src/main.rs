@@ -43,7 +43,7 @@ enum Cmd {
     DreamSchedule {
         #[arg(long)]
         scope: String,
-        #[arg(long, env = "AMPUP_MEMORY_DREAM_SCHEDULE_TICK")]
+        #[arg(long, env = memstore::settings::DREAM_SCHEDULE_TICK.name)]
         tick: String,
         #[arg(long, default_value_t = 600)]
         budget_seconds: u64,
@@ -419,7 +419,7 @@ doesn't ask)."
     /// with addresses, keys and emails blanked)
     SupportBundle {
         /// The engine (AMPUP_MEMORY_URL otherwise)
-        #[arg(long, env = "AMPUP_MEMORY_URL")]
+        #[arg(long, env = memstore::settings::URL.name())]
         engine: String,
         /// The operator's admin key, in a file (the agent's AMPUP_MEMORY_AGENT_ADMIN_KEY_FILE)
         #[arg(long, value_name = "FILE")]
@@ -537,8 +537,7 @@ doesn't ask)."
     },
     /// Read the history the scope schema's `extract` section names with what the schema offers now: episodes
     /// no version of it read are read whole, those an earlier version read are asked only what was added since.
-    /// Newest first, resumable; a second run reads nothing. Uses AMPUP_MEMORY_LLM;
-    /// AMPUP_MEMORY_EXTRACT_PRICE=<$/M in>,<$/M out> turns tokens into dollars
+    /// Newest first, resumable; a second run reads nothing. Uses AMPUP_MEMORY_LLM
     Backfill {
         scope: String,
         /// Count the episodes and estimate tokens and dollars; read nothing
@@ -547,9 +546,12 @@ doesn't ask)."
         /// At most this many episodes this run
         #[arg(long, default_value_t = 1000)]
         max_episodes: usize,
-        /// Stop once this many dollars are spent (needs AMPUP_MEMORY_EXTRACT_PRICE)
+        /// Stop once this many dollars are spent (needs --price)
         #[arg(long)]
         max_usd: Option<f64>,
+        /// The model's price, <input>,<output> in dollars per million tokens, which turns tokens into dollars
+        #[arg(long, value_name = "IN,OUT", value_parser = price)]
+        price: Option<(f64, f64)>,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -634,7 +636,7 @@ doesn't ask)."
     BackfillQuotes {
         scope: String,
         /// Recompute quotes that are already there
-        #[arg(long, env = "AMPUP_MEMORY_BACKFILL_REDO")]
+        #[arg(long, env = memstore::settings::BACKFILL_REDO.name)]
         redo: bool,
     },
     /// Load the embedding model and embed some text: checks an image's baked-in model, and fetches the local
@@ -863,7 +865,7 @@ struct AgentArgs {
     #[arg(long, env = memstore::settings::AGENT_CREDENTIAL_SECRET.name)]
     credential_secret: Option<String>,
     /// The engine's telemetry mirror, on a volume shared with it: lets drain_spool and clear_spool act
-    #[arg(long, env = "AMPUP_MEMORY_TELEMETRY_MIRROR")]
+    #[arg(long, env = memstore::settings::TELEMETRY_MIRROR.name)]
     telemetry_mirror: Option<PathBuf>,
     /// The control plane's public key (base64), when the credential doesn't pin it
     #[arg(long, env = memstore::settings::CONTROL_PLANE_KEY.name)]
@@ -1206,10 +1208,8 @@ async fn digest_from_server(c: &DigestCmd) -> Result<()> {
     let mut req = reqwest::Client::new()
         .post(format!("{}/digest/preview", server.trim_end_matches('/')))
         .json(&serde_json::json!({"person": person, "week": week}));
-    if let Ok(t) = std::env::var("AMPUP_MEMORY_TOKEN")
-        && !t.trim().is_empty()
-    {
-        req = req.bearer_auth(t.trim());
+    if let Some(t) = memstore::settings::TOKEN.given() {
+        req = req.bearer_auth(t);
     }
     if let Some(o) = org {
         req = req.header("x-memstore-org", o);
@@ -2192,17 +2192,12 @@ async fn qa_log(store: &Store, scope: &str) -> Result<()> {
     Ok(())
 }
 
-/// AMPUP_MEMORY_EXTRACT_PRICE: dollars per million input and output tokens (`3,15`), if set.
-fn extract_price() -> Result<Option<(f64, f64)>> {
-    match std::env::var("AMPUP_MEMORY_EXTRACT_PRICE") {
-        Ok(p) if !p.trim().is_empty() => {
-            let (i, o) = p.split_once(',').ok_or_else(|| {
-                anyhow::anyhow!("AMPUP_MEMORY_EXTRACT_PRICE is <$ per M input>,<$ per M output>")
-            })?;
-            Ok(Some((i.trim().parse::<f64>()?, o.trim().parse::<f64>()?)))
-        }
-        _ => Ok(None),
-    }
+/// `3,15`: dollars per million input and output tokens.
+fn price(p: &str) -> Result<(f64, f64)> {
+    let (i, o) = p
+        .split_once(',')
+        .ok_or_else(|| anyhow::anyhow!("it is <$ per M input>,<$ per M output>"))?;
+    Ok((i.trim().parse()?, o.trim().parse()?))
 }
 
 /// `memstore compact-ledger`: each step on stderr as it goes; the rows and their checksum before and after, and the
@@ -2872,10 +2867,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             dry_run,
             max_episodes,
             max_usd,
+            price,
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
-            return backfill(&store, scope, *dry_run, *max_episodes, *max_usd).await;
+            return backfill(&store, scope, *dry_run, *max_episodes, *max_usd, *price).await;
         }
         Cmd::Compile {
             scope,
@@ -3609,8 +3605,9 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             dry_run,
             max_episodes,
             max_usd,
+            price,
             ..
-        } => backfill(&store, &scope, dry_run, max_episodes, max_usd).await?,
+        } => backfill(&store, &scope, dry_run, max_episodes, max_usd, price).await?,
         Cmd::Advice {
             scope,
             acl,
@@ -3944,9 +3941,9 @@ async fn backfill(
     dry_run: bool,
     max_episodes: usize,
     max_usd: Option<f64>,
+    price: Option<(f64, f64)>,
 ) -> Result<()> {
     let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
-    let price = extract_price()?;
     let opts = memstore::extract::goals::Backfill {
         dry_run,
         max_episodes,
@@ -4309,7 +4306,7 @@ async fn search_batch(
     output: &std::path::Path,
 ) -> Result<()> {
     use std::io::{BufRead, Write};
-    let groups = std::env::var("AMPUP_MEMORY_EVAL_GROUPS").unwrap_or_default();
+    let groups = memstore::settings::EVAL_GROUPS.given().unwrap_or_default();
     let groups: Vec<&str> = groups
         .split(',')
         .map(str::trim)

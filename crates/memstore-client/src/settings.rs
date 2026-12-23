@@ -247,6 +247,12 @@ const ROLE_SWITCH: Kind<bool> = Kind {
     parse: |v| (SWITCH.parse)(v).or_else(|| (PROVIDER.parse)(v).map(|_| true)),
 };
 
+const EMBEDDER: Kind<&'static str> = word("local, openai, openrouter or off", |v| {
+    ["local", "openai", "openrouter", "off"]
+        .into_iter()
+        .find(|w| v.eq_ignore_ascii_case(w))
+});
+
 const DECISIONS: Kind<&'static str> = Kind {
     expected: "openai, openrouter or off",
     parse: |v| {
@@ -279,6 +285,12 @@ impl<T: Clone> Setting<T> {
     /// anything reads one, so here that is a panic, not a default taken in silence.
     pub fn given(&self) -> Option<T> {
         self.read().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`Setting::given`], and none where the value can't be read: for what a hook or a client reads too, which no
+    /// [`check`] has gone before.
+    pub fn readable(&self) -> Option<T> {
+        self.read().ok().flatten()
     }
 
     /// Its value, else its default: for a setting whose row has one.
@@ -358,6 +370,9 @@ settings! {
     WAREHOUSE = "AMPUP_MEMORY_WAREHOUSE": String, TEXT, None, plain, "Where the rest and local catalogs keep tables; on aws, s3:// and S3_BUCKET unless set.";
     REST_URI = "AMPUP_MEMORY_REST_URI": String, TEXT, None, plain, "The rest catalog's address.";
     REST_PROPS = "AMPUP_MEMORY_REST_PROPS": String, TEXT, None, secret, "More properties of the rest catalog and its storage, key=value;key=value.";
+    GLUE_DATABASE_PREFIX = "AMPUP_MEMORY_GLUE_DATABASE_PREFIX": String, TEXT, None, plain, "What each Glue database's name starts with, so installs can share one AWS account.";
+    CLOUD_BIN = "AMPUP_MEMORY_CLOUD_BIN": String, TEXT, None, plain, "The cloud build a slim one runs in its place; unset, the release's, fetched once.";
+    CLOUD_URL = "AMPUP_MEMORY_CLOUD_URL": String, TEXT, None, plain, "Where the cloud build is fetched from; unset, the release on GitHub.";
     // Maintenance.
     COMPACT = "AMPUP_MEMORY_COMPACT": bool, SWITCH, Some(true), plain, "Merge tables' small files, by night and by day; off stops every compaction.";
     COMPACT_MAX_FILES = "AMPUP_MEMORY_COMPACT_MAX_FILES": usize, at_least::<200>("a whole number, 200 or more"), Some(20_000), plain, "The most data files of a table the nightly window compacts.";
@@ -386,6 +401,16 @@ settings! {
     WARM_SKIP = "AMPUP_MEMORY_WARM_SKIP": String, TEXT, None, plain, "Orgs the start never warms: names, a trailing * matching any ending.";
     AUDIT_SINK = "AMPUP_MEMORY_AUDIT_SINK": String, TEXT, None, plain, "Where audit events are copied: stdout, file:<path> or an https URL.";
     AUDIT_SINK_TOKEN = "AMPUP_MEMORY_AUDIT_SINK_TOKEN": String, TEXT, None, secret, "The bearer token sent to an https audit sink.";
+    MAX_EPISODES = "AMPUP_MEMORY_MAX_EPISODES": u64, positive(), None, plain, "The most episodes this deployment holds, across every org and team; unset, no cap.";
+    LOG_FILE = "AMPUP_MEMORY_LOG_FILE": String, TEXT, None, plain, "The file the process writes its output to, capped; unset, stdout and stderr.";
+    // What the deployment tells its control plane, and what model calls are traced to.
+    DEPLOYMENT_CREDENTIAL = "AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL": String, TEXT, None, plain, "The file enrolling the deployment wrote, by which it reports to its control plane; unset, it reports nothing.";
+    TELEMETRY = "AMPUP_MEMORY_TELEMETRY": bool, SWITCH, Some(true), plain, "Report counts and conditions to the control plane, where there is a deployment credential.";
+    TELEMETRY_MIRROR = "AMPUP_MEMORY_TELEMETRY_MIRROR": String, TEXT, None, plain, "A copy of each report sent, with the spool beside it; unset, telemetry.jsonl beside the credential.";
+    TELEMETRY_INTERVAL_SECS = "AMPUP_MEMORY_TELEMETRY_INTERVAL_SECS": u64, whole(), Some(60), plain, "How often the deployment reports its state; 5 at least.";
+    TELEMETRY_INVENTORY_SECS = "AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS": u64, whole(), Some(3600), plain, "How often what it holds is counted for a report; 60 at least.";
+    BYOK = "AMPUP_MEMORY_BYOK": bool, SWITCH, Some(false), plain, "Count model tokens and answers as on the customer's own model key.";
+    TRACE_ORGS = "AMPUP_MEMORY_TRACE_ORGS": String, TEXT, None, plain, "The orgs whose model calls are traced, comma-separated, where a trace endpoint is set; unset, every org's.";
     // Administering a local server.
     ADMIN_KEY = "AMPUP_MEMORY_ADMIN_KEY": String, TEXT, None, secret, "A server's admin key: what a local server's first start makes its own from, and what the client signs in with.";
     ADMIN_URL = "AMPUP_MEMORY_ADMIN_URL": String, TEXT, None, plain, "The server `ampup-memory-client admin` administers, with AMPUP_MEMORY_ADMIN_KEY; unset, the one saved by admin login.";
@@ -414,9 +439,24 @@ settings! {
     DECIDE_MODEL = "AMPUP_MEMORY_DECIDE_MODEL": String, TEXT, None, plain, "The decisions model.";
     DECIDE_URL = "AMPUP_MEMORY_DECIDE_URL": String, TEXT, None, plain, "The address the decisions model is asked at; unset, its vendor's own.";
     DECIDE_KEY = "AMPUP_MEMORY_DECIDE_KEY": String, TEXT, None, secret, "The key the decisions model's address is sent; unset, its vendor's variable, for the vendor's own address alone.";
+    LLM_PARALLEL = "AMPUP_MEMORY_LLM_PARALLEL": usize, positive(), Some(2), plain, "Runs of a model's CLI at once, across every role.";
     EXTRACT_PARALLEL = "AMPUP_MEMORY_EXTRACT_PARALLEL": usize, positive(), Some(8), plain, "Extraction requests in flight at once.";
     MODEL_TIMEOUT_SECS = "AMPUP_MEMORY_MODEL_TIMEOUT_SECS": u64, whole(), Some(600), plain, "The longest one model request or CLI run may take, reply included.";
+    EXTRACT_GOAL_BLIND = "AMPUP_MEMORY_EXTRACT_GOAL_BLIND": bool, SWITCH, None, plain, "Read every scope's episodes for facts, or none; unset, each scope's extract setting says.";
+    EXTRACT_SESSIONS = "AMPUP_MEMORY_EXTRACT_SESSIONS": bool, SWITCH, Some(true), plain, "Read the record of each session that ended in the last week for facts, once.";
+    EXTRACT_THINKING = "AMPUP_MEMORY_EXTRACT_THINKING": bool, SWITCH, Some(true), plain, "Let Claude models think before they answer.";
+    EXTRACT_JUDGE = "AMPUP_MEMORY_EXTRACT_JUDGE": bool, SWITCH, Some(true), plain, "Have a decisions model drop the extracted facts not worth keeping.";
+    CALL_BATCH = "AMPUP_MEMORY_CALL_BATCH": bool, SWITCH, Some(true), plain, "Read recorded calls through the model API's batches, where it has them.";
+    MODEL_CACHE = "AMPUP_MEMORY_MODEL_CACHE": String, TEXT, None, plain, "Where model replies are kept: a directory, gs://…, s3://… or off; unset, nowhere on a hosted server.";
     // Embeddings and search.
+    EMBED = "AMPUP_MEMORY_EMBED": &'static str, EMBEDDER, None, plain, "Whose model embeds text: local, openai, openrouter or off; unset, by the keys there are.";
+    EMBED_MODEL = "AMPUP_MEMORY_EMBED_MODEL": String, TEXT, None, plain, "The embedding model; unset, the provider's usual one.";
+    EMBED_DIMS = "AMPUP_MEMORY_EMBED_DIMS": i32, positive(), None, plain, "The embedding model's width; unset, what the engine knows of it.";
+    EMBED_URL = "AMPUP_MEMORY_EMBED_URL": String, TEXT, None, plain, "The address of the embeddings API; unset, the provider's own.";
+    EMBED_KEY = "AMPUP_MEMORY_EMBED_KEY": String, TEXT, None, secret, "The embeddings API's key; unset, the provider's own variable.";
+    EMBED_KEY_FILE = "AMPUP_MEMORY_EMBED_KEY_FILE": String, TEXT, None, plain, "A file holding AMPUP_MEMORY_EMBED_KEY.";
+    EMBED_CACHE = "AMPUP_MEMORY_EMBED_CACHE": String, TEXT, None, plain, "Where computed vectors are kept: a directory, gs://…, s3://… or off; unset, nowhere on a hosted server.";
+    MODEL_DIR = "AMPUP_MEMORY_MODEL_DIR": String, TEXT, None, plain, "Where local embedding models are kept; unset, ~/.cache/memstore/models.";
     EMBED_QUERY_TIMEOUT_MS = "AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS": u64, whole(), Some(1000), plain, "How long one try at embedding a search's query through an API may take.";
     EMBED_INPUT_BYTES = "AMPUP_MEMORY_EMBED_INPUT_BYTES": usize, at_least::<MIN_EMBED_INPUT_BYTES>("a whole number, 3000 or more"), None, plain, "The most bytes one embedding input holds before it is cut; unset, by the model's own limit.";
     INDEX_URI = "AMPUP_MEMORY_INDEX_URI": String, TEXT, None, plain, "Where search indexes live: a path, gs://… or s3://…; unset, ~/.cache/memstore/index.";
@@ -426,6 +466,9 @@ settings! {
     INDEX_PASSAGE_ROWS = "AMPUP_MEMORY_INDEX_PASSAGE_ROWS": usize, whole(), Some(50_000), plain, "Passage rows kept in memory.";
     PASSAGE_DEDUPE = "AMPUP_MEMORY_PASSAGE_DEDUPE": &'static str, DEDUPE, Some("off"), plain, "The passage index that holds each text once: on, off, or build (kept up to date but not read).";
     CHUNKING = "AMPUP_MEMORY_CHUNKING": bool, CHUNK_SWITCH, Some(true), plain, "Index episodes in chunks; off, each whole.";
+    FRESHNESS = "AMPUP_MEMORY_FRESHNESS": bool, SWITCH, Some(false), plain, "Mark facts that have gone stale as reads serve them, where no org or team says.";
+    FRESHNESS_MARKS = "AMPUP_MEMORY_FRESHNESS_MARKS": String, TEXT, None, plain, "Which marks reads give, of later, overdue and stale; unset, later and overdue.";
+    CONFLICTS = "AMPUP_MEMORY_CONFLICTS": bool, SWITCH, Some(false), plain, "Record facts that disagree and mark them as reads serve them, where no org or team says.";
     // Advice and sessions.
     ADVICE_SECS = "AMPUP_MEMORY_ADVICE_SECS": u64, whole(), Some(600), plain, "How often the server learns advice; 0 never.";
     ADVICE_MIN_NEW = "AMPUP_MEMORY_ADVICE_MIN_NEW": u64, whole(), Some(10), plain, "New rewarded runs before a learn.";
@@ -464,10 +507,25 @@ settings! {
     DREAM_WAIT_DAYS = "AMPUP_MEMORY_DREAM_WAIT_DAYS": u64, DAYS_OR_OFF, Some(7), plain, "Days an unsure decision waits for a person before it applies; 0 or off, forever.";
     DREAM_SCHEDULER = "AMPUP_MEMORY_DREAM_SCHEDULER": &'static str, SCHEDULER, Some("internal"), plain, "What starts passes: internal, this server; kubernetes, a CronJob.";
     DREAM_JOB_TEMPLATE = "AMPUP_MEMORY_DREAM_JOB_TEMPLATE": String, TEXT, None, plain, "The pod template file dreams are launched from as Kubernetes Jobs.";
+    DREAM_SCHEDULE_TICK = "AMPUP_MEMORY_DREAM_SCHEDULE_TICK": String, TEXT, None, plain, "What names a scheduled pass, so the CronJob's retry isn't a second one: dream-schedule's --tick.";
     PRUNE = "AMPUP_MEMORY_PRUNE": &'static str, PRUNING, Some("on"), plain, "Retire stored text its replacement holds whole: on, dry-run (plan and log) or off.";
     // Recordings.
     TRANSCRIBE = "AMPUP_MEMORY_TRANSCRIBE": &'static str, TRANSCRIBER, Some("off"), plain, "The service that transcribes recordings added in Studio: elevenlabs, with ELEVENLABS_API_KEY, or off.";
     TRANSCRIBE_TIMEOUT_SECS = "AMPUP_MEMORY_TRANSCRIBE_TIMEOUT_SECS": u64, whole(), Some(120), plain, "How long transcribing a recording added in one request may take; at least 5.";
+    // Sources, and other services.
+    GITHUB_API = "AMPUP_MEMORY_GITHUB_API": String, TEXT, None, plain, "GitHub's API, for a GitHub Enterprise server; unset, https://api.github.com.";
+    GITHUB_RAW = "AMPUP_MEMORY_GITHUB_RAW": String, TEXT, None, plain, "Where a public repository's files are read; unset, https://raw.githubusercontent.com.";
+    GITHUB_REVIEW_BOT = "AMPUP_MEMORY_GITHUB_REVIEW_BOT": String, TEXT, None, plain, "How a review bot that posts from a person's account opens its reviews, so they count as a bot's.";
+    SLACK_API = "AMPUP_MEMORY_SLACK_API": String, TEXT, None, plain, "Slack's API; unset, https://slack.com.";
+    SENTRY_URL = "AMPUP_MEMORY_SENTRY_URL": String, TEXT, None, plain, "Sentry's address, after SENTRY_URL; unset, sentry-cli's, else https://sentry.io.";
+    SENTRY_TOKEN_FILE = "AMPUP_MEMORY_SENTRY_TOKEN_FILE": String, TEXT, None, plain, "A file holding the Sentry token, where SENTRY_AUTH_TOKEN is unset.";
+    MAIL_FROM = "AMPUP_MEMORY_MAIL_FROM": String, TEXT, None, plain, "Who mail is from, like AmpUp Memory <memory@example.com>; unset, none is sent.";
+    MAIL_URL = "AMPUP_MEMORY_MAIL_URL": String, TEXT, None, plain, "Where the mail provider's requests go; unset, to the provider.";
+    WRAPPED_HUBSPOT = "AMPUP_MEMORY_WRAPPED_HUBSPOT": String, TEXT, None, plain, "The HubSpot form Wrapped's email addresses go to, <portal>/<form>; unset, the log alone.";
+    // Jobs and measurements run by hand.
+    BACKFILL_REDO = "AMPUP_MEMORY_BACKFILL_REDO": String, TEXT, None, plain, "backfill-quotes' --redo: recompute the quotes there are.";
+    DATASETS = "AMPUP_MEMORY_DATASETS": String, TEXT, None, plain, "Where eval datasets are kept, gs://bucket/prefix.";
+    EVAL_GROUPS = "AMPUP_MEMORY_EVAL_GROUPS": String, TEXT, None, plain, "The groups search-batch's searches run in, comma-separated; unset, none.";
     // The deployment agent. Its command line reads these (`env =` in AgentArgs), and says what is wrong with one.
     AGENT_STATE = "AMPUP_MEMORY_AGENT_STATE": String, TEXT, None, plain, "Where the agent keeps its state.";
     AGENT_CREDENTIAL_SECRET = "AMPUP_MEMORY_AGENT_CREDENTIAL_SECRET": String, TEXT, None, plain, "The Kubernetes Secret the credential is mounted from.";
@@ -548,11 +606,11 @@ impl<T: Clone + Sync> Row for ClientSetting<T> {
     }
 }
 
-/// A row as in [`TABLE`], none of them a secret, with what a value that can't be read is taken as.
+/// A row as in [`TABLE`], with what a value that can't be read is taken as.
 macro_rules! client_settings {
-    ($($id:ident = $name:literal: $t:ty, $kind:expr, $default:expr, unreadable $un:expr, $taken:literal, $doc:literal;)*) => {
+    ($($id:ident = $name:literal: $t:ty, $kind:expr, $default:expr, $secret:ident, unreadable $un:expr, $taken:literal, $doc:literal;)*) => {
         $(#[doc = $doc] pub static $id: ClientSetting<$t> = ClientSetting {
-            setting: Setting { name: $name, kind: $kind, default: $default, doc: $doc, secret: false },
+            setting: Setting { name: $name, kind: $kind, default: $default, doc: $doc, secret: settings!(@ $secret) },
             unreadable: $un,
             taken_as: $taken,
         };)*
@@ -563,24 +621,32 @@ macro_rules! client_settings {
 }
 
 client_settings! {
-    HOOKS = "AMPUP_MEMORY_HOOKS": bool, HOOKS_SWITCH, Some(true), unreadable Some(false), "off", "Whether the hooks do anything at all.";
-    CAPTURE = "AMPUP_MEMORY_CAPTURE": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether sessions are remembered.";
-    STARTER = "AMPUP_MEMORY_STARTER": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether CLAUDE.md, AGENTS.md and rules files are imported.";
-    TASK_CUTS = "AMPUP_MEMORY_TASK_CUTS": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether a conversation is cut into one session per task, which sends its earlier messages with each new one.";
-    SPLIT = "AMPUP_MEMORY_SPLIT": &'static str, SPLITS, None, unreadable Some("test"), "test", "For an eval harness: test sessions read advice and teach nothing; train ones teach.";
-    RECALL = "AMPUP_MEMORY_RECALL": &'static str, RECALLS, Some("first"), unreadable None, "first", "Which prompts of a session recall facts: first or every.";
-    QUICK_RATE = "AMPUP_MEMORY_QUICK_RATE": &'static str, RATE, Some("on"), unreadable Some("off"), "off", "Whether a bare + or - rates the session (off: it goes to the agent) and whether Stop says so (quiet: not).";
-    AUTOANSWER = "AMPUP_MEMORY_AUTOANSWER": &'static str, ANSWERS, None, unreadable Some("off"), "off", "Whether the memory answers in the person's place: on, shadow or off; unset, the saved choice, else shadow.";
-    AUTOANSWER_AWAY = "AMPUP_MEMORY_AUTOANSWER_AWAY": Option<u64>, MINUTES_OR_OFF, None, unreadable Some(None), "off", "Minutes without a reply before Claude goes ahead with what it offered, or off; unset, the saved choice, else 10.";
-    TEAM_SKILLS = "AMPUP_MEMORY_TEAM_SKILLS": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether the team's skills are written into Claude Code's skills folder.";
-    AIDER = "AMPUP_MEMORY_AIDER": String, TEXT, None, unreadable None, "unset", "The command that runs Aider; unset, aider.";
-    AUTOSTART = "AMPUP_MEMORY_AUTOSTART": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether a session's start may start the local server.";
-    PERSONAL = "AMPUP_MEMORY_PERSONAL": bool, SWITCH, None, unreadable None, "unset", "Personal mode, on or off; unset, on where personal.json is.";
-    LOCAL_PORT = "AMPUP_MEMORY_LOCAL_PORT": u16, positive(), None, unreadable None, "unset", "The local server's port; unset, personal.json's, else 8080.";
-    CLIENT_UPDATE = "AMPUP_MEMORY_CLIENT_UPDATE": bool, SWITCH, Some(true), unreadable Some(false), "off", "Whether the client keeps itself current.";
-    VERSION = "AMPUP_MEMORY_VERSION": String, TEXT, None, unreadable Some(String::new()), "a pinned release", "The release the installers install, which also stops the client updating itself.";
-    CLIENT_REPO = "AMPUP_MEMORY_CLIENT_REPO": String, TEXT, None, unreadable None, "unset", "The repository client releases come from; unset, A79-ai/ampup-memory.";
-    TELEMETRY_MANAGED = "AMPUP_MEMORY_TELEMETRY_MANAGED": bool, ONE, Some(false), unreadable Some(false), "0", "1 in managed settings: an administrator sends everyone's OpenTelemetry export, so nobody is asked.";
+    URL = "AMPUP_MEMORY_URL": String, TEXT, None, plain, unreadable None, "unset", "The team's server; unset, the one signed in to.";
+    ORG = "AMPUP_MEMORY_ORG": String, TEXT, None, plain, unreadable None, "unset", "The org there; unset, the sign-in's.";
+    TEAM = "AMPUP_MEMORY_TEAM": String, TEXT, None, plain, unreadable None, "unset", "The team there; unset, the sign-in's.";
+    SCOPE = "AMPUP_MEMORY_SCOPE": String, TEXT, None, plain, unreadable None, "unset", "mine keeps what this machine sends in the person's own memory.";
+    TOKEN = "AMPUP_MEMORY_TOKEN": String, TEXT, None, secret, unreadable None, "unset", "The token sent to AMPUP_MEMORY_URL, in place of a sign-in.";
+    CONTEXT = "AMPUP_MEMORY_CONTEXT": String, TEXT, None, plain, unreadable None, "unset", "The saved context to use, in place of the current one.";
+    CONFIG_DIR = "AMPUP_MEMORY_CONFIG_DIR": String, TEXT, None, plain, unreadable None, "unset", "Where contexts and sign-ins are kept; unset, ~/.ampup-memory.";
+    INSTALL_DIR = "AMPUP_MEMORY_INSTALL_DIR": String, TEXT, None, plain, unreadable None, "unset", "Where the installers put the binaries; unset, ~/.local/bin.";
+    HOOKS = "AMPUP_MEMORY_HOOKS": bool, HOOKS_SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether the hooks do anything at all.";
+    CAPTURE = "AMPUP_MEMORY_CAPTURE": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether sessions are remembered.";
+    STARTER = "AMPUP_MEMORY_STARTER": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether CLAUDE.md, AGENTS.md and rules files are imported.";
+    TASK_CUTS = "AMPUP_MEMORY_TASK_CUTS": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether a conversation is cut into one session per task, which sends its earlier messages with each new one.";
+    SPLIT = "AMPUP_MEMORY_SPLIT": &'static str, SPLITS, None, plain, unreadable Some("test"), "test", "For an eval harness: test sessions read advice and teach nothing; train ones teach.";
+    RECALL = "AMPUP_MEMORY_RECALL": &'static str, RECALLS, Some("first"), plain, unreadable None, "first", "Which prompts of a session recall facts: first or every.";
+    QUICK_RATE = "AMPUP_MEMORY_QUICK_RATE": &'static str, RATE, Some("on"), plain, unreadable Some("off"), "off", "Whether a bare + or - rates the session (off: it goes to the agent) and whether Stop says so (quiet: not).";
+    AUTOANSWER = "AMPUP_MEMORY_AUTOANSWER": &'static str, ANSWERS, None, plain, unreadable Some("off"), "off", "Whether the memory answers in the person's place: on, shadow or off; unset, the saved choice, else shadow.";
+    AUTOANSWER_AWAY = "AMPUP_MEMORY_AUTOANSWER_AWAY": Option<u64>, MINUTES_OR_OFF, None, plain, unreadable Some(None), "off", "Minutes without a reply before Claude goes ahead with what it offered, or off; unset, the saved choice, else 10.";
+    TEAM_SKILLS = "AMPUP_MEMORY_TEAM_SKILLS": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether the team's skills are written into Claude Code's skills folder.";
+    AIDER = "AMPUP_MEMORY_AIDER": String, TEXT, None, plain, unreadable None, "unset", "The command that runs Aider; unset, aider.";
+    AUTOSTART = "AMPUP_MEMORY_AUTOSTART": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether a session's start may start the local server.";
+    PERSONAL = "AMPUP_MEMORY_PERSONAL": bool, SWITCH, None, plain, unreadable None, "unset", "Personal mode, on or off; unset, on where personal.json is.";
+    LOCAL_PORT = "AMPUP_MEMORY_LOCAL_PORT": u16, positive(), None, plain, unreadable None, "unset", "The local server's port; unset, personal.json's, else 8080.";
+    CLIENT_UPDATE = "AMPUP_MEMORY_CLIENT_UPDATE": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether the client keeps itself current.";
+    VERSION = "AMPUP_MEMORY_VERSION": String, TEXT, None, plain, unreadable Some(String::new()), "a pinned release", "The release the installers install, which also stops the client updating itself.";
+    CLIENT_REPO = "AMPUP_MEMORY_CLIENT_REPO": String, TEXT, None, plain, unreadable None, "unset", "The repository client releases come from; unset, A79-ai/ampup-memory.";
+    TELEMETRY_MANAGED = "AMPUP_MEMORY_TELEMETRY_MANAGED": bool, ONE, Some(false), plain, unreadable Some(false), "0", "1 in managed settings: an administrator sends everyone's OpenTelemetry export, so nobody is asked.";
 }
 
 /// Says each of a person's settings whose value can't be read, once, on stderr.
@@ -670,6 +736,54 @@ const fn preloaded(now: &'static str) -> Gone {
 /// with the change that stops reading the setting, never before: until then it still works. A name that is in neither
 /// table is never mentioned: other programs' variables share the prefix.
 static REMOVED: &[(&str, Gone)] = &[
+    (
+        "AMPUP_MEMORY_ANSWER_AT",
+        Gone::Refused {
+            restricts: |v| v.parse::<f64>().is_ok_and(|p| p > 0.85 && p <= 1.0),
+            instead: "a question is answered for a person where the model is 0.85 sure and a note of theirs settles it: to have none answered, set AMPUP_MEMORY_DECIDE=off here or AMPUP_MEMORY_AUTOANSWER=off on the person's machine",
+        },
+    ),
+    ("AMPUP_MEMORY_BATCH_GATHER_SECS", Gone::Now("5 s")),
+    (
+        "AMPUP_MEMORY_BATCH_MAX_REQUESTS",
+        Gone::Now("5,000 requests a batch"),
+    ),
+    ("AMPUP_MEMORY_BATCH_MAX_MB", Gone::Now("100 MB a batch")),
+    (
+        "AMPUP_MEMORY_CALL_SETTLE_MINUTES",
+        Gone::Now("a recorded call is read once unchanged for 30 minutes"),
+    ),
+    ("AMPUP_MEMORY_EXTRACT_SECS", Gone::Now("every 5 s")),
+    (
+        "AMPUP_MEMORY_EXTRACT_WHAT_HAPPENED",
+        Gone::Now("a text's facts are read, not an account of it whole"),
+    ),
+    (
+        "AMPUP_MEMORY_EXTRACT_PRICE",
+        Gone::Now("give backfill --price"),
+    ),
+    (
+        "AMPUP_MEMORY_EMBED_DELAY_MS",
+        Gone::Now("a query is embedded at once"),
+    ),
+    (
+        "AMPUP_MEMORY_CHUNK_BYTES",
+        Gone::Now("1,500 bytes, while AMPUP_MEMORY_CHUNKING isn't off"),
+    ),
+    (
+        "AMPUP_MEMORY_CHUNK_OVERLAP",
+        Gone::Now("150 bytes, while AMPUP_MEMORY_CHUNKING isn't off"),
+    ),
+    (
+        "AMPUP_MEMORY_ORT_URL",
+        // The download would go to a host this kept it from.
+        Gone::Refused {
+            restricts: |v| {
+                !v.starts_with("https://github.com/microsoft/onnxruntime/releases/download/")
+            },
+            instead: "ONNX Runtime is fetched from GitHub alone: put the library on this machine and name it in ORT_DYLIB_PATH, and nothing is fetched",
+        },
+    ),
     (
         "AMPUP_MEMORY_INDEX_METADATA_BYTES",
         Gone::Now("256 MiB, or 2.5% of the memory limit if that is less"),
