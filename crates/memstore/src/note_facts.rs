@@ -28,13 +28,9 @@ const TEXT_MAX: usize = 4000;
 const ACTOR: &str = "memstore:notes";
 /// The most things one note is kept on: a note naming more is about none of them in particular.
 const MAX_SUBJECTS: usize = 10;
-/// How often a scope's notes are checked for one without its fact, in this process (`AMPUP_MEMORY_NOTE_FACTS_SECS`,
-/// default six hours).
+/// How often a scope's notes are checked for one without its fact, in this process: six hours.
 pub fn backfill_every() -> Duration {
-    std::env::var("AMPUP_MEMORY_NOTE_FACTS_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map_or(Duration::from_secs(6 * 3600), Duration::from_secs)
+    Duration::from_secs(crate::settings::fixed("note_facts_secs", 6 * 3600))
 }
 /// The most facts one commit of a backfill writes.
 const BACKFILL_CHUNK: usize = 200;

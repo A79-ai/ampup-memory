@@ -130,16 +130,16 @@ fn name(n: &str) -> Result<()> {
 
 impl Launcher {
     pub fn from_env() -> Result<Self> {
-        let path = std::env::var("AMPUP_MEMORY_DREAM_JOB_TEMPLATE").context(
+        let path = crate::settings::DREAM_JOB_TEMPLATE.given().context(
             "configure AMPUP_MEMORY_DREAM_JOB_TEMPLATE to launch dreams as Kubernetes Jobs",
         )?;
         let template = serde_json::from_slice(&std::fs::read(path)?)?;
-        let namespace = std::env::var("AMPUP_MEMORY_DREAM_JOB_NAMESPACE")
-            .or_else(|_| std::fs::read_to_string(Path::new(SA).join("namespace")))?;
-        let override_api = std::env::var("AMPUP_MEMORY_DREAM_JOB_API").ok();
-        let api = match override_api {
-            Some(api) => api,
-            None => {
+        // A test names a stand-in for the API here ([`crate::settings::fixed`]).
+        let stand_in = crate::settings::fixed("dream_job_api", String::new());
+        let (api, namespace) = match stand_in.is_empty() {
+            false => (stand_in, "test".to_string()),
+            true => {
+                let namespace = std::fs::read_to_string(Path::new(SA).join("namespace"))?;
                 let host = std::env::var("KUBERNETES_SERVICE_HOST")
                     .context("dream launcher must run in Kubernetes")?;
                 let host = if host.contains(':') {
@@ -149,7 +149,7 @@ impl Launcher {
                 };
                 let port =
                     std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".into());
-                format!("https://{host}:{port}")
+                (format!("https://{host}:{port}"), namespace)
             }
         };
         let local = api.starts_with("http://");
@@ -465,14 +465,10 @@ fn terminal(v: &Value) -> Option<&str> {
     })
 }
 
-/// How long a recorded run may wait for its first launch (`AMPUP_MEMORY_DREAM_LAUNCH_GRACE_SECS`, default 300):
+/// How long a recorded run may wait for its first launch, 300 s:
 /// the API waits up to 90 s for the launch lease.
 fn unlaunched_grace_micros() -> i64 {
-    std::env::var("AMPUP_MEMORY_DREAM_LAUNCH_GRACE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(300)
-        .saturating_mul(1_000_000)
+    crate::settings::fixed("dream_launch_grace_secs", 300i64) * 1_000_000
 }
 
 /// Why a run [`fail_unlaunched`] failed, when no later scheduled pass took its place.

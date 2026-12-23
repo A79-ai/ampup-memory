@@ -23,7 +23,7 @@ A session is one conversation, start to end.
   together. `next` is sent by the Claude Code hooks when a step finishes.
 - Each note is served once per session; asked again, the answer says it was given earlier.
 - `get_advice` with no `session_id`, from a person, opens a session and returns its id.
-- A session nobody ends is ended after `AMPUP_MEMORY_SESSION_IDLE_SECS` (1800) without a step, with the last
+- A session nobody ends is ended after 30 minutes without a step, with the last
   conversation it was sent as its transcript.
 - The opening context, transcript and conversation are the caller's own episodes, readable by them alone, with
   secret-looking words redacted. At most `AMPUP_MEMORY_SESSIONS_PER_DAY` (10,000) sessions a person a day; past sessions `index` sends have no
@@ -140,7 +140,7 @@ curl -s localhost:8080/runs/reward -d '{"run_id": "…", "reward": 1, "reason": 
   `POST /runs {"import": "ci-nightly", "runs": [...], "acl"?: [...]}`, or `ampup-memory runs load <scope> runs.jsonl
   --import ci-nightly`. Each run carries its `reward`. They are recorded as `import:ci-nightly`, not as a person;
   their traces are the org's admins' (or the `acl` named: members or `group:<org>.all`, never `*`). Importing the
-  same runs again records nothing new. Imports have their own `AMPUP_MEMORY_IMPORT_RUNS_PER_DAY` (100,000) per scope and
+  same runs again records nothing new. Imports have their own daily most (100,000 runs) per scope and
   never count toward a person's caps. An imported run its grader rewarded counts as evidence of an outcome, so an
   import alone can teach a team note; one person's own runs still need a second person.
 - Unrewarded runs older than `AMPUP_MEMORY_ADVICE_JUDGE_AFTER_SECS` (1800) are judged by a model (1, -1 or "can't

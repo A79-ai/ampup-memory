@@ -30,7 +30,7 @@
 //!    waits on it either: forget and retract take effect on request, not here. Then the skills' dream
 //!    (`crate::skill_dream`, in every org that doesn't turn its `skill_review` setting off, whether or not the facts'
 //!    dream is on): each skill with new evidence revised from the sessions that used it, within
-//!    `AMPUP_MEMORY_DREAM_SKILLS_BUDGET` (default `10m`), logged and never in the way of what follows either;
+//!    10 minutes, logged and never in the way of what follows either;
 //! 2. the rewrites: the scope's tables listed once, and each past its threshold compacted (`compaction`), what
 //!    cites episodes first and the episodes last; the files a rewrite replaced are deleted as it lands, and what an
 //!    interrupted one left is finished. Where the scope's org turned on the scheduled purge (`Settings::purge`),
@@ -302,7 +302,7 @@ impl Config {
 /// what it did as counts for the night's line. Whatever it returns, or however long it takes, the rewrite and the
 /// sweep run after it ([`run_dream`] catches its failure).
 pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Result<Value> {
-    if !crate::dream::internal_scheduler()? {
+    if !crate::dream::internal_scheduler() {
         return Ok(json!({"result":"external_scheduler"}));
     }
     // Its org may ask no model now (`crate::limits`): dreamed on a later night.
@@ -315,8 +315,8 @@ pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Resul
         (true, Some(ex)) => {
             // No call starts past 85% of the budget, so the calls in flight finish and what the pass did is committed
             // before [`run_dream`] gives up on it. A pass cut off there still keeps the batches it committed before
-            // (`AMPUP_MEMORY_DREAM_COMMIT_EVERY`, `AMPUP_MEMORY_DREAM_COMMIT_SECS`), and the next goes on after them.
-            let mut gate = crate::dream::Gate::from_env()?;
+            // ([`crate::dream::Budget`]), and the next goes on after them.
+            let mut gate = crate::dream::Gate::from_env();
             gate.budget.until = Some(Instant::now() + budget.mul_f64(0.85));
             // Due once none has finished since tonight's opening, however late the last one ran: one cut off (a
             // restart midway) is gone on with.
@@ -346,7 +346,7 @@ async fn run_skill_dream(store: &Store, scope: &Scope, budget: Duration, excerpt
         scope,
         &cx,
         excerpts,
-        crate::skill_dream::per_night(),
+        crate::skill_dream::SKILLS_PER_NIGHT,
         Some(until),
         false,
     );
@@ -463,7 +463,7 @@ async fn turn(
                 run_skill_dream(
                     store,
                     scope,
-                    crate::skill_dream::budget().min(left()),
+                    crate::skill_dream::BUDGET.min(left()),
                     k.excerpts,
                 )
                 .await,

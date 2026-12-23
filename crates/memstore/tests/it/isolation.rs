@@ -10471,7 +10471,6 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
-        std::env::remove_var("AMPUP_MEMORY_SHARE_PEOPLE");
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -10723,7 +10722,10 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
 /// sentence in words all three use (in some form: Ana writes "pushing", Ben "push", Cy "pushed"), and with none of
 /// anyone's own detail: Ana's rule also names a customer's tables (`xsecretcustomer`), and the stand-in model puts
 /// that in the sentence it groups the three notes under. Two members' rules, and an outsider's set in another org, are
-/// not enough. Sam, who set nothing, reads the shared sentence and no one's own note. A rule a person forgot isn't kept
+/// not enough. Sam, who set nothing, reads the shared sentence and no one's own note. The rule stays while three still
+/// say
+/// it (Dee, a fourth, forgets hers), and ends for everyone once two do (Cy forgets hers too). A rule a person forgot
+/// isn't kept
 /// again when their session is graded again, and nothing is kept for someone who is no longer theirs to keep for.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
@@ -10755,7 +10757,6 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
         std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
-        std::env::remove_var("AMPUP_MEMORY_SHARE_PEOPLE");
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -10801,7 +10802,7 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
         json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
         json!({"op": "invite", "org": "acme", "members": [
             {"user": "ana@acme.com"}, {"user": "ben@acme.com"}, {"user": "cy@acme.com"},
-            {"user": "sam@acme.com"}]}),
+            {"user": "dee@acme.com"}, {"user": "sam@acme.com"}]}),
         json!({"op": "create_org", "org": "globex", "admin": "gus@globex.com"}),
     ] {
         admin(s, change).await;
@@ -10912,17 +10913,69 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
             "Sam read {whose} own note: {text}"
         );
     }
-    // Cy forgets her note: her session graded again sets the same rule, which isn't kept again.
-    let cy_token = id_token(&issuer, "cy@acme.com");
-    let (_, raw) = mcp_call(
-        s,
-        "?org=acme",
-        &cy_token,
-        "forget_memory",
-        json!({"episode_id": cy[0]}),
+    let forget = async |user: &str, episode: &str| {
+        let token = id_token(&issuer, user);
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &token,
+            "forget_memory",
+            json!({"episode_id": episode}),
+        )
+        .await;
+        assert!(!tool_text(&raw).1, "{raw}");
+    };
+    // What Sam is served: by search, and by the shared note's episode.
+    let served = async || {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &sam,
+            "search_memory",
+            json!({"query": "what approval do pushes to production need"}),
+        )
+        .await;
+        (
+            tool_text(&raw).0.contains(SENTENCE),
+            read(&shared).await.contains(SENTENCE),
+        )
+    };
+    // A pass as the next one would run: the tables as they are now.
+    let pass = async || {
+        let store = Store::new(catalog.clone())
+            .with_index_base(dir.path().join("index").display().to_string());
+        memstore::keep::share(&store, &acme, &ex).await.unwrap()
+    };
+    // Dee says it too, then forgets hers: three still do, so the rule stays.
+    let dee = keep(
+        &acme,
+        "dee@acme.com",
+        "Get approval before pushing anything to production.",
+        true,
     )
     .await;
-    assert!(!tool_text(&raw).1, "{raw}");
+    assert_eq!(pass().await, 0, "the rule is shared already");
+    forget("dee@acme.com", &dee[0]).await;
+    pass().await;
+    // Past the server's own staleness, so an end would show.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        served().await,
+        (true, true),
+        "a rule three members still say ended"
+    );
+    // Cy forgets hers: two are left, and the next pass ends the rule for everyone.
+    forget("cy@acme.com", &cy[0]).await;
+    pass().await;
+    let t = Instant::now();
+    while served().await != (false, false) {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "Sam is still served a rule only two members say"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Cy's session graded again sets the same rule, which isn't kept again.
     let again = keep(
         &acme,
         "cy@acme.com",

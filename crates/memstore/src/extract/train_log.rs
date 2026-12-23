@@ -26,7 +26,7 @@
 //!   calls are found without reading the log: [`purge_ref`] removes them, and the sweep in `crate::train_data` finds
 //!   the ones whose episode or run is gone by another path (offboarding, retention, a retraction).
 //!   A call that read nothing the memory can forget (the router's question) is marked `untracked` with the day it was
-//!   made, and the sweep removes it after `AMPUP_MEMORY_TRAIN_LOG_UNTRACKED_DAYS` (default 30). A record is written only
+//!   made, and the sweep removes it after 30 days. A record is written only
 //!   once all its markers are.
 //! - **Per org.** An org's records sit under its own prefix, so one tenant's data is one prefix to read, hand over or
 //!   delete ([`purge_org`]). A call that names no scope, or an org whose name isn't a plain one (lower-case letters,
@@ -63,11 +63,8 @@ struct Sink {
 }
 
 static SINK: LazyLock<Option<Sink>> = LazyLock::new(|| {
-    let location = std::env::var("AMPUP_MEMORY_TRAIN_LOG")
-        .ok()?
-        .trim()
-        .to_string();
-    if location.is_empty() || location.eq_ignore_ascii_case("off") {
+    let location = crate::settings::TRAIN_LOG.given()?;
+    if location.eq_ignore_ascii_case("off") {
         return None;
     }
     match crate::search::embed_cache::operator(&location) {

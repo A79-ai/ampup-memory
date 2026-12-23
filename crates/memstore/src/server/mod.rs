@@ -1056,7 +1056,7 @@ pub async fn serve_with(
             // cites gone (aged out of its retention, which no commit shows) is let go and notes are dreamed over
             // once a day: a settled scope is gone over hourly.
             let hour = Duration::from_secs(3600);
-            let mut walk = ScopeWalk::waiting((crate::sessions::idle() * 2).max(hour))
+            let mut walk = ScopeWalk::waiting((crate::sessions::IDLE * 2).max(hour))
                 .every(Duration::from_secs(300))
                 .rechecked(hour);
             loop {
@@ -1090,7 +1090,7 @@ pub async fn serve_with(
                         &scope,
                         judge.as_ref(),
                         learning,
-                        crate::sessions::idle(),
+                        crate::sessions::IDLE,
                         signed,
                     );
                     let swept = crate::rounds::tried("sessions", &scope, swept).await;
@@ -1166,9 +1166,9 @@ pub async fn serve_with(
             }
         });
     }
-    // The weekly digest (`crate::digest`): last week's, from Monday at `AMPUP_MEMORY_DIGEST_HOUR` (UTC), sent by the
+    // The weekly digest (`crate::digest`): last week's, from Monday at 14:00 UTC, sent by the
     // writer lease's holder alone and recorded per person, so each goes once. Checked every
-    // `AMPUP_MEMORY_DIGEST_CHECK_SECS` (900).
+    // 15 minutes.
     // Speech to text for recordings people add (`crate::transcribe`): said once here, so a switch turned on without
     // its key is seen at start rather than at the first upload.
     match &*crate::transcribe::TRANSCRIBER {
@@ -1179,15 +1179,10 @@ pub async fn serve_with(
     match crate::digest::Sender::from_env() {
         Err(why) => eprintln!("weekly digest is off: {why}"),
         Ok(sender) => {
-            let every = std::env::var("AMPUP_MEMORY_DIGEST_CHECK_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .map_or(Duration::from_secs(900), |s: u64| {
-                    Duration::from_secs(s.max(5))
-                });
+            let every = Duration::from_secs(900);
             eprintln!(
                 "weekly digest: last week's from Mondays at {:02}:00 UTC, by {}",
-                crate::digest::hour(),
+                crate::digest::HOUR,
                 sender.mailer.provider()
             );
             let st = state.clone();
@@ -1310,7 +1305,7 @@ pub async fn serve_with(
             }
         );
         let agg = summariser(&ex);
-        let pass = aggregate_every()?;
+        let pass = aggregate_every();
         let parallel = background_parallel()?;
         // Scopes whose last extraction round found nothing left to read: only in these is what people said shared, so
         // a share never rests on half of what's being read.
@@ -1412,9 +1407,9 @@ pub async fn serve_with(
         // Dreaming (`crate::dream`): off unless AMPUP_MEMORY_DREAM_ON names the scopes. Each hour, a scope it names
         // whose extraction has caught up releases what its dreams rest on that is gone (when memory lost something
         // since the last release), and gets a pass when none ran since the nightly maintenance window last opened
-        // (`dream::Gate::since`; without a window, `AMPUP_MEMORY_DREAM_SECS`) and an audience has 20 new facts
-        // (`AMPUP_MEMORY_DREAM_FACTS`), within its budget of model calls (`AMPUP_MEMORY_DREAM_CALLS`,
-        // `AMPUP_MEMORY_DREAM_PARALLEL` at a time). The window's dream step (`maintenance::dream_step`) runs that pass
+        // (`dream::Gate::since`; without a window, for a day) and an audience has 20 new facts
+        // (`AMPUP_MEMORY_DREAM_FACTS`), within its budget of model calls (`dream::Budget`). The window's dream step
+        // (`maintenance::dream_step`) runs that pass
         // each night; this loop runs one only while the window is closed, when the night had none (a restart, the
         // window closing before the scope's turn) or the night's passes left work: those go on hourly until nothing is
         // left or the day's `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` calls are spent. The gate reads the dreamer's passes in
@@ -1422,7 +1417,7 @@ pub async fn serve_with(
         // look comes a couple of minutes after a start (`DREAM_SOON`), so a deploy picks a pass up where the last
         // server's left it rather than an hour later.
         match (
-            if crate::dream::internal_scheduler()? {
+            if crate::dream::internal_scheduler() {
                 crate::dream::On::from_env()
             } else {
                 None
@@ -1432,14 +1427,10 @@ pub async fn serve_with(
             (None, _) => {}
             (Some(_), None) => eprintln!("dreaming is off: AMPUP_MEMORY_DREAM=off"),
             (Some(on), Some(dx)) => {
-                let gate = crate::dream::Gate::from_env()?;
-                // How often it looks (`AMPUP_MEMORY_DREAM_LOOK_SECS`, default an hour): the pace a backlog the night
-                // left drains at, a pass of `AMPUP_MEMORY_DREAM_CALLS` an audience each look.
-                let look = std::env::var("AMPUP_MEMORY_DREAM_LOOK_SECS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .filter(|s| *s > 0)
-                    .map_or(Duration::from_secs(3600), Duration::from_secs);
+                let gate = crate::dream::Gate::from_env();
+                // How often it looks: the pace a backlog the night left drains at, a pass of `dream::Budget::calls`
+                // an audience each look.
+                let look = Duration::from_secs(3600);
                 eprintln!(
                     "dreaming with {} on {on}: a pass a night in the maintenance window (else every {}s) once {} new \
                      facts wait, {} model calls an audience each, going on every {}s while work is left, up to {} \
@@ -24344,16 +24335,8 @@ fn summariser(ex: &crate::extract::Extractor) -> crate::extract::Extractor {
 }
 
 /// How often what enough people said is shared in a scope (`AMPUP_MEMORY_AGGREGATE_SECS`, default an hour).
-fn aggregate_every() -> Result<Duration> {
-    match std::env::var("AMPUP_MEMORY_AGGREGATE_SECS") {
-        Err(_) => Ok(Duration::from_secs(3600)),
-        Ok(v) => match v.parse::<u64>() {
-            Ok(n) if n > 0 => Ok(Duration::from_secs(n)),
-            _ => anyhow::bail!(
-                "AMPUP_MEMORY_AGGREGATE_SECS is a whole number of seconds above 0, not {v:?}"
-            ),
-        },
-    }
+fn aggregate_every() -> Duration {
+    Duration::from_secs(crate::settings::AGGREGATE_SECS.get())
 }
 
 /// `record_run`: the run's trace is the caller's own episode, readable by them alone (a server that identifies no

@@ -35,6 +35,7 @@ struct Rig {
     uncertain_post: Arc<AtomicBool>,
     unavailable: Arc<AtomicBool>,
     prompts: Arc<Mutex<Vec<String>>>,
+    kube_url: String,
 }
 
 impl Rig {
@@ -82,8 +83,7 @@ impl Rig {
                 "AMPUP_MEMORY_DREAM_JOB_TEMPLATE",
                 template.to_str().unwrap(),
             ),
-            ("AMPUP_MEMORY_DREAM_JOB_NAMESPACE", "test"),
-            ("AMPUP_MEMORY_DREAM_JOB_API", &kube_url),
+            ("AMPUP_MEMORY_TEST", &format!("dream_job_api={kube_url}")),
         ]);
         let issuer = start_idp().await;
         let store = crate::local_store(dir.path()).await;
@@ -146,6 +146,7 @@ impl Rig {
             uncertain_post,
             unavailable,
             prompts,
+            kube_url,
         }
     }
 
@@ -576,7 +577,10 @@ async fn a_scheduled_tick_launches_one_worker_and_holds_the_gate() {
 
     // Past the gate, the next tick runs a pass.
     set(&[
-        ("AMPUP_MEMORY_DREAM_SECS", "1"),
+        (
+            "AMPUP_MEMORY_TEST",
+            &format!("dream_job_api={};dream_secs=1", r.kube_url),
+        ),
         ("AMPUP_MEMORY_DREAM_FACTS", "1"),
     ]);
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -610,7 +614,7 @@ async fn a_scheduled_tick_launches_one_worker_and_holds_the_gate() {
     );
     set(&[("AMPUP_MEMORY_DREAM_SCHEDULER", "typo")]);
     assert!(
-        memstore::dream::internal_scheduler().is_err(),
+        memstore::settings::check().is_err(),
         "a mistyped scheduler is refused"
     );
 }
@@ -886,7 +890,10 @@ async fn a_run_that_never_launched_is_superseded_by_the_next_tick() {
         return;
     }
     let r = Rig::start().await;
-    set(&[("AMPUP_MEMORY_DREAM_LAUNCH_GRACE_SECS", "2")]);
+    set(&[(
+        "AMPUP_MEMORY_TEST",
+        &format!("dream_job_api={};dream_launch_grace_secs=2", r.kube_url),
+    )]);
     let acme = Scope::org("acme").unwrap();
     let orphan = memstore::dream_jobs::create(
         &r.store,
@@ -1021,7 +1028,10 @@ async fn each_orgs_dreaming_stays_in_that_org() {
     }
     let r = Rig::start().await;
     set(&[
-        ("AMPUP_MEMORY_DREAM_SECS", "1"),
+        (
+            "AMPUP_MEMORY_TEST",
+            &format!("dream_job_api={};dream_secs=1", r.kube_url),
+        ),
         ("AMPUP_MEMORY_DREAM_FACTS", "1"),
     ]);
     r.seed_facts("acme", "acme-only-fixture").await;

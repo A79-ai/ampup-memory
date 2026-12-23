@@ -118,7 +118,7 @@ A fact is `(entity, predicate, value)` with a valid-time window, a verbatim quot
   nothing the store receives ("the customer hasn't replied since Monday"), or narrows a kind of source to one
   customer, deal or project ("no new tickets from Acme"), or names only kinds of source the reader never received,
   it reads `a claim of absence, as of
-  <time>, not checked since`, and `stale:` after `AMPUP_MEMORY_ABSENCE_HOURS` (24). Claims are recognised by their
+  <time>, not checked since`, and `stale:` after 24 hours. Claims are recognised by their
   words (a negation with a period, nothing arriving, a feed or job that stalled or stopped) or by the tag
   `absence`, at read time: nothing is written and no model is asked. The notes a session's start or its first
   `get_advice` hands whole (what the user and their team asked to be remembered) are checked the same way: a
