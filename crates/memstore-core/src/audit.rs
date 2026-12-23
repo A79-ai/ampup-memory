@@ -41,12 +41,13 @@
 //! holds the identity the server verified (a provider-verified email, `key:<org>/<name>`, a file key's id,
 //! or `-`), cleaned ([`clean`]). Text for people is made from the codes when the audit is read.
 //!
-//! Sign-ins, refusals, key use and person use are frequent, so a server buffers them in memory ([`Recorder`]) and appends them
-//! to their own table (`memory_system.audit`) in one write every so often ([`flush_interval`]), on shutdown, and when an audit is read through it (at most once every [`FORCED_GAP`]: in
-//! between, a read shows what is written plus this server's buffer). Recording never waits on the
-//! catalog and never fails a request: a write that fails is logged and retried with the next one, and
-//! past [`MAX_PENDING`] buffered rows new events are dropped (and counted in the log) rather than held.
-//! Refusals, which anyone can cause, get half of that and sign-ins, key use and person use the other half.
+//! Sign-ins, refusals, key use and person use are frequent, so a server buffers them in memory ([`Recorder`]) and
+//! appends them to their own table (`memory_system.audit`) in one write every so often ([`flush_interval`]), on
+//! shutdown, and when an audit is read through it (at most once every [`FORCED_GAP`]: in between, a read shows what is
+//! written plus this server's buffer). Recording never waits on the catalog and never fails a request: a write that
+//! fails is logged and retried with the next one, and past [`MAX_PENDING`] buffered rows new events are dropped (and
+//! counted in the log) rather than held. Refusals, which anyone can cause, get half of that and sign-ins, key use and
+//! person use the other half.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};

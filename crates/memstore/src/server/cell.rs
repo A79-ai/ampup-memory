@@ -7,10 +7,10 @@
 //! - `AMPUP_MEMORY_CELL_MAP`: JSON, org to cell (`{"acme": "acme"}`); an org not named is the default cell's.
 //! - `AMPUP_MEMORY_CELL_URLS`: JSON, cell to the URL the default cell forwards to (`{"acme": "http://memstore-acme"}`).
 //!
-//! Only the console's reads ([`console_read`]) have a deadline ([`READ_DEADLINE`], past it 504) or a cap ([`MAX_READS`] in
-//! flight to any one cell, past it 503). A write or an agent's call (`/mcp`,
-//! `/remember`, a session's start or end) is waited on for as long as it takes: its client, told it timed out,
-//! would send it again while the first one still runs.
+//! Only the console's reads ([`console_read`]) have a deadline ([`READ_DEADLINE`], past it 504) or a cap ([`MAX_READS`]
+//! in flight to any one cell, past it 503). A write or an agent's call (`/mcp`, `/remember`, a session's start or end)
+//! is waited on for as long as it takes: its client, told it timed out, would send it again while the first one still
+//! runs.
 //!
 //! A user's own scope's background work and the catalog-wide work (the ledger's compaction) are the default
 //! cell's. Only the default cell forwards, so a request never goes round in a loop. Another cell's org is never

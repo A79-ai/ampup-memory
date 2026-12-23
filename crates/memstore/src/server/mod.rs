@@ -925,9 +925,8 @@ pub async fn serve_with(
     // The training log, if there is one, is swept of what the memory forgot by paths that don't know of it
     // (`crate::train_data`), every hour.
     if crate::extract::train_log::enabled() {
-        // Only the orgs whose settings say `train_log` are logged: the directory is read before the first request
-        // (an unreadable one logs nobody) and again every 30 s, so a
-        // setting reaches every server soon.
+        // Only the orgs whose settings say `train_log` are logged: the directory is read before the first request (an
+        // unreadable one logs nobody) and again every 30 s, so a setting reaches every server soon.
         let store = state.store.read().unwrap().clone();
         follow_train_log(&store).await;
         let st = state.clone();
@@ -2425,8 +2424,8 @@ pub async fn serve_with(
             }
         });
     }
-    // What holds memory, every 30 s: the process (resident,
-    // and what the allocator holds against what is live), the store's caches and the search side's.
+    // What holds memory, every 30 s: the process (resident, and what the allocator holds against what is live), the
+    // store's caches and the search side's.
     let gib = |n: usize| format!("{:.2} GiB", n as f64 / (1u64 << 30) as f64);
     let (index_cache, index_metadata) = search::session_budget();
     eprintln!(
@@ -2689,9 +2688,9 @@ pub async fn serve_with(
         r = &mut serving => r?,
         _ = async { tokio::join!(handover, tokio::time::sleep(drain)) } => {}
     }
-    // No new connections from here. The requests being answered are answered, up to
-    // [`SHUTDOWN_WAIT`]: a search 30 s into a loaded cell ends with its answer, not with a cut
-    // connection that the proxy in front (another cell, the ingress) turns into a 502 for its caller.
+    // No new connections from here. The requests being answered are answered, up to [`SHUTDOWN_WAIT`]: a search 30 s
+    // into a loaded cell ends with its answer, not with a cut connection that the proxy in front (another cell, the
+    // ingress) turns into a 502 for its caller.
     drop(serving);
     state.closing.send_replace(true);
     let open = state.closing.receiver_count();
@@ -5954,24 +5953,25 @@ fn skipped(skip: &[String], org: &str) -> bool {
 }
 
 /// How often a server touches the scopes it serves so that a read never finds them cold (never with
-/// `AMPUP_MEMORY_STUDIO_PRELOAD=off`). A scope's table plan and visibility state are kept for `AMPUP_MEMORY_MAX_STALENESS_MS` and
-/// refreshed behind a read, but past the hard limit ([`Store::hard_staleness`], 60 s by default) a read waits for them: on a busy org that
-/// is a catalog walk and the unindexed files read from object storage, 30 s on one production deployment. A scope read now and then
-/// went past 60 s between reads, so its next reader paid for it; touched every 20 s it never does. The scopes
-/// touched are the served one, and those a request selected within [`KEEP_WARM_IDLE`] (or the start's warm-up loaded,
-/// within [`WARM_GRACE`]: a new server, ready when it has warmed, is as warm for its first caller as the old one was
-/// for its last), a few at a time. A touch reloads from the catalog only the tables at least half way to the hard
-/// limit ([`Store::refreshing_after`]), not every table past `AMPUP_MEMORY_MAX_STALENESS_MS`: touching every scope
-/// ever selected, every table each time, spent a catalog's read quota on orgs nobody read (staging, Nov 2026: 2,800
-/// table loads a minute against a 3,000 limit, its test orgs among them).
+/// `AMPUP_MEMORY_STUDIO_PRELOAD=off`). A scope's table plan and visibility state are kept for
+/// `AMPUP_MEMORY_MAX_STALENESS_MS` and refreshed behind a read, but past the hard limit ([`Store::hard_staleness`], 60
+/// s by default) a read waits for them: on a busy org that is a catalog walk and the unindexed files read from object
+/// storage, 30 s on one production deployment. A scope read now and then went past 60 s between reads, so its next
+/// reader paid for it; touched every 20 s it never does. The scopes touched are the served one, and those a request
+/// selected within [`KEEP_WARM_IDLE`] (or the start's warm-up loaded, within [`WARM_GRACE`]: a new server, ready when
+/// it has warmed, is as warm for its first caller as the old one was for its last), a few at a time. A touch reloads
+/// from the catalog only the tables at least half way to the hard limit ([`Store::refreshing_after`]), not every table
+/// past `AMPUP_MEMORY_MAX_STALENESS_MS`: touching every scope ever selected, every table each time, spent a catalog's
+/// read quota on orgs nobody read (staging, Nov 2026: 2,800 table loads a minute against a 3,000 limit, its test orgs
+/// among them).
 fn keep_warm_every() -> Option<Duration> {
     crate::settings::STUDIO_PRELOAD
         .get()
         .then_some(Duration::from_secs(20))
 }
 
-/// How long a scope the start's warm-up loaded is kept warm when no request reads it: a deploy restarts every server at once, and each warmed every org written lately, most of which no
-/// one reads before the next deploy.
+/// How long a scope the start's warm-up loaded is kept warm when no request reads it: a deploy restarts every server at
+/// once, and each warmed every org written lately, most of which no one reads before the next deploy.
 const WARM_GRACE: Duration = Duration::from_secs(300);
 
 /// How long after its last read a scope is still kept warm.
@@ -6129,10 +6129,10 @@ async fn keep_warm(st: Arc<State>) {
             // passages and episode files, a GB for a few seconds.
             let _turn = crate::priority::heavy_turn().await;
             let t = Instant::now();
-            // Its search's index probes and passages not while the index cache is full and evicting:
-            // what they would load evicts what searches hold,
-            // and a busy server's warm working set larger than the cache was decoded and evicted again every round.
-            // Main is still pinned, new index versions opened and the tail embedded ([`search::warm_unprobed`]).
+            // Its search's index probes and passages not while the index cache is full and evicting: what they would
+            // load evicts what searches hold, and a busy server's warm working set larger than the cache was decoded
+            // and evicted again every round. Main is still pinned, new index versions opened and the tail embedded
+            // ([`search::warm_unprobed`]).
             let skip_search = churning;
             let said = search_skipped.get(&scope).copied();
             if skip_search != said.is_some_and(|(s, _)| s)
@@ -7187,15 +7187,15 @@ async fn ingest_traces(
     Ok(built)
 }
 
-/// How long an export to `/v1/traces` (or `/v1/logs`) is waited on before it is answered as taken.
-/// An OTLP sender gives up on an export after 10 s and drops it,
-/// spans and all, and storing one takes seconds while the store is busy (a deployment's took 4 to 9): past this wait,
-/// the sender is answered and the export goes on being stored ([`store_traces`]).
+/// How long an export to `/v1/traces` (or `/v1/logs`) is waited on before it is answered as taken. An OTLP sender gives
+/// up on an export after 10 s and drops it, spans and all, and storing one takes seconds while the store is busy (a
+/// deployment's took 4 to 9): past this wait, the sender is answered and the export goes on being stored
+/// ([`store_traces`]).
 const TRACE_ANSWER_WAIT: Duration = Duration::from_secs(4);
 
-/// [`ingest_traces`] on a task of its own, until it is stored: a sender that hangs up, or one answered before its spans are stored, never stops them being stored. Its
-/// outcome when it comes within [`TRACE_ANSWER_WAIT`]; else None, the export taken, and how it went in the log.
-/// While more than 32 exports are being stored at once, an export is waited
+/// [`ingest_traces`] on a task of its own, until it is stored: a sender that hangs up, or one answered before its spans
+/// are stored, never stops them being stored. Its outcome when it comes within [`TRACE_ANSWER_WAIT`]; else None, the
+/// export taken, and how it went in the log. While more than 32 exports are being stored at once, an export is waited
 /// on to the end, as every export was before: senders are held back rather than their exports piling up here.
 #[allow(clippy::too_many_arguments)]
 async fn store_traces(

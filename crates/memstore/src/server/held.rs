@@ -991,7 +991,7 @@ pub(super) async fn admin(
         });
         return Ok(json!({
             "held": items.iter().map(shown).collect::<Vec<_>>(),
-            "expire_after_days": TTL_DAYS,
+            "expire_after_days": TTL_DAYS.to_string(),
             "auto": q.auto(),
             "apps": apps,
             "open_hours": OPEN_AUTO_HOURS,

@@ -11,12 +11,12 @@ use crate::extract::Extractor;
 use crate::extract::goals::lens;
 use crate::people::directory::{Directory, TeamLenses};
 
-/// How often the lenses look for undecided episodes. A round that
-/// finds nothing still loads the org's episode heads and each lens's decisions, so it isn't run every few seconds.
+/// How often the lenses look for undecided episodes. A round that finds nothing still loads the org's episode heads and
+/// each lens's decisions, so it isn't run every few seconds.
 const EVERY: Duration = Duration::from_secs(120);
 
-/// How many episodes each lens decides per round at most: a lens with
-/// a backlog takes it a round at a time, holding its org's extraction turn for one lens's batch at a time.
+/// How many episodes each lens decides per round at most: a lens with a backlog takes it a round at a time, holding its
+/// org's extraction turn for one lens's batch at a time.
 const PER_ROUND: usize = 50;
 
 /// The teams of `org` with lenses to run, in name order.

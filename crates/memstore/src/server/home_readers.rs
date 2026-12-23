@@ -20,14 +20,14 @@
 //!   again that they may make it. The dream's decisions and the conflicts count need no record: Home's parts read
 //!   them through the same kept answers, under the same reader, so a primed Home primes them.
 //! - **Primed.** At start, each scope's readers who still read it as they did (the directory still gives them the
-//!   scope, they aren't disabled) have their Home, their count and list of proposals and those reads worked out, as they ask
-//!   them, [`PRIME_AT_ONCE`] readers at a time: every reader's Home first, then their other reads, and their listings
-//!   of one type's entities (the costliest) last. After all of it, in the background (`/ready` never waits for them),
-//!   one at a time, their reads of the whole answer log (Traces' Overview, [`prime_whole_log`]), at most
-//!   [`WHOLE_LOG_PRIMES`] on a server. The same job reads the skills summaries. The served scope and the
-//!   cell's own org and teams always qualify. Other scopes share a budget for starting new batches of readers
-//!   ([`prime_deadline`]). Readers who left or are disabled are taken out of the file.
-//!   Between batches and individual reads the job yields to interactive requests.
+//!   scope, they aren't disabled) have their Home, their count and list of proposals and those reads worked out, as
+//!   they ask them, [`PRIME_AT_ONCE`] readers at a time: every reader's Home first, then their other reads, and their
+//!   listings of one type's entities (the costliest) last. After all of it, in the background (`/ready` never waits for
+//!   them), one at a time, their reads of the whole answer log (Traces' Overview, [`prime_whole_log`]), at most
+//!   [`WHOLE_LOG_PRIMES`] on a server. The same job reads the skills summaries. The served scope and the cell's own org
+//!   and teams always qualify. Other scopes share a budget for starting new batches of readers ([`prime_deadline`]).
+//!   Readers who left or are disabled are taken out of the file. Between batches and individual reads the job yields to
+//!   interactive requests.
 //! - **Made again ahead.** While a reader's Home is worked out ahead (they asked for it, or were primed, in the last
 //!   half hour: [`home::watched_users`]), their reads beside it (but those of the whole answer log, kept however old
 //!   and worked out again as they are read), and their Home's week, are made again every few

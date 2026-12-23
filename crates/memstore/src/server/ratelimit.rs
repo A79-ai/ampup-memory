@@ -1,42 +1,42 @@
 //! Per-caller rate limits: a token bucket for each service key (by its hash) and each signed-in person
 //! (by the identity the server verified), never for anything a caller merely says.
 //!
-//! `AMPUP_MEMORY_RATE_LIMIT` (e.g. `60/min`, or `60/min:120` for a burst of 120; unset or `off`: none) holds
-//! every caller; ingest keys get ten times it. A
-//! bucket holds `burst` requests and refills at the rate; a request that finds it empty is answered 429
-//! with `Retry-After`.
+//! `AMPUP_MEMORY_RATE_LIMIT` (e.g. `60/min`, or `60/min:120` for a burst of 120; unset or `off`: none) holds every
+//! caller; ingest keys get ten times it. A bucket holds `burst` requests and refills at the rate; a request that finds
+//! it empty is answered 429 with `Retry-After`.
 //!
 //! A batch costs what its requests one at a time would: a `/search` of 100 rows takes 100 tokens (at most a
 //! full bucket, so any batch the route takes can get through once the bucket refills).
 //!
 //! [`HOOK_START_RATE`] holds the sessions memstore's hook client starts for each person, unless
-//! `AMPUP_MEMORY_RATE_LIMIT` is `off`: a burst of twenty, then six a minute. A start past it is answered at once that it isn't recorded
-//! (a tool answer with `not_recorded` and `retry_after_secs` in its `_meta`), nothing read or written: that agent's
-//! session goes without memory. People at work start a few sessions a minute at most; a script running dozens of
-//! headless agents under one person's sign-in starts dozens.
+//! `AMPUP_MEMORY_RATE_LIMIT` is `off`: a burst of twenty, then six a minute. A start past it is answered at once that
+//! it isn't recorded (a tool answer with `not_recorded` and `retry_after_secs` in its `_meta`), nothing read or
+//! written: that agent's session goes without memory. People at work start a few sessions a minute at most; a script
+//! running dozens of headless agents under one person's sign-in starts dozens.
 //!
 //! The buckets live in this server's memory: each replica limits on its own, so behind a load balancer
 //! with N replicas a caller gets up to N times the limit.
 //!
 //! Apart from the rate, how much a server takes on at once ([`Caps`]):
-//! - 4096 open connections per port. Past it a new connection is answered
-//!   503 and closed.
-//! - 1024 requests being answered at once per port. Past it a request is
-//!   answered 503 with `Retry-After`, before its body is read. The probes (`/ready`, `/health`, `/healthz`) are
-//!   always answered.
-//! - 64 requests one caller (the same key or person as the rate) has under way at once, of which memstore's hook client's (`/mcp/hook` and its other calls) may hold five eighths:
-//!   a person's agents can't crowd out their console and MCP calls, and what one person has under way stays the cap.
-//!   Past it a request is answered 429 with `Retry-After`, before its body is read.
-//! - As many searches as the CPUs this server may use, at least 2 (`search_memory`, `/search`), answered at once, and all but one of them at most one caller's. The rest wait their turn, in the
-//!   order they came, rather than all scan at once and each take many times as long: a caller's burst of twenty
-//!   searches no longer holds up everyone else's. Within those turns, a search's CPU-bound steps (a scan of facts no
-//!   index holds yet, as while an index is rebuilt) run off the async workers, at most one fewer than the CPUs at once
-//!   (`memstore_core::cpu`), so they leave a core to every other request.
-//! - Two for each CPU this server may use, at least four, requests of memstore's hook client answered at once on this server (`/mcp/hook`, and its calls elsewhere by its `User-Agent`), and all
-//!   but one of them at most one caller's. Past it a hook request waits at most a quarter second for a turn, then is
-//!   answered busy (503 with `Retry-After`; on `/mcp`, a tool answer saying so): a burst of one person's agents gets
-//!   no advice for a while rather than slowing everyone's console and MCP reads, which never wait for these turns. A
-//!   turn is CPU: a hook whose pin waits gives its turn back meanwhile ([`turn_free_while_pinning`]).
+//! - 4096 open connections per port. Past it a new connection is answered 503 and closed.
+//! - 1024 requests being answered at once per port. Past it a request is answered 503 with `Retry-After`, before its
+//!   body is read. The probes (`/ready`, `/health`, `/healthz`) are always answered.
+//! - 64 requests one caller (the same key or person as the rate) has under way at once, of which memstore's hook
+//!   client's (`/mcp/hook` and its other calls) may hold five eighths: a person's agents can't crowd out their console
+//!   and MCP calls, and what one person has under way stays the cap. Past it a request is answered 429 with
+//!   `Retry-After`, before its body is read.
+//! - As many searches as the CPUs this server may use, at least 2 (`search_memory`, `/search`), answered at once, and
+//!   all but one of them at most one caller's. The rest wait their turn, in the order they came, rather than all scan
+//!   at once and each take many times as long: a caller's burst of twenty searches no longer holds up everyone else's.
+//!   Within those turns, a search's CPU-bound steps (a scan of facts no index holds yet, as while an index is rebuilt)
+//!   run off the async workers, at most one fewer than the CPUs at once (`memstore_core::cpu`), so they leave a core to
+//!   every other request.
+//! - Two for each CPU this server may use, at least four, requests of memstore's hook client answered at once on this
+//!   server (`/mcp/hook`, and its calls elsewhere by its `User-Agent`), and all but one of them at most one caller's.
+//!   Past it a hook request waits at most a quarter second for a turn, then is answered busy (503 with `Retry-After`;
+//!   on `/mcp`, a tool answer saying so): a burst of one person's agents gets no advice for a while rather than slowing
+//!   everyone's console and MCP reads, which never wait for these turns. A turn is CPU: a hook whose pin waits gives
+//!   its turn back meanwhile ([`turn_free_while_pinning`]).
 //! - `AMPUP_MEMORY_HEADER_TIMEOUT_SECS` (default 660): how long a connection may take to send a request's headers,
 //!   idle ones included. Longer than load balancers keep idle connections to a backend (600 s), so the balancer
 //!   always closes first; a server reached directly can take less.
@@ -172,15 +172,15 @@ fn cpus() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get())
 }
 
-/// Hook requests answered at once on this server for each CPU it may use. It
-/// bounds a burst, it doesn't promise the rest of the server stays idle: on a deployment of 3.5 CPUs, spans with 5 to
-/// 10 requests under way used 1.5 to 2.75 CPUs, and a busy hook on a large memory can take most of a CPU. A team's own
-/// traffic had fewer than five under way in 99% of five-minute spans over a week, so a lower cap would shed it.
+/// Hook requests answered at once on this server for each CPU it may use. It bounds a burst, it doesn't promise the
+/// rest of the server stays idle: on a deployment of 3.5 CPUs, spans with 5 to 10 requests under way used 1.5 to 2.75
+/// CPUs, and a busy hook on a large memory can take most of a CPU. A team's own traffic had fewer than five under way
+/// in 99% of five-minute spans over a week, so a lower cap would shed it.
 const HOOKS_PER_CPU: usize = 2;
 
-/// The sessions memstore's hook client starts for one person: twenty at
-/// once, then six a minute. Over a week of a team's traffic the busiest person at work started 7 in a minute and 15 in
-/// ten; a script of three headless agents at a time, 34 in three minutes. Both fit; forty agents in a loop don't.
+/// The sessions memstore's hook client starts for one person: twenty at once, then six a minute. Over a week of a
+/// team's traffic the busiest person at work started 7 in a minute and 15 in ten; a script of three headless agents at
+/// a time, 34 in three minutes. Both fit; forty agents in a loop don't.
 const HOOK_START_RATE: Limit = Limit {
     per_sec: 6.0 / 60.0,
     burst: 20.0,

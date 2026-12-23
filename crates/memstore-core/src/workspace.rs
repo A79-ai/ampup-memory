@@ -13,9 +13,8 @@
 //!   ([`read_session`]). Snapshots are rows of the workspace's own `workspace_snapshots` table, so they go with it.
 //! - **Limits**: caps on its episodes, facts and index bytes (a commit or index update past one is refused),
 //!   and a time to live, after which it is no longer served and `memstore workspace gc` deletes it.
-//! - **Serving without sign-in**: a server that identifies no one serves workspaces side by side when started
-//!   with `--workspaces`: a request selects one, and nothing else in the
-//!   catalog is reachable that way.
+//! - **Serving without sign-in**: a server that identifies no one serves workspaces side by side when started with
+//!   `--workspaces`: a request selects one, and nothing else in the catalog is reachable that way.
 //!
 //! Arms of an experiment that share their sources are branches of one workspace: load once on main, then
 //! give each arm a branch (`memstore workspace branch`), and snapshot. A read selects a branch with

@@ -1,12 +1,11 @@
 //! What each process counted, for the one that sends telemetry.
 //!
-//! Only the process holding the deployment's credential sends telemetry, but every process counts: a
-//! worker's extraction tokens and commits, a cell's searches and ingests, each one's requests. Each writes
-//! what it counted to `<memory_system>/_reports/<holder>.json` (beside the writer lease, reached the same
-//! way) every minute: its usage book and its alert readings. The sender adds
-//! them up: usage from every report, a stopped process's too (its hours are still the deployment's), and
-//! readings from those written in the last few minutes. A report is deleted once its newest hour is past
-//! [`crate::usage::KEEP_DAYS`].
+//! Only the process holding the deployment's credential sends telemetry, but every process counts: a worker's
+//! extraction tokens and commits, a cell's searches and ingests, each one's requests. Each writes what it counted to
+//! `<memory_system>/_reports/<holder>.json` (beside the writer lease, reached the same way) every minute: its usage
+//! book and its alert readings. The sender adds them up: usage from every report, a stopped process's too (its hours
+//! are still the deployment's), and readings from those written in the last few minutes. A report is deleted once its
+//! newest hour is past [`crate::usage::KEEP_DAYS`].
 //!
 //! Beside them, `_delivered.json`: each hour's usage (per org, for a hosted deployment) as the control plane last
 //! took it, so the sender sends a row again only when it changed (a report written after the hour closed, a

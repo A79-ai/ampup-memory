@@ -1,9 +1,8 @@
 //! Alerts the engine raises on its own metrics: the telemetry contract's `alerts` channel.
 //!
-//! A server with telemetry on (an enrolled credential, `crate::telemetry::Outbox`) evaluates a fixed set
-//! of rules every minute. The rules read the engine's
-//! own metrics and state (request counts and durations, the disks it writes, the directory, the
-//! extraction round, store commits), never data. What leaves is which alert, how bad, since when and how
+//! A server with telemetry on (an enrolled credential, `crate::telemetry::Outbox`) evaluates a fixed set of rules every
+//! minute. The rules read the engine's own metrics and state (request counts and durations, the disks it writes, the
+//! directory, the extraction round, store commits), never data. What leaves is which alert, how bad, since when and how
 //! many evaluations it has held for: an [`AlertEvent`].
 //!
 //! | alert | condition | warning | critical |

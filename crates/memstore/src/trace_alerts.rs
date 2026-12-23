@@ -1,6 +1,6 @@
-//! Alerts on applications' traces: rules a scope's admins set (`POST /traces/monitors`, [`crate::trace_monitors`])
-//! over the figures of [`crate::trace_metrics`], checked every 5 minutes
-//! by the server that holds the writer lease, and on asking (`{op: "evaluate"}`).
+//! Alerts on applications' traces: rules a scope's admins set (`POST /traces/monitors`, [`crate::trace_monitors`]) over
+//! the figures of [`crate::trace_metrics`], checked every 5 minutes by the server that holds the writer lease, and on
+//! asking (`{op: "evaluate"}`).
 //!
 //! A rule is `{name, metric, over, window_hours?, service?, kind?, model?, prompt?}`: it fires when `metric`, over the
 //! last `window_hours` (1 to 720, 1 by default), of the traces `service`, `kind` and `model` narrow to, is above

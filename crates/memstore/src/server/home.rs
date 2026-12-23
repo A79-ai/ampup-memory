@@ -52,29 +52,28 @@
 //! parts pending, has the whole worked out in the background for its ask again.
 //!
 //! Worked out ahead: whoever asks for Home is watched for [`WATCHED_FOR`] after, and their whole answer is worked out
-//! again in the background once main's state moved (the answer log growing alone doesn't count: the parts that read
-//! it lag it as their kept answers do), and every [`RENEW`] while it doesn't. After that, while the readers' file
-//! lists them ([`listed`], [`super::home_readers`]: who opened Home in the last week and still reads it as they did),
-//! they stay watched at an idle pace: their answer is worked out again only once their ask couldn't be answered from
-//! the one kept (a change here dropped it, memory lost something, the facts or the log were rewritten) or it is
-//! [`IDLE_RENEW`] old, so a visit hours or days after the last is answered at once, at any age of the server. An ask
-//! that finds none kept says why at once ([`crate::kept_answers::Kept::may_peek`]), without reading main's state. A
-//! run works out at most [`PER_RUN`] readers' answers, or [`COLD_PER_RUN`] at once of those with none kept an ask could
-//! be answered from, who go first (the latest to ask first), then those worked out longest ago, and an org has at most one run every [`RUN_EVERY`]
-//! ( [`COLD_EVERY`] when a reader has none kept), with [`AT_ONCE`] memories worked out at a time across
-//! the server. Its parts are read as an ask reads them: a kept part from an earlier state memory lost nothing since
-//! may answer while that part's next answer is worked out in the background ([`crate::kept_answers`]), so an answer
-//! composed of such parts is worked out once more at the next run, from the parts worked out meanwhile. An ask
+//! again in the background once main's state moved (the answer log growing alone doesn't count: the parts that read it
+//! lag it as their kept answers do), and every [`RENEW`] while it doesn't. After that, while the readers' file lists
+//! them ([`listed`], [`super::home_readers`]: who opened Home in the last week and still reads it as they did), they
+//! stay watched at an idle pace: their answer is worked out again only once their ask couldn't be answered from the one
+//! kept (a change here dropped it, memory lost something, the facts or the log were rewritten) or it is [`IDLE_RENEW`]
+//! old, so a visit hours or days after the last is answered at once, at any age of the server. An ask that finds none
+//! kept says why at once ([`crate::kept_answers::Kept::may_peek`]), without reading main's state. A run works out at
+//! most [`PER_RUN`] readers' answers, or [`COLD_PER_RUN`] at once of those with none kept an ask could be answered
+//! from, who go first (the latest to ask first), then those worked out longest ago, and an org has at most one run
+//! every [`RUN_EVERY`] ([`COLD_EVERY`] when a reader has none kept), with [`AT_ONCE`] memories worked out at a time
+//! across the server. Its parts are read as an ask reads them: a kept part from an earlier state memory lost nothing
+//! since may answer while that part's next answer is worked out in the background ([`crate::kept_answers`]), so an
+//! answer composed of such parts is worked out once more at the next run, from the parts worked out meanwhile. An ask
 //! answers with the last answer worked out ([`AHEAD`]) when it was worked out at the state the ask finds, or at one
 //! before it that memory lost nothing since ([`crate::kept_answers`]: no forget, delete, retraction, narrowed ACL,
-//! offboarding or rewrite of the facts or answer log between them, and no change here to the review lists) and
-//! that is younger than [`KEPT_FOR`] (its numbers then miss only what was added since, until its next answer is
-//! worked out), and works its parts out itself (as above) only when there is none. Each answer is one reader's,
-//! never another's:
-//! kept by who they are and every group they read as, how they signed in, and whether the directory lets them read
-//! the admins' parts (an admin of the memory's org, an org that shows its people's activity), as the ask finds
-//! them. Not per memory and shared between readers: every part reads only what its reader may read, so the same
-//! memory's numbers differ between two readers.
+//! offboarding or rewrite of the facts or answer log between them, and no change here to the review lists) and that is
+//! younger than [`KEPT_FOR`] (its numbers then miss only what was added since, until its next answer is worked out),
+//! and works its parts out itself (as above) only when there is none. Each answer is one reader's, never another's:
+//! kept by who they are and every group they read as, how they signed in, and whether the directory lets them read the
+//! admins' parts (an admin of the memory's org, an org that shows its people's activity), as the ask finds them. Not
+//! per memory and shared between readers: every part reads only what its reader may read, so the same memory's numbers
+//! differ between two readers.
 
 use std::future::Future;
 
@@ -133,9 +132,10 @@ const WATCHED_FOR: Duration = Duration::from_secs(1800);
 fn listed_for() -> Duration {
     super::home_readers::KEEP_WARM_EVERY * 3
 }
-/// How old a listed reader's answer gets, once [`WATCHED_FOR`] is up, before it is worked out again: well within [`KEPT_FOR`], so their next visit, hours or
-/// days after the last, is answered from it at once. Sooner when it couldn't answer at all (dropped by a change here,
-/// a loss, a rewrite of the facts or the log): then it is worked out at the next run.
+/// How old a listed reader's answer gets, once [`WATCHED_FOR`] is up, before it is worked out again: well within
+/// [`KEPT_FOR`], so their next visit, hours or days after the last, is answered from it at once. Sooner when it
+/// couldn't answer at all (dropped by a change here, a loss, a rewrite of the facts or the log): then it is worked out
+/// at the next run.
 const IDLE_RENEW: Duration = Duration::from_secs(2400);
 /// How often a listed reader's kept answer is checked against main's state once [`WATCHED_FOR`] is up: what reads no
 /// state (a change here, a loss counted, its age) is told at every look.
@@ -205,8 +205,8 @@ static REFRESHING: std::sync::LazyLock<std::sync::Mutex<HashSet<(String, String)
 static RAN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The least time between two runs of an org's answers worked out ahead:
-/// each reads every part for its reader again, from full reads of the memory, on the server that serves the console.
+/// The least time between two runs of an org's answers worked out ahead: each reads every part for its reader again,
+/// from full reads of the memory, on the server that serves the console.
 const RUN_EVERY: Duration = Duration::from_secs(60);
 
 /// A reader whose answer is worked out ahead: what their ask had, to ask as they would.
@@ -1256,8 +1256,9 @@ fn run_not_made(org: &str, last: Option<std::time::Instant>) {
 
 /// Works out `w`'s answer at main's state now, unless the one kept may still be answered and was worked out at main's
 /// state as it is now (the answer log aside), less than [`RENEW`] ago, in this hour, with every part, and needn't be
-/// worked out once more: what it worked out, if it did. A reader watched only as listed ([`listed`]) is worked out only once their ask couldn't be answered
-/// from the answer kept, or it is [`IDLE_RENEW`] old: an ask finds it as checked here.
+/// worked out once more: what it worked out, if it did. A reader watched only as listed ([`listed`]) is worked out only
+/// once their ask couldn't be answered from the answer kept, or it is [`IDLE_RENEW`] old: an ask finds it as checked
+/// here.
 async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> {
     let store = w.state.store.read().unwrap().clone();
     let none_kept = AHEAD.may_peek(ns, key, KEPT_FOR).err();

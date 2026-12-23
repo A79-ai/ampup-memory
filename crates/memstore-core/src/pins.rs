@@ -11,10 +11,10 @@
 //! - **What cleanup keeps for it.** Every cleanup keeps what a live pin reads: a compaction keeps every row;
 //!   snapshot expiry touches Iceberg snapshots, which no pin reads (a pin holds ledger commits). Pins don't hold
 //!   index versions: a pinned read searches the current indexes, whose rows are filtered to its commits.
-//! - **A lease.** A pin lives `ttl` (an hour unless the request asks for another, up to
-//!   a day) and is renewed by whoever took it while they still read it, never past
-//!   7 days after it was taken. A pin released or past its lease is dead: reads through it
-//!   are refused, and nothing is kept for it any more. So an agent that died blocks no cleanup past its lease.
+//! - **A lease.** A pin lives `ttl` (an hour unless the request asks for another, up to a day) and is renewed by
+//!   whoever took it while they still read it, never past 7 days after it was taken. A pin released or past its lease
+//!   is dead: reads through it are refused, and nothing is kept for it any more. So an agent that died blocks no
+//!   cleanup past its lease.
 //!
 //! Stored per scope, in `<namespace>.pins` (one row per change: taken, renewed, released; the newest row of a pin
 //! is its state, and a pin any row says was released stays released), not through the ledger: a pin is no memory. Deleting the org deletes its pins with it.
