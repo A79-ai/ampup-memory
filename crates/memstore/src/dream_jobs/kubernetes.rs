@@ -661,12 +661,7 @@ pub async fn worker(
     let turn = Turn::acquire(store, &format!("dream-worker:{scope}:{id}"), deadline).await?;
     let writing = turn.store(store);
     // The worker's model calls count against the org with every server's, and are held to its limits as theirs are.
-    let every = std::env::var("AMPUP_MEMORY_USAGE_PERSIST_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map_or(Duration::from_secs(30), |s: u64| {
-            Duration::from_secs(s.max(5))
-        });
+    let every = Duration::from_secs(30);
     let result = crate::server::standalone(store, scope.org_name(), "dream-job", every, async {
         // Catalog-level access is operator authority. Restore only the identity approved in the record.
         writing.invalidate(crate::SYSTEM_NS, "ledger");

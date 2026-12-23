@@ -263,7 +263,8 @@ as if it didn't exist.
 - `/facts`: each fact's quote (at least 12 characters) must occur in a cited episode, and every word of its entity
   and value (common words aside) must occur in the cited text.
 - `/forget` re-ACLs the episode to an entry nobody holds; the ledger keeps the change. `episode_id` may be a passage id a
-  search showed.
+  search showed. A part of a session's conversation goes with the other parts that hold some of it, and a version of a
+  conversation kept whole with its other versions.
 - `/traces/feedback` is feedback on an application's traces (`/v1/traces`): `value` is `good`, `bad`, or a short
   label (the verdict a judge should have given, say), and `note` is masked as a span's text is. Each author has one
   say per span, trace or session: a later one replaces it, and `withdraw: true` takes it back. A trace the caller
@@ -327,7 +328,7 @@ as if it didn't exist.
   above `over`: `traces`, `errors`, `error_rate`, `calls`, `call_errors`, `p50_ms`, `p95_ms`, `tokens`, `cost`,
   `auto_scores`, `bad_feedback`, or `prompt_bad_rate` with `prompt` (how far the newest version's share of bad
   feedback stands above the previous version's). It counts what the admin who set it reads, while they are an
-  admin, is checked every `AMPUP_MEMORY_TRACE_ALERTS_SECS` (300 by default; 0 turns the schedule off) by the
+  admin, is checked every 5 minutes by the
   server holding the writer lease and on `evaluate` (the caller's own rules), and fires at most once a window. Each
   admin names their own webhook, and a rule is its author's alone to replace or delete (403 to any other admin). A firing is recorded, read by its rule's author alone (`firings`), and POSTed as
   JSON to the webhook that author set, if any: the rule, the figure, the threshold, when, and links, never a word
@@ -388,6 +389,6 @@ operator's and dream ops are refused. See [security-model.md](security-model.md#
   (`not_member`, `as_denied`, …).
 - 404 for anything the caller may not see.
 - 429 with `Retry-After` past the caller's rate limit (a batch costs a token per item) or past its requests in
-  flight at once (`AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER`).
+  flight at once (64).
 - 503 for advice with no routing model, from `/ready` during warm-up, and with `Retry-After: 1` when the server is
   at its connection or in-flight cap.

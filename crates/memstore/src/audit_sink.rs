@@ -44,12 +44,11 @@ enum Dest {
 /// stops the server: an audit destination that silently isn't one is worse than a server that won't start.
 /// Call from inside the runtime.
 pub fn from_env() -> Result<Option<Sink>> {
-    let Ok(v) = std::env::var("AMPUP_MEMORY_AUDIT_SINK") else {
+    let Some(v) = crate::settings::AUDIT_SINK.given() else {
         return Ok(None);
     };
-    let v = v.trim();
+    let v = v.as_str();
     let dest = match v {
-        "" => return Ok(None),
         "stdout" => Dest::Stdout,
         _ => match (v.strip_prefix("file:"), v.starts_with("https://")) {
             (Some(path), _) if !path.is_empty() => Dest::File(path.to_string()),

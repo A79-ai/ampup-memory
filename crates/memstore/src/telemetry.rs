@@ -73,23 +73,12 @@ struct DeploymentIdSchema(#[schemars(regex(pattern = r"^[a-z0-9-]{1,64}$"))] Str
 impl DeploymentId {
     pub const UNENROLLED: &str = "unenrolled";
 
-    /// The id in `AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL` (what `memstore deployment enroll` wrote), else
-    /// `AMPUP_MEMORY_DEPLOYMENT_ID`, else `unenrolled`. Both set: they must agree.
+    /// The id in `AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL` (what `memstore deployment enroll` wrote), else `unenrolled`.
     pub fn from_env() -> anyhow::Result<Self> {
-        let named = std::env::var("AMPUP_MEMORY_DEPLOYMENT_ID")
-            .ok()
-            .map(Self::try_from)
-            .transpose()?;
-        let Ok(path) = std::env::var("AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL") else {
-            return Ok(named.unwrap_or_else(|| Self(Self::UNENROLLED.into())));
-        };
-        let enrolled = crate::deployment::Credential::load(path.as_ref())?.deployment;
-        anyhow::ensure!(
-            named.is_none_or(|n| n == enrolled),
-            "AMPUP_MEMORY_DEPLOYMENT_ID isn't the id enrolled in AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL ({})",
-            enrolled.0
-        );
-        Ok(enrolled)
+        match std::env::var("AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL") {
+            Ok(path) => Ok(crate::deployment::Credential::load(path.as_ref())?.deployment),
+            Err(_) => Ok(Self(Self::UNENROLLED.into())),
+        }
     }
 }
 
@@ -192,13 +181,13 @@ pub enum Platform {
 
 impl Platform {
     pub fn from_env() -> Self {
-        match std::env::var("AMPUP_MEMORY_PLATFORM").as_deref() {
-            Ok("local") => Platform::Local,
-            Ok("rest") => Platform::Rest,
-            Ok("gcp") => Platform::Gcp,
-            Ok("aws") => Platform::Aws,
-            Ok("snowflake") => Platform::Snowflake,
-            Ok("databricks") => Platform::Databricks,
+        match crate::settings::PLATFORM.given().as_deref() {
+            Some("local") => Platform::Local,
+            Some("rest") => Platform::Rest,
+            Some("gcp") => Platform::Gcp,
+            Some("aws") => Platform::Aws,
+            Some("snowflake") => Platform::Snowflake,
+            Some("databricks") => Platform::Databricks,
             _ => Platform::Other,
         }
     }

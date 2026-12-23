@@ -612,14 +612,16 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     std::fs::create_dir_all(&warehouse).unwrap();
     // The index lives under this test's directory, so its files are checked too. Set before any store.
     unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir) };
-    // The local copies of index vectors a rerank reads (`search::rerank`), here for the server and the CLI alike; and
-    // each note without its fact is looked for every second (`memstore::note_facts::backfill`), not every six hours.
+    // The local copies of index vectors a rerank reads (`search::rerank`), here for the server and the CLI alike.
+    // Who read a scope's Studio lately is written down every second (`memstore::recent_readers`), and each note without
+    // its fact is looked for every second (`memstore::note_facts::backfill`), not every six hours.
     let vectors_dir = dir.path().join("vectors");
     unsafe {
         std::env::set_var(
             "AMPUP_MEMORY_TEST",
             format!(
-                "index_rerank_dir={};note_facts_secs=1",
+                "index_rerank_dir={};note_facts_secs=1;maintain_pace_secs=0;\
+                 ledger_compact_files=2;home_readers_secs=1",
                 vectors_dir.display()
             ),
         )
@@ -637,10 +639,6 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // in the night.
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_SECS", "1") };
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_WINDOW", "always") };
-    unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_PACE", "0") };
-    unsafe { std::env::set_var("AMPUP_MEMORY_LEDGER_COMPACT_FILES", "2") };
-    // Who read a scope's Studio lately is written down every second (`memstore::recent_readers`).
-    unsafe { std::env::set_var("AMPUP_MEMORY_HOME_READERS_SECS", "1") };
     // Held session rows are committed only where the test flushes them (`sessions::flush`): a later step's
     // conversation is still held as she is forgotten below, and the server's own flush (every minute) would commit it
     // first on a slow run.
@@ -4875,7 +4873,7 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
         // A search may be served what it saw last while the next is built, a minute apart here: a search served
         // past a forget would stay wrong long enough to be seen below.
-        std::env::set_var("AMPUP_MEMORY_VIS_REFRESH_MS", "60000");
+        std::env::set_var("AMPUP_MEMORY_TEST", "vis_refresh_ms=60000");
     }
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
@@ -5361,7 +5359,7 @@ async fn a_fold_racing_a_forget_leaves_nothing_of_what_was_forgotten() {
         std::env::set_var("AMPUP_MEMORY_LLM_URL", &model);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
-        std::env::set_var("AMPUP_MEMORY_BODY_TTL_MS", "2000");
+        std::env::set_var("AMPUP_MEMORY_TEST", "body_ttl_ms=2000");
     }
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
@@ -6310,4 +6308,61 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         left.is_empty(),
         "a removed person's session is kept: {left:?}"
     );
+}
+
+/// What of a session had arrived before a delete by its source, and is written after it, is taken by it: the first time
+/// the source is deleted and when it is deleted again with nothing of it there. A commit that waits with it lands. What
+/// arrives after a delete is kept, though the first was timed by a clock an hour ahead and the second by one behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_by_source_takes_a_part_on_its_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let acme = Scope::org("acme").unwrap();
+    for scope in [&Scope::Org, &acme] {
+        store.ensure_scope(scope).await.unwrap();
+    }
+    // Two other servers: one whose clock is an hour ahead, which deletes first, and one whose clock isn't.
+    let ahead = Store::new(store.catalog()).with_clock_offset(Duration::from_secs(3600), true);
+    let behind = Store::new(store.catalog());
+    let of = "mcp:remember_memory:amy@acme.com:memstore:transcript:claude-code:launch:";
+    let (source, beside) = (format!("{of}s-way"), format!("{of}s-beside"));
+    let part = |source: &str, said: &str| {
+        let body = format!("User: xqway{said}");
+        Episode::sourced(source, body.as_bytes(), &["user:amy@acme.com"]).without_text_index()
+    };
+    // Which of the parts said so far another server's readers find, read afresh.
+    let found = async |ids: &[(String, String)]| -> Vec<String> {
+        let now = Store::new(store.catalog());
+        let kept = now.current_episodes(&acme).await.unwrap();
+        let found = ids.iter().filter(|(_, id)| kept.contains_key(id));
+        found.map(|(said, _)| said.clone()).collect()
+    };
+    let mut sent = vec![];
+    for (round, other) in [("first", &ahead), ("again", &behind)] {
+        let arrived = store.arrival(&acme, |s| s == source).await.unwrap();
+        let target = AclTarget::Source(source.clone());
+        other
+            .retract_episodes(&acme, "test", &target)
+            .await
+            .unwrap();
+        let (late, near) = (
+            part(&source, &format!("late{round}")),
+            part(&beside, &format!("beside{round}")),
+        );
+        let (gone, kept) = tokio::join!(
+            store.commit_arrived(&acme, "test", std::slice::from_ref(&late), &arrived),
+            store.commit(&acme, "test", std::slice::from_ref(&near), &[]),
+        );
+        kept.unwrap();
+        sent.push((format!("late{round}"), late.episode_id.clone()));
+        sent.push((format!("beside{round}"), near.episode_id.clone()));
+        assert_eq!(gone.unwrap(), None, "{round}: written after its delete");
+    }
+    assert_eq!(found(&sent).await, ["besidefirst", "besideagain"]);
+    let arrived = store.arrival(&acme, |s| s == source).await.unwrap();
+    let new = part(&source, "new");
+    let kept = store.commit_arrived(&acme, "test", std::slice::from_ref(&new), &arrived);
+    assert!(kept.await.unwrap().is_some(), "it arrived after the delete");
+    sent.push(("new".into(), new.episode_id.clone()));
+    assert_eq!(found(&sent).await, ["besidefirst", "besideagain", "new"]);
 }

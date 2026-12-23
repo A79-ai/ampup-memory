@@ -175,15 +175,15 @@ class Sandbox:
             AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS="1", AMPUP_MEMORY_ADVICE_SECS="5",
             AMPUP_MEMORY_ADVICE_MIN_NEW="1",
             # A day of one person's sessions replayed in seconds: past the hooks' per-person start rate (20, then 6 a
-            # minute), which is there for scripts running dozens of agents.
-            AMPUP_MEMORY_HOOK_START_RATE="off",
+            # minute), which is there for scripts running dozens of agents. Off lifts that too.
+            AMPUP_MEMORY_RATE_LIMIT="off",
             # At least the hooks' turns of a 4-CPU server (two a CPU: 8, 7 of them one person's). The engine's default
             # follows its CPUs: on the promotion gate's 2-CPU runner, every harness and mode's engine running at once,
             # it is 4 (3 a person), a person's searches go one at a time, each holding its hook's turn, and a debug
             # build's recall search takes seconds there, so a person's fourth hook request is answered busy now and
             # then. If that is a session's end, the client parks it in the outbox to go with a hook a minute or more
             # later, and none comes before the sessions are counted. On a machine with more CPUs, its own default.
-            AMPUP_MEMORY_MAX_HOOKS=str(max(8, 2 * (os.cpu_count() or 1))),
+            AMPUP_MEMORY_TEST=f"max_hooks={max(8, 2 * (os.cpu_count() or 1))}",
         )
 
     def start_personal(self):

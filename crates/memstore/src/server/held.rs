@@ -15,7 +15,7 @@
 //! `held_reject` on the local port; `ampup-memory held`). Approved, a note is remembered as the local caller
 //! would have remembered it, dated when the app sent it, its source naming the app (`app:<key name>:<source>`); a
 //! session is recorded as one that ran then, under the app's name. Rejected, it is gone. What waits longer than
-//! `AMPUP_MEMORY_HELD_DAYS` (default 14) is dropped unread.
+//! 14 days is dropped unread.
 //!
 //! Each write is checked as it arrives ([`super::held_check`]: rules, then the engine's model), and what looks planted
 //! is flagged (`flag` in `held_list`). The local caller may also approve an app's writes automatically (`/admin`
@@ -102,16 +102,8 @@ pub(super) struct Item {
     pub flag: Option<Flag>,
 }
 
-/// How long a held write waits for approval before it is dropped: `AMPUP_MEMORY_HELD_DAYS` (default 14), in µs.
-fn ttl_us() -> i64 {
-    (crate::settings::HELD_DAYS.get() * 86_400_000_000.0) as i64
-}
-
-/// The days [`ttl_us`] is, for answers.
-fn ttl_days() -> String {
-    let d = ttl_us() as f64 / 86_400_000_000.0;
-    format!("{}", (d * 10_000.0).round() / 10_000.0)
-}
+/// How many days a held write waits for approval before it is dropped.
+const TTL_DAYS: i64 = 14;
 
 impl Item {
     /// A new item of `app`'s, sent now.
@@ -137,18 +129,14 @@ impl Item {
                 || now - self.at >= OPEN_AUTO_HOURS * 3_600_000_000)
     }
 
-    /// When it is dropped unapproved, µs since the epoch: [`ttl_us`] as it is set now, so a shorter one drops
-    /// what already waits longer.
+    /// When it is dropped unapproved, µs since the epoch ([`TTL_DAYS`]).
     fn expires_at(&self) -> i64 {
-        self.at.saturating_add(ttl_us())
+        self.at.saturating_add(TTL_DAYS * 86_400_000_000)
     }
 }
 
-/// The most items one app may have waiting: `AMPUP_MEMORY_HELD_MAX` (default 200). An app paired from elsewhere can't
-/// fill the disk.
-fn max_per_app() -> usize {
-    crate::settings::HELD_MAX.get()
-}
+/// The most items one app may have waiting: an app paired from elsewhere can't fill the disk.
+const MAX_PER_APP: usize = 200;
 
 /// The longest text `held_check` takes, in bytes.
 const MAX_CHECK_TEXT: usize = 1 << 20;
@@ -308,7 +296,7 @@ impl Queue {
     fn add(&self, kind: &str, app: &str, args: Value, flag: Option<Flag>) -> Result<Item> {
         let _l = self.lock.lock().unwrap();
         let waiting = self.all().iter().filter(|i| i.app == app).count();
-        if waiting >= max_per_app() {
+        if waiting >= MAX_PER_APP {
             return Err(ToolError(format!(
                 "{app} has {waiting} writes waiting for approval, the most an app may: nothing more is held until the person approves or rejects them"
             ))
@@ -335,7 +323,7 @@ fn waiting(what: &str, id: &str) -> String {
     format!(
         "{what} is held for the person's approval (id {id}): it isn't in the memory yet, and no search or advice serves it \
          until they approve it on their own machine (`ampup-memory held approve {id}`). Unapproved, it is dropped after {} days.",
-        ttl_days()
+        TTL_DAYS
     )
 }
 
@@ -544,7 +532,7 @@ pub(super) async fn start(
             false => format!(
                 "This session is held: what it records (its transcript at end_session, and what you remember in it) \
                  waits for the person's approval before it joins the memory. Unapproved, it is dropped after {} days.",
-                ttl_days()
+                TTL_DAYS
             ),
         },
         "next": "Pass session_id to get_advice when a new task starts, and to end_session when the conversation is over.",
@@ -1003,7 +991,7 @@ pub(super) async fn admin(
         });
         return Ok(json!({
             "held": items.iter().map(shown).collect::<Vec<_>>(),
-            "expire_after_days": ttl_days(),
+            "expire_after_days": TTL_DAYS.to_string(),
             "auto": q.auto(),
             "apps": apps,
             "open_hours": OPEN_AUTO_HOURS,

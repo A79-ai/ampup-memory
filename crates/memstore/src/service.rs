@@ -39,8 +39,7 @@ const LOG_CHECK: Duration = Duration::from_secs(30);
 /// How long a start waits for the server to be ready (a first start fetches the embedding model).
 const READY_WITHIN: Duration = Duration::from_secs(120);
 /// How long a server that is stopping is waited for to free its port: it hands its writing over (up to 30 s, one
-/// held a few seconds on a busy store) after its drain (none on a loopback port unless
-/// `AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS` asks for one).
+/// held a few seconds on a busy store) after its drain (none on a loopback port).
 const STOPPED_WITHIN: Duration = Duration::from_secs(45);
 
 /// `serve --local`'s directory as given, absolute: `~/...` under HOME, the default the state directory (still

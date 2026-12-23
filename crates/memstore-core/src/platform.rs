@@ -20,6 +20,8 @@ use iceberg_storage_opendal::{OpenDalResolvingStorageFactory, OpenDalStorageFact
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::settings;
+
 /// Build the catalog named by `AMPUP_MEMORY_PLATFORM` (gcp | aws | snowflake | databricks | rest | local).
 const SPCS_TOKEN: &str = "/snowflake/session/token";
 
@@ -39,7 +41,7 @@ fn secret(var: &str) -> Option<String> {
 
 pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
     crate::install_crypto();
-    if env("AMPUP_MEMORY_PLATFORM")? == "local" {
+    if need(&settings::PLATFORM)? == "local" {
         return Ok(open_from_env().await?.0);
     }
     let (c, lasts) = open_from_env().await?;
@@ -53,14 +55,14 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
 const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 
 /// How long before its token runs out a catalog is opened again, when the token says how long it lasts: past the
-/// minute a cached table handle may still be used after it (`AMPUP_MEMORY_HARD_STALENESS_MS`).
+/// minute a cached table handle may still be used after it ([`crate::Store::hard_staleness`]).
 const BEFORE_EXPIRY: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// When a catalog opened now is opened again: after [`fresh_for`], or two minutes before its token runs out when the
+/// When a catalog opened now is opened again: after [`FRESH_FOR`], or two minutes before its token runs out when the
 /// token says how long it has left. A metadata server hands out its cached token with whatever life it has left
 /// (minutes, at times), so an hour can't be assumed from the moment of opening.
 fn reopen_at(lasts: Option<std::time::Duration>) -> std::time::Instant {
-    std::time::Instant::now() + reopen_after(fresh_for(), lasts)
+    std::time::Instant::now() + reopen_after(FRESH_FOR, lasts)
 }
 
 fn reopen_after(
@@ -100,14 +102,6 @@ impl Fresh {
         }
         Ok(held.0.clone())
     }
-}
-
-/// [`FRESH_FOR`], or `AMPUP_MEMORY_CATALOG_FRESH_SECS`.
-fn fresh_for() -> std::time::Duration {
-    std::env::var("AMPUP_MEMORY_CATALOG_FRESH_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map_or(FRESH_FOR, std::time::Duration::from_secs)
 }
 
 #[async_trait::async_trait]
@@ -199,13 +193,13 @@ impl Catalog for Fresh {
 
 /// The catalog `AMPUP_MEMORY_PLATFORM` names, opened now, and how long its token lasts when the token says.
 async fn open_from_env() -> Result<(Arc<dyn Catalog>, Option<std::time::Duration>)> {
-    let platform = env("AMPUP_MEMORY_PLATFORM")?;
+    let platform = need(&settings::PLATFORM)?;
     if platform == "local" {
         // The local catalog lives in this process's memory: a new one would know none of the tables
         // made so far (a server refreshing its catalog would lose them all). One per warehouse.
         static LOCAL: tokio::sync::Mutex<Option<HashMap<String, Arc<dyn Catalog>>>> =
             tokio::sync::Mutex::const_new(None);
-        let warehouse = env("AMPUP_MEMORY_WAREHOUSE")?;
+        let warehouse = need(&settings::WAREHOUSE)?;
         let mut held = LOCAL.lock().await;
         let held = held.get_or_insert_with(HashMap::new);
         if let Some(c) = held.get(&warehouse) {
@@ -275,14 +269,11 @@ async fn open_from_env() -> Result<(Arc<dyn Catalog>, Option<std::time::Duration
         )?,
         "rest" => {
             let mut props = HashMap::from([
-                ("uri".into(), env("AMPUP_MEMORY_REST_URI")?),
-                ("warehouse".into(), env("AMPUP_MEMORY_WAREHOUSE")?),
+                ("uri".into(), need(&settings::REST_URI)?),
+                ("warehouse".into(), need(&settings::WAREHOUSE)?),
             ]);
             // Extra catalog/storage props as `key=value;key=value` (e.g. credential, s3.endpoint).
-            for kv in std::env::var("AMPUP_MEMORY_REST_PROPS")
-                .unwrap_or_default()
-                .split(';')
-            {
+            for kv in settings::REST_PROPS.given().unwrap_or_default().split(';') {
                 if let Some((k, v)) = kv.split_once('=') {
                     props.insert(k.trim().into(), v.trim().into());
                 }
@@ -353,9 +344,9 @@ pub async fn aws() -> Result<Arc<dyn Catalog>> {
             AWS_REGION_NAME, GLUE_CATALOG_PROP_CATALOG_ID, GLUE_CATALOG_PROP_DATABASE_PREFIX,
             GLUE_CATALOG_PROP_URI, GLUE_CATALOG_PROP_WAREHOUSE, GlueCatalogBuilder,
         };
-        let warehouse = match std::env::var("AMPUP_MEMORY_WAREHOUSE") {
-            Ok(w) if !w.is_empty() => w,
-            _ => format!("s3://{}", env("S3_BUCKET")?),
+        let warehouse = match settings::WAREHOUSE.given() {
+            Some(w) => w,
+            None => format!("s3://{}", env("S3_BUCKET")?),
         };
         if !warehouse.starts_with("s3://") {
             bail!(
@@ -1847,6 +1838,11 @@ pub async fn snowflake_caller(user_token: &str, roles: &[String]) -> Result<(Str
 
 fn env(k: &str) -> Result<String> {
     std::env::var(k).with_context(|| format!("{k} is not set"))
+}
+
+/// A setting this catalog can't be opened without.
+fn need(s: &settings::Setting<String>) -> Result<String> {
+    s.given().with_context(|| format!("{} is not set", s.name))
 }
 
 #[cfg(test)]

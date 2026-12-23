@@ -7,7 +7,7 @@
 //! (`Writes::No`: `get_advice` opens no session), through the same `tools/call` an agent's MCP client reaches, so
 //! its ACLs, metering and limits are those of `/mcp`. The model is the server's own (`AMPUP_MEMORY_LLM`, an
 //! OpenAI-compatible backend), one of [`MODELS`]; a run stops at its tool-call cap or its time budget
-//! (`AMPUP_MEMORY_AGENT_BUDGET_SECS`, default 45: under the console's 60 s proxy) with what it has.
+//! ([`BUDGET`]) with what it has.
 //!
 //! Asked with `at` (an RFC 3339 time), every tool reads the memory as it stood then: the caller's own scope pinned
 //! to the commits its ledger had recorded by that time (`crate::workspace::read_session`), as a request's
@@ -16,7 +16,7 @@
 //! Asked with `stream: true`, the run is told as it goes, one JSON object a line ([`Event`]s): each tool call as it
 //! starts and when it ends, the answer's text as the model writes it, then the reply a run answers otherwise.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -70,14 +70,8 @@ const HISTORY_CHARS: usize = 20_000;
 const RESULT_CHARS: usize = 20_000;
 const TRACE_CHARS: usize = 4_000;
 
-static BUDGET: LazyLock<Duration> = LazyLock::new(|| {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_AGENT_BUDGET_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(45),
-    )
-});
+/// How long a run may take: under the console's 60 s proxy.
+const BUDGET: Duration = Duration::from_secs(45);
 
 const SYSTEM: &str = "You answer questions about an organization from its memory, using only the tools you are \
 given. Look things up before answering; read a cited episode when a fact alone doesn't settle it. Answer briefly \
@@ -346,7 +340,7 @@ pub(super) async fn run(
                     true,
                     false,
                 )
-            } else if started.elapsed() >= *BUDGET {
+            } else if started.elapsed() >= BUDGET {
                 (
                     "The time budget is spent: answer with what you have.".to_string(),
                     true,

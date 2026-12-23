@@ -1,9 +1,8 @@
 //! Alerts the engine raises on its own metrics: the telemetry contract's `alerts` channel.
 //!
-//! A server with telemetry on (an enrolled credential, `crate::telemetry::Outbox`) evaluates a fixed set
-//! of rules every `AMPUP_MEMORY_ALERTS_EVAL_SECS` (60 by default, 10 at least). The rules read the engine's
-//! own metrics and state (request counts and durations, the disks it writes, the directory, the
-//! extraction round, store commits), never data. What leaves is which alert, how bad, since when and how
+//! A server with telemetry on (an enrolled credential, `crate::telemetry::Outbox`) evaluates a fixed set of rules every
+//! minute. The rules read the engine's own metrics and state (request counts and durations, the disks it writes, the
+//! directory, the extraction round, store commits), never data. What leaves is which alert, how bad, since when and how
 //! many evaluations it has held for: an [`AlertEvent`].
 //!
 //! | alert | condition | warning | critical |
@@ -38,9 +37,8 @@ pub const FIRE_AFTER: u32 = 2;
 pub const RESOLVE_AFTER: u32 = 2;
 /// A firing alert is sent again after this many more evaluations held.
 pub const RESEND_EVERY: u64 = 10;
-/// Seconds between evaluations by default (`AMPUP_MEMORY_ALERTS_EVAL_SECS`), and the least it may be set to.
+/// Seconds between evaluations.
 pub const EVAL_SECS: u64 = 60;
-pub const MIN_EVAL_SECS: u64 = 10;
 
 /// `http_5xx_rate` and `p99_latency` look back this far; `http_5xx_rate` needs this many requests in it.
 pub const HTTP_WINDOW: TimeDelta = TimeDelta::minutes(5);
@@ -364,7 +362,7 @@ pub fn written_dirs(mirror: Option<&Path>) -> Vec<PathBuf> {
             None => None,
         }
     };
-    if let Some(w) = std::env::var("AMPUP_MEMORY_WAREHOUSE").ok().and_then(local) {
+    if let Some(w) = crate::settings::WAREHOUSE.given().and_then(local) {
         dirs.push(w);
     }
     if let Some(i) = local(crate::search::default_index_base()) {

@@ -41,13 +41,13 @@
 //! holds the identity the server verified (a provider-verified email, `key:<org>/<name>`, a file key's id,
 //! or `-`), cleaned ([`clean`]). Text for people is made from the codes when the audit is read.
 //!
-//! Sign-ins, refusals, key use and person use are frequent, so a server buffers them in memory ([`Recorder`]) and appends them
-//! to their own table (`memory_system.audit`) in one write every so often (`AMPUP_MEMORY_AUDIT_FLUSH_SECS`,
-//! default 60), on shutdown, and when an audit is read through it (at most once every [`FORCED_GAP`]: in
-//! between, a read shows what is written plus this server's buffer). Recording never waits on the
-//! catalog and never fails a request: a write that fails is logged and retried with the next one, and
-//! past [`MAX_PENDING`] buffered rows new events are dropped (and counted in the log) rather than held.
-//! Refusals, which anyone can cause, get half of that and sign-ins, key use and person use the other half.
+//! Sign-ins, refusals, key use and person use are frequent, so a server buffers them in memory ([`Recorder`]) and
+//! appends them to their own table (`memory_system.audit`) in one write every so often ([`flush_interval`]), on
+//! shutdown, and when an audit is read through it (at most once every [`FORCED_GAP`]: in between, a read shows what is
+//! written plus this server's buffer). Recording never waits on the catalog and never fails a request: a write that
+//! fails is logged and retried with the next one, and past [`MAX_PENDING`] buffered rows new events are dropped (and
+//! counted in the log) rather than held. Refusals, which anyone can cause, get half of that and sign-ins, key use and
+//! person use the other half.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,8 +80,6 @@ pub const MAX_READS: usize = 10_000;
 pub const MAX_REFUSED_PER_PROVIDER: usize = 100;
 /// Episode ids one `read` row names at most; its item count says how many there were.
 pub const MAX_READ_IDS: usize = 100;
-/// How often a server writes its buffered events, unless `AMPUP_MEMORY_AUDIT_FLUSH_SECS` says otherwise.
-pub const DEFAULT_FLUSH: Duration = Duration::from_secs(60);
 /// An audit read makes its server write its buffer at most this often.
 pub const FORCED_GAP: Duration = Duration::from_secs(5);
 const HOUR_US: i64 = 3_600_000_000;
@@ -1197,13 +1195,9 @@ impl Recorder {
     }
 }
 
-/// The flush interval: `AMPUP_MEMORY_AUDIT_FLUSH_SECS`, else [`DEFAULT_FLUSH`].
+/// How often a server writes its buffered events: every minute.
 pub fn flush_interval() -> Duration {
-    std::env::var("AMPUP_MEMORY_AUDIT_FLUSH_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .map_or(DEFAULT_FLUSH, Duration::from_secs)
+    Duration::from_secs(crate::settings::fixed("audit_flush_secs", 60))
 }
 
 fn audit_schema() -> Result<Schema> {
