@@ -722,6 +722,7 @@ client_settings! {
     PERSONAL = "AMPUP_MEMORY_PERSONAL": bool, SWITCH, None, plain, unreadable None, "unset", "Personal mode, on or off; unset, on where personal.json is.";
     LOCAL_PORT = "AMPUP_MEMORY_LOCAL_PORT": u16, positive(), None, plain, unreadable None, "unset", "The local server's port; unset, personal.json's, else 8080.";
     CLIENT_UPDATE = "AMPUP_MEMORY_CLIENT_UPDATE": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether the client keeps itself current.";
+    PLUGIN_UPDATE = "AMPUP_MEMORY_PLUGIN_UPDATE": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether the client keeps the Claude Code plugin current.";
     VERSION = "AMPUP_MEMORY_VERSION": String, TEXT, None, plain, unreadable Some(String::new()), "a pinned release", "The release the installers install, which also stops the client updating itself.";
     CLIENT_REPO = "AMPUP_MEMORY_CLIENT_REPO": String, TEXT, None, plain, unreadable None, "unset", "The repository client releases come from; unset, A79-ai/ampup-memory.";
     TELEMETRY_MANAGED = "AMPUP_MEMORY_TELEMETRY_MANAGED": bool, ONE, Some(false), plain, unreadable Some(false), "0", "1 in managed settings: an administrator sends everyone's OpenTelemetry export, so nobody is asked.";

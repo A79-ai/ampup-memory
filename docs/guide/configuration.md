@@ -359,7 +359,8 @@ switch that limits something is taken as `off`.
 | `AMPUP_MEMORY_AIDER` (`aider`) | The command `ampup-memory-client aider` runs. |
 | `AMPUP_MEMORY_PERSONAL` | `1` or `0`: personal mode ([personal.md](personal.md)) on or off, whatever `personal.json` says. |
 | `AMPUP_MEMORY_LOCAL_PORT` | The local server's port (`personal.json`'s, else 8080). |
-| `AMPUP_MEMORY_CLIENT_UPDATE=off` | The client doesn't update itself. |
+| `AMPUP_MEMORY_CLIENT_UPDATE=off` | The client doesn't update itself, or the Claude Code plugin. |
+| `AMPUP_MEMORY_PLUGIN_UPDATE=off` | The client doesn't update the Claude Code plugin, which it otherwise does 3 days after saying a newer one is out. |
 | `AMPUP_MEMORY_VERSION` | The release the installers install; set, the client doesn't update itself. |
 | `AMPUP_MEMORY_CLIENT_REPO` (`A79-ai/ampup-memory`) | The repository client releases come from. |
 | `AMPUP_MEMORY_TELEMETRY_MANAGED=1` | In managed settings, as `ampup-memory-client managed-settings` writes it: an administrator sends everyone's OpenTelemetry export, so nobody is asked. |

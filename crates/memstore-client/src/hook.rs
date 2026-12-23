@@ -2690,6 +2690,11 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 let left = remaining(&parts);
                 parts.push(hook_recall::take(&client, &input, None, left).await);
             }
+            if event == "session-start"
+                && let Some(line) = plugin_notice(&input, harness)
+            {
+                return say_with_notice(harness, &parts, &line);
+            }
             return say(harness, &input, hook_event(harness, event), &parts);
         }
     }
@@ -3564,6 +3569,9 @@ pub async fn status_report() -> Result<()> {
             (true, false) => "not remembered: you can only read here",
         },
     );
+    if let Some(p) = crate::plugin_update::pending() {
+        row("Plugin", &p);
+    }
     match std::fs::read_to_string(crate::client::config_dir().join(LAST))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -4300,6 +4308,26 @@ fn say(harness: Harness, input: &Value, event: &str, parts: &[Option<String>]) -
         return post_inbox(session_of(input), &text, "");
     }
     println!("{}", harness.context(event, &text));
+    Ok(())
+}
+
+/// The line that says a newer plugin is out ([`crate::plugin_update`]), where a person starts a session and sees it.
+fn plugin_notice(input: &Value, harness: Harness) -> Option<String> {
+    let seen = harness == Harness::ClaudeCode
+        && !harness.session_name().ends_with(":sdk")
+        && field(input, &["source"]) == Some("startup");
+    seen.then(crate::plugin_update::notice).flatten()
+}
+
+/// [`say`] at Claude Code's session start, with `line` shown to the person and kept from Claude.
+fn say_with_notice(harness: Harness, parts: &[Option<String>], line: &str) -> Result<()> {
+    let text: Vec<&str> = parts.iter().flatten().map(String::as_str).collect();
+    let mut out = match text.is_empty() {
+        true => json!({}),
+        false => serde_json::from_str(&harness.context(harness.event(true), &text.join("\n")))?,
+    };
+    out["systemMessage"] = json!(line);
+    println!("{out}");
     Ok(())
 }
 
