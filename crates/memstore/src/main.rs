@@ -3984,7 +3984,11 @@ async fn index_scope(store: &Store, scope: &Scope) -> Result<()> {
         std::time::Instant::now(),
         memstore::search::embed_cache::counts(),
     );
-    let (rows, files) = memstore::search::update(store, scope).await?;
+    // Its turn, as a server's index round takes it: no round writes beside this, and a delete waits for it.
+    let wait = chrono::Utc::now() + chrono::Duration::minutes(2);
+    let turn = memstore::writer::Turn::acquire(store, &format!("index:{scope}"), wait).await?;
+    let indexed = turn.store(store);
+    let (rows, files) = memstore::search::update(&indexed, scope).await?;
     let (embedded, reused) = since(c);
     println!(
         "indexed {rows} rows from {files} new data files ({embedded} embedded, {reused} from the embedding cache) in {:.1}s",
@@ -3994,7 +3998,8 @@ async fn index_scope(store: &Store, scope: &Scope) -> Result<()> {
         std::time::Instant::now(),
         memstore::search::embed_cache::counts(),
     );
-    let (passages, files, _) = memstore::search::passages::update(store, scope).await?;
+    let (passages, files, _) = memstore::search::passages::update(&indexed, scope).await?;
+    turn.finish(&indexed).await;
     let (embedded, reused) = since(c);
     println!(
         "indexed {passages} passages ({embedded} embedded, {reused} from the embedding cache, the rest kept their vectors) from {files} new episodes files in {:.1}s",

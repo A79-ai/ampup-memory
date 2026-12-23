@@ -189,7 +189,7 @@ impl Lease {
     fn directory(&self) -> String {
         self.directory
             .clone()
-            .unwrap_or_else(super::cell::lease_dir)
+            .unwrap_or_else(crate::cell::lease_dir)
     }
 
     /// No lease, ever: this server serves reads and request writes, and leaves the background writing to the
@@ -605,19 +605,28 @@ enum Located {
 /// now: where the lease would be found, with `leaf` in place of the lease's own directory. An error: not
 /// known yet (try again); none: it can't be kept on this catalog. With it, when its credentials are to be taken
 /// again ([`credentials_until`]).
-pub(crate) async fn beside(
-    store: &Store,
-    leaf: &str,
-) -> Result<Option<(opendal::Operator, Instant)>> {
+pub async fn beside(store: &Store, leaf: &str) -> Result<Option<(opendal::Operator, Instant)>> {
     Ok(match locate(store, leaf).await? {
         Located::At(p) => Some((p.op, p.until)),
         Located::Never(_) => None,
     })
 }
 
+/// A task lease can't be kept on this catalog, ever: why. No server updates an index there either.
+#[derive(Debug)]
+pub struct Unavailable(String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "task lease is unavailable: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
 /// A cross-process task lock. Drop fences it immediately; after an abort its heartbeat must expire.
 /// Normal completion releases it only after the operation and any grouped commits have settled.
-pub(crate) struct Turn {
+pub struct Turn {
     lease: Arc<Lease>,
     heartbeat: tokio::task::JoinHandle<()>,
     monitor: Option<tokio::task::JoinHandle<()>>,
@@ -636,7 +645,7 @@ static TASK_SEEN: std::sync::LazyLock<Mutex<HashMap<String, (u64, Vec<u8>, Insta
 const TASK_SEEN_MAX: usize = 10_000;
 
 impl Turn {
-    pub(crate) async fn acquire(
+    pub async fn acquire(
         store: &Store,
         key: &str,
         deadline: chrono::DateTime<chrono::Utc>,
@@ -670,7 +679,7 @@ impl Turn {
         };
         while !turn.lease.holds() {
             if let Some(why) = turn.lease.unplaceable() {
-                anyhow::bail!("task lease is unavailable: {why}");
+                return Err(Unavailable(why).into());
             }
             if let Err(e) = store.check_fence() {
                 keep(&turn.lease);
@@ -694,7 +703,7 @@ impl Turn {
         Ok(turn)
     }
 
-    pub(crate) fn store(&self, store: &Store) -> Store {
+    pub fn store(&self, store: &Store) -> Store {
         let parent = store.clone();
         let lease = self.lease.clone();
         store.clone().fenced(Arc::new(move || {
@@ -702,7 +711,7 @@ impl Turn {
         }))
     }
 
-    pub(crate) async fn finish(self, store: &Store) {
+    pub async fn finish(self, store: &Store) {
         store.commits_settled().await;
         self.lease.release().await;
     }
@@ -733,7 +742,7 @@ fn credentials_until(props: &HashMap<String, String>) -> Instant {
 }
 
 /// Whether `e` is the store's answer (an error from the object store's client), not a timeout of ours.
-pub(super) fn answered(e: &anyhow::Error) -> bool {
+pub fn answered(e: &anyhow::Error) -> bool {
     e.chain()
         .any(|c| c.downcast_ref::<opendal::Error>().is_some())
 }
@@ -1023,7 +1032,7 @@ fn operator(dir: &str, props: &HashMap<String, String>) -> Result<opendal::Opera
     };
     // Bounded: a request that hangs fails (the lease's own loop retries; a conditional create is never retried
     // blind, which could take an epoch twice over).
-    memstore_core::install_crypto();
+    crate::install_crypto();
     Ok(opendal::Operator::via_iter(service, config)
         .with_context(|| format!("the writer lease's object store {dir}"))?
         .layer(opendal::layers::TimeoutLayer::new().with_timeout(BEAT)))

@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use sha2::Digest;
 
 use crate::people::team;
+pub use crate::writer;
 use crate::{Episode, FactId, MAIN, Principal, Scope, Session, Store, platform, query, search};
 use crate::{audit, auth, metrics};
 use reads::Reads;
@@ -68,7 +69,6 @@ mod unsubscribe;
 mod upload;
 mod wrapped_email;
 mod write_budget;
-pub mod writer;
 
 /// Rebuild the catalog this often (`AMPUP_MEMORY_CATALOG_REFRESH_SECS`, default 300): inside SPCS its session
 /// token rotates, and catalog and storage tokens expire after about an hour.
@@ -2596,8 +2596,8 @@ pub async fn serve_with(
     // or so. Its turns wait out a holder that stopped without letting go (`writer::TTL`), which the refresh's 30 s
     // waits take two rounds to. A round already under way (the refresh's) is let finish first. A worker only: its
     // walk leaves out orgs being purged, while a serving server's round takes the scopes it serves when it starts,
-    // and one started this early would run under the deletes that follow a start (an org purge drops the index
-    // once, at its end, and fails on an update still writing there).
+    // and one started this early would run under the deletes that follow a start, which wait for the
+    // update they find under way to stop.
     if state.role == Role::Worker {
         let first = state.clone();
         let wait = chrono::Duration::from_std(writer::TTL + Duration::from_secs(15))
@@ -6618,6 +6618,11 @@ impl ScopeWalk {
         self
     }
 
+    /// `scope` has work again that its version doesn't show.
+    fn unsettle(&mut self, scope: &Scope) {
+        self.quiet.remove(scope);
+    }
+
     /// This loop went over `scope` (handed out by the last [`ScopeWalk::next`]) and found nothing left to do: it
     /// is left out until its version changes, if that version has stood for the horizon.
     fn settled(&mut self, scope: &Scope) {
@@ -7898,6 +7903,12 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
             // Named in a memory jump's line while it runs ([`crate::running`]), each scope as it starts; the
             // updates name their own steps.
             let round = crate::running::running("index round");
+            // Beside the updates, so that no scope waits for another's: the deletes of an index that stopped
+            // partway, whoever uses the org.
+            let deletes = {
+                let store = store.clone();
+                tokio::spawn(async move { search::dropping::finish_pending(&store).await })
+            };
             // Requests select the scopes a serving server indexes; a worker is sent none, so it indexes every
             // scope in the directory that holds memory.
             if st.role == Role::Worker {
@@ -7912,6 +7923,11 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                     break;
                 }
                 round.step(format!("index round {scope}"));
+                // Its index is being deleted: the round after that builds it again.
+                if search::dropping::pending(&store, &scope.namespace()).await.unwrap_or(false) {
+                    all = false;
+                    continue;
+                }
                 let r = crate::log_org::with(scope.org_name(), async {
                     let turn = writer::Turn::acquire(
                         &store,
@@ -7955,6 +7971,14 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
             }
             if all {
                 *index_ok.lock().unwrap() = Some(started);
+            }
+            // The next round builds the index of each again.
+            match deletes.await.map_err(anyhow::Error::from).flatten() {
+                Ok(dropped) => {
+                    let mut walk = WALK.lock().await;
+                    dropped.iter().for_each(|scope| walk.unsettle(scope));
+                }
+                Err(e) => eprintln!("index deletes that stopped partway not looked for: {e:#}"),
             }
             // A worker answers no searches, so what its round loaded into the index and metadata caches (largely the
             // segments and versions the round itself replaced) is let go once the round is done; the next round
@@ -9204,8 +9228,20 @@ async fn handle(
                 return Ok(to.await);
             }
             if req["op"] == "forget_user" && named.is_none() && superuser {
-                let head = (method, uri, headers);
-                return Ok(forget_everywhere(&state, &who, &via, &req, head).await);
+                let head = (method.clone(), uri.clone(), headers.clone());
+                let (state, who, via, req) = (state.clone(), who.clone(), via.clone(), req.clone());
+                // In a task of its own: a caller that hangs up leaves no org out.
+                let everywhere =
+                    tokio::spawn(
+                        async move { forget_everywhere(&state, &who, &via, &req, head).await },
+                    );
+                return Ok(everywhere.await.unwrap_or_else(|e| {
+                    eprintln!("forget in every org: stopped: {e}");
+                    json_reply(
+                        StatusCode::BAD_GATEWAY,
+                        json!({"error": "not forgotten in every org: run it again"}),
+                    )
+                }));
             }
         }
         // Named here but not this cell's (a request sent to the wrong cell, or naming one org in its header and
@@ -9288,6 +9324,7 @@ async fn handle(
                         }
                         // The catalog or the object store refused for load (BigLake's 429, a 503): refused no
                         // one, so not audited as a refusal, and asked again after the wait the upstream named.
+                        None if e.is::<search::dropping::Unfinished>() => index_left(&e),
                         None if memstore_core::is_transient(&e) => {
                             let message = match e.downcast_ref::<crate::people::directory::Busy>() {
                                 Some(b) => b.0.clone(),
@@ -14477,7 +14514,7 @@ async fn forget_everywhere(
     who: &Principal,
     via: &SignIn,
     req: &Value,
-    (method, uri, headers): (&hyper::Method, &hyper::Uri, &hyper::HeaderMap),
+    (method, uri, headers): (hyper::Method, hyper::Uri, hyper::HeaderMap),
 ) -> Reply {
     let store = state.store.read().unwrap().clone();
     let dir = match crate::people::directory::Directory::fresh(&store).await {
@@ -14497,7 +14534,7 @@ async fn forget_everywhere(
         let body = Bytes::from(one.to_string());
         let done: Result<Value, String> = match cell::elsewhere(org) {
             true => {
-                let r = cell::forward_read((org, None), method, uri, headers.clone(), body).await;
+                let r = cell::forward_read((org, None), &method, &uri, headers.clone(), body).await;
                 let ok = r.status().is_success();
                 let bytes = r.into_body().collect().await.map(|b| b.to_bytes());
                 let v: Value = bytes
@@ -16864,12 +16901,17 @@ async fn directory_change(
             return forget_user_for_good(state, &actor, user, org).await;
         }
         let org = org.ok_or_else(|| Invalid("which org?".into()))?;
-        let done = crate::offboard::purge_retracted(&store, &actor, org).await?;
-        // This server's own caches of what was rewritten go with a fresh store, which the sweep reads through.
-        renew_store(state);
-        drop(store);
-        sweep_train_log(state, Some(org)).await;
-        return Ok(done);
+        let (state, org) = (Arc::clone(state), org.to_string());
+        return whole(async move {
+            let done = crate::offboard::purge_retracted(&store, &actor, &org).await;
+            // This server's own caches of what was rewritten go with a fresh store, which the sweep reads through:
+            // also where the purge stopped partway.
+            renew_store(&state);
+            drop(store);
+            sweep_train_log(&state, Some(&org)).await;
+            done
+        })
+        .await;
     }
     let deleting = match req["op"].as_str() {
         Some("delete_org") => req["org"].as_str().map(String::from),
@@ -17137,18 +17179,51 @@ async fn delete_org_for_good(
 /// then drops this server's caches of what was rewritten and sweeps the training log of it: the operator's and
 /// an org admin's `forget_user`, and a platform's `POST /tenants/{id}/users/{user}/forget`.
 async fn forget_user_for_good(
-    state: &State,
+    state: &Arc<State>,
     actor: &crate::people::directory::Actor,
     user: &str,
     org: Option<&str>,
 ) -> Result<Value> {
-    let store = state.store.read().unwrap().clone();
-    let done = crate::offboard::forget_user(&store, actor, user, org).await?;
-    state.live.drop_person(user, org);
-    renew_store(state);
-    drop(store);
-    sweep_train_log(state, org).await;
-    Ok(done)
+    let (state, actor) = (Arc::clone(state), actor.clone());
+    let (user, org) = (user.to_string(), org.map(String::from));
+    whole(async move {
+        let store = state.store.read().unwrap().clone();
+        let done = crate::offboard::forget_user(&store, &actor, &user, org.as_deref()).await;
+        if done.is_ok()
+            || done
+                .as_ref()
+                .is_err_and(|e| e.is::<search::dropping::Unfinished>())
+        {
+            state.live.drop_person(&user, org.as_deref());
+            renew_store(&state);
+            drop(store);
+            sweep_train_log(&state, org.as_deref()).await;
+        }
+        done
+    })
+    .await
+}
+
+/// Runs a delete in a task of its own: a caller that hangs up first (a client's wait, a proxy's) never stops it
+/// halfway.
+async fn whole<T: Send + 'static>(
+    delete: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(delete)
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("the delete stopped: {e}")))
+}
+
+/// The answer to a delete done but for a search index, which a server deletes at its next index round (`e`, a
+/// [`search::dropping::Unfinished`]).
+fn index_left(e: &anyhow::Error) -> Reply {
+    let said = e
+        .downcast_ref::<search::dropping::Unfinished>()
+        .map(ToString::to_string);
+    let mut r = json_reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": said}));
+    r.headers_mut()
+        .insert(hyper::header::RETRY_AFTER, 300.into());
+    r
 }
 
 /// Removes from the training log, if there is one, what the memory has just lost: the calls that read an episode or a
