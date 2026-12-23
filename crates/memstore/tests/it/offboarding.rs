@@ -5703,10 +5703,12 @@ async fn a_delete_by_source_takes_what_another_server_holds() {
 }
 
 /// Forgetting a part of a session's conversation takes its author's own records of that session with it, every one
-/// written as it ended, and the facts drawn from them. A record of another session, or someone else's, stays.
+/// written as it ended, and the facts drawn from them. A record of another session, or someone else's, stays. The
+/// session stays listed by a row that says nothing of what its record said, and one that went on after an idle end
+/// goes on; no other row of it, whoever writes one, brings back what was taken.
 #[tokio::test(flavor = "multi_thread")]
 async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
-    use crate::isolation::{ACME_KEY, platform_call, platform_servers};
+    use crate::isolation::{ACME_KEY, ADMIN_KEY, platform_call, platform_servers};
     use reqwest::Method;
     if !crate::own_process(
         "offboarding::forgetting_a_part_of_a_conversation_takes_the_sessions_record",
@@ -5729,30 +5731,49 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         assert_eq!(status, 200, "{path}: {said}");
         serde_json::from_str(&said).unwrap()
     };
-    let mut sessions = vec![];
-    for n in ["one", "two"] {
-        let v = ask("/sessions", json!({"task": "draft the renewal"})).await;
-        let id = v["session_id"].as_str().unwrap().to_string();
-        for (from, to, said) in [(0, 2, "xendstays"), (2, 4, "xendback")] {
-            let part = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": from,
-                              "conversation_to": to, "conversation_so_far": format!("User: {said}{n}")});
-            ask("/advice", part).await;
-        }
+    let start = async |task: &str| -> String {
+        let v = ask("/sessions", json!({"task": task, "context": task})).await;
+        v["session_id"].as_str().unwrap().to_string()
+    };
+    let stop = async |id: &str, from: u64, said: &str| {
+        let part = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": from,
+                          "conversation_to": from + 2, "conversation_so_far": format!("User: {said}")});
+        ask("/advice", part).await;
         memstore::sessions::flush().await.unwrap();
+    };
+    let end = async |id: &str, outcome: &str| {
         ask(
             "/sessions/end",
-            json!({"session_id": id, "outcome": "sent it"}),
+            json!({"session_id": id, "outcome": outcome}),
         )
         .await;
         memstore::sessions::flush().await.unwrap();
-        sessions.push(id);
-    }
+    };
+    // One that went idle, whose record was written then, and went on.
+    let live = start("xendbacklive is the ask").await;
+    stop(&live, 0, "xendstayslive").await;
+    stop(&live, 2, "xendbacklive is the ask").await;
     let (_, body) = platform_call(s, Method::GET, "/tenants/t_ended", ACME_KEY, &[], None).await;
     let org = serde_json::from_str::<Value>(&body).unwrap()["org"]
         .as_str()
         .unwrap_or_else(|| panic!("{body}"))
         .to_string();
     let scope = Scope::org(&org).unwrap();
+    memstore::sessions::sweep(&store, &scope, None, false, Duration::ZERO, |a| {
+        format!("mcp:remember_memory:{a}:")
+    })
+    .await
+    .unwrap();
+    memstore::sessions::flush().await.unwrap();
+    stop(&live, 4, "xendafterlive").await;
+    let mut sessions = vec![];
+    for n in ["one", "two"] {
+        let id = start("draft the renewal").await;
+        stop(&id, 0, &format!("xendstays{n}")).await;
+        stop(&id, 2, &format!("xendback{n}")).await;
+        end(&id, &format!("sent it, as xendback{n} said")).await;
+        sessions.push(id);
+    }
     // The tables as they are now, none held from before.
     let now = || Store::new(store.catalog());
     let all = now().current_episodes(&scope).await.unwrap();
@@ -5763,8 +5784,8 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
             .clone()
     };
     let [first, other] = [0, 1].map(|i| of(format!(":memstore:session:{}", sessions[i])));
-    let part = |from_to: &str| {
-        let doc = format!("sessions/{}/conversation/{from_to}", sessions[0]);
+    let part = |id: &str, from_to: &str| {
+        let doc = format!("sessions/{id}/conversation/{from_to}");
         let found = all
             .values()
             .find(|e| e.document.as_deref() == Some(doc.as_str()));
@@ -5773,7 +5794,10 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
             .episode_id
             .clone()
     };
-    let (stays, back) = (part("0000000000-0000000002"), part("0000000002-0000000004"));
+    let (stays, back) = (
+        part(&sessions[0], "0000000000-0000000002"),
+        part(&sessions[0], "0000000002-0000000004"),
+    );
     // One from an earlier end of the same session, and one another person wrote under its id.
     let acl: Vec<&str> = first.acl.iter().map(String::as_str).collect();
     let earlier = Episode::sourced(&first.source, b"User: xendbackearlier", &acl);
@@ -5812,6 +5836,117 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         assert_eq!(vis.is_forgotten(id), gone, "{what}");
     }
     assert_eq!(known().await, ["xotherfact"]);
+
+    // Its session is listed still, with nothing its record said: its outcome quoted what was forgotten.
+    memstore::sessions::flush().await.unwrap();
+    let row = async |id: &str| {
+        let log = memstore::qa_log::list(&now(), &scope, None).await.unwrap();
+        let listed = log.into_iter().find(|l| l.answer_id == id);
+        let alone = memstore::qa_log::list_ids(&now(), &scope, &[id]).await;
+        assert_eq!(listed, alone.unwrap().into_iter().next(), "{id}");
+        listed.unwrap_or_else(|| panic!("{id} is not listed"))
+    };
+    let page = async |id: &str| -> String {
+        let page = json!({"op": "conversation", "org": org, "id": id, "full": true});
+        let (status, said) = post(&format!("{s}/admin"), ADMIN_KEY, &page).await;
+        assert_eq!(status, 200, "{id}: {said}");
+        said
+    };
+    let kept = row(&sessions[0]).await;
+    assert_eq!(&*kept.question, "draft the renewal");
+    assert!(kept.answer.is_none() && kept.session.as_ref().unwrap().ended_at.is_some());
+    let said = page(&sessions[0]).await;
+    assert!(
+        said.contains("xendstaysone") && !said.contains("xendback"),
+        "{said}"
+    );
+    assert!(row(&sessions[1]).await.answer.is_some());
+
+    // The one that went on goes on, without the ask that was forgotten, and its end is written from what is left.
+    let idle = now().current_episodes(&scope).await.unwrap();
+    let idle = idle
+        .into_values()
+        .find(|e| e.source.ends_with(&format!(":memstore:session:{live}")))
+        .expect("the record of its idle end")
+        .episode_id;
+    let back = part(&live, "0000000002-0000000004");
+    ask("/forget", json!({"episode_id": back})).await;
+    stop(&live, 6, "xendlaterlive").await;
+    let l = row(&live).await;
+    assert!(
+        l.question.is_empty() && l.session.as_ref().unwrap().ended_at.is_none(),
+        "{l:?}"
+    );
+    end(&live, "sent it").await;
+    let l = row(&live).await;
+    let bodies = now().episode_bodies(&scope, l.episodes.to_vec()).await;
+    let record = String::from_utf8(bodies.unwrap().remove(&l.episodes[0]).unwrap()).unwrap();
+    for (tag, there) in [
+        ("xendstayslive", true),
+        ("xendafterlive", true),
+        ("xendlaterlive", true),
+        ("xendback", false),
+    ] {
+        assert_eq!(record.contains(tag), there, "{tag}: {record}");
+    }
+    assert!(l.episodes[0] != idle && !page(&live).await.contains("xendback"));
+
+    // Rows as a server might write them. Only one of the session's own, that replaces every record taken, is read.
+    let craft = async |id: &str, asker: &str, says: &str, of: &str, replaces: &str| {
+        let text = |t: &str| -> arrow_array::ArrayRef {
+            Arc::new(arrow_array::StringArray::from(vec![t.to_string()]))
+        };
+        let at = |t: i64| memstore::ts([Some(t)]);
+        let (store, commit) = (now(), uuid::Uuid::new_v4().to_string());
+        let ns = scope.namespace();
+        let table = store.write_target(&ns, memstore::QA_LOG).await.unwrap();
+        let columns = vec![
+            ("commit_id", text(&commit)),
+            ("answer_id", text(id)),
+            ("asker", text(asker)),
+            ("question", text(says)),
+            ("cited", text("")),
+            ("episodes", text(of)),
+            ("asked_at", at(1)),
+            ("recorded_at", at(chrono::Utc::now().timestamp_micros())),
+            ("kind", text("session")),
+            ("replaces", text(replaces)),
+        ];
+        let catalog = store.catalog();
+        memstore::appended(&*catalog, &table, columns, memstore::OnConflict::Recommit)
+            .await
+            .unwrap();
+        store
+            .append_ledger(&commit, &scope, memstore::MAIN, "test", &|l| {
+                Ok(l.heads(memstore::MAIN))
+            })
+            .await
+            .unwrap();
+    };
+    let (one, two) = (sessions[0].as_str(), sessions[1].as_str());
+    let kept = row(one).await;
+    let all = kept.session.as_ref().unwrap().replaces.join(",");
+    let (mine, record) = (kept.asker.as_str(), first.episode_id.as_str());
+    for (id, asker, says, of, replaces) in [
+        (one, "mallory", "xcraft another person's", "", all.as_str()),
+        (one, mine, "xcraft one from before the forget", "", ""),
+        (one, mine, "xcraft one of the two records", "", record),
+        (one, mine, "xcraft the record again", record, &all),
+        (
+            two,
+            "mallory",
+            "xcraft another's, not forgotten",
+            "",
+            record,
+        ),
+    ] {
+        craft(id, asker, says, of, replaces).await;
+        let l = row(id).await;
+        assert!(!l.question.contains("xcraft") && l.asker == mine, "{says}");
+    }
+    assert!(!page(one).await.contains("xcraft"));
+    craft(one, mine, "xcraft its own", "", &all).await;
+    assert_eq!(&*row(one).await.question, "xcraft its own", "the control");
 }
 
 /// A conversation still held for the next flush when its person is forgotten is never written; someone else's, held

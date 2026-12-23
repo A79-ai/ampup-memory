@@ -202,6 +202,11 @@ pub struct SessionPart {
     /// ran, and on a row from before (whose holdout arm withheld the team's notes alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arm_version: Option<u8>,
+    /// The session's own records its person forgot with some of its conversation: on the row the server wrote then
+    /// ([`crate::sessions::keep_without`]), and carried by every row made from it. Once a record of a session is
+    /// forgotten, only a row naming it here stands ([`Pass`]). No caller sets it.
+    #[serde(skip)]
+    pub replaces: Arc<Vec<String>>,
 }
 
 /// A session's place in its conversation, as one task of several ([`crate::task_turns`]).
@@ -1256,7 +1261,7 @@ pub async fn list_ids(store: &Store, scope: &Scope, ids: &[&str]) -> Result<Vec<
         let hash = ANSWER_HASH.hash_one(id);
         for (b, chunk) in chunks.iter().enumerate() {
             for i in chunk.positions(id, hash) {
-                let _ = pass.read(&view, &chunk[i], (b, i), false);
+                let _ = pass.read(&view, &chunks, (b, i), false);
             }
         }
     }
@@ -1756,6 +1761,7 @@ fn session_bytes(p: &SessionPart) -> usize {
         + shared_bytes(&p.topic)
         + json_bytes(&p.span)
         + shared_bytes(&p.name)
+        + shared_strings_bytes(&p.replaces)
         + json_bytes(&p.reuse)
         + p.handover.as_ref().map_or(0, |h| {
             (alloc(16 + std::mem::size_of::<crate::sessions::Handover>()) + json_bytes(&**h))
@@ -2119,7 +2125,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
         let (repo, usage, answers) = (oo("repo"), oo("usage"), oo("answers"));
         let (topic, span, name, reuse) = (oo("topic"), oo("span"), oo("name"), oo("reuse"));
         let (handover_arm, handover) = (oo("handover_arm"), oo("handover"));
-        let arm_version = oo("arm_version");
+        let (arm_version, replaces) = (oo("arm_version"), oo("replaces"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -2211,6 +2217,8 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                             .map(Box::new),
                         handover: pool.handover(handover_arm[i].as_deref(), handover[i].as_deref()),
                         arm_version: arm_version[i].as_deref().and_then(|v| v.parse().ok()),
+                        replaces: pool
+                            .list(replaces[i].as_deref().map(split_list).unwrap_or_default()),
                     }),
                 }),
             });
@@ -2252,7 +2260,7 @@ type At = (usize, usize);
 
 /// What a pass makes of a row ([`Pass::as_read`]).
 enum Seen {
-    /// Nothing: it cites a retracted fact, or its answer was taken away.
+    /// Nothing: it cites a retracted fact, or its answer was taken away and it doesn't stand in for what was.
     Skipped,
     /// Its answer goes whole: it cites an episode taken away.
     Takes,
@@ -2284,7 +2292,32 @@ struct Pass {
     /// to a row of it from before (a session's row from before its end, which would read as a session still open, to
     /// be ended again and its record written again). Only a removal takes an episode, and a removal makes the pass
     /// again, so a pass grown from this one keeps them gone.
-    taken: HashSet<String>,
+    ///
+    /// But for a session whose person forgot some of its conversation, and its record with it: the server then writes a
+    /// row that names the record it replaces ([`SessionPart::replaces`]), and that row, and those made from it, stand.
+    /// So each answer here has whose it is and every record taken or replaced, and only a row of theirs that replaces
+    /// them all is read, wherever it comes in the log: one from before the forget never is, though it is written later.
+    taken: HashMap<String, Taken>,
+}
+
+/// What was taken of an answer ([`Pass::taken`]).
+#[derive(Clone, Default)]
+struct Taken {
+    asker: String,
+    episodes: BTreeSet<String>,
+}
+
+impl Taken {
+    /// Whether `l` stands in for all of it.
+    fn replaced_by(&self, l: &Logged) -> bool {
+        let by = replaces(l);
+        l.asker == self.asker && self.episodes.iter().all(|e| by.contains(e))
+    }
+}
+
+/// The records row `l` replaces ([`SessionPart::replaces`]).
+fn replaces(l: &Logged) -> &[String] {
+    l.session.as_ref().map_or(&[], |s| &s.replaces)
 }
 
 impl Pass {
@@ -2299,9 +2332,8 @@ impl Pass {
         from: usize,
         mut changed: Option<&mut Vec<At>>,
     ) -> bool {
-        let row = |at: At| &chunks[at.0][at.1];
         for at in std::mem::take(&mut self.unread) {
-            match self.read(view, row(at), at, true) {
+            match self.read(view, chunks, at, true) {
                 None => return false,
                 Some(true) => changed.iter_mut().for_each(|c| c.push(at)),
                 Some(false) => {}
@@ -2309,7 +2341,7 @@ impl Pass {
         }
         for (b, rows) in chunks.iter().enumerate().skip(from) {
             for i in 0..rows.len() {
-                if self.read(view, &rows[i], (b, i), false) == Some(true) {
+                if self.read(view, chunks, (b, i), false) == Some(true) {
                     changed.iter_mut().for_each(|c| c.push((b, i)));
                 }
             }
@@ -2317,19 +2349,18 @@ impl Pass {
         true
     }
 
-    /// Reads row `r` at `at`; `late`: after rows written after it (one the view couldn't read before). None when it
-    /// holds PRs and is late; else whether it may have changed its answer (its newest row, PRs or review, or its
-    /// being gone).
-    fn read(&mut self, view: &View, r: &Row, at: At, late: bool) -> Option<bool> {
+    /// Reads the row of `chunks` at `at`; `late`: after rows written after it (one the view couldn't read before).
+    /// None when it holds PRs and is late; else whether it may have changed its answer (its newest row, PRs or
+    /// review, or its being gone).
+    fn read(&mut self, view: &View, chunks: &[Arc<Chunk>], at: At, late: bool) -> Option<bool> {
+        let r = &chunks[at.0][at.1];
         let l = &r.logged;
         let id = l.answer_id.as_str();
         match self.as_read(view, r) {
             Seen::Skipped => return Some(false),
             Seen::Takes => {
-                self.taken.insert(id.to_string());
-                self.newest.remove(id);
-                self.prs.remove(id);
-                self.reviews.remove(id);
+                let of = l.episodes.iter().filter(|e| view.is_taken(e));
+                self.take(l, of);
                 return Some(true);
             }
             Seen::Unread => {
@@ -2337,6 +2368,15 @@ impl Pass {
                 return Some(false);
             }
             Seen::Read => {}
+        }
+        // The first row that replaces a record: what its session's rows said before it goes.
+        let news = |t: &Taken| replaces(l).iter().any(|e| !t.episodes.contains(e));
+        if !replaces(l).is_empty() && self.taken.get(id).is_none_or(news) {
+            let newest = self.newest.get(id).map(|(_, at)| &chunks[at.0][at.1]);
+            if newest.is_some_and(|n| n.logged.asker != l.asker) {
+                return Some(false);
+            }
+            self.take(l, replaces(l).iter());
         }
         if let Some(p) = &r.prs {
             if late {
@@ -2365,6 +2405,19 @@ impl Pass {
         Some(true)
     }
 
+    /// Takes away answer `l` as its rows so far said it, with records `of` of it.
+    fn take<'a>(&mut self, l: &Logged, of: impl Iterator<Item = &'a String>) {
+        let id = l.answer_id.as_str();
+        let taken = self.taken.entry(id.to_string()).or_insert_with(|| Taken {
+            asker: l.asker.clone(),
+            ..Default::default()
+        });
+        taken.episodes.extend(of.cloned());
+        self.newest.remove(id);
+        self.prs.remove(id);
+        self.reviews.remove(id);
+    }
+
     /// What [`Pass::read`] makes of row `r` under `view`, before it changes anything.
     fn as_read(&self, view: &View, r: &Row) -> Seen {
         let l = &r.logged;
@@ -2372,12 +2425,19 @@ impl Pass {
         if l.cited.iter().any(|f| view.vis.retracted_facts.contains(f)) {
             return Seen::Skipped;
         }
-        if self.taken.contains(l.answer_id.as_str()) {
-            return Seen::Skipped;
-        }
+        let taken = self.taken.get(l.answer_id.as_str());
         // One citing an episode taken away goes whole, its earlier rows too, wherever they come in the log.
-        if view.is_committed(&r.commit) && l.episodes.iter().any(|e| view.is_taken(e)) {
-            return Seen::Takes;
+        if view.is_committed(&r.commit) {
+            let mut of = l.episodes.iter().filter(|e| view.is_taken(e)).peekable();
+            if of.peek().is_some() {
+                return match taken {
+                    Some(t) if of.all(|e| t.episodes.contains(e)) => Seen::Skipped,
+                    _ => Seen::Takes,
+                };
+            }
+        }
+        if taken.is_some_and(|t| !t.replaced_by(l)) {
+            return Seen::Skipped;
         }
         // An answer citing an episode retracted or erased since is gone with it, even one logged while the erasure
         // ran (its rows are swept by the next erasure in the scope); one whose commit or episode the view doesn't
@@ -2732,6 +2792,14 @@ impl StoreQaLog for Store {
                 (
                     "arm_version",
                     opt(&|l| sp(l, &|s| s.arm_version.map(|v| v.to_string()))),
+                ),
+                (
+                    "replaces",
+                    opt(&|l| {
+                        sp(l, &|s| {
+                            (!s.replaces.is_empty()).then(|| s.replaces.join(","))
+                        })
+                    }),
                 ),
             ],
             OnConflict::Recommit,
