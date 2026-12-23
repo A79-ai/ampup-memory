@@ -947,6 +947,7 @@ async fn delete(state: &Arc<State>, platform: &str, tenant: &str) -> Reply {
         super::delete_org_for_good(&st, &actor(&p), &o).await
     })
     .await
+    .map_err(crate::crash::stopped)
     .unwrap_or_else(|e| Err(anyhow::anyhow!("the delete stopped: {e}")));
     match done {
         Ok(_) => {

@@ -1593,6 +1593,13 @@ fn main() -> Result<()> {
     unsafe { memstore::naming::startup() };
     // An agent's hooks and MCP server run by this binary run the client beside it, which keeps itself current.
     client_runs_agents();
+    // Before anything reads a setting. Not for what an agent or a person's machine runs, which reads none of these.
+    if !matches!(
+        std::env::args().nth(1).as_deref(),
+        None | Some("hook" | "mcp" | "doctor" | "help" | "--help" | "-h" | "--version" | "-V")
+    ) {
+        memstore::settings::check().map_err(anyhow::Error::msg)?;
+    }
     // A slim build asked to reach cloud storage runs the cloud build in its place (src/cloud_build.rs).
     #[cfg(not(feature = "cloud"))]
     memstore::cloud_build::exec_if_needed();
@@ -1623,6 +1630,10 @@ fn main() -> Result<()> {
     };
     if let Some(c) = &cli.context {
         memstore::people::client::override_context(c);
+    }
+    // A crash says where, never what was being read. Before error reporting's hook, which runs the one set before it.
+    if matches!(cli.command, Cmd::Serve { .. } | Cmd::Agent(_)) {
+        memstore::crash::quiet();
     }
     // Errors to Sentry from the long-running processes, when the environment says so (src/report.rs); kept for the
     // process's life, flushing on the way out.
@@ -1717,7 +1728,10 @@ fn serve_port(cmd: &mut Cmd) -> Result<()> {
 /// command is handed back.
 fn front_command(cli: Cli) -> std::result::Result<Cli, Result<()>> {
     let done = match cli.command {
-        Cmd::Front(f) => memstore_front::front(f),
+        Cmd::Front(f) => {
+            memstore::crash::quiet();
+            memstore_front::front(f)
+        }
         Cmd::Connect(a) => memstore_front::connect(a),
         Cmd::Devices(d) => memstore_front::devices(d),
         Cmd::Ca(c) => memstore_front::ca(c),

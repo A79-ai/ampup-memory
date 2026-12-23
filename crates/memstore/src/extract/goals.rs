@@ -2171,7 +2171,8 @@ pub(super) async fn run(
                 .collect();
             let results: Vec<(Episode, Arc<Offer>, Result<Found>)> = futures::stream::iter(jobs)
                 .map(|(ep, o)| async move {
-                    let r = ex.extract_offer(&o, &ep, listing).await;
+                    let r = ex.extract_offer(&o, &ep, listing);
+                    let r = crate::rounds::tried("extract", &ep.episode_id, r).await;
                     (ep, o, r)
                 })
                 .buffer_unordered(ex.parallel(*PARALLEL))
@@ -2324,7 +2325,7 @@ pub(super) async fn run(
                             e.3.extend(closures.remove(&ep.episode_id).unwrap_or_default());
                             e.3.extend(ends);
                         }
-                        Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                        Err(e) if super::costs_a_try(&e) => {
                             eprintln!("extract {} with {as_said}: {e:#}", ep.episode_id);
                             failed.push(try_failed(ep.episode_id));
                         }
@@ -2476,7 +2477,11 @@ async fn disputes(
     let log = train_log::Ctx::episode("reconcile", scope, &ep);
     let facts = std::mem::take(&mut found.facts);
     let read = log
-        .run(ex.reconcile(store, scope, &ep, facts, vec![], engine, acts))
+        .run(crate::rounds::tried(
+            "extract",
+            &ep.episode_id,
+            ex.reconcile(store, scope, &ep, facts, vec![], engine, acts),
+        ))
         .await;
     log.verdict(match &read {
         Ok(r) => json!({"facts_kept": r.facts.len(), "conflicts": r.records.len(),
@@ -3074,7 +3079,8 @@ pub async fn backfill(
         }
         let mut results: Vec<(Episode, Arc<Offer>, Result<Found>)> = futures::stream::iter(jobs)
             .map(|(ep, o)| async move {
-                let r = ex.extract_offer(&o, &ep, listing).await;
+                let r = ex.extract_offer(&o, &ep, listing);
+                let r = crate::rounds::tried("extract", &ep.episode_id, r).await;
                 (ep, o, r)
             })
             .buffer_unordered(ex.parallel(*PARALLEL))
@@ -3113,7 +3119,7 @@ pub async fn backfill(
                     e.0.extend(found.facts);
                     e.2.extend(closures.remove(&ep.episode_id).unwrap_or_default());
                 }
-                Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                Err(e) if super::costs_a_try(&e) => {
                     eprintln!("backfill {} with {as_said}: {e:#}", ep.episode_id);
                     out.failed += 1;
                     reads.push(Extraction {

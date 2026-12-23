@@ -145,7 +145,8 @@ values of `password=`, `token:` and similar).
 
 | Command | What it does |
 |---|---|
-| `/ampup-memory:login [<server>] [--org <org>]` | Signs in through the browser. |
+| `/ampup-memory:login [<server>] [--org <org>]` | Signs in through the browser, then asks, where they apply, whether to send Claude Code's telemetry to the org too and whether to index your last 30 days of sessions. |
+| `/ampup-memory:index [days]` | Indexes your last days of Claude Code sessions (30 unless you say) into the memory. |
 | `+` or `-` | Rates the session good or bad (typed alone as a prompt; never sent to Claude). |
 | `/ampup-memory:good [why]`, `/ampup-memory:bad [why]` | The same, with your reason. |
 | `/ampup-memory:outcome good\|bad [why]` | The same, as one command. |
@@ -184,7 +185,12 @@ OpenTelemetry export (its spans of each model call and tool call, with timings, 
 same server. Both are kept, and the session reads as one in Studio's Traces: the hooks' transcript stays the record,
 and the export fills in what the hooks don't see, sub-agents' calls among them.
 
-`ampup-memory-client init` does all of this in one go: it signs in, installs the plugin in Claude Code (and Codex),
+With the plugin installed, `/ampup-memory:login` offers it after the sign-in, says what it carries and who reads it, and turns
+it on only on a yes; a no is remembered. In a terminal, `ampup-memory-client telemetry` says whether it is on and what turning
+it on would change, `telemetry on` turns it on (or moves it to the org in use now) and `telemetry off` takes it out and
+revokes its key. Signing in to another org leaves it going where it went until you say yes to moving it.
+
+On a machine without the plugin, `ampup-memory-client init` does all of this in one go: it signs in, installs the plugin in Claude Code (and Codex),
 writes the settings below into the `env` of `~/.claude/settings.json` and sets its `otelHeadersHelper` to
 `ampup-memory-client otel-headers`, which hands Claude Code your personal ingest key: one `init` makes for you,
 signed in as yourself (no admin needed), that sends only your traces (`/v1/traces` and `/v1/logs`, nothing else, no
@@ -200,8 +206,24 @@ elsewhere, in the settings or your shell, and prints how to send to both through
 administrator's managed settings decide telemetry, it says what they must set. Codex's own OpenTelemetry isn't set
 up: the server doesn't merge it with the hooks' record of a session yet.
 
+**For everyone in a company.** Claude Code's managed settings do it: an Owner of a Claude Team or Enterprise plan pastes them
+at claude.ai (**Organization settings > Claude Code > Managed settings**; per group on Enterprise), or MDM puts them in
+`managed-settings.json` on each machine. Signed in to the org, print them with:
+
+```bash
+ampup-memory-client managed-settings                  # --no-telemetry: the plugin and the org alone
+```
+
+They install the plugin, name the server and org, and turn the export on. Claude Code installs the plugin in the background of
+the first session that has the settings, so each person restarts it once, then runs `/ampup-memory:login` once:
+their first session after it makes their own ingest key, so what they send is read by them and the org's admins, as when
+they turn it on themselves, and no key is in the settings. Until they sign in, nothing is sent. `/ampup-memory:login` doesn't
+ask them about telemetry then; it says that the organization sends it and what it carries. A person can't turn it off, and
+their own OpenTelemetry endpoint and headers are set aside: an org that sends Claude Code's telemetry to another backend
+too points the endpoints at a collector that sends to both. Take the settings out to turn it off for everyone.
+
 By hand: make an ingest key for the org (`ampup-memory apikey create --name claude_code --role ingest --org <org>`), then
-set these in the environment Claude Code starts in (an org sets them for everyone in managed settings' `env`):
+set these in the environment Claude Code starts in:
 
 ```json
 {

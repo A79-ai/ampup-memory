@@ -421,13 +421,7 @@ pub async fn aws() -> Result<Arc<dyn Catalog>> {
 static STORAGE_REQUESTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(*STORAGE_TURNS));
 
 /// [`STORAGE_REQUESTS`]' permits in all.
-static STORAGE_TURNS: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("AMPUP_MEMORY_STORAGE_REQUESTS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&n: &usize| n > 0)
-        .unwrap_or(64)
-});
+static STORAGE_TURNS: LazyLock<usize> = LazyLock::new(|| crate::settings::STORAGE_REQUESTS.get());
 
 async fn turn() -> Turn {
     let who = crate::loads::caller();
@@ -1648,7 +1642,7 @@ pub async fn google_caller(
         }
         _ => {
             let resp = reqwest::Client::new()
-                .post(google_api("oauth2.googleapis.com", "/tokeninfo"))
+                .post("https://oauth2.googleapis.com/tokeninfo")
                 .form(&[("id_token", id_token)])
                 .send()
                 .await?;
@@ -1758,23 +1752,6 @@ pub async fn gemini(model: &str, prompt: &str) -> Result<String> {
         .collect())
 }
 
-/// `https://<host><path>`, or a stand-in's in tests: `AMPUP_MEMORY_GOOGLE_API` is its base URL (tokeninfo and
-/// Cloud Identity both), and [`google_api_token`] its bearer.
-fn google_api(host: &str, path: &str) -> String {
-    match std::env::var("AMPUP_MEMORY_GOOGLE_API") {
-        Ok(base) => format!("{}{path}", base.trim_end_matches('/')),
-        Err(_) => format!("https://{host}{path}"),
-    }
-}
-
-/// The service account's token for Google's APIs (`GCP_ACCESS_TOKEN` against a stand-in).
-fn google_api_token() -> Result<String> {
-    match std::env::var("AMPUP_MEMORY_GOOGLE_API") {
-        Ok(_) => gcp_token(),
-        Err(_) => metadata_token(),
-    }
-}
-
 /// Google: the groups (direct and nested) a user belongs to, by group email (matched by `group:<email>` ACL entries). Needs the
 /// Cloud Identity API and, in the Workspace admin console, the Groups Reader role for the engine's service
 /// account; without it the lookup fails and the caller gets no groups (fewer rights, never more).
@@ -1785,10 +1762,7 @@ pub async fn google_groups(email: &str) -> Result<Vec<String>> {
         "unexpected character in email"
     );
     let resp = reqwest::Client::new()
-        .get(google_api(
-            "cloudidentity.googleapis.com",
-            "/v1/groups/-/memberships:searchTransitiveGroups",
-        ))
+        .get("https://cloudidentity.googleapis.com/v1/groups/-/memberships:searchTransitiveGroups")
         .query(&[
             (
                 "query",
@@ -1798,7 +1772,7 @@ pub async fn google_groups(email: &str) -> Result<Vec<String>> {
             ),
             ("pageSize", "500".into()),
         ])
-        .bearer_auth(google_api_token()?)
+        .bearer_auth(metadata_token()?)
         .send()
         .await?;
     let status = resp.status();
@@ -1836,16 +1810,10 @@ pub async fn snowflake_caller(user_token: &str, roles: &[String]) -> Result<(Str
         .iter()
         .map(|r| format!(", IS_ROLE_IN_SESSION('{r}')"))
         .collect();
-    // A stand-in SQL API (tests): `AMPUP_MEMORY_SNOWFLAKE_API` is its base URL, `AMPUP_MEMORY_SPCS_TOKEN_FILE` its token.
-    let token_file =
-        std::env::var("AMPUP_MEMORY_SPCS_TOKEN_FILE").unwrap_or_else(|_| SPCS_TOKEN.into());
-    let service_token = std::fs::read_to_string(&token_file).context("SPCS session token")?;
-    let api = match std::env::var("AMPUP_MEMORY_SNOWFLAKE_API") {
-        Ok(base) => base,
-        Err(_) => format!("https://{}", env("SNOWFLAKE_HOST")?),
-    };
+    let service_token = std::fs::read_to_string(SPCS_TOKEN).context("SPCS session token")?;
+    let host = env("SNOWFLAKE_HOST")?;
     let resp = reqwest::Client::new()
-        .post(format!("{api}/api/v2/statements"))
+        .post(format!("https://{host}/api/v2/statements"))
         .bearer_auth(format!("{}.{}", service_token.trim(), user_token.trim()))
         .header("X-Snowflake-Authorization-Token-Type", "OAUTH")
         .header("User-Agent", concat!("memstore/", env!("CARGO_PKG_VERSION"))) // the SQL API requires one

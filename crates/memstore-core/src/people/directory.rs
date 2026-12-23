@@ -1334,11 +1334,6 @@ pub struct Settings {
     /// note with its procedures scored 42%.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_procedures: Option<bool>,
-    /// Whether advice learns runnable scripts from the scope's right runs and serves them (`memstore::advice_scripts`):
-    /// the code that ran cleanly, and that the run went on to use, in at least three runs of different tasks,
-    /// keyed by the API calls it makes, and served to a task or step that names that API. Off unless set true.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub advice_scripts: Option<bool>,
     /// The people a note learned from runs must have helped (each by their latest judged session) before it is
     /// reported ratified (`crate::sessions`), over the server's `AMPUP_MEMORY_ADVICE_EVIDENCE`. Reported only: every
     /// note is served whatever its tally. 0 reports every note ratified.
@@ -1757,7 +1752,6 @@ impl Settings {
             && self.compile_kinds.is_none()
             && self.advice.is_none()
             && self.advice_procedures.is_none()
-            && self.advice_scripts.is_none()
             && self.advice_evidence.is_none()
             && self.advice_learn_people.is_none()
             && self.advice_personal_runs.is_none()
@@ -1881,9 +1875,6 @@ impl Settings {
         }
         if other.advice_procedures.is_some() {
             self.advice_procedures = other.advice_procedures;
-        }
-        if other.advice_scripts.is_some() {
-            self.advice_scripts = other.advice_scripts;
         }
         if other.advice_evidence.is_some() {
             self.advice_evidence = other.advice_evidence;
@@ -3417,12 +3408,6 @@ impl Directory {
         self.setting(scope, |s| s.advice_procedures, false)
     }
 
-    /// Whether advice in `scope` learns and serves scripts (`Settings::advice_scripts`): its team's setting, else
-    /// its org's; off where neither sets it, and in a scope the directory doesn't hold.
-    pub fn advises_scripts(&self, scope: &crate::Scope) -> bool {
-        self.setting(scope, |s| s.advice_scripts, false)
-    }
-
     /// Whether advice in `scope` leads an error to similar past ones and their fixes (`Settings::error_leads`): its
     /// team's setting, else its org's; off where neither sets it, and in a scope the directory doesn't hold.
     pub fn leads_errors(&self, scope: &crate::Scope) -> bool {
@@ -3648,13 +3633,7 @@ impl Directory {
     /// else its org's, else the server's `AMPUP_MEMORY_TRANSCRIPTS` (on unless set to `0`, `false`, `off` or `no`),
     /// which a scope the directory doesn't hold also gets.
     pub fn keeps_transcripts(&self, scope: &crate::Scope) -> bool {
-        let env = std::env::var("AMPUP_MEMORY_TRANSCRIPTS").map_or(true, |v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        });
-        self.setting(scope, |s| s.transcripts, env)
+        self.setting(scope, |s| s.transcripts, crate::settings::TRANSCRIPTS.get())
     }
 
     /// Whether `org`'s admins may read its members' session transcripts (`Settings::transcripts_admins`): on unless
@@ -5580,7 +5559,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"live_feed\": true|false, \"open_traces\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"transcripts_admins\": true|false, \"notes_admins\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"live_feed\": true|false, \"open_traces\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"transcripts_admins\": true|false, \"notes_admins\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
                 );
             }
             check_values(settings)?;
@@ -6397,12 +6376,7 @@ pub fn evals_from_env() -> bool {
 /// Whether the server's `AMPUP_MEMORY_PROFILE` (`1`, `true`, `on` or `yes`) turns profiles on where no team or org
 /// setting says (`Settings::profile`).
 pub fn profiles_from_env() -> bool {
-    std::env::var("AMPUP_MEMORY_PROFILE").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
+    crate::settings::PROFILE.get()
 }
 
 /// Whether the server's `AMPUP_MEMORY_INSTRUCTIONS=purpose` tells agents what memory is for rather than when to call

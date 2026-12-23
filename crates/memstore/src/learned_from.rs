@@ -223,18 +223,9 @@ impl Ask {
 /// Whether each tally through the index is checked against one worked out from every fact row read in place
 /// ([`facts_in_place`]), and that against one from every episode and fact decoded as every other read decodes them
 /// ([`crate::browse::episodes`], [`crate::Session::read`]), from the same rows at the same state
-/// (`AMPUP_MEMORY_SOURCES_ORACLE`: `1` on, `0` off; on by default in debug builds, so every test that asks for
-/// sources checks it, and off in release builds). A difference fails a debug build's request; a release build serves
-/// the one read in place or decoded, and a line says so.
+/// (debug builds alone, so every test that asks for sources checks it). A difference fails the request.
 fn oracle() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        match std::env::var("AMPUP_MEMORY_SOURCES_ORACLE").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => cfg!(debug_assertions),
-        }
-    });
-    *ON
+    cfg!(debug_assertions)
 }
 
 /// An episode the caller reads, as the tally counts it.
@@ -346,7 +337,7 @@ async fn tally(
 }
 
 /// `answer`, checked against the tally of every fact row read in place, as every read reads them ([`facts_in_place`]):
-/// what the index's answer must be. The in-place one if they differ (an error in a debug build).
+/// what the index's answer must be. An error if they differ.
 fn in_place(
     answer: Value,
     files: &HashMap<String, std::sync::Arc<Vec<RecordBatch>>>,
@@ -389,8 +380,7 @@ fn sums(v: &Value) -> String {
     )
 }
 
-/// `answer`, checked against the tally of the same rows decoded ([`oracle`]): the decoded one if they differ (an
-/// error in a debug build).
+/// `answer`, checked against the tally of the same rows decoded ([`oracle`]): an error if they differ.
 fn checked(
     answer: Value,
     files: &HashMap<String, std::sync::Arc<Vec<RecordBatch>>>,
@@ -448,7 +438,6 @@ fn checked(
         sums(&decoded),
         unplaced.get()
     );
-    // A test (a debug build) fails on it; a server that turned the oracle on serves the decoded one.
     anyhow::ensure!(!cfg!(debug_assertions), "{why}");
     eprintln!("{why}; serving the decoded one");
     Ok(decoded)

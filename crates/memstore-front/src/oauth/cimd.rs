@@ -3,12 +3,9 @@
 //! alone, resolved once and connected to as resolved (no second lookup to rebind), with no redirects followed, a
 //! 5 KB cap and a 5-second budget. A valid document is cached as its `Cache-Control` says (60 s to a day); a failed
 //! fetch or an invalid document never is.
-//!
-//! Test only: `AMPUP_MEMORY_PERSONAL_TEST_CIMD_ROOT=<PEM file>` trusts that root instead of the system's and lets
-//! loopback addresses through, so a test can serve a document on this machine. Nothing else turns the guards off.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,14 +14,10 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Limited};
 use serde_json::Value;
 
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject;
-
 use super::check::{self, Url};
 
 const MAX_BYTES: usize = 5 * 1024;
 const BUDGET: Duration = Duration::from_secs(5);
-pub const TEST_ROOT_VAR: &str = "AMPUP_MEMORY_PERSONAL_TEST_CIMD_ROOT";
 
 /// What a valid document says about its client.
 #[derive(Debug, Clone)]
@@ -139,7 +132,7 @@ fn max_age(cc: Option<&str>) -> Option<Duration> {
 }
 
 /// The addresses `url`'s host resolves to that may be fetched.
-async fn addresses(url: &Url, test: bool) -> Result<Vec<SocketAddr>> {
+async fn addresses(url: &Url) -> Result<Vec<SocketAddr>> {
     let port = url.port.unwrap_or(443);
     let all: Vec<SocketAddr> = match url.ip() {
         Some(ip) => vec![SocketAddr::new(ip, port)],
@@ -148,8 +141,11 @@ async fn addresses(url: &Url, test: bool) -> Result<Vec<SocketAddr>> {
             .with_context(|| format!("couldn't resolve {}", url.host))?
             .collect(),
     };
-    let ok = |ip: IpAddr| check::is_public(ip) || (test && ip.is_loopback());
-    let public: Vec<SocketAddr> = all.iter().copied().filter(|a| ok(a.ip())).collect();
+    let public: Vec<SocketAddr> = all
+        .iter()
+        .copied()
+        .filter(|a| check::is_public(a.ip()))
+        .collect();
     if public.is_empty() {
         bail!(
             "{} resolves to no public address: a client's metadata document is fetched from the internet only",
@@ -159,20 +155,10 @@ async fn addresses(url: &Url, test: bool) -> Result<Vec<SocketAddr>> {
     Ok(public)
 }
 
-fn tls_config(test_root: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
+fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
-    match test_root {
-        Some(p) => {
-            let pem = std::fs::read(p).with_context(|| format!("{TEST_ROOT_VAR} {p}"))?;
-            for c in CertificateDer::pem_slice_iter(&pem) {
-                roots.add(c.map_err(|e| anyhow!("{TEST_ROOT_VAR} {p}: {e}"))?)?;
-            }
-        }
-        None => {
-            for c in rustls_native_certs::load_native_certs().certs {
-                let _ = roots.add(c);
-            }
-        }
+    for c in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(c);
     }
     if roots.is_empty() {
         bail!("no trusted roots to check the client's metadata host with");
@@ -190,9 +176,8 @@ fn tls_config(test_root: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
 
 /// `GET url` over TLS to one of its vetted addresses: (body, how long it may be cached).
 async fn fetch(url: &Url) -> Result<(Bytes, Option<Duration>)> {
-    let test_root = std::env::var(TEST_ROOT_VAR).ok().filter(|v| !v.is_empty());
-    let addrs = addresses(url, test_root.is_some()).await?;
-    let config = tls_config(test_root.as_deref())?;
+    let addrs = addresses(url).await?;
+    let config = tls_config()?;
     let mut tcp = None;
     for a in &addrs {
         if let Ok(Ok(s)) =

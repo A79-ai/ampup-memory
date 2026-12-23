@@ -964,9 +964,10 @@ impl Store {
             };
             forget(self);
             // Tests: a run killed right after the commit, before the replaced files are deleted.
-            if std::env::var("AMPUP_MEMORY_STOP_AFTER_REWRITE").is_ok_and(|t| t == name) {
+            #[cfg(debug_assertions)]
+            if crate::settings::test("stop_after_rewrite").is_some_and(|t| t == name) {
                 anyhow::bail!(
-                    "stopped after committing the rewrite of {ns}.{name} (AMPUP_MEMORY_STOP_AFTER_REWRITE)"
+                    "stopped after committing the rewrite of {ns}.{name} (stop_after_rewrite)"
                 );
             }
             step("sweep: expiring the replaced snapshots, deleting the files only they referenced");
@@ -2273,6 +2274,8 @@ impl Store {
         let episodes = self.table(ns, EPISODES).await?;
         let rows = read_files(&episodes, HashMap::new()).await?;
         let (mut theirs_ids, mut others) = (HashSet::new(), HashSet::new());
+        // The retired recurrence counts, which may name their sessions: gone whoever is forgotten.
+        let mut counts = HashSet::new();
         // Ids with a row only they may read, and ids with a row someone else may read too.
         let (mut sole, mut shared) = (HashSet::new(), HashSet::new());
         for b in rows.values().flat_map(|v| v.iter()) {
@@ -2287,6 +2290,10 @@ impl Store {
                         false => shared.insert(id.clone()),
                     };
                 }
+                if source == crate::RECURRENCE_SOURCE {
+                    counts.insert(id);
+                    continue;
+                }
                 match authored(&source) {
                     true => theirs_ids.insert(id),
                     false => others.insert(id),
@@ -2296,7 +2303,7 @@ impl Store {
         // Theirs alone in every row: gone whoever wrote it.
         let sole: HashSet<String> = sole.difference(&shared).cloned().collect();
         let theirs = theirs_ids;
-        if theirs.is_empty() && sole.is_empty() {
+        if theirs.is_empty() && sole.is_empty() && counts.is_empty() {
             return Ok(Forgotten {
                 answers: asked,
                 feedback: voted,
@@ -2307,8 +2314,9 @@ impl Store {
         // An id another source shares (an episode written before `remember_memory` ids covered their
         // source, whose body someone else wrote too) stays, with its body; only the rows this person wrote go.
         let mut gone: HashSet<String> = theirs.difference(&others).cloned().collect();
-        gone.extend(sole.iter().cloned());
-        let authored_rows = |id: &str, source: &str| authored(source) || sole.contains(id);
+        gone.extend(sole.iter().chain(&counts).cloned());
+        let authored_rows =
+            |id: &str, source: &str| authored(source) || sole.contains(id) || counts.contains(id);
         let mut out = self
             .erase_in(ns, Erasure::rows(gone, &authored_rows), &quiet)
             .await?;
@@ -2866,10 +2874,9 @@ impl Store {
             crate::search::drop_namespace_index_keeping_vectors(self, ns).await?;
         }
         // Tests: a run killed before this table's rewrite (the episodes': after their bodies went, before their rows).
-        if erasing && std::env::var("AMPUP_MEMORY_STOP_BEFORE_REWRITE").is_ok_and(|t| t == name) {
-            anyhow::bail!(
-                "stopped before rewriting {ns}.{name} (AMPUP_MEMORY_STOP_BEFORE_REWRITE)"
-            );
+        #[cfg(debug_assertions)]
+        if erasing && crate::settings::test("stop_before_rewrite").is_some_and(|t| t == name) {
+            anyhow::bail!("stopped before rewriting {ns}.{name} (stop_before_rewrite)");
         }
         // A logged answer or feedback citing an episode no longer stored at all (logged while an earlier erasure
         // ran) goes too: what is stored is read once the tables before them are rewritten.

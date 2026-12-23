@@ -515,12 +515,12 @@ pub static FACTS_PLANS: std::sync::LazyLock<prometheus::IntCounterVec> = std::sy
     },
 );
 
-/// Lagged reads a fresh build showed held something it took away (`AMPUP_MEMORY_VIS_ORACLE`): never more than 0.
+/// Lagged reads a fresh build showed held something it took away (debug builds check): never more than 0.
 pub static VIS_ORACLE_DIVERGENCE: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(
     || {
         IntCounter::new(
             "memstore_visibility_oracle_divergence_total",
-            "Lagged visibility reads a fresh build showed held memory it took away (checked when AMPUP_MEMORY_VIS_ORACLE is on)",
+            "Lagged visibility reads a fresh build showed held memory it took away (checked in debug builds)",
         )
         .unwrap()
     },
@@ -562,13 +562,13 @@ pub static PROPOSAL_READS: std::sync::LazyLock<prometheus::IntCounterVec> =
         .unwrap()
     });
 
-/// Proposals whose readability from main's state differed from their branch's (checked when
-/// `AMPUP_MEMORY_PROPOSALS_SHADOW` is on): never more than 0.
+/// Proposals whose readability from main's state differed from their branch's (checked in debug builds):
+/// never more than 0.
 pub static PROPOSAL_READ_DIVERGENCE: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(
     || {
         IntCounter::new(
             "memstore_proposal_read_divergence_total",
-            "Proposals a reader may see by main's state but not by their branch's, or the other way (checked when AMPUP_MEMORY_PROPOSALS_SHADOW is on)",
+            "Proposals a reader may see by main's state but not by their branch's, or the other way (checked in debug builds)",
         )
         .unwrap()
     },
@@ -590,12 +590,12 @@ pub static MAIN_VISIBLE_SECONDS: std::sync::LazyLock<prometheus::HistogramVec> =
     });
 
 /// What main sees in a held ledger, carried from the last one, that a full walk showed differ
-/// (`AMPUP_MEMORY_OWNERS_ORACLE`): never more than 0.
+/// (debug builds check): never more than 0.
 pub static MAIN_VISIBLE_ORACLE_DIVERGENCE: std::sync::LazyLock<IntCounter> =
     std::sync::LazyLock::new(|| {
         IntCounter::new(
             "memstore_main_visible_oracle_divergence_total",
-            "Held ledgers whose main commits, carried from the last ledger, differed from a full walk (checked when AMPUP_MEMORY_OWNERS_ORACLE is on)",
+            "Held ledgers whose main commits, carried from the last ledger, differed from a full walk (checked in debug builds)",
         )
         .unwrap()
     });
@@ -806,10 +806,7 @@ fn resident_bytes() -> Option<usize> {
 /// `memory.max`, v1 `memory.limit_in_bytes`); none where neither sets one.
 pub fn memory_limit() -> Option<u64> {
     static LIMIT: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
-        if let Some(n) = std::env::var("AMPUP_MEMORY_MEMORY_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-        {
+        if let Some(n) = crate::settings::MEMORY_BYTES.given() {
             return Some(n);
         }
         [

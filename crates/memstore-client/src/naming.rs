@@ -131,9 +131,29 @@ impl OldEnv {
     }
 }
 
+/// Whether `name` is a variable Kubernetes sets in every container for a Service of its namespace, not a setting:
+/// `memstore-dev` is `MEMSTORE_DEV_SERVICE_HOST`, `MEMSTORE_DEV_SERVICE_PORT` (and one for each named port),
+/// `MEMSTORE_DEV_PORT` (`tcp://10.0.0.1:80`) and `MEMSTORE_DEV_PORT_80_TCP` (and its `_PROTO`, `_PORT` and `_ADDR`).
+fn of_a_service(name: &str, value: &str) -> bool {
+    let of_a_port = || {
+        name.split("_PORT_").skip(1).any(|rest| {
+            let mut parts = rest.split('_');
+            parts
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                && matches!(parts.next(), Some("TCP" | "UDP" | "SCTP"))
+        })
+    };
+    name.ends_with("_SERVICE_HOST")
+        || name.ends_with("_SERVICE_PORT")
+        || name.contains("_SERVICE_PORT_")
+        || (name.ends_with("_PORT") && value.contains("://"))
+        || of_a_port()
+}
+
 /// Every `MEMSTORE_X` in this process's environment becomes `AMPUP_MEMORY_X`, unless `AMPUP_MEMORY_X` is set
 /// too (the new name wins), and the old name is removed either way: the process, and every process it starts,
-/// sees the new names alone.
+/// sees the new names alone. What Kubernetes sets for a Service whose name starts the same is left as it is.
 ///
 /// # Safety
 ///
@@ -143,6 +163,7 @@ pub unsafe fn adopt_old_env() -> OldEnv {
     let old: Vec<(String, std::ffi::OsString)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v)))
         .filter(|(k, _)| k.len() > OLD_ENV_PREFIX.len() && k.starts_with(OLD_ENV_PREFIX))
+        .filter(|(k, v)| !of_a_service(k, &v.to_string_lossy()))
         .collect();
     for (name, value) in old {
         let new = env_name(&name).into_owned();
@@ -226,8 +247,9 @@ pub fn migrate_state_dir(home: &Path) -> Migrated {
     }
 }
 
-/// First thing in each binary's `main`: the old settings read as the new ones ([`adopt_old_env`]) and the old
-/// state directory moved ([`migrate_state_dir`]), each saying so once on stderr.
+/// First thing in each binary's `main`: the old settings read as the new ones ([`adopt_old_env`]), those
+/// taken away found ([`crate::settings`]) and the old state directory moved ([`migrate_state_dir`]), each saying so once
+/// on stderr.
 ///
 /// # Safety
 ///
@@ -238,6 +260,8 @@ pub unsafe fn startup() {
     if let Some(n) = found.notice() {
         eprintln!("{BIN}: {n}");
     }
+    // SAFETY: the caller's. After the old names, so either spelling of a setting that is gone is found.
+    unsafe { crate::settings::adopt_removed() };
     // A state directory named outright is used as it is.
     if std::env::var_os("AMPUP_MEMORY_CONFIG_DIR").is_some_and(|d| !d.is_empty()) {
         return;

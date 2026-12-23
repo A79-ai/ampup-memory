@@ -62,12 +62,17 @@ const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 /// And, once `rewrite` holds a scope and a recent reader, writes that reader back into the scope's readers file on
 /// the first commit after the reader is no longer in it: a server that read the directory before a forget's removal,
 /// writing its readers after the forget swept that scope.
+/// And, once `leaves` holds a removal, makes it right after the next commit of session rows to its org: a person
+/// removed while their rows were being committed. The next look at that org's tables then panics, once: the forget
+/// those rows need, cut short.
 struct DemoteMidForget {
     inner: Arc<dyn Catalog>,
     /// The demotion's writer, straight on `inner`.
     store: Store,
     armed: Arc<AtomicBool>,
     rewrite: Arc<std::sync::Mutex<Option<(Scope, memstore::recent_readers::RecentReader)>>>,
+    leaves: std::sync::Mutex<Option<Event>>,
+    panics: std::sync::Mutex<Option<NamespaceIdent>>,
 }
 
 impl std::fmt::Debug for DemoteMidForget {
@@ -127,6 +132,11 @@ impl Catalog for DemoteMidForget {
         self.inner.purge_table(table).await
     }
     async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+        let due = {
+            let mut panics = self.panics.lock().unwrap();
+            panics.take_if(|ns| *ns == table.namespace).is_some()
+        };
+        assert!(!due, "a forget cut short, once");
         self.inner.table_exists(table).await
     }
     async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
@@ -139,7 +149,19 @@ impl Catalog for DemoteMidForget {
         let id = commit.identifier();
         let directory =
             id.namespace().to_url_string() == "memory_system" && id.name() == "directory";
+        let rows = (id.name() == memstore::QA_LOG).then(|| id.namespace().clone());
         let table = self.inner.update_table(commit).await?;
+        if let Some(ns) = rows {
+            let removal = self
+                .leaves
+                .lock()
+                .unwrap()
+                .take_if(|e| Scope::org(&e.org).unwrap().namespace() == ns.to_url_string());
+            if let Some(e) = removal {
+                self.store.append_directory(&[e]).await.unwrap();
+                *self.panics.lock().unwrap() = Some(ns);
+            }
+        }
         let late = self.rewrite.lock().unwrap().clone();
         if let Some((scope, reader)) = late {
             let mut now = self.store.recent_readers(&scope).await.unwrap();
@@ -624,6 +646,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         store: Store::new(catalog.clone()),
         armed: demote_mid_forget.clone(),
         rewrite: write_late.clone(),
+        leaves: Default::default(),
+        panics: Default::default(),
     });
     // The operator's admin key, and a plain file key the keys file gives alice's name.
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
@@ -3004,7 +3028,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .find(|r| r.user == "carol@acme.com")
         .expect("carol written down as a reader of a1");
     *write_late.lock().unwrap() = Some((a1.clone(), hers));
-    // Scripts advice learned (`memstore::advice_scripts`) quote the transcripts they rest on: a team script resting
+    // Scripts advice learned (`memstore::scripts`) quote the transcripts they rest on: a team script resting
     // on her note and Bob's, and one of her own space resting on Bob's alone, go with her; a team script resting on
     // Bob's alone stays.
     let script = |id: &str, owner: &str, eps: &[&String]| memstore::scripts::ScriptRow {
@@ -5948,4 +5972,57 @@ async fn rules_now(store: &Store, scope: &Scope) -> Vec<String> {
         .into_iter()
         .map(|r| r.name)
         .collect()
+}
+
+/// A person removed while their session's rows were being committed has them forgotten by the flush that committed
+/// them, or, where that forget is cut short by a panic, by the next flush.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
+    if !crate::own_process("offboarding::a_forget_cut_short_is_made_again_by_the_next_flush") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let plain = Store::new(catalog.clone());
+    let served = Arc::new(DemoteMidForget {
+        inner: catalog.clone(),
+        store: Store::new(catalog),
+        armed: Default::default(),
+        rewrite: Default::default(),
+        leaves: Default::default(),
+        panics: Default::default(),
+    });
+    let store = Store::new(served.clone());
+    let carol = "carol@acme.com";
+    let mut joins = Event::new("svc:platform", "member.add", "acme").user(carol);
+    joins.role = Some("member".into());
+    let events = [Event::new("svc:platform", "org.create", "acme"), joins];
+    plain.append_directory(&events).await.unwrap();
+    let acme = Scope::org("acme").unwrap();
+    plain.ensure_scope(&acme).await.unwrap();
+
+    let args = json!({"context": "xqcutshort plan the offsite"});
+    let who = memstore::Principal::new(carol, &[]);
+    let removal = Event::new("svc:platform", "member.remove", "acme").user(carol);
+    *served.leaves.lock().unwrap() = Some(removal);
+    memstore::sessions::start(&store, &acme, &who, &[], &args, None, false, None)
+        .await
+        .unwrap();
+    // In a task: whether it survives the panic is not what is asked here.
+    let _ = tokio::spawn(memstore::sessions::flush()).await;
+    assert!(served.leaves.lock().unwrap().is_none(), "never removed");
+    assert!(served.panics.lock().unwrap().is_none(), "never cut short");
+    assert!(
+        !files_with(dir.path(), "xqcutshort").is_empty(),
+        "nothing was left to forget"
+    );
+
+    memstore::sessions::flush().await.unwrap();
+    let left = files_with(dir.path(), "xqcutshort");
+    assert!(
+        left.is_empty(),
+        "a removed person's session is kept: {left:?}"
+    );
 }

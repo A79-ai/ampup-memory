@@ -4603,22 +4603,11 @@ fn moved_past_each(
 }
 
 /// Whether a list of proposals also reads each from its branch's state and counts where that differs from what main's
-/// state told ([`Store::proposals_readable`]) (`AMPUP_MEMORY_PROPOSALS_SHADOW`: `1` on, `0` off; on by default in debug
-/// builds, so every test that lists proposals checks it, and off in release).
+/// state told ([`Store::proposals_readable`]) (debug builds alone, so every test that lists proposals checks it).
 fn proposals_shadow() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        match std::env::var("AMPUP_MEMORY_PROPOSALS_SHADOW").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => cfg!(debug_assertions),
-        }
-    });
-    *ON
+    cfg!(debug_assertions)
 }
 
-/// Whether a commit whose publication check found nothing owned (by [`Store::touches_nothing_owned`]) is checked
-/// again in full, and fails if the full check finds an owner (`AMPUP_MEMORY_GOVERNANCE_ORACLE`: `1` on, `0` off;
-/// on by default in debug builds, so every test that commits to a scope with owners checks it, and off in release).
 /// [`Ledger::reach`]: with [`governance_oracle`] on, checked against a walk of the ledger's rows
 /// ([`Ledger::reachable`]), and a panic where they differ (as a branch's heads are checked: what a reader may see is
 /// worked out from these walks, so a difference is never let through as a logged line).
@@ -4637,15 +4626,11 @@ fn reach_of(ledger: &Ledger, from: &[String]) -> Reach {
     reach
 }
 
+/// Whether a commit whose publication check found nothing owned (by [`Store::touches_nothing_owned`]) is checked
+/// again in full, and fails if the full check finds an owner (debug builds alone, so every test that commits to a
+/// scope with owners checks it).
 pub(crate) fn governance_oracle() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        match std::env::var("AMPUP_MEMORY_GOVERNANCE_ORACLE").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => cfg!(debug_assertions),
-        }
-    });
-    *ON
+    cfg!(debug_assertions)
 }
 
 /// A hash of an id, to look it up among a batch's ([`BatchIndex`]) before its rows are read.
@@ -4953,7 +4938,8 @@ impl Store {
             }
             Some(forgotten)
         })
-        .await?;
+        .await
+        .map_err(crate::crash::stopped)?;
         // Each forgotten episode's rows say what one of its rows on main says.
         Ok(verdict.is_some_and(|forgotten| {
             forgotten.iter().all(|(says, earlier)| {

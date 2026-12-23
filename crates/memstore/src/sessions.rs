@@ -10,7 +10,7 @@
 //! (the share of sessions in it: its team's or org's `advice_holdout` setting, else the server's
 //! `AMPUP_MEMORY_ADVICE_HOLDOUT`, default 0; never in an org of one person). The holdout arm is handed nothing memory
 //! holds ([`ARM_VERSION`]): no advice (the team's or the person's own), no notes kept for the person or shared by the
-//! team, no recall, error leads, scripts, answers given for the person or recent sessions; what it asks for itself
+//! team, no recall, error leads, answers given for the person or recent sessions; what it asks for itself
 //! (`search_memory`, `get_episode`) still answers, and it is judged and learned from as any session is. Its handover
 //! arm is drawn apart ([`hand_over`]: the recent sessions of its person's it was handed at its start, or in the
 //! handover's holdout those withheld). Then the conversation so far, and once ended its outcome, its transcript (an
@@ -89,10 +89,7 @@ fn relay(e: anyhow::Error) -> anyhow::Error {
 
 /// Most sessions one person may start in a scope in a day: `AMPUP_MEMORY_SESSIONS_PER_DAY`, default 10,000.
 fn max_per_day() -> usize {
-    std::env::var("AMPUP_MEMORY_SESSIONS_PER_DAY")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(10_000)
+    crate::settings::SESSIONS_PER_DAY.get()
 }
 
 /// The server's share of new sessions in the holdout arm: `AMPUP_MEMORY_ADVICE_HOLDOUT`, 0 to 1, default 0. A
@@ -128,7 +125,7 @@ pub const HOLDOUT: &str = "holdout";
 /// What the holdout arm withholds, kept on each session drawn while a holdout runs in its scope (its row's
 /// `arm_version`, in both arms, so a readout compares sessions drawn under the same rule): 2, everything memory pushes
 /// into a session (its advice and the person's own, the notes kept for them and their team's, recall, error leads,
-/// scripts, answers given for the person, recent sessions). A row without it is from before, when the holdout
+/// answers given for the person, recent sessions). A row without it is from before, when the holdout
 /// withheld the team's notes alone, or from a scope where no holdout ran.
 pub const ARM_VERSION: u8 = 2;
 /// The handover arm a session is handed its person's recent sessions in at its start ([`hand_over`]).
@@ -443,7 +440,6 @@ pub async fn hand_over(store: &Store, scope: &Scope, who: &Principal, id: &str) 
     };
     let held = BUFFER
         .lock()
-        .unwrap()
         .get(&key(store, scope, id))
         .map(|h| held_out(&h.l));
     let holdout = match held {
@@ -487,7 +483,7 @@ pub async fn hand_over(store: &Store, scope: &Scope, who: &Principal, id: &str) 
     // Onto the row as it stands now, under the buffer's lock, never the one its start returned: a step held since
     // keeps what it wrote.
     {
-        let mut buffer = BUFFER.lock().unwrap();
+        let mut buffer = BUFFER.lock();
         if let Some(h) = buffer.get(&key(store, scope, id)) {
             let mut l = h.l.clone();
             record(&mut l);
@@ -1098,7 +1094,7 @@ pub async fn start(
     // Counted with the ones not committed yet, and held under the same lock, so a burst of starts can't pass the
     // cap while their rows wait for the flush.
     let (server, ns) = (store.server_id(), scope.namespace());
-    let mut buffer = BUFFER.lock().unwrap();
+    let mut buffer = BUFFER.lock();
     logged.retain(|id, _| {
         !buffer
             .get(&key(store, scope, id))
@@ -1178,10 +1174,7 @@ pub async fn start(
 
 /// Drops session `l` that [`start`] opened on `store` but whose opening failed: it is never written.
 pub fn abandon(store: &Store, scope: &Scope, l: &Logged) {
-    BUFFER
-        .lock()
-        .unwrap()
-        .remove(&key(store, scope, &l.answer_id));
+    BUFFER.lock().remove(&key(store, scope, &l.answer_id));
 }
 
 /// Records the advice `found` in session `l` that [`start`] just opened. Its row is committed with the next flush.
@@ -1240,7 +1233,7 @@ pub async fn open_named(
         if let Some(copy) = sessions.iter().find(|l| l.answer_id == own)
             && base.asker == who.user()
         {
-            let mut buffer = BUFFER.lock().unwrap();
+            let mut buffer = BUFFER.lock();
             fold(&mut buffer, store, scope, who.user(), base, copy);
         }
         return Ok((id.to_string(), read));
@@ -1475,7 +1468,7 @@ type Buffer = std::collections::HashMap<Key, Held>;
 /// Reads ([`list`], [`find`]) see their own server's over the log. Held in this process: a cell's sessions are
 /// served by one, a server stopping flushes first, and one that dies loses at most the last interval's steps.
 /// A session's transcript is held the same way, beside its row ([`TRANSCRIPTS`]).
-static BUFFER: std::sync::LazyLock<std::sync::Mutex<Buffer>> =
+static BUFFER: std::sync::LazyLock<parking_lot::Mutex<Buffer>> =
     std::sync::LazyLock::new(Default::default);
 
 /// A session's transcript its end holds for the next [`flush`] ([`hold_transcript`]).
@@ -1520,7 +1513,7 @@ struct Transcripts {
 /// the transcript is read from here ([`bodies`]), and a held row naming it is not taken for one whose episode is
 /// gone ([`list`]). Bounded in bytes ([`transcript_budget`]). Held in this process, as the rows are: a server
 /// stopping flushes both, and one that dies loses the last interval's transcripts with their rows.
-static TRANSCRIPTS: std::sync::LazyLock<std::sync::Mutex<Transcripts>> =
+static TRANSCRIPTS: std::sync::LazyLock<parking_lot::Mutex<Transcripts>> =
     std::sync::LazyLock::new(Default::default);
 /// Told when a flush has made room among the held transcripts.
 static ROOM: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(Default::default);
@@ -1583,7 +1576,7 @@ async fn hold_record(
         tokio::pin!(room);
         room.as_mut().enable();
         {
-            let mut held = TRANSCRIPTS.lock().unwrap();
+            let mut held = TRANSCRIPTS.lock();
             // The same transcript held already (its end sent again) takes its place.
             let had = held.by_id.get(&k).map_or(0, HeldTranscript::size);
             let others = held.bytes - had;
@@ -1606,16 +1599,10 @@ async fn hold_record(
     }
 }
 
-/// The ids of the transcripts this server holds for `scope` until its next flush: not on main yet, and not gone.
-pub(crate) fn held_in(store: &Store, scope: &Scope) -> std::collections::HashSet<String> {
-    held_transcripts(store.server_id(), &scope.namespace())
-}
-
 /// The ids of the transcripts held for `server`'s `ns`.
 fn held_transcripts(server: usize, ns: &str) -> std::collections::HashSet<String> {
     TRANSCRIPTS
         .lock()
-        .unwrap()
         .by_id
         .keys()
         .filter(|(s, n, _)| *s == server && n == ns)
@@ -1638,7 +1625,7 @@ pub(crate) async fn commit_named(
         *s == server && *n == ns && target.matches(id, &t.ep.source)
     };
     let held = || {
-        let held = TRANSCRIPTS.lock().unwrap();
+        let held = TRANSCRIPTS.lock();
         held.by_id.iter().filter(|(k, t)| named(k, t)).count()
     };
     if held() == 0 {
@@ -1651,7 +1638,8 @@ pub(crate) async fn commit_named(
         flush_transcripts(&mut Catalogs::new(), &mut failed, &only).await;
         failed
     })
-    .await?;
+    .await
+    .map_err(crate::crash::stopped)?;
     match (held(), failed) {
         (0, _) => Ok(()),
         (n, e) => Err(e
@@ -1674,7 +1662,7 @@ fn held_conversation(
 ) -> Vec<(String, std::sync::Arc<Episode>)> {
     let (server, ns, whole) = (store.server_id(), scope.namespace(), conversation_key(id));
     let mut newest: BTreeMap<String, std::sync::Arc<Episode>> = BTreeMap::new();
-    let held = TRANSCRIPTS.lock().unwrap();
+    let held = TRANSCRIPTS.lock();
     for ((s, n, _), t) in &held.by_id {
         let Some(k) = t.ep.document.as_deref() else {
             continue;
@@ -1710,7 +1698,7 @@ pub async fn bodies(
     let mut out = std::collections::HashMap::new();
     let mut rest = vec![];
     {
-        let held = TRANSCRIPTS.lock().unwrap();
+        let held = TRANSCRIPTS.lock();
         for id in ids {
             match held.by_id.get(&(server, ns.clone(), id.clone())) {
                 Some(t) => {
@@ -1737,7 +1725,7 @@ pub async fn times(
     let mut out = std::collections::HashMap::new();
     let mut rest = vec![];
     {
-        let held = TRANSCRIPTS.lock().unwrap();
+        let held = TRANSCRIPTS.lock();
         for id in ids {
             match held.by_id.get(&(server, ns.clone(), id.clone())) {
                 Some(t) => {
@@ -1759,7 +1747,7 @@ static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// and the sessions whose hook state is tracked.
 pub fn memory_report() -> String {
     let (held, bytes) = {
-        let b = BUFFER.lock().unwrap();
+        let b = BUFFER.lock();
         (
             b.len(),
             b.values()
@@ -1811,7 +1799,7 @@ fn hold(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: L
 
 /// Holds session row `l` (written by `actor`) for the next flush.
 fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
-    let mut buffer = BUFFER.lock().unwrap();
+    let mut buffer = BUFFER.lock();
     if let Some(h) = buffer.get(&key(store, scope, &l.answer_id)) {
         // A routing job or idle sweep can finish after its snapshot's owner returned or ended the session.
         // Neither completion may undo an explicit end, and an idle sweep must not undo newer activity.
@@ -1832,7 +1820,7 @@ fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
 /// [`crate::qa_log::reward_all`]) on their sessions as they stand now: a step held since the rows were read keeps
 /// its own row and takes the reward onto it, so neither undoes the other. Ended or open, a session takes it.
 pub(crate) fn rated(store: &Store, scope: &Scope, actor: &str, rows: Vec<Logged>) {
-    let mut buffer = BUFFER.lock().unwrap();
+    let mut buffer = BUFFER.lock();
     for r in rows {
         let mut l = match buffer.get(&key(store, scope, &r.answer_id)) {
             Some(h) if !(ended_final(&r) && !ended_final(&h.l)) => h.l.clone(),
@@ -1925,7 +1913,7 @@ pub async fn clear_empty(
     let by_id: std::collections::HashMap<&str, &Arc<Logged>> =
         logged.iter().map(|l| (l.answer_id.as_str(), l)).collect();
     let mut counts = BTreeMap::new();
-    let mut buffer = BUFFER.lock().unwrap();
+    let mut buffer = BUFFER.lock();
     for l in &logged {
         // A copy another server opened of its owner's session ([`fold`]) joins it.
         if let Some(base) = copy_of(l).and_then(|id| by_id.get(id))
@@ -1988,7 +1976,7 @@ pub async fn name_tasks(
     )
     .await?;
     let mut counts = BTreeMap::new();
-    let mut buffer = BUFFER.lock().unwrap();
+    let mut buffer = BUFFER.lock();
     for l in logged {
         let mut l = match buffer.get(&key(store, scope, &l.answer_id)) {
             Some(h) => h.l.clone(),
@@ -2077,7 +2065,7 @@ pub async fn tag_repos(
         }
     }
     let mut counts = BTreeMap::new();
-    let mut buffer = BUFFER.lock().unwrap();
+    let mut buffer = BUFFER.lock();
     for l in &logged {
         let Some(thread) = l
             .session
@@ -2163,13 +2151,7 @@ fn within_day(scope: &Scope, user: &str, what: Ceiling) -> bool {
 
 /// How often held session rows are committed: `AMPUP_MEMORY_SESSION_FLUSH_SECS`, default 60.
 pub fn flush_interval() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_SESSION_FLUSH_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(60),
-    )
+    Duration::from_secs(crate::settings::SESSION_FLUSH_SECS.get())
 }
 
 /// What one flush commits: per catalog (its index among the flush's), namespace and actor, the store, scope, rows,
@@ -2238,13 +2220,12 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     // after it, so that transcript is among these.
     let held: Vec<(Key, Held)> = BUFFER
         .lock()
-        .unwrap()
         .iter()
         .filter(|(k, _)| only.is_none_or(|o| o.contains(*k)))
         .map(|(k, h)| (k.clone(), h.clone()))
         .collect();
     let pending: std::collections::HashSet<Key> =
-        TRANSCRIPTS.lock().unwrap().by_id.keys().cloned().collect();
+        TRANSCRIPTS.lock().by_id.keys().cloned().collect();
     let held: Vec<(Key, Held)> = held
         .into_iter()
         .filter(|((server, ns, _), h)| {
@@ -2290,15 +2271,16 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     }
     let mut written = 0;
     for ((_, ns, actor), (store, scope, rows, keys)) in groups {
-        match store.write_qa_rows(&scope, &actor, &rows).await {
+        // One org's commit failing, a panic included, leaves the others' to land.
+        let write = store.write_qa_rows(&scope, &actor, &rows);
+        match crate::rounds::tried("session_flush", &scope, write).await {
             Ok(()) => {
                 written += rows.len();
                 // Checked before the rows leave the buffer's care: a forget that ran while they were committed
                 // found none of them, and runs again ([`recheck`]) until it has.
                 RECHECK
                     .lock()
-                    .unwrap()
-                    .push((store.clone(), scope.clone(), rows));
+                    .push((store.clone(), scope.clone(), Arc::new(rows)));
                 settle(&keys).await;
             }
             Err(e) => {
@@ -2306,6 +2288,11 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
                     "memstore: {} session rows in {ns} not written yet (kept): {e:#}",
                     rows.len()
                 );
+                // It may have panicked once the rows had landed: looked at as rows committed are.
+                if e.is::<crate::rounds::Panicked>() {
+                    let of = (store.clone(), scope.clone(), Arc::new(rows));
+                    RECHECK.lock().push(of);
+                }
                 failed = Some(e);
             }
         }
@@ -2334,7 +2321,8 @@ async fn directory_of(
     {
         return at;
     }
-    let dir = match Directory::fresh(store).await {
+    let read = Directory::fresh(store);
+    let dir = match crate::rounds::tried("session_flush", "the directory", read).await {
         Ok(dir) => Some(dir),
         Err(e) => {
             eprintln!(
@@ -2368,7 +2356,6 @@ async fn flush_transcripts(
     use futures::StreamExt as _;
     let held: Vec<(Key, HeldTranscript)> = TRANSCRIPTS
         .lock()
-        .unwrap()
         .by_id
         .iter()
         .filter(|(k, t)| only(k, t))
@@ -2413,8 +2400,7 @@ async fn flush_transcripts(
                 // As a row is: a forget that ran during the commit found none of it, and runs again until it has.
                 RECHECK
                     .lock()
-                    .unwrap()
-                    .push((t.store.clone(), t.scope.clone(), vec![t.row()]));
+                    .push((t.store.clone(), t.scope.clone(), Arc::new(vec![t.row()])));
                 landed.push((k, t));
             }
             Err(e) if refused_for_good(&e) => {
@@ -2429,6 +2415,11 @@ async fn flush_transcripts(
                     "memstore: session {}'s transcript in {} not written yet (kept): {e:#}",
                     t.session, t.scope
                 );
+                // As a row's.
+                if e.is::<crate::rounds::Panicked>() {
+                    let of = (t.store.clone(), t.scope.clone(), Arc::new(vec![t.row()]));
+                    RECHECK.lock().push(of);
+                }
                 *failed = Some(e);
             }
         }
@@ -2444,7 +2435,12 @@ async fn flush_transcripts(
 /// Commits `group`, held transcripts of one catalog, scope and asker, in one commit ([`commit_together`]). When that
 /// fails, each is committed on its own, so one the store refuses doesn't hold up the rest. Each with how it went.
 async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscript, Result<()>)> {
-    match commit_together(&group).await {
+    let commit = async |held: &[(Key, HeldTranscript)]| {
+        let of = held.first().map(|(_, t)| t.scope.to_string());
+        let of = of.unwrap_or_default();
+        crate::rounds::tried("session_flush", of, commit_together(held)).await
+    };
+    match commit(&group).await {
         Ok(()) => group.into_iter().map(|(k, t)| (k, t, Ok(()))).collect(),
         Err(e) if group.len() == 1 => {
             let (k, t) = group.into_iter().next().expect("one");
@@ -2458,7 +2454,7 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
             );
             let mut done = vec![];
             for one in group {
-                let r = commit_together(std::slice::from_ref(&one)).await;
+                let r = commit(std::slice::from_ref(&one)).await;
                 done.push((one.0, one.1, r));
             }
             done
@@ -2481,7 +2477,7 @@ async fn commit_together(group: &[(Key, HeldTranscript)]) -> Result<()> {
         turns.push(one_write(scope, id).await);
     }
     let all: Vec<Episode> = {
-        let held = TRANSCRIPTS.lock().unwrap();
+        let held = TRANSCRIPTS.lock();
         let still = group.iter().filter(|(k, _)| held.by_id.contains_key(k));
         still.map(|(_, t)| (*t.ep).clone()).collect()
     };
@@ -2530,8 +2526,8 @@ async fn settle_transcripts(
     }
     let _settling = SETTLING.write().await;
     SETTLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let mut buffer = BUFFER.lock().unwrap();
-    let mut held = TRANSCRIPTS.lock().unwrap();
+    let mut buffer = BUFFER.lock();
+    let mut held = TRANSCRIPTS.lock();
     let mut take = |k: &Key, t: &HeldTranscript| {
         let same = held
             .by_id
@@ -2572,58 +2568,73 @@ async fn settle_transcripts(
 }
 
 /// Session rows committed whose askers aren't known yet to still be in their orgs: see [`recheck`].
-type Committed = Vec<(Store, Scope, Vec<Logged>)>;
-static RECHECK: std::sync::LazyLock<std::sync::Mutex<Committed>> =
+type Committed = Vec<(Store, Scope, Arc<Vec<Logged>>)>;
+static RECHECK: std::sync::LazyLock<parking_lot::Mutex<Committed>> =
     std::sync::LazyLock::new(Default::default);
 
 /// For the rows each flush committed, reads the directory again and, for each asker who left meanwhile (a forget
 /// that ran during the commit, and found none of them), forgets them in that scope again. What fails (the directory
 /// or a forget) stays for the next flush, and the rest go on: what a forgotten person wrote never outlives it.
+///
+/// An entry leaves the list only once it is done, so one cut short or that panics is gone over again too. A flush alone
+/// takes from the list, one at a time ([`FLUSHING`]); what is added meanwhile goes at its end.
 async fn recheck() {
-    let pending = std::mem::take(&mut *RECHECK.lock().unwrap());
-    let mut again: Committed = vec![];
-    for (store, scope, rows) in pending {
-        let now = match Directory::fresh(&store).await {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!(
-                    "memstore: session rows in {scope} not checked yet against the directory: {e:#}"
-                );
-                again.push((store, scope, rows));
+    let (mut at, held) = (0, RECHECK.lock().len());
+    for _ in 0..held {
+        let (store, scope, rows) = RECHECK.lock()[at].clone();
+        let look = forget_departed(&store, &scope, &rows);
+        let left = crate::rounds::caught("session_flush", &scope, look).await;
+        let mut list = RECHECK.lock();
+        match left {
+            Ok(left) if left.is_empty() => {
+                list.remove(at);
                 continue;
             }
-        };
-        let left: std::collections::BTreeSet<String> = rows
-            .iter()
-            .filter(|l| !still_theirs(&now, &scope, l))
-            .map(|l| l.asker.clone())
-            .collect();
-        let mut failed = vec![];
-        for asker in left {
-            eprintln!("memstore: session rows in {scope} forgotten again: their asker left");
-            if let Err(e) = store.forget_in(&scope.namespace(), &asker).await {
-                eprintln!(
-                    "memstore: forgetting a departed asker's session rows in {scope} again failed: {e:#}"
-                );
-                failed.push(asker);
-            }
+            Ok(left) => list[at].2 = Arc::new(left),
+            Err(_) => {}
         }
-        if !failed.is_empty() {
-            let rows = rows
-                .into_iter()
-                .filter(|l| failed.contains(&l.asker))
-                .collect();
-            again.push((store, scope, rows));
+        at += 1;
+    }
+}
+
+/// Forgets in `scope` again each asker of `rows` who left ([`recheck`]). The rows to go over again: all where the
+/// directory can't be read, else those of the askers whose forget failed.
+async fn forget_departed(store: &Store, scope: &Scope, rows: &[Logged]) -> Vec<Logged> {
+    let now = match Directory::fresh(store).await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!(
+                "memstore: session rows in {scope} not checked yet against the directory: {e:#}"
+            );
+            return rows.to_vec();
+        }
+    };
+    let left: std::collections::BTreeSet<String> = rows
+        .iter()
+        .filter(|l| !still_theirs(&now, scope, l))
+        .map(|l| l.asker.clone())
+        .collect();
+    let mut failed = vec![];
+    for asker in left {
+        eprintln!("memstore: session rows in {scope} forgotten again: their asker left");
+        let ns = scope.namespace();
+        let forget = store.forget_in(&ns, &asker);
+        if let Err(e) = crate::rounds::tried("session_flush", scope, forget).await {
+            eprintln!(
+                "memstore: forgetting a departed asker's session rows in {scope} again failed: {e:#}"
+            );
+            failed.push(asker);
         }
     }
-    RECHECK.lock().unwrap().extend(again);
+    let kept = rows.iter().filter(|l| failed.contains(&l.asker));
+    kept.cloned().collect()
 }
 
 /// Drops the rows `done` from the buffer, each unless it changed since it was read for the flush.
 async fn settle(done: &[(Key, u64)]) {
     let _settling = SETTLING.write().await;
     SETTLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let mut buffer = BUFFER.lock().unwrap();
+    let mut buffer = BUFFER.lock();
     for (k, v) in done {
         if buffer.get(k).is_some_and(|h| h.version == *v) {
             buffer.remove(k);
@@ -2655,7 +2666,7 @@ pub(crate) fn still_theirs(dir: &Directory, scope: &Scope, l: &Logged) -> bool {
 /// the server. A restart reads some again, and what they keep is a note the person has already
 /// ([`crate::keep::from_user`]).
 static KEEP_READ: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+    parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>,
 > = std::sync::LazyLock::new(Default::default);
 /// Sessions [`KEEP_READ`] holds at most: past it, the oldest go.
 const KEEP_SESSIONS: usize = 2_000;
@@ -2754,7 +2765,7 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
         return;
     }
     let typed: Vec<crate::keep::Typed> = {
-        let mut read = KEEP_READ.lock().unwrap();
+        let mut read = KEEP_READ.lock();
         if read.len() >= KEEP_SESSIONS && !read.contains_key(&l.answer_id) {
             read.clear();
         }
@@ -2777,7 +2788,7 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     let said: Vec<_> = typed.iter().map(|t| words_of(&t.said)).collect();
     // Messages not read after all stay unread, so a later call reads them.
     let unread = move |id: &str| {
-        if let Some(seen) = KEEP_READ.lock().unwrap().get_mut(id) {
+        if let Some(seen) = KEEP_READ.lock().get_mut(id) {
             seen.retain(|s| !said.iter().any(|w| same_message(s, w)));
         }
     };
@@ -2868,7 +2879,7 @@ fn ended_final(l: &Logged) -> bool {
 /// reading the log.
 pub fn held_mark(store: &Store, scope: &Scope) -> (usize, u64) {
     let (server, ns) = (store.server_id(), scope.namespace());
-    let buffer = BUFFER.lock().unwrap();
+    let buffer = BUFFER.lock();
     let mut mark = (0, 0);
     for ((s, n, _), h) in buffer.iter() {
         if *s == server && *n == ns {
@@ -2997,7 +3008,6 @@ fn held_now(
     let (server, ns) = (store.server_id(), scope.namespace());
     let held: Vec<Logged> = BUFFER
         .lock()
-        .unwrap()
         .iter()
         .filter(|((s, n, _), h)| *s == server && *n == ns && keep(&h.l))
         .map(|(_, h)| h.l.clone())
@@ -3131,7 +3141,7 @@ pub async fn in_thread(
         };
         // This server's newer row (a cut held for the next flush) says more than the catalog's open one.
         if !ended_final(&l)
-            && let Some(h) = BUFFER.lock().unwrap().get(&key(store, scope, given))
+            && let Some(h) = BUFFER.lock().get(&key(store, scope, given))
         {
             l = h.l.clone();
         }
@@ -3192,7 +3202,7 @@ pub async fn active_in(
     read: Option<Read>,
 ) -> Result<Logged> {
     let mut l = Box::pin(find_in(store, scope, who, id, read)).await?;
-    let mut buffer = BUFFER.lock().unwrap();
+    let mut buffer = BUFFER.lock();
     // A step or an end may have landed while find read the catalog. Keep that newer row, except that the
     // catalog's explicit end always wins over an open row, as it does in list.
     if !ended_final(&l)
@@ -3423,7 +3433,7 @@ async fn note_with(
 ) {
     match Box::pin(find(store, scope, who, id)).await {
         Ok(mut l) => {
-            if let Some(h) = BUFFER.lock().unwrap().get(&key(store, scope, id)) {
+            if let Some(h) = BUFFER.lock().get(&key(store, scope, id)) {
                 l = h.l.clone();
             }
             let Some(s) = l.session.as_mut() else { return };
@@ -3539,7 +3549,7 @@ pub async fn advise(
         "session_refresh",
         Box::pin(find(store, scope, who, &id)).await
     )?;
-    if let Some(h) = BUFFER.lock().unwrap().get(&key(store, scope, &id)) {
+    if let Some(h) = BUFFER.lock().get(&key(store, scope, &id)) {
         fresh = h.l.clone();
     }
     let s = l.session.as_ref().expect("a session");
@@ -3926,13 +3936,8 @@ pub(crate) async fn commit_unless_held(
 /// transcripts waits in its slot, so the ends behind it are refused for now ([`EndBusy`]) rather than queued. What
 /// the ends hold until the flush is bounded apart, in bytes ([`transcript_budget`]).
 fn ends_at_once() -> usize {
-    static AT_ONCE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_SESSION_ENDS_AT_ONCE")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(4)
-    });
+    static AT_ONCE: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| crate::settings::SESSION_ENDS_AT_ONCE.get());
     *AT_ONCE
 }
 
@@ -4101,7 +4106,8 @@ pub(crate) async fn landed<T: Send + 'static>(
         let _turn = turn;
         crate::limits::watching(commit).await
     }))
-    .await?;
+    .await
+    .map_err(crate::crash::stopped)?;
     crate::request_wrote_to(scope);
     // A limit the commit ran into (an org's episode cap) answers the request as its refusal, not a failure.
     if let Some(l) = limit {
@@ -6261,7 +6267,7 @@ pub async fn mark_automated(
     let logged =
         crate::qa_log::list_where(store, scope, None, |l| ids.contains(&l.answer_id)).await?;
     let mut counts = BTreeMap::new();
-    let mut buffer = BUFFER.lock().unwrap();
+    let mut buffer = BUFFER.lock();
     for l in logged {
         let mut l = match buffer.get(&key(store, scope, &l.answer_id)) {
             Some(h) => h.l.clone(),
@@ -8489,17 +8495,21 @@ pub async fn sweep(
         .filter_map(|l| Some((l.answer_id.as_str(), l.session.as_ref()?.ended_at?)))
         .collect();
     // The other way round: a session its harness ended where it was opened, beside an open copy another server
-    // opened by its id for a step that reached it first. The copy joins it at this sweep too.
+    // opened by its id for a step that reached it first. The copy joins it at this sweep too. A session that ended
+    // empty or discarded is listed nowhere, so only a copy nothing was asked in joins it early (`copy_end`): one with
+    // a request in it waits for the idle limit, as any open session does.
     let copied: std::collections::HashSet<&str> = sessions
         .iter()
         .filter(|l| l.session.as_ref().is_some_and(|s| s.ended_at.is_none()))
         .filter_map(|l| copy_of(l))
         .collect();
-    let ended_bases: std::collections::HashMap<&str, i64> = sessions
+    let ended_bases: std::collections::HashMap<&str, (i64, bool)> = sessions
         .iter()
-        .filter(|l| copied.contains(l.answer_id.as_str()))
-        .filter(|l| l.session.as_ref().is_some_and(ended_by_harness))
-        .filter_map(|l| Some((l.answer_id.as_str(), l.session.as_ref()?.ended_at?)))
+        .filter(|l| copied.contains(l.answer_id.as_str()) && ended_final(l))
+        .filter_map(|l| {
+            let at = l.session.as_ref()?.ended_at?;
+            Some((l.answer_id.as_str(), (at, discarded(l))))
+        })
         .collect();
     // A first index's sessions, to grade and judge together once the rest are gone over.
     let mut later = vec![];
@@ -8530,14 +8540,13 @@ pub async fn sweep(
                 None => ended_copies
                     .get(named_copy(&l.answer_id, &l.asker).as_str())
                     .map(|&ended| ended.max(l.updated_at)),
-                Some(base) => ended_bases.get(base).map(|&ended| ended.max(l.updated_at)),
+                Some(base) => ended_bases
+                    .get(base)
+                    .filter(|&&(_, unlisted)| !unlisted || !an_ask(&l.question))
+                    .map(|&(ended, _)| ended.max(l.updated_at)),
             };
             let copy_ended = copy_end.is_some_and(|at| {
-                at <= seen_all
-                    || BUFFER
-                        .lock()
-                        .unwrap()
-                        .contains_key(&key(store, scope, &l.answer_id))
+                at <= seen_all || BUFFER.lock().contains_key(&key(store, scope, &l.answer_id))
             });
             if let Some(at) = copy_end.filter(|_| !copy_ended) {
                 done.due = Some(done.due.map_or(at + all_read, |d| d.min(at + all_read)));
@@ -8560,7 +8569,7 @@ pub async fn sweep(
             // seen: it joins that session now, not ending as one of its own.
             if let Some(base) = copy_of(&l).map(str::to_string)
                 && let Ok(b) = Box::pin(find(store, scope, &who, &base)).await
-                && fold(&mut BUFFER.lock().unwrap(), store, scope, &l.asker, &b, &l)
+                && fold(&mut BUFFER.lock(), store, scope, &l.asker, &b, &l)
             {
                 // Both rows go out now ([`commit_soon`]): until they do, every other server lists the two.
                 commit_soon(key(store, scope, &base));
@@ -8575,7 +8584,7 @@ pub async fn sweep(
             if copy_of(&l).is_none()
                 && let Ok(c) = Box::pin(find(store, scope, &who, &own)).await
                 && c.session.as_ref().is_some_and(ended_by_harness)
-                && fold_into_copy(&mut BUFFER.lock().unwrap(), store, scope, &l.asker, &l, &c)
+                && fold_into_copy(&mut BUFFER.lock(), store, scope, &l.asker, &l, &c)
             {
                 // Both rows go out now ([`commit_soon`]): until they do, every other server lists the two.
                 commit_soon(key(store, scope, &l.answer_id));
@@ -8589,7 +8598,10 @@ pub async fn sweep(
             }
             let asker = l.asker.clone();
             // One session failing doesn't hold up the rest: it is tried again at the next sweep.
-            match end(store, scope, &asker, &signed(&asker), l, &Value::Null, None).await {
+            let id = l.answer_id.clone();
+            let signed = signed(&asker);
+            let ending = end(store, scope, &asker, &signed, l, &Value::Null, None);
+            match crate::rounds::tried("sessions", &id, ending).await {
                 Ok(l) => {
                     done.ended += 1;
                     l
@@ -8626,7 +8638,8 @@ pub async fn sweep(
                 .max();
             let from =
                 (l.asked_at - crate::served_checks::EARLY).max(before.map_or(i64::MIN, |e| e + 1));
-            match crate::served_checks::check(store, scope, d, &l, from).await {
+            let check = crate::served_checks::check(store, scope, d, &l, from);
+            match crate::rounds::tried("sessions", &l.answer_id, check).await {
                 Ok(c) if c.asked > 0 => {
                     done.facts_checked += 1;
                     eprintln!(
@@ -8657,7 +8670,8 @@ pub async fn sweep(
             && turns_uncounted(&l)
         {
             counted += 1;
-            match count_turns(store, scope, &l).await {
+            let count = count_turns(store, scope, &l);
+            match crate::rounds::tried("sessions", &l.answer_id, count).await {
                 Ok(true) => {
                     let who = Principal::from_parts(l.asker.clone(), vec![]);
                     match Box::pin(find(store, scope, &who, &l.answer_id)).await {
@@ -8724,7 +8738,7 @@ pub async fn sweep(
         if !grade && !judging {
             continue;
         }
-        let signed = signed(&l.asker);
+        let (signed, id) = (signed(&l.asker), l.answer_id.clone());
         let job = grade_and_judge(
             store,
             scope,
@@ -8735,6 +8749,10 @@ pub async fn sweep(
             l,
             is_judged,
         );
+        let job = async move {
+            let went = crate::rounds::caught("sessions", id, job).await;
+            went.unwrap_or((false, false))
+        };
         // A first index's sessions are gone over together after the rest ([`SETTLE_PARALLEL`]): one at a time, its
         // dozens of sessions held its advice back by minutes. A live session is gone over as it comes.
         if backfilled_job {

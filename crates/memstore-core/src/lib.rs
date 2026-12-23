@@ -29,6 +29,7 @@ pub mod coded;
 pub mod conflicts;
 pub mod corroboration;
 pub mod cpu;
+pub mod crash;
 pub mod episode_types;
 pub mod fact_id;
 pub mod fact_rows;
@@ -59,6 +60,7 @@ pub mod otel_spans;
 pub mod retention;
 pub mod retry;
 pub mod reuse;
+pub mod rounds;
 pub mod running;
 pub mod scripts;
 pub mod search;
@@ -108,6 +110,10 @@ pub const ABOUT_SOURCE_TAIL: &str = "memstore:about";
 /// `memstore::notes_dream`): no note may take it. A record names the notes and sessions it rests on by id, and may
 /// quote a session, so a purge of any of them takes it, as it takes a profile version ([`is_profile_source`]).
 pub const NOTES_DREAM_SOURCE_TAIL: &str = "memstore:dream";
+
+/// The source of the retired counts of how often a lesson was said again (`memstore::advice_recur`). They name
+/// sessions without saying whose, so forgetting anyone deletes them.
+pub const RECURRENCE_SOURCE: &str = "advice:recurrence";
 
 /// What follows a person in the source of their session transcripts' parts
 /// (`mcp:remember_memory:<them>:memstore:transcript:<harness>:<repo>:<session>`, `memstore::transcripts`): no note may
@@ -393,7 +399,7 @@ impl std::fmt::Display for Scope {
 
 pub use fact_id::FactId;
 pub use fact_rows::{DecodedFact, FactRows};
-pub use memstore_client::{check_name, naming};
+pub use memstore_client::{check_name, naming, settings};
 pub(crate) use retry::with_retries;
 pub use retry::{is_transient, wait_hint};
 pub use shared_str::SharedStr;
@@ -2346,33 +2352,17 @@ impl Drop for RequestWrites {
 }
 
 /// Whether each lagged visibility read is checked against a fresh build of the same tables, and fails if it held
-/// anything that build took away (`AMPUP_MEMORY_VIS_ORACLE`: `1` on, `0` off; on by default in debug builds, so
-/// every test that drives a lagged read checks it, and off in release builds).
+/// anything that build took away (debug builds alone, so every test that drives
+/// a lagged read checks it).
 fn vis_oracle() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(
-            || match std::env::var("AMPUP_MEMORY_VIS_ORACLE").as_deref() {
-                Ok("1") => true,
-                Ok("0") => false,
-                _ => cfg!(debug_assertions),
-            },
-        );
-    *ON
+    cfg!(debug_assertions)
 }
 
 /// Whether what main sees in a held ledger, carried from the last one ([`Store::ledger_held`]), is checked against a
-/// full walk of the ledger, and the walk's served if they differ (`AMPUP_MEMORY_OWNERS_ORACLE`: `1` on, `0` off; on by
-/// default in debug builds, so every test that reads owners after a commit checks it, and off in release builds).
+/// full walk of the ledger, and the walk's served if they differ (debug builds alone, so every test that
+/// reads owners after a commit checks it).
 fn owners_oracle() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(
-            || match std::env::var("AMPUP_MEMORY_OWNERS_ORACLE").as_deref() {
-                Ok("1") => true,
-                Ok("0") => false,
-                _ => cfg!(debug_assertions),
-            },
-        );
-    *ON
+    cfg!(debug_assertions)
 }
 
 /// `carried`, what main sees in `ledger` as carried from the last one, checked against a full walk: the walk's, and a
@@ -6543,7 +6533,7 @@ impl Store {
         Store {
             catalog: Arc::new(std::sync::RwLock::new(catalog)),
             cache: Arc::default(),
-            max_staleness: env_millis("AMPUP_MEMORY_MAX_STALENESS_MS", 1000),
+            max_staleness: Duration::from_millis(settings::MAX_STALENESS_MS.get()),
             hard_staleness: env_millis("AMPUP_MEMORY_HARD_STALENESS_MS", 60_000),
             plans: Arc::default(),
             plan_generation: Arc::default(),
@@ -8959,7 +8949,9 @@ impl Store {
         let added = {
             let (last, ns, built_from, now) =
                 (last.clone(), ns.clone(), built_from.clone(), now.clone());
-            tokio::task::spawn_blocking(move || last.only_added(&ns, &built_from, &now)).await?
+            tokio::task::spawn_blocking(move || last.only_added(&ns, &built_from, &now))
+                .await
+                .map_err(crate::crash::stopped)?
         };
         let added = match added {
             Ok(added) => added,
@@ -9109,7 +9101,8 @@ impl Store {
             }
             ok
         })
-        .await?)
+        .await
+        .map_err(crate::crash::stopped)?)
     }
 
     /// [`Store::held_as_is`], or, `any_time`, [`Store::held_but_time`].
@@ -9237,7 +9230,8 @@ impl Store {
             }
             HeldAsIs { same, current }
         })
-        .await?)
+        .await
+        .map_err(crate::crash::stopped)?)
     }
 
     /// Commit whatever is queued, batch after batch, until the queue is empty.
@@ -10704,7 +10698,8 @@ impl Store {
                 tokio::task::spawn_blocking(move || {
                     of.branch_unchanged(&on, &b, &built_from, &stamp).is_ok()
                 })
-                .await?
+                .await
+                .map_err(crate::crash::stopped)?
             });
         Ok(same.then(|| Session {
             scope: scope.clone(),
@@ -10764,7 +10759,8 @@ impl Store {
         let added = match tokio::task::spawn_blocking(move || {
             of.only_added_past(&on, &built_from, &now, true)
         })
-        .await?
+        .await
+        .map_err(crate::crash::stopped)?
         {
             Ok(added) if added.fresh_until.is_none_or(|t| now_micros() < t) => added,
             Ok(_) => return Ok(Err("main's state aged out")),
@@ -12254,7 +12250,8 @@ impl Store {
                     let (of, on, from, now) =
                         (last.clone(), ns.clone(), built_from.clone(), stamp.clone());
                     tokio::task::spawn_blocking(move || of.only_added(&on, &from, &now))
-                        .await?
+                        .await
+                        .map_err(crate::crash::stopped)?
                         .map(|a| (Arc::new(a), false))
                 }
             };
@@ -12270,7 +12267,8 @@ impl Store {
                     let (of, on, from, now) =
                         (last.clone(), ns.clone(), built_from.clone(), stamp.clone());
                     tokio::task::spawn_blocking(move || of.only_added_past(&on, &from, &now, true))
-                        .await?
+                        .await
+                        .map_err(crate::crash::stopped)?
                         .map(|a| (Arc::new(a), true))
                 }
                 found => found,
@@ -12359,8 +12357,9 @@ impl Store {
                 if vis_oracle() {
                     // It was built from a ledger holding at least every row of this scope the reader's did.
                     let (rows, of) = (ledger.rows.clone(), ns.clone());
-                    let mine =
-                        tokio::task::spawn_blocking(move || ledger_print(&rows, &of)).await?;
+                    let mine = tokio::task::spawn_blocking(move || ledger_print(&rows, &of))
+                        .await
+                        .map_err(crate::crash::stopped)?;
                     if v.ledger_print.0 < mine.0 {
                         metrics::VIS_ORACLE_DIVERGENCE.inc();
                         eprintln!(
@@ -12395,7 +12394,8 @@ impl Store {
                 let (of, on, now) = (last.clone(), ns.clone(), stamp.clone());
                 let found =
                     tokio::task::spawn_blocking(move || of.only_added(&on, &built_from, &now))
-                        .await?;
+                        .await
+                        .map_err(crate::crash::stopped)?;
                 if let Ok(added) = found {
                     drop((building, held));
                     let added = Arc::new(added);
@@ -12456,8 +12456,10 @@ impl Store {
                 .await
         };
         match VIS_BACKGROUND.try_with(|_| ()).is_ok() {
-            true => tokio::spawn(VIS_BACKGROUND.scope((), build)).await?,
-            false => tokio::spawn(build).await?,
+            true => tokio::spawn(VIS_BACKGROUND.scope((), build))
+                .await
+                .map_err(crate::crash::stopped)?,
+            false => tokio::spawn(build).await.map_err(crate::crash::stopped)?,
         }
     }
 
@@ -12490,7 +12492,10 @@ impl Store {
             let _turn = priority::heavy_turn().await;
             let _running = running::running(format!("visibility full build {} {}", key.0, key.1));
             let started = Instant::now();
-            let (fresh, steps) = match tokio::task::spawn_blocking(full).await {
+            let (fresh, steps) = match tokio::task::spawn_blocking(full)
+                .await
+                .map_err(crate::crash::stopped)
+            {
                 Ok(Ok(built)) => built,
                 Ok(Err(e)) => {
                     eprintln!(
@@ -12583,6 +12588,7 @@ impl Store {
                     f.extended(&ns, &from, &to, print, at, false)
                 })
                 .await
+                .map_err(crate::crash::stopped)
                 {
                     Ok(Ok((next, _))) => Arc::new(next),
                     Ok(Err(why)) => {
@@ -12695,7 +12701,9 @@ impl Store {
         // is a commit of this scope or a change to one of its own tables, so it is never kept past one.
         let print = {
             let (rows, ns) = (ledger.rows.clone(), ns.clone());
-            tokio::task::spawn_blocking(move || ledger_print(&rows, &ns)).await?
+            tokio::task::spawn_blocking(move || ledger_print(&rows, &ns))
+                .await
+                .map_err(crate::crash::stopped)?
         };
         // The state and the stamp it was built from, read together: a build that finished meanwhile must not
         // lend its stamp to an older state.
@@ -12765,7 +12773,8 @@ impl Store {
                         .branch_unchanged(&ns, &on, &built_from, &stamp)
                         .map(|()| (p, "kept", vec![])),
                 })
-                .await?
+                .await
+                .map_err(crate::crash::stopped)?
             }
             Some(_) => Err("pinned, past its freshness, or its periodic full build overdue"),
             None => Err("none cached"),
@@ -13059,7 +13068,9 @@ impl Store {
                     // A build of the same tables: the state made from the last one must be the same, nothing more
                     // nor less.
                     let prev = prev.clone();
-                    let (fresh, _) = tokio::task::spawn_blocking(move || full(prev)).await??;
+                    let (fresh, _) = tokio::task::spawn_blocking(move || full(prev))
+                        .await
+                        .map_err(crate::crash::stopped)??;
                     // A branch's kept state keeps the print it was built with: the scope's ledger moved, so
                     // the next read checks the branch again ([`Vis::branch_unchanged`]) instead of keeping
                     // it on the print alone.
@@ -13110,7 +13121,9 @@ impl Store {
             Err(why) => {
                 metrics::VIS_BUILDS.with_label_values(&["full"]).inc();
                 let prev = prev.clone();
-                let (vis, steps) = tokio::task::spawn_blocking(move || full(prev)).await??;
+                let (vis, steps) = tokio::task::spawn_blocking(move || full(prev))
+                    .await
+                    .map_err(crate::crash::stopped)??;
                 (vis, steps, format!("full: {why}"))
             }
         };
@@ -18084,14 +18097,69 @@ const LOAD_CONCURRENCY: usize = 64;
 
 /// Every scan task of the table's current snapshot.
 async fn plan_all(table: &Table) -> Result<Vec<FileScanTask>> {
-    planned(
-        table
+    planned_whole(table, || {
+        Ok(table
             .scan()
             .select_all()
             .with_concurrency_limit(LOAD_CONCURRENCY)
-            .build()?,
-    )
+            .build()?)
+    })
     .await
+}
+
+/// [`planned`] for a scan with no filter, which plans every data file of the current snapshot: planned again where it
+/// came back short of them, and an error where it still does. The planner has answered no file at all, and no error,
+/// for a table that held six, on a runtime that wasn't shutting down (why isn't known); its caller would serve that
+/// as an empty table. Checked against the snapshot's own count, and a shortfall against its manifest list, so a
+/// summary that miscounts fails no read.
+pub(crate) async fn planned_whole(
+    table: &Table,
+    scan: impl Fn() -> Result<iceberg::scan::TableScan>,
+) -> Result<Vec<FileScanTask>> {
+    let Some(current) = table.metadata().current_snapshot() else {
+        return Ok(vec![]);
+    };
+    let said: Option<usize> = current
+        .summary()
+        .additional_properties
+        .get("total-data-files")
+        .and_then(|n| n.parse().ok());
+    let mut short = (0, 0);
+    for _ in 0..3 {
+        let tasks = planned(scan()?).await?;
+        if said.is_some_and(|n| tasks.len() >= n) {
+            return Ok(tasks);
+        }
+        match live_files(table, current).await? {
+            Some(live) if tasks.len() < live => short = (tasks.len(), live),
+            _ => return Ok(tasks),
+        }
+        eprintln!(
+            "memstore: a plan of {} came back with {} of its {} files: planned again",
+            table.identifier(),
+            short.0,
+            short.1
+        );
+    }
+    anyhow::bail!(
+        "a plan of {} came back with {} of its {} files, three times over",
+        table.identifier(),
+        short.0,
+        short.1
+    )
+}
+
+/// The data files `snapshot` holds, as its manifest list counts them; none where it doesn't say.
+async fn live_files(table: &Table, snapshot: &iceberg::spec::SnapshotRef) -> Result<Option<usize>> {
+    let Some(list) = manifest_list(table, snapshot).await? else {
+        return Ok(None);
+    };
+    Ok(list
+        .entries()
+        .iter()
+        .filter(|m| m.content == iceberg::spec::ManifestContentType::Data)
+        .map(|m| Some(m.added_files_count? as usize + m.existing_files_count? as usize))
+        .sum())
 }
 
 /// Every scan task `scan` plans, or an error, never part of them. The planner reads the manifests in tasks it
@@ -18103,6 +18171,7 @@ async fn planned(scan: iceberg::scan::TableScan) -> Result<Vec<FileScanTask>> {
     let tasks = scan.plan_files().await?.try_collect().await?;
     tokio::spawn(async {})
         .await
+        .map_err(crate::crash::stopped)
         .context("the runtime is shutting down: a plan made now may be missing files")?;
     Ok(tasks)
 }
@@ -18227,11 +18296,11 @@ async fn plan_appended(
     Ok(Some((tasks, planned)))
 }
 
-/// AMPUP_MEMORY_CHECK_PLAN (set in CI's test run): every incremental plan is checked against a full plan, its files
+/// In a debug build every incremental plan is checked against a full plan, its files
 /// (`keys`, the files it holds) and how each new one (`added`) is read. A divergence aborts the process: a refresh in
 /// the background only logs its errors, and the test that hit it must fail.
 async fn check_plan(table: &Table, keys: &HashSet<String>, added: &[FileScanTask]) -> Result<()> {
-    if std::env::var_os("AMPUP_MEMORY_CHECK_PLAN").is_none() {
+    if !cfg!(debug_assertions) {
         return Ok(());
     }
     let full = plan_all(table).await?;
@@ -18246,8 +18315,11 @@ async fn check_plan(table: &Table, keys: &HashSet<String>, added: &[FileScanTask
         })
     });
     if full_keys != *keys || misread.is_some() {
-        eprintln!(
-            "AMPUP_MEMORY_CHECK_PLAN: the incremental plan of {} differs from the full plan: {} files only in it, \
+        use std::io::Write as _;
+        // Not eprintln: a test holds back what that prints, and the abort would lose it.
+        let _ = writeln!(
+            std::io::stderr(),
+            "plan check: the incremental plan of {} differs from the full plan: {} files only in it, \
              {} only in the full plan, new file read differently: {:?} (the full plan holds {} files, the snapshot \
              says {:?})",
             table.metadata().location(),
@@ -18918,7 +18990,7 @@ async fn live_rows(table: &Table) -> Result<Option<u64>> {
     {
         return Ok(Some(n));
     }
-    let tasks = planned(table.scan().select_all().build()?).await?;
+    let tasks = planned_whole(table, || Ok(table.scan().select_all().build()?)).await?;
     if tasks.iter().any(|t| !t.deletes.is_empty()) {
         return Ok(None);
     }
