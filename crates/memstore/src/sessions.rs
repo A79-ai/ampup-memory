@@ -1305,7 +1305,7 @@ fn fold(
     copy: &Logged,
 ) -> bool {
     let newest = |buffer: &Buffer, l: &Logged| match buffer.get(&key(store, scope, &l.answer_id)) {
-        Some(h) if !ended_final(l) => h.l.clone(),
+        Some(h) if !ended_final(l) && !from_before(&h.l, l) => h.l.clone(),
         _ => l.clone(),
     };
     let mut c = newest(buffer, copy);
@@ -1366,7 +1366,7 @@ fn fold_into_copy(
 ) -> bool {
     let mut c = copy.clone();
     let mut b = match buffer.get(&key(store, scope, &base.answer_id)) {
-        Some(h) if !ended_final(base) => h.l.clone(),
+        Some(h) if !ended_final(base) && !from_before(&h.l, base) => h.l.clone(),
         _ => base.clone(),
     };
     if b.asker != c.asker || discarded(&c) || copy_of(&c) != Some(b.answer_id.as_str()) {
@@ -1763,6 +1763,10 @@ fn hold(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: L
 fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
     let mut buffer = BUFFER.lock();
     if let Some(h) = buffer.get(&key(store, scope, &l.answer_id)) {
+        // Read before some of its conversation was forgotten: the log would never read it.
+        if from_before(&l, &h.l) {
+            return;
+        }
         // A routing job or idle sweep can finish after its snapshot's owner returned or ended the session.
         // Neither completion may undo an explicit end, and an idle sweep must not undo newer activity.
         if end_rank(&h.l) > end_rank(&l)
@@ -1785,6 +1789,8 @@ pub(crate) fn rated(store: &Store, scope: &Scope, actor: &str, rows: Vec<Logged>
     let mut buffer = BUFFER.lock();
     for r in rows {
         let mut l = match buffer.get(&key(store, scope, &r.answer_id)) {
+            // Given on what the session said before some of it was forgotten.
+            Some(h) if from_before(&r, &h.l) => continue,
             Some(h) if !(ended_final(&r) && !ended_final(&h.l)) => h.l.clone(),
             _ => r.clone(),
         };
@@ -3050,7 +3056,7 @@ async fn over(
         let Some(mut h) = at.get(&l.answer_id).and_then(|i| held[*i].take()) else {
             continue;
         };
-        if end_rank(l) > end_rank(&h) {
+        if end_rank(l) > end_rank(&h) || from_before(&h, l) {
             continue;
         }
         // The PRs another pod's rows added since this one was read stay ([`crate::session_prs::merge`]).
@@ -3141,6 +3147,7 @@ pub async fn in_thread(
         // This server's newer row (a cut held for the next flush) says more than the catalog's open one.
         if !ended_final(&l)
             && let Some(h) = BUFFER.lock().get(&key(store, scope, given))
+            && !from_before(&h.l, &l)
         {
             l = h.l.clone();
         }
@@ -3203,9 +3210,11 @@ pub async fn active_in(
     let mut l = Box::pin(find_in(store, scope, who, id, read)).await?;
     let mut buffer = BUFFER.lock();
     // A step or an end may have landed while find read the catalog. Keep that newer row, except that the
-    // catalog's explicit end always wins over an open row, as it does in list.
+    // catalog's explicit end always wins over an open row, as it does in list, and so does a row that replaces what
+    // was forgotten since the held one.
     if !ended_final(&l)
         && let Some(h) = buffer.get(&key(store, scope, id))
+        && !from_before(&h.l, &l)
     {
         l = h.l.clone();
     }
@@ -3432,7 +3441,9 @@ async fn note_with(
 ) {
     match Box::pin(find(store, scope, who, id)).await {
         Ok(mut l) => {
-            if let Some(h) = BUFFER.lock().get(&key(store, scope, id)) {
+            if let Some(h) = BUFFER.lock().get(&key(store, scope, id))
+                && !from_before(&h.l, &l)
+            {
                 l = h.l.clone();
             }
             let Some(s) = l.session.as_mut() else { return };
@@ -3549,7 +3560,9 @@ pub async fn advise(
         "session_refresh",
         Box::pin(find(store, scope, who, &id)).await
     )?;
-    if let Some(h) = BUFFER.lock().get(&key(store, scope, &id)) {
+    if let Some(h) = BUFFER.lock().get(&key(store, scope, &id))
+        && !from_before(&h.l, &fresh)
+    {
         fresh = h.l.clone();
     }
     let s = l.session.as_ref().expect("a session");
@@ -4746,16 +4759,17 @@ fn conversation_in(doc: &str) -> Option<(&str, Option<Part>)> {
 /// When `person` forgets episode `id`, some of a session's conversation: their own records of that session
 /// ([`transcript_episode`]), each written as it ended (one that ended idle and went on has more than one). A record
 /// copies the conversation, for everyone the session is shared with, so it goes in the same commit as the part, and
-/// with it what rests on it, as when the record itself is forgotten: the facts that cite it, and the session's entry.
+/// with it the facts that cite it, as when the record itself is forgotten. With them, where there are any, the
+/// session's rows as they stand, which [`keep_without`] keeps without what the records said.
 pub async fn records_of(
     store: &Store,
     scope: &Scope,
     vis: &crate::Vis,
     id: &str,
     person: &str,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<Arc<Logged>>)> {
     let Some((session, _)) = vis.document_of(id).and_then(conversation_in) else {
-        return Ok(vec![]);
+        return Ok(Default::default());
     };
     let base = base_of(session, person);
     let ids = [base.to_string(), named_copy(base, person)];
@@ -4770,7 +4784,99 @@ pub async fn records_of(
     let found = store
         .current_episodes_seen_where(scope, vis, theirs)
         .await?;
-    Ok(found.into_keys().filter(|id| !vis.is_gone(id)).collect())
+    let records: Vec<String> = found.into_keys().filter(|id| !vis.is_gone(id)).collect();
+    let rows = match records.is_empty() {
+        true => vec![],
+        false => {
+            let theirs = |l: &Logged| l.asker == person && l.kind.as_deref() == Some(KIND);
+            list_ids_where(store, scope, &[&ids[0], &ids[1]], theirs).await?
+        }
+    };
+    Ok((records, rows))
+}
+
+/// Whether `l` is a row of its session from before a forget that `now`, another row of it, comes after
+/// ([`SessionPart::replaces`]): it may say what was forgotten.
+fn from_before(l: &Logged, now: &Logged) -> bool {
+    let (Some(s), Some(now)) = (l.session.as_ref(), now.session.as_ref()) else {
+        return false;
+    };
+    now.replaces.iter().any(|e| !s.replaces.contains(e))
+}
+
+/// Holds the rows that stand for sessions `rows` ([`records_of`]) of `person` once their records `gone` were forgotten
+/// with some of their conversation: each names them ([`SessionPart::replaces`]), so the log lists the session by this
+/// row and what is made from it, never by one from before. Written after the forget: a server that stops between the
+/// two leaves the session listed nowhere.
+///
+/// Such a row has what the session was opened with, what it was served, when and how it ended and what it used, and
+/// nothing read from its conversation: not its name, outcome, reward, verdicts, pull requests or lookups, each a
+/// model's or its agent's words on all of it, or read from its text, so that nothing tells whether they say what was
+/// forgotten. Its opening ask stays where that isn't in what was forgotten ([`ask_unforgotten`]). One that has ended is
+/// judged again, on a record written from the parts that are left ([`judge`]).
+pub async fn keep_without(
+    store: &Store,
+    scope: &Scope,
+    person: &str,
+    rows: &[Arc<Logged>],
+    gone: &[String],
+) -> Result<()> {
+    if gone.is_empty() || rows.is_empty() {
+        return Ok(());
+    }
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    for l in rows.iter().filter(|l| l.asker == person) {
+        let forgot = forgotten(&vis, &l.answer_id, person);
+        let asked = match forgot.is_empty() {
+            true => String::new(),
+            false => ask_unforgotten(store, scope, &forgot, &l.question).await,
+        };
+        let k = key(store, scope, &l.answer_id);
+        {
+            let mut buffer = BUFFER.lock();
+            // As it stands now: a step may have landed since it was read.
+            let held = buffer.get(&k).map(|h| &h.l);
+            let newer = |h: &&Logged| {
+                h.asker == person && !from_before(h, l) && !(ended_final(l) && !ended_final(h))
+            };
+            let l = held.filter(newer).unwrap_or(l);
+            let Some(s) = l.session.as_ref() else {
+                continue;
+            };
+            let mut replaces = s.replaces.to_vec();
+            replaces.extend(gone.iter().filter(|e| !s.replaces.contains(e)).cloned());
+            let kept = Logged {
+                answer_id: l.answer_id.clone(),
+                asker: l.asker.clone(),
+                question: asked.into(),
+                asked_at: l.asked_at,
+                kind: l.kind.clone(),
+                session: Some(SessionPart {
+                    harness: s.harness.clone(),
+                    arm: s.arm.clone(),
+                    served: s.served.clone(),
+                    withheld: s.withheld.clone(),
+                    served_versions: s.served_versions.clone(),
+                    arm_version: s.arm_version,
+                    acl: s.acl.clone(),
+                    ended_at: s.ended_at,
+                    ended_by: s.ended_by.clone(),
+                    branch: s.branch.clone(),
+                    thread: s.thread.clone(),
+                    split: s.split.clone(),
+                    repo: s.repo.clone(),
+                    span: s.span.clone(),
+                    usage: s.usage.clone(),
+                    replaces: Arc::new(replaces),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            hold(&mut buffer, store, scope, person, kept);
+        }
+        commit_soon(k);
+    }
+    Ok(())
 }
 
 /// Whether `source` is that of a record of `person`'s own session, written as it ended ([`records_of`]).

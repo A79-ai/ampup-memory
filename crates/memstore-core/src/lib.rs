@@ -16599,6 +16599,9 @@ fn qa_log_schema() -> Result<Schema> {
         // is handed nothing memory holds (none: no holdout ran, or a row from before, whose holdout withheld the
         // team's notes alone).
         ("arm_version", false, PrimitiveType::String),
+        // The session's own records its person forgot with some of its conversation (comma-joined ids), on the row the
+        // server wrote then and every later row of the session: only such rows stand once a record is forgotten.
+        ("replaces", false, PrimitiveType::String),
     ])
 }
 
