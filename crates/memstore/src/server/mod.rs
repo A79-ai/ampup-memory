@@ -3093,7 +3093,8 @@ async fn listen(
                                         if !internal
                                             && state.loopback_only
                                             && studio::is_studio(req.uri().path())
-                                            && addressed_to_this_machine(req.headers()) =>
+                                            // The keyed port let in an admin key, for its one file alone.
+                                            && (keyed || addressed_to_this_machine(req.headers())) =>
                                     {
                                         Ok(studio::route(req.method(), req.uri().path()))
                                     }
@@ -13471,8 +13472,9 @@ const KEYED_ROUTES: &[&str] = &[
 
 /// What the keyed port answers besides [`KEYED_ROUTES`] to an admin key ([`KeyRole::Admin`]) alone: the local
 /// caller's management and browsing, what is added by hand (`/learn`), skills' reviews and About you, as the
-/// server's own port answers them (`ampup-memory-client admin` is what calls them). Not the rest of that port: the
-/// Studio's files, `/agent/run` (its models are OpenRouter's by name) and `/traces/...` are not here.
+/// server's own port answers them (`ampup-memory-client admin` is what calls them), and the empty page the client
+/// saves its reads into (`admin advice|traces ... --html`). Not the rest of that port: the Studio's other files,
+/// `/agent/run` (its models are OpenRouter's by name) and `/traces/...` are not here.
 ///
 /// [`KeyRole::Admin`]: crate::people::directory::KeyRole::Admin
 const KEYED_ADMIN_ROUTES: &[&str] = &[
@@ -13482,6 +13484,7 @@ const KEYED_ADMIN_ROUTES: &[&str] = &[
     "/learn/status",
     "/skills/review",
     "/about",
+    studio::SAVED,
 ];
 
 /// Opens the keyed port ([`Options::keyed_port`]) beside the public one, on the same state: refused at start but on a

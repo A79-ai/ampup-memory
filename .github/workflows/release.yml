@@ -137,7 +137,7 @@ jobs:
         run: |
           npm --prefix clients/studio ci
           npm --prefix clients/studio run build
-          test -s clients/studio/dist/index.html
+          test -s clients/studio/dist/index.html && test -s clients/studio/dist/saved.html
           du -sh clients/studio/dist
           echo "STUDIO_DIST=$PWD/clients/studio/dist" >> "$GITHUB_ENV"
       # Python: the server's wheel (a server release), and zig with cargo-zigbuild for the Linux client below.
@@ -429,7 +429,7 @@ jobs:
         run: |
           npm --prefix clients/studio ci
           npm --prefix clients/studio run build
-          test -s clients/studio/dist/index.html
+          test -s clients/studio/dist/index.html && test -s clients/studio/dist/saved.html
           echo "STUDIO_DIST=$PWD/clients/studio/dist" >> "$GITHUB_ENV"
       # The cloud server, and a client to check it with (not packaged: `build` packages the client).
       - name: Build

@@ -12,6 +12,7 @@ use base64::Engine as _;
 use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
 
+use super::saved::{self, Page};
 use super::{
     Exit, Server, call, confirm, current_settings, in_editor, is_json, op, printable,
     send_settings, server, setting_keys, table, utc,
@@ -65,6 +66,8 @@ pub struct AdviceList {
     /// Only notes whose name or text holds this
     #[arg(long)]
     search: Option<String>,
+    #[command(flatten)]
+    page: Page,
 }
 
 #[derive(Subcommand)]
@@ -75,6 +78,8 @@ pub enum AdviceCmd {
     Show {
         /// category/situation, as `advice list` names it
         key: String,
+        #[command(flatten)]
+        page: Page,
     },
     /// Hold advice back from being served (key: category/situation)
     Hold { keys: Vec<String> },
@@ -223,6 +228,8 @@ pub struct TracesList {
     /// At most this many (default 50)
     #[arg(long)]
     limit: Option<u32>,
+    #[command(flatten)]
+    page: Page,
 }
 
 #[derive(Subcommand)]
@@ -230,7 +237,11 @@ pub enum TracesCmd {
     /// Agents' sessions and model-call traces, newest first
     List(TracesList),
     /// One session's conversation and what memory gave it, or one model-call trace's spans
-    Show { id: String },
+    Show {
+        id: String,
+        #[command(flatten)]
+        page: Page,
+    },
     /// Grade a session: advice is learned from what went well and what didn't
     Review {
         id: String,
@@ -743,6 +754,15 @@ pub async fn advice(cmd: Option<AdviceCmd>, as_json: bool) -> Result<(), Exit> {
                 )?;
             }
             let s = server()?;
+            if l.page.asked() {
+                if l.status.is_some() || l.sort.is_some() || l.search.is_some() {
+                    return Err(Exit(
+                        2,
+                        "the page holds every note, and sorts, filters and searches them itself: leave out --status, --sort and --search".into(),
+                    ));
+                }
+                return l.page.give(&s, saved::advice_list(&s, l.days).await?).await;
+            }
             let mut body = json!({"as_usage": true});
             if let Some(d) = l.days {
                 body["days"] = json!(d);
@@ -791,8 +811,12 @@ pub async fn advice(cmd: Option<AdviceCmd>, as_json: bool) -> Result<(), Exit> {
                 )
             });
         }
-        AdviceCmd::Show { key } => {
+        AdviceCmd::Show { key, page } => {
             let s = server()?;
+            if page.asked() {
+                let n = note(&s, &key).await?;
+                return page.give(&s, saved::advice_note(&s, &n).await?).await;
+            }
             let n = named(note(&s, &key).await?);
             show(&n, as_json, |n| {
                 println!("{}", printable(text(&n["title"])));
@@ -1216,7 +1240,15 @@ fn is_model_trace(id: &str) -> bool {
 pub async fn traces(cmd: Option<TracesCmd>, as_json: bool) -> Result<(), Exit> {
     match cmd.unwrap_or(TracesCmd::List(TracesList::default())) {
         TracesCmd::List(l) => list_traces(l, as_json).await,
-        TracesCmd::Show { id } if is_model_trace(&id) => {
+        TracesCmd::Show { id, page } if page.asked() => {
+            let s = server()?;
+            let data = match is_model_trace(&id) {
+                true => saved::model_trace(&s, &id).await?,
+                false => saved::session(&s, &id).await?,
+            };
+            page.give(&s, data).await
+        }
+        TracesCmd::Show { id, .. } if is_model_trace(&id) => {
             let s = server()?;
             let v = op(&s, "browse", "otel_trace", json!({"trace_id": id})).await?;
             show(&v, as_json, |v| {
@@ -1237,7 +1269,7 @@ pub async fn traces(cmd: Option<TracesCmd>, as_json: bool) -> Result<(), Exit> {
             });
             Ok(())
         }
-        TracesCmd::Show { id } => {
+        TracesCmd::Show { id, .. } => {
             let s = server()?;
             let v = op(&s, "admin", "conversation", json!({"id": id, "full": true})).await?;
             show(&v, as_json, |v| {
@@ -1392,7 +1424,8 @@ async fn list_traces(l: TracesList, as_json: bool) -> Result<(), Exit> {
         ));
     }
     let s = server()?;
-    let mut all: Vec<Value> = vec![];
+    // Each as a row here, and as the server answered it (what a saved page is given).
+    let mut all: Vec<(Value, Value)> = vec![];
     let mut cut = false;
     if kind != "model" {
         if !shows_activity(&s).await? {
@@ -1420,15 +1453,15 @@ async fn list_traces(l: TracesList, as_json: bool) -> Result<(), Exit> {
                     ]),
                 )
                 .await?;
-                for r in arr(&v["rows"]) {
-                    let mut r = r.clone();
+                for raw in arr(&v["rows"]) {
+                    let mut r = raw.clone();
                     r["type"] = json!("session");
                     r["started_at"] = r["asked_at"].clone();
                     r["outcome"] = json!(match r["running"] == true {
                         true => "open",
                         false => outcome(&r["outcome"]),
                     });
-                    all.push(r);
+                    all.push((r, raw.clone()));
                 }
                 after = v["next"].clone();
                 if after.is_null() || arr(&v["rows"]).is_empty() || all.len() >= limit {
@@ -1446,8 +1479,8 @@ async fn list_traces(l: TracesList, as_json: bool) -> Result<(), Exit> {
             given(vec![("days", json!(days.min(30))), ("q", json!(l.search))]),
         )
         .await?;
-        for r in arr(&v["traces"]) {
-            let mut r = r.clone();
+        for raw in arr(&v["traces"]) {
+            let mut r = raw.clone();
             r["type"] = json!("model");
             r["id"] = r["trace_id"].clone();
             r["title"] = r["root"].clone();
@@ -1459,12 +1492,18 @@ async fn list_traces(l: TracesList, as_json: bool) -> Result<(), Exit> {
             r["started_at"] = json!(
                 crate::hook::index::parse_time(text(&r["started_at"])).map(|t| (t * 1e6) as i64)
             );
-            all.push(r);
+            all.push((r, raw.clone()));
         }
     }
-    all.sort_by_key(|r| std::cmp::Reverse(r["started_at"].as_i64()));
+    all.sort_by_key(|(r, _)| std::cmp::Reverse(r["started_at"].as_i64()));
     cut |= all.len() > limit;
     all.truncate(limit);
+    if l.page.asked() {
+        let rows = all.into_iter().map(|(r, raw)| (r["type"] == "model", raw));
+        let data = saved::trace_list(&s, rows.collect(), days, cut).await?;
+        return l.page.give(&s, data).await;
+    }
+    let all: Vec<Value> = all.into_iter().map(|(r, _)| r).collect();
     show(&Value::Array(all), as_json, |v| {
         print_rows(
             arr(v),
