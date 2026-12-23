@@ -548,31 +548,6 @@ fn audience_reads(audience: &str, acl: &[String]) -> bool {
             .any(|a| a == EVERYONE || tokens.contains(&crate::auth::acl::norm_entry(a)))
 }
 
-/// Every current run's rows on main, each with when the newest episode about its subject happened (µs): what
-/// `goal stats` measures a summary's lag by.
-pub async fn all_current(store: &Store, scope: &Scope) -> Result<Vec<(Row, i64)>> {
-    let vis = store.visibility(scope, MAIN).await?;
-    let (runs, view) = tokio::try_join!(
-        store.aggregate_runs(scope, &vis),
-        store.aggregation_view(scope)
-    )?;
-    let mut newest: HashMap<&str, i64> = HashMap::new();
-    for e in &view.episodes {
-        for s in &e.about {
-            let n = newest.entry(s.as_str()).or_default();
-            *n = (*n).max(e.occurred_at);
-        }
-    }
-    Ok(runs
-        .into_values()
-        .flat_map(|(_, rows)| rows)
-        .map(|r| {
-            let n = newest.get(r.subject.as_str()).copied().unwrap_or(r.as_of);
-            (r, n)
-        })
-        .collect())
-}
-
 /// Who a subject's episodes are summarised for: everyone who may read all of them (`*`), and, for each ACL
 /// entry that may read only some, those it may read; the same set of episodes once, under the first entry
 /// that names it. At most [`MAX_AUDIENCES`], widest first. A reader sees the widest run they may read whole,

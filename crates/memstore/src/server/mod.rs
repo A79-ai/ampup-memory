@@ -34,7 +34,6 @@ mod cards;
 pub mod cell;
 pub mod compaction;
 mod conflict_ops;
-mod decision_ops;
 mod dream_jobs;
 pub mod dream_review;
 mod episode_page;
@@ -13961,7 +13960,6 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "get_schema",
     "set_schema",
     "audit",
-    "decisions",
     "activity",
     "conversation",
     "user_facts",
@@ -14537,14 +14535,6 @@ async fn directory_change(
     }
     if req["op"] == "merge_advice" || req["op"] == "unmerge_advice" {
         return advice_merge_ops::handle(state, &store, who, via, superuser, &req).await;
-    }
-    if req["op"] == "decisions" {
-        return decision_ops::handle(state, &store, who, via, &req)
-            .await
-            .map_err(|e| match e.is::<Invalid>() {
-                true => e,
-                false => Refused(format!("{e:#}")).into(),
-            });
     }
     if matches!(
         req["op"].as_str(),
@@ -17184,8 +17174,7 @@ fn inventory_every() -> Result<Duration> {
 /// a slow count never holds up a heartbeat.
 ///
 /// Usage (`crate::usage`) goes every `every` too, the deployment's: this process's book added to every
-/// other process's report (`reports`) and the book an older engine kept in the catalog
-/// (`memory_system.usage_hours`), each hour (or, for a hosted deployment, each hour and org: `crate::usage::rows`)
+/// other process's report (`reports`), each hour (or, for a hosted deployment, each hour and org: `crate::usage::rows`)
 /// sent when it changed since the control plane last took it, straight rather than through the spool (an hour's
 /// latest counters are all that matter). None is sent before the control plane first answers this process, which
 /// says how. The alerts read every process's readings the same way. Each answer may carry the control plane's
@@ -17218,29 +17207,12 @@ async fn export_telemetry(
     type Counted = (crate::telemetry::Envelope, crate::telemetry::Envelope);
     let mut counting: Option<tokio::task::JoinHandle<Result<Counted>>> = None;
     let mut combined = crate::alerts::Combined::default();
-    // The hours an older engine kept in the catalog and the control plane didn't take, read again every
-    // 10 minutes (an older engine may still be stopping); and what the control plane took, from the reports'
-    // place. Usage is sent once both are read.
-    let mut kept: Option<Vec<(chrono::DateTime<chrono::Utc>, crate::usage::Bucket)>> = None;
-    let mut kept_at = std::time::Instant::now();
+    // What the control plane took, from the reports' place: usage is sent once it is read.
     let mut delivered = None;
     let mut usage_at = std::time::Instant::now();
     // The orgs' stops last answered, until kept beside the reports.
     let mut org_limits: Option<std::collections::BTreeMap<String, crate::limits::PlanStop>> = None;
     loop {
-        if std::time::Instant::now() >= kept_at {
-            let store = state.store.read().unwrap().clone();
-            match store.usage_hours().await {
-                Ok(rows) => {
-                    kept = Some(rows.into_iter().filter(|(_, b)| !b.acked).collect());
-                    kept_at = std::time::Instant::now() + Duration::from_secs(600);
-                }
-                Err(err) => {
-                    eprintln!("usage: the kept book doesn't read (retrying): {err:#}");
-                    kept_at = std::time::Instant::now() + Duration::from_secs(60);
-                }
-            }
-        }
         if delivered.is_none() {
             match reports::delivered(&state).await {
                 Ok(d) => delivered = Some(d),
@@ -17363,7 +17335,7 @@ async fn export_telemetry(
                 retry_at = std::time::Instant::now();
             }
         }
-        if let (Some(kept), Some(took), Some(per_org)) = (&kept, &mut delivered, outbox.per_org())
+        if let (Some(took), Some(per_org)) = (&mut delivered, outbox.per_org())
             && std::time::Instant::now() >= usage_at
             && std::time::Instant::now() >= retry_at
         {
@@ -17373,13 +17345,11 @@ async fn export_telemetry(
             let others = others_reports(&state).await;
             let by_org = std::iter::once(mine.as_slice())
                 .chain(others.iter().filter_map(|r| r.usage_by_org.as_deref()));
-            // Books without orgs: the catalog's, and an older process's report.
-            let legacy = std::iter::once(kept.as_slice()).chain(
-                others
-                    .iter()
-                    .filter(|r| r.usage_by_org.is_none())
-                    .map(|r| r.usage.as_slice()),
-            );
+            // Books without orgs: an older process's report.
+            let legacy = others
+                .iter()
+                .filter(|r| r.usage_by_org.is_none())
+                .map(|r| r.usage.as_slice());
             let merged = crate::usage::merge(by_org, legacy, built);
             // Its own cell's as measured here, and each other cell's orgs' from that cell's newest measure.
             let gauges = crate::usage::with_cells(

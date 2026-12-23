@@ -290,8 +290,7 @@ const DIRECTORY_SNAPSHOT: &str = "directory_snapshot";
 /// When service keys were last used (`memory_system.key_usage`): one row per key per flush, written by
 /// servers at most once per key per hour, kept apart from the directory so its log stays small.
 const KEY_USAGE: &str = "key_usage";
-/// The usage book (`crate::usage`): each hour's counters as a server last wrote them, a row per hour per
-/// write (every few minutes while it changes); the newest row of an hour holds.
+/// The usage book an older engine kept: nothing reads or writes it now, but the table may still stand.
 const USAGE_HOURS: &str = "usage_hours";
 
 /// A scope is a physical namespace, so the catalog's own grants enforce it in every engine.
@@ -7564,16 +7563,6 @@ impl Store {
         Ok(id)
     }
 
-    /// Step 1 of [`Store::close_facts`] on main: the episodes and closure rows under a commit id
-    /// with no ledger row, so none of it is visible yet.
-    pub async fn write_pending_closures(
-        &self,
-        scope: &Scope,
-        closures: &[(&FactId, i64, &Episode)],
-    ) -> Result<String> {
-        self.write_closures(scope, MAIN, closures).await
-    }
-
     async fn write_closures(
         &self,
         scope: &Scope,
@@ -8370,32 +8359,7 @@ impl Store {
         Ok(done)
     }
 
-    /// Committed episodes on main that `extractor` hasn't read, oldest first, at most `limit`, with their
-    /// bodies, and apart the ids of those whose body couldn't be read. For the engine's own extraction,
-    /// which reads every episode whatever its ACL; the facts it writes cite them, so readers still see only
-    /// what the episodes allow.
-    pub async fn to_extract(
-        &self,
-        scope: &Scope,
-        extractor: &str,
-        limit: usize,
-    ) -> Result<(Vec<Episode>, Vec<String>)> {
-        self.to_extract_on(scope, MAIN, extractor, limit).await
-    }
-
-    /// [`Store::to_extract`] on `branch`. Each episode carries its document key, if it is a version of one.
-    pub async fn to_extract_on(
-        &self,
-        scope: &Scope,
-        branch: &str,
-        extractor: &str,
-        limit: usize,
-    ) -> Result<(Vec<Episode>, Vec<String>)> {
-        self.to_extract_where_on(scope, branch, extractor, limit, &|_| true)
-            .await
-    }
-
-    /// [`Store::to_extract_on`] for a reader whose output a record's newer version overwrites (the compiler's
+    /// [`Store::to_extract_where_on`] for a reader whose output a record's newer version overwrites (the compiler's
     /// library, which the newest version it read updated): a version a newer one superseded and that was written
     /// again since reads as unread, as a new episode does, so what it says is read back in. Facts need no such
     /// read: the ones an episode supports come back with it.
@@ -8411,7 +8375,10 @@ impl Store {
             .await
     }
 
-    /// [`Store::to_extract`], of the episodes `keep` takes (judged on their source, time and subjects,
+    /// Committed episodes on main that `extractor` hasn't read, oldest first, at most `limit`, with their
+    /// bodies, and apart the ids of those whose body couldn't be read. For the engine's own extraction,
+    /// which reads every episode whatever its ACL; the facts it writes cite them, so readers still see only
+    /// what the episodes allow. Only the episodes `keep` takes (judged on their source, time and subjects,
     /// before any body is read): each extraction path picks its own episodes before the limit applies, so
     /// one path never starves on episodes another owns.
     pub async fn to_extract_where(
@@ -8425,7 +8392,7 @@ impl Store {
             .await
     }
 
-    /// [`Store::to_extract_where`] on `branch`.
+    /// [`Store::to_extract_where`] on `branch`. Each episode carries its document key, if it is a version of one.
     pub async fn to_extract_where_on(
         &self,
         scope: &Scope,
@@ -8437,21 +8404,6 @@ impl Store {
         let done = self.read_by_any_model(scope, branch, extractor).await?;
         self.unread(scope, branch, &done, limit, keep, false, None)
             .await
-    }
-
-    /// The newest `limit` episodes on main that `keep` takes, with their bodies, whether or not anything has
-    /// read them.
-    pub async fn newest_where(
-        &self,
-        scope: &Scope,
-        limit: usize,
-        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
-    ) -> Result<Vec<Episode>> {
-        // Nothing counts as read.
-        Ok(self
-            .unread(scope, MAIN, &HashSet::new(), limit, keep, true, None)
-            .await?
-            .0)
     }
 
     /// [`Store::to_extract_where`], newest first: a backfill reads recent history before old.
@@ -8730,29 +8682,6 @@ impl Store {
                 .map(|(id, _)| id)
                 .collect()
         }))
-    }
-
-    /// How far `extractor` has read the episodes `keep` takes on `branch`: how many it has read, and how many
-    /// are still to read. Counted from the episodes' heads alone, no body is read.
-    pub async fn extraction_progress_on(
-        &self,
-        scope: &Scope,
-        branch: &str,
-        extractor: &str,
-        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
-    ) -> Result<(usize, usize)> {
-        let done = self.extracted_on(scope, branch, extractor).await?;
-        let (heads, _) = self.episode_heads(scope, branch).await?;
-        Ok(heads
-            .iter()
-            .filter(|e| keep(e))
-            .fold((0, 0), |(read, left), e| {
-                if done.contains(&e.episode_id) {
-                    (read + 1, left)
-                } else {
-                    (read, left + 1)
-                }
-            }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11396,13 +11325,6 @@ impl Store {
         }
     }
 
-    /// Where the catalog keeps the system tables (`memory_system`): the ledger's location without its last
-    /// segment, e.g. `gs://bucket/warehouse/memory_system`. Small objects the servers on this catalog share
-    /// (the background writer's lease) live under it.
-    pub async fn system_location(&self) -> Result<String> {
-        Ok(self.system_storage().await?.system)
-    }
-
     /// Where the system tables are kept, and how the catalog reaches them: the ledger's own location and
     /// its file IO's properties (the storage credentials the catalog vended for it, or was configured with),
     /// as the ledger's latest load has them.
@@ -11979,82 +11901,6 @@ impl Store {
             }
         }
         Ok(out)
-    }
-
-    /// The usage book as last written (`crate::usage`): each hour's newest row, by the hour's start.
-    pub async fn usage_hours(&self) -> Result<Vec<(chrono::DateTime<chrono::Utc>, usage::Bucket)>> {
-        let batches = self.side_rows(SYSTEM_NS, USAGE_HOURS).await?;
-        let mut newest: HashMap<i64, (i64, String)> = HashMap::new();
-        for b in batches.iter() {
-            let (hour, written, record) = (
-                timestamps(b, "hour"),
-                timestamps(b, "written_at"),
-                strings(b, "record"),
-            );
-            for i in 0..b.num_rows() {
-                let (Some(h), w) = (hour[i], written[i].unwrap_or_default()) else {
-                    continue;
-                };
-                if newest.get(&h).is_none_or(|(at, _)| w >= *at) {
-                    newest.insert(h, (w, record[i].clone()));
-                }
-            }
-        }
-        let mut out = vec![];
-        for (h, (_, record)) in newest {
-            let Some(hour) = chrono::DateTime::from_timestamp_micros(h) else {
-                continue;
-            };
-            match serde_json::from_str(&record) {
-                Ok(b) => out.push((hour, b)),
-                Err(e) => eprintln!("usage: the {hour} row doesn't read ({e}); skipped"),
-            }
-        }
-        out.sort_by_key(|(h, _)| *h);
-        Ok(out)
-    }
-
-    /// Write hours of the usage book, one append for all.
-    pub async fn append_usage_hours(
-        &self,
-        hours: &[(chrono::DateTime<chrono::Utc>, usage::Bucket)],
-    ) -> Result<()> {
-        if hours.is_empty() {
-            return Ok(());
-        }
-        self.ensure_table(SYSTEM_NS, USAGE_HOURS, usage_hours_schema()?)
-            .await?;
-        self.no_side_table
-            .lock()
-            .unwrap()
-            .remove(&format!("{SYSTEM_NS}.{USAGE_HOURS}"));
-        let now = now_micros();
-        let records = hours
-            .iter()
-            .map(|(_, b)| serde_json::to_string(b))
-            .collect::<Result<Vec<_>, _>>()?;
-        let table = self.table(SYSTEM_NS, USAGE_HOURS).await?;
-        append(
-            &*self.catalog(),
-            &table,
-            vec![
-                (
-                    "hour",
-                    ts(hours.iter().map(|(h, _)| Some(h.timestamp_micros()))),
-                ),
-                ("written_at", ts(hours.iter().map(|_| Some(now)))),
-                (
-                    "record",
-                    Arc::new(StringArray::from(
-                        records.iter().map(|r| Some(r.as_str())).collect::<Vec<_>>(),
-                    )) as ArrayRef,
-                ),
-            ],
-            OnConflict::Recommit,
-        )
-        .await?;
-        self.invalidate(SYSTEM_NS, USAGE_HOURS);
-        Ok(())
     }
 
     /// Record that keys were used: `(sha256, org, name, µs since the epoch)`, one append for all. The uses of a
@@ -16558,14 +16404,6 @@ fn installations_schema() -> Result<Schema> {
         ("provider", false, PrimitiveType::String),
         ("group_ref", false, PrimitiveType::String),
         ("on_behalf_of", false, PrimitiveType::String),
-    ])
-}
-
-fn usage_hours_schema() -> Result<Schema> {
-    schema(&[
-        ("hour", true, PrimitiveType::Timestamptz),
-        ("written_at", true, PrimitiveType::Timestamptz),
-        ("record", true, PrimitiveType::String),
     ])
 }
 

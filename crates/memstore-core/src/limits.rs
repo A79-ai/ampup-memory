@@ -201,11 +201,6 @@ pub fn set_plan_stops(stops: BTreeMap<String, PlanStop>) {
     }
 }
 
-/// The orgs the control plane stopped something for, as last read here.
-pub fn plan_stops() -> BTreeMap<String, PlanStop> {
-    PLAN.read().unwrap().clone()
-}
-
 /// The refusal of `org`'s ingestion (`ask` false) or asks (`ask` true), if the control plane stopped it.
 fn plan_refusal(org: &str, ask: bool) -> Option<LimitReached> {
     let plan = PLAN.read().unwrap();

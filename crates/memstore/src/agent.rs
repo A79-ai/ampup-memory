@@ -1052,35 +1052,6 @@ fn rollout_of(d: &Value) -> Rollout {
     }
 }
 
-/// Cloud Run: not yet.
-pub struct CloudRun;
-/// Snowflake (SPCS): not yet.
-pub struct Snowflake;
-
-macro_rules! not_yet {
-    ($t:ty, $name:literal) => {
-        #[async_trait::async_trait]
-        impl Target for $t {
-            async fn snapshot(&self) -> Result<Snapshot> {
-                anyhow::bail!(concat!("the ", $name, " target isn't built yet"))
-            }
-            async fn set(&self, _: &str, _: &BTreeMap<String, Option<String>>) -> Result<()> {
-                anyhow::bail!(concat!("the ", $name, " target isn't built yet"))
-            }
-            async fn rollout(&self) -> Result<Rollout> {
-                anyhow::bail!(concat!("the ", $name, " target isn't built yet"))
-            }
-            async fn restart(&self) -> Result<()> {
-                anyhow::bail!(concat!("the ", $name, " target isn't built yet"))
-            }
-        }
-    };
-}
-// TODO: Cloud Run (a new revision of the service with the image and env) and Snowflake (ALTER SERVICE
-// with a new specification) targets.
-not_yet!(CloudRun, "Cloud Run");
-not_yet!(Snowflake, "Snowflake");
-
 /// The agent's settings.
 #[derive(Debug, Clone)]
 pub struct Config {
