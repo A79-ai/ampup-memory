@@ -810,7 +810,7 @@ impl Store {
         keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
     ) -> Result<usize> {
         Ok(self
-            .rewrite(ns, name, keep, false, None, &quiet)
+            .rewrite(ns, name, &mut |b, _| keep(b), false, None, &quiet)
             .await?
             .map_or(0, |r| r.removed))
     }
@@ -853,7 +853,7 @@ impl Store {
             .rewrite(
                 &scope.map_or(SYSTEM_NS.to_string(), Scope::namespace),
                 name,
-                &mut keep_all,
+                &mut |b, _| keep_all(b),
                 true,
                 Some(tail),
                 &quiet,
@@ -896,7 +896,10 @@ impl Store {
         keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
         progress: Progress<'_>,
     ) -> Result<Option<Compacted>> {
-        let Some(r) = self.rewrite(ns, name, keep, true, None, progress).await? else {
+        let Some(r) = self
+            .rewrite(ns, name, &mut |b, _| keep(b), true, None, progress)
+            .await?
+        else {
             return Ok(None);
         };
         Ok(Some(Compacted {
@@ -935,6 +938,19 @@ impl Store {
         .await
     }
 
+    /// The data files `ns.name` holds now; none where there is no such table.
+    async fn files_now(&self, ns: &str, name: &str) -> Result<HashSet<String>> {
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
+        if !self.has_table(&ident).await? {
+            return Ok(HashSet::new());
+        }
+        crate::with_reloads(|| async {
+            let (tasks, _) = crate::plan_full(&self.load_fresh(&ident).await?).await?;
+            Ok(tasks.into_iter().map(|t| t.data_file_path).collect())
+        })
+        .await
+    }
+
     async fn load_fresh(&self, ident: &TableIdent) -> Result<iceberg::table::Table> {
         crate::with_retries(|| async { Ok(self.catalog().load_table(ident).await?) })
             .await
@@ -947,7 +963,7 @@ impl Store {
         &self,
         ns: &str,
         name: &str,
-        keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
+        keep: &mut Keep<'_>,
         compact: bool,
         tail: Option<Tail>,
         progress: Progress<'_>,
@@ -1056,7 +1072,7 @@ impl Store {
     async fn rewrite_pass(
         &self,
         ident: &TableIdent,
-        keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
+        keep: &mut Keep<'_>,
         compact: bool,
         tail: Option<Tail>,
         step: &(dyn Fn(&str) + Send + Sync),
@@ -2973,48 +2989,44 @@ impl Store {
             anyhow::bail!("stopped before rewriting {ns}.{name} (stop_before_rewrite)");
         }
         // A logged answer or feedback citing an episode no longer stored at all (logged while an earlier erasure
-        // ran) goes too: what is stored is read once the tables before them are rewritten.
+        // ran) goes too: what is stored is read once the tables before them are rewritten, and what the tables hold
+        // before that, as an episode is stored before anything cites it. What cites one stored since stays.
         if erasing
-            && (name == QA_LOG
-                || name == FEEDBACK
-                || name == crate::scripts::SCRIPTS
-                || name == crate::otel_calls::OTEL_CALLS
-                || name == crate::otel_spans::OTEL_SPANS
-                || name == crate::otel_feedback::OTEL_FEEDBACK
-                || name == crate::otel_lists::OTEL_LISTS
-                || name == crate::otel_scores::OTEL_SCORES)
+            && (name == QA_LOG || CITING_TABLES.contains(&name))
             && let Some(e) = erasure.as_mut()
             && e.stored.is_none()
         {
-            e.stored = Some(
-                self.rows_now(ns, EPISODES, Some(&["episode_id"]))
-                    .await?
-                    .iter()
-                    .flat_map(|b| strings(b, "episode_id"))
-                    .collect(),
-            );
-        }
-        // The answers with a row citing what goes, or one that replaces a record: read before the log is rewritten.
-        if erasing
-            && name == QA_LOG
-            && let Some(e) = erasure.as_mut()
-            && self
+            for table in CITING_TABLES {
+                e.there.insert(table, self.files_now(ns, table).await?);
+            }
+            let logged = match self
                 .has_table(&TableIdent::new(
                     NamespaceIdent::new(ns.into()),
                     QA_LOG.into(),
                 ))
                 .await?
-        {
-            let mut columns = vec!["answer_id", "asker", "recorded_at", "episodes"];
-            // A log from before rows could replace a record has no such column.
-            let log = self.table(ns, QA_LOG).await?;
-            let schema = log.metadata().current_schema();
-            if schema.field_by_name("replaces").is_some() {
-                columns.push("replaces");
-            }
-            let rows = self.rows_now(ns, QA_LOG, Some(&columns)).await?;
-            let answers = gone_answers(&rows, &e.gone, e.stored.as_ref());
-            e.gone_answers = answers;
+            {
+                true => {
+                    let mut columns = vec!["answer_id", "asker", "recorded_at", "episodes"];
+                    // A log from before rows could replace a record has no such column.
+                    let log = self.table(ns, QA_LOG).await?;
+                    let schema = log.metadata().current_schema();
+                    if schema.field_by_name("replaces").is_some() {
+                        columns.push("replaces");
+                    }
+                    self.rows_now(ns, QA_LOG, Some(&columns)).await?
+                }
+                false => vec![],
+            };
+            let stored: HashSet<String> = self
+                .rows_now(ns, EPISODES, Some(&["episode_id"]))
+                .await?
+                .iter()
+                .flat_map(|b| strings(b, "episode_id"))
+                .collect();
+            // The answers with a row citing what goes, or one that replaces a record.
+            e.gone_answers = gone_answers(&logged, &e.gone, Some(&stored));
+            e.stored = Some(stored);
         }
         // The proposals citing what goes: read before the table is rewritten, so a decision's row goes with
         // its proposal's whatever file either is in.
@@ -3052,13 +3064,13 @@ impl Store {
             true => self.purged_teams_keep().await?,
             false => None,
         };
-        let mut keep = |b: &RecordBatch| -> Result<BooleanArray> {
+        let mut keep = |b: &RecordBatch, file: &str| -> Result<BooleanArray> {
             let mut k = keep_all(b)?;
             if let Some(f) = purged_teams.as_mut() {
                 k = arrow_arith::boolean::and(&k, &f(b)?)?;
             }
             if let Some(f) = erased.as_mut() {
-                k = arrow_arith::boolean::and(&k, &f(b)?)?;
+                k = arrow_arith::boolean::and(&k, &f(b, file)?)?;
             }
             Ok(k)
         };
@@ -3115,6 +3127,18 @@ impl Store {
 /// Which episode rows go, by id and source.
 type RowsGone<'a> = dyn Fn(&str, &str) -> bool + Send + Sync + 'a;
 
+/// Those of [`ERASED_TABLES`] whose rows name the episodes they are drawn from or read through, each of them stored
+/// before the row is.
+const CITING_TABLES: [&str; 7] = [
+    FEEDBACK,
+    crate::scripts::SCRIPTS,
+    crate::otel_calls::OTEL_CALLS,
+    crate::otel_spans::OTEL_SPANS,
+    crate::otel_feedback::OTEL_FEEDBACK,
+    crate::otel_lists::OTEL_LISTS,
+    crate::otel_scores::OTEL_SCORES,
+];
+
 /// The tables an erasure rewrites, in its order: what cites an episode first, the episodes last.
 pub const ERASED_TABLES: [&str; 15] = [
     FACTS,
@@ -3162,6 +3186,8 @@ pub struct Erasure<'a> {
     naming: Option<HashSet<String>>,
     /// The episode ids stored when the answer log is rewritten.
     stored: Option<HashSet<String>>,
+    /// The data files of each table of [`CITING_TABLES`] just before `stored` was read.
+    there: HashMap<&'static str, HashSet<String>>,
     /// The answers of the log with a row citing what goes (or what is no longer stored) or replacing a record, read
     /// before the log is rewritten: every row of each goes, not only the rows citing it, but those that stand in for
     /// all of it ([`GoneAnswer::replaced_by`]). A session's rows from before its end cite nothing, and one left would
@@ -3185,6 +3211,7 @@ impl<'a> Erasure<'a> {
             dropped_records: HashSet::new(),
             naming: None,
             stored: None,
+            there: HashMap::new(),
             gone_answers: HashMap::new(),
             gone_proposals: HashSet::new(),
             counts: Forgotten::default(),
@@ -3211,11 +3238,7 @@ impl<'a> Erasure<'a> {
     }
 
     /// Which rows of `table` stay, as a `keep` for [`Store::rewrite`]; None if it takes nothing from the table.
-    #[allow(clippy::type_complexity)]
-    fn keep(
-        &mut self,
-        table: &str,
-    ) -> Option<Box<dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send + '_>> {
+    fn keep(&mut self, table: &str) -> Option<Box<Keep<'_>>> {
         let gone = &self.gone;
         let cites = move |eps: &str, stored: Option<&HashSet<String>>| {
             let mut of = eps.split(',').map(str::trim).filter(|e| !e.is_empty());
@@ -3224,7 +3247,7 @@ impl<'a> Erasure<'a> {
         match table {
             FACTS => {
                 let (dropped, facts) = (&mut self.dropped_facts, &self.facts);
-                Some(Box::new(move |b| {
+                Some(Box::new(move |b, _| {
                     let ids = strings(b, "fact_id");
                     Ok(strings(b, "source_episodes")
                         .iter()
@@ -3242,7 +3265,7 @@ impl<'a> Erasure<'a> {
             }
             QUOTES => {
                 let dropped = &self.dropped_facts;
-                Some(Box::new(move |b| {
+                Some(Box::new(move |b, _| {
                     Ok(strings(b, "fact_id")
                         .iter()
                         .map(|f| Some(!dropped.contains(f)))
@@ -3251,14 +3274,14 @@ impl<'a> Erasure<'a> {
             }
             // And the record that an extractor read it: the facts it read went, so the same episode written again
             // (one a delete by prefix held nothing back for) is read again.
-            CLOSURES | EXTRACTIONS => Some(Box::new(move |b| {
+            CLOSURES | EXTRACTIONS => Some(Box::new(move |b, _| {
                 Ok(strings(b, "episode_id")
                     .iter()
                     .map(|e| Some(!gone.contains(e)))
                     .collect())
             })),
             // Summaries paraphrase every episode of their batch: a row drawn from one of them goes too.
-            AGGREGATES => Some(Box::new(move |b| {
+            AGGREGATES => Some(Box::new(move |b, _| {
                 Ok(strings(b, "episodes")
                     .iter()
                     .map(|eps| Some(!eps.split(',').any(|e| gone.contains(e.trim()))))
@@ -3269,7 +3292,7 @@ impl<'a> Erasure<'a> {
             // quotes the code of the transcripts it was drawn from.
             QA_LOG => {
                 let answers = &self.gone_answers;
-                Some(Box::new(move |b| {
+                Some(Box::new(move |b, _| {
                     let (ids, askers) = (strings(b, "answer_id"), strings(b, "asker"));
                     let (eps, by) = (strings(b, "episodes"), optional_strings(b, "replaces"));
                     let stays = |i: usize| {
@@ -3290,8 +3313,11 @@ impl<'a> Erasure<'a> {
             | crate::otel_feedback::OTEL_FEEDBACK
             | crate::otel_lists::OTEL_LISTS
             | crate::otel_scores::OTEL_SCORES => {
-                let stored = self.stored.as_ref();
-                Some(Box::new(move |b| {
+                let (stored, there) = (self.stored.as_ref(), self.there.get(table));
+                Some(Box::new(move |b, file| {
+                    // A record is stored before a row cites it, so only a row that was there before what is stored
+                    // was read tells of a record no longer stored: a newer one may cite a newer record.
+                    let stored = stored.filter(|_| there.is_some_and(|t| t.contains(file)));
                     Ok(strings(b, "episodes")
                         .iter()
                         .map(|eps| Some(!cites(eps, stored)))
@@ -3302,7 +3328,7 @@ impl<'a> Erasure<'a> {
             // every decision on it.
             crate::governance::TABLE => {
                 let gone_proposals = &self.gone_proposals;
-                Some(Box::new(move |b| {
+                Some(Box::new(move |b, _| {
                     Ok(strings(b, "body")
                         .iter()
                         .map(|body| {
@@ -3320,7 +3346,7 @@ impl<'a> Erasure<'a> {
                 let rows = self.rows;
                 let (dropped, records) = (&self.dropped_facts, &mut self.dropped_records);
                 let naming = self.naming.as_ref();
-                Some(Box::new(move |b| {
+                Some(Box::new(move |b, _| {
                     let (ids, sources) = (strings(b, "episode_id"), strings(b, "source"));
                     let documents = optional_strings(b, "document");
                     Ok(ids
@@ -3450,6 +3476,9 @@ fn profile_cites(body: &[u8]) -> Vec<String> {
 /// Episode bodies an erasure reads or deletes at once.
 const BODY_IO: usize = 32;
 
+/// Which rows of a batch of the data file at a path stay in a rewrite.
+type Keep<'a> = dyn FnMut(&RecordBatch, &str) -> Result<BooleanArray> + Send + 'a;
+
 /// A source file of a rewrite of at most this many bytes and [`WHOLE_FILE_ROWS`] rows is read whole, together with
 /// its neighbours (a ledger's one-commit files are tiny and many); a bigger one is read a batch at a time.
 const WHOLE_FILE_BYTES: u64 = 1 << 20;
@@ -3493,11 +3522,7 @@ impl FileMask {
     }
 
     /// The mask of `b`, the file's next batch, nulls taken as false (as a filter takes them).
-    fn next(
-        &mut self,
-        b: &RecordBatch,
-        keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
-    ) -> Result<BooleanArray> {
+    fn next(&mut self, b: &RecordBatch, file: &str, keep: &mut Keep<'_>) -> Result<BooleanArray> {
         let n = b.num_rows();
         let mask = match &self.stored {
             Some(m) => {
@@ -3508,7 +3533,7 @@ impl FileMask {
                 m.slice(self.at, n)
             }
             None => {
-                let m = keep(b)?;
+                let m = keep(b, file)?;
                 anyhow::ensure!(m.len() == n, "a keep mask of {} rows for {n}", m.len());
                 let m = match arrow_array::Array::null_count(&m) {
                     0 => m,
@@ -3570,7 +3595,7 @@ async fn stream_rows(
     table: &iceberg::table::Table,
     tasks: &[iceberg::scan::FileScanTask],
     masks: &mut [Option<BooleanArray>],
-    keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
+    keep: &mut Keep<'_>,
     mut out: Option<&mut RowWriter>,
 ) -> Result<Streamed> {
     use futures::StreamExt;
@@ -3578,8 +3603,8 @@ async fn stream_rows(
         kept: Digest::default(),
         dropped: Digest::default(),
     };
-    let mut take = async |mask: &mut FileMask, b: RecordBatch| -> Result<()> {
-        let m = mask.next(&b, keep)?;
+    let mut take = async |mask: &mut FileMask, file: &str, b: RecordBatch| -> Result<()> {
+        let m = mask.next(&b, file, keep)?;
         // The rows split and checksummed off the async workers ([`crate::cpu::run`]), the batch going with them.
         let (kept, kept_digest, dropped_digest) = crate::cpu::run(move || -> Result<_> {
             let kept = arrow_select::filter::filter_record_batch(&b, &m)?;
@@ -3610,7 +3635,7 @@ async fn stream_rows(
             let mut mask = FileMask::new(masks[i].take());
             let mut batches = task_batches(table, tasks[i].clone())?;
             while let Some(b) = batches.try_next().await? {
-                take(&mut mask, b).await?;
+                take(&mut mask, &tasks[i].data_file_path, b).await?;
             }
             masks[i] = Some(mask.done()?);
             i += 1;
@@ -3639,7 +3664,7 @@ async fn stream_rows(
         for (j, batches) in read.into_iter().enumerate() {
             let mut mask = FileMask::new(masks[i + j].take());
             for b in batches {
-                take(&mut mask, b).await?;
+                take(&mut mask, &tasks[i + j].data_file_path, b).await?;
             }
             masks[i + j] = Some(mask.done()?);
         }
@@ -3655,7 +3680,7 @@ async fn write_rows(
     table: &iceberg::table::Table,
     tasks: &[iceberg::scan::FileScanTask],
     masks: &mut [Option<BooleanArray>],
-    keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
+    keep: &mut Keep<'_>,
     dir: &str,
 ) -> Result<(Vec<iceberg::spec::DataFile>, Digest, usize)> {
     for attempt in 0u32.. {

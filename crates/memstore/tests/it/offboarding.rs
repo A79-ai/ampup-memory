@@ -7117,3 +7117,117 @@ async fn what_a_server_holds_of_a_purged_name_is_not_served_once_it_is_made_agai
         assert!(!export(s, "acme").await.contains("xqoldteam"));
     }
 }
+
+/// What is stored while an erasure runs stays: a trace that arrives after the erasure read which records are stored, with
+/// its spans, calls, scores, feedback and list items. Every row citing the erased record goes, one written as late too,
+/// and so does one that cited a record erased before: with the next purge, where another job merged its file meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_keeps_a_trace_stored_while_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let acme = Scope::org("acme").unwrap();
+    for scope in [&Scope::Org, &acme] {
+        store.ensure_scope(scope).await.unwrap();
+    }
+    let trace = |tag: &str| Episode::new(&format!("trace:{tag}"), tag.as_bytes(), &["*"]);
+    let write = async |tag: &str, e: &Episode| {
+        let (id, tag, trace) = (e.episode_id.clone(), tag.to_string(), "ab".repeat(16));
+        let span = memstore::otel_spans::SpanRow {
+            trace_id: trace.clone().into(),
+            span_id: format!("{tag}span").into(),
+            episode: id.clone().into(),
+            span: "{}".into(),
+            ..Default::default()
+        };
+        store.write_otel_spans(&acme, &[span]).await.unwrap();
+        let call = memstore::otel_calls::CallRow {
+            call_id: format!("{tag}call").into(),
+            episode: id.clone().into(),
+            ..Default::default()
+        };
+        store.write_otel_calls(&acme, &[call]).await.unwrap();
+        let score = memstore::otel_scores::ScoreRow {
+            trace_id: trace.clone(),
+            rule: format!("{tag}score"),
+            episodes: vec![id.clone()],
+            ..Default::default()
+        };
+        store.write_otel_scores(&acme, &[score]).await.unwrap();
+        let said = memstore::otel_feedback::FeedbackRow {
+            feedback_id: format!("{tag}said"),
+            trace_id: trace.clone(),
+            episodes: vec![id.clone()],
+            ..Default::default()
+        };
+        store.write_otel_feedback(&acme, &[said]).await.unwrap();
+        let item = memstore::otel_lists::ListRow {
+            row_id: format!("{tag}item"),
+            trace_id: trace,
+            episodes: vec![id],
+            ..Default::default()
+        };
+        store.write_otel_lists(&acme, &[item]).await.unwrap();
+    };
+    let left = |tag: &str| -> Vec<&str> {
+        ["span", "call", "score", "said", "item"]
+            .into_iter()
+            .filter(|of| !files_with(dir.path(), &format!("{tag}{of}")).is_empty())
+            .collect()
+    };
+    let all = ["span", "call", "score", "said", "item"];
+    let (erased, stays, before) = (trace("xqerased"), trace("xqstays"), trace("xqbefore"));
+    let two = [erased.clone(), stays.clone()];
+    store.commit(&acme, "test", &two, &[]).await.unwrap();
+    // The last one's record was erased before, so nothing holds it; its rows came late then.
+    for (tag, e) in [
+        ("xqerased", &erased),
+        ("xqstays", &stays),
+        ("xqbefore", &before),
+    ] {
+        write(tag, e).await;
+        assert_eq!(left(tag), all, "{tag}");
+    }
+    let target = AclTarget::Episode(erased.episode_id.clone());
+    store
+        .retract_episodes(&acme, "test", &target)
+        .await
+        .unwrap();
+    let mut plan = store.purge_plan(&acme, Duration::ZERO).await.unwrap();
+    assert_eq!(plan.as_ref().map(|p| p.episodes()), Some(1));
+    let quiet = &|_: &str| {};
+    for table in memstore::offboard::ERASED_TABLES {
+        store
+            .rewrite_in(Some(&acme), table, false, plan.as_mut(), quiet)
+            .await
+            .unwrap();
+        if table == memstore::QA_LOG {
+            // What is stored has been read by now: a new trace, and more rows citing the erased record.
+            let new = trace("xqnew");
+            let one = std::slice::from_ref(&new);
+            store.commit(&acme, "test", one, &[]).await.unwrap();
+            write("xqnew", &new).await;
+            write("xqlate", &erased).await;
+            // The spans' files, old and new, are merged into one before the erasure comes to them.
+            let merged = store.compact_tail(&acme, "otel_spans", u64::MAX, 2).await;
+            assert!(merged.unwrap().is_some(), "nothing merged");
+        }
+    }
+    assert_eq!(left("xqnew"), all, "stored while the erasure ran");
+    assert_eq!(left("xqstays"), all);
+    for tag in ["xqerased", "xqlate"] {
+        assert_eq!(left(tag), Vec::<&str>::new(), "{tag}");
+    }
+    assert_eq!(left("xqbefore"), ["span"], "all but the merged one");
+    let next = trace("xqnext");
+    let one = std::slice::from_ref(&next);
+    store.commit(&acme, "test", one, &[]).await.unwrap();
+    let target = AclTarget::Episode(next.episode_id.clone());
+    store
+        .retract_episodes(&acme, "test", &target)
+        .await
+        .unwrap();
+    store.purge_retracted_in(&acme.namespace()).await.unwrap();
+    assert_eq!(left("xqbefore"), Vec::<&str>::new(), "the purge after it");
+    assert_eq!(left("xqnew"), all, "the purge after it");
+    assert_eq!(left("xqstays"), all, "the purge after it");
+}
