@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 
 use super::oidc::OidcConfig;
+use crate::settings;
 
 pub const HEADER: &str = "x-goog-iap-jwt-assertion";
 pub const ISSUER: &str = "https://cloud.google.com/iap";
@@ -31,26 +32,12 @@ impl Iap {
         })
     }
 
-    /// IAP from the environment: `AMPUP_MEMORY_IAP_AUDIENCE` (unset: no IAP), `AMPUP_MEMORY_IAP_JWKS_URL` and
-    /// `AMPUP_MEMORY_IAP_KEYS_TTL_SECS` (how long its keys are trusted before they are re-read; an hour).
+    /// IAP from the environment: `AMPUP_MEMORY_IAP_AUDIENCE` (unset: no IAP).
     pub fn from_env() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let Some(aud) = var("AMPUP_MEMORY_IAP_AUDIENCE") else {
-            return Ok(None);
-        };
-        let mut iap = Iap::new(
-            &aud,
-            &var("AMPUP_MEMORY_IAP_JWKS_URL").unwrap_or_else(|| KEYS_URL.into()),
-        )?;
-        if let Some(t) = var("AMPUP_MEMORY_IAP_KEYS_TTL_SECS") {
-            let secs: u64 = t
-                .parse()
-                .context("AMPUP_MEMORY_IAP_KEYS_TTL_SECS is a number of seconds")?;
-            iap.keys = iap
-                .keys
-                .with_ttl(std::time::Duration::from_secs(secs.max(1)));
-        }
-        Ok(Some(iap))
+        settings::IAP_AUDIENCE
+            .given()
+            .map(|aud| Iap::new(&aud, KEYS_URL))
+            .transpose()
     }
 
     pub fn audience(&self) -> &str {

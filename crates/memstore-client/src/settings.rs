@@ -157,7 +157,7 @@ const MINUTES_OR_OFF: Kind<Option<u64>> = Kind {
     },
 };
 
-/// `1`, the one value `managed-settings` writes.
+/// `1`, and no other word for on: `true` never turned one of these on.
 const ONE: Kind<bool> = Kind {
     expected: "1 or 0",
     parse: |v| match v {
@@ -262,6 +262,22 @@ const DECISIONS: Kind<&'static str> = Kind {
     },
 };
 
+/// `required`, and no other word.
+const REQUIRED: Kind<bool> = Kind {
+    expected: "required",
+    parse: |v| (v == "required").then_some(true),
+};
+
+/// On, or `off`: no other word stops what other servers rely on.
+const LEASE: Kind<bool> = Kind {
+    expected: "on or off",
+    parse: |v| match v {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    },
+};
+
 const TEXT: Kind<String> = Kind {
     expected: "text",
     parse: |v| Some(v.to_string()),
@@ -278,6 +294,9 @@ pub struct Setting<T: 'static> {
     pub doc: &'static str,
     /// Its value is never printed.
     pub secret: bool,
+    /// Read with the spaces around it, not trimmed: a word that lets something go is that word alone, and a secret is
+    /// every character of it.
+    exact: bool,
 }
 
 impl<T: Clone> Setting<T> {
@@ -291,6 +310,11 @@ impl<T: Clone> Setting<T> {
     /// [`check`] has gone before.
     pub fn readable(&self) -> Option<T> {
         self.read().ok().flatten()
+    }
+
+    /// Whether it is set, to nothing: where it says who is let in, a mistake rather than unset.
+    pub fn blank(&self) -> bool {
+        std::env::var_os(self.name).is_some_and(|v| v.to_string_lossy().trim().is_empty())
     }
 
     /// Its value, else its default: for a setting whose row has one.
@@ -312,11 +336,14 @@ impl<T: Clone> Setting<T> {
         };
         // Not UTF-8: no setting's value.
         let text = v.to_string_lossy();
-        let text = text.trim();
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return Ok(None);
         }
-        let value = v.to_str().and_then(|v| (self.kind.parse)(v.trim()));
+        let text = match self.exact {
+            true => &*text,
+            false => text.trim(),
+        };
+        let value = v.to_str().and_then(|_| (self.kind.parse)(text));
         value.map(Some).ok_or_else(|| {
             let named = match set_by_old_name(self.name) {
                 true => format!("{} (set as {})", self.name, old_env_name(self.name)),
@@ -347,7 +374,8 @@ impl<T: Clone + Sync> Row for Setting<T> {
     }
 }
 
-/// `NAME = "AMPUP_MEMORY_NAME": type, how it is read, its default, whether it is a secret, what it does;` a row.
+/// `NAME = "AMPUP_MEMORY_NAME": type, how it is read, its default, whether it is a secret (`plain`, `secret`, or
+/// `exact` and `exact_secret`: [`Setting::exact`]), what it does;` a row.
 macro_rules! settings {
     ($($id:ident = $name:literal: $t:ty, $kind:expr, $default:expr, $secret:ident, $doc:literal;)*) => {
         $(#[doc = $doc] pub static $id: Setting<$t> = Setting {
@@ -355,13 +383,16 @@ macro_rules! settings {
             kind: $kind,
             default: $default,
             doc: $doc,
-            secret: settings!(@ $secret),
+            secret: settings!(@ $secret).0,
+            exact: settings!(@ $secret).1,
         };)*
         /// Every setting read here.
         pub static TABLE: &[&dyn Row] = &[$(&$id),*];
     };
-    (@ secret) => { true };
-    (@ plain) => { false };
+    (@ plain) => { (false, false) };
+    (@ secret) => { (true, false) };
+    (@ exact) => { (false, true) };
+    (@ exact_secret) => { (true, true) };
 }
 
 settings! {
@@ -411,6 +442,51 @@ settings! {
     TELEMETRY_INVENTORY_SECS = "AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS": u64, whole(), Some(3600), plain, "How often what it holds is counted for a report; 60 at least.";
     BYOK = "AMPUP_MEMORY_BYOK": bool, SWITCH, Some(false), plain, "Count model tokens and answers as on the customer's own model key.";
     TRACE_ORGS = "AMPUP_MEMORY_TRACE_ORGS": String, TEXT, None, plain, "The orgs whose model calls are traced, comma-separated, where a trace endpoint is set; unset, every org's.";
+    // Who is let in, and as whom.
+    CALLER_IDENTITY = "AMPUP_MEMORY_CALLER_IDENTITY": String, TEXT, None, plain, "How callers are told apart: token, google, snowflake or fixed, or several in the order tried; unset, every caller is one.";
+    DIRECTORY = "AMPUP_MEMORY_DIRECTORY": bool, REQUIRED, Some(false), exact, "required: only the directory lets callers in, each into an org they select.";
+    SERVE_ANY_SCOPE = "AMPUP_MEMORY_SERVE_ANY_SCOPE": bool, ONE, Some(false), exact, "1: a request may name any scope, on a server that identifies no one and listens on this machine alone.";
+    API_KEYS = "AMPUP_MEMORY_API_KEYS": String, TEXT, None, plain, "The keys file: admin keys, and a single-scope server's own.";
+    SUPER_ADMINS = "AMPUP_MEMORY_SUPER_ADMINS": String, TEXT, None, plain, "Emails, comma-separated, whose sign-in through the Auth0 tenant is an admin of every org; unset, nobody's.";
+    DISABLED_FILE = "AMPUP_MEMORY_DISABLED_FILE": String, TEXT, None, plain, "A server's own list of disabled users.";
+    TEAM_CSV = "AMPUP_MEMORY_TEAM_CSV": String, TEXT, None, plain, "A server's own team csv.";
+    ALLOWED_ORIGINS = "AMPUP_MEMORY_ALLOWED_ORIGINS": String, TEXT, None, plain, "Browser origins that may call the server, comma-separated; unset, none.";
+    SECRET_KEY = "AMPUP_MEMORY_SECRET_KEY": String, TEXT, None, secret, "32 bytes, base64 or hex, that seal identity providers' secrets and directory snapshots; the same on every server.";
+    JWT_SECRET = "AMPUP_MEMORY_JWT_SECRET": String, TEXT, None, exact_secret, "The secret callers' tokens are signed with, 32 characters or more.";
+    JWT_PUBLIC_KEY = "AMPUP_MEMORY_JWT_PUBLIC_KEY": String, TEXT, None, plain, "The public key callers' tokens are signed with, as PEM.";
+    JWT_JWKS_URL = "AMPUP_MEMORY_JWT_JWKS_URL": String, TEXT, None, plain, "Where the issuer of callers' tokens publishes its keys.";
+    JWT_ISSUER = "AMPUP_MEMORY_JWT_ISSUER": String, TEXT, None, plain, "The issuer callers' tokens must name.";
+    JWT_AUDIENCE = "AMPUP_MEMORY_JWT_AUDIENCE": String, TEXT, None, plain, "The audience callers' tokens must name.";
+    JWT_ORG_CLAIM = "AMPUP_MEMORY_JWT_ORG_CLAIM": String, TEXT, None, exact, "The claim that must name AMPUP_MEMORY_ORG, or none for an issuer without one; unset, org.";
+    JWT_GROUPS_CLAIM = "AMPUP_MEMORY_JWT_GROUPS_CLAIM": String, TEXT, None, plain, "The claim that holds a caller's groups; unset, groups.";
+    JWT_USER_CLAIMS = "AMPUP_MEMORY_JWT_USER_CLAIMS": String, TEXT, None, plain, "The claims that may name the caller, in the order tried; unset, email,sub.";
+    OIDC_ISSUER = "AMPUP_MEMORY_OIDC_ISSUER": String, TEXT, None, plain, "The identity provider people sign in through.";
+    OIDC_AUDIENCE = "AMPUP_MEMORY_OIDC_AUDIENCE": String, TEXT, None, plain, "The client ids that provider's tokens may be for, comma-separated.";
+    OIDC_CLI_CLIENT_ID = "AMPUP_MEMORY_OIDC_CLI_CLIENT_ID": String, TEXT, None, plain, "The client id the command line signs in with; unset, the first of AMPUP_MEMORY_OIDC_AUDIENCE.";
+    OIDC_CLI_CLIENT_SECRET = "AMPUP_MEMORY_OIDC_CLI_CLIENT_SECRET": String, TEXT, None, exact_secret, "A public client's secret, served to every client that asks how to sign in.";
+    OIDC_CLI_CALLBACK_PORT = "AMPUP_MEMORY_OIDC_CLI_CALLBACK_PORT": u16, positive(), None, plain, "The loopback port that client has registered; unset, any free one.";
+    OIDC_CLIENT_SECRET = "AMPUP_MEMORY_OIDC_CLIENT_SECRET": String, TEXT, None, exact_secret, "auth login's --client-secret.";
+    AUTH0_ISSUER = "AMPUP_MEMORY_AUTH0_ISSUER": String, TEXT, None, plain, "The platform's Auth0 tenant.";
+    AUTH0_CLIENT_IDS = "AMPUP_MEMORY_AUTH0_CLIENT_IDS": String, TEXT, None, plain, "The client ids that tenant's tokens may be for, comma-separated.";
+    AUTH0_OPERATORS_ORG = "AMPUP_MEMORY_AUTH0_OPERATORS_ORG": String, TEXT, None, plain, "The Auth0 organization whose members operate the server; unset, none does.";
+    AUTH0_CLI_CLIENT_ID = "AMPUP_MEMORY_AUTH0_CLI_CLIENT_ID": String, TEXT, None, plain, "The client id the command line signs in with there; unset, the first of AMPUP_MEMORY_AUTH0_CLIENT_IDS.";
+    AUTH0_CLI_CALLBACK_PORT = "AMPUP_MEMORY_AUTH0_CLI_CALLBACK_PORT": u16, positive(), None, plain, "The loopback port that client has registered; unset, any free one.";
+    SIGNUP_URL = "AMPUP_MEMORY_SIGNUP_URL": String, TEXT, None, plain, "A sign-up service beside the server, https or on this machine; unset, no sign-up is offered.";
+    ALLOW_LOCAL_ISSUERS = "AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS": bool, ONE, Some(false), exact, "1: an org's identity provider may be on this machine, over http too (development).";
+    PRIVATE_ISSUER_HOSTS = "AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS": String, TEXT, None, plain, "Hosts in one's own network an org's identity provider may be on: host[:port], or org=host[:port].";
+    PRIVATE_ISSUER_CA = "AMPUP_MEMORY_PRIVATE_ISSUER_CA": String, TEXT, None, plain, "A PEM file of the CA those hosts' certificates chain to.";
+    IAP_AUDIENCE = "AMPUP_MEMORY_IAP_AUDIENCE": String, TEXT, None, plain, "The audience Google's Identity-Aware Proxy mints for this service; unset, no proxy.";
+    ID_AUDIENCE = "AMPUP_MEMORY_ID_AUDIENCE": String, TEXT, None, plain, "The addresses a Google ID token may be for, comma-separated, beside those the service learns are its own.";
+    BIGQUERY_CALLER = "AMPUP_MEMORY_BIGQUERY_CALLER": String, TEXT, None, plain, "The one Google identity, by its numeric id, that may say which user it asks for: BigQuery's.";
+    WHOAMI_FUNCTION = "AMPUP_MEMORY_WHOAMI_FUNCTION": String, TEXT, None, plain, "The BigQuery function the server learns that identity through.";
+    INBOX_TABLE = "AMPUP_MEMORY_INBOX_TABLE": String, TEXT, None, plain, "The BigQuery table remember_memory writes to on Google Cloud; unset, it is not offered there.";
+    FN_PORT = "AMPUP_MEMORY_FN_PORT": u16, positive(), None, plain, "The port the Snowflake app's service functions call.";
+    FN_SECRET = "AMPUP_MEMORY_FN_SECRET": String, TEXT, None, exact_secret, "What proves a call there comes from the app's own functions, 16 characters or more.";
+    // Where it listens, and which server writes.
+    SERVE_BIND = "AMPUP_MEMORY_SERVE_BIND": String, TEXT, None, plain, "The address it listens on; unset, this machine alone (127.0.0.1).";
+    PUBLIC_URL = "AMPUP_MEMORY_PUBLIC_URL": String, TEXT, None, plain, "The URL callers reach the server at, which sign-in needs past this machine.";
+    WRITER_LEASE = "AMPUP_MEMORY_WRITER_LEASE": bool, LEASE, Some(true), exact, "off: write without the lease that keeps one server writing, for a catalog no other server shares.";
+    WRITER_LEASE_IDENTITY_BUCKET = "AMPUP_MEMORY_WRITER_LEASE_IDENTITY_BUCKET": String, TEXT, None, plain, "The one bucket the server may reach with its own cloud identity to keep that lease; unset, none.";
     // Administering a local server.
     ADMIN_KEY = "AMPUP_MEMORY_ADMIN_KEY": String, TEXT, None, secret, "A server's admin key: what a local server's first start makes its own from, and what the client signs in with.";
     ADMIN_URL = "AMPUP_MEMORY_ADMIN_URL": String, TEXT, None, plain, "The server `ampup-memory-client admin` administers, with AMPUP_MEMORY_ADMIN_KEY; unset, the one saved by admin login.";
@@ -610,7 +686,7 @@ impl<T: Clone + Sync> Row for ClientSetting<T> {
 macro_rules! client_settings {
     ($($id:ident = $name:literal: $t:ty, $kind:expr, $default:expr, $secret:ident, unreadable $un:expr, $taken:literal, $doc:literal;)*) => {
         $(#[doc = $doc] pub static $id: ClientSetting<$t> = ClientSetting {
-            setting: Setting { name: $name, kind: $kind, default: $default, doc: $doc, secret: settings!(@ $secret) },
+            setting: Setting { name: $name, kind: $kind, default: $default, doc: $doc, secret: settings!(@ $secret).0, exact: settings!(@ $secret).1 },
             unreadable: $un,
             taken_as: $taken,
         };)*
@@ -626,6 +702,8 @@ client_settings! {
     TEAM = "AMPUP_MEMORY_TEAM": String, TEXT, None, plain, unreadable None, "unset", "The team there; unset, the sign-in's.";
     SCOPE = "AMPUP_MEMORY_SCOPE": String, TEXT, None, plain, unreadable None, "unset", "mine keeps what this machine sends in the person's own memory.";
     TOKEN = "AMPUP_MEMORY_TOKEN": String, TEXT, None, secret, unreadable None, "unset", "The token sent to AMPUP_MEMORY_URL, in place of a sign-in.";
+    API_KEY = "AMPUP_MEMORY_API_KEY": String, TEXT, None, secret, unreadable None, "unset", "A personal API key to sign in with, in place of a browser.";
+    LOGIN_PORT = "AMPUP_MEMORY_LOGIN_PORT": u16, positive(), None, plain, unreadable None, "unset", "The loopback port browser sign-in comes back to; unset, the one the server names, else any free one.";
     CONTEXT = "AMPUP_MEMORY_CONTEXT": String, TEXT, None, plain, unreadable None, "unset", "The saved context to use, in place of the current one.";
     CONFIG_DIR = "AMPUP_MEMORY_CONFIG_DIR": String, TEXT, None, plain, unreadable None, "unset", "Where contexts and sign-ins are kept; unset, ~/.ampup-memory.";
     INSTALL_DIR = "AMPUP_MEMORY_INSTALL_DIR": String, TEXT, None, plain, unreadable None, "unset", "Where the installers put the binaries; unset, ~/.local/bin.";
@@ -736,6 +814,21 @@ const fn preloaded(now: &'static str) -> Gone {
 /// with the change that stops reading the setting, never before: until then it still works. A name that is in neither
 /// table is never mentioned: other programs' variables share the prefix.
 static REMOVED: &[(&str, Gone)] = &[
+    (
+        "AMPUP_MEMORY_JWT_REQUIRE_VERIFIED_EMAIL",
+        Gone::Now("a token that says its email isn't verified is refused"),
+    ),
+    (
+        "AMPUP_MEMORY_IAP_JWKS_URL",
+        Gone::Now("the keys Google publishes"),
+    ),
+    (
+        "AMPUP_MEMORY_IAP_KEYS_TTL_SECS",
+        Gone::Refused {
+            restricts: |v| !v.parse::<u64>().is_ok_and(|s| s >= 3_600),
+            instead: "the proxy's keys are read again every hour, and at once for a key not held: unset it",
+        },
+    ),
     (
         "AMPUP_MEMORY_ANSWER_AT",
         Gone::Refused {

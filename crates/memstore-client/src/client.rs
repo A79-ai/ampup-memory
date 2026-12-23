@@ -519,11 +519,7 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
     let mut org_provider: Option<String> = None;
     // The Auth0 Organization (`org_…`) the server says the org's sign-ins go into.
     let mut organization: Option<String> = None;
-    let mut port = opts.port.or_else(|| {
-        std::env::var("AMPUP_MEMORY_LOGIN_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-    });
+    let mut port = opts.port.or_else(|| settings::LOGIN_PORT.given());
     if issuer.is_none() || client_id.is_none() {
         let server = server.context(
             "no server to ask how to sign in: pass --server (or `ampup-memory config set server <url>`), or --issuer and --client-id",

@@ -13,8 +13,6 @@ pub struct OidcConfig {
     pub audiences: Vec<String>,
     pub jwks_uri: String,
     keys: tokio::sync::RwLock<(Option<std::time::Instant>, jsonwebtoken::jwk::JwkSet)>,
-    /// Keys this old are re-read on the next token, so a key the issuer retired stops verifying.
-    ttl: std::time::Duration,
     /// How its keys are read: as they are (the operator's provider), or vetted (an org admin's).
     fetch: FetchPolicy,
 }
@@ -40,7 +38,7 @@ impl OidcConfig {
             issuer,
             audiences,
             FetchPolicy::Trusted,
-            "AMPUP_MEMORY_OIDC_ISSUER",
+            crate::settings::OIDC_ISSUER.name,
         )
         .await
     }
@@ -120,7 +118,6 @@ impl OidcConfig {
             audiences,
             jwks_uri,
             keys: tokio::sync::RwLock::new((None, jsonwebtoken::jwk::JwkSet { keys: vec![] })),
-            ttl: JWKS_TTL,
             fetch,
         })
     }
@@ -132,16 +129,8 @@ impl OidcConfig {
             audiences,
             jwks_uri: jwks_uri.to_string(),
             keys: tokio::sync::RwLock::new((None, jsonwebtoken::jwk::JwkSet { keys: vec![] })),
-            ttl: JWKS_TTL,
             fetch: FetchPolicy::Trusted,
         }
-    }
-
-    /// Re-read the keys once they are `ttl` old (an hour by default). An unknown key re-reads them at most
-    /// once a minute, or once per `ttl` if that is shorter.
-    pub fn with_ttl(mut self, ttl: std::time::Duration) -> Self {
-        self.ttl = ttl;
-        self
     }
 
     /// Re-read the key set now; how many keys it holds.
@@ -164,18 +153,17 @@ impl OidcConfig {
             .unwrap_or(false)
     }
 
-    /// The key `kid` names. The set is re-read when it is `ttl` old, or when it lacks `kid` and wasn't read
+    /// The key `kid` names. The set is re-read when it is [`JWKS_TTL`] old, or when it lacks `kid` and wasn't read
     /// in the last minute. The time of a read is kept even when it fails (and the keys held are kept), so a
     /// failing issuer is retried at that pace, not on every token.
     async fn key(&self, kid: &str) -> Result<jsonwebtoken::DecodingKey> {
-        let min_refresh = JWKS_MIN_REFRESH.min(self.ttl);
         {
             let k = self.keys.read().await;
             let age = k.0.map(|at| at.elapsed());
-            let fresh = age.is_some_and(|a| a < self.ttl);
+            let fresh = age.is_some_and(|a| a < JWKS_TTL);
             match k.1.find(kid) {
                 Some(j) if fresh => return Ok(jsonwebtoken::DecodingKey::from_jwk(j)?),
-                None if fresh && age.is_some_and(|a| a < min_refresh) => {
+                None if fresh && age.is_some_and(|a| a < JWKS_MIN_REFRESH) => {
                     anyhow::bail!("unknown signing key {kid}")
                 }
                 _ => {}
@@ -183,7 +171,7 @@ impl OidcConfig {
         }
         let mut k = self.keys.write().await;
         // Another request may have re-read them while this one waited.
-        if k.0.is_none_or(|at| at.elapsed() >= min_refresh) {
+        if k.0.is_none_or(|at| at.elapsed() >= JWKS_MIN_REFRESH) {
             k.0 = Some(std::time::Instant::now());
             match self.read_keys().await {
                 Ok(set) => k.1 = set,

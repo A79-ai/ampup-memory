@@ -5,9 +5,9 @@ with `ampup-memory org settings <org> [--team <team>] --<setting> <value>` or `/
 over the server's variables where both exist; a team's setting wins over its org's.
 
 A blank value is an unset one. A value that can't be read (`AMPUP_MEMORY_EXTRACT_PARALLEL=lots`) stops the server at
-start, with the variable's name and what it takes; a few of those for sign-in are not checked this way yet. A variable
-that is no longer a setting is named once at start, and in `ampup-memory doctor`, with what holds now; one that kept
-something from happening stops the server instead, saying what to set.
+start, with the variable's name and what it takes. A variable that is no longer a setting is named once at start, and in
+`ampup-memory doctor`, with what holds now; one that kept something from happening stops the server instead, saying what
+to set.
 
 ## Server
 
@@ -17,6 +17,7 @@ something from happening stops the server instead, saying what to set.
 | `AMPUP_MEMORY_WAREHOUSE`, `AMPUP_MEMORY_REST_URI`, `AMPUP_MEMORY_REST_PROPS` | The `rest` (and `local`) catalog. |
 | `AMPUP_MEMORY_GLUE_DATABASE_PREFIX` | With `aws`: what each Glue database's name starts with (or `AMPUP_MEMORY_GLUE_DATABASE_PREFIX_FILE`, a file that holds it), so two installs can share an account. |
 | `AMPUP_MEMORY_INDEX_URI` | Where search indexes live: a path, `gs://…`, `s3://…` (`~/.cache/memstore/index`). |
+| `AMPUP_MEMORY_INBOX_TABLE` | On Google Cloud, the BigQuery table (`project.dataset.table`) `remember_memory` writes to. Unset: the tool isn't offered there. |
 | `AMPUP_MEMORY_SERVE_BIND` | The address to listen on (127.0.0.1). `serve --local` refuses anything else. |
 | `AMPUP_MEMORY_PUBLIC_URL` | The server's public URL (like `https://memory.example.com`), named in sign-in discovery and every 401's `WWW-Authenticate`; never taken from a request's `Host`. With `token` identity a server that listens beyond loopback refuses to start without it. |
 | `AMPUP_MEMORY_CALLER_IDENTITY` | How callers are identified: unset, `token`, `google`, `snowflake`, or a list ([security-model.md](security-model.md)). |
@@ -32,6 +33,7 @@ something from happening stops the server instead, saying what to set.
 | `AMPUP_MEMORY_WARM_SKIP` | Orgs a start never loads ahead, comma-separated, a trailing `*` matching any ending (`e2e_*`): their first read loads them. |
 | `AMPUP_MEMORY_BACKGROUND_CATALOG_READS_PER_MIN` (0) | Catalog loads background work may make a minute, to share a catalog's quota among servers; 0 for no limit. |
 | `AMPUP_MEMORY_WRITER_LEASE` | `off` skips the writer lease (one server per catalog only). |
+| `AMPUP_MEMORY_WRITER_LEASE_IDENTITY_BUCKET` | The one bucket the server may reach with its own cloud identity to keep the writer lease, where the catalog's credentials can't write there: a `gs://` or `s3://` bucket's name, or `<filesystem>@<account>.dfs.core.windows.net`. Unset: none. |
 | `AMPUP_MEMORY_MAX_EPISODES` | The most episodes the deployment holds, across every org and team. A write past it is refused; reads still work. Unset: no cap. |
 | `AMPUP_MEMORY_RATE_LIMIT` | Per-caller token bucket, e.g. `60/min:120`; none unless set. An ingest key gets ten times it. A batch costs a token per item. `off` also lifts the limit on the sessions memstore's hook client may start for one person (6 a minute after a burst of 20), past which a start is answered that it isn't recorded and that agent's session goes without memory. |
 | `AMPUP_MEMORY_HEADER_TIMEOUT_SECS` (660) | How long a connection may take to send a request's headers, idle keep-alive ones too. Keep it above the load balancer's idle timeout. `off`: no limit. |
@@ -244,17 +246,30 @@ and `activity: false` turns it off too. An org-wide setting only: a team can't s
 
 | Variable | What it does |
 |---|---|
+| `AMPUP_MEMORY_CALLER_IDENTITY` | How callers are told apart: `token` (keys and sign-ins), `google`, `snowflake` or `fixed`, or several, comma-separated, in the order they are tried. Unset, every caller is one principal: for one person's machine, not a shared server. Set but empty, the server doesn't start. |
 | `AMPUP_MEMORY_API_KEYS` | A keys file: admin keys, and the keys of a server that serves its own scope only (a non-admin file key reads that scope, never an org's; orgs use `ampup-memory apikey`). Read again within 2 seconds when it changes; keep it the same on every server. |
-| `AMPUP_MEMORY_JWT_JWKS_URL`, `AMPUP_MEMORY_JWT_PUBLIC_KEY`, `AMPUP_MEMORY_JWT_SECRET`, `AMPUP_MEMORY_JWT_ISSUER`, `AMPUP_MEMORY_JWT_AUDIENCE`, `AMPUP_MEMORY_JWT_ORG_CLAIM`, `AMPUP_MEMORY_JWT_GROUPS_CLAIM`, `AMPUP_MEMORY_JWT_USER_CLAIMS` | JWT callers. |
+| `AMPUP_MEMORY_SUPER_ADMINS` | Emails, comma-separated, whose sign-in through the platform's Auth0 tenant is an admin of every org, and reads all of the memory of one they select. Unset: nobody. |
+| `AMPUP_MEMORY_JWT_JWKS_URL`, `AMPUP_MEMORY_JWT_PUBLIC_KEY`, `AMPUP_MEMORY_JWT_SECRET`, `AMPUP_MEMORY_JWT_ISSUER`, `AMPUP_MEMORY_JWT_AUDIENCE`, `AMPUP_MEMORY_JWT_ORG_CLAIM`, `AMPUP_MEMORY_JWT_GROUPS_CLAIM`, `AMPUP_MEMORY_JWT_USER_CLAIMS` | Callers with a JWT of your own app's issuer: its keys (one of the first three), the issuer and audience a token must name, the claim that must name `AMPUP_MEMORY_ORG` (`org`; `none` for an issuer without one), and the claims with the caller's groups (`groups`) and id (`email,sub`). A token that says its email isn't verified is refused. |
 | `AMPUP_MEMORY_OIDC_ISSUER`, `AMPUP_MEMORY_OIDC_AUDIENCE`, `AMPUP_MEMORY_OIDC_CLI_CLIENT_ID`, `AMPUP_MEMORY_OIDC_CLI_CLIENT_SECRET`, `AMPUP_MEMORY_OIDC_CLI_CALLBACK_PORT` | People's sign-in through the server's identity provider. Serve a client secret only for a public client. |
 | `AMPUP_MEMORY_IAP_AUDIENCE` | People through Google's Identity-Aware Proxy. |
+| `AMPUP_MEMORY_ID_AUDIENCE` | With `google`: the addresses a Google ID token may be minted for, comma-separated, beside those the service learns are its own on Cloud Run. |
+| `AMPUP_MEMORY_BIGQUERY_CALLER`, `AMPUP_MEMORY_WHOAMI_FUNCTION` | With `google`: the one Google identity (its numeric id) that may say which user it asks for, BigQuery's; or the BigQuery function (`project.dataset.function`) the server learns it through. |
+| `AMPUP_MEMORY_FN_PORT`, `AMPUP_MEMORY_FN_SECRET` | With `snowflake`: the port the app's service functions call, and what proves a call comes from them (16 characters or more; the port needs it). |
+| `AMPUP_MEMORY_AUTH0_ISSUER`, `AMPUP_MEMORY_AUTH0_CLIENT_IDS`, `AMPUP_MEMORY_AUTH0_OPERATORS_ORG`, `AMPUP_MEMORY_AUTH0_CLI_CLIENT_ID`, `AMPUP_MEMORY_AUTH0_CLI_CALLBACK_PORT` | The platform's Auth0 tenant: the client ids its tokens may be for, the Auth0 organization whose members operate the server (none), and the client the command line signs in with (the first id) and the loopback port it has registered (any free one). |
 | `AMPUP_MEMORY_SIGNUP_URL` | A sign-up service beside the server (https, or http on this machine), named in the sign-in metadata (`memstore_signup_url`) when the sign-in is the platform's Auth0 tenant: a person signed in there in no org makes their own org with `join --create-org`, which sends it their ID token. Unset: no sign-up is offered. |
 | `AMPUP_MEMORY_SECRET_KEY` | 32 bytes (base64 or hex) that seal identity-provider secrets and directory snapshots. Same on every server. Without it every snapshot is checked against the directory log on load. |
 | `AMPUP_MEMORY_DIRECTORY=required` | Every caller must select an org. |
 | `AMPUP_MEMORY_DISABLED_FILE`, `AMPUP_MEMORY_TEAM_CSV` | A server's own disabled-users list and team csv. |
+| `AMPUP_MEMORY_ALLOWED_ORIGINS` | Browser origins, comma-separated, whose pages and extensions may call the server, each with a credential of its own. Unset: none. |
 | `AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS=1` | Allow an identity provider on this machine (development). |
+| `AMPUP_MEMORY_SERVE_ANY_SCOPE=1` | A request may name any scope. Refused unless the server identifies no one and listens on this machine alone: for benchmarks. |
 | `AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS` | Comma-separated hosts in your own network an org's identity provider may be on, each `host` or `host:port` (443 if none; no scheme or path) for every org, or `org=host[:port]` for that org alone (another org's provider is refused it; list a shared host once per org). Such a host may resolve to a private address (10/8, 172.16/12, 192.168/16, fc00::/7), still over https only. Link-local, the cloud metadata service, loopback and 100.64/10 stay refused. `auth setup` can't change it. See [customer-hosted-admin.md](customer-hosted-admin.md). |
 | `AMPUP_MEMORY_PRIVATE_ISSUER_CA` | A PEM file of the CA those hosts' certificates chain to, when it isn't a public one. Trusted for the listed hosts only; needs `AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS`. |
+
+The ones that turn something off or let something in take one word, written as it is here: `AMPUP_MEMORY_DIRECTORY=required`,
+`AMPUP_MEMORY_SERVE_ANY_SCOPE=1`, `AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS=1` and `AMPUP_MEMORY_WRITER_LEASE=off`. Unset, `0` for
+the two that take `1` and `on` for the lease say the opposite; anything else (`Required`, `true`) stops the server at
+start.
 
 ## Data handling
 
@@ -354,4 +369,6 @@ switch that limits something is taken as `off`.
 | `AMPUP_MEMORY_CONFIG_DIR` | Where contexts and sign-ins are kept (`~/.ampup-memory`). |
 | `AMPUP_MEMORY_INSTALL_DIR` | Where the installers put the binaries, and a session's start looks for the server's (`~/.local/bin`). |
 | `AMPUP_MEMORY_CONTEXT` | The context for one command (as `--context`). |
-| `AMPUP_MEMORY_LOGIN_PORT` | The loopback port for browser sign-in. |
+| `AMPUP_MEMORY_API_KEY` | A personal API key to sign in with (`join`, `auth login`), in place of a browser. |
+| `AMPUP_MEMORY_LOGIN_PORT` | The loopback port browser sign-in comes back to: the one the server names, else any free one. |
+| `AMPUP_MEMORY_OIDC_CLIENT_SECRET` | `ampup-memory auth login`'s `--client-secret`, for a provider that gives public clients one. |

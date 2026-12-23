@@ -77,8 +77,6 @@ pub struct JwtOptions {
     pub groups_claim: String,
     /// Claims tried in order for the id requests run as; the first one present wins.
     pub user_claims: Vec<String>,
-    /// Refuse a token whose `email_verified` is false (an absent claim passes).
-    pub require_verified_email: bool,
     /// JWKS only: the least time between refetches triggered by a token naming an unknown key.
     pub jwks_min_refetch: std::time::Duration,
 }
@@ -91,7 +89,6 @@ impl JwtOptions {
             org: None,
             groups_claim: "groups".into(),
             user_claims: vec!["email".into(), "sub".into()],
-            require_verified_email: true,
             jwks_min_refetch: JWKS_MIN_REFETCH,
         }
     }
@@ -216,7 +213,7 @@ impl JwtConfig {
             KeySource::Pem(p) => (
                 Keys::Fixed(
                     DecodingKey::from_rsa_pem(p.as_bytes())
-                        .context("AMPUP_MEMORY_JWT_PUBLIC_KEY")?,
+                        .context(crate::settings::JWT_PUBLIC_KEY.name)?,
                 ),
                 Algorithm::RS256,
             ),
@@ -287,9 +284,9 @@ impl JwtConfig {
                 "token is for another org"
             );
         }
+        // A token without the claim passes.
         anyhow::ensure!(
-            !(self.opts.require_verified_email
-                && claims["email_verified"] == serde_json::Value::Bool(false)),
+            claims["email_verified"] != serde_json::Value::Bool(false),
             "token's email is not verified"
         );
         let user = self
@@ -497,7 +494,7 @@ impl Auth0 {
             private: None,
             org: None,
         };
-        let what = "AMPUP_MEMORY_AUTH0_ISSUER";
+        let what = crate::settings::AUTH0_ISSUER.name;
         let oidc = OidcConfig::discover_patiently(issuer, client_ids, fetch, what)
             .await
             .context(what)?;
@@ -740,7 +737,8 @@ struct KeysFile {
 
 /// A keys file's rows, checked: every sha256 64 hex characters, no id twice.
 fn parse_keys(json: &str) -> Result<Vec<ApiKeyRow>> {
-    let mut keys: Vec<ApiKeyRow> = serde_json::from_str(json).context("AMPUP_MEMORY_API_KEYS")?;
+    let mut keys: Vec<ApiKeyRow> =
+        serde_json::from_str(json).context(crate::settings::API_KEYS.name)?;
     for k in keys.iter_mut().filter(|k| k.user.is_empty()) {
         if let Some(p) = &k.platform {
             k.user = crate::people::tenants::service_user(p);
@@ -824,7 +822,7 @@ impl TokenAuth {
     pub fn from_keys_file(path: &std::path::Path, jwt: Option<JwtConfig>) -> Result<Self> {
         let text = std::fs::read(path)
             .with_context(|| format!("AMPUP_MEMORY_API_KEYS {}", path.display()))?;
-        let keys = parse_keys(std::str::from_utf8(&text).context("AMPUP_MEMORY_API_KEYS")?)?;
+        let keys = parse_keys(std::str::from_utf8(&text).context(crate::settings::API_KEYS.name)?)?;
         let mut auth = Self::new(None, jwt)?;
         *auth.keys.write().unwrap() = Arc::new(keys);
         auth.keys_file = Some(KeysFile {
@@ -1307,7 +1305,7 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
 /// memory). Never a key made from that sign-in. Empty by default.
 pub fn listed_super_admin(email: &str) -> bool {
     static LISTED: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
-        super_admins_in(&std::env::var("AMPUP_MEMORY_SUPER_ADMINS").unwrap_or_default())
+        super_admins_in(&crate::settings::SUPER_ADMINS.given().unwrap_or_default())
     });
     let email = email.trim().to_ascii_lowercase();
     !email.is_empty() && LISTED.contains(&email)
