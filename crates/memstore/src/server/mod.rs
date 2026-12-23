@@ -11300,22 +11300,7 @@ async fn handle(
             }
             _ => match start_session(&state, &session, &store, &who, &via, &args, false).await {
                 Ok((l, served)) => {
-                    // The scripts its task's API has (`crate::advice_scripts`), after its advice.
-                    let context = args["context"].as_str().unwrap_or_default();
-                    let extra = Addenda {
-                        scripts: crate::advice_scripts::served(
-                            &session,
-                            &store,
-                            &who,
-                            context,
-                            None,
-                            Some(&l.answer_id),
-                        )
-                        .await,
-                        ..Default::default()
-                    };
-                    let mut v =
-                        with_leads(served_json(&served), &extra, args["max_chars"].as_u64());
+                    let mut v = served_json(&served);
                     v["session_id"] = json!(l.answer_id);
                     let recent =
                         crate::sessions::hand_over(&store, &scope, &who, &l.answer_id).await;
@@ -11674,14 +11659,7 @@ async fn handle(
                         &state.live,
                     )
                 ),
-                addenda(
-                    &session,
-                    &store,
-                    &who,
-                    &question,
-                    (conversation, Some(id)),
-                    &also
-                ),
+                addenda(&session, &store, &who, &question, Some(id), &also),
             );
             let served = served.map(|s| served_json(&s));
             logged(served.as_ref().map_err(|_| ()), Some(id));
@@ -11692,7 +11670,7 @@ async fn handle(
                     reply(
                         StatusCode::OK,
                         crate::public_capabilities::append_json(
-                            with_leads(served, &leads, args["max_chars"].as_u64()),
+                            with_leads(served, &leads),
                             suggestions,
                             &args,
                         ),
@@ -11724,15 +11702,7 @@ async fn handle(
                 }
                 found
             }),
-            async {
-                // No scripts where the caller asked for no notes (an ablation, a holdout).
-                let mut extra =
-                    addenda(&session, &store, &who, &question, (None, None), &also).await;
-                if !notes {
-                    extra.scripts.clear();
-                }
-                extra
-            },
+            addenda(&session, &store, &who, &question, None, &also),
         );
         let found = found.map(crate::advice::served);
         logged(found.as_ref().map_err(|_| ()), None);
@@ -11742,7 +11712,7 @@ async fn handle(
                 reply(
                     StatusCode::OK,
                     crate::public_capabilities::append_json(
-                        with_leads(found, &leads, args["max_chars"].as_u64()),
+                        with_leads(found, &leads),
                         suggestions,
                         &args,
                     ),
@@ -14002,7 +13972,6 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "merge_advice",
     "unmerge_advice",
     "advice_status",
-    "advice_scripts",
     "set_entity_owner",
     "remove_entity_owner",
     "entity_owners",
@@ -15619,37 +15588,6 @@ async fn directory_change(
         let mut v = crate::contributors::run(&store, &scope, who, &req).await?;
         v["org"] = json!(org);
         v["scope"] = json!(scope.to_string());
-        return Ok(v);
-    }
-    if req["op"] == "advice_scripts" {
-        // The scripts advice learned (`crate::advice_scripts`), the team's and each person's, with the transcripts
-        // each rests on and its Freshness: they quote people's code, so the org's admins alone (and the operator),
-        // and only where the org shows people's activity, as for the advice trail.
-        let org = req["org"].as_str().unwrap_or_default();
-        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
-        let dir = Directory::load(&store).await?;
-        if !superuser && !dir.is_admin(who.user(), via, org) {
-            return Err(Refused(format!(
-                "{} may not read org {org}'s advice scripts (only its admins may)",
-                who.user()
-            ))
-            .into());
-        }
-        if !dir.shows_activity(org) {
-            return Err(Refused(format!(
-                "org {org} keeps each person's activity to themselves (its activity setting is off)"
-            ))
-            .into());
-        }
-        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
-            Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,
-            Some(t) => dir
-                .resolve(who.user(), via, Some(org), Some(t))
-                .map_err(|e| Refused(format!("{e:#}")))?,
-            None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
-        };
-        let mut v = crate::advice_scripts::list(&store, &scope).await?;
-        v["org"] = json!(org);
         return Ok(v);
     }
     if req["op"] == "advice_status" {
@@ -20169,33 +20107,6 @@ async fn mcp(
                     // What the person did lately, after the start: the log is read (cached) once the session is in it.
                     match started {
                         Ok((id, out)) => {
-                            // The scripts its task's API has (`crate::advice_scripts`), after the rest.
-                            let scripts = match context {
-                                Some(c) => {
-                                    crate::advice_scripts::served(
-                                        session,
-                                        &store,
-                                        who,
-                                        c,
-                                        None,
-                                        Some(&id),
-                                    )
-                                    .await
-                                }
-                                None => vec![],
-                            };
-                            let out = match serde_json::from_str::<Value>(&out) {
-                                Ok(v) if !scripts.is_empty() => with_leads(
-                                    v,
-                                    &Addenda {
-                                        scripts,
-                                        ..Default::default()
-                                    },
-                                    args["max_chars"].as_u64(),
-                                )
-                                .to_string(),
-                                _ => out,
-                            };
                             // The sessions open now on the same work as its first request, where the live feed is
                             // the caller's to read.
                             let same = match context {
@@ -21214,7 +21125,7 @@ async fn advice_as(
             &also,
             None,
         ),
-        addenda(&session, store, &who, question, (None, None), &also),
+        addenda(&session, store, &who, question, None, &also),
         notes,
     );
     // Said as `/advice` says it: no model to route with by name, any other failure in the log alone.
@@ -21232,11 +21143,7 @@ async fn advice_as(
         }
     })?;
     let (mine, team) = notes?;
-    let mut v = with_leads(
-        crate::advice::served(found),
-        &leads,
-        req["max_chars"].as_u64(),
-    );
+    let mut v = with_leads(crate::advice::served(found), &leads);
     // The other scope a line came from, where one did (`/advice`'s `scope`): `scope` is the one asked in.
     if let Some(from) = v.as_object_mut().and_then(|o| o.remove("scope")) {
         v["advice_scope"] = from;
@@ -21386,94 +21293,50 @@ async fn error_leads(
     crate::error_leads::leads(session, store, who, question, also).await
 }
 
-/// What an advice answer carries after its advice: the error leads ([`error_leads`]) and the learned scripts that
-/// fit the question (`crate::advice_scripts`), where the scope serves either.
-#[derive(Default)]
-struct Addenda {
-    leads: Vec<crate::error_leads::Lead>,
-    scripts: Vec<crate::advice_scripts::Script>,
-}
-
-/// The [`Addenda`] for `question` (and `conversation`, what the agent did lately) in session `id`, if one. A session
-/// in the holdout arm is handed none (`crate::sessions::ARM_VERSION`), nor one whose arm can't be read: no error
-/// leads are looked for, and the scripts it would have had of its team's are recorded as held back
-/// (`crate::advice_scripts::served`). A call naming no session is in no arm.
+/// The error leads ([`error_leads`]) an advice answer for `question` carries after its advice, in session `id`, if
+/// one. A session in the holdout arm is handed none (`crate::sessions::ARM_VERSION`), nor one whose arm can't be
+/// read. A call naming no session is in no arm.
 async fn addenda(
     session: &Session,
     store: &Store,
     who: &Principal,
     question: &str,
-    (conversation, id): (Option<&str>, Option<&str>),
+    id: Option<&str>,
     also: &[Session],
-) -> Addenda {
-    let (leads, scripts) = tokio::join!(
-        async {
-            if id.is_some()
-                && crate::sessions::held_out(store, session.scope(), who, id, None).await
-                    != Some(false)
-            {
-                return vec![];
-            }
-            measure!(
-                "error_leads",
-                error_leads(session, store, who, question, also).await
-            )
-        },
-        async {
-            measure!(
-                "scripts",
-                crate::advice_scripts::served(session, store, who, question, conversation, id)
-                    .await
-            )
-        },
-    );
-    Addenda { leads, scripts }
+) -> Vec<crate::error_leads::Lead> {
+    if id.is_some()
+        && crate::sessions::held_out(store, session.scope(), who, id, None).await != Some(false)
+    {
+        return vec![];
+    }
+    measure!(
+        "error_leads",
+        error_leads(session, store, who, question, also).await
+    )
 }
 
-/// An advice answer with its error leads (`"leads"`) and scripts (`"scripts"`, and their text after `"advice"`),
-/// when there are any: the scripts that fit what `max_chars` (the caller's) leaves of the advice.
-fn with_leads(mut answer: Value, extra: &Addenda, max_chars: Option<u64>) -> Value {
-    if !extra.leads.is_empty() {
-        answer["leads"] = json!(extra.leads);
-    }
-    let left = max_chars.map(|m| {
-        (m as usize).saturating_sub(
-            answer["advice"]
-                .as_str()
-                .map_or(0, |a| a.chars().count() + 2),
-        )
-    });
-    let text = crate::advice_scripts::render(&extra.scripts, left);
-    if !text.is_empty() {
-        answer["scripts"] = crate::advice_scripts::json_fitted(&extra.scripts, left);
-        answer["advice"] = match answer["advice"].as_str() {
-            Some(a) => json!(format!("{a}\n\n{text}")),
-            None => json!(text),
-        };
+/// An advice answer with its error leads (`"leads"`), when there are any.
+fn with_leads(mut answer: Value, leads: &[crate::error_leads::Lead]) -> Value {
+    if !leads.is_empty() {
+        answer["leads"] = json!(leads);
     }
     answer
 }
 
 /// `get_advice`'s text with its error leads after it, when there are any: as many as fit in `max_chars`, where a
-/// hook caps the text; then the scripts that fit what is left.
-fn with_leads_text(text: String, extra: &Addenda, max_chars: Option<usize>) -> String {
-    let leads = &extra.leads;
-    let mut text = text;
+/// hook caps the text.
+fn with_leads_text(
+    text: String,
+    leads: &[crate::error_leads::Lead],
+    max_chars: Option<usize>,
+) -> String {
     for n in (1..=leads.len()).rev() {
         let led = format!("{text}\n\n{}", crate::error_leads::render(&leads[..n]));
         if max_chars.is_none_or(|m| led.chars().count() <= m) {
-            text = led;
-            break;
+            return led;
         }
     }
-    let left = max_chars.map(|m| m.saturating_sub(text.chars().count() + 2));
-    let scripts = crate::advice_scripts::render(&extra.scripts, left);
-    match scripts.is_empty() {
-        true => text,
-        // Scripts where nothing else was served stand alone.
-        false if text == NO_NEW_ADVICE || text.starts_with("No advice for this kind") => scripts,
-        false => format!("{text}\n\n{scripts}"),
-    }
+    text
 }
 
 /// What's wrong with a `POST /advice {files}` call: a 400.
@@ -23630,14 +23493,7 @@ async fn get_advice_step(
                     also.clone(),
                     &state.live,
                 ),
-                addenda(
-                    session,
-                    store,
-                    who,
-                    question,
-                    (args["conversation_so_far"].as_str(), Some(id)),
-                    &also
-                ),
+                addenda(session, store, who, question, Some(id), &also),
             );
             // Routed afresh: a hook's step doesn't route the same question again. The session's first request, which
             // its prompt hook routed, came back with the step after it and was routed a second time.
@@ -23680,11 +23536,11 @@ async fn get_advice_step(
                 &opening,
                 args["max_chars"].is_null(),
             ),
-            addenda(session, store, who, question, (None, None), &also),
+            addenda(session, store, who, question, None, &also),
         );
         // Looked for before its session was open, so in no arm: the holdout arm it was drawn into is handed none.
         let leads = match started.as_ref().ok().and_then(|(l, _)| l.session.as_ref()) {
-            Some(s) if s.arm == crate::sessions::HOLDOUT => Addenda::default(),
+            Some(s) if s.arm == crate::sessions::HOLDOUT => vec![],
             _ => leads,
         };
         started
@@ -23708,7 +23564,7 @@ async fn get_advice_step(
         crate::phases::mark("advice reads");
         let (found, leads) = tokio::join!(
             advice(session, store, who, question, asked, true, &also, None),
-            addenda(session, store, who, question, (None, None), &also),
+            addenda(session, store, who, question, None, &also),
         );
         found.map(|found| {
             crate::advice_lookups::outside(found.as_ref());

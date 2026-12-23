@@ -809,7 +809,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     )
     .await;
 
-    // Scripts advice learned (`memstore::advice_scripts`) quote the episodes they rest on: one resting on the old
+    // Scripts advice learned (`memstore::scripts`) quote the episodes they rest on: one resting on the old
     // message goes with it, one resting on the young one alone stays.
     let script = |id: &str, eps: &[&String]| memstore::scripts::ScriptRow {
         script_id: id.to_string(),

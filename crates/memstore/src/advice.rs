@@ -1556,9 +1556,6 @@ struct Run {
     /// Where its whole trace is, when it is longer than `trace`: the episode, and for a graded request the span of
     /// the transcript it took ([`trace_in`]). What [`reflect`] reads.
     whole: Option<(String, Option<(usize, usize)>)>,
-    /// Its transcript's episode, and the span of it a graded request took, whatever its length: what scripts are
-    /// learned from ([`crate::advice_scripts`]).
-    episode: Option<(String, Option<(usize, usize)>)>,
     /// The situations `get_advice` named for it, as `record_run` was told: one key, or several separated by `; `.
     advice: Option<String>,
     /// When it was first logged (µs).
@@ -1647,9 +1644,6 @@ pub struct Learned {
     pub situations: usize,
     /// Situations linked to at least one procedure.
     pub linked: usize,
-    /// Scripts kept, where the scope learns them ([`crate::advice_scripts`]): served or not.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub scripts: usize,
     /// Notes written or rewritten.
     pub notes: usize,
     /// Which notes those were, by key, and what each cost. A note not here was left as it was, unread by the
@@ -2180,10 +2174,6 @@ async fn runs_and_overrides(
                 offer: None,
                 rule: None,
                 whole,
-                episode: match l.kind.as_deref() {
-                    Some("run" | "session") => l.episodes.last().map(|e| (e.clone(), None)),
-                    _ => None,
-                },
                 advice,
                 at: l.asked_at,
                 given,
@@ -2409,7 +2399,6 @@ fn task_runs(
                 offer,
                 rule: moved.and_then(|m| m.rule.clone()),
                 whole,
-                episode: l.episodes.last().map(|e| (e.clone(), Some((at, to)))),
                 advice: l
                     .session
                     .as_ref()
@@ -7059,44 +7048,6 @@ async fn learn_space_with(
         .map(|r| r.id.clone())
         .collect();
     runs.retain(|r| !apart.contains(&r.id));
-    let mut scripts = 0;
-    // The scripts the space's right runs proved, where the scope learns them ([`crate::advice_scripts`]): from the
-    // same runs and the same people as its notes, before any model call. One failing leaves the notes to learn.
-    if crate::advice_scripts::on(store, scope).await {
-        let scripts_people = match space.owner {
-            Some(_) => 1,
-            None => crate::sessions::learn_people_bar(store, scope).await?,
-        };
-        let proofs = runs
-            .iter()
-            .filter_map(|r| {
-                let (episode, span) = r.episode.clone()?;
-                Some(crate::advice_scripts::Proof {
-                    id: r.id.clone(),
-                    task: r.task.clone(),
-                    asker: r.asker.clone(),
-                    right: r.right,
-                    train: r.train,
-                    at: r.at,
-                    episode,
-                    span,
-                })
-            })
-            .collect();
-        match crate::advice_scripts::learn(
-            store,
-            scope,
-            space.owner.as_deref(),
-            proofs,
-            scripts_people,
-            evals(store, scope).await,
-        )
-        .await
-        {
-            Ok(n) => scripts = n,
-            Err(e) => eprintln!("advice {scope}: learning scripts failed: {e:#}"),
-        }
-    }
     // Main's state is pinned for each step that reads through it, never across a model call: a learn takes minutes,
     // and a state held that long keeps a replaced generation of main (a full build's) alive beside the new one. A step
     // may read a newer state than the one before it did; each reads only through its own pin, as the audience.
@@ -7178,7 +7129,6 @@ async fn learn_space_with(
         overridden,
         excluded: apart.len(),
         curation: curating.then(curate::Curated::default),
-        scripts,
         ..Default::default()
     };
     // What the sort refused before is kept only for runs still read and not sorted since; a parked run waits for a

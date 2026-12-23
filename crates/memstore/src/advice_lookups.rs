@@ -63,8 +63,7 @@ pub struct Lookup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// The team-shared notes a [`outcome::TEAM_SHARED`] or [`outcome::TEAM_WITHHELD`] lookup names, by episode id
-    /// (the share pass's, `crate::keep::SHARED_KEY`); at moment `scripts`, the team's scripts, by script id
-    /// (`crate::advice_scripts`). Boxed: no other lookup has any.
+    /// (the share pass's, `crate::keep::SHARED_KEY`). Boxed: no other lookup has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<Box<Vec<String>>>,
     /// The request it judged and where in the session it was asked, as the routing and the fit check read them
@@ -155,8 +154,7 @@ pub mod outcome {
     /// of the team's a session read, each at its own moment: `recall` (a hook's recall) and `search`
     /// (`search_memory` naming the session), the shared notes a fact it found cites alone, and the shared notes and
     /// notes of the team's advice whose text it found;
-    /// `answer`, the shared notes an answer given for the person read (`crate::answer`); `scripts`, the team's
-    /// scripts served (`crate::advice_scripts`). Recorded only while a holdout runs (`AMPUP_MEMORY_ADVICE_HOLDOUT`
+    /// `answer`, the shared notes an answer given for the person read (`crate::answer`). Recorded only while a holdout runs (`AMPUP_MEMORY_ADVICE_HOLDOUT`
     /// above 0, or the scope's `advice_holdout`), so the holdout's comparison has them on both sides. Not counted as
     /// served: never judged, and no note's.
     pub const TEAM_SHARED: &str = "team_shared";

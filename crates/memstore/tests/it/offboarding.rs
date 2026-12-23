@@ -2990,7 +2990,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .find(|r| r.user == "carol@acme.com")
         .expect("carol written down as a reader of a1");
     *write_late.lock().unwrap() = Some((a1.clone(), hers));
-    // Scripts advice learned (`memstore::advice_scripts`) quote the transcripts they rest on: a team script resting
+    // Scripts advice learned (`memstore::scripts`) quote the transcripts they rest on: a team script resting
     // on her note and Bob's, and one of her own space resting on Bob's alone, go with her; a team script resting on
     // Bob's alone stays.
     let script = |id: &str, owner: &str, eps: &[&String]| memstore::scripts::ScriptRow {
