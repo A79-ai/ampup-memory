@@ -18230,7 +18230,10 @@ async fn check_plan(table: &Table, keys: &HashSet<String>, added: &[FileScanTask
         })
     });
     if full_keys != *keys || misread.is_some() {
-        eprintln!(
+        use std::io::Write as _;
+        // Not eprintln: a test holds back what that prints, and the abort would lose it.
+        let _ = writeln!(
+            std::io::stderr(),
             "plan check: the incremental plan of {} differs from the full plan: {} files only in it, \
              {} only in the full plan, new file read differently: {:?} (the full plan holds {} files, the snapshot \
              says {:?})",
