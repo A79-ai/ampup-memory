@@ -5809,7 +5809,7 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     assert!(kept.answer.is_none() && kept.session.as_ref().unwrap().ended_at.is_some());
     let said = page(&sessions[0]).await;
     assert!(
-        said.contains("xendstaysone") && !said.contains("xendback"),
+        said.contains("draft the renewal") && !said.contains("xendback"),
         "{said}"
     );
     assert!(row(&sessions[1]).await.answer.is_some());
@@ -5864,7 +5864,11 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         record.contains("xendstaysone") && !record.contains("xendback"),
         "{record}"
     );
-    assert!(!page(&sessions[0]).await.contains("xendback"));
+    let said = page(&sessions[0]).await;
+    assert!(
+        said.contains("xendstaysone") && !said.contains("xendback"),
+        "{said}"
+    );
     let read = seen.lock().unwrap().join("\n");
     assert!(
         read.contains("xendstaysone") && read.contains("xendbacktwo"),
