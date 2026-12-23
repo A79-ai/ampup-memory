@@ -12780,27 +12780,36 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         assert_eq!(left(&both).await, Vec::<String>::new(), "{part}");
     }
 
-    // A part held on another server when the conversation kept whole is forgotten, and sent again after: neither is
-    // kept, and what its hook sends from there on is.
+    // The conversation kept whole reached past the last part written: a part held on another server when it is
+    // forgotten, and what its hook sends again from there, aren't kept. What it sends next is, whatever it repeats.
     let again = start("draft the renewal, again").await;
-    stop(one, &again, None, "User: xbackagain is said").await;
+    stop(one, &again, Some((0, 2)), "User: xbackfirst is said").await;
+    stop(one, &again, None, "User: xbackagain is said\nUser: yes").await;
     flush().await;
-    stop(
-        two,
-        &again,
-        Some((0, 2)),
-        "User: xbackagain is said\nClaude: noted",
-    )
-    .await;
+    let next = "User: xbackagain is said\nClaude: noted";
+    stop(two, &again, Some((2, 4)), next).await;
     forget("xbackagain", false).await;
     flush().await;
     assert_eq!(left(&again).await, Vec::<String>::new(), "held");
-    let more = "User: xbackagain is said\nUser: xagainmore is said";
-    let said = stop(one, &again, Some((0, 4)), more).await;
-    assert_eq!(said["kept_to"], 4, "{said}");
-    stop(one, &again, Some((4, 6)), "User: xstaysagain is said").await;
+    let more = "User: xbackagain, told another way\nUser: xagainmore is said";
+    let said = stop(one, &again, Some((2, 6)), more).await;
+    assert_eq!(said["kept_to"], 6, "{said}");
+    let later = "User: yes\nUser: xstaysagain is said";
+    stop(one, &again, Some((6, 8)), later).await;
     flush().await;
-    assert_eq!(left(&again).await, ["User: xstaysagain is said"]);
+    assert_eq!(left(&again).await, [later]);
+
+    // With no part written before the forget, nothing tells how far the whole text went: no part is kept after it.
+    let only = start("draft the renewal, only whole").await;
+    stop(one, &only, None, "User: xbackonly is said").await;
+    flush().await;
+    forget("xbackonly", false).await;
+    for (from, to) in [(0, 2), (2, 4)] {
+        let said = stop(one, &only, Some((from, to)), "User: xagainonly is said").await;
+        assert_eq!(said["kept_to"], to, "{said}");
+    }
+    flush().await;
+    assert_eq!(left(&only).await, Vec::<String>::new());
 
     // What another server holds when the forget comes: a whole conversation, and an end's record.
     let (held, ended) = (
@@ -12908,6 +12917,7 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         "xagainparts",
         "xagainwider",
         "xagainmore",
+        "xagainonly",
         "xagainadvised",
     ] {
         for (what, said) in [("a prompt", &prompts), ("the training log", &logged())] {
