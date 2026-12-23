@@ -10,7 +10,7 @@
 //! (numbers and money), `value_ts` (dates, a timestamp), `value_ref` (the entity a reference names),
 //! `valid_from`, `valid_to` (timestamps, UTC) and `quote`.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -35,22 +35,10 @@ pub const CITES: &str = "fact_ids";
 /// The most rows a metric may answer: a page shows a number or a short table.
 const MAX_ROWS: usize = 10_000;
 
-/// How long one metric may run, and how much memory it may hold while it does.
-fn limits() -> (Duration, usize) {
-    static L: LazyLock<(Duration, usize)> = LazyLock::new(|| {
-        let n = |k: &str, d: u64| {
-            std::env::var(k)
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(d)
-        };
-        (
-            Duration::from_secs(n("AMPUP_MEMORY_SQL_METRIC_SECS", 30)),
-            n("AMPUP_MEMORY_SQL_METRIC_MB", 512) as usize * 1024 * 1024,
-        )
-    });
-    *L
-}
+/// How long one metric may run.
+const MAX_TIME: Duration = Duration::from_secs(30);
+/// How much memory it may hold while it does.
+const MAX_BYTES: usize = 512 << 20;
 
 fn table_schema() -> SchemaRef {
     let ts = || DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
@@ -112,9 +100,8 @@ const MAX_COLUMNS: usize = 64;
 /// A context holding only `facts` and `current`: its memory capped, nothing spilled to disk, no function
 /// that makes a value as big as its argument.
 fn context(facts: RecordBatch, current: RecordBatch) -> Result<SessionContext> {
-    let (_, mem) = limits();
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(FairSpillPool::new(mem)))
+        .with_memory_pool(Arc::new(FairSpillPool::new(MAX_BYTES)))
         // A sort past the pool fails rather than writing the reader's facts to a temp directory.
         .with_disk_manager_builder(
             DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
@@ -182,7 +169,7 @@ pub async fn run(
     // that thread, not a worker serving reads; it keeps its turn until its work has really stopped, and a
     // metric that can't get a turn in time fails rather than queueing behind it.
     static RUNNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let (secs, mem) = limits();
+    let (secs, mem) = (MAX_TIME, MAX_BYTES);
     let too_long = move || anyhow!("sql: ran longer than {}s", secs.as_secs());
     // The turn first: building the tables is a metric's biggest allocation.
     let turn = tokio::time::timeout(secs, RUNNING.acquire())

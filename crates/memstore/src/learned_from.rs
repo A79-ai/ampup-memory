@@ -1027,16 +1027,10 @@ pub mod index {
         std::sync::LazyLock::new(Default::default);
     static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    /// The most bytes the index holds, all scopes together (`AMPUP_MEMORY_SOURCES_INDEX_BYTES`; default 64 MiB, or
-    /// 1% of the memory limit when that is less; 0 no cap): some 20 to 30 bytes a fact row.
+    /// The most bytes the index holds, all scopes together: 64 MiB, or 1% of the memory limit when that
+    /// is less (some 20 to 30 bytes a fact row).
     pub fn budget() -> usize {
-        static BUDGET: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-            std::env::var("AMPUP_MEMORY_SOURCES_INDEX_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| crate::metrics::sized(64 << 20, 0.01))
-        });
-        *BUDGET
+        crate::metrics::sized(64 << 20, 0.01)
     }
 
     /// Told of every loss ([`crate::on_loss`]): drops the index of `ns` (and of every namespace under it, when
@@ -1555,7 +1549,7 @@ pub mod index {
         let mut total = bytes + sizes.iter().map(|(_, b, _)| b).sum::<usize>();
         sizes.sort_unstable();
         for (_, b, n) in sizes {
-            if cap == 0 || total <= cap {
+            if total <= cap {
                 break;
             }
             all.remove(&n);

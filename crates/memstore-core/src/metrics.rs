@@ -425,8 +425,8 @@ pub static LEDGER_COMPACTION_FAILURES: std::sync::LazyLock<IntCounter> = std::sy
     },
 );
 
-/// 1 while the ledger holds more data files than the timer compacts in one run
-/// (`AMPUP_MEMORY_LEDGER_COMPACT_MAX_FILES`): an operator runs `memstore compact-ledger` once.
+/// 1 while the ledger holds more data files than the timer compacts in one run: an operator runs `memstore
+/// compact-ledger` once.
 pub static LEDGER_COMPACTION_CLI_NEEDED: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(
     || {
         IntGauge::new(
@@ -600,12 +600,12 @@ pub static MAIN_VISIBLE_ORACLE_DIVERGENCE: std::sync::LazyLock<IntCounter> =
         .unwrap()
     });
 
-/// Bytes of decoded table rows the store's cache holds, the system tables aside: what `AMPUP_MEMORY_CACHE_BYTES`
-/// caps. Set after each cold load of a table.
+/// Bytes of decoded table rows the store's cache holds, the system tables aside: what
+/// [`crate::cache_budget`] caps. Set after each cold load of a table.
 pub static CACHE_BYTES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
     IntGauge::new(
         "memstore_cache_bytes",
-        "Bytes of decoded table rows the cache holds (AMPUP_MEMORY_CACHE_BYTES caps it)",
+        "Bytes of decoded table rows the cache holds",
     )
     .unwrap()
 });

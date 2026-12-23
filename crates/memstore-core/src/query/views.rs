@@ -6,8 +6,7 @@
 //! grouped count or a filter on a type then reads them instead of scanning and decoding every fact of the
 //! type again. A value keeps what filters and grouping read (about 150 bytes), not the whole fact.
 //!
-//! `AMPUP_MEMORY_VIEW_FACTS` (default 200000) caps the values and entities kept; the least recently used go
-//! first. 0 keeps none.
+//! At most [`BUDGET`] values and entities are kept; the least recently used go first.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -245,15 +244,8 @@ struct Cache {
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 
-fn budget() -> usize {
-    static BUDGET: LazyLock<usize> = LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_VIEW_FACTS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(200_000)
-    });
-    *BUDGET
-}
+/// The most values and entities kept.
+const BUDGET: usize = 200_000;
 
 /// The view `key` names: kept, or built by `build` (once, however many readers ask for it at the same
 /// time) and kept within the budget.
@@ -296,7 +288,7 @@ where
         }
         live
     });
-    while c.size > budget() {
+    while c.size > BUDGET {
         let Some(oldest) = c
             .entries
             .iter()

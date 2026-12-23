@@ -8,13 +8,13 @@
 //! - An interactive read (a Studio page's request, `get_advice`, `search_memory`) holds an [`Interactive`] while it
 //!   runs.
 //! - A loop calls [`pause_for_reads`] between its steps: while an interactive read is under way it waits, at most
-//!   `AMPUP_MEMORY_BACKGROUND_YIELD_MS` (default 1500) a pause, so a loop is delayed, never stopped (hooks on a busy
+//!   1.5 s ([`MOST_WAIT`]) a pause, so a loop is delayed, never stopped (hooks on a busy
 //!   org are almost never all done, and keep-warm that never ran would leave every read cold). A pause is taken
 //!   only where the loop holds nothing a read could wait on (a table's load lock, a visibility build), so a read is
 //!   never queued behind a paused loop.
-//! - A loop's table load takes a permit from a pool of `AMPUP_MEMORY_BACKGROUND_LOADS` (default 4, 0 no cap) for as
-//!   long as it loads ([`crate::loads::turn`]), so a keep-warm touch or a refresh no one waits for never has more
-//!   than that in flight beside the reads. A request's loads never take one.
+//! - A loop's table load takes a permit from a pool of 4 ([`LOADS`]) for as long as it loads ([`crate::loads::turn`]),
+//!   so a keep-warm touch or a refresh no one waits for never has more than that in flight beside the reads. A
+//!   request's loads never take one.
 //!
 //! - A heavy background job (main's periodic full visibility build, a keep-warm touch, a round of reads made again
 //!   ahead) takes a turn ([`heavy_turn`]): one at a time, each started once no group commit is under way, so their
@@ -22,7 +22,6 @@
 //!
 //! What a loop does is unchanged: only when.
 
-use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -59,36 +58,22 @@ pub fn under_way() -> usize {
     UNDER_WAY.load(Ordering::Acquire)
 }
 
-/// The most a loop waits at one pause (`AMPUP_MEMORY_BACKGROUND_YIELD_MS`, default 1500; 0 never pauses).
-fn most_wait() -> Duration {
-    static MOST: LazyLock<Duration> = LazyLock::new(|| {
-        Duration::from_millis(
-            std::env::var("AMPUP_MEMORY_BACKGROUND_YIELD_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1500),
-        )
-    });
-    *MOST
-}
+/// The most a loop waits at one pause.
+const MOST_WAIT: Duration = Duration::from_millis(1500);
 
 /// Pauses since the last [`report`]: how many waited, and how long in all.
 static PAUSED: Mutex<(u64, Duration)> = Mutex::new((0, Duration::ZERO));
 
 /// A loop's pause between its steps: while an interactive read is under way, wait until none is, at most
-/// [`most_wait`]. Returns at once when none is, or when the caller is not a background loop
+/// [`MOST_WAIT`]. Returns at once when none is, or when the caller is not a background loop
 /// ([`crate::loads::is_loop`]): a request, or a starting server's warm-up, never pauses here. Never called while
 /// holding a lock or a shared build a read could be waiting on.
 pub async fn pause_for_reads() {
     if under_way() == 0 || !crate::loads::is_loop() {
         return;
     }
-    let most = most_wait();
-    if most.is_zero() {
-        return;
-    }
     let started = Instant::now();
-    let until = tokio::time::Instant::now() + most;
+    let until = tokio::time::Instant::now() + MOST_WAIT;
     loop {
         let quiet = QUIET.notified();
         tokio::pin!(quiet);
@@ -106,23 +91,16 @@ pub async fn pause_for_reads() {
     p.1 += started.elapsed();
 }
 
-/// Loops' table loads at once (`AMPUP_MEMORY_BACKGROUND_LOADS`, default 4; 0 no cap).
-static LOADS: LazyLock<Option<Semaphore>> = LazyLock::new(|| {
-    let n = std::env::var("AMPUP_MEMORY_BACKGROUND_LOADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(4);
-    (n > 0).then(|| Semaphore::new(n))
-});
+/// Loops' table loads at once.
+static LOADS: Semaphore = Semaphore::const_new(4);
 
-/// A loop's turn at a table load from the pool, held while it loads: none for a request's (or a start's) load, or
-/// with no cap.
+/// A loop's turn at a table load from the pool, held while it loads: none for a request's (or a start's) load.
 pub async fn load_permit() -> Option<SemaphorePermit<'static>> {
     if !crate::loads::is_loop() {
         return None;
     }
     // Never closed, so acquire can't fail.
-    Some(LOADS.as_ref()?.acquire().await.unwrap())
+    Some(LOADS.acquire().await.unwrap())
 }
 
 /// Group commits under way in this process: heavy background work starts once none is ([`heavy_turn`]).
@@ -150,52 +128,31 @@ impl Drop for Committing {
     }
 }
 
-/// Heavy background jobs at once (`AMPUP_MEMORY_BACKGROUND_HEAVY`, default 1; 0 no cap): main's periodic full
-/// visibility build, a keep-warm touch of a scope, a round of reads made again ahead. Each takes 1 to 2 GB for a
-/// few seconds on a large org; on staging (Nov 2026) a full build, a group commit and a round of reads ahead that
-/// ran together took a 12 GiB server from 9.7 to 11.2 GB.
-static HEAVY: LazyLock<Option<Semaphore>> = LazyLock::new(|| {
-    let n = std::env::var("AMPUP_MEMORY_BACKGROUND_HEAVY")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1);
-    (n > 0).then(|| Semaphore::new(n))
-});
+/// Heavy background jobs, one at once: main's periodic full visibility build, a keep-warm touch of a scope, a round of
+/// reads made again ahead. Each takes 1 to 2 GB for a few seconds on a large org; on staging (Nov 2026) a full build, a
+/// group commit and a round of reads ahead that ran together took a 12 GiB server from 9.7 to 11.2 GB.
+static HEAVY: Semaphore = Semaphore::const_new(1);
 
-/// The most a heavy job waits for group commits under way, once it has its turn
-/// (`AMPUP_MEMORY_BACKGROUND_COMMIT_WAIT_MS`, default 10000): a commit lands in seconds, and a stream of them
-/// delays the job, never stops it.
-fn most_commit_wait() -> Duration {
-    static MOST: LazyLock<Duration> = LazyLock::new(|| {
-        Duration::from_millis(
-            std::env::var("AMPUP_MEMORY_BACKGROUND_COMMIT_WAIT_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(10_000),
-        )
-    });
-    *MOST
-}
+/// The most a heavy job waits for group commits under way, once it has its turn: a commit lands in seconds, and a
+/// stream of them delays the job, never stops it.
+const MOST_COMMIT_WAIT: Duration = Duration::from_secs(10);
 
 /// Turns heavy jobs waited for since the last [`report`]: how many waited, and how long in all.
 static HEAVY_WAITED: Mutex<(u64, Duration)> = Mutex::new((0, Duration::ZERO));
 
 /// A heavy background job's turn ([`heavy_turn`]), held while it runs.
 #[must_use]
-pub struct HeavyTurn(#[allow(dead_code)] Option<SemaphorePermit<'static>>);
+pub struct HeavyTurn(#[allow(dead_code)] SemaphorePermit<'static>);
 
 /// A heavy background job's turn: one such job at a time across the server ([`HEAVY`]), started once no group
-/// commit is under way (at most [`most_commit_wait`] after its turn came), so their memory peaks follow one another
+/// commit is under way (at most [`MOST_COMMIT_WAIT`] after its turn came), so their memory peaks follow one another
 /// instead of adding up. Only background work takes one, never a read someone waits on or a commit, and nothing
 /// that holds a turn waits on anything a read holds: what each job does is unchanged, only when.
 pub async fn heavy_turn() -> HeavyTurn {
     let started = Instant::now();
     // Never closed, so acquire can't fail.
-    let permit = match HEAVY.as_ref() {
-        Some(s) => Some(s.acquire().await.unwrap()),
-        None => None,
-    };
-    let until = tokio::time::Instant::now() + most_commit_wait();
+    let permit = HEAVY.acquire().await.unwrap();
+    let until = tokio::time::Instant::now() + MOST_COMMIT_WAIT;
     loop {
         let done = COMMITS_DONE.notified();
         tokio::pin!(done);

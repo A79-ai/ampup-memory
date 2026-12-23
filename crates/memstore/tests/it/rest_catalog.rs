@@ -284,6 +284,14 @@ async fn serve_env(
         .into_iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
+    // A directory snapshot every 7 changes, beside what `env` fixes.
+    let fixed: Vec<&str> = std::iter::once("directory_snapshot_every=7")
+        .chain(
+            env.iter()
+                .filter(|(k, _)| *k == "AMPUP_MEMORY_TEST")
+                .map(|(_, v)| *v),
+        )
+        .collect();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ampup-memory"));
     if rest.glue {
         cmd.env("AMPUP_MEMORY_PLATFORM", "aws");
@@ -300,7 +308,6 @@ async fn serve_env(
         .env("AMPUP_MEMORY_OIDC_ISSUER", issuer)
         .env("AMPUP_MEMORY_OIDC_AUDIENCE", CLIENT_ID)
         .env("AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS", "1")
-        .env("AMPUP_MEMORY_DIRECTORY_SNAPSHOT_EVERY", "7")
         .env("AMPUP_MEMORY_AUDIT_FLUSH_SECS", "1")
         .env("AMPUP_MEMORY_CONFIG_DIR", dir)
         .env_remove("AMPUP_MEMORY_DISABLED_FILE")
@@ -308,6 +315,7 @@ async fn serve_env(
         .env_remove("AMPUP_MEMORY_TEAM_CSV")
         .env_remove("MEMSTORE_TEAM_CSV")
         .envs(env.iter().copied())
+        .env("AMPUP_MEMORY_TEST", fixed.join(";"))
         .stdin(Stdio::null())
         .stdout(out.try_clone().unwrap())
         .stderr(out)
@@ -1431,7 +1439,7 @@ async fn a_forgotten_or_aged_out_episode_leaves_every_home() {
     let store = Store::new(rest.catalog().await);
     // Every server reads what another server wrote at most 2 s late, and commits its sessions' rows every second.
     let env = [
-        ("AMPUP_MEMORY_HARD_STALENESS_MS", "2000"),
+        ("AMPUP_MEMORY_TEST", "hard_staleness_ms=2000"),
         ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "1"),
     ];
     let sa = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env).await;
@@ -1771,7 +1779,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     let env_with = |super_admins: &'static str| {
         [
             ("AMPUP_MEMORY_HOME_READERS_SECS", "1"),
-            ("AMPUP_MEMORY_HARD_STALENESS_MS", "2000"),
+            ("AMPUP_MEMORY_TEST", "hard_staleness_ms=2000"),
             ("AMPUP_MEMORY_AUTH0_ISSUER", tenant.as_str()),
             ("AMPUP_MEMORY_AUTH0_CLIENT_IDS", CLIENT_ID),
             ("AMPUP_MEMORY_SUPER_ADMINS", super_admins),

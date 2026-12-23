@@ -192,13 +192,13 @@ pub enum Platform {
 
 impl Platform {
     pub fn from_env() -> Self {
-        match std::env::var("AMPUP_MEMORY_PLATFORM").as_deref() {
-            Ok("local") => Platform::Local,
-            Ok("rest") => Platform::Rest,
-            Ok("gcp") => Platform::Gcp,
-            Ok("aws") => Platform::Aws,
-            Ok("snowflake") => Platform::Snowflake,
-            Ok("databricks") => Platform::Databricks,
+        match crate::settings::PLATFORM.given().as_deref() {
+            Some("local") => Platform::Local,
+            Some("rest") => Platform::Rest,
+            Some("gcp") => Platform::Gcp,
+            Some("aws") => Platform::Aws,
+            Some("snowflake") => Platform::Snowflake,
+            Some("databricks") => Platform::Databricks,
             _ => Platform::Other,
         }
     }

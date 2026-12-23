@@ -364,7 +364,7 @@ pub fn written_dirs(mirror: Option<&Path>) -> Vec<PathBuf> {
             None => None,
         }
     };
-    if let Some(w) = std::env::var("AMPUP_MEMORY_WAREHOUSE").ok().and_then(local) {
+    if let Some(w) = crate::settings::WAREHOUSE.given().and_then(local) {
         dirs.push(w);
     }
     if let Some(i) = local(crate::search::default_index_base()) {

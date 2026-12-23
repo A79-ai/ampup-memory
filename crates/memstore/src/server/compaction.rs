@@ -1,11 +1,10 @@
 //! Table compaction, in `serve`'s nightly maintenance window (`maintenance`): every table of every scope, and of
 //! the system namespace, merged once it holds too many data files. The directory is also compacted during the day,
-//! past `AMPUP_MEMORY_DIRECTORY_COMPACT_FILES` (100) data files ([`watch_directory`]): every directory change is a
-//! file, and every read of a change another server made plans them all. So is the ledger's tail, past
-//! `AMPUP_MEMORY_LEDGER_TAIL_FILES` (100) data files ([`watch_ledger_tail`]). So is each scope's facts' tail, and its trace
-//! spans' and calls', past `AMPUP_MEMORY_FACTS_TAIL_FILES` (100) data files ([`watch_facts_tail`]): only the small
-//! files appended since the night, the large ones kept as they are. So are a scope's tables that no read's state is made from (the
-//! extraction records, summary requests and feedback, [`watch_scopes`]), past `AMPUP_MEMORY_DAY_COMPACT_FILES` (200).
+//! past 100 data files ([`watch_directory`]): every directory change is a file, and every read of a change another
+//! server made plans them all. So is the ledger's tail, past 100 data files ([`watch_ledger_tail`]). So is each
+//! scope's facts' tail, and its trace spans' and calls', past 100 data files ([`watch_facts_tail`]): only the small
+//! files appended since the night, the large ones kept as they are. So are a scope's tables that no read's state is
+//! made from (the extraction records, summary requests and feedback, [`watch_scopes`]), past 200.
 //!
 //! Every commit appends a data file and a manifest to each table it writes, and a cold read reads them all: the
 //! ledger at each server's start (thousands of files made a start take minutes), a scope's facts and episodes at every
@@ -18,21 +17,20 @@
 //!   lost the lease commits nothing; the system tables once a night by the default cell, a scope's in its turn;
 //! - when a table holds more data files than its threshold, or (the ledger) its last compaction
 //!   is older than a day (read as of the window's close) and there are files to merge:
-//!   - the ledger: `AMPUP_MEMORY_LEDGER_COMPACT_FILES` (500), `_EVERY` (24h), up to `_MAX_FILES` (100,000) and
-//!     `_MAX_BYTES` (256 MiB, [`MAX_BYTES`]);
-//!   - every other table (facts, episodes, quotes, closures, extractions, schemas, retention, retractions, the
-//!     answer log, feedback, summaries and their requests, workspace snapshots; the directory and its snapshots,
-//!     installations, key usage, the audit log and the usage book): `AMPUP_MEMORY_COMPACT_FILES` (200), by files
-//!     alone unless `AMPUP_MEMORY_COMPACT_EVERY` is set, up to `AMPUP_MEMORY_COMPACT_MAX_FILES` (20,000) and
-//!     `AMPUP_MEMORY_COMPACT_MAX_BYTES` (256 MiB of data files, [`MAX_BYTES`]: a rewrite's time grows with them). The
-//!     audit log's rows are kept whole: merged, never dropped;
+//!   - the ledger ([`Config::ledger`]): 500 files or a day, up to 100,000 files and 256 MiB ([`MAX_BYTES`]);
+//!   - every other table (facts, episodes, quotes, closures, extractions, schemas, retention, retractions, the answer
+//!     log, feedback, summaries and their requests, workspace snapshots; the directory and its snapshots,
+//!     installations, key usage, the audit log and the usage book): 200, by files alone ([`Config::tables`]), up to
+//!     `AMPUP_MEMORY_COMPACT_MAX_FILES` (20,000) and `AMPUP_MEMORY_COMPACT_MAX_BYTES` (256 MiB of data files,
+//!     [`MAX_BYTES`]: a rewrite's time grows with them). The audit log's rows are kept whole: merged, never dropped;
 //!   - past a ceiling it is left alone and logged (`"result":"needs_cli"`; the ledger's sets
 //!     `memstore_ledger_compaction_cli_needed`): `memstore compact-ledger` once;
 //! - a run interrupted (the server killed, the lease lost) after its swap is finished by the next night's look at
 //!   the table (`"result":"swept"`), and one killed before it committed nothing (its files go with a sweep an hour
 //!   later);
-//! - `AMPUP_MEMORY_LEDGER_COMPACT=off` and `AMPUP_MEMORY_COMPACT=off` turn each off (the
-//!   ledger's metrics are still kept, every maintenance round).
+//! - `AMPUP_MEMORY_COMPACT=off` turns every one of them off, the ledger's and the daytime ones too ([`on`]). The
+//!   ledger's metrics are still kept, every maintenance round, and a scheduled purge still rewrites the tables it
+//!   deletes from.
 //!
 //! Each run logs one line, counts only (`ledger compaction: {...}` and `table
 //! compaction: {...}`, the last with the scope and the table), and appends an audit row of kind `maintenance`
@@ -41,7 +39,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::offboard::{Erasure, LedgerStatus};
@@ -49,8 +47,12 @@ use crate::{Scope, Store};
 
 use super::State;
 
-/// When the window compacts a table: `AMPUP_MEMORY_LEDGER_COMPACT*` (the ledger), `AMPUP_MEMORY_COMPACT*`
-/// (every other table).
+/// Whether any table is compacted (`AMPUP_MEMORY_COMPACT`): every compaction asks this, by night or by day.
+fn on() -> bool {
+    crate::settings::COMPACT.get()
+}
+
+/// When a table is compacted.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub on: bool,
@@ -60,101 +62,67 @@ pub struct Config {
     pub every: Option<Duration>,
     /// Never in the window past this many data files: `memstore compact-ledger` once.
     pub max_files: u64,
-    /// Nor past this many bytes of data files (a rewrite's time grows with them). None: no limit.
-    pub max_bytes: Option<u64>,
+    /// Nor past this many bytes of data files (a rewrite's time grows with them).
+    pub max_bytes: u64,
 }
 
-/// The most bytes of data files a compaction rewrites, unless `_MAX_BYTES` says otherwise: 256 MiB. A rewrite once
-/// held the table's rows in memory, and the ceiling was set for that: data files are written with zstd, about 4.5x
-/// smaller than the rows they hold, so 256 MiB of them is about 1 GiB of rows. It reads and writes them a batch at a
-/// time now (`offboard`), so the ceiling bounds how long one rewrite runs and reads back, not what it holds.
+/// The most bytes of data files a compaction rewrites, unless `AMPUP_MEMORY_COMPACT_MAX_BYTES` says otherwise. A
+/// rewrite once held the table's rows in memory, and the ceiling was set for that: data files are written with zstd,
+/// about 4.5x smaller than the rows they hold, so 256 MiB of them is about 1 GiB of rows. It reads and writes them a
+/// batch at a time now (`offboard`), so the ceiling bounds how long one rewrite runs and reads back, not what it holds.
 const MAX_BYTES: u64 = 256 << 20;
 
 impl Config {
-    /// The ledger's: `AMPUP_MEMORY_LEDGER_COMPACT*`. Its ceiling is a day's commits and more: every write is a ledger
-    /// commit and a file, a busy deployment's day is thousands (dev: 1,200 to 6,000), and a ceiling under that
-    /// (2,000, set when it was compacted hourly) had the window leave it alone every night from then on, 37,000
-    /// files that a server's start took minutes to read. [`MAX_BYTES`] at most, as every other table (dev's 69,000
-    /// rows are 105 MB).
-    pub fn from_env() -> Result<Self> {
-        Self::read(
-            "AMPUP_MEMORY_LEDGER_COMPACT",
-            500,
-            Some(24 * 3600),
-            100_000,
-            Some(MAX_BYTES),
-        )
+    /// The ledger's. Its ceiling is a day's commits and more: every write is a ledger commit and a file, a busy
+    /// deployment's day is thousands (dev: 1,200 to 6,000), and a ceiling under that (2,000, set when it was compacted
+    /// hourly) had the window leave it alone every night from then on, 37,000 files that a server's start took minutes
+    /// to read. [`MAX_BYTES`] at most, as every other table (dev's 69,000 rows are 105 MB).
+    pub fn ledger() -> Self {
+        Config {
+            on: on(),
+            files: crate::settings::fixed("ledger_compact_files", 500),
+            every: Some(Duration::from_secs(24 * 3600)),
+            max_files: 100_000,
+            max_bytes: MAX_BYTES,
+        }
     }
 
-    /// Every other table's, a scope's or the system's: `AMPUP_MEMORY_COMPACT*`. By files alone unless
-    /// `AMPUP_MEMORY_COMPACT_EVERY` is set: a rewrite of a scope's facts or episodes makes every file new to its search
-    /// indexes, which are then rebuilt, so it isn't done every night for a few files. At most
-    /// `AMPUP_MEMORY_COMPACT_MAX_BYTES` ([`MAX_BYTES`]) of data files.
-    pub fn tables_from_env() -> Result<Self> {
-        Self::read("AMPUP_MEMORY_COMPACT", 200, None, 20_000, Some(MAX_BYTES))
+    /// Every other table's, a scope's or the system's. By files alone: a rewrite of a scope's facts or episodes makes
+    /// every file new to its search indexes, which are then rebuilt, so it isn't done every night for a few files. Its
+    /// ceilings are settings (`AMPUP_MEMORY_COMPACT_MAX_FILES`, `AMPUP_MEMORY_COMPACT_MAX_BYTES`): raising them for a
+    /// night is the only way to compact a table past them ([`Target::by_hand`]).
+    pub fn tables() -> Self {
+        Config {
+            on: on(),
+            files: 200,
+            every: None,
+            max_files: crate::settings::COMPACT_MAX_FILES.get() as u64,
+            max_bytes: crate::settings::COMPACT_MAX_BYTES.get(),
+        }
     }
 
-    fn read(
-        name: &str,
-        files: u64,
-        every: Option<u64>,
-        max_files: u64,
-        max_bytes: Option<u64>,
-    ) -> Result<Self> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let count = |k: &str, default: u64| -> Result<u64> {
-            var(k).map_or(Ok(default), |v| {
-                v.trim()
-                    .parse::<u64>()
-                    .with_context(|| format!("{k} is a number, got {v:?}"))
-            })
-        };
-        let on = match var(name).as_deref().map(str::trim) {
-            None | Some("on") => true,
-            Some("off") => false,
-            Some(v) => anyhow::bail!("{name} is on or off, got {v:?}"),
-        };
-        let every =
-            match var(&format!("{name}_EVERY")) {
-                None => every.map(Duration::from_secs),
-                Some(v) => Some(duration(&v).with_context(|| {
-                    format!("{name}_EVERY is like 24h, 90m or 3600s, got {v:?}")
-                })?),
-            };
-        let max_bytes = match var(&format!("{name}_MAX_BYTES")) {
-            None => max_bytes,
-            Some(_) => Some(count(&format!("{name}_MAX_BYTES"), 0)?),
-        };
-        let c = Config {
-            on,
-            files: count(&format!("{name}_FILES"), files)?,
-            every,
-            max_files: count(&format!("{name}_MAX_FILES"), max_files)?,
-            max_bytes,
-        };
-        anyhow::ensure!(
-            c.max_files >= c.files,
-            "{name}_MAX_FILES ({}) is below {name}_FILES ({}): the window would never compact",
-            c.max_files,
-            c.files
-        );
-        Ok(c)
+    /// The directory's between windows ([`watch_directory`]).
+    pub fn directory() -> Self {
+        Config {
+            on: on(),
+            files: 100,
+            every: None,
+            max_files: 20_000,
+            max_bytes: MAX_BYTES,
+        }
     }
-}
 
-/// `24h`, `90m`, `45s`, `2d`, or a number of seconds.
-pub(crate) fn duration(s: &str) -> Result<Duration> {
-    let s = s.trim();
-    let (n, per) = match s.char_indices().last() {
-        Some((i, 'd')) => (&s[..i], 86_400),
-        Some((i, 'h')) => (&s[..i], 3_600),
-        Some((i, 'm')) => (&s[..i], 60),
-        Some((i, 's')) => (&s[..i], 1),
-        _ => (s, 1),
-    };
-    let n: u64 = n.trim().parse()?;
-    anyhow::ensure!(n > 0, "a duration above 0");
-    Ok(Duration::from_secs(n * per))
+    /// A scope's tables between windows ([`watch_scopes`]). Fewer bytes at most than the window's (64 MiB of zstd
+    /// files, about 256 MB of rows): a rewrite by day runs beside the day's reads.
+    pub fn day() -> Self {
+        Config {
+            on: on(),
+            files: 200,
+            every: None,
+            max_files: 20_000,
+            max_bytes: 64 << 20,
+        }
+    }
 }
 
 /// What the window does with a table.
@@ -186,7 +154,7 @@ pub fn plan(c: &Config, s: &LedgerStatus, now_ms: i64) -> Plan {
     if !(by_files || by_age) {
         return Plan::Nothing;
     }
-    if s.data_files > c.max_files || c.max_bytes.is_some_and(|max| s.bytes > max) {
+    if s.data_files > c.max_files || s.bytes > c.max_bytes {
         return Plan::TooBig;
     }
     Plan::Compact(if by_files { "files" } else { "age" })
@@ -215,44 +183,22 @@ pub(super) async fn observe(st: &Arc<State>, c: &Config) {
     crate::metrics::LEDGER_COMPACTION_CLI_NEEDED.set(i64::from(plan == Plan::TooBig));
 }
 
-impl Config {
-    /// The directory's between windows: `AMPUP_MEMORY_DIRECTORY_COMPACT*` ([`watch_directory`]).
-    /// Off when every table's compaction is (`AMPUP_MEMORY_COMPACT=off`).
-    pub fn directory_from_env() -> Result<Self> {
-        let mut c = Self::read(
-            "AMPUP_MEMORY_DIRECTORY_COMPACT",
-            100,
-            None,
-            20_000,
-            Some(MAX_BYTES),
-        )?;
-        c.on &= Self::tables_from_env()?.on;
-        Ok(c)
-    }
-}
+/// How often the directory's files are looked at.
+const DIRECTORY_EVERY: Duration = Duration::from_secs(60);
 
-/// The directory compacted during the day too, not only in the nightly window. Every directory change (an org
-/// made, a key, a limit) is a commit of one file, and every server's next read of the directory after another's
-/// change plans the whole table, one manifest per file; so a day of sign-ups (three changes each) made every change
-/// slower than the one before. Every `AMPUP_MEMORY_DIRECTORY_COMPACT_SECS` (default 60; 0: never) the writer lease's
-/// holder, through its fenced store, looks at the directory's files (one table load) and compacts it once it holds
-/// more than `AMPUP_MEMORY_DIRECTORY_COMPACT_FILES` (100), as the window would: one compare-and-set swap, changes
-/// committed meanwhile carried over, every row kept. The table is small (a row per change), so a rewrite takes about
-/// a second, and a directory change racing it re-reads and re-plans as it does after any other server's change. Off with `AMPUP_MEMORY_DIRECTORY_COMPACT=off`, `AMPUP_MEMORY_COMPACT=off` or
-/// `AMPUP_MEMORY_MAINTAIN_SECS=0`; a `serve`-role server leaves it to its cell's worker, as every background rewrite.
-pub(super) fn watch_directory(st: &Arc<State>, c: Config) -> Result<()> {
-    let every = std::env::var("AMPUP_MEMORY_DIRECTORY_COMPACT_SECS")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| {
-            v.trim().parse::<u64>().with_context(|| {
-                format!("AMPUP_MEMORY_DIRECTORY_COMPACT_SECS is a number, got {v:?}")
-            })
-        })
-        .transpose()?
-        .unwrap_or(60);
-    if !c.on || every == 0 || !crate::cell::is_default() {
-        return Ok(());
+/// The directory compacted during the day too, not only in the nightly window. Every directory change (an org made, a
+/// key, a limit) is a commit of one file, and every server's next read of the directory after another's change plans
+/// the whole table, one manifest per file; so a day of sign-ups (three changes each) made every change slower than the
+/// one before. Every [`DIRECTORY_EVERY`] the writer lease's holder, through its fenced store, looks at the directory's
+/// files (one table load) and compacts it once it holds more than 100 ([`Config::directory`]), as the window would: one
+/// compare-and-set swap, changes committed meanwhile carried over, every row kept. The table is small (a row per
+/// change), so a rewrite takes about a second, and a directory change racing it re-reads and re-plans as it does after
+/// any other server's change. Off with `AMPUP_MEMORY_COMPACT=off` or `AMPUP_MEMORY_MAINTAIN_SECS=0`; a `serve`-role
+/// server leaves it to its cell's worker, as every background rewrite.
+pub(super) fn watch_directory(st: &Arc<State>) {
+    let c = Config::directory();
+    if !c.on || !crate::cell::is_default() {
+        return;
     }
     let st2 = st.clone();
     st.background("directory_compaction", async move {
@@ -265,7 +211,7 @@ pub(super) fn watch_directory(st: &Arc<State>, c: Config) -> Result<()> {
         // Asked whether it exists only until it does (it is never dropped): no catalog read a minute for it after.
         let mut exists = false;
         loop {
-            tokio::time::sleep(Duration::from_secs(every)).await;
+            tokio::time::sleep(DIRECTORY_EVERY).await;
             if !st.writer.holds() {
                 continue;
             }
@@ -292,44 +238,33 @@ pub(super) fn watch_directory(st: &Arc<State>, c: Config) -> Result<()> {
             }
         }
     });
-    Ok(())
 }
 
 /// The ledger's tail merged during the day, as a scope's facts' is ([`watch_facts_tail`]). Every commit to any scope
 /// appends a file to the ledger, a busy deployment's day thousands (staging: some 300 after the night's compaction,
-/// 7,000 by evening), and every full read of it reads them all: a server's start, and a reload on every server after
-/// an org's delete rewrote it (30 to 60 s each, which a request reading memory waited for). Every
-/// `AMPUP_MEMORY_LEDGER_TAIL_SECS` (default 600; 0: never), the first time [`first_round`] after the warm-up, outside
-/// the maintenance window, the writer lease's holder in the default cell (the system tables are its) merges the
-/// ledger's files under `AMPUP_MEMORY_LEDGER_TAIL_BASE_BYTES` (1 MiB) into one once it holds more than
-/// `AMPUP_MEMORY_LEDGER_TAIL_FILES` (100) ([`crate::Store::compact_tail_in`]): the same compare-and-set swap as the
-/// night's, commits landing meanwhile carried over, every row kept (a purged team's rows still go at night). The
-/// files at or over the base size are never read: a pass merges a few hours' commits at most, and every other
-/// server's next read of the ledger reads only the merged file, its rows of the others held as they were. Off with
-/// `AMPUP_MEMORY_LEDGER_COMPACT=off`, `AMPUP_MEMORY_COMPACT=off` or `AMPUP_MEMORY_MAINTAIN_SECS=0`; a `serve`-role
-/// server leaves it to its cell's worker. Each run logs a `ledger compaction: {...}` line with `"trigger":"tail"`
-/// and appends an audit row.
-pub(super) fn watch_ledger_tail(
-    st: &Arc<State>,
-    c: &Config,
-    window: super::maintenance::Window,
-) -> Result<()> {
-    let every = env_count("AMPUP_MEMORY_LEDGER_TAIL_SECS", 600)?;
-    let files = env_count("AMPUP_MEMORY_LEDGER_TAIL_FILES", 100)?;
-    let base_bytes = env_count("AMPUP_MEMORY_LEDGER_TAIL_BASE_BYTES", 1 << 20)?;
-    if every == 0 || !c.on || !Config::tables_from_env()?.on || !crate::cell::is_default() {
-        return Ok(());
+/// 7,000 by evening), and every full read of it reads them all: a server's start, and a reload on every server after an
+/// org's delete rewrote it (30 to 60 s each, which a request reading memory waited for). Every [`LEDGER_TAIL_EVERY`],
+/// the first time [`FIRST_ROUND`] after the warm-up, outside the maintenance window, the writer lease's holder in the
+/// default cell (the system tables are its) merges the ledger's files under [`TAIL_BASE_BYTES`] into one once it holds
+/// more than [`TAIL_FILES`] ([`crate::Store::compact_tail_in`]): the same compare-and-set swap as the night's, commits
+/// landing meanwhile carried over, every row kept (a purged team's rows still go at night). The files at or over the
+/// base size are never read: a pass merges a few hours' commits at most, and every other server's next read of the
+/// ledger reads only the merged file, its rows of the others held as they were. Off with `AMPUP_MEMORY_COMPACT=off` or
+/// `AMPUP_MEMORY_MAINTAIN_SECS=0`; a `serve`-role server leaves it to its cell's worker. Each run logs a `ledger
+/// compaction: {...}` line with `"trigger":"tail"` and appends an audit row.
+pub(super) fn watch_ledger_tail(st: &Arc<State>, window: super::maintenance::Window) {
+    if !on() || !crate::cell::is_default() {
+        return;
     }
-    let first_wait = first_round(every)?;
     let st2 = st.clone();
     st.background("ledger_tail_compaction", async move {
         let st = st2;
-        let open = || window.open_at(chrono::Utc::now(), None).is_some();
+        let open = || window.open_at(chrono::Utc::now()).is_some();
         warmed_up(&st).await;
-        let mut wait = first_wait;
+        let mut wait = FIRST_ROUND;
         loop {
             tokio::time::sleep(wait).await;
-            wait = Duration::from_secs(every);
+            wait = LEDGER_TAIL_EVERY;
             if !st.writer.holds() || open() {
                 continue;
             }
@@ -337,33 +272,26 @@ pub(super) fn watch_ledger_tail(
             let _round = crate::running::running("ledger_tail_compaction round");
             let store = st.writing_store();
             // A run logs its own line and audit row; not due, it says nothing.
-            let merged = tail(&store, None, crate::LEDGER, files, base_bytes);
+            let merged = tail(&store, None, crate::LEDGER);
             let _ = crate::rounds::tried("ledger_tail_compaction", crate::LEDGER, merged).await;
         }
     });
-    Ok(())
 }
 
-/// A number from the environment, `default` when unset.
-fn env_count(k: &str, default: u64) -> Result<u64> {
-    match std::env::var(k).ok().filter(|v| !v.trim().is_empty()) {
-        None => Ok(default),
-        Some(v) => v
-            .trim()
-            .parse::<u64>()
-            .with_context(|| format!("{k} is a number, got {v:?}")),
-    }
-}
+/// How often the ledger's tail is looked at ([`watch_ledger_tail`]).
+const LEDGER_TAIL_EVERY: Duration = Duration::from_secs(600);
+/// How often each scope's tails ([`watch_facts_tail`]) and tables ([`watch_scopes`]) are looked at by day.
+const DAY_EVERY: Duration = Duration::from_secs(900);
+/// A table's tail is merged once it holds more data files than this.
+const TAIL_FILES: u64 = 100;
+/// The files a tail merge leaves as they are: those of this size and over.
+const TAIL_BASE_BYTES: u64 = 1 << 20;
 
-/// How long after the server's warm-up a daytime round runs first ([`watch_facts_tail`], [`watch_scopes`]):
-/// `AMPUP_MEMORY_DAY_COMPACT_FIRST_SECS` (90), at most `every`; then every `every` seconds. A first round only a whole
-/// `every` after the start never ran on a worker restarted more often than that (staging deployed about every 10
-/// minutes on a busy evening; a pod that keeps restarting would be the same): its tables grew all day.
-fn first_round(every: u64) -> Result<Duration> {
-    Ok(Duration::from_secs(
-        env_count("AMPUP_MEMORY_DAY_COMPACT_FIRST_SECS", 90)?.min(every),
-    ))
-}
+/// How long after the server's warm-up a daytime round runs first ([`watch_ledger_tail`], [`watch_facts_tail`],
+/// [`watch_scopes`]). A first round only a whole interval after the start never ran on a worker restarted more often
+/// than that (staging deployed about every 10 minutes on a busy evening; a pod that keeps restarting would be the
+/// same): its tables grew all day.
+const FIRST_ROUND: Duration = Duration::from_secs(90);
 
 /// Until the server's warm-up is done: the same gate as the maintenance rounds' first one, so a round doesn't
 /// read the tables the warm-up is reading.
@@ -374,40 +302,34 @@ async fn warmed_up(st: &State) {
 }
 
 /// A scope's facts compacted during the day too, the tail only (and its trace tables' the same way, [`TAIL_TABLES`],
-/// with no index to update). Each extraction commit appends a small data file to
-/// the scope's facts, a busy scope some fifty an hour, and a cold read plans every one; the nightly window compacts
-/// them all again, but by evening a read planned hundreds. A whole rewrite by day would make every file new to the
-/// search index, the large ones included, so this merges only the files appended since: every
-/// `AMPUP_MEMORY_FACTS_TAIL_SECS` (default 900; 0: never), the first time [`first_round`] after the warm-up, outside
-/// the maintenance window, the writer lease's holder goes over the scopes written since it last looked and, in each whose facts hold more than
-/// `AMPUP_MEMORY_FACTS_TAIL_FILES` (100) data files, merges those under `AMPUP_MEMORY_FACTS_TAIL_BASE_BYTES` (1 MiB)
-/// into one ([`crate::Store::compact_tail`]: the files at or over it are left as they are, never read), then
-/// updates the scope's fact index, which writes only the merged rows (their vectors reused). The base size is small
-/// on purpose: a merged file grows past it after a few passes and is left alone from then on, so a pass re-merges
-/// and re-indexes a few hours' rows at most, never a mid-size scope's whole table; the night folds those files
-/// back into one. It holds the server's
-/// index turn and a heavy job's turn (`crate::priority::heavy_turn`) throughout, as the window's reindex does: an index update never reads a file the swap deletes.
-/// Scopes are taken 2 s apart, and a throttled catalog ends the round. Off with `AMPUP_MEMORY_COMPACT=off` or
-/// `AMPUP_MEMORY_MAINTAIN_SECS=0`; a `serve`-role server leaves it to its cell's worker. Each run logs a `table
-/// compaction: {...}` line with `"trigger":"tail"` and appends an audit row.
-pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Window) -> Result<()> {
-    let every = env_count("AMPUP_MEMORY_FACTS_TAIL_SECS", 900)?;
-    let files = env_count("AMPUP_MEMORY_FACTS_TAIL_FILES", 100)?;
-    let base_bytes = env_count("AMPUP_MEMORY_FACTS_TAIL_BASE_BYTES", 1 << 20)?;
-    if every == 0 || !Config::tables_from_env()?.on {
-        return Ok(());
+/// with no index to update). Each extraction commit appends a small data file to the scope's facts, a busy scope some
+/// fifty an hour, and a cold read plans every one; the nightly window compacts them all again, but by evening a read
+/// planned hundreds. A whole rewrite by day would make every file new to the search index, the large ones included, so
+/// this merges only the files appended since: every [`DAY_EVERY`], the first time [`FIRST_ROUND`] after the warm-up,
+/// outside the maintenance window, the writer lease's holder goes over the scopes written since it last looked and, in
+/// each whose facts hold more than [`TAIL_FILES`] data files, merges those under [`TAIL_BASE_BYTES`] into one
+/// ([`crate::Store::compact_tail`]: the files at or over it are left as they are, never read), then updates the scope's
+/// fact index, which writes only the merged rows (their vectors reused). The base size is small on purpose: a merged
+/// file grows past it after a few passes and is left alone from then on, so a pass re-merges and re-indexes a few
+/// hours' rows at most, never a mid-size scope's whole table; the night folds those files back into one. It holds the
+/// server's index turn and a heavy job's turn (`crate::priority::heavy_turn`) throughout, as the window's reindex does:
+/// an index update never reads a file the swap deletes. Scopes are taken 2 s apart, and a throttled catalog ends the
+/// round. Off with `AMPUP_MEMORY_COMPACT=off` or `AMPUP_MEMORY_MAINTAIN_SECS=0`; a `serve`-role server leaves it to its
+/// cell's worker. Each run logs a `table compaction: {...}` line with `"trigger":"tail"` and appends an audit row.
+pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Window) {
+    if !on() {
+        return;
     }
-    let first_wait = first_round(every)?;
     let st2 = st.clone();
     st.background("facts_tail_compaction", async move {
         let st = st2;
         let mut walk = super::ScopeWalk::default();
-        let open = || window.open_at(chrono::Utc::now(), None).is_some();
+        let open = || window.open_at(chrono::Utc::now()).is_some();
         warmed_up(&st).await;
-        let mut wait = first_wait;
+        let mut wait = FIRST_ROUND;
         loop {
             tokio::time::sleep(wait).await;
-            wait = Duration::from_secs(every);
+            wait = DAY_EVERY;
             if !st.writer.holds() || open() {
                 continue;
             }
@@ -431,7 +353,7 @@ pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Wind
                         crate::rounds::tried(
                             "facts_tail_compaction",
                             &scope,
-                            tail(&store, Some(&scope), table, files, base_bytes),
+                            tail(&store, Some(&scope), table),
                         ),
                     )
                     .await;
@@ -458,7 +380,6 @@ pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Wind
             }
         }
     });
-    Ok(())
 }
 
 /// The tables [`watch_facts_tail`] merges the tail of: the facts, and a scope's traces' spans and calls. Every
@@ -472,15 +393,9 @@ const TAIL_TABLES: [&str; 3] = [
 ];
 
 /// One scope's look at `table` for [`watch_facts_tail`] (the system's for None, [`watch_ledger_tail`]): its tail
-/// merged when it holds more than `files` data files, then (the facts) its fact index updated. True when nothing is
-/// left to do there until it changes; an error (logged here) is returned for the round to tell a throttled catalog.
-async fn tail(
-    store: &Store,
-    scope: Option<&Scope>,
-    table: &str,
-    files: u64,
-    base_bytes: u64,
-) -> Result<bool> {
+/// merged when it holds more than [`TAIL_FILES`] data files, then (the facts) its fact index updated. True when nothing
+/// is left to do there until it changes; an error (logged here) is returned for the round to tell a throttled catalog.
+async fn tail(store: &Store, scope: Option<&Scope>, table: &str) -> Result<bool> {
     let t = Target { scope, table };
     // Only a scope's facts are indexed: the trace tables and the ledger need neither the index turn nor an update.
     let indexed_scope = scope.filter(|_| table == crate::FACTS);
@@ -497,7 +412,7 @@ async fn tail(
         Ok(None) => return Ok(true),
         Err(e) => return Err(failed(e)),
     };
-    if before.data_files <= files {
+    if before.data_files <= TAIL_FILES {
         return Ok(true);
     }
     let waited = Instant::now();
@@ -529,7 +444,7 @@ async fn tail(
     let wait = waited.elapsed();
     let started = Instant::now();
     let result = indexed
-        .compact_tail_in(scope, table, base_bytes, files as usize)
+        .compact_tail_in(scope, table, TAIL_BASE_BYTES, TAIL_FILES as usize)
         .await;
     let took = started.elapsed();
     let reindex = match (&result, indexed_scope) {
@@ -609,26 +524,8 @@ async fn tail(
     result.map(|_| true)
 }
 
-impl Config {
-    /// A scope's tables between windows: `AMPUP_MEMORY_DAY_COMPACT*` ([`watch_scopes`]). Fewer bytes at most than the
-    /// window's (64 MiB of zstd files, about 256 MB of rows): a rewrite by day runs beside the day's reads. Off when
-    /// every table's compaction is.
-    pub fn day_from_env() -> Result<Self> {
-        let mut c = Self::read(
-            "AMPUP_MEMORY_DAY_COMPACT",
-            200,
-            None,
-            20_000,
-            Some(64 << 20),
-        )?;
-        c.on &= Self::tables_from_env()?.on;
-        Ok(c)
-    }
-}
-
-/// The scope tables a rewrite by day may take ([`watch_scopes`]), the default of
-/// `AMPUP_MEMORY_DAY_COMPACT_TABLES`. Only tables no read's state is made from: a rewrite gives every row a new
-/// file, which the others can't take as "nothing changed":
+/// The scope tables a rewrite by day takes ([`watch_scopes`]). Only tables no read's state is made from: a rewrite
+/// gives every row a new file, which the others can't take as "nothing changed":
 /// - the facts and the episodes: the search indexes cover whole files, so a rewrite is followed by a reindex
 ///   (20 minutes on a large org), which the window does (by day only the facts' small files are merged, apart:
 ///   [`watch_facts_tail`]);
@@ -638,65 +535,31 @@ impl Config {
 ///   again before it is served, as after a removal.
 const DAY_TABLES: [&str; 3] = [crate::EXTRACTIONS, crate::AGG_REQUESTS, crate::FEEDBACK];
 
-/// The tables `AMPUP_MEMORY_DAY_COMPACT_TABLES` names (comma-separated, `none` for none), or [`DAY_TABLES`]; only those.
-fn day_tables() -> Result<Vec<&'static str>> {
-    let Some(v) = std::env::var("AMPUP_MEMORY_DAY_COMPACT_TABLES")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    else {
-        return Ok(DAY_TABLES.to_vec());
-    };
-    if v.trim() == "none" {
-        return Ok(vec![]);
+/// A scope's tables compacted during the day too, not only in the nightly window. Every commit adds a data file to each
+/// table it writes, and a cold read plans them all: by the afternoon a busy org's extraction records were back at
+/// hundreds of files (1,392 one night), read cold at each server's start. Every [`DAY_EVERY`], the first time
+/// [`FIRST_ROUND`] after the warm-up, the writer lease's holder goes over its cell's scopes written since it last found
+/// them settled ([`super::ScopeWalk`]), one at a time and [`DAY_PACE`] apart, and compacts each of [`DAY_TABLES`] past
+/// 200 data files ([`Config::day`]), as the window would: one compare-and-set swap, writes landing meanwhile carried
+/// over, every row kept, and the same log line and audit row; each rewrite takes a heavy job's turn
+/// (`crate::priority::heavy_turn`). Never while the window is open (the window does it), never past 64 MiB, and a
+/// refusal for load (429, 503) ends the round. Off with `AMPUP_MEMORY_COMPACT=off`; a `serve`-role server leaves it to
+/// its cell's worker, as every background rewrite.
+pub(super) fn watch_scopes(st: &Arc<State>, window: super::maintenance::Window) {
+    let c = Config::day();
+    if !c.on {
+        return;
     }
-    v.split(',')
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| {
-            DAY_TABLES.iter().copied().find(|d| *d == t).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "AMPUP_MEMORY_DAY_COMPACT_TABLES names {t:?}, which is compacted only in the window: by day only {}",
-                    DAY_TABLES.join(", ")
-                )
-            })
-        })
-        .collect()
-}
-
-/// A scope's tables compacted during the day too, not only in the nightly window. Every commit adds a data file to
-/// each table it writes, and a cold read plans them all: by the afternoon a busy org's extraction records were back
-/// at hundreds of files (1,392 one night), read cold at each server's start. Every `AMPUP_MEMORY_DAY_COMPACT_SECS`
-/// (default 900; 0: never), the first time [`first_round`] after the warm-up, the writer lease's holder goes over its
-/// cell's scopes written since it last found them settled ([`super::ScopeWalk`]), one at a time and [`DAY_PACE`]
-/// apart, and compacts each of [`day_tables`] past
-/// `AMPUP_MEMORY_DAY_COMPACT_FILES` (200) data files, as the window would: one compare-and-set swap, writes landing
-/// meanwhile carried over, every row kept, and the same log line and audit row; each rewrite takes a heavy job's
-/// turn (`crate::priority::heavy_turn`). Never while the window is open
-/// (the window does it), never past `AMPUP_MEMORY_DAY_COMPACT_MAX_BYTES` (64 MiB), and a refusal for load (429, 503)
-/// ends the round. Off with `AMPUP_MEMORY_DAY_COMPACT=off`, `AMPUP_MEMORY_COMPACT=off` or
-/// `AMPUP_MEMORY_DAY_COMPACT_TABLES=none`; a `serve`-role server leaves it to its cell's worker, as every background
-/// rewrite.
-pub(super) fn watch_scopes(
-    st: &Arc<State>,
-    c: Config,
-    window: super::maintenance::Window,
-) -> Result<()> {
-    let every = env_count("AMPUP_MEMORY_DAY_COMPACT_SECS", 900)?;
-    let tables = day_tables()?;
-    if !c.on || every == 0 || tables.is_empty() {
-        return Ok(());
-    }
-    let first_wait = first_round(every)?;
     let st2 = st.clone();
     st.background("day_compaction", async move {
         let st = st2;
         let mut walk = super::ScopeWalk::default();
         warmed_up(&st).await;
-        let mut wait = first_wait;
+        let mut wait = FIRST_ROUND;
         loop {
             tokio::time::sleep(wait).await;
-            wait = Duration::from_secs(every);
-            if !st.writer.holds() || window.open_at(chrono::Utc::now(), None).is_some() {
+            wait = DAY_EVERY;
+            if !st.writer.holds() || window.open_at(chrono::Utc::now()).is_some() {
                 continue;
             }
             // Named in a memory jump's line while it runs ([`crate::running`]), each scope as it starts.
@@ -707,7 +570,7 @@ pub(super) fn watch_scopes(
                     break;
                 }
                 round.step(format!("day_compaction {scope}"));
-                let ran = day_turn(&store, &scope, &c, &tables);
+                let ran = day_turn(&store, &scope, &c);
                 let ran = crate::rounds::caught("day_compaction", &scope, ran);
                 let ran = crate::log_org::with(scope.org_name(), ran).await;
                 let (settled, throttled) = ran.unwrap_or((false, false));
@@ -721,7 +584,6 @@ pub(super) fn watch_scopes(
             }
         }
     });
-    Ok(())
 }
 
 /// The pause between two scopes' turns by day, so a round's catalog reads and rewrites never come as a burst.
@@ -729,7 +591,7 @@ const DAY_PACE: Duration = Duration::from_secs(2);
 
 /// One scope's turn by day: whether every table was looked at (the scope is then settled until its next write),
 /// and whether the catalog or the store refused for load (the round ends).
-async fn day_turn(store: &Store, scope: &Scope, c: &Config, tables: &[&str]) -> (bool, bool) {
+async fn day_turn(store: &Store, scope: &Scope, c: &Config) -> (bool, bool) {
     let there = match store.tables_in(Some(scope)).await {
         Ok(t) => t,
         Err(e) => {
@@ -741,7 +603,7 @@ async fn day_turn(store: &Store, scope: &Scope, c: &Config, tables: &[&str]) -> 
         }
     };
     let mut settled = true;
-    for table in tables.iter().filter(|t| there.contains(**t)) {
+    for table in DAY_TABLES.iter().filter(|t| there.contains(**t)) {
         let t = Target {
             scope: Some(scope),
             table,
@@ -868,7 +730,8 @@ pub(super) async fn run(
         };
         return compact(store, t, trigger, &status, due, Some(e)).await;
     }
-    if !c.on {
+    // Not a sweep: the files a rewrite cut short left may hold what a delete took, compacted or not.
+    if !c.on && plan != Plan::Sweep {
         return Ok(json!({"result": "off", "data_files": status.data_files}));
     }
     match plan {

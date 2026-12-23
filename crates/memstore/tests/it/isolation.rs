@@ -1498,8 +1498,8 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             "{other}'s start recorded carol's sessions: {theirs:?}"
         );
     }
-    // A session's own records may reach reads with the next background build of what they see
-    // (`AMPUP_MEMORY_VIS_REFRESH_MS`): before anyone asks, carol reads her transcript.
+    // A session's own records may reach reads with the next background build of what they see (every
+    // 5 s): before anyone asks, carol reads her transcript.
     let start = Instant::now();
     loop {
         let (_, raw) = mcp_call(
