@@ -1854,17 +1854,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             .all(|t| !said.contains(t)),
         "what was deleted by its source is current again: {said}"
     );
-    // A later step's conversation is still held as she is forgotten: the flush after the forget drops it, never
-    // writing it.
+    // A later step's whole conversation isn't kept, as she forgot a part of it: the step says so, and no flush
+    // writes it.
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "get_advice", "arguments": {"session_id": sid, "question": "wrap up the launch plan",
             "moment": "done", "conversation_so_far": "User: xqcarolheldconvo legal signed off"}}});
     let (status, raw) = post(&format!("{s}/mcp?org=acme"), &carol, &call).await;
     assert_eq!(status, 200, "{raw}");
-    assert!(
-        in_files("xqcarolheldconvo").is_empty(),
-        "her later conversation was committed, not held: {raw}"
-    );
+    assert!(raw.contains("was not kept"), "{raw}");
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "remember_memory", "arguments": {"source": "notes", "body": "xqcarolbranch owner note",
             "for": "team", "session_id": sid}}});
@@ -2229,6 +2226,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in ["xqcarolstopped", "xqcarolended"] {
         assert!(!files_with(dir.path(), t).is_empty(), "{t} is not kept");
     }
+    assert_eq!(
+        files_with(dir.path(), "xqcarolheldconvo"),
+        Vec::<PathBuf>::new(),
+        "a whole conversation is kept after a part of it was forgotten"
+    );
     assert_eq!(
         files_with(dir.path(), "xqcarolquoted"),
         Vec::<PathBuf>::new(),
@@ -3479,11 +3481,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let done: Value = serde_json::from_str(&body).unwrap();
     // Her eight notes with the records of what she was served before the last four, both parts of her advice trace,
     // her session transcript's three versions of two parts (the two she forgot too), the part she wrote and forgot
-    // of the session whose spans name Bob too, her session's conversation so far, the three kept of the session that
+    // of the session whose spans name Bob too, her session's conversation so far, the two kept of the session that
     // searched her turns, and the two parts of the conversation her hook's Stops sent (0 to 2, which she forgot, and 2
     // to 4). Of what was deleted by its source: three parts of another session's conversation (0 to 2 and 2 to 4,
     // deleted, and 4 to 6, sent after) and two of its transcript (0 to 4, deleted, and 4 to 9, sent after).
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 29, "{body}");
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 28, "{body}");
     // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), a1's lens fact drawn
     // from her note, and her eight notes' own (each note is a fact citing it alone). The sentences she forgot go with
     // them: the fact's, and the one she forgot before any fact was drawn from it.
