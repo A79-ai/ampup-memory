@@ -202,9 +202,9 @@ pub struct SessionPart {
     /// ran, and on a row from before (whose holdout arm withheld the team's notes alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arm_version: Option<u8>,
-    /// The session's own records its person forgot with some of its conversation: on the row the server wrote then
-    /// ([`crate::sessions::keep_without`]), and carried by every row made from it. Once a record of a session is
-    /// forgotten, only a row naming it here stands ([`Pass`]). No caller sets it.
+    /// What its person forgot of the session: versions of its conversation and its own records, on the row the server
+    /// wrote as they went ([`crate::sessions::keep_without`]), and carried by every row made from it. From then on only
+    /// a row that names them all stands ([`Pass`]). No caller sets it.
     #[serde(skip)]
     pub replaces: Arc<Vec<String>>,
 }
@@ -1272,6 +1272,33 @@ pub async fn list_ids(store: &Store, scope: &Scope, ids: &[&str]) -> Result<Vec<
     Ok(listed(&chunks, &pass.picks(&chunks), None, |_| true))
 }
 
+/// Every row of session `now` in the log that it replaces ([`SessionPart::replaces`]), as its person wrote them, oldest
+/// first: what no read shows any more. `take` gets each.
+pub(crate) async fn replaced_by(
+    store: &Store,
+    scope: &Scope,
+    now: &Logged,
+    mut take: impl FnMut(&Logged),
+) -> Result<()> {
+    let (view, chunks) = snapshot(store, scope).await?;
+    let id = now.answer_id.as_str();
+    let hash = ANSWER_HASH.hash_one(id);
+    for chunk in chunks.iter() {
+        for i in chunk.positions(id, hash) {
+            let r = &chunk[i];
+            let theirs = r.logged.asker == now.asker && view.is_committed(&r.commit);
+            if theirs
+                && replaces(now)
+                    .iter()
+                    .any(|e| !replaces(&r.logged).contains(e))
+            {
+                take(&r.logged);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Load the same snapshot for a single answer and a full listing. The index only
 /// locates rows. Visibility always comes from the view acquired for this read.
 async fn snapshot(store: &Store, scope: &Scope) -> Result<(View, Chunks)> {
@@ -2296,10 +2323,11 @@ struct Pass {
     /// be ended again and its record written again). Only a removal takes an episode, and a removal makes the pass
     /// again, so a pass grown from this one keeps them gone.
     ///
-    /// But for a session whose person forgot some of its conversation, and its record with it: the server then writes a
-    /// row that names the record it replaces ([`SessionPart::replaces`]), and that row, and those made from it, stand.
-    /// So each answer here has whose it is and every record taken or replaced, and only a row of theirs that replaces
-    /// them all is read, wherever it comes in the log: one from before the forget never is, though it is written later.
+    /// But for a session whose person forgot some of its conversation, and its record with it where it has one: the
+    /// server then writes a row that names what went ([`SessionPart::replaces`]), and that row, and those made from it,
+    /// stand. So each answer here has whose it is and every episode taken or replaced, and only a row of theirs that
+    /// replaces them all is read, wherever it comes in the log: one from before the forget never is, though it is
+    /// written later.
     taken: HashMap<String, Taken>,
 }
 
@@ -2318,7 +2346,7 @@ impl Taken {
     }
 }
 
-/// The records row `l` replaces ([`SessionPart::replaces`]).
+/// The episodes row `l` replaces ([`SessionPart::replaces`]).
 fn replaces(l: &Logged) -> &[String] {
     l.session.as_ref().map_or(&[], |s| &s.replaces)
 }
@@ -2372,7 +2400,7 @@ impl Pass {
             }
             Seen::Read => {}
         }
-        // The first row that replaces a record: what its session's rows said before it goes.
+        // The first row that replaces an episode: what its session's rows said before it goes.
         let news = |t: &Taken| replaces(l).iter().any(|e| !t.episodes.contains(e));
         if !replaces(l).is_empty() && self.taken.get(id).is_none_or(news) {
             let newest = self.newest.get(id).map(|(_, at)| &chunks[at.0][at.1]);

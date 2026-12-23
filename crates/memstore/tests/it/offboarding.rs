@@ -5946,6 +5946,246 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     assert_eq!(&*row(one).await.question, "xcraft its own", "the control");
 }
 
+/// Forgetting some of a session's conversation leaves the session listed and in use, with nothing its row said of what
+/// went: its opening ask only where that wasn't forgotten, its name never, whoever sends it again. A step or an end
+/// another server holds as that happens is kept without its words, two forgets of it at once on two servers both hold,
+/// and one the caller may not make changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_goes_on_without_what_was_forgotten_of_it() {
+    use crate::isolation::{ACME_KEY, platform_call, platform_servers};
+    use reqwest::Method;
+    if !crate::own_process("offboarding::a_session_goes_on_without_what_was_forgotten_of_it") {
+        return;
+    }
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        // What is held is written when this says so, and each server reads the tables as they are.
+        std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600");
+        std::env::set_var("AMPUP_MEMORY_MAX_STALENESS_MS", "0");
+        std::env::set_var("AMPUP_MEMORY_HARD_STALENESS_MS", "0");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (servers, store) = platform_servers(dir.path(), 2).await;
+    let (a, b) = (servers[0].as_str(), servers[1].as_str());
+    let call = async |s: &str, user: &str, path: &str, body: Value| -> (u16, String) {
+        let headers = [
+            ("x-memstore-tenant", "t_open"),
+            ("x-memstore-user", user),
+            ("user-agent", "memstore-hook/0.1.0"),
+        ];
+        platform_call(s, Method::POST, path, ACME_KEY, &headers, Some(&body)).await
+    };
+    let ask = async |s: &str, path: &str, body: Value| -> Value {
+        let (status, said) = call(s, "u1", path, body).await;
+        assert_eq!(status, 200, "{path}: {said}");
+        serde_json::from_str(&said).unwrap()
+    };
+    let start = async |task: &str| -> String {
+        let v = ask(a, "/sessions", json!({"task": task, "context": task})).await;
+        v["session_id"].as_str().unwrap().to_string()
+    };
+    let stop = async |s: &str, id: &str, from: u64, said: &str| {
+        let part = json!({"session_id": id, "event": {"kind": "stop"}, "name": "xopenname",
+                          "conversation_from": from, "conversation_to": from + 2,
+                          "conversation_so_far": format!("User: {said}")});
+        ask(s, "/advice", part).await;
+    };
+    let flush = async || {
+        memstore::sessions::flush().await.unwrap();
+    };
+    let live = start("xopenback is the ask").await;
+    let kept = start("draft the renewal").await;
+    for (id, tag) in [(&live, "live"), (&kept, "kept")] {
+        stop(a, id, 0, &format!("xopenfirst{tag}")).await;
+        flush().await;
+        stop(a, id, 2, "xopenback is the ask").await;
+        flush().await;
+    }
+    let (_, body) = platform_call(a, Method::GET, "/tenants/t_open", ACME_KEY, &[], None).await;
+    let org = serde_json::from_str::<Value>(&body).unwrap()["org"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{body}"))
+        .to_string();
+    let scope = Scope::org(&org).unwrap();
+    // The tables as they are now, none held from before.
+    let now = || Store::new(store.catalog());
+    let row = async |id: &str| {
+        let log = memstore::qa_log::list_ids(&now(), &scope, &[id]).await;
+        let l = log.unwrap().into_iter().next();
+        l.unwrap_or_else(|| panic!("{id} is not listed"))
+    };
+    let part = async |id: &str, from_to: &str| -> String {
+        let doc = format!("sessions/{id}/conversation/{from_to}");
+        let all = now().current_episodes(&scope).await.unwrap();
+        let found = all
+            .values()
+            .find(|e| e.document.as_deref() == Some(doc.as_str()));
+        let found = found.unwrap_or_else(|| panic!("no part {doc}"));
+        found.episode_id.clone()
+    };
+    let was = row(&live).await;
+    let named = |l: &memstore::qa_log::Logged| l.session.as_ref().unwrap().name.clone();
+    assert!(
+        was.question.contains("xopenback") && named(&was).as_deref() == Some("xopenname"),
+        "the control: {was:?}"
+    );
+
+    // Someone else's forget of it is refused, and writes nothing.
+    let back = part(&live, "0000000002-0000000004").await;
+    let (status, said) = call(a, "u2", "/forget", json!({"episode_id": back})).await;
+    assert_ne!(status, 200, "{said}");
+    flush().await;
+    assert_eq!(row(&live).await, was);
+
+    // Its next step is held on the other server as it goes, as is the other session's end.
+    stop(b, &live, 4, "xopennext").await;
+    let end = json!({"session_id": kept, "outcome": "done, as xopenback said"});
+    ask(b, "/sessions/end", end).await;
+    ask(a, "/forget", json!({"episode_id": back})).await;
+    let other = part(&kept, "0000000002-0000000004").await;
+    ask(a, "/forget", json!({"episode_id": other})).await;
+    flush().await;
+    let l = row(&live).await;
+    let s = l.session.as_ref().unwrap();
+    assert!(
+        l.question.is_empty() && s.name.is_none() && s.ended_at.is_none(),
+        "{l:?}"
+    );
+    assert_eq!(*s.replaces, [back.clone()]);
+    let l = row(&kept).await;
+    let s = l.session.as_ref().unwrap();
+    assert!(
+        &*l.question == "draft the renewal"
+            && l.answer.is_none()
+            && s.name.is_none()
+            && s.ended_at.is_some(),
+        "{l:?}"
+    );
+
+    // Its first part and the step that landed go at once, one on each server.
+    let first = part(&live, "0000000000-0000000002").await;
+    let next = part(&live, "0000000004-0000000006").await;
+    tokio::join!(
+        ask(a, "/forget", json!({"episode_id": first})),
+        ask(b, "/forget", json!({"episode_id": next})),
+    );
+    let l = row(&live).await;
+    let replaces = &l.session.as_ref().unwrap().replaces;
+    assert!(
+        [&back, &first, &next].iter().all(|e| replaces.contains(e)),
+        "{l:?}"
+    );
+
+    // It goes on, on either server, and ends: what is said since is kept, an outcome too.
+    for (s, from) in [(a, 6), (b, 8)] {
+        stop(s, &live, from, &format!("xopenlater{from}")).await;
+        flush().await;
+        assert!(named(&*row(&live).await).is_none());
+    }
+    let end = json!({"session_id": live, "outcome": "sent it", "name": "xopenname"});
+    ask(b, "/sessions/end", end).await;
+    flush().await;
+    let l = row(&live).await;
+    assert_eq!(l.answer.as_deref(), Some("sent it"), "{l:?}");
+    assert!(named(&l).is_none() && l.session.as_ref().unwrap().ended_at.is_some());
+    let bodies = now().episode_bodies(&scope, l.episodes.to_vec()).await;
+    let record = String::from_utf8(bodies.unwrap().remove(&l.episodes[0]).unwrap()).unwrap();
+    for (tag, there) in [
+        ("xopenlater6", true),
+        ("xopenlater8", true),
+        ("xopenfirst", false),
+        ("xopenback", false),
+        ("xopennext", false),
+        ("xopenname", false),
+    ] {
+        assert_eq!(record.contains(tag), there, "{tag}: {record}");
+    }
+}
+
+/// What lands of a session while some of it is being forgotten: its end's record, copying what goes, goes too. The
+/// session stays listed, by a row that names the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_lands_during_a_forget_goes_with_it() {
+    use crate::isolation::{ACME_KEY, platform_call, platform_servers};
+    use reqwest::Method;
+    if !crate::own_process("offboarding::a_record_that_lands_during_a_forget_goes_with_it") {
+        return;
+    }
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600");
+        // Between the session's new row and the forget.
+        std::env::set_var("AMPUP_MEMORY_TEST", "pause_before_forget=8000");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (servers, store) = platform_servers(dir.path(), 1).await;
+    let s = servers[0].as_str();
+    let user = [("x-memstore-tenant", "t_lands"), ("x-memstore-user", "u1")];
+    let ask = async |path: &str, body: Value| -> Value {
+        let (status, said) =
+            platform_call(s, Method::POST, path, ACME_KEY, &user, Some(&body)).await;
+        assert_eq!(status, 200, "{path}: {said}");
+        serde_json::from_str(&said).unwrap()
+    };
+    let v = ask("/sessions", json!({"task": "draft the renewal"})).await;
+    let id = v["session_id"].as_str().unwrap().to_string();
+    let part = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": 0,
+                      "conversation_to": 2, "conversation_so_far": "User: xlandsback"});
+    ask("/advice", part).await;
+    memstore::sessions::flush().await.unwrap();
+    let (_, body) = platform_call(s, Method::GET, "/tenants/t_lands", ACME_KEY, &[], None).await;
+    let org = serde_json::from_str::<Value>(&body).unwrap()["org"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{body}"))
+        .to_string();
+    let scope = Scope::org(&org).unwrap();
+    // The tables as they are now, none held from before.
+    let now = || Store::new(store.catalog());
+    let row = async || {
+        let log = memstore::qa_log::list_ids(&now(), &scope, &[id.as_str()]).await;
+        let l = log.unwrap().into_iter().next();
+        l.unwrap_or_else(|| panic!("{id} is not listed"))
+    };
+    let doc = format!("sessions/{id}/conversation/0000000000-0000000002");
+    let all = now().current_episodes(&scope).await.unwrap();
+    let part = all
+        .values()
+        .find(|e| e.document.as_deref() == Some(doc.as_str()));
+    let part = part.expect("the part").clone();
+    let acl: Vec<&str> = part.acl.iter().map(String::as_str).collect();
+    let source = format!(
+        "mcp:remember_memory:{}:memstore:session:{id}",
+        row().await.asker
+    );
+    let record = Episode::sourced(&source, b"User: xlandsback", &acl);
+    let forget = ask("/forget", json!({"episode_id": part.episode_id}));
+    let land = async {
+        let up = Instant::now();
+        while row().await.session.as_ref().unwrap().replaces.is_empty() {
+            assert!(up.elapsed() < Duration::from_secs(60), "no row was written");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let vis = now().visibility(&scope, memstore::MAIN).await.unwrap();
+        assert!(!vis.is_forgotten(&part.episode_id), "landed too late");
+        now()
+            .commit(&scope, "test", std::slice::from_ref(&record), &[])
+            .await
+            .unwrap();
+        let vis = now().visibility(&scope, memstore::MAIN).await.unwrap();
+        assert!(!vis.is_forgotten(&part.episode_id), "landed too late");
+    };
+    tokio::join!(forget, land);
+    let vis = now().visibility(&scope, memstore::MAIN).await.unwrap();
+    for e in [&part.episode_id, &record.episode_id] {
+        assert!(vis.is_forgotten(e), "{e} is still read");
+    }
+    let l = row().await;
+    let replaces = &l.session.as_ref().unwrap().replaces;
+    assert!(replaces.contains(&record.episode_id), "{l:?}");
+}
+
 /// A conversation still held for the next flush when its person is forgotten is never written; someone else's, held
 /// beside it, is.
 #[tokio::test(flavor = "multi_thread")]
