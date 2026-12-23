@@ -160,8 +160,62 @@ class Preflight(unittest.TestCase):
         hosts = {t[0] for t in self.lam.invoked["targets"]}
         for h in ("api.ecr.us-east-1.amazonaws.com", "123456789012.dkr.ecr.us-east-1.amazonaws.com",
                   "eks-auth.us-east-1.api.aws", "cp.example.com", "auth.example", "registry.k8s.io",
+                  "glue.us-east-1.amazonaws.com", "s3.us-east-1.amazonaws.com",
+                  "ampup-memory-preflight.s3.us-east-1.amazonaws.com",
                   "bedrock-runtime.us-east-1.amazonaws.com"):
             self.assertIn(h, hosts)
+
+    def test_three_subnets_are_each_tested_and_the_answer_never_waits_for_the_interfaces(self):
+        ec2 = Ec2()
+        ec2.interfaces = [{"NetworkInterfaceId": "eni-1"}]  # Lambda hasn't deleted them yet: a wait would never end
+        three = "subnet-aaaaaaaa,subnet-bbbbbbbb,subnet-cccccccc"
+        out = self.run_preflight(p=props(SubnetIds=three), ec2=ec2)
+        self.assertEqual(out["SubnetIds"], three)
+        self.assertEqual(self.lam.invoked_in, [["subnet-aaaaaaaa"], ["subnet-bbbbbbbb"], ["subnet-cccccccc"]])
+        self.assertEqual(self.lam.configs[-1], {"SubnetIds": [], "SecurityGroupIds": []})
+
+    def test_more_subnets_than_the_reach_test_has_time_for_are_refused_before_it_runs(self):
+        ec2 = Ec2()
+        ec2.subnets.append(subnet("subnet-dddddddd", "us-east-1d", "use1-az4"))
+        four = "subnet-aaaaaaaa,subnet-bbbbbbbb,subnet-cccccccc,subnet-dddddddd"
+        lam = Lambda()
+        msg = self.problems(p=props(SubnetIds=four), ec2=ec2, lam=lam)
+        self.assertIn("SubnetIds has 4 subnets; give two or 3", msg)
+        self.assertEqual(lam.configs, [])
+
+    def test_a_subnet_there_is_no_time_left_to_join_fails_by_name_and_the_function_detaches(self):
+        clock = [1000.0]
+        lam = Lambda()
+        update = lam.update_function_configuration
+
+        def slow_update(FunctionName, VpcConfig):
+            clock[0] += 230 if VpcConfig["SubnetIds"] else 5  # joining a subnet takes minutes; detaching doesn't
+            update(FunctionName, VpcConfig)
+
+        lam.update_function_configuration = slow_update
+        client = getattr(sys.modules["boto3"], "client", None)
+        sys.modules["boto3"].client = lambda name, **_: lam
+        self.addCleanup(setattr, sys.modules["boto3"], "client", client)
+        b.time.time, before = (lambda: clock[0]), b.time.time
+        self.addCleanup(setattr, b.time, "time", before)
+        with self.assertRaises(TimeoutError) as e:
+            b.reach_test(props(), ["subnet-aaaaaaaa", "subnet-bbbbbbbb", "subnet-cccccccc"], deadline=1000.0 + 600)
+        self.assertIn("ran out of time after 2 of 3 subnets", str(e.exception))
+        self.assertEqual(lam.invoked_in, [["subnet-aaaaaaaa"], ["subnet-bbbbbbbb"]])
+        self.assertEqual(lam.configs[-1], {"SubnetIds": [], "SecurityGroupIds": []})
+        self.assertLessEqual(clock[0], 1000.0 + 600)  # done by the deadline, so the stack is answered
+
+    def test_an_image_in_another_region_s_ecr_adds_that_region_s_ecr_hosts(self):
+        image = "123456789012.dkr.ecr.us-east-1.amazonaws.com/ampup/engine@sha256:" + "0" * 64
+        hosts = [t[0] for t in b.reach_targets(props(Region="us-east-2", EngineImage=image))]
+        for h in ("api.ecr.us-east-2.amazonaws.com", "api.ecr.us-east-1.amazonaws.com",
+                  "123456789012.dkr.ecr.us-east-1.amazonaws.com",
+                  "prod-us-east-2-starport-layer-bucket.s3.us-east-2.amazonaws.com",
+                  "prod-us-east-1-starport-layer-bucket.s3.us-east-1.amazonaws.com"):
+            self.assertIn(h, hosts)
+        same = [t[0] for t in b.reach_targets(props())]
+        self.assertEqual(len(same), len(set(same)))  # in the stack's own region nothing is asked twice
+        self.assertEqual(sum("starport" in h for h in same), 1)
 
     def test_an_unreachable_host_is_named_and_the_function_still_detaches(self):
         lam = Lambda(failed=[{"host": "cp.example.com", "port": 443, "why": "the AmpUp control plane",

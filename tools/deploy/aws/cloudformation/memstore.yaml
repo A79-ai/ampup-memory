@@ -151,7 +151,7 @@ Parameters:
     AllowedPattern: "^(subnet-[0-9a-f]{8,17}(,subnet-[0-9a-f]{8,17})*)?$"
     ConstraintDescription: subnet ids separated by commas, no spaces
     Description: >-
-      With VpcId - two or more private subnets in different zones (comma-separated, no spaces) for the cluster and its
+      With VpcId - two or three private subnets in different zones (comma-separated, no spaces) for the cluster and its
       nodes, each with 140 or more free addresses (a /24 is ample) and a default route out through your NAT gateway,
       transit gateway or firewall. The stack checks them, and that they reach AWS and AmpUp, before it makes anything.
   AlbSubnetIds:
@@ -201,7 +201,7 @@ Rules:
     RuleCondition: !Not [!Equals [!Ref VpcId, ""]]
     Assertions:
       - Assert: !Not [!Equals [!Ref SubnetIds, ""]]
-        AssertDescription: VpcId needs SubnetIds, two or more private subnets in different zones.
+        AssertDescription: VpcId needs SubnetIds, two or three private subnets in different zones.
   SubnetsAreForOwnVpc:
     RuleCondition: !Equals [!Ref VpcId, ""]
     Assertions:
@@ -824,9 +824,13 @@ Resources:
       ManagedPolicyArns:
         - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
 
+  # Deleted before ReachFunction and its role (DependsOn): Lambda deletes the reach test's network interfaces with
+  # that role, up to 20 minutes after the test, and the group can't go while one holds it. CloudFormation retries the
+  # group's delete meanwhile; were the role deleted first, the interfaces would stay and the delete would fail.
   ReachSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Condition: OwnVpc
+    DependsOn: [ReachFunction, ReachRole]
     Properties:
       GroupDescription: memstore preflight - no inbound, for the reach test
       VpcId: !Ref VpcId

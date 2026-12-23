@@ -33,17 +33,17 @@ EDITS = [
     AllowedPattern: "^(subnet-[0-9a-f]{8,17}(,subnet-[0-9a-f]{8,17})*)?$"
     ConstraintDescription: subnet ids separated by commas, no spaces
     Description: >-
-      With VpcId - two or more private subnets in different zones (comma-separated, no spaces) for the cluster and its''',
+      With VpcId - two or three private subnets in different zones (comma-separated, no spaces) for the cluster and its''',
      '''  SubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
     Description: >-
-      Two or more private subnets of VpcId, in different zones, for the cluster and its'''),
+      Two or three private subnets of VpcId, in different zones, for the cluster and its'''),
     # A VPC is always given: the rules for an empty one go, and one checks the subnets are the VPC's.
     ('''  OwnVpcHasSubnets:
     RuleCondition: !Not [!Equals [!Ref VpcId, ""]]
     Assertions:
       - Assert: !Not [!Equals [!Ref SubnetIds, ""]]
-        AssertDescription: VpcId needs SubnetIds, two or more private subnets in different zones.
+        AssertDescription: VpcId needs SubnetIds, two or three private subnets in different zones.
   SubnetsAreForOwnVpc:
     RuleCondition: !Equals [!Ref VpcId, ""]
     Assertions:
