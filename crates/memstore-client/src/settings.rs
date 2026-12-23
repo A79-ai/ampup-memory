@@ -216,6 +216,46 @@ const DAYS_OR_OFF: Kind<u64> = Kind {
     },
 };
 
+/// Whose models are called, in lower case.
+const PROVIDER: Kind<&'static str> = Kind {
+    expected: "openrouter, openrouter-batch, openai, ollama, anthropic, gemini, claude, codex, command, bedrock, \
+               vertex, cortex or off",
+    parse: |v| {
+        const PROVIDERS: [&str; 13] = [
+            "openrouter",
+            "openrouter-batch",
+            "openai",
+            "ollama",
+            "anthropic",
+            "gemini",
+            "claude",
+            "codex",
+            "command",
+            "bedrock",
+            "vertex",
+            "cortex",
+            "off",
+        ];
+        PROVIDERS.into_iter().find(|p| v.eq_ignore_ascii_case(p))
+    },
+};
+
+/// Whether a role calls a model. A provider's name, which each role once took, reads as on: [`adopt_roles`] has
+/// refused one that isn't every role's.
+const ROLE_SWITCH: Kind<bool> = Kind {
+    expected: "on or off",
+    parse: |v| (SWITCH.parse)(v).or_else(|| (PROVIDER.parse)(v).map(|_| true)),
+};
+
+const DECISIONS: Kind<&'static str> = Kind {
+    expected: "openai, openrouter or off",
+    parse: |v| {
+        ["openai", "openrouter", "off"]
+            .into_iter()
+            .find(|p| v.eq_ignore_ascii_case(p))
+    },
+};
+
 const TEXT: Kind<String> = Kind {
     expected: "text",
     parse: |v| Some(v.to_string()),
@@ -351,6 +391,29 @@ settings! {
     ADMIN_URL = "AMPUP_MEMORY_ADMIN_URL": String, TEXT, None, plain, "The server `ampup-memory-client admin` administers, with AMPUP_MEMORY_ADMIN_KEY; unset, the one saved by admin login.";
     ADMIN_ALLOW_HTTP = "AMPUP_MEMORY_ADMIN_ALLOW_HTTP": bool, SWITCH, Some(false), plain, "Let the client send AMPUP_MEMORY_ADMIN_KEY to another machine over plain http.";
     // Models.
+    LLM = "AMPUP_MEMORY_LLM": &'static str, PROVIDER, None, plain, "Whose models every role calls, or off; unset, OpenRouter's where there is an OPENROUTER_API_KEY.";
+    LLM_MODEL = "AMPUP_MEMORY_LLM_MODEL": String, TEXT, None, plain, "The one model every role calls; unset, the provider's small one, and its strong one to learn and compile.";
+    LLM_URL = "AMPUP_MEMORY_LLM_URL": String, TEXT, None, plain, "The address models are called at; unset, the provider's own. Alone, it means openai at that address.";
+    LLM_KEY = "AMPUP_MEMORY_LLM_KEY": String, TEXT, None, secret, "The key the models' address is sent; unset, the provider's own variable, for the provider's own address alone.";
+    LLM_KEY_FILE = "AMPUP_MEMORY_LLM_KEY_FILE": String, TEXT, None, plain, "A file holding AMPUP_MEMORY_LLM_KEY.";
+    LLM_REGION = "AMPUP_MEMORY_LLM_REGION": String, TEXT, None, plain, "The region models run in on bedrock (unset, AWS_REGION, else us-east-1) and vertex (unset, global).";
+    LLM_COMMAND = "AMPUP_MEMORY_LLM_COMMAND": String, TEXT, None, plain, "What command runs for each call; unset, claude or codex, whichever is installed. Alone, it means command.";
+    LLM_CONTEXT = "AMPUP_MEMORY_LLM_CONTEXT": u32, positive(), Some(32_768), plain, "The context Ollama loads a model with, in tokens.";
+    EXTRACT = "AMPUP_MEMORY_EXTRACT": &'static str, PROVIDER, None, plain, "AMPUP_MEMORY_LLM by its first name, which installs in the field carry: with it, facts are judged by a decisions model alone.";
+    EXTRACT_MODEL = "AMPUP_MEMORY_EXTRACT_MODEL": String, TEXT, None, plain, "The model that extracts, shares, compiles, dreams and replays, as installs in the field name it.";
+    ADVICE_MODEL = "AMPUP_MEMORY_ADVICE_MODEL": String, TEXT, None, plain, "The model that learns advice and compiles skills; unset, AMPUP_MEMORY_LLM_MODEL, else the provider's strong one.";
+    ADVICE = "AMPUP_MEMORY_ADVICE": bool, ROLE_SWITCH, Some(true), plain, "Learn advice; off also stops judging, unless AMPUP_MEMORY_JUDGE is on.";
+    ADVICE_ROUTE = "AMPUP_MEMORY_ADVICE_ROUTE": bool, ROLE_SWITCH, Some(true), plain, "Route get_advice, keep what people say and fold profiles.";
+    COMPILE = "AMPUP_MEMORY_COMPILE": bool, ROLE_SWITCH, Some(true), plain, "Compile skills from documents.";
+    DREAM = "AMPUP_MEMORY_DREAM": bool, ROLE_SWITCH, Some(true), plain, "Dream, on a schedule or asked for.";
+    JUDGE = "AMPUP_MEMORY_JUDGE": bool, ROLE_SWITCH, None, plain, "Judge sessions and runs; unset, as AMPUP_MEMORY_ADVICE.";
+    GRADE = "AMPUP_MEMORY_GRADE": bool, ROLE_SWITCH, Some(true), plain, "Grade requests with the chat model; off, with the decisions model.";
+    ANSWER = "AMPUP_MEMORY_ANSWER": &'static str, PROVIDER, None, plain, "Whose model answers ask_memory; unset or off, none does.";
+    ANSWER_MODEL = "AMPUP_MEMORY_ANSWER_MODEL": String, TEXT, None, plain, "The model that answers ask_memory; alone, a Gemini model on Vertex AI.";
+    DECIDE = "AMPUP_MEMORY_DECIDE": &'static str, DECISIONS, None, plain, "Whose decisions model is asked, or off; unset, the one on the route models take.";
+    DECIDE_MODEL = "AMPUP_MEMORY_DECIDE_MODEL": String, TEXT, None, plain, "The decisions model.";
+    DECIDE_URL = "AMPUP_MEMORY_DECIDE_URL": String, TEXT, None, plain, "The address the decisions model is asked at; unset, its vendor's own.";
+    DECIDE_KEY = "AMPUP_MEMORY_DECIDE_KEY": String, TEXT, None, secret, "The key the decisions model's address is sent; unset, its vendor's variable, for the vendor's own address alone.";
     EXTRACT_PARALLEL = "AMPUP_MEMORY_EXTRACT_PARALLEL": usize, positive(), Some(8), plain, "Extraction requests in flight at once.";
     MODEL_TIMEOUT_SECS = "AMPUP_MEMORY_MODEL_TIMEOUT_SECS": u64, whole(), Some(600), plain, "The longest one model request or CLI run may take, reply included.";
     // Embeddings and search.
@@ -533,11 +596,18 @@ pub(crate) fn say_unreadable() {
 pub const MIN_EMBED_INPUT_BYTES: usize = 3_000;
 
 /// Refuses to go on where a setting's value doesn't parse, or a setting that restricted something is gone
-/// ([`Gone::Refused`]): one error naming every such setting. The engine calls it first in `main`, before anything
-/// reads a setting.
+/// ([`Gone::Refused`]), or a role's own model settings would send its calls somewhere else than before
+/// ([`adopt_roles`]): one error naming every such setting. The engine calls it first in `main`, before anything reads
+/// a setting; a client or a hook, which calls no model, never says a word of those.
 pub fn check() -> Result<(), String> {
     let mut wrong: Vec<String> = TABLE.iter().filter_map(|s| s.wrong()).collect();
     wrong.extend(found().refused.iter().cloned());
+    let mut roles = Found::default();
+    adopt_roles(&mut roles);
+    for n in &roles.notes {
+        eprintln!("{}: {n}", crate::naming::BIN);
+    }
+    wrong.extend(roles.refused);
     match wrong.is_empty() {
         true => Ok(()),
         false => Err(format!(
@@ -1491,6 +1561,9 @@ pub fn removed_notes() -> &'static [String] {
 
 /// What is said of setting `name` (its new name) if it is gone, for a support report on another process's settings.
 pub fn removed_note(name: &str) -> Option<String> {
+    if let Some(note) = role_note(name) {
+        return Some(note);
+    }
     let (_, gone) = REMOVED.iter().find(|(n, _)| *n == name)?;
     Some(match gone {
         Gone::Now(now) => format!("{name} is no longer a setting: {now}"),
@@ -1561,6 +1634,253 @@ pub(crate) unsafe fn adopt_removed() {
         eprintln!("{}: {n}", crate::naming::BIN);
     }
     let _ = FOUND.set(found);
+}
+
+/// The roles that each had a provider, address, key, region, command and model of their own. All call the models
+/// `AMPUP_MEMORY_LLM` names now; these names are still read for two releases, and only where nothing goes anywhere
+/// else for it ([`adopt_roles`]).
+const ROLES: [&str; 9] = [
+    "EXTRACT",
+    "ADVICE",
+    "ADVICE_ROUTE",
+    "COMPILE",
+    "DREAM",
+    "JUDGE",
+    "GRADE",
+    "REPLAY",
+    "ANSWER",
+];
+/// What a role's provider was reached with, now `AMPUP_MEMORY_LLM_…`.
+const REACHED_WITH: [&str; 5] = ["URL", "KEY", "KEY_FILE", "REGION", "COMMAND"];
+/// The roles whose own model is still read for them alone, and the setting that names it now.
+const ROLE_MODELS: [(&str, &str); 7] = [
+    ("COMPILE", "ADVICE_MODEL"),
+    ("ADVICE_ROUTE", "LLM_MODEL"),
+    ("DREAM", "LLM_MODEL"),
+    ("JUDGE", "LLM_MODEL"),
+    ("GRADE", "LLM_MODEL"),
+    ("REPLAY", "LLM_MODEL"),
+    ("AGGREGATE", "LLM_MODEL"),
+];
+
+/// What `AMPUP_MEMORY_<name>` is set to, trimmed; none where it is blank.
+fn env(name: &str) -> Option<String> {
+    let v = std::env::var(format!("{}{name}", crate::naming::ENV_PREFIX)).ok()?;
+    Some(v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// `AMPUP_MEMORY_<role>_KEY`, else what the file `AMPUP_MEMORY_<role>_KEY_FILE` names holds.
+fn env_key(role: &str) -> Option<String> {
+    env(&format!("{role}_KEY")).or_else(|| {
+        let held = std::fs::read_to_string(env(&format!("{role}_KEY_FILE"))?).ok()?;
+        Some(held.trim().to_string()).filter(|k| !k.is_empty())
+    })
+}
+
+/// The key the models' address is sent: [`LLM_KEY`], else what [`LLM_KEY_FILE`] holds.
+pub fn llm_key() -> Option<String> {
+    env_key("LLM")
+}
+
+/// `AMPUP_MEMORY_EXTRACT_<what>` (`URL`, `KEY`, which its `_FILE` gives too, `REGION` or `COMMAND`): what every
+/// role's models were reached with before `AMPUP_MEMORY_LLM_<what>`. Read for two releases.
+pub fn extract_with(what: &str) -> Option<String> {
+    reached_with("EXTRACT", what)
+}
+
+/// The address `ask_memory`'s model was reached at by a setting of its own. Read for two releases.
+pub fn answer_url() -> Option<String> {
+    reached_with("ANSWER", "URL")
+}
+
+fn reached_with(role: &str, what: &str) -> Option<String> {
+    match what {
+        "KEY" => env_key(role),
+        what => env(&format!("{role}_{what}")),
+    }
+}
+
+/// The model `role` (of [`ROLE_MODELS`]) was given by its own setting. Read for two releases.
+pub fn role_model(role: &str) -> Option<String> {
+    debug_assert!(ROLE_MODELS.iter().any(|(r, _)| *r == role), "{role}");
+    env(&format!("{role}_MODEL"))
+}
+
+/// [`removed_note`] of a role's own model setting.
+fn role_note(name: &str) -> Option<String> {
+    let setting = name.strip_prefix(crate::naming::ENV_PREFIX)?;
+    if let Some((_, into)) = ROLE_MODELS
+        .iter()
+        .find(|(r, _)| setting.strip_suffix("_MODEL") == Some(r))
+    {
+        return Some(format!(
+            "{name} is AMPUP_MEMORY_{into} now, one model for several roles: until the old name stops working, in a \
+             later release, it still names this role's alone"
+        ));
+    }
+    let (role, what) = ROLES.iter().find_map(|r| {
+        let what = setting.strip_prefix(r)?.strip_prefix('_')?;
+        REACHED_WITH.contains(&what).then_some((*r, what))
+    })?;
+    let also = match role {
+        "EXTRACT" if !matches!(what, "KEY_FILE" | "REGION") => {
+            ", with AMPUP_MEMORY_LLM in place of AMPUP_MEMORY_EXTRACT"
+        }
+        _ => "",
+    };
+    Some(format!(
+        "{name} is AMPUP_MEMORY_LLM_{what} now (set that instead{also}: the old name stops working in a later release)"
+    ))
+}
+
+/// Whether `role`, whose own setting names provider `v`, calls it now that every role calls `provider`.
+fn calls(role: &str, v: &str, provider: Option<&str>) -> bool {
+    // OpenRouter's Batch API is OpenRouter; what waits on an answer never went through it.
+    let vendor = |p: &str| p.trim_end_matches("-batch").to_string();
+    match role {
+        "ANSWER" | "ADVICE_ROUTE" | "DREAM" | "REPLAY" => provider.map(vendor) == Some(vendor(v)),
+        _ => provider == Some(v),
+    }
+}
+
+fn elsewhere(role: &str, v: &str, by: &str, provider: Option<&str>) -> String {
+    const P: &str = crate::naming::ENV_PREFIX;
+    format!(
+        "{P}{role} names a provider ({v}) that isn't {P}{by}'s ({}): every role calls the one {P}LLM names now, so \
+         set that, turn off the roles that must not call it (as {P}JUDGE=off), and remove {P}{role} or set it to on",
+        provider.unwrap_or("unset")
+    )
+}
+
+/// Refuses a role whose own setting names another provider than `provider`, which `llm.json` or the environment has
+/// every role call ([`adopt_roles`] sees the environment alone).
+pub fn named_elsewhere(provider: &str) -> Option<String> {
+    ROLES
+        .into_iter()
+        .filter(|r| !matches!(*r, "EXTRACT" | "ANSWER"))
+        .find_map(|role| {
+            let v = env(role)?.to_ascii_lowercase();
+            let named = (PROVIDER.parse)(&v).is_some() && (SWITCH.parse)(&v).is_none();
+            (named && !calls(role, &v, Some(provider)))
+                .then(|| elsewhere(role, &v, "LLM", Some(provider)))
+        })
+}
+
+/// Says which of the roles' own settings are set, and refuses those by which a role's calls, or a key, would go
+/// somewhere else than before now that every role calls the one provider: each such refusal names both settings.
+/// Nothing is written to the environment: what reads the old names reads them where they stand.
+fn adopt_roles(found: &mut Found) {
+    const P: &str = crate::naming::ENV_PREFIX;
+    let lower = |name: &str| env(name).map(|v| v.to_ascii_lowercase());
+    let (extract, llm) = (lower("EXTRACT"), lower("LLM"));
+    if let (Some(e), Some(l)) = (&extract, &llm)
+        && e != l
+    {
+        found.refused.push(format!(
+            "{P}EXTRACT and {P}LLM, the same setting by two names, say different things: remove {P}EXTRACT"
+        ));
+    }
+    // With its first name set, none of the family's other settings was ever read: one that would be now is refused.
+    for what in ["URL", "KEY", "COMMAND", "MODEL"] {
+        let (old, new) = (reached_with("EXTRACT", what), reached_with("LLM", what));
+        // Nothing set before this read it: `LLM_KEY_FILE` holds the key of whichever name is set.
+        let file = what == "KEY" && old.is_none() && env("LLM_KEY").is_none();
+        if new.is_some() && new != old && !file && (extract.is_some() || old.is_some()) {
+            found.refused.push(match &old {
+                Some(_) => format!(
+                    "{P}EXTRACT_{what} and {P}LLM_{what} say different things: remove {P}EXTRACT_{what}"
+                ),
+                None => format!(
+                    "{P}LLM_{what} isn't read beside {P}EXTRACT: set {P}LLM in place of {P}EXTRACT"
+                ),
+            });
+        }
+    }
+    if let (Some(old), Some(new)) = (env("EXTRACT_REGION"), env("LLM_REGION"))
+        && old != new
+    {
+        found.refused.push(format!(
+            "{P}EXTRACT_REGION and {P}LLM_REGION say different things: remove {P}EXTRACT_REGION"
+        ));
+    }
+
+    // Whose models every role calls, by which setting.
+    let (by, provider) = match (extract, llm) {
+        (Some(e), _) => ("EXTRACT", Some(e)),
+        (None, Some(l)) => ("LLM", Some(l)),
+        _ if env("LLM_URL").is_some() => ("LLM_URL", Some("openai".to_string())),
+        _ if env("LLM_COMMAND").is_some() => ("LLM_COMMAND", Some("command".to_string())),
+        _ if env_key("EXTRACT").is_some()
+            || std::env::var("OPENROUTER_API_KEY").is_ok_and(|k| !k.trim().is_empty()) =>
+        {
+            ("LLM", Some("openrouter".to_string()))
+        }
+        _ => ("LLM", None),
+    };
+    for role in ROLES {
+        let given = lower(role);
+        let named = given.as_deref().filter(|v| (SWITCH.parse)(v).is_none());
+        let off = given.as_deref().and_then(SWITCH.parse) == Some(false);
+        // `ask_memory` may be answered by another provider: with that one's own key, never this one's.
+        let same = role == "EXTRACT" || named.is_none_or(|v| calls(role, v, provider.as_deref()));
+        if role == "REPLAY" && off {
+            found.refused.push(format!(
+                "{P}REPLAY is no longer a setting: a replay is only ever asked for by a person, on the models the \
+                 other roles call; {P}LLM=off offers none"
+            ));
+        } else if role == "REPLAY" && given.is_some() && same {
+            found.notes.push(format!(
+                "{P}REPLAY is no longer a setting: replays are asked on the models {P}LLM names"
+            ));
+        } else if let Some(v) = named
+            && !matches!(role, "EXTRACT" | "ANSWER")
+            && (PROVIDER.parse)(v).is_some()
+        {
+            match same {
+                true => found.notes.push(format!(
+                    "{P}{role} is on or off now, and {P}LLM names the provider (a provider's name here stops working \
+                     in a later release)"
+                )),
+                false => found.refused.push(elsewhere(role, v, by, provider.as_deref())),
+            }
+        }
+        for what in REACHED_WITH {
+            let name = format!("{role}_{what}");
+            if env(&name).is_none() {
+                continue;
+            }
+            let kind = what.trim_end_matches("_FILE");
+            let every = reached_with("EXTRACT", kind).or_else(|| reached_with("LLM", kind));
+            // Nothing reads it: the role is off, or nothing answers.
+            let idle = off || (role == "ANSWER" && given.is_none());
+            if role == "EXTRACT" || idle || (same && reached_with(role, kind) == every) {
+                // The engine asks for this one, where answers went to their provider's own address before.
+                if (role, what) != ("ANSWER", "URL") {
+                    found.notes.extend(role_note(&format!("{P}{name}")));
+                }
+            } else if role == "ANSWER" && !same {
+                found.refused.push(format!(
+                    "{P}{name} is no longer a setting: where {P}ANSWER names another provider than {P}{by}, it is \
+                     reached at its own address with its own variable (OPENROUTER_API_KEY, OPENAI_API_KEY, ...)"
+                ));
+            } else {
+                found.refused.push(format!(
+                    "{P}{name} isn't what {P}LLM_{kind} says: every role's calls go to one address with one key now, \
+                     so set {P}LLM_{kind} for them all, or remove {P}{name}"
+                ));
+            }
+        }
+    }
+    for (role, into) in ROLE_MODELS {
+        let name = format!("{role}_MODEL");
+        match (env(&name), env(into)) {
+            (Some(old), Some(new)) if old != new => found.refused.push(format!(
+                "{P}{name} and {P}{into}, which took it over, say different things: remove {P}{name}"
+            )),
+            (Some(_), _) => found.notes.extend(role_note(&format!("{P}{name}"))),
+            (None, _) => {}
+        }
+    }
 }
 
 /// `constant`, or in a debug build what `AMPUP_MEMORY_TEST` gives `key`: a number that is no setting, but that a test

@@ -1191,11 +1191,10 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
     let (url, asked) = crate::access_flow::stand_in_model(move |prompt| dreamed(prompt, tag)).await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
-        std::env::set_var("AMPUP_MEMORY_ADVICE", "openai");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_ADVICE_KEY", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1639,11 +1638,10 @@ async fn an_imported_skill_s_revision_goes_with_its_sessions() {
     .await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
-        std::env::set_var("AMPUP_MEMORY_ADVICE", "openai");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_ADVICE_KEY", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1854,12 +1852,11 @@ async fn an_org_s_context_proposal_goes_with_its_runs() {
     .await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
         std::env::set_var("AMPUP_MEMORY_CONTEXT_REVIEW_SECS", "0");
-        std::env::set_var("AMPUP_MEMORY_ADVICE", "openai");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_ADVICE_KEY", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();

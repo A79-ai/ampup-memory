@@ -11553,14 +11553,16 @@ async fn a_replay_reaches_only_the_traces_readers() {
     }
     use std::sync::atomic::Ordering;
     let (url, asked) = replay_model().await;
-    // SAFETY: this test runs in a process of its own (`own_process`), before its server starts. Every other role is
-    // off: the stand-in is replay's alone, and no background work asks it.
+    // SAFETY: this test runs in a process of its own (`own_process`), before its server starts. Every role that can
+    // be is off, so no background work asks the stand-in.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_LLM", "off");
-        std::env::set_var("AMPUP_MEMORY_REPLAY", "openai");
-        std::env::set_var("AMPUP_MEMORY_REPLAY_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_REPLAY_MODEL", "replay-stub");
-        std::env::set_var("AMPUP_MEMORY_REPLAY_KEY", "stub");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "replay-stub");
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stub");
+        for role in ["ADVICE", "ADVICE_ROUTE", "COMPILE", "DREAM", "GRADE"] {
+            std::env::set_var(format!("AMPUP_MEMORY_{role}"), "off");
+        }
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -11968,9 +11970,8 @@ async fn a_local_server_keeps_each_named_users_notes_from_the_others() {
         dir.path(),
         port,
         &[
-            ("AMPUP_MEMORY_LLM", "off"),
-            ("AMPUP_MEMORY_ADVICE_ROUTE", "openai"),
-            ("AMPUP_MEMORY_ADVICE_ROUTE_URL", &route),
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", &route),
             ("AMPUP_MEMORY_MODEL_CACHE", "off"),
             ("AMPUP_MEMORY_DECIDE", "off"),
         ],

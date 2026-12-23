@@ -989,7 +989,7 @@ pub async fn serve_with(
         });
     }
     // Sessions left open end once idle, and ended sessions that were routed advice are judged by the judge model
-    // (`crate::sessions`; a small one, `AMPUP_MEMORY_JUDGE_MODEL`), every `AMPUP_MEMORY_SESSION_SWEEP_SECS` (default 60).
+    // (`crate::sessions`; a small one), every `AMPUP_MEMORY_SESSION_SWEEP_SECS` (default 60).
     {
         let st = state.clone();
         let every = Duration::from_secs(crate::settings::SESSION_SWEEP_SECS.get());
@@ -1205,19 +1205,17 @@ pub async fn serve_with(
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
     // the facts table directly, keyword only, rather than the port staying closed.
-    // Engine extraction (`AMPUP_MEMORY_EXTRACT`, by default Claude Haiku 5.5 on OpenRouter): what a scope schema's
+    // Engine extraction (`AMPUP_MEMORY_LLM`, by default Claude Haiku 5.5 on OpenRouter): what a scope schema's
     // `extract` section names turns into facts within a few seconds, read by the model once per episode; the rest
     // too, goal-blind, where that is on.
     let extractor = crate::extract::Extractor::from_env()?;
     if extractor.is_none() {
-        let off =
-            std::env::var("AMPUP_MEMORY_EXTRACT").is_ok_and(|v| v.eq_ignore_ascii_case("off"));
         eprintln!(
             "{}: nothing is extracted",
-            if off {
+            if crate::settings::EXTRACT.given() == Some("off") {
                 "extraction is off (AMPUP_MEMORY_EXTRACT=off)"
             } else {
-                "no extraction model (OPENROUTER_API_KEY, AMPUP_MEMORY_LLM, or AMPUP_MEMORY_EXTRACT)"
+                "no model (OPENROUTER_API_KEY or AMPUP_MEMORY_LLM)"
             }
         );
     }
@@ -12962,7 +12960,7 @@ async fn skill_review_op(
             }
             let s = one().await?;
             let Some(cx) = crate::extract::Extractor::advice_from_env()? else {
-                return Err(bad("no learning model is set here (AMPUP_MEMORY_ADVICE)"));
+                return Err(bad("no learning model is set here (AMPUP_MEMORY_LLM)"));
             };
             let all = sessions().await?;
             let mut p = rs::review(store, scope, who, &cx, &s, &all, learns)
@@ -20390,14 +20388,12 @@ enum Answerer {
     Gemini(String),
 }
 
-/// What answers `ask_memory`, read on each call; None turns the tool off. `AMPUP_MEMORY_ANSWER` names a backend
+/// What answers `ask_memory`, read on each call; None turns the tool off. `AMPUP_MEMORY_ANSWER` names a provider
 /// (`off`: none); else `AMPUP_MEMORY_ANSWER_MODEL` alone is a Gemini model on Vertex AI, as before it was.
 fn answerer() -> Option<Answerer> {
     match crate::extract::Extractor::answer_from_env() {
         Ok(Some(x)) => Some(Answerer::Model(x)),
-        Ok(None) if std::env::var("AMPUP_MEMORY_ANSWER").is_ok_and(|v| !v.trim().is_empty()) => {
-            None
-        }
+        Ok(None) if crate::settings::ANSWER.given().is_some() => None,
         Ok(None) => answer_model().map(Answerer::Gemini),
         Err(e) => {
             eprintln!("ask_memory is off: AMPUP_MEMORY_ANSWER: {e:#}");
@@ -20407,9 +20403,9 @@ fn answerer() -> Option<Answerer> {
 }
 
 /// `AMPUP_MEMORY_ANSWER_MODEL` (GCP: a Gemini model on Vertex AI) turns on `ask_memory` where
-/// `AMPUP_MEMORY_ANSWER` names no backend ([`answerer`]).
+/// `AMPUP_MEMORY_ANSWER` names no provider ([`answerer`]).
 fn answer_model() -> Option<String> {
-    std::env::var("AMPUP_MEMORY_ANSWER_MODEL").ok().filter(|m| {
+    crate::settings::ANSWER_MODEL.given().filter(|m| {
         !m.is_empty()
             && m.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
@@ -24184,13 +24180,10 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
     }
 }
 
-/// The model that finds what enough people said to share it: the extraction model, or a stronger one
-/// (`AMPUP_MEMORY_AGGREGATE_MODEL`).
+/// The model that finds what enough people said to share it: the extraction model, unless
+/// `AMPUP_MEMORY_AGGREGATE_MODEL`, read for two releases, names another.
 fn summariser(ex: &crate::extract::Extractor) -> crate::extract::Extractor {
-    match std::env::var("AMPUP_MEMORY_AGGREGATE_MODEL")
-        .ok()
-        .filter(|m| !m.is_empty())
-    {
+    match crate::settings::role_model("AGGREGATE") {
         Some(m) => ex.with_model(&m),
         None => ex.clone(),
     }

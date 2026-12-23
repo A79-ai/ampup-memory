@@ -81,7 +81,7 @@ ampup-memory personal init [--dir DIR] [--port P] [--keyed-port K]
    | `claude` | Claude Code's `claude` on the `PATH`, signed in; your plan's usage applies | `haiku` |
    | `codex` | Codex's `codex` on the `PATH`, signed in; your plan's usage applies | Codex's own |
    | `openrouter` | `OPENROUTER_API_KEY` | `anthropic/claude-haiku-5.5` |
-   | `openai` | `OPENAI_API_KEY` (none for an OpenAI-compatible server of your own at `--model-url`) | `gpt-5-mini` |
+   | `openai` | `OPENAI_API_KEY`; for an OpenAI-compatible server of your own at `--model-url`, its key, if it takes one, as `AMPUP_MEMORY_LLM_KEY` | `gpt-5-mini` |
    | `anthropic` | `ANTHROPIC_API_KEY` | `claude-haiku-5-5` |
 
    For `claude` and `codex` the engine saves the path the CLI is found at on your `PATH` and runs it for each model

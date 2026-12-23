@@ -1626,10 +1626,10 @@ async fn a_dream_gives_a_name_two_records_share_once() {
     let (url, _) = eager_model().await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
-        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let env = start().await;
     let eng = "group:o1.eng";
@@ -1729,10 +1729,10 @@ async fn a_dream_proposes_merging_ids_the_model_calls_one_person() {
     .await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
-        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let env = start().await;
     let eng = "group:o1.eng";
@@ -1826,10 +1826,10 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
     let (url, asked) = eager_model().await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
-        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let env = start().await;
     let (eng, sales) = ("group:o1.eng", "group:o1.sales");
@@ -2427,10 +2427,10 @@ async fn a_dream_decision_left_waiting_applies_on_its_own() {
     // SAFETY: alone in its process.
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
-        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
     let acme = Scope::org("acme").unwrap();
@@ -2541,10 +2541,10 @@ async fn an_org_admin_reviews_the_whole_orgs_dream_and_a_member_none() {
     // SAFETY: alone in its process.
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
-        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
     let acme = Scope::org("acme").unwrap();
@@ -2714,10 +2714,10 @@ async fn a_dream_merges_an_id_spelled_two_ways_for_its_audience_alone() {
     // SAFETY: alone in its process.
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
-        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
     let acme = Scope::org("acme").unwrap();

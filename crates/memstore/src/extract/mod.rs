@@ -100,6 +100,7 @@ mod statements;
 pub mod train_log;
 pub mod worth;
 
+use crate::settings;
 use crate::{
     Closure, Episode, Extraction, FAILED_TRY, Fact, FactId, MAIN, Principal, Scope, Store,
 };
@@ -630,7 +631,7 @@ impl Usage {
     }
 }
 
-/// Which of a backend's default models a role gets when its `_MODEL` is unset. The strongest is spent only where
+/// Which of a backend's default models a role gets when no setting names its model. The strongest is spent only where
 /// the memory learns, rarely and once for many later tasks: compiling AIP procedures and learning advice. What
 /// runs per episode, per session or per call runs small: extracting facts, judging a session, routing a task to
 /// its advice. Backends without a known pair keep their one default for both.
@@ -664,112 +665,67 @@ impl Extractor {
         }
     }
 
-    /// The extractor the environment configures, if any.
+    /// A role's model, on the route every role's takes ([`llm::Route`]): None where nothing names a provider, or
+    /// `off` does.
+    fn role(route: Option<llm::Route>, tier: Tier) -> Result<Option<Self>> {
+        route
+            .filter(|r| r.provider != "off")
+            .map(|r| Self::on(r, tier))
+            .transpose()
+    }
+
+    /// The model that extracts facts (and shares what enough people said): `AMPUP_MEMORY_EXTRACT_MODEL`, else every
+    /// role's (`AMPUP_MEMORY_LLM_MODEL`), else the provider's small one (Claude Haiku 5.5 on OpenRouter and Anthropic).
     pub fn from_env() -> Result<Option<Self>> {
-        Self::from_vars(
-            "AMPUP_MEMORY_EXTRACT",
-            |k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()),
-            Tier::Small,
-        )
+        Self::role(Self::after_extraction(None), Tier::Small)
+    }
+
+    /// Every role's route, with `model`, else the model `AMPUP_MEMORY_EXTRACT_MODEL` names.
+    fn after_extraction(model: Option<String>) -> Option<llm::Route> {
+        let model = model.or_else(|| settings::EXTRACT_MODEL.given());
+        llm::Route::of_roles().map(|r| r.with_model(model))
     }
 
     /// The model that compiles a scope's skill library and its AIP step graphs (`crate::compile`):
-    /// `AMPUP_MEMORY_COMPILE` and its `_MODEL`, `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the
-    /// extractor's (`AMPUP_MEMORY_EXTRACT…`), then to the same default. `AMPUP_MEMORY_COMPILE=off` turns compiling off.
+    /// `AMPUP_MEMORY_ADVICE_MODEL`, as learning's, else extraction's where one is named, else the provider's strong
+    /// one (Claude Opus 5.5 on OpenRouter and Anthropic). `AMPUP_MEMORY_COMPILE=off` turns compiling off.
     pub fn compile_from_env() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        Self::from_vars(
-            "AMPUP_MEMORY_COMPILE",
-            |k| {
-                var(k)
-                    .or_else(|| var(&k.replacen("AMPUP_MEMORY_COMPILE", "AMPUP_MEMORY_EXTRACT", 1)))
-            },
-            Tier::Strong,
-        )
+        if !settings::COMPILE.get() {
+            return Ok(None);
+        }
+        let model = settings::role_model("COMPILE").or_else(|| settings::ADVICE_MODEL.given());
+        Self::role(Self::after_extraction(model), Tier::Strong)
     }
 
-    /// The model that learns advice from runs and judges them (`crate::advice`, `crate::advice_loop`):
-    /// `AMPUP_MEMORY_ADVICE` and its `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to compile's
-    /// (`AMPUP_MEMORY_COMPILE…`), then to the extractor's, so learning stays on the backend and credentials a
-    /// deployment chose. Its model is `AMPUP_MEMORY_ADVICE_MODEL` alone, else the backend's strong default (Claude
-    /// Opus 5.5 on OpenRouter and Anthropic): learning is a few long calls that need the strongest model, and
-    /// never the small one extraction runs on. `AMPUP_MEMORY_ADVICE=off` turns learning off; `AMPUP_MEMORY_COMPILE=off`
-    /// turns compiling off alone, so learning skips it for the extractor's backend.
+    /// The model that learns advice from runs (`crate::advice`, `crate::advice_loop`): `AMPUP_MEMORY_ADVICE_MODEL`,
+    /// else every role's, else the provider's strong one: learning is a few long calls that need the strongest
+    /// model, and never the small one extraction runs on. `AMPUP_MEMORY_ADVICE=off` turns learning off.
     pub fn advice_from_env() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        Self::from_vars(
-            "AMPUP_MEMORY_ADVICE",
-            |k| {
-                var(k).or_else(|| {
-                    (k != "AMPUP_MEMORY_ADVICE_MODEL")
-                        .then(|| {
-                            var(&k.replacen("AMPUP_MEMORY_ADVICE", "AMPUP_MEMORY_COMPILE", 1))
-                                .filter(|v| {
-                                    k != "AMPUP_MEMORY_ADVICE" || !v.eq_ignore_ascii_case("off")
-                                })
-                                .or_else(|| {
-                                    var(&k.replacen(
-                                        "AMPUP_MEMORY_ADVICE",
-                                        "AMPUP_MEMORY_EXTRACT",
-                                        1,
-                                    ))
-                                })
-                        })
-                        .flatten()
-                })
-            },
+        if !settings::ADVICE.get() {
+            return Ok(None);
+        }
+        let route = llm::Route::of_roles();
+        Self::role(
+            route.map(|r| r.with_model(settings::ADVICE_MODEL.given())),
             Tier::Strong,
         )
     }
 
-    /// The model a dream judges with (`crate::dream`): `AMPUP_MEMORY_DREAM` and its `_MODEL`, `_URL`, `_REGION`, `_KEY`
-    /// and `_KEY_FILE`, each falling back to the extractor's (`AMPUP_MEMORY_EXTRACT…`), then to the backend's small
-    /// default (Claude Haiku 5.5 on OpenRouter and Anthropic). `AMPUP_MEMORY_DREAM=off` turns dreaming off.
+    /// The model a dream judges with (`crate::dream`): extraction's. A pass waits on its answers: never through the
+    /// Batch API. `AMPUP_MEMORY_DREAM=off` turns dreaming off.
     pub fn dream_from_env() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        Self::from_vars(
-            "AMPUP_MEMORY_DREAM",
-            |k| {
-                let v = var(k)
-                    .or_else(|| var(&k.replacen("AMPUP_MEMORY_DREAM", "AMPUP_MEMORY_EXTRACT", 1)));
-                // A pass waits on its answers: never through the Batch API, whose answers take minutes.
-                match v {
-                    Some(c)
-                        if k == "AMPUP_MEMORY_DREAM"
-                            && c.eq_ignore_ascii_case("openrouter-batch") =>
-                    {
-                        Some("openrouter".into())
-                    }
-                    v => v,
-                }
-            },
-            Tier::Small,
-        )
+        if !settings::DREAM.get() {
+            return Ok(None);
+        }
+        let route = Self::after_extraction(settings::role_model("DREAM"));
+        Self::role(route.map(llm::Route::unbatched), Tier::Small)
     }
 
     /// The model a model call from an application's trace is asked again on by default ([`crate::trace_replay`]):
-    /// `AMPUP_MEMORY_REPLAY` and its `_MODEL`, `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the
-    /// extractor's (`AMPUP_MEMORY_EXTRACT…`), then to the backend's small default. A reader waits on it: never
-    /// through the Batch API. `AMPUP_MEMORY_REPLAY=off` offers no replay on it (the other roles' models still are).
+    /// extraction's. A reader waits on it: never through the Batch API.
     pub fn replay_from_env() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        Self::from_vars(
-            "AMPUP_MEMORY_REPLAY",
-            |k| {
-                let v = var(k)
-                    .or_else(|| var(&k.replacen("AMPUP_MEMORY_REPLAY", "AMPUP_MEMORY_EXTRACT", 1)));
-                match v {
-                    Some(c)
-                        if k == "AMPUP_MEMORY_REPLAY"
-                            && c.eq_ignore_ascii_case("openrouter-batch") =>
-                    {
-                        Some("openrouter".into())
-                    }
-                    v => v,
-                }
-            },
-            Tier::Small,
-        )
+        let route = Self::after_extraction(settings::role_model("REPLAY"));
+        Self::role(route.map(llm::Route::unbatched), Tier::Small)
     }
 
     /// Whether it runs a CLI (`claude -p`, `codex exec`): one prompt a call, no conversation.
@@ -777,164 +733,79 @@ impl Extractor {
         self.cli.is_some() || self.api == Api::Command
     }
 
-    /// The model that judges how runs and sessions went (`crate::sessions::judge`, `crate::advice_loop::judge`):
-    /// `AMPUP_MEMORY_JUDGE` and its `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to advice's, then
-    /// compile's, then extraction's. Its model is `AMPUP_MEMORY_JUDGE_MODEL` alone, else the backend's small default
-    /// (Claude Haiku 5.5 on OpenRouter and Anthropic): it reads one session at a time, as many times as there are
-    /// sessions, and says whether advice was applied; it writes no lessons. `AMPUP_MEMORY_JUDGE=off` judges nothing;
-    /// `AMPUP_MEMORY_COMPILE=off` turns compiling off alone, so the judge skips it.
+    /// The model that judges how runs and sessions went (`crate::sessions::judge`, `crate::advice_loop::judge`): every
+    /// role's, else the provider's small one: it reads one session at a time, as many times as there are sessions,
+    /// and says whether advice was applied; it writes no lessons. `AMPUP_MEMORY_JUDGE=off` judges nothing, as
+    /// `AMPUP_MEMORY_ADVICE=off` does where `AMPUP_MEMORY_JUDGE` isn't on.
     pub fn judge_from_env() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        Self::from_vars(
-            "AMPUP_MEMORY_JUDGE",
-            |k| {
-                var(k).or_else(|| {
-                    (k != "AMPUP_MEMORY_JUDGE_MODEL")
-                        .then(|| {
-                            [
-                                "AMPUP_MEMORY_ADVICE",
-                                "AMPUP_MEMORY_COMPILE",
-                                "AMPUP_MEMORY_EXTRACT",
-                            ]
-                            .iter()
-                            .find_map(|p| {
-                                var(&k.replacen("AMPUP_MEMORY_JUDGE", p, 1)).filter(|v| {
-                                    !(k == "AMPUP_MEMORY_JUDGE"
-                                        && *p == "AMPUP_MEMORY_COMPILE"
-                                        && v.eq_ignore_ascii_case("off"))
-                                })
-                            })
-                        })
-                        .flatten()
-                })
-            },
+        if !(settings::JUDGE.given()).unwrap_or_else(|| settings::ADVICE.get()) {
+            return Ok(None);
+        }
+        let route = llm::Route::of_roles();
+        Self::role(
+            route.map(|r| r.with_model(settings::role_model("JUDGE"))),
             Tier::Small,
         )
     }
 
-    /// The model that writes `ask_memory`'s answers: `AMPUP_MEMORY_ANSWER` names its backend, as
-    /// `AMPUP_MEMORY_EXTRACT` does, and `AMPUP_MEMORY_ANSWER_MODEL` its model (the backend's small one when unset:
-    /// Claude Haiku 5.5 on OpenRouter). Its key, URL and region are extraction's unless its own are set. Only
-    /// `AMPUP_MEMORY_ANSWER` turns it on: a model set up for extraction, `AMPUP_MEMORY_LLM` or an OpenRouter key alone
-    /// doesn't, so a deployment that already runs a model gains no `ask_memory` it didn't ask for.
+    /// The model that writes `ask_memory`'s answers: `AMPUP_MEMORY_ANSWER` names its provider, as `AMPUP_MEMORY_LLM`
+    /// does every other role's, and `AMPUP_MEMORY_ANSWER_MODEL` its model. Where both name one provider it is reached
+    /// as the rest are; another is reached at its own address with its own variable ([`llm::Route::of_answers`]). Only
+    /// `AMPUP_MEMORY_ANSWER` turns it on: a model set up for the other roles, or an OpenRouter key alone, doesn't, so a
+    /// deployment that already runs a model gains no `ask_memory` it didn't ask for.
     pub fn answer_from_env() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        if var("AMPUP_MEMORY_ANSWER").is_none() {
-            return Ok(None);
-        }
-        Self::from_vars(
-            "AMPUP_MEMORY_ANSWER",
-            |k| {
-                var(k).or_else(|| {
-                    (k != "AMPUP_MEMORY_ANSWER_MODEL")
-                        .then(|| var(&k.replacen("AMPUP_MEMORY_ANSWER", "AMPUP_MEMORY_EXTRACT", 1)))
-                        .flatten()
-                })
-            },
-            Tier::Small,
-        )
+        let route = (settings::ANSWER.given())
+            .map(|p| llm::Route::of_answers(p).with_model(settings::ANSWER_MODEL.given()));
+        Self::role(route, Tier::Small)
     }
 
     /// The model that grades each request of an ended session by the person's next message
-    /// (`crate::sessions::grade_tasks`): `AMPUP_MEMORY_GRADE` and its `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each
-    /// falling back to the judge's, then advice's, compile's and extraction's. Its model is `AMPUP_MEMORY_GRADE_MODEL`
-    /// alone, else the backend's small default (Claude Haiku 5.5 on OpenRouter and Anthropic): one short call per
-    /// session. `AMPUP_MEMORY_GRADE=off` grades with the decisions model instead, where there is one.
+    /// (`crate::sessions::grade_tasks`): every role's, else the provider's small one: one short call per session.
+    /// `AMPUP_MEMORY_GRADE=off` grades with the decisions model instead, where there is one; another role turned off
+    /// leaves grading on.
     pub fn grade_from_env() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        Self::from_vars(
-            "AMPUP_MEMORY_GRADE",
-            |k| {
-                var(k).or_else(|| {
-                    (k != "AMPUP_MEMORY_GRADE_MODEL")
-                        .then(|| {
-                            [
-                                "AMPUP_MEMORY_JUDGE",
-                                "AMPUP_MEMORY_ADVICE",
-                                "AMPUP_MEMORY_COMPILE",
-                                "AMPUP_MEMORY_EXTRACT",
-                            ]
-                            .iter()
-                            .find_map(|p| {
-                                // Another role turned off leaves grading on: only `AMPUP_MEMORY_GRADE=off` stops it.
-                                var(&k.replacen("AMPUP_MEMORY_GRADE", p, 1)).filter(|v| {
-                                    !(k == "AMPUP_MEMORY_GRADE" && v.eq_ignore_ascii_case("off"))
-                                })
-                            })
-                        })
-                        .flatten()
-                })
-            },
+        if !settings::GRADE.get() {
+            return Ok(None);
+        }
+        let route = llm::Route::of_grading();
+        Self::role(
+            route.map(|r| r.with_model(settings::role_model("GRADE"))),
             Tier::Small,
         )
     }
 
-    /// The model that routes a task to its advice (`crate::advice::get`): `AMPUP_MEMORY_ADVICE_ROUTE` and its `_URL`,
-    /// `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the extractor's. Its model is
-    /// `AMPUP_MEMORY_ADVICE_ROUTE_MODEL` alone, else the backend's small default (Claude Haiku 5.5 on OpenRouter and
-    /// Anthropic): one short call on every `get_advice`, where latency counts. `AMPUP_MEMORY_ADVICE_ROUTE=off` turns
-    /// `get_advice` off.
+    /// The model that routes a task to its advice (`crate::advice::get`), keeps what people say (`crate::keep`) and
+    /// folds profiles: every role's, else the provider's small one: one short call on every `get_advice`, where
+    /// latency counts. An agent waits on it: never through the Batch API. `AMPUP_MEMORY_ADVICE_ROUTE=off` turns
+    /// all of it off.
     pub fn route_from_env() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        Self::from_vars(
-            "AMPUP_MEMORY_ADVICE_ROUTE",
-            |k| {
-                let v = var(k).or_else(|| {
-                    (k != "AMPUP_MEMORY_ADVICE_ROUTE_MODEL")
-                        .then(|| {
-                            var(&k.replacen("AMPUP_MEMORY_ADVICE_ROUTE", "AMPUP_MEMORY_EXTRACT", 1))
-                        })
-                        .flatten()
-                });
-                // An agent waits on the route: never through the Batch API, whose answers take minutes.
-                match v {
-                    Some(c)
-                        if k == "AMPUP_MEMORY_ADVICE_ROUTE"
-                            && c.eq_ignore_ascii_case("openrouter-batch") =>
-                    {
-                        Some("openrouter".into())
-                    }
-                    v => v,
-                }
-            },
+        if !settings::ADVICE_ROUTE.get() {
+            return Ok(None);
+        }
+        let route = llm::Route::of_roles();
+        Self::role(
+            route.map(|r| {
+                r.unbatched()
+                    .with_model(settings::role_model("ADVICE_ROUTE"))
+            }),
             Tier::Small,
         )
     }
 
-    /// The model `prefix` (`AMPUP_MEMORY_EXTRACT`, `AMPUP_MEMORY_COMPILE`) and its `_MODEL`, `_URL`, `_REGION`, `_KEY`
-    /// and `_KEY_FILE` name. Unset, OpenRouter (Claude Haiku 5.5, Opus 5.5 to learn, or any model `_MODEL` names) when there is
-    /// an OpenRouter key; `off`, none.
-    fn from_vars(
-        prefix: &str,
-        var: impl Fn(&str) -> Option<String>,
-        tier: Tier,
-    ) -> Result<Option<Self>> {
-        let own_key =
-            var(&format!("{prefix}_KEY")).is_some() || var(&format!("{prefix}_KEY_FILE")).is_some();
-        // A role that names no backend of its own takes the one switch's, where it is set ([`llm`]).
-        let llm = match var(prefix) {
-            Some(_) => None,
-            None => llm::configured(),
-        };
-        let choice = match (var(prefix), &llm) {
-            (Some(c), _) if c.eq_ignore_ascii_case("off") => return Ok(None),
-            (Some(c), _) => c,
-            (None, Some(l)) if l.provider == "off" => return Ok(None),
-            (None, Some(l)) => l.provider.clone(),
-            (None, None) if own_key || var("OPENROUTER_API_KEY").is_some() => "openrouter".into(),
-            (None, None) => return Ok(None),
-        };
-        let llm = llm.unwrap_or_default();
-        let region = var(&format!("{prefix}_REGION"));
+    /// The model `route` leads to: its own, else the provider's for `tier`.
+    fn on(route: llm::Route, tier: Tier) -> Result<Self> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let (choice, by) = (route.provider.as_str(), route.by);
+        let region = route.region.clone();
         let mut cli_for = None;
-        let (api, url, model, auth) = match choice.to_ascii_lowercase().as_str() {
+        let (api, url, model, auth) = match choice {
             "openai" => (
                 Api::OpenAi,
                 "https://api.openai.com/v1".to_string(),
                 "gpt-5-mini",
                 Auth::Key(var("OPENAI_API_KEY")),
             ),
-            // One model for every role unless `_MODEL` names another: the strong ones run on it too.
+            // One model for every role: the strong ones run on it too.
             "ollama" => (
                 Api::Ollama,
                 llm::OLLAMA_URL.to_string(),
@@ -969,12 +840,10 @@ impl Extractor {
                 },
                 Auth::Key(var("GEMINI_API_KEY").or_else(|| var("GOOGLE_API_KEY"))),
             ),
-            // A coding agent's CLI the person is signed in to ([`command`]): `<prefix>_COMMAND`, else the switch's
-            // `AMPUP_MEMORY_LLM_COMMAND`, else the CLI the choice names, else Claude Code or Codex, whichever is
-            // installed.
+            // A coding agent's CLI the person is signed in to ([`command`]): `AMPUP_MEMORY_LLM_COMMAND`, else the CLI
+            // the provider names, else Claude Code or Codex, whichever is installed.
             c @ ("command" | "claude" | "codex") => {
-                let line = var(&format!("{prefix}_COMMAND"))
-                    .or_else(|| llm.command.clone())
+                let line = (route.command.clone())
                     .or_else(|| (c != "command").then(|| c.to_string()))
                     .or_else(|| {
                         ["claude", "codex"]
@@ -984,9 +853,8 @@ impl Extractor {
                     })
                     .with_context(|| {
                         format!(
-                            "{} names no command: set AMPUP_MEMORY_LLM_COMMAND to claude, codex or a command line \
-                             (neither claude nor codex is installed)",
-                            if llm.provider.is_empty() { prefix } else { "AMPUP_MEMORY_LLM" }
+                            "{by} names no command: set AMPUP_MEMORY_LLM_COMMAND to claude, codex or a command line \
+                             (neither claude nor codex is installed)"
                         )
                     })?;
                 let cli = command::Cli::parse(&line);
@@ -994,7 +862,7 @@ impl Extractor {
                 cli_for = Some(cli);
                 (Api::Command, String::new(), model, Auth::Key(None))
             }
-            // Converse in `<prefix>_REGION` or `AWS_REGION`, with a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), or
+            // Converse in `AMPUP_MEMORY_LLM_REGION` or `AWS_REGION`, with a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), or
             // without one signed with SigV4 by the role AWS's default chain finds (a pod's, through EKS Pod
             // Identity): no key in a customer's account.
             "bedrock" => {
@@ -1015,10 +883,10 @@ impl Extractor {
                 )
             }
             // Gemini on Vertex AI through its OpenAI-compatible endpoint, in `GCP_PROJECT`, with a Google
-            // access token; `<prefix>_REGION` (default `global`) picks the location.
+            // access token; `AMPUP_MEMORY_LLM_REGION` (default `global`) picks the location.
             "vertex" => {
-                let project = var("GCP_PROJECT")
-                    .with_context(|| format!("{prefix}=vertex needs GCP_PROJECT"))?;
+                let project =
+                    var("GCP_PROJECT").with_context(|| format!("{by}=vertex needs GCP_PROJECT"))?;
                 let location = region.unwrap_or_else(|| "global".into());
                 let host = match location.as_str() {
                     "global" => "aiplatform.googleapis.com".to_string(),
@@ -1037,7 +905,7 @@ impl Extractor {
             // access token (`SNOWFLAKE_PAT`).
             "cortex" => {
                 let account = var("SNOWFLAKE_ACCOUNT")
-                    .with_context(|| format!("{prefix}=cortex needs SNOWFLAKE_ACCOUNT"))?
+                    .with_context(|| format!("{by}=cortex needs SNOWFLAKE_ACCOUNT"))?
                     .to_ascii_lowercase();
                 (
                     Api::OpenAi,
@@ -1046,49 +914,33 @@ impl Extractor {
                     Auth::Key(crate::platform::snowflake_pat()),
                 )
             }
-            other => bail!(
-                "{} is openrouter, openrouter-batch, openai, ollama, anthropic, gemini, claude, codex, command, bedrock, \
-                 vertex, cortex or off, not {other}",
-                if llm.provider.is_empty() {
-                    prefix
-                } else {
-                    "AMPUP_MEMORY_LLM"
-                }
-            ),
+            // Only what a saved choice names: a setting's value is checked at start.
+            other => bail!("no model provider is called {other:?}"),
         };
-        // `<prefix>_KEY`, else a file `<prefix>_KEY_FILE` names (a mounted secret), else the vendor's.
-        let key = var(&format!("{prefix}_KEY")).or_else(|| {
-            var(&format!("{prefix}_KEY_FILE"))
-                .and_then(|f| std::fs::read_to_string(f).ok())
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty())
-        });
-        let auth = match key.or(llm.key) {
+        route.key_stays(!matches!(auth, Auth::Key(None) | Auth::Aws { .. }))?;
+        let auth = match route.key.clone() {
             Some(k) => Auth::Key(Some(k)),
-            // A server the switch names by its URL (a local one) isn't sent a vendor's key from the environment.
-            None if llm.url.is_some() => Auth::Key(None),
+            // An address that isn't the provider's own is never sent the provider's key from the environment. A
+            // signature (SigV4) is no key: it is good for the one request.
+            None if !route.own_address() && !matches!(auth, Auth::Aws { .. }) => Auth::Key(None),
             None => auth,
         };
-        let model = var(&format!("{prefix}_MODEL"))
-            .or(llm.model)
-            .unwrap_or_else(|| model.into());
+        let model = route.model.clone().unwrap_or_else(|| model.into());
         // OpenRouter names a model's batch endpoint `<model>:batch`; a batch is submitted under the model's own name.
-        let openrouter = choice.to_ascii_lowercase().starts_with("openrouter");
+        let openrouter = choice.starts_with("openrouter");
         let (model, batch) = match model.strip_suffix(":batch") {
             Some(m) if openrouter => (m.to_string(), true),
-            _ => (model, choice.eq_ignore_ascii_case("openrouter-batch")),
+            _ => (model, choice == "openrouter-batch"),
         };
-        let backend = match (&cli_for, choice.to_ascii_lowercase()) {
-            (Some(cli), _) => cli.name().to_string(),
-            (_, c) if c.starts_with("openrouter") => "openrouter".to_string(),
-            (_, c) => c,
+        let backend = match &cli_for {
+            Some(cli) => cli.name().to_string(),
+            None if openrouter => "openrouter".to_string(),
+            None => choice.to_string(),
         };
-        let url = var(&format!("{prefix}_URL"))
-            .or(llm.url)
-            .unwrap_or(url)
+        let url = (route.url.clone().unwrap_or(url))
             .trim_end_matches('/')
             .to_string();
-        Ok(Some(Self {
+        Ok(Self {
             api,
             url: match api {
                 Api::Ollama => llm::ollama_base(&url),
@@ -1103,7 +955,7 @@ impl Extractor {
             backend,
             usage: Arc::default(),
             cli: cli_for,
-        }))
+        })
     }
 
     pub fn model(&self) -> &str {

@@ -133,9 +133,9 @@ async fn compile_settings_change_only_the_scopes_that_set_them() {
     // SAFETY: this test runs alone in its process (`own_process`).
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
-        std::env::set_var("AMPUP_MEMORY_COMPILE", "openai");
-        std::env::set_var("AMPUP_MEMORY_COMPILE_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_COMPILE_MODEL", "qwen/qwen3.7-plus");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "qwen/qwen3.7-plus");
         std::env::remove_var("AMPUP_MEMORY_COMPILE_BATCH");
         std::env::remove_var("AMPUP_MEMORY_AIP_MODEL");
     }

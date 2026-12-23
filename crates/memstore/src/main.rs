@@ -1583,6 +1583,7 @@ fn main() -> Result<()> {
         None | Some("hook" | "mcp" | "doctor" | "help" | "--help" | "-h" | "--version" | "-V")
     ) {
         memstore::settings::check().map_err(anyhow::Error::msg)?;
+        memstore::extract::llm::check()?;
     }
     // A slim build asked to reach cloud storage runs the cloud build in its place (src/cloud_build.rs).
     #[cfg(not(feature = "cloud"))]

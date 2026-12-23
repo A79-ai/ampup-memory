@@ -65,11 +65,10 @@ impl Rig {
         let model_url = model(prompts.clone()).await;
         set(&[
             ("AMPUP_MEMORY_DECIDE", "off"),
-            ("AMPUP_MEMORY_EXTRACT", "off"),
-            ("AMPUP_MEMORY_DREAM", "openai"),
-            ("AMPUP_MEMORY_DREAM_URL", &model_url),
-            ("AMPUP_MEMORY_DREAM_MODEL", "stand-in"),
-            ("AMPUP_MEMORY_DREAM_KEY", "stand-in"),
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", &model_url),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+            ("AMPUP_MEMORY_LLM_KEY", "stand-in"),
             ("AMPUP_MEMORY_EMBED", "openai"),
             ("AMPUP_MEMORY_EMBED_URL", &model_url),
             ("AMPUP_MEMORY_EMBED_MODEL", "stand-in-embedding"),

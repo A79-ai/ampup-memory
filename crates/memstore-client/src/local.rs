@@ -213,6 +213,7 @@ pub fn carried_env() -> (Vec<(String, String)>, Vec<String>) {
         "AMPUP_MEMORY_LLM_URL",
         "AMPUP_MEMORY_LLM_MODEL",
         "AMPUP_MEMORY_LLM_KEY",
+        crate::settings::LLM_KEY_FILE.name,
         "AMPUP_MEMORY_LLM_COMMAND",
         "AMPUP_MEMORY_URL",
         "AMPUP_MEMORY_TOKEN",

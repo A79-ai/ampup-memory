@@ -115,12 +115,12 @@ async fn an_agents_session_opens_before_its_advice_is_routed() {
     let router = slow_router(Duration::from_secs(3)).await;
     // SAFETY: this test runs alone in its process (`own_process`).
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_ADVICE_ROUTE", "openrouter");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openrouter");
         std::env::set_var(
-            "AMPUP_MEMORY_ADVICE_ROUTE_URL",
+            "AMPUP_MEMORY_LLM_URL",
             format!("http://127.0.0.1:{router}/v1"),
         );
-        std::env::set_var("AMPUP_MEMORY_ADVICE_ROUTE_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
         std::env::set_var("AMPUP_MEMORY_TEST", "advice_wait_ms=500");

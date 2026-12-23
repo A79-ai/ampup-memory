@@ -2,9 +2,8 @@
 
 AmpUp Memory keeps and searches what it is given with no model at all. A language model is what it learns with:
 it reads new episodes for facts, reconciles them with what is known, learns advice from sessions, judges runs,
-routes `get_advice`, and dreams. One switch, `AMPUP_MEMORY_LLM`, sends all of that work to one place. A role's own
-variable (`AMPUP_MEMORY_EXTRACT`, `AMPUP_MEMORY_ADVICE`, ... in [configuration.md](configuration.md)) still wins
-for that role.
+routes `get_advice`, and dreams. One switch, `AMPUP_MEMORY_LLM`, sends all of that work to one place. A role can be
+turned off alone (`AMPUP_MEMORY_DREAM=off`, ... in [configuration.md](configuration.md)), not sent elsewhere.
 
 `ampup-memory serve --local` asks at its first run in a terminal and keeps the answer in `llm.json` in its data
 directory, readable by you alone. `ampup-memory service install` and `ampup-memory service save-model` keep the
@@ -29,7 +28,8 @@ keyword alone, no model is fetched from Hugging Face and no embeddings API is ca
 | Anthropic key | `AMPUP_MEMORY_LLM=anthropic`, `ANTHROPIC_API_KEY` | `claude-haiku-5-5`; `claude-opus-5-5` to learn | Prompts, to Anthropic |
 | None (default) | `AMPUP_MEMORY_LLM=off`, or no `AMPUP_MEMORY_LLM`, provider key or saved choice | | Nothing; nothing is learned |
 
-`AMPUP_MEMORY_LLM_MODEL` names one model for every role, the learning ones too.
+`AMPUP_MEMORY_LLM_MODEL` names one model for every role, the learning ones too; `AMPUP_MEMORY_ADVICE_MODEL` the one
+that learns and compiles.
 
 Only the backend you chose is called. Another key in the environment is never reached for. A decisions model
 (a cheap yes/no judge) follows the choice: OpenAI's with an OpenAI key, OpenRouter's with an OpenRouter key, and
@@ -85,8 +85,9 @@ The `ask_memory` agent and `index`'s Memory Replay asked of the server (`POST /i
 tool calls. They aren't available on a CLI: use a key, or Ollama, for those.
 
 `ask_memory`'s answers (and Studio's search overview, which shows them) have a switch of their own, off unless set,
-so a model set up for everything else doesn't also start answering questions: `AMPUP_MEMORY_ANSWER` names the backend,
-as `AMPUP_MEMORY_EXTRACT` does (`openrouter`, `anthropic`, `openai`, ...), and `AMPUP_MEMORY_ANSWER_MODEL` the model,
-the backend's small one by default (`anthropic/claude-haiku-5.5` on OpenRouter). Its key and URL are extraction's
-unless `AMPUP_MEMORY_ANSWER_KEY` or `_URL` are set. On Google Cloud, `AMPUP_MEMORY_ANSWER_MODEL` set alone to a Gemini
+so a model set up for everything else doesn't also start answering questions: `AMPUP_MEMORY_ANSWER` names the provider,
+as `AMPUP_MEMORY_LLM` does (`openrouter`, `anthropic`, `openai`, ...), and `AMPUP_MEMORY_ANSWER_MODEL` the model,
+the provider's small one by default (`anthropic/claude-haiku-5.5` on OpenRouter). Where both name one provider, answers
+use its address and key (`AMPUP_MEMORY_LLM_URL`, `AMPUP_MEMORY_LLM_KEY`), and at a server of your own its model; another is called at its own address with its
+own variable (`OPENROUTER_API_KEY`, ...). On Google Cloud, `AMPUP_MEMORY_ANSWER_MODEL` set alone to a Gemini
 model answers through Vertex AI as the engine's service account, as before.
