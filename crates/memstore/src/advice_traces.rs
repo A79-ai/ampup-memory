@@ -8,7 +8,8 @@
 //! gained since the last part: `POST /advice-traces {session_id, files: [{file, lines, calls}]}`. The lines are the
 //! transcript's user and assistant lines with tool calls and results (each capped, secret-looking words redacted on
 //! the machine and again here) and the hooks' advice; of any other line only its place in the conversation. Thinking
-//! is left out, and an advisor's encrypted reply too (only its status is kept). `{check: true}` asks only whether the
+//! is left out, and an advisor's encrypted reply too (only its status is kept); what memory's own tools answered is a
+//! reference to what it named, but for `get_advice`'s advice ([`without_answers`]). `{check: true}` asks only whether the
 //! scope keeps them.
 //!
 //! Each part is an episode of its author's own (source `<signature>advice-trace:<session>`), readable by them alone,
@@ -120,6 +121,55 @@ fn id_ok(s: &str) -> bool {
         && !s.starts_with('.')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// A file's `lines` with what memory's own tools answered left out, each a reference to what it named, as a session's
+/// record keeps them: but for `get_advice`, whose advice is what a trace is kept for, and a refusal, which holds
+/// nothing memory keeps. An answer whose call isn't among them (it came in an earlier part) is taken for one where it
+/// names what memory holds (an episode or a fact by its id).
+fn without_answers(lines: &Value) -> Value {
+    let mut lines = lines.clone();
+    let blocks = |l: &Value| {
+        l["message"]["content"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let calls: HashMap<String, bool> = lines
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(blocks)
+        .filter_map(|b| {
+            let (id, name) = (b["id"].as_str()?, b["name"].as_str()?);
+            let advice = name == "get_advice" || name.ends_with("__get_advice");
+            Some((id.into(), !advice && crate::hook::memory_tool(name)))
+        })
+        .collect();
+    for b in lines
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["message"]["content"].as_array_mut())
+        .flatten()
+        .filter(|b| b["type"] == "tool_result" && b["is_error"] != true)
+    {
+        let said = match &b["content"] {
+            Value::String(s) => s.clone(),
+            c => c.to_string(),
+        };
+        match b["tool_use_id"].as_str().and_then(|id| calls.get(id)) {
+            Some(false) => {}
+            Some(true) => b["content"] = json!(crate::hook::memory_answer(&said)),
+            None => {
+                let kept = crate::hook::memory_answer(&said);
+                if kept != crate::hook::memory_answer("") {
+                    b["content"] = json!(kept);
+                }
+            }
+        }
+    }
+    lines
 }
 
 /// Every string in `v`, redacted and capped, as the hook should already have, and with `pii` its personal
@@ -311,7 +361,7 @@ pub async fn keep(
             let mut kept = json!({
                 "file": f["file"],
                 "calls": scrubbed(&f["calls"], pii),
-                "lines": scrubbed(&f["lines"], pii),
+                "lines": scrubbed(&without_answers(&f["lines"]), pii),
             });
             ids_kept(f, &mut kept);
             kept
