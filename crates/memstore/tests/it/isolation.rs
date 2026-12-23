@@ -10765,6 +10765,8 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
             .to_string()
         } else if prompt.starts_with("Rewrite this") {
             SENTENCE.to_string()
+        } else if prompt.starts_with("Below are sentences about to be shared") {
+            json!({"groups": [{"group": 1, "notes": [1]}]}).to_string()
         } else {
             "{}".to_string()
         }
