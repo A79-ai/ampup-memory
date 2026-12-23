@@ -16185,7 +16185,8 @@ pub struct Retracted {
 /// When something arrived, told by the deletes that had landed by then: when each source it may be kept under was last
 /// deleted. A delete by source takes what had arrived by then, wherever that waits to be written, so what arrived before
 /// one isn't committed after it ([`Store::commit_arrived`]). The ledger says which deletes came later, not the clock of
-/// the server that took it.
+/// the server that took it. Only a delete naming the exact source counts: one by prefix, one that spares some episodes
+/// of the source and one that holds nothing back ([`Store::retract_released`]) take what is committed when they are made.
 #[derive(Clone, Debug, Default)]
 pub struct Arrival(HashMap<String, i64>);
 
