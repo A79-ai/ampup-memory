@@ -5981,6 +5981,7 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
             ("ended_at", at(chrono::Utc::now().timestamp_micros())),
             ("ended_by", text("agent")),
             ("replaces", text(replaces)),
+            ("name", text(&format!("{says}, by name"))),
         ];
         let catalog = store.catalog();
         memstore::appended(&*catalog, &table, columns, memstore::OnConflict::Recommit)
@@ -6031,6 +6032,50 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     craft(one, mine, "xcraft its own", "", &all).await;
     for l in [row(one).await, later(one).await] {
         assert_eq!(&*l.question, "xcraft its own", "the control");
+    }
+
+    // A purge leaves the sessions listed by the rows that stand, and takes the others: first one of something else.
+    let stand = [one, &live].map(String::from);
+    let before = [row(&stand[0]).await, row(&stand[1]).await];
+    let purge = async |ids: &[&String]| {
+        let of = |id: &&String| memstore::AclTarget::Episode(id.to_string());
+        let targets: Vec<_> = ids.iter().map(of).collect();
+        now().retract_all(&scope, "test", &targets).await.unwrap();
+        let purged = now().purge_retracted_in(&scope.namespace()).await.unwrap();
+        assert_eq!(purged.episodes, ids.len());
+        assert_eq!([row(&stand[0]).await, row(&stand[1]).await], before);
+        assert!(row(two).await.answer.is_some(), "another session");
+    };
+    let rows = [
+        "xcraft another person's, by name",
+        "xcraft one from before the forget, by name",
+        "xcraft one of the two records, by name",
+        "xcraft the record again, by name",
+    ];
+    for tag in rows {
+        assert!(!files_with(dir.path(), tag).is_empty(), "{tag} is stored");
+    }
+    purge(&[&theirs.episode_id]).await;
+    for tag in rows {
+        let left = files_with(dir.path(), tag);
+        assert!(left.is_empty(), "{tag} is in {left:?}");
+    }
+    // Then what was forgotten: no file holds the ask, the outcome or the conversation it was in.
+    let forgot = [
+        &part(one, "0000000002-0000000004"),
+        &part(&live, "0000000002-0000000004"),
+        &first.episode_id,
+        &earlier.episode_id,
+        &idle,
+    ];
+    let said = ["xendbackone", "xendbacklive", "xendbackearlier"];
+    for tag in said {
+        assert!(!files_with(dir.path(), tag).is_empty(), "{tag} is stored");
+    }
+    purge(&forgot).await;
+    for tag in said {
+        let left = files_with(dir.path(), tag);
+        assert!(left.is_empty(), "{tag} is in {left:?}");
     }
 }
 
