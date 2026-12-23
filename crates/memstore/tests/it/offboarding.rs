@@ -6870,6 +6870,120 @@ async fn a_delete_by_source_takes_a_part_on_its_way() {
     assert_eq!(found(&sent).await, ["besidefirst", "besideagain", "new"]);
 }
 
+/// A deleted record written again while a purge takes it leaves no copy of its text behind and isn't answered as saved,
+/// whether its row went before the commit missed the body or after it wrote the body back. Nor does a record of someone
+/// removed from the org meanwhile and forgotten there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_written_back_goes_with_its_erased_record() {
+    if !crate::own_process("offboarding::a_body_written_back_goes_with_its_erased_record") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (rows, bodies) = (dir.path().join("rows"), dir.path().join("bodies-back"));
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var(
+            "AMPUP_MEMORY_TEST",
+            format!(
+                "pause_after_rows={};pause_after_bodies={}",
+                rows.display(),
+                bodies.display()
+            ),
+        );
+    }
+    let store = crate::local_store(dir.path()).await;
+    let acme = Scope::org("acme").unwrap();
+    for scope in [&Scope::Org, &acme] {
+        store.ensure_scope(scope).await.unwrap();
+    }
+    let other = Store::new(store.catalog());
+    // The commit stands where `at` holds it: within 10 seconds, or the test fails with the file it waited for.
+    let reached = async |at: &Path, writes: &tokio::task::JoinHandle<_>| {
+        let (file, began) = (at.with_extension("reached"), Instant::now());
+        while !file.exists() {
+            assert!(
+                !writes.is_finished() && began.elapsed() < Duration::from_secs(10),
+                "{} never came; the commit had ended: {}",
+                file.display(),
+                writes.is_finished()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let bea = "bea@acme.com";
+    let member = Event::new("test", "member.add", "acme").user(bea);
+    let org = [Event::new("test", "org.create", "acme"), member];
+    store.append_directory(&org).await.unwrap();
+    let operator = memstore::people::directory::Actor {
+        user: "svc:platform".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    for (tag, late, removed) in [
+        ("xqbackearly", false, false),
+        ("xqbacklate", true, false),
+        ("xqbackremoved", true, true),
+    ] {
+        let text = || files_with(dir.path(), tag);
+        let source = match removed {
+            true => format!("mcp:remember_memory:{bea}:{tag}"),
+            false => format!("note:{tag}"),
+        };
+        let record = Episode::new(&source, tag.as_bytes(), &["*"]);
+        let one = std::slice::from_ref(&record);
+        store.commit(&acme, "test", one, &[]).await.unwrap();
+        assert!(!text().is_empty(), "{tag}");
+        let table = other.write_target(&acme.namespace(), "episodes").await;
+        let table = table.unwrap();
+        let (files, id) = (table.file_io(), &record.episode_id);
+        let body = format!("{}/bodies/{id}", table.metadata().location());
+        assert!(files.exists(&body).await.unwrap(), "{tag}: {body}");
+        if !removed {
+            let target = AclTarget::Episode(record.episode_id.clone());
+            store
+                .retract_episodes(&acme, "test", &target)
+                .await
+                .unwrap();
+        }
+        for at in [&rows, &bodies] {
+            let _ = std::fs::remove_file(at.with_extension("reached"));
+        }
+        std::fs::write(&rows, "").unwrap();
+        let (again, scope, sent) = (store.clone(), acme.clone(), record.clone());
+        let writes = tokio::spawn(async move { again.commit(&scope, "test", &[sent], &[]).await });
+        reached(&rows, &writes).await;
+        if late {
+            // The body goes, the row stays: the commit writes the body back, and only then does the purge run.
+            files.delete(&body).await.unwrap();
+            std::fs::write(&bodies, "").unwrap();
+            std::fs::remove_file(&rows).unwrap();
+            reached(&bodies, &writes).await;
+            assert!(
+                files.exists(&body).await.unwrap(),
+                "{tag}: not written back"
+            );
+        }
+        // As a purge that deleted the body before: the rows go now.
+        if removed {
+            let gone = memstore::offboard::forget_user(&other, &operator, bea, Some("acme")).await;
+            assert_eq!(gone.unwrap()["forgotten"]["acme"]["episodes"], 1);
+        } else {
+            let purged = other.purge_retracted_in(&acme.namespace()).await.unwrap();
+            assert_eq!(purged.episodes, 1, "{tag}");
+        }
+        if late {
+            // The one it wrote back after the purge's last look at it.
+            let out = files.new_output(&body).unwrap();
+            out.write(Bytes::from(tag)).await.unwrap();
+        }
+        let _ = std::fs::remove_file(&rows);
+        let _ = std::fs::remove_file(&bodies);
+        let saved = writes.await.unwrap();
+        assert_eq!(text().len(), 0, "{tag}: written back");
+        assert!(saved.is_err(), "{tag}: answered as saved: {saved:?}");
+    }
+}
+
 /// A server on each of `catalogs`, up, all sharing `store`'s index: their addresses.
 async fn servers(store: &Store, issuer: &str, catalogs: Vec<Arc<dyn Catalog>>) -> Vec<String> {
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),

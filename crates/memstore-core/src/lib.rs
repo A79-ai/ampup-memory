@@ -10284,29 +10284,7 @@ impl Store {
         let episodes: Vec<&Episode> = rows.iter().map(|(_, e)| *e).collect();
         if !episodes.is_empty() {
             let table = self.write_target(ns, EPISODES).await?;
-            // Same body, same path: rewriting it is idempotent. Bounded concurrency: a large
-            // batch must not open thousands of connections to the object store at once.
-            // Owned inputs per future (not a closure over borrows) keep the commit future
-            // `Send` for every lifetime, so it can be spawned. Each body is copied for its write as the write
-            // starts, so at most as many copies as writes under way are held, never the whole batch's at once.
-            let writes = (0..episodes.len()).map(|i| {
-                let e = episodes[i];
-                let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
-                let (id, body) = (e.episode_id.clone(), Bytes::from(e.body.clone()));
-                async move {
-                    with_retries(|| async {
-                        io.new_output(path.clone())?
-                            .write(body.clone())
-                            .await
-                            .with_context(|| format!("write body of episode {id}"))
-                    })
-                    .await
-                }
-            });
-            futures::stream::iter(writes)
-                .buffer_unordered(64)
-                .try_collect::<Vec<_>>()
-                .await?;
+            write_bodies(&table, &episodes).await?;
             let col = |f: fn(&Episode) -> String| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(episodes.iter().map(|e| f(e))))
             };
@@ -10347,8 +10325,150 @@ impl Store {
             ];
             self.append_own(ns, EPISODES, &table, columns, OnConflict::Recommit)
                 .await?;
+            #[cfg(debug_assertions)]
+            pause_here("pause_after_rows").await?;
+            self.check_bodies(ns, &table, rows).await?;
         }
         Ok(())
+    }
+
+    /// The bodies of `rows`, just appended to the episodes of `ns`, are there before their commit is: an erasure of a
+    /// record deletes the body, which the same record written again shares. One that isn't is written again, if its row
+    /// is still there. Fails, so nothing is answered as saved without its body, when a row was erased meanwhile or a
+    /// body can't be kept.
+    async fn check_bodies(&self, ns: &str, table: &Table, rows: &[(&str, &Episode)]) -> Result<()> {
+        let missing = async |of: &[(&str, &Episode)]| -> Result<Vec<usize>> {
+            let looks: Vec<_> = of
+                .iter()
+                .enumerate()
+                .map(|(i, (_, e))| {
+                    let (io, path) = (table.file_io().clone(), body_path(table, &e.episode_id));
+                    async move {
+                        let there = with_retries(|| async { Ok(io.exists(&path).await?) }).await?;
+                        anyhow::Ok((!there).then_some(i))
+                    }
+                })
+                .collect();
+            let looked: Vec<Option<usize>> = futures::stream::iter(looks)
+                .buffer_unordered(64)
+                .try_collect()
+                .await?;
+            Ok(looked.into_iter().flatten().collect())
+        };
+        let again: Vec<(&str, &Episode)> =
+            missing(rows).await?.into_iter().map(|i| rows[i]).collect();
+        if again.is_empty() {
+            return Ok(());
+        }
+        const ERASED: &str =
+            "a record was erased while it was written: nothing was saved, send it again";
+        let (_, erased) = self.rows_gone(ns, &again).await?;
+        anyhow::ensure!(erased.is_empty(), ERASED);
+        let episodes: Vec<&Episode> = again.iter().map(|(_, e)| *e).collect();
+        write_bodies(table, &episodes).await?;
+        #[cfg(debug_assertions)]
+        pause_here("pause_after_bodies").await?;
+        // Looked at again now that the bodies are back: an erasure that takes a row still there deletes its body after
+        // it, and one that took a row since may have deleted its body before it was back.
+        let (ids, erased) = self.rows_gone(ns, &again).await?;
+        if !erased.is_empty() {
+            // Of a record deleted for good, or written by someone their org removed, the body goes again. Any other may
+            // be another write's by now, whose row isn't seen yet: it stays, and is counted.
+            let mut deleted = self.deleted_for_good(ns).await?;
+            let dir = self.directory_loaded_after(Some(Instant::now())).await?;
+            if let Some(org) = cell::org_of_namespace(ns).and_then(|o| dir.dir.orgs.get(o)) {
+                let removed = |source: &str| {
+                    org.removed.iter().any(|user| {
+                        remembered_by(source, user)
+                            || source
+                                == format!("{PERSONAL_ADVICE_SOURCE}{}", auth::acl::norm_id(user))
+                    })
+                };
+                let theirs = again.iter().filter(|(_, e)| removed(&e.source));
+                deleted.extend(theirs.map(|(_, e)| e.episode_id.clone()));
+            }
+            let mut kept = 0;
+            for id in erased.iter().filter(|id| !ids.contains(**id)) {
+                match deleted.contains(*id) {
+                    true => {
+                        let path = body_path(table, id);
+                        with_retries(|| async { Ok(table.file_io().delete(&path).await?) }).await?;
+                    }
+                    false => kept += 1,
+                }
+            }
+            eprintln!(
+                "episodes of {ns}: {} records of a commit were erased as it was written, so it fails; {kept} bodies \
+                 without a row stay",
+                erased.len()
+            );
+            anyhow::bail!(ERASED);
+        }
+        eprintln!(
+            "episodes of {ns}: {} bodies of a commit were gone before it landed and were written again",
+            again.len()
+        );
+        let left = missing(&again).await?.len();
+        anyhow::ensure!(
+            left == 0,
+            "{left} of the records' bodies could not be kept: nothing was saved, send them again"
+        );
+        Ok(())
+    }
+
+    /// Every episode id with a row in `ns` now, whatever commit wrote it, and those of `rows` whose own row isn't there.
+    async fn rows_gone<'a>(
+        &self,
+        ns: &str,
+        rows: &[(&str, &'a Episode)],
+    ) -> Result<(HashSet<String>, Vec<&'a str>)> {
+        let (mut ids, mut own) = (HashSet::new(), HashSet::new());
+        for b in self
+            .rows_now(ns, EPISODES, Some(&["commit_id", "episode_id"]))
+            .await?
+        {
+            for (commit, id) in strings(&b, "commit_id")
+                .into_iter()
+                .zip(strings(&b, "episode_id"))
+            {
+                if rows.iter().any(|(c, _)| *c == commit) {
+                    own.insert((commit, id.clone()));
+                }
+                ids.insert(id);
+            }
+        }
+        let gone = rows
+            .iter()
+            .filter(|(c, e)| !own.contains(&(c.to_string(), e.episode_id.clone())))
+            .map(|(_, e)| e.episode_id.as_str())
+            .collect();
+        Ok((ids, gone))
+    }
+
+    /// The episodes of `ns` a delete that holds for good names by id: neither retired by a newer version nor released.
+    async fn deleted_for_good(&self, ns: &str) -> Result<HashSet<String>> {
+        let ledger = self.ledger_now().await?;
+        let ledger = self.ledger_at(ns, &ledger.rows).await;
+        let main = ledger.visible(MAIN);
+        let mut out = HashSet::new();
+        for b in self.side_rows_now(ns, RETRACTIONS).await?.iter() {
+            let (commit, id, superseded, released) = (
+                strings(b, "commit_id"),
+                optional_strings(b, "episode_id"),
+                optional_bools(b, "superseded"),
+                optional_bools(b, "released"),
+            );
+            for (i, id) in id.into_iter().enumerate() {
+                if let Some(id) = id
+                    && superseded[i] != Some(true)
+                    && released[i] != Some(true)
+                    && main.contains(&commit[i])
+                {
+                    out.insert(id);
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn write_extractions(&self, ns: &str, rows: &[(&str, &Extraction)]) -> Result<()> {
@@ -18850,6 +18970,47 @@ pub(crate) mod bodies {
     pub(crate) fn forget(path: &str) {
         HELD.remove(path);
     }
+}
+
+/// Tests: waits here while the file that `AMPUP_MEMORY_TEST` gives `key` is there, having said so in one beside it.
+#[cfg(debug_assertions)]
+async fn pause_here(key: &str) -> Result<()> {
+    if let Some(f) = settings::test(key).map(std::path::PathBuf::from)
+        && f.exists()
+    {
+        std::fs::write(f.with_extension("reached"), "")?;
+        while f.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Write the bodies of `episodes` beside the episodes `table`. Same body, same path: rewriting it is idempotent. Bounded
+/// concurrency: a large batch must not open thousands of connections to the object store at once.
+async fn write_bodies(table: &Table, episodes: &[&Episode]) -> Result<()> {
+    // Owned inputs per future (not a closure over borrows) keep the commit future `Send` for every lifetime, so it can
+    // be spawned. Each body is copied for its write as the write starts, so at most as many copies as writes under way
+    // are held, never the whole batch's at once.
+    let writes = (0..episodes.len()).map(|i| {
+        let e = episodes[i];
+        let (io, path) = (table.file_io().clone(), body_path(table, &e.episode_id));
+        let (id, body) = (e.episode_id.clone(), Bytes::from(e.body.clone()));
+        async move {
+            with_retries(|| async {
+                io.new_output(path.clone())?
+                    .write(body.clone())
+                    .await
+                    .with_context(|| format!("write body of episode {id}"))
+            })
+            .await
+        }
+    });
+    futures::stream::iter(writes)
+        .buffer_unordered(64)
+        .try_collect::<Vec<_>>()
+        .await?;
+    Ok(())
 }
 
 /// Episode bodies sit under the episodes table's own location, so storage credentials
