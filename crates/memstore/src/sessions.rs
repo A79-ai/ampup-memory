@@ -4518,16 +4518,29 @@ fn past_cut<'a>(said: &'a str, had: &[String]) -> Option<&'a str> {
 }
 
 /// When a person forgets episode `id` (`forget_memory`): where it is a part of a session's conversation, the other
-/// parts holding some of the same entries ([`placed`] keeps one whole that it can't cut), which go with it in the
-/// same commit. [`is_theirs`] says which are the person's own.
+/// parts holding some of the same entries ([`placed`] keeps one whole that it can't cut), and where it is a version of
+/// a conversation kept as one document, its other versions, each the conversation up to an earlier point. They go with
+/// it in the same commit. [`is_theirs`] says which are the person's own.
 pub fn overlapping(vis: &crate::Vis, id: &str) -> Vec<String> {
-    let Some((session, part)) = vis.document_of(id).and_then(session_part) else {
+    let Some(doc) = vis.document_of(id) else {
         return vec![];
     };
-    vis.document_versions(&format!("{}/", conversation_key(session)))
-        .into_iter()
-        .filter(|(k, _)| part_of(session, k).is_some_and(|p| p.overlaps(&part)))
-        .flat_map(|(_, v)| v)
+    let same = match session_part(doc) {
+        Some((session, part)) => vis
+            .document_versions(&format!("{}/", conversation_key(session)))
+            .into_iter()
+            .filter(|(k, _)| part_of(session, k).is_some_and(|p| p.overlaps(&part)))
+            .flat_map(|(_, v)| v)
+            .collect(),
+        None if crate::whole_conversation(doc) => vis
+            .document_versions(doc)
+            .into_iter()
+            .filter(|(k, _)| *k == doc)
+            .flat_map(|(_, v)| v)
+            .collect(),
+        None => vec![],
+    };
+    same.into_iter()
         .filter(|v| *v != id && !vis.is_gone(v))
         .map(String::from)
         .collect()
@@ -4595,6 +4608,50 @@ pub async fn stitched(
         .collect::<Vec<_>>()
         .join("\n");
     Ok((!text.is_empty()).then(|| both_ends_of(&text, MAX_TRANSCRIPT)))
+}
+
+/// The text of episode `e`, which a session's row names (its conversation as last kept, or its end's transcript), as
+/// `who` reads it (None: as an admin reads their people's activity). A row goes on naming what was taken away since, so
+/// every read of a conversation by its row's own pointer comes through here: None of an episode that was deleted or
+/// forgotten, of a part of a conversation that holds some of a forgotten one ([`stitched`]), of a version from before a
+/// forgotten one ([`crate::Vis::before_forgotten`]), or of one `who` may not read.
+pub async fn pointed(
+    store: &Store,
+    scope: &Scope,
+    who: Option<&Principal>,
+    e: &str,
+) -> Result<Option<String>> {
+    let held = {
+        let key = (store.server_id(), scope.namespace(), e.to_string());
+        TRANSCRIPTS.lock().by_id.get(&key).map(|t| t.ep.clone())
+    };
+    let mut vis = store.visibility(scope, MAIN).await?;
+    // Committed since that state, or by another server: what it doesn't know, it can't say was taken away.
+    if held.is_none() && !vis.knows_episode(e) {
+        vis = store.fresh_visibility(scope, MAIN).await?;
+        if !vis.knows_episode(e) {
+            return Ok(None);
+        }
+    }
+    let unread = held.is_none() && who.is_some_and(|w| !vis.can_see_episode(e, w));
+    if vis.is_taken(e) || vis.before_forgotten(e) || unread {
+        return Ok(None);
+    }
+    let doc = match &held {
+        Some(ep) => ep.document.as_deref(),
+        None => vis.document_of(e),
+    };
+    if let Some((session, part)) = doc.and_then(session_part)
+        && parts_in(&vis, session)
+            .iter()
+            .any(|k| k.gone && k.part.overlaps(&part))
+    {
+        return Ok(None);
+    }
+    Ok(bodies(store, scope, vec![e.to_string()])
+        .await?
+        .remove(e)
+        .map(|b| String::from_utf8_lossy(&b).into_owned()))
 }
 
 /// Session `id`'s conversation so far as it was last kept, read as its `asker` with the session's `acl` (whom its
@@ -6312,13 +6369,13 @@ pub async fn end(
     };
     // The transcript given, else the last conversation the session was sent (its episode).
     crate::phases::mark("end: transcript");
-    let pointed = s.conversation.take().map(String::from);
+    let last = s.conversation.take().map(String::from);
     // A hook's parts, where it sent them, stitched: the row points at the last alone.
     let parted = match discard || text(args, "transcript").is_some() {
         true => None,
         false => stitched(store, scope, Some(&reader(asker, &s.acl)), &id).await?,
     };
-    let transcript = match (text(args, "transcript"), pointed) {
+    let transcript = match (text(args, "transcript"), last) {
         _ if discard => None,
         _ if parted.is_some() => parted,
         (Some(t), _) => Some(crate::hook::redact(&tail(t, MAX_TRANSCRIPT))),
@@ -6326,11 +6383,7 @@ pub async fn end(
         (None, Some(e))
             if e.len() == 64 && e.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
         {
-            store
-                .episode_bodies(scope, vec![e.clone()])
-                .await?
-                .remove(&e)
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
+            pointed(store, scope, Some(&reader(asker, &s.acl)), &e).await?
         }
         (None, _) => None,
     };

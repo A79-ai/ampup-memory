@@ -263,7 +263,8 @@ as if it didn't exist.
 - `/facts`: each fact's quote (at least 12 characters) must occur in a cited episode, and every word of its entity
   and value (common words aside) must occur in the cited text.
 - `/forget` re-ACLs the episode to an entry nobody holds; the ledger keeps the change. `episode_id` may be a passage id a
-  search showed.
+  search showed. A part of a session's conversation goes with the other parts that hold some of it, and a version of a
+  conversation kept whole with its other versions.
 - `/traces/feedback` is feedback on an application's traces (`/v1/traces`): `value` is `good`, `bad`, or a short
   label (the verdict a judge should have given, say), and `note` is masked as a span's text is. Each author has one
   say per span, trace or session: a later one replaces it, and `withdraw: true` takes it back. A trace the caller
