@@ -148,11 +148,14 @@ graph walk. Before this, a caller that passed no options got a bare list of fact
 citing it, with when it reached memory, `recorded_at`, and who may read it, `readers`), `episodes` (the source
 records the caller may read, newest first: what a connector, a program or a person added, never an agent's sessions,
 a person's own notes or the memory's own documents; narrowed by `kind` (what a source starts with: `slack`,
-`github`), `source` (prefixes), `about` (entity ids) and `occurred` (`{"gte", "gt", "lte", "lt"}` in microseconds);
+`github`), `source` (prefixes), `about` (entity ids, or a name as a pull request, ticket or Slack thread gives it), `ids` (these records alone), `occurred` (`{"gte", "gt", "lte", "lt"}` in microseconds) and
+`ticket` (`{"state", "priority"}`, the tickets whose text says so);
 `"order": "oldest"` reverses it and `"by": "recorded"` orders by when each reached memory; a page of `limit` (50, at
-most 200) rows from `cursor`, each with its `title`, first `line`, `about` and how many `facts` cite it, beside the
-`count` matched, the `week`'s, the `latest`, and how many there are of each of the `kinds` and in the `groups` of
-sources holding the most), `branches`, `schema`, `facts`, `advice`, `scopes`, and `home` (what Studio's Home shows, in one request:
+most 200) rows from `cursor`, each with its `title`, first `line`, `about`, how many `facts` cite it and what its text
+`says` of it (`title`, `people`, `state`, `priority`, `minutes`, `amount`, each where it does),
+(with `"grouped": true`, a pull request once, its reviews and review threads as its `parts`: their ids), beside the
+`count` matched, the `week`'s, the `latest`, the week's `busiest` account, and how many there are of each of the `kinds`
+and in the `groups` of sources holding the most), `branches`, `schema`, `facts`, `advice`, `scopes`, and `home` (what Studio's Home shows, in one request:
 the root's counts, the week's facts, lessons and advice served, the reviews waiting and the dream's last pass, as
 counts and short lists, each part null where the caller may not read it; parts not worked out within a second are
 named in `pending`, to ask for again with `"parts": [...]`). The root's folders carry a `count` once the

@@ -449,6 +449,72 @@ fn sources(answer: &Value) -> Vec<String> {
         .collect()
 }
 
+/// A pull request is one record with its review threads as its parts, and a ticket filter reads tickets' text: neither
+/// says anything of a record the caller may not read.
+#[tokio::test]
+async fn a_pull_requests_parts_and_tickets_are_only_those_a_caller_may_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(&dir.path().join("store")).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let (alice, bob) = (Principal::new("alice", &[]), Principal::new("bob", &[]));
+    let both = ["user:alice", "user:bob"];
+    let pr = Episode::sourced(
+        "github:acme/api#12",
+        b"# Retry webhooks (pr acme/api#12, merged 2026-01-02)\nBy dana \xc2\xb7 https://x",
+        &both,
+    );
+    let open = Episode::sourced(
+        "github:acme/api#12/thread/1",
+        b"# Review thread on a.rs:1 in pr acme/api#12 (Retry webhooks)\n**lee** (2026-01-01): why?",
+        &both,
+    );
+    let hidden = Episode::sourced(
+        "github:acme/api#12/thread/2",
+        b"# Review thread on b.rs:1 in pr acme/api#12 (Retry webhooks)\n**kim** (2026-01-01): no",
+        &["user:alice"],
+    );
+    let ticket = Episode::sourced(
+        "linear:acme/ENG-1",
+        b"# ENG-1 Login fails (linear acme, Triage)\nPriority: Urgent \xc2\xb7 Created 2026-01-01 by Dana Lee",
+        &["user:alice"],
+    );
+    let ids = [open.episode_id.clone(), hidden.episode_id.clone()];
+    store
+        .commit(&Scope::Org, "test", &[pr, open, hidden, ticket], &[])
+        .await
+        .unwrap();
+
+    let hers = episodes(&store, &alice, json!({"kind": "github", "grouped": true})).await;
+    assert_eq!(sources(&hers), ["github:acme/api#12"]);
+    assert_eq!(hers["count"], 1);
+    assert_eq!(hers["episodes"][0]["parts"], json!(ids));
+    assert_eq!(hers["episodes"][0]["says"]["state"], "merged");
+    let his = episodes(&store, &bob, json!({"grouped": true})).await;
+    assert_eq!(his["episodes"][0]["parts"], json!([ids[0]]), "{his}");
+    assert!(!his.to_string().contains(&ids[1]), "{his}");
+
+    let named = json!({"ids": ids});
+    let hers = episodes(&store, &alice, named.clone()).await;
+    assert_eq!(hers["count"], 2);
+    let his = episodes(&store, &bob, named).await;
+    assert_eq!(sources(&his), ["github:acme/api#12/thread/1"]);
+
+    let triage = json!({"ticket": {"state": "Triage", "priority": "Urgent"}});
+    let hers = episodes(&store, &alice, triage.clone()).await;
+    assert_eq!(sources(&hers), ["linear:acme/ENG-1"]);
+    assert_eq!(episodes(&store, &bob, triage).await["count"], 0);
+
+    // By a name in the text, whether the caller asks for its author or a ticket's.
+    let named = json!({"about": ["dana", "Dana Lee"], "grouped": true});
+    let hers = episodes(&store, &alice, named.clone()).await;
+    assert_eq!(hers["count"], 2, "{hers}");
+    let his = episodes(&store, &bob, named).await;
+    assert_eq!(sources(&his), ["github:acme/api#12"]);
+    let hidden = json!({"about": "kim"});
+    assert_eq!(episodes(&store, &alice, hidden.clone()).await["count"], 1);
+    assert_eq!(episodes(&store, &bob, hidden).await["count"], 0);
+}
+
 #[tokio::test]
 async fn episodes_list_the_source_records_a_caller_may_read() {
     let dir = tempfile::tempdir().unwrap();
