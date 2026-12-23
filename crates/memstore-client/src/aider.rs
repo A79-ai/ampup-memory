@@ -91,9 +91,8 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
     };
     // Aider itself.
-    let aider = std::env::var("AMPUP_MEMORY_AIDER")
-        .ok()
-        .filter(|a| !a.is_empty())
+    let aider = crate::settings::AIDER
+        .given()
         .unwrap_or_else(|| "aider".into());
     let mut cmd = std::process::Command::new(&aider);
     cmd.args(args);

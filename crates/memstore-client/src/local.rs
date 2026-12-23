@@ -15,16 +15,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-/// The local server's port unless [`PORT_VAR`] or personal mode's file names another ([`port`]).
+use crate::settings::{AUTOSTART, CLIENT_UPDATE, LOCAL_PORT, PERSONAL, VERSION};
+
+/// The local server's port unless [`LOCAL_PORT`] or personal mode's file names another ([`port`]).
 pub const PORT: u16 = 8080;
 /// The local server at [`PORT`]; [`url`] is the one at the port in use.
 pub const URL: &str = "http://127.0.0.1:8080";
-/// The local server's port, over personal mode's and [`PORT`]: the hooks, the MCP bridge, a session's start and
-/// the plugin's launcher all call it there.
-pub const PORT_VAR: &str = "AMPUP_MEMORY_LOCAL_PORT";
-/// `1` (or `on`, `true`, `yes`) turns personal mode on, `0` (or `off`, `false`, `no`) off, whatever [`PERSONAL_FILE`]
-/// says.
-pub const PERSONAL_VAR: &str = "AMPUP_MEMORY_PERSONAL";
 /// In the data directory (`~/.ampup-memory`), written by whatever sets personal mode up: its presence turns personal
 /// mode on. `{"version": 1, "port": 8080, "created": "<RFC 3339>"}`.
 pub const PERSONAL_FILE: &str = "personal.json";
@@ -34,7 +30,7 @@ pub const PERSONAL_FILE: &str = "personal.json";
 pub struct Personal {
     #[serde(default)]
     pub version: u32,
-    /// The local server's port, where [`PORT_VAR`] doesn't name one.
+    /// The local server's port, where [`LOCAL_PORT`] doesn't name one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,16 +50,6 @@ pub fn personal_file_in(dir: &Path) -> Option<Personal> {
 /// Personal mode's file in the data directory, where there is one.
 pub fn personal_file() -> Option<Personal> {
     personal_file_in(&data_dir())
-}
-
-/// [`PERSONAL_VAR`]'s word: Some(true) on, Some(false) off, None unset (or a word it doesn't know).
-fn personal_var() -> Option<bool> {
-    let v = std::env::var(PERSONAL_VAR).unwrap_or_default();
-    match v.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(true),
-        "0" | "off" | "false" | "no" => Some(false),
-        _ => None,
-    }
 }
 
 /// Set by the plugin's launcher to the plugin's own server: the memory where nothing names a server and nobody
@@ -167,26 +153,21 @@ fn holder(port: u16) -> Holder {
     }
 }
 
-/// Personal mode: one person's memory, on this machine alone. On where [`PERSONAL_VAR`] says so, else where the
+/// Personal mode: one person's memory, on this machine alone. On where [`PERSONAL`] says so, else where the
 /// data directory holds [`PERSONAL_FILE`]. In it the memory is the local server whatever sign-in is saved (an
 /// `AMPUP_MEMORY_URL` set still wins), the client never updates itself, and a session's start starts the server.
 pub fn personal() -> bool {
-    personal_var().unwrap_or_else(|| data_dir().join(PERSONAL_FILE).exists())
+    PERSONAL
+        .given()
+        .unwrap_or_else(|| data_dir().join(PERSONAL_FILE).exists())
 }
 
-/// The local server's port: [`PORT_VAR`], else personal mode's file's, else [`PORT`].
+/// The local server's port: [`LOCAL_PORT`], else personal mode's file's, else [`PORT`].
 pub fn port() -> u16 {
-    let var = std::env::var(PORT_VAR).ok();
-    if let Some(p) = var.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-        match p.parse::<u16>() {
-            Ok(p) if p > 0 => return p,
-            _ => eprintln!(
-                "{}: {PORT_VAR}={p:?} isn't a port: ignored",
-                crate::naming::CLIENT_BIN
-            ),
-        }
-    }
-    personal_file().and_then(|f| f.port).unwrap_or(PORT)
+    LOCAL_PORT
+        .given()
+        .or_else(|| personal_file()?.port)
+        .unwrap_or(PORT)
 }
 
 /// The local server's URL, at [`port`].
@@ -214,8 +195,6 @@ pub fn loopback(url: &str) -> bool {
 /// Names a file a process writes its output (stdout and stderr) to, capped: set by the service's unit and by
 /// `serve --local --background`.
 pub const LOG_VAR: &str = "AMPUP_MEMORY_LOG_FILE";
-/// `0` (or `off`, `false`, `no`): a session's start never starts the local server.
-pub const AUTOSTART_VAR: &str = "AMPUP_MEMORY_AUTOSTART";
 /// Held while a start is under way, by the starter `serve --local --background` until its server is ready (or it
 /// gives up), so sessions starting at once start one server between them.
 const LOCK: &str = "autostart.lock";
@@ -241,11 +220,11 @@ pub fn carried_env() -> (Vec<(String, String)>, Vec<String>) {
         "AMPUP_MEMORY_ORG",
         "AMPUP_MEMORY_TEAM",
         "AMPUP_MEMORY_CONFIG_DIR",
-        "AMPUP_MEMORY_CLIENT_UPDATE",
+        CLIENT_UPDATE.name(),
         "AMPUP_MEMORY_SCOPE",
-        "AMPUP_MEMORY_VERSION",
+        VERSION.name(),
         "AMPUP_MEMORY_REPO",
-        AUTOSTART_VAR,
+        AUTOSTART.name(),
         LOG_VAR,
     ];
     let mut carried = vec![];
@@ -323,14 +302,10 @@ pub const PERSONAL_SETTINGS: &[(&str, &str)] = &[
     ("AMPUP_MEMORY_TELEMETRY", "off"),
 ];
 
-/// Whether a session's start may start the local server: on unless [`AUTOSTART_VAR`] says no (in personal mode too:
+/// Whether a session's start may start the local server: on unless [`AUTOSTART`] says no (in personal mode too:
 /// there it is how the memory comes up).
 fn wanted() -> bool {
-    let v = std::env::var(AUTOSTART_VAR).unwrap_or_default();
-    !matches!(
-        v.trim().to_ascii_lowercase().as_str(),
-        "0" | "off" | "false" | "no"
-    )
+    AUTOSTART.get()
 }
 
 /// Whether anything holds 127.0.0.1:`port`: an AmpUp Memory server, or another program (which a start would fail
@@ -393,7 +368,7 @@ pub enum Start {
     Answering,
     /// Started now, by this pid (the starter, which returns once its server is ready), learning with this model.
     Started(u32, Model),
-    /// [`AUTOSTART_VAR`] says no.
+    /// [`AUTOSTART`] says no.
     Off,
     /// No server binary on this machine: the plugin installs the client alone.
     NotInstalled,
@@ -573,9 +548,10 @@ pub fn install_hint() -> String {
     if cfg!(windows) {
         return format!(
             "AmpUp Memory is off in this session: personal mode is on, and its local server (`{}`) doesn't run on \
-             Windows. Tell the user once, briefly: turn personal mode off ({PERSONAL_VAR}=0, or delete {} in {}) \
+             Windows. Tell the user once, briefly: turn personal mode off ({}=0, or delete {} in {}) \
              and sign in to their team's memory with /ampup-memory:login. Then carry on with their request.",
             crate::naming::BIN,
+            PERSONAL.name(),
             PERSONAL_FILE,
             data_dir().display()
         );
