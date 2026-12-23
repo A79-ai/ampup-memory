@@ -1032,6 +1032,8 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
     let mut people: HashMap<&str, usize> = HashMap::new();
     let mut lines = vec![];
     let mut by_line = vec![];
+    // Each line's note, by episode id: what a shared note cites, for the org's admins ([`SHARED_KEY`]'s record).
+    let mut line_ids: Vec<&str> = vec![];
     for (id, author) in &notes {
         let Some(t) = text(id) else { continue };
         let k = people.len() + 1;
@@ -1039,6 +1041,7 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
         let t: String = t.chars().take(SHARE_NOTE_CHARS).collect();
         lines.push(format!("[{}] (person {person}) {t}", lines.len() + 1));
         by_line.push((author.as_str(), checked_forms(&t)));
+        line_ids.push(id.as_str());
     }
     let joined = lines.join("\n");
     let fence = crate::extract::fence(&[&joined]);
@@ -1194,13 +1197,20 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
         store
             .commit(scope, SHARER, std::slice::from_ref(&ep), &facts)
             .await?;
-        // Why it was shared, for the Review page's "done automatically": how many people said it, a count only.
+        // Why it was shared, for the Review page's "done automatically": how many people said it, a count only, and
+        // the ids of the notes it cites (never their text or who wrote them).
         use crate::qa_log::StoreQaLog;
+        let cites: BTreeSet<String> = named
+            .iter()
+            .filter_map(|n| n.checked_sub(1).and_then(|i| line_ids.get(i)))
+            .map(|id| id.to_string())
+            .collect();
         let why = crate::qa_log::Logged {
             answer_id: ep.episode_id.clone(),
             asker: SHARER.to_string(),
             question: format!("{SHARED_KEY}{}", ep.episode_id).into(),
             answer: Some(format!("{} people said the same", who.len()).into()),
+            episodes: std::sync::Arc::new(cites.into_iter().collect()),
             asked_at: crate::now_micros(),
             kind: Some(crate::dream::REASON_KIND.into()),
             ..Default::default()
