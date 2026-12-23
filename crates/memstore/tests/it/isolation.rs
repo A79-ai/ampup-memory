@@ -10584,7 +10584,7 @@ async fn share_model() -> String {
 }
 
 /// A stand-in chat model on a port of its own: each prompt's first message answered with what `answer` makes of it.
-async fn chat_stand_in(answer: fn(&str) -> String) -> String {
+pub(crate) async fn chat_stand_in(answer: fn(&str) -> String) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -12725,12 +12725,17 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
         for (k, v) in [
-            // Only routing, and reading for notes, ask the stand-in.
+            // Only routing, reading for notes, and the decisions model ask the stand-in.
             ("AMPUP_MEMORY_ADVICE", "off".to_string()),
             ("AMPUP_MEMORY_COMPILE", "off".into()),
             ("AMPUP_MEMORY_DREAM", "off".into()),
             ("AMPUP_MEMORY_GRADE", "off".into()),
-            ("AMPUP_MEMORY_DECIDE", "off".into()),
+            ("AMPUP_MEMORY_DECIDE", "openrouter".into()),
+            (
+                "AMPUP_MEMORY_DECIDE_URL",
+                format!("http://127.0.0.1:{model}/v1/decisions"),
+            ),
+            ("AMPUP_MEMORY_DECIDE_KEY", "stand-in".into()),
             ("AMPUP_MEMORY_MODEL_CACHE", "off".into()),
             ("AMPUP_MEMORY_LLM", "openrouter".into()),
             (
@@ -13223,6 +13228,19 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
+        // A hook's step: the lines of the note are judged against how the conversation ends.
+        let before = seen.lock().unwrap().len();
+        let mut step = args("an xtriage alert fired again");
+        step["moment"] = json!("next");
+        step["decide"] = json!(true);
+        ask(one, "/advice", step).await;
+        let judged: Vec<String> = (seen.lock().unwrap()[before..].iter())
+            .filter(|p| p.starts_with('{') && p.contains("\"task\":"))
+            .cloned()
+            .collect();
+        let judged = judged.join("\n");
+        assert!(judged.contains("conversation_end"), "no step: {judged}");
+        assert_eq!(judged.contains(&format!("xback{n}")), !gone, "{judged}");
         for moment in ["start", "stuck", "done"] {
             let mut a = args("how do I xonboard another");
             a["moment"] = json!(moment);

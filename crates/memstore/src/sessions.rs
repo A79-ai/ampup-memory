@@ -1676,6 +1676,18 @@ pub async fn bodies(
     Ok(out)
 }
 
+/// [`bodies`] of those of `ids` that weren't forgotten, for what a model is shown: a row read a moment ago may name one
+/// another server has taken a forget of since, so this asks the tables as they are now ([`Store::forgotten_now`]).
+pub async fn unforgotten(
+    store: &Store,
+    scope: &Scope,
+    mut ids: Vec<String>,
+) -> Result<std::collections::HashMap<String, Vec<u8>>> {
+    let gone = store.forgotten_now(scope, &ids).await?;
+    ids.retain(|e| !gone.contains(e));
+    bodies(store, scope, ids).await
+}
+
 /// When each of episodes `ids` of `scope` happened ([`Store::episode_times`]), as [`bodies`] reads them: a session's
 /// transcript still held for the next flush read from here, so one just sent is dated from the moment it is.
 pub async fn times(
@@ -2910,6 +2922,104 @@ pub async fn list_where(
 ) -> Result<Vec<Arc<Logged>>> {
     let (all, held, pending, _) = log_and_held(store, scope, None, &keep, &keep).await?;
     over(store, scope, all, held, pending).await
+}
+
+/// [`list_where`], from the log as it is now, not as this store last read it: for what a model is shown of it, which a
+/// forget another server took may have changed since. Three catalog reads, shared by whatever reads the scope next. The
+/// ledger first: the rows of each commit it names are written by then.
+pub async fn list_now(
+    store: &Store,
+    scope: &Scope,
+    keep: impl Fn(&Logged) -> bool,
+) -> Result<Vec<Arc<Logged>>> {
+    let ns = scope.namespace();
+    store.side_rows_now(crate::SYSTEM_NS, crate::LEDGER).await?;
+    tokio::try_join!(
+        store.side_rows_now(&ns, crate::EPISODES),
+        store.side_rows_now(&ns, crate::QA_LOG),
+    )?;
+    list_where(store, scope, keep).await
+}
+
+/// A session as a model is shown it ([`as_kept`]).
+struct AsKept {
+    l: Logged,
+    /// The scope's sessions, as the sweep read them for its models ([`list_now`]).
+    all: Arc<Vec<Arc<Logged>>>,
+    /// What was forgotten of its conversation by then ([`forgotten`]).
+    forgot: BTreeSet<String>,
+    /// What it is read from ([`read_from`]).
+    read: Vec<String>,
+}
+
+/// The episodes that what is read of `l` comes from: its records, and every version of its conversation its person
+/// hasn't forgotten. One of them forgotten later, what was made of `l` may say what was forgotten.
+pub(crate) fn read_from(vis: &crate::Vis, l: &Logged) -> Vec<String> {
+    let said = match l.kind.as_deref() {
+        Some(KIND) => said_in(vis, &l.answer_id, &l.asker),
+        _ => vec![],
+    };
+    let said = said.into_iter().map(|(_, v)| v);
+    let all = l.episodes.iter().map(String::as_str).chain(said);
+    all.filter(|e| !vis.is_forgotten(e))
+        .map(String::from)
+        .collect()
+}
+
+/// Session `l` as it stands, to show a model, beside the scope's sessions `all`: read once the sweep has read the
+/// tables as they are now ([`list_now`]), so never from before a forget another server had taken by then. None where
+/// the session isn't listed, or its row names a record forgotten since: a later sweep reads the row that replaces it.
+async fn as_kept(
+    store: &Store,
+    scope: &Scope,
+    l: &Logged,
+    all: &Arc<Vec<Arc<Logged>>>,
+) -> Result<Option<AsKept>> {
+    let vis = store.visibility(scope, MAIN).await?;
+    let mine = |n: &Logged| n.asker == l.asker && n.kind.as_deref() == Some(KIND);
+    let now = list_ids_where(store, scope, &[&l.answer_id], mine).await?;
+    let now = now
+        .into_iter()
+        .find(|n| n.answer_id == l.answer_id)
+        .filter(|n| !n.episodes.iter().any(|e| vis.is_forgotten(e)));
+    let Some(l) = now else {
+        return Ok(None);
+    };
+    // Against the newest forgets read here: the check before the last session's write read them again.
+    let read = read_from(&vis, &l);
+    if !store.forgotten_held(scope, &read).await?.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(AsKept {
+        forgot: forgotten(&vis, &l.answer_id, &l.asker),
+        read,
+        l: Arc::unwrap_or_clone(l),
+        all: all.clone(),
+    }))
+}
+
+/// Session `kept`'s row once a model has read it, before what the model said is written: None where something it was
+/// read from was forgotten meanwhile ([`Store::forgotten_now`]), as what the model said may quote it, and the training
+/// log lets go of the calls that read the session.
+async fn still_kept(store: &Store, scope: &Scope, kept: &AsKept) -> Result<Option<Logged>> {
+    let l = &kept.l;
+    if !store.forgotten_now(scope, &kept.read).await?.is_empty() {
+        unlog(scope, &l.answer_id).await;
+        return Ok(None);
+    }
+    let who = Principal::from_parts(l.asker.clone(), vec![]);
+    Box::pin(find(store, scope, &who, &l.answer_id))
+        .await
+        .map(Some)
+}
+
+/// Takes the calls that read session `id` (its judge's, its requests' grader's, what learned from it) out of the
+/// training log ([`crate::extract::train_log::purge_ref`]): a session some of whose conversation was forgotten is
+/// listed still, so the log's own sweep would keep them.
+pub async fn unlog(scope: &Scope, id: &str) {
+    if let Err(e) = crate::extract::train_log::purge_ref(scope, "run", id).await {
+        eprintln!("training log: not purged of session {id}: {e:#}");
+    }
 }
 
 /// [`list_where`] of sessions `ids` only: the log's entries of those alone are read
@@ -7517,8 +7627,8 @@ async fn judged_by_runs(
     Ok(out)
 }
 
-/// Judges ended session `l`, reading its notes as `who`, its transcript and what came after it among the scope's
-/// sessions `all` ([`after`]), and keeps the verdicts on it: credit for each note and item it was served, for how
+/// Judges ended session `kept`, reading its notes as `who`, its transcript and what came after it among the scope's
+/// sessions ([`after`]), and keeps the verdicts on it: credit for each note and item it was served, for how
 /// the session went as settled apart from the judge ([`settled`]), and where nothing has settled it, the judge's own
 /// reading of how it went ([`JUDGE_VERDICT`]). A session that ended with no transcript is judged on
 /// the conversation it last kept, where its row lost the pointer to it (kept now as its transcript, signed
@@ -7527,15 +7637,15 @@ async fn judged_by_runs(
 /// Served nothing and settled, it has nothing to judge, and no model is asked. Where the org's `judge_model` is the
 /// model that reads runs ([`Extractor::reads_runs`]), that one is asked ([`judged_by_runs`]), and `cx` only where there
 /// is none on its route ([`crate::decide::Decider::of_runs`]) or it fails; its verdicts say so (`judge`).
-pub async fn judge(
+async fn judge(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     cx: &Extractor,
-    l: Logged,
-    all: &[Arc<Logged>],
+    kept: AsKept,
     signed: &str,
 ) -> Result<Logged> {
+    let AsKept { l, all, forgot, .. } = &kept;
     let s = l.session.as_ref().expect("a session");
     let mut notes = vec![];
     // Each note's items as the judge is shown them, and the version it read.
@@ -7587,7 +7697,7 @@ pub async fn judge(
     }
     // Kept last, after the episodes its cited facts come from ([`end`]); held for the next flush when it ended a
     // moment ago (the sweep that ended it idle judges it at once).
-    let kept = match l.episodes.last() {
+    let record = match l.episodes.last() {
         Some(e) => bodies(store, scope, vec![e.clone()])
             .await?
             .remove(e)
@@ -7597,13 +7707,8 @@ pub async fn judge(
     // Ended with none: the conversation it last kept, where its row lost the pointer to it (ended before `end` read
     // it from its document), is its transcript, kept as its end would have kept it once judged.
     let mut recovered = None;
-    let forgot = forgotten(
-        &*store.visibility(scope, MAIN).await?,
-        &l.answer_id,
-        &l.asker,
-    );
-    let asked = ask_unforgotten(store, scope, &forgot, &l.question).await;
-    let kept = match kept {
+    let asked = ask_unforgotten(store, scope, forgot, &l.question).await;
+    let record = match record {
         Some(k) => Some(k),
         None => last_kept(store, scope, &l.asker, &s.acl, &l.answer_id)
             .await?
@@ -7623,11 +7728,11 @@ pub async fn judge(
                 k
             }),
     };
-    let (after, shown_after) = after(&l, all);
+    let (after, shown_after) = after(l, all);
     // How it went, settled before the judge reads it ([`settled`]): the judge gives credit for it, and decides it
     // only where it is unknown.
-    let (outcome, by) = settled(&l);
-    let mut verdicts = match &kept {
+    let (outcome, by) = settled(l);
+    let mut verdicts = match &record {
         // What it left shows what was asked but not what the agent did: with nothing after it either, there is
         // nothing to read for how it went, and no model is asked.
         None if after.is_empty() => {
@@ -7646,11 +7751,11 @@ pub async fn judge(
             } else {
                 notes.join("\n\n")
             };
-            let mut transcript = match &kept {
+            let mut transcript = match &record {
                 Some((_, b)) => both_ends(b),
-                None => partial_record(&l),
+                None => partial_record(l),
             };
-            transcript.push_str(&outcome_shown(&l, kept.as_ref(), outcome, by));
+            transcript.push_str(&outcome_shown(l, record.as_ref(), outcome, by));
             if !after.is_empty() {
                 transcript.push_str(&format!("\n\nAfter the session:\n{after}"));
             }
@@ -7717,7 +7822,7 @@ pub async fn judge(
         }
     };
     // What it was judged on, where that is more or less than its transcript.
-    if kept.is_none() {
+    if record.is_none() {
         verdicts["record"] = json!("partial");
     } else if recovered.is_some() {
         verdicts["record"] = json!("recovered");
@@ -7727,14 +7832,16 @@ pub async fn judge(
     }
     // On the row as it stands now, and only if it is still the session judged: its owner may have come back to it
     // during the model call (reopened, or ended it with a fuller transcript), which this copy would undo.
-    let mut fresh = Box::pin(find(store, scope, who, &l.answer_id)).await?;
+    let Some(mut fresh) = Box::pin(still_kept(store, scope, &kept)).await? else {
+        return Ok(kept.l);
+    };
     let fs = fresh.session.as_mut().expect("a session");
     if fs.ended_at.is_none() || fs.verdicts != s.verdicts || fresh.episodes != l.episodes {
         return Ok(fresh);
     }
     if let Some((ep, task, c)) = recovered {
         // Some of it forgotten while the judge read it: judged again, from what is left.
-        let made = (&ep, l.answer_id.as_str(), l.asker.as_str(), &forgot);
+        let made = (&ep, l.answer_id.as_str(), l.asker.as_str(), forgot);
         if !outdated(store, scope, std::iter::once(made))
             .await?
             .is_empty()
@@ -8391,13 +8498,13 @@ const NEXT_TEXT: usize = 1_500;
 /// server only as their next `start_session`. A session of one request waits for that message while it may still
 /// come (the idle time after its last step): without it there is nothing to grade. Whether it was graded (on the
 /// row as it stands now, if it is still the session read); None while it waits, the grader not asked.
-pub(crate) async fn grade_tasks(
+async fn grade_tasks(
     store: &Store,
     scope: &Scope,
     g: Grader<'_>,
-    l: &Logged,
-    all: &[Arc<Logged>],
+    kept: &AsKept,
 ) -> Result<Option<bool>> {
+    let AsKept { l, all, .. } = kept;
     let Some(e) = l.episodes.last() else {
         return Ok(Some(false));
     };
@@ -8481,13 +8588,9 @@ pub(crate) async fn grade_tasks(
             graded.push(g);
         }
     }
-    let mut fresh = Box::pin(find(
-        store,
-        scope,
-        &Principal::from_parts(l.asker.clone(), vec![]),
-        &l.answer_id,
-    ))
-    .await?;
+    let Some(mut fresh) = Box::pin(still_kept(store, scope, kept)).await? else {
+        return Ok(Some(false));
+    };
     let fs = fresh.session.as_mut().expect("a session");
     // Graded before it is judged ([`sweep`]): its grades are its first verdicts.
     let mut v = match fs.verdicts.as_deref() {
@@ -8761,8 +8864,10 @@ pub(crate) fn moves(l: &Logged) -> Option<(String, BTreeMap<usize, Move>)> {
 /// they typed. No model is asked. Never from a recorder key's session or a program's (whose requests aren't a
 /// person's words), nor for an org past its limits, as [`keep_later`] reads none; it takes the scope's turn at
 /// keeping as [`keep_later`]'s readings do, since each reads the scope's kept notes whole. A rule a session graded
-/// again sets again is a note the person has already, and isn't kept twice.
-fn keep_rules_later(store: &Store, scope: &Scope, l: &Logged, signed: &str) {
+/// again sets again is a note the person has already, and isn't kept twice. Nothing is kept once some of what
+/// the session was read from is forgotten.
+fn keep_rules_later(store: &Store, scope: &Scope, kept: &AsKept, signed: &str) {
+    let l = &kept.l;
     if !crate::keep::on() || recorded(l) || automated(l) || crate::limits::paused(scope.org_name())
     {
         return;
@@ -8776,6 +8881,7 @@ fn keep_rules_later(store: &Store, scope: &Scope, l: &Logged, signed: &str) {
     }
     let (turn, _) = keep_turn(scope);
     let (store, scope, l, signed) = (store.clone(), scope.clone(), l.clone(), signed.to_string());
+    let read = kept.read.clone();
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
         let Ok(_turn) = turn.acquire_owned().await else {
@@ -8784,6 +8890,11 @@ fn keep_rules_later(store: &Store, scope: &Scope, l: &Logged, signed: &str) {
         let Ok(_at_once) = KEEPING_AT_ONCE.acquire().await else {
             return;
         };
+        match store.forgotten_now(&scope, &read).await {
+            Ok(gone) if gone.is_empty() => {}
+            Ok(_) => return,
+            Err(e) => return eprintln!("keep: {scope}: standing rules: {e:#}"),
+        }
         let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
         let keeping = crate::keep::from_rules(&store, &scope, &l.asker, &signed, rules, theirs);
         match tokio::time::timeout(KEEP_TIMEOUT, keeping).await {
@@ -8958,25 +9069,43 @@ async fn grade_and_judge(
     scope: &Scope,
     grader: Option<Grader<'_>>,
     cx: Option<&Extractor>,
-    sessions: &[Arc<Logged>],
+    all: Arc<Vec<Arc<Logged>>>,
     signed: String,
-    mut l: Logged,
+    l: Logged,
     is_judged: bool,
 ) -> (bool, bool) {
     let mut graded = false;
+    // As it stands now, not as the sweep listed it: judged since, or no longer, is a later sweep's to go over.
+    let stands = |l: &Logged| {
+        l.session.as_ref().is_some_and(|s| {
+            let v = s.verdicts.as_deref().filter(|v| !judge_again(v));
+            let v = v.and_then(|v| serde_json::from_str::<Value>(v).ok());
+            s.ended_at.is_some() && v.as_ref().is_some_and(judged) == is_judged
+        })
+    };
+    let read = async || match Box::pin(as_kept(store, scope, &l, &all)).await {
+        Ok(k) => k.filter(|k| stands(&k.l)),
+        Err(e) => {
+            eprintln!("sessions {scope}: reading {}: {e:#}", l.answer_id);
+            None
+        }
+    };
+    let Some(mut kept) = read().await else {
+        return (false, false);
+    };
     if let Some(g) = grader {
-        match grade_tasks(store, scope, g, &l, sessions).await {
+        match grade_tasks(store, scope, g, &kept).await {
             Ok(Some(true)) => {
                 graded = true;
                 crate::advice_loop::graded(scope, &l.asker);
                 // Read again: the judge reads its grades, and its row has them now.
                 let who = Principal::from_parts(l.asker.clone(), vec![]);
                 match Box::pin(find(store, scope, &who, &l.answer_id)).await {
-                    Ok(f) => l = f,
+                    Ok(f) => kept.l = f,
                     Err(_) => return (graded, false),
                 }
                 // The standing rules its requests set, notes of the person's from now on.
-                keep_rules_later(store, scope, &l, &signed);
+                keep_rules_later(store, scope, &kept, &signed);
             }
             Ok(Some(false)) => {}
             // Waiting for the person's next message, nothing asked: its judge waits too.
@@ -8989,10 +9118,17 @@ async fn grade_and_judge(
     let Some(cx) = cx else {
         return (graded, false);
     };
+    // A grader that read it and left no grades may have, as some of it was forgotten meanwhile: read again.
+    if grader.is_some() && !graded {
+        match read().await {
+            Some(k) => kept = k,
+            None => return (false, false),
+        }
+    }
     // Its notes as the asker reads them (their own ACL entry; notes are written for the scope).
     let who = Principal::from_parts(l.asker.clone(), vec![]);
     let id = l.answer_id.clone();
-    match judge(store, scope, &who, cx, l, sessions, &signed).await {
+    match judge(store, scope, &who, cx, kept, &signed).await {
         Ok(f) => match f.session.as_ref().and_then(|s| {
             let v = serde_json::from_str::<Value>(s.verdicts.as_deref()?).ok()?;
             failed_tries(&v).map(|n| (n, v["unscored"].as_str().unwrap_or("").to_string()))
@@ -9082,6 +9218,7 @@ pub async fn sweep(
         .collect();
     // A first index's sessions, to grade and judge together once the rest are gone over.
     let mut later = vec![];
+    let mut round = None;
     // Each copied only while it is gone over.
     for l in sessions.iter().map(|l| Logged::clone(l)) {
         // Its verdicts' outcome and its reward follow how it went now ([`sync_outcome`]): a PR landed, a rating
@@ -9307,13 +9444,22 @@ pub async fn sweep(
         if !grade && !judging {
             continue;
         }
+        // What its models are shown is read from the tables as they are now: once a sweep, and only by one that asks
+        // a model. Each session is checked again before what a model said of it is written ([`still_kept`]).
+        let all = match &round {
+            Some(all) => Arc::clone(all),
+            None => {
+                let all = list_now(store, scope, |l| l.kind.as_deref() == Some(KIND)).await?;
+                Arc::clone(round.insert(Arc::new(all)))
+            }
+        };
         let (signed, id) = (signed(&l.asker), l.answer_id.clone());
         let job = grade_and_judge(
             store,
             scope,
             grader.filter(|_| grade),
             cx.filter(|_| judging),
-            &sessions,
+            all,
             signed,
             l,
             is_judged,

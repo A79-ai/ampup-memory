@@ -63,6 +63,27 @@ pub(crate) async fn router(seen: Arc<Mutex<Vec<String>>>) -> u16 {
                     }
                 };
                 let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                // The decisions API's: what it is asked of recorded too. Routing is refused, so the chat router routes;
+                // advice routed fits; nothing else is answered.
+                if let Some(questions) = req["questions"].as_object() {
+                    seen.lock().unwrap().push(req["state"].to_string());
+                    let fits = |q: &&String| matches!(q.as_str(), "fits" | "when");
+                    let yes = json!({"type": "predicate", "probability": 0.98});
+                    let answers: serde_json::Map<String, Value> = (questions.keys().filter(fits))
+                        .map(|q| (q.clone(), yes.clone()))
+                        .collect();
+                    let status = match questions.keys().any(|q| q.starts_with("line")) {
+                        true => "400 Bad Request",
+                        false => "200 OK",
+                    };
+                    let reply = json!({"answers": answers, "usage": {"cost": 0}}).to_string();
+                    let out = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = sock.write_all(out.as_bytes()).await;
+                    return;
+                }
                 // Every message, in order: the router sends its instructions and index as a system part
                 // (a string, or text parts with a cache marker), and the question as the user message.
                 let prompt = req["messages"]

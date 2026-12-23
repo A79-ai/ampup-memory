@@ -13688,6 +13688,49 @@ impl Store {
         Ok(found)
     }
 
+    /// Those of episodes `ids` their author has forgotten by now, on whichever server: read before what was made from
+    /// them is written. One catalog read, of the scope's episodes, where none was: a forget writes a row there before
+    /// it commits. A second, of the ledger, only where one of `ids` has such a row, to tell whether it was committed.
+    pub async fn forgotten_now(&self, scope: &Scope, ids: &[String]) -> Result<HashSet<String>> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let rows = self.side_rows_now(&scope.namespace(), EPISODES).await?;
+        self.forgotten_in(scope, &rows, ids).await
+    }
+
+    /// [`Store::forgotten_now`] as of the scope's episodes as last read here, by whichever check read them last: no
+    /// catalog read waited for, but the ledger's where one of `ids` has a forget's row.
+    pub async fn forgotten_held(&self, scope: &Scope, ids: &[String]) -> Result<HashSet<String>> {
+        let rows = self.rows(&scope.namespace(), EPISODES).await?.rows;
+        self.forgotten_in(scope, &rows, ids).await
+    }
+
+    async fn forgotten_in(
+        &self,
+        scope: &Scope,
+        rows: &[RecordBatch],
+        ids: &[String],
+    ) -> Result<HashSet<String>> {
+        let asked: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut found = HashSet::new();
+        for b in rows.iter() {
+            let col = |c: &str| text(b, c).with_context(|| format!("episodes have no {c}"));
+            let (id, acl) = (col("episode_id")?, col("acl")?);
+            found.extend(
+                (0..b.num_rows())
+                    .filter(|&i| acl.value(i) == FORGOTTEN && asked.contains(id.value(i)))
+                    .map(|i| id.value(i).to_string()),
+            );
+        }
+        if !found.is_empty() {
+            self.side_rows_now(SYSTEM_NS, LEDGER).await?;
+            let vis = self.visibility(scope, MAIN).await?;
+            found.retain(|e| vis.is_forgotten(e));
+        }
+        Ok(found)
+    }
+
     /// The facts table's plan for `ns`: its table and data files. Same policy as `rows`: the cached plan,
     /// refreshed in the background once older than the staleness window; a read waits only when none is cached,
     /// after an own write the plan couldn't move with ([`Store::wrote`]), or past the hard staleness limit. Readers
