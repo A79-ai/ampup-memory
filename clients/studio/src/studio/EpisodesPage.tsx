@@ -596,7 +596,9 @@ export function EpisodesPage({
         </button>
       );
     const square = c === "deal";
-    const all = square ? (t.deal ? [t.deal] : []) : t.who;
+    // Who the list is narrowed to comes first: a row names one, and counts the rest.
+    const asked = (w: Who) => Number(!!f.about && (w.name === f.aboutName || f.about.split("\n").includes(w.id ?? "")));
+    const all = square ? (t.deal ? [t.deal] : []) : [...t.who].sort((a, b) => asked(b) - asked(a));
     const first = all[0];
     if (!first) return "—";
     const text = (
@@ -1024,20 +1026,33 @@ async function tilesOf(all: EpisodeList | null, triage: EpisodeList | null, sel:
   }
 
   // The server counts records, an exchange's every email: of the few it names, the one with the most rows here.
+  // A customer's report says whose it is in its title alone, so the week's tickets are read beside those.
+  // ponytail: the week's newest 200 tickets; read on by cursor if a week ever has more.
   const busy = all?.busiest?.about ?? [];
-  const week = busy.length
-    ? await browse<EpisodeList>(
-        { op: "episodes", grouped: true, about: busy, occurred: { gte: (Date.now() - 7 * DAY_MS) * 1000 }, limit: 200 },
-        sel,
-      ).catch(() => null)
-    : null;
-  const [top] = busy
-    .map((id) => {
-      const rows = (week?.episodes ?? []).filter((r) => r.about.includes(id));
-      const name = thingOf({ episode_id: "", source: "", occurred_at: 0, about: [id] }, nothing).deal?.name;
-      return { name, rows, things: fold(rows.map((r) => thingOf(r, nothing))) };
+  const week = { op: "episodes", occurred: { gte: (Date.now() - 7 * DAY_MS) * 1000 }, limit: 200 };
+  const tickets = TABS.find((t) => t.id === "tickets")!.kinds;
+  const [met, filed] = await Promise.all([
+    busy.length ? browse<EpisodeList>({ ...week, grouped: true, about: busy }, sel).catch(() => null) : null,
+    all?.kinds.some((k) => tickets.includes(k.kind)) ? browse<EpisodeList>({ ...week, kind: tickets }, sel).catch(() => null) : null,
+  ]);
+  const companies = new Map<string, { name: string; rows: Map<string, EpisodeRow> }>();
+  const add = (name: string | undefined, r: EpisodeRow) => {
+    if (!name) return;
+    const at = companies.get(name.toLowerCase()) ?? { name, rows: new Map() };
+    companies.set(name.toLowerCase(), at);
+    at.rows.set(r.episode_id, r);
+  };
+  for (const id of busy) {
+    const name = thingOf({ episode_id: "", source: "", occurred_at: 0, about: [id] }, nothing).deal?.name;
+    for (const r of met?.episodes ?? []) if (r.about.includes(id)) add(name, r);
+  }
+  for (const r of filed?.episodes ?? []) add(thingOf(r, nothing).org?.name, r);
+  const [top] = [...companies.values()]
+    .map((c) => {
+      const rows = [...c.rows.values()].sort((a, b) => b.occurred_at - a.occurred_at);
+      return { name: c.name, rows, things: fold(rows.map((r) => thingOf(r, nothing))) };
     })
-    .filter((c) => c.name && c.things.length >= BUSY)
+    .filter((c) => c.things.length >= BUSY)
     .sort((a, b) => b.things.length - a.things.length);
   if (top) {
     const { name, rows, things } = top;
@@ -1057,7 +1072,7 @@ async function tilesOf(all: EpisodeList | null, triage: EpisodeList | null, sel:
       bigSay: "episodes this week",
       title: `${name} came up most this week`,
       line: `${list}.${open ? ` ${open} of the reports ${open === 1 ? "is" : "are"} still open.` : ""}`,
-      token: name!,
+      token: name,
       rows,
     });
   }
