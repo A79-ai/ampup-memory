@@ -434,6 +434,30 @@ async fn the_first_start_writes_an_admin_key_the_keyed_port_takes_for_the_local_
             );
         }
     }
+    // The page an admin's reads are saved into is the one file of the Studio's here (404 in a build without it), and
+    // the admin key's alone.
+    for (path, key, want) in [
+        ("/studio/saved.html", None, 401),
+        ("/studio/saved.html", Some(&writer), 403),
+        ("/studio/saved.html", Some(&admin_key), 0),
+        ("/studio/", Some(&admin_key), 404),
+        ("/studio/index.html", Some(&admin_key), 404),
+    ] {
+        let mut req = http.get(format!("http://127.0.0.1:{keyed}{path}"));
+        if let Some(k) = key {
+            req = req.bearer_auth(k);
+        }
+        let res = req.send().await.unwrap();
+        let (status, text) = (res.status().as_u16(), res.text().await.unwrap());
+        match want {
+            0 => assert!(
+                (status == 200 && text.contains(r#"id="saved">null<"#))
+                    || (status == 404 && text == "not found"),
+                "{path}: {status}"
+            ),
+            want => assert_eq!(status, want, "{path}: {text}"),
+        }
+    }
     // Nor does a writer key make itself an admin.
     let (status, _) = post(
         "/admin",

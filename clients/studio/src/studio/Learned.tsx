@@ -9,6 +9,8 @@ import { Modal } from "../memory/modal";
 import { Vote, type Votes } from "../memory/vote";
 import { ActivityCard, counted, Diff, type Day } from "../memory/repoSkills";
 import { useChoice, useOption } from "../memory/hashOptions";
+import { useSaved } from "../memory/saved";
+import { useCanWrite } from "../memory/writes";
 import { useOrgLabel } from "../memory/orgLabel";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
@@ -161,7 +163,7 @@ interface Group {
   helped: number;
 }
 
-interface Lessons {
+export interface Lessons {
   /** `everyone`: the reader reads every person's lessons and trails (an org admin). */
   reader: { user: string; everyone: boolean };
   /** The people with lessons of their own. */
@@ -415,6 +417,7 @@ function AdviceFilter({
 }) {
   // A person an admin picked is neither: All stays lit only for everyone's.
   const whose = show === "mine" || show === "team" ? show : null;
+  const saved = useSaved();
   return (
     <SortFilter
       meta={meta && <MetaList meta={meta} />}
@@ -438,9 +441,11 @@ function AdviceFilter({
       <FilterSection title="Serving">
         <Seg label="Serving" items={FILTERS} on={filter} set={setFilter} />
       </FilterSection>
-      <FilterSection title="Period">
-        <Seg label="Period" items={PERIODS} on={range} set={setRange} />
-      </FilterSection>
+      {!saved && (
+        <FilterSection title="Period">
+          <Seg label="Period" items={PERIODS} on={range} set={setRange} />
+        </FilterSection>
+      )}
     </SortFilter>
   );
 }
@@ -1701,7 +1706,7 @@ function Served({
   l: Lesson;
   me: string;
   days: number | null;
-  onTrace: (id: string) => void;
+  onTrace?: (id: string) => void;
 }) {
   const s = l.served_in;
   const rows = s.trail;
@@ -1786,7 +1791,7 @@ function LearnedFrom({
   l: Lesson;
   me: string;
   days: number | null;
-  onTrace: (id: string) => void;
+  onTrace?: (id: string) => void;
 }) {
   const f = l.learned_from;
   const rows = f.trail;
@@ -1853,13 +1858,14 @@ function Detail({
   admin: boolean;
   days: number | null;
   person: string;
-  onTrace: (id: string) => void;
+  onTrace?: (id: string) => void;
   onBack: () => void;
   /** Closes the note, back to the list alone. */
   onClose: () => void;
   onChanged: () => void;
 }) {
   const id = lessonId(listed);
+  const saved = useSaved();
   const [tab, setTab] = useState<DetailTab>("overview");
   const [review, setReview] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1905,7 +1911,8 @@ function Detail({
   const s = l.served_in;
   const own = mine && !!l.owner && same(l.owner, me);
   // Who may change it: its owner, their own; an org admin, the team's.
-  const canEdit = mine ? own : admin;
+  const writes = useCanWrite();
+  const canEdit = writes && (mine ? own : admin);
   const path = ["advice", mine ? "mine" : "team", l.category, l.situation];
   useEffect(() => {
     if (!editing && !review) return;
@@ -2000,7 +2007,7 @@ function Detail({
   };
   // An admin's to ratify: a note on the list Serving waits on (`needsReview`: a team note served in the window,
   // neither ratified nor held), and no other.
-  const toRatify = admin && needsReview(l);
+  const toRatify = writes && admin && needsReview(l);
   const ratify = async (on: boolean) => {
     setBusy(true);
     try {
@@ -2033,8 +2040,9 @@ function Detail({
     ["overview", "Overview", null],
     ["served", "Served", s.sessions],
     ["learned", "Learned from", repo && !f.runs ? null : f.runs],
-    ["history", "History", null],
   ];
+  // Every version's text is read as the tab opens: a saved page has them for the one note it was saved for.
+  if (!saved || saved.has("versions", `${l.category}/${l.situation}`)) tabs.push(["history", "History", null]);
   return (
     <SidePanel label={l.situation}>
       <BackLink what="advice" onBack={onBack} />
@@ -2044,7 +2052,7 @@ function Detail({
           <>
             {/* A vote names a note by its key, which is a person's own only to them (`advice:mine:<key>`): none
                 on another person's own note. */}
-            {(!mine || own) && <Vote key={l.note_id} sel={sel} target={`advice:${l.key}`} votes={l.votes} />}
+            {writes && (!mine || own) && <Vote key={l.note_id} sel={sel} target={`advice:${l.key}`} votes={l.votes} />}
             {canEdit && (
               <button className="lv-ghost" onClick={() => setEditing(true)}>
                 <Icon name="edit" size={14} /> Edit
@@ -2082,7 +2090,7 @@ function Detail({
         <span className="ap-muted">·</span>
         <span className="ap-muted">{l.category}</span>
       </div>
-      {admin && !mine && ratified && !editing && !review && (
+      {writes && admin && !mine && ratified && !editing && !review && (
         <p className="ap-small">
           <button
             className="ap-link"
@@ -2197,7 +2205,7 @@ export function Learned({
   /** Closes the lesson open, back to the list alone (`#/advice`). */
   onClose: () => void;
   /** Opens a run's or session's transcript. */
-  onTrace: (id: string) => void;
+  onTrace?: (id: string) => void;
 }) {
   const [n, setN] = useState(0);
   const { range, setRange, days, person } = useAdviceScope(admin);

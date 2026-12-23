@@ -169,7 +169,7 @@ ampup-memory workspace gc                                   # delete those past 
 A `serve --local` server with a keyed port writes an admin key to `DIR/admin.key` (mode 0600) at its first start, and
 logs only where it is. The key is named `admin` (`admin_2`, ... where a key of that name is there already). It is taken
 on the keyed port alone, where it also reaches the management routes (`/admin`, `/browse`, `/learn`, `/skills/review`,
-`/about`); reader and writer keys are refused there (403). Lost, make another on the server's own port: `ampup-memory
+`/about`) and the empty page `--html` saves into (`/studio/saved.html`); reader and writer keys are refused there (403). Lost, make another on the server's own port: `ampup-memory
 apikey create --name N --role admin --local-server http://127.0.0.1:<port>`; `revoke` the old one.
 `AMPUP_MEMORY_ADMIN_KEY` sets the first key instead of a generated one. The first key is made once
 (`DIR/admin.key.made`): a later start never makes another, nor brings back a revoked one. `login` refuses plain `http://`
@@ -204,6 +204,20 @@ found, 5 can't connect. A change that can't be undone asks first; without a term
 
 With the `activity` setting off, sessions and what is counted from them are hidden from the admin too: `overview` leaves
 them out and `traces list` lists model calls alone.
+
+`advice list|show` and `traces list|show` also save what they read as a page, the Studio's own Advice or Traces page
+with nothing to change in it:
+
+```bash
+ampup-memory-client admin traces show ID --html trace.html                    # one file, to open in any browser
+ampup-memory-client admin advice list --web [--port P]                        # the same page, on 127.0.0.1 until Ctrl-C
+docker exec ampup-memory ampup-memory-client admin advice list --html - > advice.html   # from inside a container
+```
+
+The file holds the data, so it needs no server, key or network, and it is as private as what it shows: it is written
+0600. A list's page opens each item it lists (`--limit` for traces, 50 by default); a session's full transcript and a
+note's earlier versions are saved by `show`. The Advice page sorts, filters and searches itself, so `--status`, `--sort`
+and `--search` are refused with it. It needs a server built with the Studio, as the releases are.
 
 ## People, orgs and access
 
