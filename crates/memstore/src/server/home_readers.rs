@@ -20,14 +20,14 @@
 //!   again that they may make it. The dream's decisions and the conflicts count need no record: Home's parts read
 //!   them through the same kept answers, under the same reader, so a primed Home primes them.
 //! - **Primed.** At start, each scope's readers who still read it as they did (the directory still gives them the
-//!   scope, they aren't disabled) have their Home, their count and list of proposals and those reads worked out, as they ask
-//!   them, [`prime_at_once`] readers at a time: every reader's Home first, then their other reads, and their listings
-//!   of one type's entities (the costliest) last. After all of it, in the background (`/ready` never waits for them),
-//!   one at a time, their reads of the whole answer log (Traces' Overview, [`prime_whole_log`]), at most
-//!   [`WHOLE_LOG_PRIMES`] on a server. The same job reads the skills summaries. The served scope and the
-//!   cell's own org and teams always qualify. Other scopes share a budget for starting new batches of readers
-//!   ([`prime_deadline`]). Readers who left or are disabled are taken out of the file.
-//!   Between batches and individual reads the job yields to interactive requests.
+//!   scope, they aren't disabled) have their Home, their count and list of proposals and those reads worked out, as
+//!   they ask them, [`PRIME_AT_ONCE`] readers at a time: every reader's Home first, then their other reads, and their
+//!   listings of one type's entities (the costliest) last. After all of it, in the background (`/ready` never waits for
+//!   them), one at a time, their reads of the whole answer log (Traces' Overview, [`prime_whole_log`]), at most
+//!   [`WHOLE_LOG_PRIMES`] on a server. The same job reads the skills summaries. The served scope and the cell's own org
+//!   and teams always qualify. Other scopes share a budget for starting new batches of readers ([`prime_deadline`]).
+//!   Readers who left or are disabled are taken out of the file. Between batches and individual reads the job yields to
+//!   interactive requests.
 //! - **Made again ahead.** While a reader's Home is worked out ahead (they asked for it, or were primed, in the last
 //!   half hour: [`home::watched_users`]), their reads beside it (but those of the whole answer log, kept however old
 //!   and worked out again as they are read), and their Home's week, are made again every few
@@ -58,33 +58,17 @@ use crate::recent_readers::RecentReader;
 /// How long after a reader was written this server writes them again (their last read moved on).
 const WRITTEN_FOR: Duration = Duration::from_secs(3600);
 
-/// How often this server writes the readers it saw (`AMPUP_MEMORY_HOME_READERS_SECS`, default 60).
+/// How often this server writes the readers it saw.
 fn flush_every() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_HOME_READERS_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(60),
-    )
+    Duration::from_secs(crate::settings::fixed("home_readers_secs", 60))
 }
 
-/// Readers per heavy turn in the background job (`AMPUP_MEMORY_PRIME_AT_ONCE`, default 1, 0 disables priming).
-fn prime_at_once() -> usize {
-    std::env::var("AMPUP_MEMORY_PRIME_AT_ONCE")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(1)
-}
+/// Readers per heavy turn in the background job.
+const PRIME_AT_ONCE: usize = 1;
 
-/// The budget to start priming other scopes (`AMPUP_MEMORY_PRIME_SECS`, default 60). Finish the current
-/// scope in this same job, without spawning concurrent work when the budget runs out.
+/// When no more scopes than the one under way are primed ([`prime_readers`]): a minute from now.
 pub(super) fn prime_deadline() -> tokio::time::Instant {
-    let seconds = std::env::var("AMPUP_MEMORY_PRIME_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(60);
-    tokio::time::Instant::now() + Duration::from_secs(seconds)
+    tokio::time::Instant::now() + Duration::from_secs(60)
 }
 
 /// How a reader read, as written down: their sign-in alone, never a credential. Not the groups they read as, nor
@@ -1144,34 +1128,23 @@ fn type_listing(q: &Value) -> bool {
             .is_some_and(|p| p.len() == 2 && p[0] == "entities")
 }
 
-/// How long apart a scope's watched readers' other Studio reads are made again ahead ([`reads_ahead`]):
-/// `AMPUP_MEMORY_READS_AHEAD_SECS`, default 240, at most half of [`crate::kept_answers::AHEAD_FRESH`] (so one late
-/// round still leaves the answers fresh enough to answer without working out); 0 never.
+/// How long apart a scope's watched readers' other Studio reads are made again ahead ([`reads_ahead`]): 4 minutes,
+/// under half of [`crate::kept_answers::AHEAD_FRESH`] (so one late round still leaves the answers fresh enough to
+/// answer without working out). Never with `AMPUP_MEMORY_STUDIO_PRELOAD=off`.
 fn reads_ahead_every() -> Option<Duration> {
-    let most = crate::kept_answers::AHEAD_FRESH / 2;
-    let secs = std::env::var("AMPUP_MEMORY_READS_AHEAD_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(240);
-    (secs > 0).then(|| Duration::from_secs(secs).min(most))
+    let secs = crate::settings::fixed("reads_ahead_secs", 240);
+    (secs > 0 && crate::settings::STUDIO_PRELOAD.get()).then(|| Duration::from_secs(secs))
 }
 
-/// How often a scope's readers' file is read to keep its readers watched ([`keep_warm`]):
-/// `AMPUP_MEMORY_HOME_KEEP_WARM_SECS`, default 300.
-pub(super) fn keep_warm_every() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_HOME_KEEP_WARM_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(300),
-    )
-}
+/// How often a scope's readers' file is read to keep its readers watched ([`keep_warm`]).
+pub(super) const KEEP_WARM_EVERY: Duration = Duration::from_secs(300);
 
 /// The scopes whose loop ([`keep_warm`]) runs, by namespace.
 static KEEPING_WARM: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
-/// Starts `scope`'s loop that keeps the readers its file lists watched ([`keep_warm`]), unless it runs.
+/// Starts `scope`'s loop that keeps the readers its file lists watched ([`keep_warm`]), unless it runs. It runs with
+/// `AMPUP_MEMORY_STUDIO_PRELOAD=off` too: it is what sees that memory was deleted, and has the answers kept before
+/// made again without it ([`after_loss`]).
 pub(super) fn start_keep_warm(state: &Arc<State>, scope: &Scope) {
     if !KEEPING_WARM.lock().unwrap().insert(scope.namespace()) {
         return;
@@ -1185,7 +1158,7 @@ pub(super) fn start_keep_warm(state: &Arc<State>, scope: &Scope) {
 /// Keeps the readers `scope`'s file lists ([`crate::recent_readers`]: who opened its Home lately) watched, so their
 /// Home is worked out ahead whenever an ask of theirs couldn't be answered from the one kept (memory lost something,
 /// a change here dropped it, or it grew old), however long since they last asked ([`home::listed`]): every
-/// [`keep_warm_every`], from the file as it is then, only those who still read the scope as they did
+/// [`KEEP_WARM_EVERY`], from the file as it is then, only those who still read the scope as they did
 /// ([`reader_of`], as the warm-up reads them), each as the warm-up would ask as them. Those it no longer lists are let
 /// go ([`home::unlisted`]). Ends once the file lists no one and no one is watched; the next ask starts it again.
 /// Logs how many when that changes, never who.
@@ -1213,7 +1186,7 @@ async fn keep_warm(state: Arc<State>, scope: Scope) {
             }
             Err(e) => eprintln!("home readers of {scope} not read to keep them watched: {e:#}"),
         }
-        let next = Instant::now() + keep_warm_every();
+        let next = Instant::now() + KEEP_WARM_EVERY;
         while crate::losses_told(&ns) == told {
             let left = next.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -1585,10 +1558,6 @@ pub(super) async fn prime_readers(
     scope: &Scope,
     until: Option<tokio::time::Instant>,
 ) {
-    let at_once = prime_at_once();
-    if at_once == 0 {
-        return;
-    }
     crate::priority::pause_for_reads().await;
     let t = Instant::now();
     let written = match store.recent_readers_held(scope).await {
@@ -1697,7 +1666,7 @@ pub(super) async fn prime_readers(
     let mut primed = Vec::new();
     let mut settled = 0;
     // Everyone's Home first. A reader's other pages are made only if their Home was primed.
-    for (batch, chunk) in readers.chunks(at_once).enumerate() {
+    for (batch, chunk) in readers.chunks(PRIME_AT_ONCE).enumerate() {
         let _turn = crate::priority::heavy_turn().await;
         crate::priority::pause_for_reads().await;
         if *state.closing.borrow() || crate::running::shed("home_prime") {
@@ -1714,7 +1683,7 @@ pub(super) async fn prime_readers(
         for (i, home) in homes.into_iter().enumerate() {
             match home {
                 Ok(whole) => {
-                    primed.push(batch * at_once + i);
+                    primed.push(batch * PRIME_AT_ONCE + i);
                     settled += usize::from(whole);
                 }
                 Err(e) => eprintln!("warm-up: a Home of {scope} not primed: {e:#}"),
@@ -1724,7 +1693,7 @@ pub(super) async fn prime_readers(
     // The listings of a type's entities scan all facts, so leave them until after the other reads.
     let (mut dreams_done, mut reads_done) = (0, 0);
     for listings in [false, true] {
-        for chunk in primed.chunks(at_once) {
+        for chunk in primed.chunks(PRIME_AT_ONCE) {
             if listings && chunk.iter().all(|&i| readers[i].3.is_empty()) {
                 continue;
             }
@@ -1771,7 +1740,7 @@ pub(super) async fn prime_readers(
         }
     }
     eprintln!(
-        "warm-up: primed the Home of {} of {still} recent readers of {scope}, {at_once} at a time ({settled} with every part, {dreams_done} admins' dream decisions, {reads_done} of their {asked} other Studio reads ({asked_ops}), {gone} of {found} written down no longer read it so) in {} ms",
+        "warm-up: primed the Home of {} of {still} recent readers of {scope}, {PRIME_AT_ONCE} at a time ({settled} with every part, {dreams_done} admins' dream decisions, {reads_done} of their {asked} other Studio reads ({asked_ops}), {gone} of {found} written down no longer read it so) in {} ms",
         primed.len(),
         t.elapsed().as_millis(),
     );

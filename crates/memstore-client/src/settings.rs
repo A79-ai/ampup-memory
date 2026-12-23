@@ -51,9 +51,13 @@ const NUMBER: Kind<f64> = Kind {
     parse: |v| v.parse().ok().filter(|n: &f64| n.is_finite()),
 };
 
-const POSITIVE_NUMBER: Kind<f64> = Kind {
-    expected: "a number above 0",
-    parse: |v| v.parse().ok().filter(|n: &f64| n.is_finite() && *n > 0.0),
+/// A number of seconds, or none for `off`.
+const SECS_OR_OFF: Kind<Option<u64>> = Kind {
+    expected: "a number of seconds above 0, or off",
+    parse: |v| match v.eq_ignore_ascii_case("off") {
+        true => Some(None),
+        false => v.parse().ok().filter(|n| *n > 0).map(Some),
+    },
 };
 
 const SWITCH: Kind<bool> = Kind {
@@ -326,12 +330,22 @@ settings! {
     CATALOG_REFRESH_SECS = "AMPUP_MEMORY_CATALOG_REFRESH_SECS": u64, whole(), Some(300), plain, "How often the catalog connection is rebuilt for fresh tokens.";
     STORAGE_REQUESTS = "AMPUP_MEMORY_STORAGE_REQUESTS": usize, positive(), Some(64), plain, "Object-store requests in flight per process.";
     MEMORY_BYTES = "AMPUP_MEMORY_MEMORY_BYTES": u64, whole(), None, plain, "The memory the process may use; unset, its container's limit.";
-    KEEP_WARM_SECS = "AMPUP_MEMORY_KEEP_WARM_SECS": u64, whole(), Some(20), plain, "How often scopes read lately are kept warm; 0 never.";
     BACKGROUND_CATALOG_READS_PER_MIN = "AMPUP_MEMORY_BACKGROUND_CATALOG_READS_PER_MIN": f64, NUMBER, Some(0.0), plain, "Catalog loads background work may make a minute; 0 for no limit.";
     HEAP_PROFILE_SECS = "AMPUP_MEMORY_HEAP_PROFILE_SECS": u64, whole(), Some(0), plain, "How often the heap's largest allocation sites are logged; 0 never.";
+    ROLE = "AMPUP_MEMORY_ROLE": String, TEXT, None, plain, "What this server does: all (the default), serve or worker.";
+    CELL = "AMPUP_MEMORY_CELL": String, TEXT, None, plain, "This server's cell; unset, the default one.";
+    CELL_MAP = "AMPUP_MEMORY_CELL_MAP": String, TEXT, None, plain, "Which cell holds which org, a JSON object.";
+    CELL_URLS = "AMPUP_MEMORY_CELL_URLS": String, TEXT, None, plain, "Where the default cell reaches the others, a JSON object.";
+    METRICS_PORT = "AMPUP_MEMORY_METRICS_PORT": u16, whole(), None, plain, "Serve /metrics on this port to anyone who reaches it; unset, on the public port to the admin key.";
+    CONSOLE_URL = "AMPUP_MEMORY_CONSOLE_URL": String, TEXT, None, plain, "The console that links in mail and in the doctor's report open.";
+    EXPLORER_URL = "AMPUP_MEMORY_EXPLORER_URL": String, TEXT, None, plain, "Where the weekly digest's links go, {org} standing for the org; unset, it has none.";
+    MCP_TOOLS = "AMPUP_MEMORY_MCP_TOOLS": String, TEXT, None, plain, "The tools /mcp lists: all, or names; unset, a short list.";
+    RATE_LIMIT = "AMPUP_MEMORY_RATE_LIMIT": String, TEXT, None, plain, "Requests each key and person may make, like 60/min:120; ingest keys ten times that; off lifts the hooks' own limit too.";
+    HEADER_TIMEOUT_SECS = "AMPUP_MEMORY_HEADER_TIMEOUT_SECS": Option<u64>, SECS_OR_OFF, Some(Some(660)), plain, "How long a connection may take to send a request's headers, idle ones too.";
+    STUDIO_PRELOAD = "AMPUP_MEMORY_STUDIO_PRELOAD": bool, SWITCH, Some(true), plain, "Load what Studio and searches read ahead of the requests for it; off loads it as it is asked for.";
+    WARM_SKIP = "AMPUP_MEMORY_WARM_SKIP": String, TEXT, None, plain, "Orgs the start never warms: names, a trailing * matching any ending.";
+    AUDIT_SINK = "AMPUP_MEMORY_AUDIT_SINK": String, TEXT, None, plain, "Where audit events are copied: stdout, file:<path> or an https URL.";
     AUDIT_SINK_TOKEN = "AMPUP_MEMORY_AUDIT_SINK_TOKEN": String, TEXT, None, secret, "The bearer token sent to an https audit sink.";
-    HELD_DAYS = "AMPUP_MEMORY_HELD_DAYS": f64, POSITIVE_NUMBER, Some(14.0), plain, "Days a held key's writes wait for approval before they are dropped.";
-    HELD_MAX = "AMPUP_MEMORY_HELD_MAX": usize, whole(), Some(200), plain, "The most writes one held key may have waiting.";
     // Administering a local server.
     ADMIN_KEY = "AMPUP_MEMORY_ADMIN_KEY": String, TEXT, None, secret, "A server's admin key: what a local server's first start makes its own from, and what the client signs in with.";
     ADMIN_URL = "AMPUP_MEMORY_ADMIN_URL": String, TEXT, None, plain, "The server `ampup-memory-client admin` administers, with AMPUP_MEMORY_ADMIN_KEY; unset, the one saved by admin login.";
@@ -570,6 +584,15 @@ const fn compacted(now: &'static str) -> Gone {
         now,
         off: "0",
         into: "AMPUP_MEMORY_COMPACT",
+    }
+}
+
+/// A number of work done ahead of the requests for it, where 0 was none of it.
+const fn preloaded(now: &'static str) -> Gone {
+    Gone::Fixed {
+        now,
+        off: "0",
+        into: "AMPUP_MEMORY_STUDIO_PRELOAD",
     }
 }
 
@@ -1047,6 +1070,125 @@ static REMOVED: &[(&str, Gone)] = &[
             into: "AMPUP_MEMORY_COMPACT",
         },
     ),
+    (
+        "AMPUP_MEMORY_SERVE_WORKSPACES",
+        Gone::Now("start it with serve --workspaces"),
+    ),
+    (
+        "AMPUP_MEMORY_KEYED_PORT",
+        Gone::Now("start it with serve --keyed-port PORT"),
+    ),
+    (
+        "AMPUP_MEMORY_LOCAL_INDEX_URI",
+        Gone::Now("a local store's index is in its own directory"),
+    ),
+    (
+        "AMPUP_MEMORY_DEPLOYMENT_ID",
+        Gone::Now("it is the id in AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL"),
+    ),
+    (
+        "AMPUP_MEMORY_INGEST_RATE_LIMIT",
+        Gone::Refused {
+            restricts: |v| !v.eq_ignore_ascii_case("off"),
+            instead: "ingest keys get ten times AMPUP_MEMORY_RATE_LIMIT: set that, and remove this",
+        },
+    ),
+    (
+        "AMPUP_MEMORY_HOOK_START_RATE",
+        Gone::Now("it is 6/min:20, and AMPUP_MEMORY_RATE_LIMIT=off lifts it"),
+    ),
+    ("AMPUP_MEMORY_MAX_CONNECTIONS", Gone::Now("it is 4096")),
+    ("AMPUP_MEMORY_MAX_IN_FLIGHT", Gone::Now("it is 1024")),
+    (
+        "AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER",
+        Gone::Now("it is 64"),
+    ),
+    (
+        "AMPUP_MEMORY_MAX_SEARCHES",
+        Gone::Now("it is the CPUs this server may use, at least 2"),
+    ),
+    (
+        "AMPUP_MEMORY_MAX_HOOKS",
+        Gone::Now("it is two for each CPU this server may use, at least 4"),
+    ),
+    ("AMPUP_MEMORY_MAX_BLOCKING_THREADS", Gone::Now("it is 512")),
+    ("AMPUP_MEMORY_CELL_MAX_READS", Gone::Now("it is 64")),
+    ("AMPUP_MEMORY_CELL_READ_TIMEOUT_SECS", Gone::Now("it is 45")),
+    ("AMPUP_MEMORY_EXTRACT_SCOPES", Gone::Now("it is 4")),
+    ("AMPUP_MEMORY_MEMORY_LOG_SECS", Gone::Now("it is 30")),
+    ("AMPUP_MEMORY_JUMP_MB", Gone::Now("it is 1024")),
+    ("AMPUP_MEMORY_STALL_MS", Gone::Now("it is 1000")),
+    (
+        "AMPUP_MEMORY_STALL_STACKS",
+        Gone::Now("a stall's log line always has them"),
+    ),
+    ("AMPUP_MEMORY_SHED_HIGH_PERCENT", Gone::Now("it is 85")),
+    ("AMPUP_MEMORY_SHED_LOW_PERCENT", Gone::Now("it is 75")),
+    ("AMPUP_MEMORY_SLOW_REQUEST_MS", Gone::Now("it is 1000")),
+    (
+        "AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS",
+        Gone::Now("it is 5, and 0 on a loopback port"),
+    ),
+    ("AMPUP_MEMORY_SHUTDOWN_WAIT_SECS", Gone::Now("it is 60")),
+    ("AMPUP_MEMORY_READY_TIMEOUT_SECS", Gone::Now("it is 300")),
+    ("AMPUP_MEMORY_WARM_DAYS", Gone::Now("it is 7")),
+    ("AMPUP_MEMORY_WARM_CONCURRENCY", Gone::Now("it is 1")),
+    ("AMPUP_MEMORY_WARM_GRACE_SECS", Gone::Now("it is 300")),
+    (
+        "AMPUP_MEMORY_STUDIO_PRELOAD_DELAY_SECS",
+        Gone::Now("it is 90"),
+    ),
+    ("AMPUP_MEMORY_PRIME_SECS", Gone::Now("it is 60")),
+    ("AMPUP_MEMORY_KEEP_WARM_IDLE_SECS", Gone::Now("it is 1800")),
+    (
+        "AMPUP_MEMORY_KEEP_WARM_FULL_CACHE",
+        Gone::Now("a scope's search isn't warmed while the index cache is full"),
+    ),
+    ("AMPUP_MEMORY_HOME_AHEAD_SECS", Gone::Now("it is 60")),
+    ("AMPUP_MEMORY_HOME_WATCHED_SECS", Gone::Now("it is 1800")),
+    ("AMPUP_MEMORY_HOME_IDLE_RENEW_SECS", Gone::Now("it is 2400")),
+    ("AMPUP_MEMORY_HOME_KEEP_WARM_SECS", Gone::Now("it is 300")),
+    ("AMPUP_MEMORY_HOME_READERS_SECS", Gone::Now("it is 60")),
+    (
+        "AMPUP_MEMORY_PIN_TTL",
+        Gone::Now("it is 3600; a request may ask for its own"),
+    ),
+    ("AMPUP_MEMORY_PIN_MAX_TTL", Gone::Now("it is 86400")),
+    ("AMPUP_MEMORY_PIN_MAX_AGE", Gone::Now("it is 7 days")),
+    ("AMPUP_MEMORY_KEEP_WARM_SECS", preloaded("it is every 20 s")),
+    ("AMPUP_MEMORY_PRIME_AT_ONCE", preloaded("it is 1")),
+    (
+        "AMPUP_MEMORY_READS_AHEAD_SECS",
+        preloaded("it is every 240 s"),
+    ),
+    (
+        "AMPUP_MEMORY_HELD_DAYS",
+        Gone::Refused {
+            restricts: |v| v.parse::<f64>().is_ok_and(|d| d < 14.0),
+            instead: "a held write waits 14 days for approval and can't be told to go sooner: remove it",
+        },
+    ),
+    ("AMPUP_MEMORY_HELD_MAX", Gone::Now("it is 200")),
+    ("AMPUP_MEMORY_AUDIT_FLUSH_SECS", Gone::Now("it is 60")),
+    ("AMPUP_MEMORY_ALERTS_EVAL_SECS", Gone::Now("it is 60")),
+    (
+        "AMPUP_MEMORY_USAGE_PERSIST_SECS",
+        Gone::Now("it is 60, and 30 in a dream's own job"),
+    ),
+    (
+        "AMPUP_MEMORY_TRACE_INGESTS",
+        Gone::Now("exports are stored as they come"),
+    ),
+    ("AMPUP_MEMORY_TRACE_BEHIND", Gone::Now("it is 32")),
+    ("AMPUP_MEMORY_TRACE_ANSWER_MS", Gone::Now("it is 4000")),
+    ("AMPUP_MEMORY_TRACE_ALERTS_SECS", Gone::Now("it is 300")),
+    ("AMPUP_MEMORY_TRAIN_LOG_FOLLOW_SECS", Gone::Now("it is 30")),
+    ("AMPUP_MEMORY_TRAIN_LOG_SWEEP_SECS", Gone::Now("it is 3600")),
+    ("AMPUP_MEMORY_LENS_SECS", Gone::Now("it is 120")),
+    ("AMPUP_MEMORY_LENS_EPISODES", Gone::Now("it is 50")),
+    ("AMPUP_MEMORY_AGENT_BUDGET_SECS", Gone::Now("it is 45")),
+    ("AMPUP_MEMORY_ATLAS_PER_DAY", Gone::Now("it is 200")),
+    ("AMPUP_MEMORY_TRANSCRIBE_MAX_MB", Gone::Now("it is 200")),
     (
         "AMPUP_MEMORY_MANAGED_SETTINGS",
         Gone::Now("Claude Code's own path for this system is read"),

@@ -561,10 +561,9 @@ pub struct Links {
 impl Links {
     pub fn from_env() -> Links {
         Links {
-            explorer: std::env::var("AMPUP_MEMORY_EXPLORER_URL")
-                .ok()
-                .map(|u| u.trim().trim_end_matches('/').to_string())
-                .filter(|u| !u.is_empty()),
+            explorer: crate::settings::EXPLORER_URL
+                .given()
+                .map(|u| u.trim_end_matches('/').to_string()),
             unsubscribe: None,
         }
     }

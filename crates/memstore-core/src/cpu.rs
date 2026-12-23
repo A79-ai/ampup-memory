@@ -13,18 +13,11 @@ use std::sync::{Arc, LazyLock};
 
 use tokio::sync::Semaphore;
 
-/// How many steps run at once: one fewer than the CPUs this process may use, at least one, and no more than the
-/// searches it answers at once (`AMPUP_MEMORY_MAX_SEARCHES`, when it is a number).
+/// How many steps run at once: one fewer than the CPUs this process may use, at least one.
 pub fn slots() -> usize {
     static SLOTS: LazyLock<usize> = LazyLock::new(|| {
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let searches = std::env::var("AMPUP_MEMORY_MAX_SEARCHES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0);
-        cpus.saturating_sub(1)
-            .min(searches.unwrap_or(usize::MAX))
-            .max(1)
+        cpus.saturating_sub(1).max(1)
     });
     *SLOTS
 }

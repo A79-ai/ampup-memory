@@ -115,7 +115,7 @@ else
 # their own: no other work of its asks a model.
 python3 -I "$here/stub.py" $S >"$work/stub.log" 2>&1 &
 pids+=($!)
-env -u OPENROUTER_API_KEY -u OPENAI_API_KEY AMPUP_MEMORY_LLM=off AMPUP_MEMORY_TRACE_ALERTS_SECS=0 \
+env -u OPENROUTER_API_KEY -u OPENAI_API_KEY AMPUP_MEMORY_LLM=off AMPUP_MEMORY_TEST=trace_alerts_secs=0 \
   AMPUP_MEMORY_REPLAY=openai AMPUP_MEMORY_REPLAY_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_REPLAY_MODEL=stub-model \
   AMPUP_MEMORY_REPLAY_KEY=stub OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:$R/v1/traces \
   OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-memstore-readers=group%3Alocal" OTEL_SERVICE_NAME=memstore-replay-check \

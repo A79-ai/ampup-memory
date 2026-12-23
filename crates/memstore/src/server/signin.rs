@@ -108,10 +108,9 @@ pub(super) async fn notify(state: Arc<State>, org: String, user: String) {
                 && !state.closures.any_disabled(std::slice::from_ref(u))
         })
         .collect();
-    let console = std::env::var("AMPUP_MEMORY_CONSOLE_URL")
-        .ok()
-        .map(|u| u.trim().trim_end_matches('/').to_string())
-        .filter(|u| !u.is_empty());
+    let console = crate::settings::CONSOLE_URL
+        .given()
+        .map(|u| u.trim_end_matches('/').to_string());
     let page = console.as_ref().map(|c| format!("{c}/o/{org}/people"));
     let op = format!(
         "{{\"op\": \"approve_signin\", \"org\": \"{org}\", \"user\": \"{user}\", \"sub\": \"{sub}\"}} (or \"decline_signin\")"
@@ -195,10 +194,9 @@ pub(super) async fn approved(_state: Arc<State>, org: String, user: String) {
         eprintln!("signin approved: {user} in {org}: no mail is configured, so they weren't told");
         return;
     };
-    let link = std::env::var("AMPUP_MEMORY_CONSOLE_URL")
-        .ok()
-        .map(|u| u.trim().trim_end_matches('/').to_string())
-        .filter(|u| !u.is_empty())
+    let link = crate::settings::CONSOLE_URL
+        .given()
+        .map(|u| u.trim_end_matches('/').to_string())
         .map(|c| format!("{c}/login/{org}"));
     let subject = format!("You're approved: sign in to {org} on AmpUp Memory");
     let how = match &link {

@@ -6,13 +6,11 @@
 //! - `AMPUP_MEMORY_CELL`: this server's cell (default `default`).
 //! - `AMPUP_MEMORY_CELL_MAP`: JSON, org to cell (`{"acme": "acme"}`); an org not named is the default cell's.
 //! - `AMPUP_MEMORY_CELL_URLS`: JSON, cell to the URL the default cell forwards to (`{"acme": "http://memstore-acme"}`).
-//! - `AMPUP_MEMORY_CELL_READ_TIMEOUT_SECS`: how long a console read sent to another cell may take before it is
-//!   answered 504 here and the forward dropped (default 45, under the console proxy's own 50 s).
-//! - `AMPUP_MEMORY_CELL_MAX_READS`: console reads in flight to any one cell at once; past it, 503 (default 64).
 //!
-//! Only the console's reads ([`console_read`]) have a deadline or a cap. A write or an agent's call (`/mcp`,
-//! `/remember`, a session's start or end) is waited on for as long as it takes: its client, told it timed out,
-//! would send it again while the first one still runs.
+//! Only the console's reads ([`console_read`]) have a deadline ([`READ_DEADLINE`], past it 504) or a cap ([`MAX_READS`]
+//! in flight to any one cell, past it 503). A write or an agent's call (`/mcp`, `/remember`, a session's start or end)
+//! is waited on for as long as it takes: its client, told it timed out, would send it again while the first one still
+//! runs.
 //!
 //! A user's own scope's background work and the catalog-wide work (the ledger's compaction) are the default
 //! cell's. Only the default cell forwards, so a request never goes round in a loop. Another cell's org is never
@@ -27,10 +25,10 @@ pub use memstore_core::cell::{DEFAULT, is_default, me, of_org};
 
 /// Cell to the URL the default cell forwards to.
 static URLS: LazyLock<HashMap<String, String>> =
-    LazyLock::new(|| match std::env::var("AMPUP_MEMORY_CELL_URLS") {
-        Ok(v) if !v.trim().is_empty() => serde_json::from_str(&v)
+    LazyLock::new(|| match crate::settings::CELL_URLS.given() {
+        Some(v) => serde_json::from_str(&v)
             .unwrap_or_else(|e| panic!("AMPUP_MEMORY_CELL_URLS is a JSON object of strings: {e}")),
-        _ => HashMap::new(),
+        None => HashMap::new(),
     });
 
 /// Read the settings now, so a malformed one stops the start rather than the first request.
@@ -137,14 +135,14 @@ pub async fn forward(org: &str, req: Request<Incoming>, max_body: usize) -> Resp
     let Ok(_reading) = reads_to(url).try_acquire_owned() else {
         eprintln!(
             "cell at {url}: {} console reads already waiting on it: answered 503",
-            *MAX_READS
+            MAX_READS
         );
         return later(
             StatusCode::SERVICE_UNAVAILABLE,
             &format!("{org}'s servers are busy just now: try again"),
         );
     };
-    let deadline = Some(*READ_DEADLINE);
+    let deadline = Some(READ_DEADLINE);
     send(
         url,
         &parts.method,
@@ -156,25 +154,12 @@ pub async fn forward(org: &str, req: Request<Incoming>, max_body: usize) -> Resp
     .await
 }
 
-/// How long a console read sent to another cell may take (`AMPUP_MEMORY_CELL_READ_TIMEOUT_SECS`, default 45 s):
-/// under the console proxy's own 50 s, so this server stops waiting on it no later than its caller does.
-static READ_DEADLINE: LazyLock<Duration> = LazyLock::new(|| {
-    let secs = std::env::var("AMPUP_MEMORY_CELL_READ_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .unwrap_or(45);
-    Duration::from_secs(secs)
-});
+/// How long a console read sent to another cell may take: under the console proxy's own 50 s, so this server stops
+/// waiting on it no later than its caller does.
+const READ_DEADLINE: Duration = Duration::from_secs(45);
 
-/// Console reads in flight to any one cell at once (`AMPUP_MEMORY_CELL_MAX_READS`, default 64).
-static MAX_READS: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("AMPUP_MEMORY_CELL_MAX_READS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(64)
-});
+/// Console reads in flight to any one cell at once.
+const MAX_READS: usize = 64;
 
 /// The console reads in flight to the cell at `url`.
 fn reads_to(url: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
@@ -185,7 +170,7 @@ fn reads_to(url: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
         .lock()
         .unwrap()
         .entry(url.into())
-        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(*MAX_READS)))
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_READS)))
         .clone()
 }
 
