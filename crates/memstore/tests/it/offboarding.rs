@@ -5957,7 +5957,7 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         );
     }
 
-    // Rows as a server might write them. Only one of the session's own, that replaces every record taken, is read.
+    // Rows as a server might write them, each ended by its agent as the session's own is. Only one of the session's own, that replaces every record taken, is read.
     let craft = async |id: &str, asker: &str, says: &str, of: &str, replaces: &str| {
         let text = |t: &str| -> arrow_array::ArrayRef {
             Arc::new(arrow_array::StringArray::from(vec![t.to_string()]))
@@ -5976,6 +5976,8 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
             ("asked_at", at(1)),
             ("recorded_at", at(chrono::Utc::now().timestamp_micros())),
             ("kind", text("session")),
+            ("ended_at", at(chrono::Utc::now().timestamp_micros())),
+            ("ended_by", text("agent")),
             ("replaces", text(replaces)),
         ];
         let catalog = store.catalog();
