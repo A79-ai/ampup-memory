@@ -12529,15 +12529,19 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
         for (k, v) in [
-            ("AMPUP_MEMORY_EXTRACT", "off".to_string()),
+            // Only routing, and reading for notes, ask the stand-in.
+            ("AMPUP_MEMORY_ADVICE", "off".to_string()),
+            ("AMPUP_MEMORY_COMPILE", "off".into()),
+            ("AMPUP_MEMORY_DREAM", "off".into()),
+            ("AMPUP_MEMORY_GRADE", "off".into()),
             ("AMPUP_MEMORY_DECIDE", "off".into()),
             ("AMPUP_MEMORY_MODEL_CACHE", "off".into()),
-            ("AMPUP_MEMORY_ADVICE_ROUTE", "openrouter".into()),
+            ("AMPUP_MEMORY_LLM", "openrouter".into()),
             (
-                "AMPUP_MEMORY_ADVICE_ROUTE_URL",
+                "AMPUP_MEMORY_LLM_URL",
                 format!("http://127.0.0.1:{model}/v1"),
             ),
-            ("AMPUP_MEMORY_ADVICE_ROUTE_KEY", "stand-in".into()),
+            ("AMPUP_MEMORY_LLM_KEY", "stand-in".into()),
             ("AMPUP_MEMORY_TRAIN_LOG", log.display().to_string()),
             // What is held is written when this says so.
             ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600".into()),
