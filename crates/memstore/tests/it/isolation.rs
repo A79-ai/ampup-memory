@@ -12855,13 +12855,20 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
 
     // The conversation kept whole reached past the last part written: a part held on another server when it is
     // forgotten, and what its hook sends again from there, aren't kept. What it sends next is, whatever it repeats.
-    let again = start("draft the renewal, again").await;
-    settled(&last, "xbackboth", &again).await;
-    stop(one, &again, Some((0, 2)), "User: xbackfirst is said").await;
-    stop(one, &again, None, "User: xbackagain is said\nUser: yes").await;
-    flush().await;
-    let behind = page(two, &again).await;
-    assert!(!behind.contains("xbackagain"), "not behind: {behind}");
+    // The other server reads the tables again behind its own reads, so now and then it has what was just said: another
+    // session then, until one it is behind on.
+    let up = Instant::now();
+    let again = loop {
+        let id = start("draft the renewal, again").await;
+        settled(&last, "xbackboth", &id).await;
+        stop(one, &id, Some((0, 2)), "User: xbackfirst is said").await;
+        stop(one, &id, None, "User: xbackagain is said\nUser: yes").await;
+        flush().await;
+        if !page(two, &id).await.contains("xbackagain") {
+            break id;
+        }
+        assert!(up.elapsed() < Duration::from_secs(60), "never behind");
+    };
     let next = "User: xbackagain is said\nClaude: noted";
     stop(two, &again, Some((2, 4)), next).await;
     forget("xbackagain", false).await;
@@ -12882,12 +12889,17 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     assert_eq!(left(&again).await, Vec::<String>::new());
 
     // Nor is a part another server holds that says a part forgotten since again, where nothing was kept whole.
-    let wide = start("draft the renewal, wide").await;
-    settled(&again, "xstaysagain", &wide).await;
-    stop(one, &wide, Some((0, 2)), "User: xbackwide is said").await;
-    flush().await;
-    let behind = page(two, &wide).await;
-    assert!(!behind.contains("xbackwide"), "not behind: {behind}");
+    let up = Instant::now();
+    let wide = loop {
+        let id = start("draft the renewal, wide").await;
+        settled(&again, "xstaysagain", &id).await;
+        stop(one, &id, Some((0, 2)), "User: xbackwide is said").await;
+        flush().await;
+        if !page(two, &id).await.contains("xbackwide") {
+            break id;
+        }
+        assert!(up.elapsed() < Duration::from_secs(60), "never behind");
+    };
     let wider = "User: xbackwide is said\nUser: xagainwide is said";
     stop(two, &wide, Some((0, 4)), wider).await;
     forget("xbackwide", true).await;
@@ -12911,6 +12923,10 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         start("draft the renewal, held").await,
         start("draft the renewal, ended").await,
     );
+    // Read there first: an end that reaches a server before the session's row does ends a copy of it, by another id.
+    for id in [&held, &ended] {
+        page(two, id).await;
+    }
     for (id, n) in [(&held, "held"), (&ended, "ended")] {
         stop(one, id, None, &format!("User: xback{n} is said")).await;
     }
