@@ -39,6 +39,7 @@ use lance::Dataset;
 use lance::dataset::{WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
+use lance_index::scalar::inverted::query::CombinedFieldsQuery;
 use lance_index::scalar::{
     BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
 };
@@ -49,7 +50,7 @@ use crate::stage_timing::Search as Stage;
 use crate::{Fact, FactId, Principal, Scope, Store};
 
 /// The keyword-searched fields of a fact, each with its own inverted index, and the BM25F weight it has in a
-/// search (`AMPUP_MEMORY_RANK_W_<FIELD>`): what a fact says counts most, then whom it is about, its quote, and the
+/// search: what a fact says counts most, then whom it is about, its quote, and the
 /// predicate least. Lance needs every weight at least 1, so the weights are these ratios scaled up.
 pub const FTS_FIELDS: [(&str, &str, f32); 5] = [
     ("t_value", "VALUE", 1.0),
@@ -62,6 +63,12 @@ pub const FTS_FIELDS: [(&str, &str, f32); 5] = [
 pub fn dims() -> i32 {
     crate::search::embed::dims()
 }
+/// How much of a fact's blended score is its meaning's; the rest is its keywords'.
+const ALPHA: f32 = 0.4;
+/// What a fact whose value names only times other than the query's keeps of its score.
+const TIME_DAMP: f32 = 0.7;
+/// The share of an agent's fact's words that a firmer fact must hold to be shown in its place.
+const COVER: f32 = 0.8;
 /// Reciprocal rank fusion constant: a fact's score is the sum of 1/(RRF_K + rank) over the
 /// keyword and vector rankings.
 pub const RRF_K: f32 = 60.0;
@@ -74,7 +81,7 @@ pub const RECENCY_FLOOR: f32 = 0.75;
 /// this much less than it would (see [`Rank::diverse`]).
 pub const DIVERSITY_DECAY: f32 = 0.9;
 /// A fact only an agent wrote ([`crate::origin`]) scores this much of what its match gives it
-/// (`AMPUP_MEMORY_RANK_AGENT`), so it ranks below an observed or stated fact that matches about as well: scores
+/// so it ranks below an observed or stated fact that matches about as well: scores
 /// are a convex blend of normalized matches, so it outranks one only by matching at least a quarter better (1 /
 /// 0.8). Modest on purpose, as recency's floor is: it orders near-ties and leaves a clearly better match on top.
 pub const AGENT_SCALE: f32 = 0.8;
@@ -187,7 +194,7 @@ impl std::fmt::Display for VecKind {
 /// - through `search_memory`, 99 questions against an exact index: the same ten subjects in the same order for 12
 ///   with IVF_SQ and 1 with IVF_RQ at 4 bits, 0.959 and 0.904 of the ten subjects shared.
 ///
-/// IVF_RQ at 2 bits with the exact distances of twice the rows asked for (`AMPUP_MEMORY_INDEX_REFINE=2`) matched the
+/// IVF_RQ at 2 bits with the exact distances of twice the rows asked for (Lance's own refine) matched the
 /// exact order in 96 of the 99, but those distances come from the stored vectors, which a store in object storage
 /// reads row by row. `AMPUP_MEMORY_INDEX_RERANK=2` takes them from a half-precision copy on local disk instead
 /// ([`rerank`]).
@@ -225,24 +232,16 @@ fn vec_params(
 /// What Lance names the vector index kinds [`vec_params`] builds; a part whose vector index is another kind (an
 /// IVF_FLAT from before) is rebuilt by its next update.
 const VEC_INDEX_KINDS: [&str; 2] = ["IVF_SQ", "IVF_RQ"];
-/// IVF partitions a vector search probes (`AMPUP_MEMORY_INDEX_NPROBES`): all of them. Measured on a copy of a production
+/// IVF partitions a vector search probes : all of them. Measured on a copy of a production
 /// 868k facts with 38 real asks and 200 facts as queries: 40 ms, and 0.97 of the exact top 15 (0.99 of the top
 /// 300); probing 320 of 931 partitions took 15 ms but kept 0.935 of an ask's top 15.
 const NPROBES: usize = 1 << 20;
-/// When set (`AMPUP_MEMORY_INDEX_REFINE`), a vector search ranks this many times the rows asked for by their
-/// one-byte vectors, then those again by their full vectors: exact top 15 (1.00), but each search then reads
-/// that many rows from object storage (about 1 s for 600 from GCS), so it is off. [`rerank`] does the same from a
-/// copy on local disk.
-const REFINE: u32 = 0;
 
-/// Sets how a vector search on an indexed part probes and refines (see [`vec_index`]). With a local rerank
-/// ([`rerank::factor`]) Lance's own refine is not used: the candidates are scored again from the local copy.
+/// Sets how a vector search on an indexed part probes (see [`vec_index`]). Lance's own refine, which ranks the best
+/// rows again by their full vectors, is not used: it reads them from object storage (about 1 s for 600 from GCS).
+/// [`rerank`] does the same from a copy on local disk.
 pub fn probe(scan: &mut lance::dataset::scanner::Scanner) {
-    scan.minimum_nprobes(index_knob("NPROBES", NPROBES));
-    let refine = index_knob("REFINE", REFINE as usize) as u32;
-    if refine > 0 && rerank::factor() == 0 {
-        scan.refine(refine);
-    }
+    scan.minimum_nprobes(NPROBES);
 }
 /// Most unindexed facts one search embeds (see `search_with`).
 pub const TAIL_EMBED_MAX: usize = 500;
@@ -255,15 +254,11 @@ const TAIL_CACHE_MAX: usize = 50_000;
 /// Vectors by their text, and the bytes they take ([`vector_bytes`]).
 type VectorsByText = (HashMap<String, Vec<f32>>, usize);
 
-/// The most bytes the tail's vectors take (`AMPUP_MEMORY_INDEX_TAIL_VECTORS_BYTES`): [`TAIL_CACHE_MAX`] at 6 KB each,
+/// The most bytes the tail's vectors take: [`TAIL_CACHE_MAX`] at 6 KB each,
 /// or a fiftieth of the container's memory if that is less.
 fn tail_cache_bytes() -> usize {
-    static BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        index_knob(
-            "TAIL_VECTORS_BYTES",
-            crate::metrics::sized(TAIL_CACHE_MAX * (6 << 10), 0.02),
-        )
-    });
+    static BYTES: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| crate::metrics::sized(TAIL_CACHE_MAX * (6 << 10), 0.02));
     *BYTES
 }
 
@@ -272,16 +267,11 @@ pub fn vector_bytes(text: &str, v: &[f32]) -> usize {
     text.len() + std::mem::size_of_val(v) + 64
 }
 
-/// A cap on a cache of index rows ([`rows::RowCache`]) in rows and bytes: the rows from
-/// `AMPUP_MEMORY_INDEX_<rows_knob>` (else `rows`), the bytes from `AMPUP_MEMORY_INDEX_<rows_knob>_BYTES`, else those
+/// A cap on a cache of index rows ([`rows::RowCache`]) in rows and bytes: `rows`, and those
 /// rows at `per_row` bytes each, or `share` of the container's memory if that is less ([`crate::metrics::sized`]).
 /// Rows of about `per_row` behave as the row cap alone did; larger ones are held within the bytes.
-pub(crate) fn rows_cap(rows_knob: &str, rows: usize, per_row: usize, share: f64) -> (usize, usize) {
-    let rows = index_knob(rows_knob, rows);
-    let bytes = index_knob(
-        &format!("{rows_knob}_BYTES"),
-        crate::metrics::sized(rows.saturating_mul(per_row), share),
-    );
+pub(crate) fn rows_cap(rows: usize, per_row: usize, share: f64) -> (usize, usize) {
+    let bytes = crate::metrics::sized(rows.saturating_mul(per_row), share);
     (rows, bytes)
 }
 /// Held by the search embedding tail text the cache lacks, so searches that arrive meanwhile wait
@@ -680,7 +670,7 @@ impl Key<'_> {
 /// Default index location: `AMPUP_MEMORY_INDEX_URI` (a local path, `gs://…` or `s3://…`), else
 /// `~/.cache/memstore/index`. A store can override it (see `Store::with_index_base`).
 pub fn default_index_base() -> String {
-    std::env::var("AMPUP_MEMORY_INDEX_URI").unwrap_or_else(|_| {
+    crate::settings::INDEX_URI.given().unwrap_or_else(|| {
         format!(
             "{}/.cache/memstore/index",
             std::env::var("HOME").unwrap_or_else(|_| ".".into())
@@ -743,9 +733,9 @@ pub fn bm25_settings() -> String {
     serde_json::to_string(&fts_params(true)).unwrap_or_default()
 }
 
-/// How a fact field's keyword index tokenizes: lower case, stemmed, ASCII-folded, and stop words kept, so a
-/// phrase matches across them; positions for the fields phrases are matched in (value and quote). Every field
-/// tokenizes alike, as a combined-fields (BM25F) query needs.
+/// How a fact field's keyword index tokenizes: lower case, stemmed, ASCII-folded, and stop words kept; positions in the
+/// value and quote, which no query reads: an index without them would be another layout. Every field tokenizes alike,
+/// as a combined-fields (BM25F) query needs.
 fn fts_params(positions: bool) -> InvertedIndexParams {
     InvertedIndexParams::default()
         .remove_stop_words(false)
@@ -1354,19 +1344,18 @@ async fn load_index(
     })
 }
 
-/// Load a part's keyword postings into the index cache, as one read of every file at once
-/// (`AMPUP_MEMORY_INDEX_PREWARM=0` leaves them to the searches). A keyword search loads the postings it needs a
-/// term, field and file at a time, so on a part an update or merge just rewrote a long query waited for one
-/// object-storage round trip after another (a production deployment's facts: 10 to 30 s); loaded here, while reads still use the
-/// index they have, it takes 20 to 40 ms. Parts already loaded return at once. Best effort: what doesn't load is
-/// loaded by the searches that need it.
+/// Load a part's keyword postings into the index cache, as one read of every file at once. A keyword search loads the
+/// postings it needs a term, field and file at a time, so on a part an update or merge just rewrote a long query waited
+/// for one object-storage round trip after another (a production deployment's facts: 10 to 30 s); loaded here, while
+/// reads still use the index they have, it takes 20 to 40 ms. Parts already loaded return at once. Best effort: what
+/// doesn't load is loaded by the searches that need it.
 async fn warm_keywords(ds: &Dataset) {
     let names: Vec<&str> = FTS_FIELDS.iter().map(|(col, _, _)| *col).collect();
     warm_keyword_indexes(ds, &names).await;
 }
 
 /// Load the vector index partitions of a part's new version into the index cache before reads use it, as
-/// [`warm_keywords`] does its postings (`AMPUP_MEMORY_INDEX_PREWARM=0` leaves them to the searches). An update or
+/// [`warm_keywords`] does its postings. An update or
 /// merge replaces a part's vector segments every few minutes on a busy memory, and the first searches after it read
 /// the new segment's partitions from object storage one probe at a time: a vector list took 2-7 s where the keyword
 /// list beside it took 40-90 ms (staging, Dec 2026). Here they are read in a few large reads while reads still use the
@@ -1380,9 +1369,6 @@ async fn warm_keywords(ds: &Dataset) {
 /// full cache they would evict what searches hold now. Best effort: what doesn't load is loaded by the searches that
 /// need it.
 pub(crate) async fn warm_vectors(ds: &Dataset, before: Option<&Dataset>) {
-    if index_knob("PREWARM", 1) == 0 {
-        return;
-    }
     let Some(new) = new_vector_segments(ds, before).await else {
         return;
     };
@@ -1487,14 +1473,8 @@ fn live_rows(ds: &Dataset) -> HashMap<u32, u64> {
 /// [`warm_keywords`] for the keyword indexes `names` of `ds` (a passage index has one, `passages_text`).
 pub(crate) async fn warm_keyword_indexes(ds: &Dataset, names: &[&str]) {
     use lance_index::traits::{FtsPrewarmMode, FtsPrewarmOptions, PrewarmOptions};
-    if index_knob("PREWARM", 1) == 0 {
-        return;
-    }
-    let options = PrewarmOptions::Fts(
-        FtsPrewarmOptions::new()
-            .with_position(knob("PHRASE", 0.0) > 0.0)
-            .with_mode(FtsPrewarmMode::BestEffort),
-    );
+    let options =
+        PrewarmOptions::Fts(FtsPrewarmOptions::new().with_mode(FtsPrewarmMode::BestEffort));
     let warmed = futures::future::join_all(
         names
             .iter()
@@ -1552,19 +1532,25 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
 
 /// How long since an index version a server holds was last found current a read may still use it without waiting
 /// for a look at the newest ([`open_cached`], `passages::open_cached`): the hard staleness limit, or
-/// `AMPUP_MEMORY_INDEX_SERVE_HELD_SECS` (600) if longer, which stays under half of how long a replaced version's
-/// files are kept (`AMPUP_MEMORY_INDEX_KEEP_VERSIONS_SECS`, [`drop_old_versions`]) so what it reads is still there.
+/// [`SERVE_HELD_SECS`] if longer, which stays under half of how long a replaced version's
+/// files are kept ([`keep_versions_secs`], [`drop_old_versions`]) so what it reads is still there.
 /// Until then the read gets the held version at once and a check runs in the background, which publishes a newer
 /// version only once its new vector segments are loaded ([`warm_vectors`]). A reader that waited instead, after a
 /// minute without searches, opened the new version itself and loaded its vector segments as it searched (0.5-7 s).
 /// Nothing written since is missed: episodes the held version doesn't cover are searched from the unindexed tail, as
 /// between any two updates, and who may read each episode is checked as it is read now.
 pub(crate) fn serves_held(store: &Store) -> std::time::Duration {
-    let keep = index_knob("KEEP_VERSIONS_SECS", 3_600);
-    let held = index_knob("SERVE_HELD_SECS", 600).min(keep / 2);
+    let held = SERVE_HELD_SECS.min(keep_versions_secs() / 2);
     store
         .hard_staleness()
-        .max(std::time::Duration::from_secs(held as u64))
+        .max(std::time::Duration::from_secs(held))
+}
+
+const SERVE_HELD_SECS: u64 = 600;
+
+/// How long a replaced version of an index part is kept ([`drop_old_versions`]): an hour.
+fn keep_versions_secs() -> u64 {
+    crate::settings::fixed("index_keep_versions_secs", 3_600)
 }
 
 /// Indexes whose re-check is under way (see [`open_cached`]).
@@ -1813,13 +1799,11 @@ pub fn in_list(keys: &[String]) -> String {
     format!("data_file IN ({list})")
 }
 
-/// An index setting from `AMPUP_MEMORY_INDEX_<name>`, else `default`.
 /// The one Lance session every index dataset in this process opens with, so its index and metadata caches
-/// are bounded once: `AMPUP_MEMORY_INDEX_CACHE_BYTES` (default 1 GiB) and `AMPUP_MEMORY_INDEX_METADATA_BYTES`
-/// (default 256 MiB). Opened on its own, each dataset got a session of its own, of up to 6 GiB and 1 GiB:
-/// with every scope's index held open, a server's memory had no bound, and an 8 GiB pod was
-/// OOM-killed once a production deployment's indexes grew. The index cache keeps half its room for what was just read
-/// ([`cache`]).
+/// are bounded once: `AMPUP_MEMORY_INDEX_CACHE_BYTES` (default 1 GiB), and 256 MiB of metadata. Opened on its own, each
+/// dataset got a session of its own, of up to 6 GiB and 1 GiB: with every scope's index held open, a server's memory
+/// had no bound, and an 8 GiB pod was OOM-killed once a production deployment's indexes grew. The index cache keeps
+/// half its room for what was just read ([`cache`]).
 pub(crate) fn session() -> Arc<lance::session::Session> {
     turns::own_session().unwrap_or_else(|| SESSION.read().unwrap().clone())
 }
@@ -1834,7 +1818,7 @@ static INDEX_CACHE: std::sync::RwLock<Option<Arc<cache::IndexCache>>> =
 fn new_session() -> Arc<lance::session::Session> {
     // The turn indexes' part of both is theirs, so neither side's entries push out the other's.
     let ((cache, metadata), turns) = (session_budget(), turns::budget());
-    let index = Arc::new(cache::IndexCache::new(cache - turns.0, cache_hot()));
+    let index = Arc::new(cache::IndexCache::new(cache - turns.0, CACHE_HOT));
     *INDEX_CACHE.write().unwrap() = Some(index.clone());
     Arc::new(lance::session::Session::with_index_cache_backend(
         index,
@@ -1843,19 +1827,18 @@ fn new_session() -> Arc<lance::session::Session> {
     ))
 }
 
-fn cache_hot() -> f64 {
-    index_knob("CACHE_HOT", 50).min(100) as f64 / 100.0
-}
+/// The share of the index cache's room kept for entries read again ([`cache`]).
+const CACHE_HOT: f64 = 0.5;
 
-/// The shared session's bounds, the turn indexes' part of them included ([`turns::budget`]) (`AMPUP_MEMORY_INDEX_CACHE_BYTES`, `AMPUP_MEMORY_INDEX_METADATA_BYTES`): 1 GiB of index
-/// cache and 256 MiB of metadata, or a tenth and a fortieth of the container's memory if those are less
-/// (`crate::metrics::sized`).
+/// The shared session's bounds, the turn indexes' part of them included ([`turns::budget`])
+/// (`AMPUP_MEMORY_INDEX_CACHE_BYTES`): 1 GiB of index cache and 256 MiB of metadata, or a tenth and a fortieth of the
+/// container's memory if those are less (`crate::metrics::sized`).
 pub fn session_budget() -> (usize, usize) {
     (
         crate::settings::INDEX_CACHE_BYTES
             .given()
             .unwrap_or_else(|| crate::metrics::sized(1 << 30, 0.1)),
-        index_knob("METADATA_BYTES", crate::metrics::sized(256 << 20, 0.025)),
+        crate::metrics::sized(256 << 20, 0.025),
     )
 }
 
@@ -2078,11 +2061,11 @@ pub(crate) fn text_hash(text: &str) -> [u8; 16] {
     Sha256::digest(text.as_bytes())[..16].try_into().unwrap()
 }
 
-/// The most bytes of embeddings searched without a vector index that reads keep (`AMPUP_MEMORY_INDEX_FLAT_BYTES`,
-/// see `rows::nearest_flat`): 1 GiB, or a tenth of the container's memory if that is less.
+/// The most bytes of embeddings searched without a vector index that reads keep
+/// (see `rows::nearest_flat`): 1 GiB, or a tenth of the container's memory if that is less.
 pub fn flat_budget() -> usize {
     static BUDGET: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| index_knob("FLAT_BYTES", crate::metrics::sized(1 << 30, 0.1)));
+        std::sync::LazyLock::new(|| crate::metrics::sized(1 << 30, 0.1));
     *BUDGET
 }
 
@@ -2234,13 +2217,6 @@ async fn open_ds_at(uri: &str, version: Option<u64>) -> lance::Result<Dataset> {
     .await
 }
 
-pub(crate) fn index_knob(name: &str, default: usize) -> usize {
-    std::env::var(format!("AMPUP_MEMORY_INDEX_{name}"))
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
 /// Whether an index write failed for a reason trying again can clear: a storage request that broke off or
 /// timed out. Neither Lance nor object_store retries an upload part whose connection fails with an error
 /// they can't classify (a TLS record error mid-PUT, `BadRecordMac`, is one), so one such part used to fail
@@ -2273,14 +2249,14 @@ fn transient(e: &anyhow::Error) -> bool {
 }
 
 /// Run an index write (`what`, for the log) again while it fails transiently ([`transient`]), up to
-/// `AMPUP_MEMORY_INDEX_RETRIES` (default 5) more times, waiting 2 s, then twice as long each time up to a minute.
+/// 5 more times, waiting 2 s, then twice as long each time up to a minute.
 /// Each write it runs commits whole or not at all (a Lance commit), so running one again is safe.
 pub(crate) async fn retrying<T, F, Fut>(what: &str, mut write: F) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    let retries = index_knob("RETRIES", 5);
+    let retries = crate::settings::fixed("index_retries", 5);
     let mut wait = std::time::Duration::from_secs(2);
     let mut attempt = 0;
     loop {
@@ -2356,6 +2332,9 @@ pub(crate) async fn append_rows(
     .await
 }
 
+/// Rows an index is built over at once; more are indexed in segments of about this many ([`build_in_steps`]).
+const STEP_ROWS: usize = 250_000;
+
 /// Build (or rebuild) the index `name` on `cols` of `ds`, trying again on a transient failure; an index
 /// that already covers every fragment (built by an update that was interrupted after it) is kept.
 pub(crate) async fn build_index(
@@ -2404,12 +2383,11 @@ pub(crate) async fn build_index(
         .filter(|f| !covered(f.id))
         .map(|f| (f.id as u32, f.num_rows().unwrap_or(0)))
         .collect();
-    let step = index_knob("STEP_ROWS", 250_000);
     if !stale
         && !matches!(index_type, IndexType::Vector | IndexType::Inverted)
-        && uncovered.iter().map(|f| f.1).sum::<usize>() > step
+        && uncovered.iter().map(|f| f.1).sum::<usize>() > STEP_ROWS
     {
-        return build_in_steps(ds, cols, index_type, name, params, &uncovered, step).await;
+        return build_in_steps(ds, cols, index_type, name, params, &uncovered, STEP_ROWS).await;
     }
     if !stale && !mine.is_empty() {
         // Index only the new rows, into a delta beside the existing index. A rebuild trains on every row:
@@ -2506,14 +2484,21 @@ pub enum Tidy {
     Night,
 }
 
+/// Files of an index part past which they are compacted ([`tidy`]).
+const MAX_FRAGMENTS: usize = 32;
+/// Segments a keyword or scalar index may have, the settled one counted, before its newest are merged ([`tidy`]).
+const MAX_DELTAS: usize = 4;
+/// As [`MAX_DELTAS`], of the vector index.
+const MAX_VECTOR_SEGMENTS: usize = 2;
+
 /// Keeps an index part quick to search as updates add to it. Every update appends a few small files and a
 /// delta to each of its indexes, and a search reads all of them (a production deployment's passages: 20 deltas over 247
-/// files, 15 s a search). Past `AMPUP_MEMORY_INDEX_MAX_FRAGMENTS` files (32) they are compacted into few, and an
-/// index past `AMPUP_MEMORY_INDEX_MAX_DELTAS` deltas (4) has its deltas merged. A merge keeps the vector index's
+/// files, 15 s a search). Past [`MAX_FRAGMENTS`] files (32) they are compacted into few, and an
+/// index past [`MAX_DELTAS`] deltas (4) has its deltas merged. A merge keeps the vector index's
 /// partitions (no training, unlike a rebuild) and compaction runs one task at a time, so neither needs the
 /// memory a rebuild does.
 ///
-/// The vector index keeps one delta beside its settled segment (`AMPUP_MEMORY_INDEX_MAX_VECTOR_SEGMENTS`, 2): a
+/// The vector index keeps one delta beside its settled segment ([`MAX_VECTOR_SEGMENTS`], 2): a
 /// second is merged into the first at once. A search probes every partition of every segment, and each partition a segment has is a cache entry
 /// carrying room for 1,024 chunks however few rows it holds (`cache::unseen_bytes`, about 250 KB, since given back as
 /// a partition is kept: `cache::fit`): a delta
@@ -2537,7 +2522,6 @@ pub(crate) async fn tidy(ds: &mut Dataset, how: Tidy) -> Result<(usize, bool)> {
 /// a part no search reads is left the kind it is.
 pub(crate) async fn tidy_with(ds: &mut Dataset, how: Tidy, convert: bool) -> Result<(usize, bool)> {
     let uri = ds.uri().to_string();
-    let most_files = index_knob("MAX_FRAGMENTS", 32);
     let mut compacted = false;
     let settled_at = settled_segments(ds).await?;
     let indices = ds.load_indices().await?;
@@ -2578,7 +2562,7 @@ pub(crate) async fn tidy_with(ds: &mut Dataset, how: Tidy, convert: bool) -> Res
             merged += 1;
         }
     }
-    if loose > most_files || (deleted && fragments > 1) {
+    if loose > MAX_FRAGMENTS || (deleted && fragments > 1) {
         let t0 = std::time::Instant::now();
         let excluded: Vec<u32> = settled.iter().copied().collect();
         retrying(&format!("compact {uri}"), || {
@@ -2617,14 +2601,13 @@ pub(crate) async fn tidy_with(ds: &mut Dataset, how: Tidy, convert: bool) -> Res
         merged += 1;
     }
     if how == Tidy::Update {
-        // Segments an index may have before its newest are merged, the settled one counted.
-        let (most, most_vec) = (
-            index_knob("MAX_DELTAS", 4),
-            index_knob("MAX_VECTOR_SEGMENTS", 2).max(2),
-        );
         let settled_at = settled_segments(ds).await?;
         for (name, n) in segments(ds).await? {
-            let most = if name == "vec" { most_vec } else { most };
+            let most = if name == "vec" {
+                MAX_VECTOR_SEGMENTS
+            } else {
+                MAX_DELTAS
+            };
             // Lance merges only the newest segments. With the settled one first, the deltas after it once there are
             // too many; with segments before it (theirs mostly rows cleared since), all of them, once.
             match settled_at.get(&name).map_or(0, |(at, _)| *at) {
@@ -2938,20 +2921,15 @@ async fn vec_model(
 /// 0.68 GB and raised recall@15 from 0.917 to 0.967. The rows a split takes from the nearest partitions can leave
 /// one of the new partitions oversized in turn, so it goes again, up to [`SPLIT_PASSES`] times. Partitions that
 /// aren't oversized are left as they are (that optimize would otherwise join small ones): it runs only while the
-/// largest partition holds more than `AMPUP_MEMORY_INDEX_SPLIT_ROWS` rows (default and least that threshold, 32,768
-/// for IVF_SQ and 16,384 for IVF_RQ; 0 never). A split that fails is logged, not returned: the index stays as it was
-/// until the next night. Returns whether it split.
+/// largest partition holds more rows than Lance's own threshold (32,768 for IVF_SQ and 16,384 for IVF_RQ). A split that
+/// fails is logged, not returned: the index stays as it was until the next night. Returns whether it split.
 pub(crate) async fn split_lopsided(ds: &mut Dataset) -> Result<bool> {
     // Lance splits a partition past 4 times its kind's target: 8,192 rows for IVF_SQ, 4,096 for IVF_RQ.
     let target = match vec_model(ds).await?.and_then(|(kind, _)| kind) {
         Some(VecKind::Rq(_)) => IndexType::IvfRq,
         _ => IndexType::IvfSq,
     };
-    let least = lance_index::MAX_PARTITION_SIZE_FACTOR * target.target_partition_size();
-    let most = match index_knob("SPLIT_ROWS", least) {
-        0 => return Ok(false),
-        n => n.max(least),
-    };
+    let most = lance_index::MAX_PARTITION_SIZE_FACTOR * target.target_partition_size();
     let uri = ds.uri().to_string();
     let mut split = false;
     for pass in 1..=SPLIT_PASSES {
@@ -3101,7 +3079,7 @@ pub(crate) async fn drop_duplicates(ds: &mut Dataset, key: &[&str]) -> Result<us
 }
 
 /// Deletes the versions of an index part that stopped being current more than
-/// `AMPUP_MEMORY_INDEX_KEEP_VERSIONS_SECS` ago (an hour), and the files only they used: every update leaves one
+/// [`keep_versions_secs`] ago (an hour), and the files only they used: every update leaves one
 /// behind, with the index files a compaction or merge replaced (a production facts index: 942 versions, 94
 /// GB of index files over 2 GB of rows). Every update and tidy that changes a part records its new version in the
 /// index manifest (in `dir`), and a server holding the index open opens the new versions once the manifest moves
@@ -3111,7 +3089,7 @@ pub(crate) async fn drop_duplicates(ds: &mut Dataset, key: &[&str]) -> Result<us
 /// them. A snapshot's versions are tagged (`tag_versions`) and kept whatever their age. A reader that still meets a
 /// dropped file opens the index again ([`reload_if_missing`]).
 pub(crate) async fn drop_old_versions(ds: &Dataset, dir: &str, part: &str) {
-    let keep = chrono::Duration::seconds(index_knob("KEEP_VERSIONS_SECS", 3_600) as i64);
+    let keep = chrono::Duration::seconds(keep_versions_secs() as i64);
     let cutoff = (chrono::Utc::now() - keep).timestamp_micros();
     let records = match coverage(dir).await {
         Ok(r) => r,
@@ -3160,7 +3138,7 @@ pub(crate) async fn drop_old_versions(ds: &Dataset, dir: &str, part: &str) {
 pub(crate) async fn drop_old_versions_idle(ds: &Dataset, dir: &str, part: &str) {
     static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
         std::sync::LazyLock::new(Default::default);
-    let every = std::time::Duration::from_secs(index_knob("KEEP_VERSIONS_SECS", 3_600) as u64);
+    let every = std::time::Duration::from_secs(keep_versions_secs());
     {
         let mut last = LAST.lock().unwrap();
         if last.get(ds.uri()).is_some_and(|t| t.elapsed() < every) {
@@ -3207,9 +3185,9 @@ fn progress_schema() -> Arc<Schema> {
 /// [`carry_facts`]); never a data file's key.
 pub(crate) const CARRIED: &str = "carried";
 
-/// Rows a chunk of an update writes: `AMPUP_MEMORY_INDEX_CHUNK_ROWS`, default 5,000.
+/// Rows a chunk of an update writes.
 pub(crate) fn chunk_rows() -> usize {
-    index_knob("CHUNK_ROWS", 5_000).max(1)
+    crate::settings::fixed("index_chunk_rows", 5_000)
 }
 
 impl Progress {
@@ -4551,25 +4529,21 @@ mod candidate_tests;
 /// The embeddings of index rows (see [`rows`]) a search's keyword lists named: a keyword hit is scored by vector from
 /// its stored embedding. The rest of such a row comes from [`KEYED_ROWS`], so only this one column is read from
 /// storage for it (a take reads each column apart: on a production deployment a take of every column cost about what
-/// one without the embedding did). 6 KB each at 1536 dimensions, so at most a few hundred MB.
-/// `AMPUP_MEMORY_INDEX_FACT_ROWS` overrides the rows, `AMPUP_MEMORY_INDEX_FACT_ROWS_BYTES` the bytes (by default those
-/// rows at 6 KB, or 3% of the container's memory if that is less: [`rows_cap`]).
+/// one without the embedding did). 6 KB each at 1536 dimensions, so at most a few hundred MB
+/// (these rows at 6 KB, or 3% of the container's memory if that is less: [`rows_cap`]).
 const FACT_ROWS_MAX: usize = 100_000;
 
 static FACT_VECS: std::sync::LazyLock<rows::RowCache<Vec<f32>>> = std::sync::LazyLock::new(|| {
-    let (rows, bytes) = rows_cap("FACT_ROWS", FACT_ROWS_MAX, 6 << 10, 0.03);
+    let (rows, bytes) = rows_cap(FACT_ROWS_MAX, 6 << 10, 0.03);
     rows::RowCache::new(rows, bytes, |v| std::mem::size_of_val(v.as_slice()) + 72)
 });
 
 /// Whether a search's keyword hits in an index part are scored by vector from the part's vector index rather than
-/// from their stored embeddings (`AMPUP_MEMORY_RANK_KEYWORD_VECS_FROM_INDEX`, on): only a part with a vector index.
+/// from their stored embeddings: only a part with a vector index.
 /// Reading 300 hits' embeddings from object storage took 0.3-0.8 s of a search on a fresh staging pod; the index holds
 /// every row's vector (one byte a dimension) in memory, and a search over just those rows takes tens of ms. Its
 /// distances are within about 0.003 of the exact ones, and are what the vector list ranks by already.
 async fn vectors_by_index(ds: &Dataset) -> bool {
-    if knob("KEYWORD_VECS_FROM_INDEX", 1.0) == 0.0 {
-        return false;
-    }
     let Some(field) = ds.schema().field("vec").map(|f| f.id) else {
         return false;
     };
@@ -4662,13 +4636,11 @@ fn held_row_bytes(r: &FactRow) -> usize {
 }
 
 /// The most bytes of index rows held whole in memory ([`KEYED_ROWS`], `rows::RowCache::hold`):
-/// `AMPUP_MEMORY_INDEX_RESIDENT_BYTES`, by default 1 GiB, or a tenth of the container's memory if that is less;
-/// 0 holds none. Rows without their embedding, about 1 KB each: a production deployment's 530k facts take about
-/// half a GB.
+/// 1 GiB, or a tenth of the container's memory if that is less. Rows without their embedding, about 1 KB each: a
+/// production deployment's 530k facts take about half a GB.
 fn resident_budget() -> usize {
-    static BUDGET: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        index_knob("RESIDENT_BYTES", crate::metrics::sized(1 << 30, 0.1))
-    });
+    static BUDGET: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| crate::metrics::sized(1 << 30, 0.1));
     *BUDGET
 }
 
@@ -4728,9 +4700,8 @@ fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
 /// Fact rows read by an entity's, a key's or some facts' ids ([`keyed`] scans, [`key_lookup`]), and a search's
 /// candidates (the rows a ranked list names, [`ranked`]), without the embedding: a search's groups read every fact of
 /// their entities, thousands for a big deal, and the embedding, which only ranking uses, is most of a row (a few KB
-/// of about 4). About 1 KB each, so at most a few hundred MB. `AMPUP_MEMORY_INDEX_KEYED_ROWS` overrides the rows,
-/// `AMPUP_MEMORY_INDEX_KEYED_ROWS_BYTES` the bytes (by default those rows at 1 KB, or 2% of the container's memory if
-/// that is less: [`rows_cap`]).
+/// of about 4). About 1 KB each, so at most a few hundred MB (these rows at 1 KB, or 2% of the container's
+/// memory if that is less: [`rows_cap`]).
 ///
 /// Each index part a read reaches is also held whole ([`hold_rows`], within [`resident_budget`]): its fragments read
 /// once, in order, in the background, and then every row of the part is answered from memory. A search's rows are a
@@ -4743,7 +4714,7 @@ fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
 const KEYED_ROWS_MAX: usize = 200_000;
 
 static KEYED_ROWS: std::sync::LazyLock<rows::RowCache<FactRow>> = std::sync::LazyLock::new(|| {
-    let (rows, bytes) = rows_cap("KEYED_ROWS", KEYED_ROWS_MAX, 1 << 10, 0.02);
+    let (rows, bytes) = rows_cap(KEYED_ROWS_MAX, 1 << 10, 0.02);
     rows::RowCache::new(rows, bytes, row_bytes)
 });
 
@@ -5213,9 +5184,6 @@ pub struct Hit {
     /// The scale recency gave the fact's scores before ranking (see [`recency_bias`]).
     pub recency: f32,
     pub from_tail: bool,
-    /// The fact's score in each keyword ranking (see `keyword_queries`): any terms, all terms, phrases.
-    /// `bm25` is their weighted sum.
-    pub signals: [f32; 3],
     /// Whether the fact is in the time the query names (see [`when::window`]): stated in it, or naming one of
     /// its years. False when the query names no time.
     pub in_window: bool,
@@ -5243,10 +5211,10 @@ pub struct Parts {
     pub similarity: Option<f32>,
     /// The scale its origin gave the score: `AGENT_SCALE` for what only an agent wrote, else 1.
     pub origin: f32,
-    /// The scale the time the query names gave it: `TIME_DAMP` for a value naming only other times, `1 + TIME_BOOST`
-    /// in time with `TIME_MODE` 2, else 1.
+    /// The scale the time the query names gave it: `TIME_DAMP` for a value naming only other times,
+    /// else 1.
     pub time: f32,
-    /// Ranked ahead of every fact outside the time the query names (`TIME_MODE` 1).
+    /// Ranked ahead of every fact outside the time the query names.
     pub time_first: bool,
     /// With [`Rank::graph`], its part from the walk's list (see [`graph`]): `1 / (k + its rank there)`, scaled by
     /// its origin; 0 when the walk didn't find it.
@@ -5310,7 +5278,7 @@ impl Cut {
 pub const MISSES_BELOW: usize = 6;
 pub const MISSES: usize = 12;
 
-/// Facts a grouped hit brings at most (see [`Rank::group`]); `AMPUP_MEMORY_RANK_GROUP` overrides.
+/// Facts a grouped hit brings at most (see [`Rank::group`]).
 pub const GROUP: usize = 4;
 
 pub fn terms(s: &str) -> HashSet<String> {
@@ -5364,14 +5332,13 @@ const STOP: &[&str] = &[
 /// its words as the index reads them ([`normalize_text`], lower case), less stop words and stray letters.
 /// Numbers stay: a year, a version or an amount is often the most specific word asked.
 pub fn fact_terms(query: &str) -> Vec<String> {
-    let digits = knob("DIGITS", 1.0) > 0.0;
     normalize_text(query)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .map(str::to_lowercase)
         .filter(|t| {
             let number = t.bytes().all(|b| b.is_ascii_digit());
-            !STOP.contains(&t.as_str()) && (t.chars().count() > 1 || number) && (digits || !number)
+            !STOP.contains(&t.as_str()) && (t.chars().count() > 1 || number)
         })
         .collect()
 }
@@ -5469,21 +5436,17 @@ fn gitlab_named(w: &str) -> Option<Vec<String>> {
     .then(|| vec![format!("pr:{project}!{n}")])
 }
 
-/// Distinct terms a fact search's keyword list searches at most (`AMPUP_MEMORY_RANK_MAX_TERMS`, default 64): of a
-/// longer query, the ones the fewest facts hold ([`fewest`]).
-fn max_terms() -> usize {
-    (knob("MAX_TERMS", 64.0) as usize).max(1)
-}
+/// Distinct terms a fact search's keyword list searches at most: of a longer query, the ones the fewest
+/// facts hold ([`fewest`]).
+const MAX_TERMS: usize = 64;
 
-/// The rows a fact search's keyword list may reach, as a multiple of the facts its index holds
-/// (`AMPUP_MEMORY_RANK_TERM_ROWS`, default 1.5): its terms' rows, summed over the terms and the fields ([`fewest`]).
+/// The rows a fact search's keyword list may reach, as a multiple of the facts its index
+/// holds: its terms' rows, summed over the terms and the fields ([`fewest`]).
 /// On the relevance set (126 judged queries as asked, and the same inside long prompts as the hook trims
 /// them), 2 and 1.5 changed no ranking of a query as asked, and 1.5 raised the trimmed prompts' R@8 from
 /// 0.290 to 0.295 and MRR from 0.361 to 0.376; 1 lowered R@8 to 0.286, and 0.5 to 0.245. On a production deployment's facts,
 /// 1.5 cut a trimmed prompt's list from 0.55-0.87 s to 0.45-0.6 s on an idle machine.
-fn term_rows_budget() -> f64 {
-    f64::from(knob("TERM_ROWS", 1.5).max(0.0))
-}
+const TERM_ROWS: f64 = 1.5;
 
 /// The keyword terms a list over `cols` of `ds` searches, of `terms`: the rarest first by the rows holding them
 /// ([`term_rows`]), at most `max`, and past the rarest only while the rows they reach together stay within
@@ -5599,20 +5562,18 @@ async fn term_rows(ds: &Dataset, cols: &[&str], terms: &[String]) -> Result<Vec<
     Ok(rows)
 }
 
-/// The keyword queries a fact search runs, each its own ranked list, and how much it weighs in a fact's
-/// keyword score: BM25F over the fields ([`FTS_FIELDS`]) with any of the terms, the same with all of them
-/// (`AMPUP_MEMORY_RANK_AND`), and neighbouring terms as phrases (one word between allowed) in the value or quote
-/// (`AMPUP_MEMORY_RANK_PHRASE`). A [`Rank::classic`] search runs the one any-terms query, over the subject, predicate
-/// and value alike, as BM25 over their text together did before the current ranking.
-fn keyword_queries(
+/// The keyword query a fact search runs: BM25F over the fields ([`FTS_FIELDS`]) with any of the terms; none without a
+/// term. A [`Rank::classic`] search's is over the subject, predicate and value alike, as BM25 over their text together
+/// did before the current ranking. No all-terms or phrase query beside it: on the relevance set (126 queries) no mean
+/// dropped without the first, and phrase matches pushed facts that repeat the query's words ahead of the ones that
+/// answer it.
+fn keyword_query(
     terms: &[String],
     classic: bool,
     keep: Option<&HashSet<String>>,
-) -> Result<Vec<(lance_index::scalar::inverted::query::FtsQuery, f32)>> {
-    use lance_index::scalar::inverted::query::{
-        BooleanQuery, CombinedFieldsQuery, FtsQuery, Occur, Operator, PhraseQuery,
-    };
-    // The distinct terms in order, those `keep` names ([`fewest`]), else the first `max_terms()`: a query is
+) -> Result<Option<CombinedFieldsQuery>> {
+    use lance_index::scalar::inverted::query::Operator;
+    // The distinct terms in order, those `keep` names ([`fewest`]), else the first [`MAX_TERMS`]: a query is
     // any caller's text, up to a whole request body.
     let kept = |t: &str| keep.is_none_or(|k| k.contains(t));
     let mut seen = HashSet::new();
@@ -5620,65 +5581,34 @@ fn keyword_queries(
         .iter()
         .map(String::as_str)
         .filter(|t| kept(t) && seen.insert(*t))
-        .take(max_terms())
+        .take(MAX_TERMS)
         .collect();
     if distinct.is_empty() {
-        return Ok(vec![]);
+        return Ok(None);
     }
     let fields: Vec<(&str, f32)> = FTS_FIELDS
         .iter()
         .map(|(col, name, w)| match classic {
             true => (*col, f32::from(["VALUE", "SUBJECT", "PRED"].contains(name))),
-            false => (*col, knob(&format!("W_{name}"), *w)),
+            false => (*col, *w),
         })
         .filter(|(_, w)| *w > 0.0)
         .collect();
     let least = fields.iter().map(|f| f.1).fold(f32::INFINITY, f32::min);
-    let combined = |op: Operator| -> Result<FtsQuery> {
-        let q = CombinedFieldsQuery::try_new(
-            distinct.join(" "),
-            fields.iter().map(|f| f.0.to_string()).collect(),
-        )?
-        .try_with_boosts(fields.iter().map(|f| f.1 / least).collect())?
-        .with_operator(op);
-        Ok(FtsQuery::CombinedFields(q))
-    };
-    let mut out = vec![(combined(Operator::Or)?, 1.0)];
-    if classic {
-        return Ok(out);
-    }
-    // Off by default: on the relevance set (126 queries, 10-27) no mean dropped without it and 108 rankings
-    // were the same, and it is a whole keyword query's scoring, which queues on Lance's CPU pool under load.
-    let and = knob("AND", 0.0);
-    if distinct.len() > 1 && and > 0.0 {
-        out.push((combined(Operator::And)?, and));
-    }
-    // Off by default: on the relevance set, phrase matches (at 5x, and even 1x) pushed facts that repeat the
-    // query's words ahead of the ones that answer it.
-    let phrase = knob("PHRASE", 0.0);
-    let mut pairs: Vec<String> = terms
-        .windows(2)
-        .filter(|w| w[0] != w[1] && kept(&w[0]) && kept(&w[1]))
-        .map(|w| format!("{} {}", w[0], w[1]))
-        .collect();
-    pairs.dedup();
-    pairs.truncate(8);
-    if !pairs.is_empty() && phrase > 0.0 {
-        let clauses = pairs.iter().flat_map(|p| {
-            ["t_value", "t_quote"].map(|col| {
-                (
-                    Occur::Should,
-                    FtsQuery::Phrase(
-                        PhraseQuery::new(p.clone())
-                            .with_column(Some(col.to_string()))
-                            .with_slop(1),
-                    ),
-                )
-            })
-        });
-        out.push((FtsQuery::Boolean(BooleanQuery::new(clauses)), phrase));
-    }
-    Ok(out)
+    let q = CombinedFieldsQuery::try_new(
+        distinct.join(" "),
+        fields.iter().map(|f| f.0.to_string()).collect(),
+    )?
+    .try_with_boosts(fields.iter().map(|f| f.1 / least).collect())?
+    .with_operator(Operator::Or);
+    Ok(Some(q))
+}
+
+/// `q` as a scan's full-text search takes it.
+fn fts(q: &CombinedFieldsQuery) -> FullTextSearchQuery {
+    FullTextSearchQuery::new_query(
+        lance_index::scalar::inverted::query::FtsQuery::CombinedFields(q.clone()),
+    )
 }
 
 /// Top-`k` facts matching `query` that the principal may see on `branch`, valid at `valid_at`
@@ -5839,11 +5769,11 @@ async fn warm_once(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
         running.step(format!("warm {scope}: passage index"));
         return passages::keep_current(store, scope, q.as_ref()).await;
     }
-    let keyword = keyword_queries(&fact_terms(query), false, None)?;
+    let keyword = keyword_query(&fact_terms(query), false, None)?;
     for ds in [&index.open, &index.closed].into_iter().flatten() {
-        for (k, _) in &keyword {
+        if let Some(k) = &keyword {
             let mut scan = ds.scan();
-            scan.full_text_search(FullTextSearchQuery::new_query(k.clone()).limit(Some(1)))?;
+            scan.full_text_search(fts(k).limit(Some(1)))?;
             rows::ids(scan).await?;
         }
         if let Some(q) = &q
@@ -5872,17 +5802,8 @@ async fn warm_once(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
 pub const FETCH_MULTIPLE: usize = 20;
 pub const MAX_FETCH: usize = 20_000;
 /// Fact search ranks a pool of this many index rows per ranked list, however many hits are asked for, so
-/// a search's first hits are the same at every `k` (growing only while too few are visible). Set by
-/// `AMPUP_MEMORY_RANK_POOL`.
+/// a search's first hits are the same at every `k` (growing only while too few are visible).
 pub const FACT_POOL: usize = 300;
-
-/// A ranking knob from `AMPUP_MEMORY_RANK_<name>`, else `default` (for experiments; the defaults are measured).
-pub fn knob(name: &str, default: f32) -> f32 {
-    std::env::var(format!("AMPUP_MEMORY_RANK_{name}"))
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
 
 /// [`search`] against an already-pinned visibility state, optionally restricted by `filter`
 /// (applied before ranking), ordered by `rank`.
@@ -6058,7 +5979,7 @@ async fn search_why_once(
     // A classic ranking's pool grows with `k`, as its lists did before the current ranking.
     let mut pool = match rank.classic {
         true => k * FETCH_MULTIPLE,
-        false => knob("POOL", FACT_POOL as f32) as usize,
+        false => FACT_POOL,
     }
     .max(1);
     let mut out: Vec<Hit> = vec![];
@@ -6171,8 +6092,8 @@ fn stems_matched(fact: &Fact, q_stems: &HashSet<String>) -> usize {
     .count()
 }
 
-/// A fact search taking this many ms logs its phases, as a passage search does (`AMPUP_MEMORY_RANK_SLOW_MS`).
-const SLOW_FACT_MS: f32 = 1_000.0;
+/// A fact search taking this many ms logs its phases, as a passage search does.
+const SLOW_FACT_MS: u128 = 1_000;
 
 /// A fact search's phases, logged when it ends slow however it ends: each phase's end in ms since the start, and
 /// each ranked list's own time (the vector list reads its index's partitions, from object storage when cold).
@@ -6200,7 +6121,7 @@ impl SlowLog {
 
 impl Drop for SlowLog {
     fn drop(&mut self) {
-        if (self.t0.elapsed().as_millis() as f32) < knob("SLOW_MS", SLOW_FACT_MS) {
+        if self.t0.elapsed().as_millis() < SLOW_FACT_MS {
             return;
         }
         let phases: Vec<String> = self
@@ -6259,7 +6180,7 @@ async fn ranked(
         searched: Default::default(),
     };
     // The time the query names, its relative words ("last year") read as of the day it was asked, else the
-    // search's date (`as_of`), else today. `AMPUP_MEMORY_RANK_TIME=0` ignores it.
+    // search's date (`as_of`), else today. The classic ranking ignores it.
     let today = asked_on
         .or_else(|| {
             rank.as_of
@@ -6268,22 +6189,16 @@ async fn ranked(
                 .map(|d| d.date_naive())
         })
         .unwrap_or_else(|| chrono::Utc::now().date_naive());
-    let window = when::window(query, today).filter(|_| !rank.classic && knob("TIME", 1.0) > 0.0);
+    let window = when::window(query, today).filter(|_| !rank.classic);
     let mut ordered = fact_terms(query);
     // The years of the time the query names are the time term's to rank by: as words they match every fact of
-    // any date that writes the same digits. (`TIME_WORDS=2` drops a month's day numbers too; no better.)
-    let time_words = knob("TIME_WORDS", 1.0) as i32;
-    if window.is_some() && time_words > 0 {
+    // any date that writes the same digits. (Dropping a month's day numbers too was no better.)
+    if window.is_some() {
         ordered.retain(|t| {
-            let n: Option<u32> = t
-                .parse()
-                .ok()
-                .filter(|_| t.bytes().all(|b| b.is_ascii_digit()));
-            match n {
-                Some(y) if t.len() == 4 && (1990..=2100).contains(&y) => false,
-                Some(d) if time_words == 2 && t.len() <= 2 && (1..=31).contains(&d) => false,
-                _ => true,
-            }
+            let year = t.len() == 4
+                && t.bytes().all(|b| b.is_ascii_digit())
+                && t.parse::<u32>().is_ok_and(|y| (1990..=2100).contains(&y));
+            !year
         });
     }
     let q_terms: HashSet<String> = ordered.iter().cloned().collect();
@@ -6301,12 +6216,12 @@ async fn ranked(
         }
         Some(stems_matched(fact, &q_stems))
     };
-    // A fact the principal may see, found by a keyword ranking (with its score there, and which one) or by
+    // A fact the principal may see, found by a keyword ranking (with its score there) or by
     // vector (with its distance), or both. Preparation is shared across lists for the same physical row.
     let consider = |fact: std::borrow::Cow<'_, Fact>,
                     commit: &str,
                     matched: usize,
-                    kw: Option<(usize, f32)>,
+                    kw: Option<f32>,
                     distance: Option<f32>,
                     from_tail: bool| {
         let kw = kw.filter(|_| matched > 0);
@@ -6328,14 +6243,13 @@ async fn ranked(
             score: 0.0,
             recency: 1.0,
             from_tail,
-            signals: [0.0; 3],
             in_window: false,
             group: vec![],
             origin: None,
             parts: Parts::default(),
         });
-        if let Some((i, b)) = kw {
-            h.signals[i] = h.signals[i].max(b);
+        if let Some(b) = kw {
+            h.bm25 = h.bm25.max(b);
         }
         if let Some(d) = distance {
             h.distance = Some(h.distance.map_or(d, |x| x.min(d)));
@@ -6380,49 +6294,35 @@ async fn ranked(
     let fetch = pool;
     // Whether candidates only vector lists found are scored by keyword too (below), from their own text.
     let rescore = !rank.classic;
-    // Every ranked list of every part, in the order its rows are taken: per part each keyword ranking and the
-    // vector one; with a time named, also the best keyword and nearest matches stated in it, so the facts of
-    // that time are candidates however many others match better. A vector list is listed only with a query
+    // Every ranked list of every part, in the order its rows are taken: per part the keyword ranking and the
+    // vector one (true: by keyword); with a time named, also the best keyword and nearest matches stated in it, so the
+    // facts of that time are candidates however many others match better. A vector list is listed only with a query
     // vector (below).
-    let lists_of = |parts: &[(Dataset, Option<String>)], keyword: usize| {
-        let mut out: Vec<(usize, Option<usize>, Option<String>)> = vec![];
+    let lists_of = |parts: &[(Dataset, Option<String>)], keyword: bool| {
+        let mut out: Vec<(usize, bool, Option<String>)> = vec![];
+        let kinds = || keyword.then_some(true).into_iter().chain([false]);
         for (part, (_, filter)) in parts.iter().enumerate() {
-            out.extend(
-                (0..keyword)
-                    .map(Some)
-                    .chain([None])
-                    .map(|s| (part, s, filter.clone())),
-            );
+            out.extend(kinds().map(|k| (part, k, filter.clone())));
             if let Some(w) = &window {
                 let only = format!("valid_from >= {} AND valid_from < {}", w.from, w.to);
                 let only = match filter {
                     Some(f) => format!("({f}) AND ({only})"),
                     None => only,
                 };
-                let first = (keyword > 0).then_some(Some(0));
-                out.extend(
-                    first
-                        .into_iter()
-                        .chain([None])
-                        .map(|s| (part, s, Some(only.clone()))),
-                );
+                out.extend(kinds().map(|k| (part, k, Some(only.clone()))));
             }
         }
         out
     };
-    let fts = |q: &lance_index::scalar::inverted::query::FtsQuery| {
-        FullTextSearchQuery::new_query(q.clone())
-    };
-    // One list's row ids, by keyword ranking `signal` or (None) by the query vector `q`.
+    // One list's row ids, by the `keyword` query, else by the query vector `q`.
     let list = async |ds: &Dataset,
                       part: usize,
-                      signal: Option<usize>,
                       filter: Option<String>,
-                      keyword: &[(lance_index::scalar::inverted::query::FtsQuery, f32)],
+                      keyword: Option<&CombinedFieldsQuery>,
                       q: Option<&Float32Array>|
            -> Result<Vec<(u64, Option<f32>)>> {
         let t = std::time::Instant::now();
-        let _t = match signal {
+        let _t = match keyword {
             Some(_) => Stage::Keyword.start(),
             None => Stage::Vector.start(),
         };
@@ -6433,22 +6333,22 @@ async fn ranked(
         if let Some(f) = &filter {
             scan.filter(f)?.prefilter(true);
         }
-        let flat = match (signal, q) {
+        let flat = match (keyword, q) {
             (None, Some(q)) => {
                 probe(scan.nearest("vec", q, rerank::fetch(fetch))?);
                 // A part with no vector index is searched by its embeddings held in memory.
                 rows::nearest_flat(ds, "vec", q, fetch, filter.as_deref()).await?
             }
-            (Some(s), _) => {
-                scan.full_text_search(fts(&keyword[s].0).limit(Some(fetch as i64)))?;
+            (Some(k), _) => {
+                scan.full_text_search(fts(k).limit(Some(fetch as i64)))?;
                 None
             }
             (None, None) => anyhow::bail!("a vector list without a query vector"),
         };
-        let how = match (signal, flat.is_some()) {
-            (Some(s), _) => format!("keyword {s}"),
-            (None, true) => "flat".to_string(),
-            (None, false) => "vector".to_string(),
+        let how = match (keyword, flat.is_some()) {
+            (Some(_), _) => "keyword",
+            (None, true) => "flat",
+            (None, false) => "vector",
         };
         let indexed = flat.is_none();
         let mut ids = match flat {
@@ -6457,7 +6357,7 @@ async fn ranked(
         };
         let unheld = rows::keep_held(ds, &mut ids);
         // The index's candidates scored again by their stored vectors, the nearest `fetch` kept.
-        let reranked = match (signal, q) {
+        let reranked = match (keyword, q) {
             (None, Some(q)) if indexed => rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await,
             _ => Default::default(),
         };
@@ -6474,11 +6374,11 @@ async fn ranked(
         }
         Ok(ids)
     };
-    // What the vector side needs from the keyword side: the parts and how many keyword rankings there are, once the
+    // What the vector side needs from the keyword side: the parts and whether there is a keyword ranking, once the
     // index is open; then the ids the keyword lists named in each part, whose rows are read there (with their
     // embedding). A side that fails drops its sender, and the other stops waiting on it.
     let (setup_tx, setup_rx) =
-        tokio::sync::oneshot::channel::<(Vec<(Dataset, Option<String>)>, usize, Vec<bool>)>();
+        tokio::sync::oneshot::channel::<(Vec<(Dataset, Option<String>)>, bool, Vec<bool>)>();
     // Per part, the ids the keyword lists named, and the any-terms query's scorer (the rows only vector lists found
     // are scored by keyword with it, below).
     type Scorer = Option<Arc<std::sync::Mutex<bm25f::KeywordScorer>>>;
@@ -6495,25 +6395,15 @@ async fn ranked(
             }
             slow.mark("embed");
             let q_vec = v.map(Float32Array::from);
-            let (Some(q), Ok((parts, keywords, by_index))) = (q_vec.as_ref(), setup_rx.await)
-            else {
+            let (Some(q), Ok((parts, by_word, by_index))) = (q_vec.as_ref(), setup_rx.await) else {
                 return Ok::<_, anyhow::Error>((q_vec, vec![], vec![], vec![]));
             };
             // The vector lists as soon as both the vector and the index are in, beside the keyword lists.
-            let wanted = lists_of(&parts, keywords);
+            let wanted = lists_of(&parts, by_word);
             // The vector lists, and beside them the keyword hits' distances in each part whose vector index scores
             // them ([`vectors_by_index`]), once the keyword lists name them.
-            let lists = futures::future::try_join_all(wanted.iter().filter(|l| l.1.is_none()).map(
-                |(part, signal, filter)| {
-                    list(
-                        &parts[*part].0,
-                        *part,
-                        *signal,
-                        filter.clone(),
-                        &[],
-                        Some(q),
-                    )
-                },
+            let lists = futures::future::try_join_all(wanted.iter().filter(|l| !l.1).map(
+                |(part, _, filter)| list(&parts[*part].0, *part, filter.clone(), None, Some(q)),
             ));
             let by_keyword = async {
                 let named = named_rx.await.ok()?;
@@ -6555,7 +6445,7 @@ async fn ranked(
                 |(part, (ds, _))| {
                     let ids: Vec<u64> = wanted
                         .iter()
-                        .filter(|l| l.1.is_none())
+                        .filter(|l| !l.1)
                         .zip(&by_vector)
                         .filter(|(l, _)| l.0 == part)
                         .flat_map(|(_, ids)| ids.iter().map(|(id, _)| *id))
@@ -6662,38 +6552,27 @@ async fn ranked(
             };
             slow.mark("tail embedded");
             let cols: Vec<&str> = FTS_FIELDS.iter().map(|f| f.0).collect();
-            let keep = fewest(
-                index.open.as_ref(),
-                &cols,
-                &ordered,
-                max_terms(),
-                term_rows_budget(),
-            )
-            .await;
+            let keep = fewest(index.open.as_ref(), &cols, &ordered, MAX_TERMS, TERM_ROWS).await;
             if let Some(k) = &keep {
                 slow.searched
                     .store(k.len(), std::sync::atomic::Ordering::Relaxed);
             }
-            let keyword = keyword_queries(&ordered, rank.classic, keep.as_ref())?;
+            let keyword = keyword_query(&ordered, rank.classic, keep.as_ref())?;
             // The keyword lists, all at once, then their rows: only a keyword list's rows need their embedding (a
             // keyword hit is scored by vector from it, `for_list`), so they are read with it, each part's in one
             // read (see `fact_rows`), except where the part's vector index scores them ([`vectors_by_index`]).
             let parts = parts_of(&index);
-            let wanted = lists_of(&parts, keyword.len());
+            let wanted = lists_of(&parts, keyword.is_some());
             // Whether each part's vector index scores its keyword hits, decided once for both sides.
             let by_index: Vec<bool> =
                 futures::future::join_all(parts.iter().map(|(ds, _)| vectors_by_index(ds))).await;
-            let _ = setup_tx.send((parts.clone(), keyword.len(), by_index.clone()));
+            let _ = setup_tx.send((parts.clone(), keyword.is_some(), by_index.clone()));
             // Each part's any-terms query's scorer, read beside the lists: the rows only vector lists found are scored
             // by it from their text, the scores the query would give them (no second keyword query, and no list of
             // every match). None where it can't be read exactly; those rows ask the index (below).
             let scorers = async {
-                let any_terms = match keyword.first() {
-                    Some((
-                        lance_index::scalar::inverted::query::FtsQuery::CombinedFields(q),
-                        _,
-                    )) if rescore => q,
-                    _ => return vec![None; parts.len()],
+                let Some(any_terms) = keyword.as_ref().filter(|_| rescore) else {
+                    return vec![None; parts.len()];
                 };
                 futures::future::join_all(parts.iter().map(async |(ds, _)| {
                     match bm25f::KeywordScorer::of(ds, any_terms).await {
@@ -6710,14 +6589,13 @@ async fn ranked(
                 .await
             };
             let (by_keyword, scorers) = tokio::join!(
-                futures::future::try_join_all(wanted.iter().filter(|l| l.1.is_some()).map(
-                    |(part, signal, filter)| {
+                futures::future::try_join_all(wanted.iter().filter(|l| l.1).map(
+                    |(part, _, filter)| {
                         list(
                             &parts[*part].0,
                             *part,
-                            *signal,
                             filter.clone(),
-                            &keyword,
+                            keyword.as_ref(),
                             None,
                         )
                     },
@@ -6731,7 +6609,7 @@ async fn ranked(
                     .map(|part| {
                         let named = wanted
                             .iter()
-                            .filter(|l| l.1.is_some())
+                            .filter(|l| l.1)
                             .zip(&by_keyword)
                             .filter(|(l, _)| l.0 == part)
                             .flat_map(|(_, ids)| ids.iter().map(|(id, _)| *id))
@@ -6744,7 +6622,7 @@ async fn ranked(
                 |(part, (ds, _))| {
                     let ids: Vec<u64> = wanted
                         .iter()
-                        .filter(|l| l.1.is_some())
+                        .filter(|l| l.1)
                         .zip(&by_keyword)
                         .filter(|(l, _)| l.0 == part)
                         .flat_map(|(_, ids)| ids.iter().map(|(id, _)| *id))
@@ -6805,7 +6683,7 @@ async fn ranked(
     slow.mark("rows");
     let current = index.trusted(current);
     let parts = parts_of(&index);
-    let wanted = lists_of(&parts, keyword.len());
+    let wanted = lists_of(&parts, keyword.is_some());
     // Supersession: under now/as_of, a hit on a one-valued attribute is dropped when the reader
     // can see a newer version of it (see `newest_versions`). Decided per reader at read time,
     // never in the index, so a version one principal can't see never hides one they can.
@@ -6856,8 +6734,6 @@ async fn ranked(
     let q: &[f32] = q_vec.as_ref().map_or(&[], |v| v.values().as_ref());
     // Never share preparation across requests: visibility and matches depend on the principal and query.
     let prepared: std::sync::Mutex<PreparedCandidates> = Default::default();
-    // `signal`: which keyword ranking the rows are (see `keyword_queries`), none for the vector one; each row
-    // with its score in that ranking, or its distance.
     // Each read row's distance from the query by its part's vector index, where that scores keyword hits
     // ([`vectors_by_index`]): the keyword hits', and the vector lists' own (scored by keyword too, below).
     let mut known: HashMap<usize, f32> = HashMap::new();
@@ -6866,7 +6742,7 @@ async fn ranked(
         let rows = &fetched[part];
         let listed = wanted
             .iter()
-            .filter(|l| l.1.is_none())
+            .filter(|l| !l.1)
             .zip(by_vector.iter())
             .filter(|(l, _)| l.0 == part)
             .flat_map(|(_, ids)| ids.iter().filter_map(|(id, x)| x.map(|x| (*id, x))));
@@ -6876,19 +6752,18 @@ async fn ranked(
             }
         }
     }
-    let take = |rows: &[(Arc<FactRow>, Option<f32>)], signal: Option<usize>| {
+    // A list's rows, each with its score in the keyword ranking (`by_word`) or its distance in the vector one.
+    let take = |rows: &[(Arc<FactRow>, Option<f32>)], by_word: bool| {
         let mut prepared = prepared.lock().unwrap();
         for (row, x) in rows {
             if !current.contains(&*row.file) {
                 continue;
             }
             let known = known.get(&(Arc::as_ptr(row) as usize)).copied();
-            let Some((matched, d)) =
-                prepared.for_list(row, q, signal.is_some(), *x, known, prepare)
-            else {
+            let Some((matched, d)) = prepared.for_list(row, q, by_word, *x, known, prepare) else {
                 continue;
             };
-            let kw = signal.zip(*x);
+            let kw = x.filter(|_| by_word);
             consider(
                 std::borrow::Cow::Borrowed(&row.fact),
                 &row.commit,
@@ -6905,20 +6780,20 @@ async fn ranked(
     let (mut by_keyword, mut by_vector) = (by_keyword.into_iter(), by_vector.into_iter());
     let lists: Vec<_> = wanted
         .iter()
-        .filter_map(|(part, signal, _)| {
-            let ids = match signal {
-                Some(_) => by_keyword.next(),
-                None => by_vector.next(),
+        .filter_map(|(part, by_word, _)| {
+            let ids = match by_word {
+                true => by_keyword.next(),
+                false => by_vector.next(),
             }?;
-            Some((*part, *signal, ids))
+            Some((*part, *by_word, ids))
         })
         .collect();
-    for (part, signal, ids) in &lists {
+    for (part, by_word, ids) in &lists {
         saturated |= ids.len() >= fetch;
         let rows = &fetched[*part];
         let listed: Vec<(Arc<FactRow>, Option<f32>)> =
             ids.iter().map(|(id, x)| (rows[id].clone(), *x)).collect();
-        take(&listed, *signal);
+        take(&listed, *by_word);
     }
     // Candidates the any-terms keyword ranking didn't reach (the vector list found them) that share a word
     // with the query: their keyword score too, so both signals rank every candidate. Their scores were computed from
@@ -6928,10 +6803,13 @@ async fn ranked(
         .lock()
         .unwrap()
         .values()
-        .filter(|h| h.signals[0] == 0.0 && h.terms_matched > 0 && !h.from_tail)
+        .filter(|h| h.bm25 == 0.0 && h.terms_matched > 0 && !h.from_tail)
         .map(|h| Lit::Str(h.fact.fact_id.to_string()))
         .collect();
-    if !unscored.is_empty() && !keyword.is_empty() && !rank.classic {
+    if let Some(any_terms) = &keyword
+        && !unscored.is_empty()
+        && !rank.classic
+    {
         let wanted_ids: HashSet<FactId> = unscored
             .iter()
             .filter_map(|l| match l {
@@ -6942,7 +6820,7 @@ async fn ranked(
         let only = Filter::In(Col::FactId, unscored.clone()).to_sql();
         let scored =
             futures::future::try_join_all(parts.iter().enumerate().map(|(part, (ds, _))| {
-                let (only, n, any_terms) = (&only, unscored.len(), &keyword[0].0);
+                let (only, n) = (&only, unscored.len());
                 let (scored, fetched, wanted_ids) = (&scores[part], &fetched[part], &wanted_ids);
                 let scorer = &scorers[part];
                 async move {
@@ -6992,7 +6870,7 @@ async fn ranked(
             }))
             .await?;
         for rows in &scored {
-            take(rows, Some(0));
+            take(rows, true);
         }
     }
     slow.mark("rescored");
@@ -7017,7 +6895,7 @@ async fn ranked(
                 std::borrow::Cow::Owned(fact),
                 &commit,
                 matched,
-                Some((0, 0.0)),
+                Some(0.0),
                 d,
                 true,
             );
@@ -7046,7 +6924,7 @@ async fn ranked(
                         std::borrow::Cow::Owned(fact),
                         &commit,
                         matched,
-                        Some((0, 0.0)),
+                        Some(0.0),
                         None,
                         true,
                     );
@@ -7069,14 +6947,10 @@ async fn ranked(
         .unwrap()
         .into_values()
         .partition(|h| !superseded(&h.fact, &newest));
-    for h in out.iter_mut() {
-        h.bm25 = keyword.iter().zip(h.signals).map(|((_, w), s)| w * s).sum();
-    }
     // An explanation's: each version the reader may read that a newer one they may read replaced, never scored.
     let mut missed: Vec<Miss> = vec![];
     if explain {
         for mut h in replaced {
-            h.bm25 = keyword.iter().zip(h.signals).map(|((_, w), s)| w * s).sum();
             h.parts.similarity = h.distance.map(|d| (1.0 - d / 2.0).max(0.0));
             let by = newest
                 .get(&(h.fact.entity.to_string(), h.fact.predicate.to_string()))
@@ -7097,12 +6971,11 @@ async fn ranked(
     for h in out.iter_mut().filter(|h| h.from_tail) {
         h.bm25 = top * h.terms_matched as f32 / n_terms;
     }
-    // Fuse the keyword and vector signals. Each is a fact's keyword score (BM25F, see `keyword_queries`) and
+    // Fuse the keyword and vector signals. Each is a fact's keyword score (BM25F, see [`keyword_query`]) and
     // its cosine similarity (1 - d/2 for unit vectors at squared L2 distance d), optionally scaled by recency
-    // (`AMPUP_MEMORY_RANK_RECENCY`, off by default: the time a query names is the time term, below).
-    let recency = rank.classic || knob("RECENCY", 0.0) > 0.0;
+    // (the classic ranking's alone: the time a query names is the time term, below).
     for h in out.iter_mut() {
-        h.recency = match recency {
+        h.recency = match rank.classic {
             true => recency_bias(h.fact.valid_from, rank.as_of),
             false => 1.0,
         };
@@ -7116,14 +6989,13 @@ async fn ranked(
     };
     let n_kw = out.iter().filter(|h| h.bm25 > 0.0).count();
     let n_sem = out.iter().filter(|h| h.distance.is_some()).count();
-    // A convex combination of the min-max normalized scores, `ALPHA` of meaning and the rest keyword (a side
+    // A convex combination of the min-max normalized scores, [`ALPHA`] of meaning and the rest keyword (a side
     // a fact lacks counts 0); with fewer than 3 hits in a list its scores say little, and reciprocal-rank
     // fusion (k = 60) ranks instead.
-    let alpha = knob("ALPHA", 0.4);
     // The graph ranking fuses by reciprocal rank always, with Graphiti's k (`graph::k`), so that a third list, the
     // walk's, can be merged the same way (see `graph`).
     let by_graph = rank.graph && !rank.classic;
-    if n_kw >= 3 && n_sem >= 3 && !rank.classic && !by_graph && knob("RRF", 0.0) == 0.0 {
+    if n_kw >= 3 && n_sem >= 3 && !rank.classic && !by_graph {
         let span = |v: &mut dyn Iterator<Item = f32>| {
             v.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| {
                 (lo.min(x), hi.max(x))
@@ -7139,14 +7011,14 @@ async fn ranked(
                 0.0
             };
             let s = sim(h).map_or(0.0, |x| norm(x, slo, shi));
-            h.score = alpha * s + (1.0 - alpha) * k;
+            h.score = ALPHA * s + (1.0 - ALPHA) * k;
             h.parts.fusion = "blend";
-            h.parts.keyword = (1.0 - alpha) * k;
-            h.parts.meaning = alpha * s;
+            h.parts.keyword = (1.0 - ALPHA) * k;
+            h.parts.meaning = ALPHA * s;
         }
     } else {
         let rrf_k = match by_graph {
-            true => graph::k(),
+            true => graph::K,
             false => RRF_K,
         };
         out.sort_by(|a, b| kw(b).total_cmp(&kw(a)).then(tiebreak(a, b)));
@@ -7171,41 +7043,31 @@ async fn ranked(
     }
     // What only an agent wrote ranks below what was observed or stated about as well matched (`AGENT_SCALE`). The
     // classic ranking is the ranking as it was, so it is left alone.
-    let agent = knob("AGENT", AGENT_SCALE);
     for h in out.iter_mut() {
         h.origin = vis.fact_origin(&h.fact);
         if h.origin == Some(crate::origin::Origin::Agent) && !rank.classic {
-            h.score *= agent;
-            h.parts.origin = agent;
+            h.score *= AGENT_SCALE;
+            h.parts.origin = AGENT_SCALE;
         }
     }
     // The time the query names: a fact stated in it, or whose value names one of its years, is in time; one
-    // whose value names only other years counts `TIME_DAMP` as much. In-time facts then rank first
-    // (`TIME_MODE` 1, keeping their order) or have their score raised by `TIME_BOOST` (`TIME_MODE` 2).
+    // whose value names only other years counts [`TIME_DAMP`] as much. In-time facts then rank first,
+    // keeping their order.
     if let Some(w) = &window {
-        let damp = knob("TIME_DAMP", 0.7);
-        let boost = knob("TIME_BOOST", 0.3);
-        let mode = knob("TIME_MODE", 1.0) as i32;
         for h in out.iter_mut() {
             // The time the value itself states (a date, a month, a year), if any.
             let stated = when::stated(&h.fact.value);
             let named = stated.as_ref().is_some_and(|s| s.overlaps(w));
             h.in_window = w.contains(h.fact.valid_from) || named;
             if stated.is_some() && !named {
-                h.score *= damp;
-                h.parts.time *= damp;
-            }
-            if mode == 2 && h.in_window {
-                h.score *= 1.0 + boost;
-                h.parts.time *= 1.0 + boost;
+                h.score *= TIME_DAMP;
+                h.parts.time *= TIME_DAMP;
             }
         }
-        if mode == 1 {
-            // In time first, each side in score order.
-            for h in out.iter_mut().filter(|h| h.in_window) {
-                h.score += 1.0;
-                h.parts.time_first = true;
-            }
+        // In time first, each side in score order.
+        for h in out.iter_mut().filter(|h| h.in_window) {
+            h.score += 1.0;
+            h.parts.time_first = true;
         }
     }
     out.sort_by(|a, b| {
@@ -7257,10 +7119,9 @@ async fn ranked(
     // What only an agent wrote, where a fact a person stated or a system observed says it too: the same thing in
     // other words under another name (a session's record restating what the person's kept note holds). Shown once,
     // as theirs; the agent's copy, labelled "an agent concluded", would only cast doubt on it. Covered when nearly
-    // all its words (stemmed, `COVER`) are in the other's; a value of few words never is, so a bare "2" or "yes"
+    // all its words (stemmed, [`COVER`]) are in the other's; a value of few words never is, so a bare "2" or "yes"
     // isn't cut by any fact that happens to hold it.
-    let cover = knob("COVER", 0.8);
-    if !rank.classic && cover > 0.0 {
+    if !rank.classic {
         use crate::origin::Origin;
         let words = |f: &Fact| stems(&format!("{} {}", f.predicate, f.value));
         let firm: Vec<Firm> = out
@@ -7282,7 +7143,7 @@ async fn ranked(
                     h.fact.value_ref.is_some(),
                     h.terms_matched,
                     &firm,
-                    cover,
+                    COVER,
                 );
                 match by {
                     Some(id) => {
@@ -7310,7 +7171,7 @@ async fn ranked(
     let mut folded: Vec<Vec<Hit>> = vec![];
     // How many of each kept hit's sources are its own (a fold adds the folded facts' sources after them).
     let mut own: Vec<usize> = vec![];
-    if !rank.classic && knob("DEDUP", 1.0) > 0.0 {
+    if !rank.classic {
         // So do facts a dream linked as duplicates, where this reader may read the link: each joins its group, and
         // the one shown cites the others' sources too (both citations kept).
         let linked = vis.duplicates(who);
@@ -7429,8 +7290,6 @@ async fn ranked(
         .collect();
     let mut shown: HashSet<FactId> = HashSet::new();
     let mut groups: Vec<Hit> = vec![];
-    // `GROUP_POOL`: only facts the search itself found (by keyword or meaning) join a group.
-    let pooled = knob("GROUP_POOL", 0.0) > 0.0;
     let mut queue: std::collections::VecDeque<(Hit, Vec<Hit>, usize)> = kept
         .into_iter()
         .zip(folded)
@@ -7504,9 +7363,6 @@ async fn ranked(
                     (false, false) => return None,
                 };
                 let at = rank_of.get(&f.fact_id).copied();
-                if pooled && at.is_none() {
-                    return None;
-                }
                 Some((tier, at.unwrap_or(usize::MAX), f))
             })
             .collect();

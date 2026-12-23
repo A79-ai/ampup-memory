@@ -222,7 +222,7 @@ enum Cmd {
         notes: usize,
         /// The model that writes the advice, the fact tables and the connector questions (`haiku` or `sonnet` on the
         /// memory's server; any model your Claude Code takes with --notes-with claude)
-        #[arg(long, env = "AMPUP_MEMORY_INDEX_MODEL", default_value = "sonnet")]
+        #[arg(long, default_value = "sonnet")]
         model: String,
         /// Whose model writes them, where the page is written (--open, --report-only): `memory` (the memory's server,
         /// on its own account: nothing to set up) or `claude` (Claude Code here, `claude -p`, on your sign-in or

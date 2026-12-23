@@ -4659,6 +4659,12 @@ impl Vis {
         theirs.iter().any(|q| text.contains(q.as_str()))
     }
 
+    /// Whether a text from `source` may hold a sentence its sayer forgot ([`Vis::holds_forgotten`]): its sayer forgot
+    /// something. Of any other source no text does, whatever it says, so it is shown without reading it to know.
+    pub fn may_hold_forgotten(&self, source: &str) -> bool {
+        !self.forgotten.is_empty() && self.forgotten.contains_key(&origin::sayer_id(source))
+    }
+
     pub fn episode_sayer(&self, episode: &str) -> Option<u64> {
         self.kinds.get(episode).map(|(_, _, s)| *s)
     }

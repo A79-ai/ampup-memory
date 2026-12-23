@@ -23,10 +23,10 @@
 use super::*;
 
 const LAYOUT_V2: &str = "passages-v2";
-/// An update of this layout writes for at most this long (`AMPUP_MEMORY_INDEX_PASSAGE_DEDUPE_BUDGET_SECS`), then
+/// An update of this layout writes for at most this long, then
 /// leaves the rest to the next: the scope's index turn is held meanwhile, and the first layout's update waits for
 /// it, so a first build of a large scope goes a part at a time between them.
-const BUDGET_SECS: usize = 120;
+const BUDGET_SECS: u64 = 120;
 
 /// Whether this layout is built, and read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,14 +37,11 @@ pub enum Mode {
 }
 
 /// `AMPUP_MEMORY_PASSAGE_DEDUPE`: `build` (kept up to date beside the first layout, not read), `on` (read once
-/// built), anything else off.
+/// built), else off.
 pub fn mode() -> Mode {
-    match std::env::var("AMPUP_MEMORY_PASSAGE_DEDUPE")
-        .unwrap_or_default()
-        .trim()
-    {
+    match crate::settings::PASSAGE_DEDUPE.get() {
         "build" => Mode::Build,
-        "on" | "1" | "true" => Mode::On,
+        "on" => Mode::On,
         _ => Mode::Off,
     }
 }
@@ -119,31 +116,28 @@ pub(super) struct Occ {
     pub passage: Passage,
 }
 
+/// What reads take of an occurrence: its source's kind is its source's to say ([`super::source_kind`]), so that column,
+/// kept for filters, isn't read beside it.
 pub(super) const OCC_COLUMNS: &[&str] = &[
     "data_file",
     "episode_id",
     "source",
-    "source_kind",
     "chunk",
     "occurred_at",
     "about",
     "key",
 ];
 
-/// Occurrences read from the index, by row id (`AMPUP_MEMORY_INDEX_PASSAGE_OCC_ROWS`, and its bytes
-/// `AMPUP_MEMORY_INDEX_PASSAGE_OCC_ROWS_BYTES`: by default those rows at 512 bytes, or 1% of the container's memory if
-/// that is less): a few hundred bytes each.
+/// Occurrences read from the index, by row id (200,000 at 512 bytes, or 1% of the container's memory if that is
+/// less): a few hundred bytes each.
 static OCC_ROWS: std::sync::LazyLock<search::rows::RowCache<Occ>> =
     std::sync::LazyLock::new(|| {
-        let (rows, bytes) = search::rows_cap("PASSAGE_OCC_ROWS", 200_000, 512, 0.01);
+        let (rows, bytes) = search::rows_cap(200_000, 512, 0.01);
         search::rows::RowCache::new(rows, bytes, |o| {
             o.file.len() + o.key.len() + passage_bytes(&o.passage)
         })
     });
 
-/// Texts read from the index, by row id, as (key, text): as many as the first layout's rows
-/// (`AMPUP_MEMORY_INDEX_PASSAGE_ROWS`, and its bytes `AMPUP_MEMORY_INDEX_PASSAGE_ROWS_BYTES`), which a server reading
-/// this layout no longer fills.
 /// Scopes whose last update of this layout stopped at its budget with chunks left (see [`unfinished`]).
 static UNFINISHED: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
@@ -154,21 +148,17 @@ pub fn unfinished(scope: &Scope) -> bool {
     UNFINISHED.lock().unwrap().contains(&scope.namespace())
 }
 
+/// Texts read from the index, by row id, as (key, text): as many as the first layout's rows ([`passage_rows_cap`]),
+/// which a server reading this layout no longer fills.
 static TEXT_ROWS: std::sync::LazyLock<search::rows::RowCache<(String, String)>> =
     std::sync::LazyLock::new(|| {
-        let (rows, bytes) = search::rows_cap("PASSAGE_ROWS", ROWS_MAX, 2 << 10, 0.03);
+        let (rows, bytes) = passage_rows_cap();
         search::rows::RowCache::new(rows, bytes, |(k, t)| k.len() + t.len() + 112)
     });
 
 pub(super) fn decode_occ(b: &RecordBatch) -> Vec<Occ> {
     let s = |n: &str| crate::strings(b, n);
-    let (file, id, source, kind, key) = (
-        s("data_file"),
-        s("episode_id"),
-        s("source"),
-        s("source_kind"),
-        s("key"),
-    );
+    let (file, id, source, key) = (s("data_file"), s("episode_id"), s("source"), s("key"));
     let chunk = b
         .column_by_name("chunk")
         .unwrap()
@@ -194,7 +184,7 @@ pub(super) fn decode_occ(b: &RecordBatch) -> Vec<Occ> {
                     episode_id: id[i].clone(),
                     chunk: chunk.value(i),
                     source: source[i].clone(),
-                    source_kind: kind[i].clone(),
+                    source_kind: super::source_kind(&source[i]),
                     occurred_at: at.value(i),
                     about: ids,
                     text: String::new(),
@@ -262,11 +252,13 @@ pub(super) async fn keys_of_rows(texts: &Dataset, ids: &[u64]) -> Result<Vec<Str
     Ok(keys)
 }
 
-/// Every occurrence of these keys in `occ`, by key, newest first (then by episode and chunk), with how many
-/// occurrence rows were taken from `occ` (not in memory).
+/// The occurrences of these keys in `occ` that `filter` keeps (every one without it), by key, newest first (then by
+/// episode and chunk), with how many occurrence rows were taken from `occ` (not in memory). The filter only spares
+/// rows no place of which could be shown: what it keeps is checked as any row is.
 pub(super) async fn occurrences_of(
     occ: &Dataset,
     keys: &[String],
+    filter: Option<&str>,
 ) -> Result<(HashMap<String, Vec<Arc<Occ>>>, usize)> {
     let mut out: HashMap<String, Vec<Arc<Occ>>> = HashMap::new();
     let parts: Vec<Vec<String>> = keys.chunks(500).map(<[String]>::to_vec).collect();
@@ -274,7 +266,11 @@ pub(super) async fn occurrences_of(
     let found: Vec<Result<(Vec<Arc<Occ>>, usize)>> = futures::stream::iter(parts)
         .map(|keys| async move {
             let mut scan = occ.scan();
-            scan.filter(&key_list(&keys))?;
+            let of_keys = key_list(&keys);
+            scan.filter(&match filter {
+                Some(f) => format!("({of_keys}) AND ({f})"),
+                None => of_keys,
+            })?;
             let ids: Vec<u64> = search::rows::ids(scan)
                 .await?
                 .into_iter()
@@ -587,10 +583,10 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     let running = crate::running::running(format!("deduplicated passage index of {scope}: update"));
     UNFINISHED.lock().unwrap().remove(&scope.namespace());
     let started = std::time::Instant::now();
-    let budget = std::time::Duration::from_secs(search::index_knob(
-        "PASSAGE_DEDUPE_BUDGET_SECS",
+    let budget = std::time::Duration::from_secs(crate::settings::fixed(
+        "passage_dedupe_budget_secs",
         BUDGET_SECS,
-    ) as u64);
+    ));
     let heads = store.branch_heads(scope).await?;
     let (t_uri, o_uri, f_uri) = (
         uri(store, scope, "texts"),
@@ -929,7 +925,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     )?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
     progress.clear().await?;
-    super::drop_open_of(store, scope);
+    super::supersede(store, scope);
     record_coverage(store, scope, heads).await?;
     for (part, name) in [
         (&t_uri, "texts"),
@@ -1035,7 +1031,7 @@ pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, u
         }
     }
     if merged + compacted + dropped > 0 {
-        super::drop_open_of(store, scope);
+        super::supersede(store, scope);
         search::record_tidied(&dir, versions).await?;
     }
     Ok((merged, compacted, dropped))

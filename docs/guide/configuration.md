@@ -126,6 +126,9 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 | `AMPUP_MEMORY_EMBED_CACHE` | Where computed vectors are cached, or `off`. |
 | `AMPUP_MEMORY_INDEX_CACHE_BYTES` (1 GiB, or a tenth of the memory limit if that is less) | Memory for the search indexes' files. |
 | `AMPUP_MEMORY_INDEX_RQ_BITS` (0) | Bits a dimension takes in a compressed vector index, which is smaller and less exact; 0 builds the uncompressed kind. Every process that tidies an index needs the same value: a change rebuilds the indexes. |
+| `AMPUP_MEMORY_INDEX_RERANK` (0) | A vector search asks its index for this many times the rows it wants and scores them again exactly, from a half-precision copy of the vectors under the temporary directory. For a compressed index (2 goes with `AMPUP_MEMORY_INDEX_RQ_BITS=2`); 0 doesn't. |
+| `AMPUP_MEMORY_INDEX_PASSAGE_ROWS` (50000) | Passage rows kept in memory, at about 2 KB each and at most 3% of the memory limit. |
+| `AMPUP_MEMORY_PASSAGE_DEDUPE` (`off`) | `on` keeps a second passage index that holds each text once, and reads it for a scope once it is built; `build` keeps it without reading it. Every process that updates an index needs the same value. |
 | `AMPUP_MEMORY_CHUNKING=off` | Index each episode whole: one passage per episode, with one keyword document and one vector made from its whole text, in an index of its own (`passages-v1…-whole`). A text longer than the embedding model takes is embedded in pieces whose vectors are averaged by length (`AMPUP_MEMORY_EMBED_INPUT_BYTES`), so pair it with a long-input model (`AMPUP_MEMORY_EMBED_MODEL=qwen/qwen3-embedding-8b` on OpenRouter reads about 32,000 tokens, a two-hour meeting, in one input). Reading a passage by id still returns a part at a time. Chunking is deprecated and will be removed once deployments have switched; see *Switching to whole episodes* below. |
 | `AMPUP_MEMORY_CHUNK_BYTES` (1500), `AMPUP_MEMORY_CHUNK_OVERLAP` (150) | Passage chunking (deprecated), while `AMPUP_MEMORY_CHUNKING` isn't `off`. |
 | `AMPUP_MEMORY_EMBED_INPUT_BYTES` | The most bytes one embedding input holds before it is cut into pieces: by default the model's input limit at 3 bytes a token (24,000 for text-embedding-3, 96,000 for Qwen3 Embedding), 1,500 for a local model. Lower it if a provider refuses or silently cuts long inputs. |
@@ -147,7 +150,7 @@ one being read, then switch:
 3. To roll back, give the server its old settings: the old indexes are still there.
 
 Switching the server's settings without step 1 also works, but until its own rebuild finishes a search sees only what
-has been rebuilt plus the newest episodes of each scope (`AMPUP_MEMORY_RANK_PASSAGE_TAIL_EPISODES`, 2,000).
+has been rebuilt plus the newest episodes of each scope (2,000).
 
 A search's query is embedded with Qwen3's task line before it (its makers' format); stored texts are embedded as
 they are. The embedding cache keeps vectors under `v2/` (pieces averaged by length); entries under `v1/` are no
@@ -187,7 +190,6 @@ longer read.
 | `AMPUP_MEMORY_SESSION_JUDGE_RETRY_SECS` (3600) | How long after a judge that failed a session is judged again, doubled after each further failure (five tries in all). |
 | `AMPUP_MEMORY_RUNS_PER_DAY` (10,000), `AMPUP_MEMORY_LOG_PER_DAY` (50,000), `AMPUP_MEMORY_SESSIONS_PER_DAY` (10,000) | Per-person daily caps. Past sessions `ampup-memory-client index` sends have none and never count toward these. |
 | `AMPUP_MEMORY_STEP_KEEPS_PER_DAY` (20,000), `AMPUP_MEMORY_FIRES_PER_DAY` (2,000) | Per-person daily ceilings inside started sessions: past one, a step's mid-session conversation keep (or a fire's model call) is skipped quietly; the step itself, and its advice, never are. Guards a looping client only. |
-| `AMPUP_MEMORY_INDEX_NOTES_PER_DAY` (500) | Times a day a person may have `index` ask the server's model for its Memory Replay: the advice from their corrections, the connectors' fact tables and what their agents took from costly calls (`POST /index/notes`). |
 | `AMPUP_MEMORY_IMPORT_RUNS_PER_DAY` (100,000) | Runs imported as an org's (`POST /runs {import}`) per scope a day, every import source together; never counted toward a person's caps. |
 
 ## Mail and the weekly digest

@@ -324,13 +324,8 @@ impl Ask {
     }
 }
 
-/// Calls a person may make a day: `AMPUP_MEMORY_INDEX_NOTES_PER_DAY`, default 500.
-fn max_per_day() -> usize {
-    std::env::var("AMPUP_MEMORY_INDEX_NOTES_PER_DAY")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(500)
-}
+/// Calls a person may make a day.
+const MAX_PER_DAY: usize = 500;
 
 /// Each person's calls in the last day (by person, in any scope → their times), in this server's memory.
 static CALLS: LazyLock<Mutex<HashMap<String, Vec<std::time::Instant>>>> =
@@ -352,7 +347,7 @@ pub(super) fn take(who: &Principal, n: usize) -> Result<(), String> {
     let mut calls = CALLS.lock().unwrap();
     let mine = calls.entry(who.user().to_string()).or_default();
     mine.retain(|t| t.elapsed() < day);
-    let max = max_per_day();
+    let max = MAX_PER_DAY;
     if mine.len() + n > max {
         return Err(format!(
             "{} has asked this server's model for index's Memory Replay {max} times today, the most a day: run \
