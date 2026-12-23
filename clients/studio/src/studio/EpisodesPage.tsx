@@ -175,6 +175,8 @@ export function EpisodesPage({
   const [tile, setTile] = useState("");
   const [sorted, setSorted] = useState<{ by: "minutes" | "amount"; desc: boolean } | null>(null);
   const [grown, setGrown] = useState(false);
+  // The records of each row opened out, by its first's id; null where they couldn't be read.
+  const [kids, setKids] = useState<{ [id: string]: EpisodeRow[] | null }>({});
   const [pop, setPop] = useState<PopAt | null>(null);
   const [n, setN] = useState(0);
   const panel = useSidePanel(episode);
@@ -352,7 +354,24 @@ export function EpisodesPage({
       return desc ? y - x : x - y;
     });
   }, [q, matched, tab, rows, known, sorted]);
-  const shown = things.flatMap((t) => (t.bumps && grown ? [t, ...t.bumps] : [t]));
+  const kidsOf = (t: Thing): Thing[] =>
+    t.bumps
+      ? grown ? t.bumps : []
+      : (kids[t.ids[0]!] ?? []).map((r) => {
+          const one = thingOf(r, known);
+          // A review thread is called by its request elsewhere: here, by where it is.
+          return { ...one, name: /^Review thread on .+?(?= in [pm]r |$)/.exec(r.title ?? "")?.[0] ?? one.name, kid: true };
+        });
+  const shown = things.flatMap((t) => [t, ...kidsOf(t)]);
+  // Opened out, a row leaves it to the record's own.
+  const isOpen = (t: Thing) => !!episode && t.ids.includes(episode) && (t.kid || !kids[t.ids[0]!]);
+  const unfold = ({ ids }: Thing) => {
+    const id = ids[0]!;
+    const put = (rows?: EpisodeRow[] | null) => setKids(({ [id]: _, ...rest }) => (rows === undefined ? rest : { ...rest, [id]: rows }));
+    if (kids[id]) return put();
+    // ponytail: the first 200, the most the server takes at once.
+    browse<EpisodeList>({ op: "episodes", ids: ids.slice(0, 200), limit: 200 }, sel).then((l) => put(l.episodes), () => put(null));
+  };
 
   const open = (t: Thing) => {
     panel.show();
@@ -734,26 +753,32 @@ export function EpisodesPage({
             <>
               <ul className="lv-items">
                 {shown.map((t) => (
-                  <li key={t.bumps ? "bumps" : t.ids[0]}>
-                    <div data-id={t.ids[0]} className={`lv-item ep-row${t.kid ? " ep-kid" : ""}${episode && t.ids.includes(episode) ? " on" : ""}`}>
+                  <li key={t.bumps ? "bumps" : `${t.kid ? "kid " : ""}${t.ids[0]}`}>
+                    <div data-id={t.ids[0]} className={`lv-item ep-row${t.kid ? " ep-kid" : ""}${isOpen(t) ? " on" : ""}`}>
                       <span className="lv-item-top">
                         <span className="lv-item-title ep-what">
                           <Mark mark={markOf(t)} />
                           <button
                             className="ep-open"
-                            aria-current={(!!episode && t.ids.includes(episode)) || undefined}
+                            aria-current={isOpen(t) || undefined}
                             aria-expanded={t.bumps ? grown : undefined}
                             onClick={() => (t.bumps ? setGrown(!grown) : open(t))}
                           >
                             {t.pre && <span className="ep-pre">{t.pre}</span>}
                             <span className="ep-cut">{t.name}</span>
-                            {t.ids.length > 1 && (
-                              <span className="ep-n" aria-label={`${t.ids.length} records`}>
-                                {t.ids.length}
-                              </span>
-                            )}
                             {t.bumps && <span className="ep-all">{grown ? "Hide them" : `Show all ${t.bumps.length}`}</span>}
                           </button>
+                          {t.ids.length > 1 && (
+                            <button
+                              className="ep-n"
+                              aria-expanded={!!kids[t.ids[0]!]}
+                              aria-label={`${t.ids.length} records`}
+                              title={kids[t.ids[0]!] ? "Hide its records" : `Show its ${t.ids.length} records`}
+                              onClick={() => unfold(t)}
+                            >
+                              {t.ids.length}
+                            </button>
+                          )}
                         </span>
                         <span className="lv-item-ago" title={when(t.at)}>
                           {isThisYear(t.at) ? stamp(t.at) : when(t.at)}
@@ -767,6 +792,11 @@ export function EpisodesPage({
                         ))}
                       </span>
                     </div>
+                    {!t.kid && kids[t.ids[0]!] === null && (
+                      <p className="ep-note ap-error" role="alert">
+                        Couldn’t read its records. Click {t.ids.length} to try again.
+                      </p>
+                    )}
                   </li>
                 ))}
                 <li ref={end} aria-hidden />
@@ -858,7 +888,7 @@ const nounOf = (t: Thing): [string, string] => {
     call: ["call", "calls"],
     slack: ["Slack thread", "Slack threads"],
     email: ["email", "emails"],
-    code: ["pull request", "pull requests"],
+    code: t.issue ? ["issue", "issues"] : t.state ? ["pull request", "pull requests"] : ["code record", "code records"],
     crm: ["CRM change", "CRM changes"],
   };
   return nouns[kindMark(t.source).tone] ?? ["document", "documents"];

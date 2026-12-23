@@ -254,7 +254,11 @@
   font-weight: 500;
 }
 .ep-n {
+  all: unset;
+  position: relative;
+  z-index: 1;
   flex: none;
+  cursor: pointer;
   padding: 0 7px;
   border-radius: 999px;
   background: var(--ep-pill);
@@ -262,6 +266,12 @@
   font-size: 12px;
   font-weight: 400;
   line-height: 18px;
+}
+.ep-n:hover {
+  color: var(--ep-strong);
+}
+.ep-n:focus-visible {
+  outline: 2px solid var(--accent);
 }
 .ep-all {
   flex: none;

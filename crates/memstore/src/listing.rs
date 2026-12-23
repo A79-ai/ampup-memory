@@ -453,9 +453,13 @@ fn one_each(
     let mut out = vec![];
     let mut pulls: BTreeMap<String, Vec<crate::browse::Ep>> = BTreeMap::new();
     for e in eps {
-        // Code's alone: a `#` in another source is a channel's name or a key's.
+        // Code's alone, and by number (`#12`, `#!12`): a `#` elsewhere is a channel's name, or a repository's skill file.
         let code = e.source.starts_with("github:") || e.source.starts_with("gitlab:");
-        match code && e.source.contains('#') {
+        let number = e
+            .source
+            .split_once('#')
+            .map(|(_, n)| n.trim_start_matches('!'));
+        match code && number.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())) {
             true => {
                 let pull = crate::compile::record(&e.source).to_string();
                 pulls.entry(pull).or_default().push(e);

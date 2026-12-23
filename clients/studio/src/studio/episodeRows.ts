@@ -40,12 +40,14 @@ export type Thing = {
   /** The company a ticket was reported by ("Product Bug / Sitare: …"). */
   org?: Who;
   state?: string;
+  /** A GitHub or GitLab issue, not a pull request. */
+  issue?: boolean;
   priority?: string;
   minutes?: number;
   amount?: number;
   /** The dependency updates this row stands for. */
   bumps?: Thing[];
-  /** One of those, shown under its row. */
+  /** One of those, or of a row's records, shown under its row. */
   kid?: boolean;
 };
 
@@ -128,7 +130,7 @@ export function thingOf(r: Record, known: Known): Thing {
   const kind = kindIn(source);
   const says = r.says ?? {};
   // A heading's own reference and state, where the server doesn't leave them out.
-  let name = (says.title ?? r.title ?? "").replace(/\s\((?:pr|mr|issue|linear) [^)]*\)$/, "").trim();
+  let name = (says.title ?? r.title ?? "").replace(/\s\((?:pr|mr|issue|linear|commit) [^)]*\)$/, "").trim();
   let pre: string | undefined;
   const org = says.customer && cap(says.customer);
   let deal: string | undefined;
@@ -196,6 +198,7 @@ export function thingOf(r: Record, known: Known): Thing {
     deal: company ? { name: companyName(company), id: company, outside: true } : undefined,
     org: reported,
     state: says.state,
+    issue: about.some((a) => a.startsWith("issue:")),
     priority: says.priority,
     minutes: says.minutes,
     amount: says.amount,
@@ -213,7 +216,7 @@ const bumpName = (name: string) =>
 const isBump = (t: Thing) => t.who[0]?.name === "Dependabot" && t.state !== "merged" && t.state !== "closed";
 
 /**
- * The rows as things: an email exchange (one subject, one deal) and an app's notes of the same name and day are one row
+ * The rows as things: an email exchange (one subject, one deal, else the same people) and an app's notes of the same name and day are one row
  * each, at the newest's place, and open dependency updates are one row that stands for them.
  * ponytail: over the rows read so far, so an exchange running past the last page joins up as more is read.
  */
@@ -233,7 +236,7 @@ export function fold(things: Thing[]): Thing[] {
       continue;
     }
     const key = isEmail(t.source)
-      ? `email|${t.name.toLowerCase()}|${t.deal?.id ?? ""}`
+      ? `email|${t.name.toLowerCase()}|${t.deal?.id ?? t.who.map((w) => w.id ?? w.name).sort().join()}`
       : kindIn(t.source) === "doc"
         ? `doc|${t.from}|${t.name}|${new Date(t.at / 1000).toDateString()}`
         : null;
@@ -259,7 +262,7 @@ export const length = (min: number) =>
 export type MarkOf = { icon: string; tone: string; say: string };
 const DOC: MarkOf = { icon: "doc", tone: "doc", say: "Document" };
 const KIND: { [tab: string]: MarkOf } = {
-  code: { icon: "code", tone: "code", say: "Pull request" },
+  code: { icon: "code", tone: "code", say: "Code" },
   slack: { icon: "chat", tone: "slack", say: "Slack" },
   tickets: { icon: "ticket", tone: "ticket", say: "Ticket" },
   meetings: { icon: "call", tone: "call", say: "Call" },
@@ -270,15 +273,21 @@ const KIND: { [tab: string]: MarkOf } = {
 export const kindMark = (source: string): MarkOf => KIND[tabOf(kindIn(source)).id] ?? DOC;
 
 /** A row's mark: its kind's, or a pull request's, a ticket's or a deal's state. */
-export function markOf(t: Pick<Thing, "source" | "state">): MarkOf {
+export function markOf(t: Pick<Thing, "source" | "state" | "issue">): MarkOf {
   const kind = kindMark(t.source);
   const state = t.state ?? "";
   const say = state ? `${kind.say}, ${state}` : kind.say;
   const is = (re: RegExp) => re.test(state);
   switch (kind.tone) {
-    case "code":
-      if (is(/merged/i)) return { icon: "pr-merged", tone: "merged", say };
-      return is(/open/i) ? { icon: "pr-open", tone: "good", say } : { icon: "pr-closed", tone: "gone", say };
+    case "code": {
+      // A commit, or a repository's file, stands nowhere.
+      if (!state) return kindIn(t.source) === "git" ? { ...kind, say: "Commit" } : kind;
+      const open = is(/open/i);
+      if (t.issue) return { icon: open ? "state-todo" : "state-done", tone: open ? "good" : "gone", say: `Issue, ${state}` };
+      const pull = `Pull request, ${state}`;
+      if (is(/merged/i)) return { icon: "pr-merged", tone: "merged", say: pull };
+      return open ? { icon: "pr-open", tone: "good", say: pull } : { icon: "pr-closed", tone: "gone", say: pull };
+    }
     case "ticket":
       if (is(/triage/i)) return { icon: "state-triage", tone: "triage", say };
       if (is(/done|complete|released/i)) return { icon: "state-done", tone: "good", say };
