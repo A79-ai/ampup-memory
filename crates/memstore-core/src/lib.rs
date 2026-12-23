@@ -1574,6 +1574,8 @@ struct Cache {
     used: Mutex<HashMap<String, u64>>,
     clock: std::sync::atomic::AtomicU64,
     refreshing: Mutex<HashSet<String>>,
+    /// Per namespace: the org's [`directory::Org::since`] what is cached of it was read under ([`Store::touch`]).
+    orgs: Mutex<HashMap<String, Option<i64>>>,
     /// Per table: held by the reader doing a blocking refresh, so readers that arrive meanwhile wait for
     /// its rows instead of each asking the catalog.
     loading: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1868,12 +1870,18 @@ pub struct Vis {
     /// When the full build this state was made from read its tables ([`Vis::extended`]): past
     /// [`VIS_FULL_EVERY`], main's state is built in full again, in the background ([`Store::full_build_later`]).
     full_at: Instant,
+    /// Whose memory the state is of ([`Store::own_since`]) as it was built: under another, it is served to no one.
+    since: OwnSince,
     /// Which build made this state ([`Vis::build`]): never the same for two states built apart.
     build: u64,
     /// The heap bytes this state holds of its own, outside its shared parts, counted while it lives
     /// ([`shared::vis_bytes`]).
     own: shared::Counted<shared::Bytes>,
 }
+
+/// From when what is under a namespace is its own ([`Store::own_since`]): the org's [`directory::Org::since`] (none
+/// where the directory has no such org), and the [`Store::ledger_since`] of its rows in the shared ledger.
+type OwnSince = (Option<i64>, i64);
 
 /// How long each step of a visibility build took, in milliseconds, for the slow-build line.
 type BuildSteps = Vec<(&'static str, u128)>;
@@ -2856,8 +2864,19 @@ impl Vis {
             let (scope, id, branch) = (text("scope"), text("commit_id"), text("branch"));
             let actor = text("actor");
             let parents = b.column_by_name("parents").map(|c| c.as_string::<i32>());
+            let at = b
+                .column_by_name("recorded_at")
+                .expect("recorded_at")
+                .as_primitive::<TimestampMicrosecondType>();
             for i in 0..b.num_rows() {
-                if scope.value(i) != ns || branch.value(i) != MAIN {
+                if scope.value(i) != ns {
+                    continue;
+                }
+                // A build leaves it out ([`Ledger::from_batches_since`]).
+                if self.since.1 > 0 && (at.is_null(i) || at.value(i) < self.since.1) {
+                    return Err("a commit from before the team was made");
+                }
+                if branch.value(i) != MAIN {
                     continue;
                 }
                 if endings && actor.value(i).starts_with(FORGET_ACTOR) {
@@ -3646,6 +3665,7 @@ impl Vis {
             ledger_print: print,
             built_at: read_at,
             full_at: self.full_at,
+            since: self.since,
             build: next_build(),
             own: Default::default(),
         };
@@ -4255,6 +4275,7 @@ impl Vis {
             ledger_print: self.ledger_print,
             built_at: self.built_at,
             full_at: self.full_at,
+            since: self.since,
             build: self.build,
             own: Default::default(),
         };
@@ -6790,6 +6811,30 @@ impl Store {
         if ns == SYSTEM_NS {
             return;
         }
+        // The org's name is another org's since, or its memory was cleared: nothing read before is served.
+        let known = self.dir.latest.lock().unwrap().is_some();
+        let org = self.own_since(ns).0;
+        let was = known
+            .then(|| self.cache.orgs.lock().unwrap().insert(ns.to_string(), org))
+            .flatten();
+        if was.is_some_and(|was| was != org) {
+            // A load of its tables begun before is not kept as fresh either.
+            let prefix = format!("{ns}.");
+            let mut names: BTreeSet<String> = VIS_TABLES.iter().map(|t| t.to_string()).collect();
+            names.insert(FACTS.to_string());
+            let cached = self.cache.entries.lock().unwrap();
+            names.extend(
+                cached
+                    .keys()
+                    .filter_map(|k| k.strip_prefix(&prefix))
+                    .map(String::from),
+            );
+            drop(cached);
+            for name in names {
+                self.invalidate(ns, &name);
+            }
+            self.evict(ns);
+        }
         let at = self
             .cache
             .clock
@@ -7034,6 +7079,9 @@ impl Store {
             self.cache.clock.load(std::sync::atomic::Ordering::Relaxed),
             std::sync::atomic::Ordering::Relaxed,
         );
+        let mut orgs = self.cache.orgs.lock().unwrap().clone();
+        orgs.retain(|n, _| keep(n));
+        *fresh.cache.orgs.lock().unwrap() = orgs;
         let keep = |n: &String| keep(n);
         let mut plans = self.plans.lock().unwrap().clone();
         plans.retain(|n, _| keep(n));
@@ -7739,10 +7787,7 @@ impl Store {
         branch: &str,
     ) -> Result<Option<Arc<schema::Schema>>> {
         let cached = self
-            .vis
-            .lock()
-            .unwrap()
-            .get(&(scope.namespace(), branch.to_string()))
+            .held_vis(&(scope.namespace(), branch.to_string()))
             .map(|(_, v)| v.schema.clone());
         match cached {
             Some(s) => Ok(s),
@@ -9209,7 +9254,7 @@ impl Store {
     ) -> Result<HeldAsIs> {
         let ns = scope.namespace();
         let key = (ns.clone(), MAIN.to_string());
-        let Some((stamp, vis)) = self.vis.lock().unwrap().get(&key).cloned() else {
+        let Some((stamp, vis)) = self.held_vis(&key) else {
             return Ok(HeldAsIs::default());
         };
         let known = episodes
@@ -10793,7 +10838,7 @@ impl Store {
     /// and no build. None before the first build here: such a request pins as any read does.
     pub fn last_built(&self, scope: &Scope) -> Option<Session> {
         let key = (scope.namespace(), MAIN.to_string());
-        let (_, vis) = self.vis.lock().unwrap().get(&key).cloned()?;
+        let (_, vis) = self.held_vis(&key)?;
         Some(Session {
             scope: scope.clone(),
             branch: MAIN.to_string(),
@@ -10819,7 +10864,7 @@ impl Store {
     pub async fn pin_if_built(&self, scope: &Scope, branch: &str) -> Result<Option<Session>> {
         let ns = scope.namespace();
         let key = (ns.clone(), branch.to_string());
-        let Some((built_from, last)) = self.vis.lock().unwrap().get(&key).cloned() else {
+        let Some((built_from, last)) = self.held_vis(&key) else {
             return Ok(None);
         };
         if last.fresh_until.is_some_and(|t| now_micros() >= t) {
@@ -10878,7 +10923,7 @@ impl Store {
     ) -> Result<std::result::Result<Arc<Vis>, &'static str>> {
         let ns = scope.namespace();
         let key = (ns.clone(), MAIN.to_string());
-        let Some((built_from, last)) = self.vis.lock().unwrap().get(&key).cloned() else {
+        let Some((built_from, last)) = self.held_vis(&key) else {
             return Ok(Err("main's state not built"));
         };
         if last.fresh_until.is_some_and(|t| now_micros() >= t) {
@@ -12311,15 +12356,12 @@ impl Store {
         };
         // Episodes age out with no write to mark it: past `fresh_until` the state is rebuilt.
         let cached = |stamp: &VisStamp| {
-            self.vis
-                .lock()
-                .unwrap()
-                .get(&key)
+            self.held_vis(&key)
                 .filter(|(s, v)| {
                     s.iter().zip(stamp).all(|(a, b)| Arc::ptr_eq(a, b))
                         && v.fresh_until.is_none_or(|t| now_micros() < t)
                 })
-                .map(|(_, v)| v.clone())
+                .map(|(_, v)| v)
         };
         if let Some(v) = cached(&stamp) {
             metrics::VIS_READS.with_label_values(&["current"]).inc();
@@ -12356,7 +12398,7 @@ impl Store {
         // Main's last state while the next is built in the background, when what changed since only adds memory:
         // readers never wait on a build for what a write added, and a removal is never served late.
         let last = match may_lag && pinned.is_none() && branch == MAIN {
-            true => self.vis.lock().unwrap().get(&key).cloned(),
+            true => self.held_vis(&key),
             false => None,
         };
         // Said in a slow-request line: this server wrote the scope since its last state, so the read builds first.
@@ -12494,15 +12536,9 @@ impl Store {
             // rows only move forward). Otherwise it reads the tables again, so that its build serves every reader
             // that queued behind the one it waited for: no reader waits for more than the build under way and one
             // more, never a chain of them.
-            let newer = self
-                .vis
-                .lock()
-                .unwrap()
-                .get(&key)
-                .map(|(_, v)| v.clone())
-                .filter(|v| {
-                    v.built_at >= read_done && v.fresh_until.is_none_or(|t| now_micros() < t)
-                });
+            let newer = self.held_vis(&key).map(|(_, v)| v).filter(|v| {
+                v.built_at >= read_done && v.fresh_until.is_none_or(|t| now_micros() < t)
+            });
             if let Some(v) = newer {
                 if vis_oracle() {
                     // It was built from a ledger holding at least every row of this scope the reader's did.
@@ -12525,7 +12561,7 @@ impl Store {
             // A read that may lag takes the state just built when all that changed in the tables it read since that
             // state's were read adds memory ([`Vis::only_added`]), as it would have been served before the build:
             // no removal came after it.
-            let just_built = self.vis.lock().unwrap().get(&key).cloned();
+            let just_built = self.held_vis(&key);
             if may_lag
                 && pinned.is_none()
                 && branch == MAIN
@@ -12707,9 +12743,12 @@ impl Store {
     ) -> (bool, String) {
         let gate = GateHeld::take(&self.vis_builds, key);
         let building = gate.gate.clone().lock_owned().await;
-        let Some((stamp, held)) = self.vis.lock().unwrap().get(key).cloned() else {
+        let Some((stamp, held)) = self.held_vis(key) else {
             return (false, "not used: no state held any more".into());
         };
+        if held.since != fresh.since {
+            return (false, "not used: the memory was purged meanwhile".into());
+        }
         if held.full_at >= fresh.full_at {
             return (false, "not used: a full build landed meanwhile".into());
         }
@@ -12836,6 +12875,8 @@ impl Store {
         read_at: Instant,
     ) -> Result<(Arc<Vis>, Arc<Added>)> {
         let ns = key.0.clone();
+        // Read once: the state is of the memory that was there now, and is served as that only.
+        let own = self.own_since(&ns);
         let (ledger, episodes, quotes, schemas, closures, retractions, retention, decisions) =
             tables;
         // The state this one follows, to tell whether memory lost anything since (`Vis::removals`). A
@@ -12856,7 +12897,7 @@ impl Store {
         };
         // The state and the stamp it was built from, read together: a build that finished meanwhile must not
         // lend its stamp to an older state.
-        let kept = self.vis.lock().unwrap().get(&key).cloned();
+        let kept = self.held_vis(&key).filter(|(_, p)| p.since == own);
         if pinned.is_none()
             && let Some((built_from, p)) = &kept
             && built_from[1..]
@@ -12928,7 +12969,7 @@ impl Store {
             Some(_) => Err("pinned, past its freshness, or its periodic full build overdue"),
             None => Err("none cached"),
         };
-        let since = self.ledger_since(&ns);
+        let since = own.1;
         // A full build, told whether memory lost anything since `prev`: the state it follows.
         let full = move |prev: Option<Arc<Vis>>| {
             // How long each step took, for the slow-build line.
@@ -13192,6 +13233,7 @@ impl Store {
                 ledger_print: print,
                 built_at: read_at,
                 full_at: read_at,
+                since: own,
                 build: next_build(),
                 own: Default::default(),
             };
@@ -15431,6 +15473,26 @@ impl Store {
         let held = self.dir.latest.lock().unwrap().clone();
         held.and_then(|(_, _, f)| f.dir.orgs.get(org).map(|o| o.ledger_since(team)))
             .unwrap_or(0)
+    }
+
+    /// Whose memory is under `ns`, by the directory this server holds: what was kept of it under another answer is
+    /// another team's or org's of the same name, purged since. The directory that lets a new member in says it too, so
+    /// no request is served what was kept from before the team or org its caller joined.
+    fn own_since(&self, ns: &str) -> OwnSince {
+        let org = ns
+            .strip_prefix("memory_org_")
+            .map(|r| r.split_once("__team_").map_or(r, |(org, _)| org));
+        let held = self.dir.latest.lock().unwrap().clone();
+        let since =
+            org.and_then(|org| held.and_then(|(_, _, f)| f.dir.orgs.get(org).map(|o| o.since())));
+        (since, self.ledger_since(ns))
+    }
+
+    /// The visibility state held of a namespace and branch, while it is of the memory that is there now
+    /// ([`Store::own_since`]).
+    fn held_vis(&self, key: &(String, String)) -> Option<CachedVis> {
+        let held = self.vis.lock().unwrap().get(key).cloned()?;
+        (held.1.since == self.own_since(&key.0)).then_some(held)
     }
 
     /// [`Store::ledger`], read once per snapshot of the ledger table as this store holds it, for the pages that read

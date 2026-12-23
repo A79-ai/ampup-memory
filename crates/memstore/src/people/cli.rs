@@ -2252,7 +2252,7 @@ impl Target<'_> {
 
     /// Make (or with `dry_run`, show) a change and print what changed.
     async fn change(&self, mut change: Change, dry_run: bool) -> Result<Vec<String>> {
-        let changes: Vec<String> = match self.store {
+        let (changes, left): (Vec<String>, Vec<String>) = match self.store {
             Some(store) => {
                 // Straight to the catalog: this machine seals a client secret, with the server's key.
                 let key = crate::auth::secret::SecretKey::from_env()?;
@@ -2262,12 +2262,16 @@ impl Target<'_> {
                 if matches!(change, Change::CreateKey { .. }) {
                     actor.file_keys = direct_file_keys()?;
                 }
-                let events = if dry_run {
-                    directory::plan(&Directory::load(store).await?, &actor, &change)?
+                let (events, left) = if dry_run {
+                    let dir = Directory::load(store).await?;
+                    (directory::plan(&dir, &actor, &change)?, Default::default())
                 } else {
-                    directory::apply(store, &actor, &change).await?
+                    directory::apply_or_leave(store, &actor, &change).await?
                 };
-                events.iter().map(|e| e.describe()).collect()
+                (
+                    events.iter().map(|e| e.describe()).collect(),
+                    left.into_iter().collect(),
+                )
             }
             None => {
                 let mut body = serde_json::to_value(&change)?;
@@ -2279,14 +2283,22 @@ impl Target<'_> {
                     }
                     None => client::call("POST", "/admin", Some(body)).await?,
                 };
-                strings(&v["changes"])
+                let left = v["left_out"].as_array().into_iter().flatten();
+                (
+                    strings(&v["changes"]),
+                    left.filter_map(|l| Some(l["team"].as_str()?.to_string()))
+                        .collect(),
+                )
             }
         };
-        if changes.is_empty() {
+        if changes.is_empty() && left.is_empty() {
             println!("nothing to change");
         }
         for c in &changes {
             println!("{}{c}", if dry_run { "would: " } else { "" });
+        }
+        for t in &left {
+            println!("left out: team {t}: {}", directory::LEFT_OUT);
         }
         Ok(changes)
     }

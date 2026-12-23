@@ -14370,7 +14370,9 @@ async fn directory_change(
     superuser: bool,
     body: &[u8],
 ) -> Result<Value> {
-    use crate::people::directory::{Actor, Change, Directory, Invalid, Refused, apply, plan};
+    use crate::people::directory::{
+        Actor, Change, Directory, Invalid, Refused, apply, apply_or_leave, plan,
+    };
     // A server that identifies no one manages nothing, but for `serve --local`'s caller, the admin of its org.
     if state.fixed() && via.local_admin.is_none() {
         return Err(Refused("this server doesn't identify callers".into()).into());
@@ -16813,6 +16815,8 @@ async fn directory_change(
             );
         }
     }
+    // The teams an import leaves for the next one.
+    let mut left = Default::default();
     let events = if dry_run {
         plan(&Directory::load(&store).await?, &actor, &change)?
     } else if let Some(org) = &deleting {
@@ -16845,7 +16849,9 @@ async fn directory_change(
         .map_err(crate::crash::stopped)
         .unwrap_or_else(|e| Err(anyhow::anyhow!("the delete stopped: {e}")))?
     } else {
-        apply(&store, &actor, &change).await?
+        let (events, not_made) = apply_or_leave(&store, &actor, &change).await?;
+        left = not_made;
+        events
     };
     if !dry_run {
         *state.providers.lock().unwrap() = None;
@@ -16891,7 +16897,14 @@ async fn directory_change(
         }
     }
     let changes: Vec<String> = events.iter().map(|e| e.describe()).collect();
-    Ok(json!({"changes": changes, "dry_run": dry_run}))
+    let mut said = json!({"changes": changes, "dry_run": dry_run});
+    if !left.is_empty() {
+        said["left_out"] = left
+            .iter()
+            .map(|t| json!({"team": t, "why": crate::people::directory::LEFT_OUT}))
+            .collect();
+    }
+    Ok(said)
 }
 
 /// The orgs whose `delete_org` is running on this server, in a task a caller's hang-up doesn't stop.
