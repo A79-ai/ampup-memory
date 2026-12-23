@@ -171,7 +171,8 @@ ampup-memory apikey revoke laptop
   service's provisioner key may let people into such an org without an admin, one plain member at a time, never
   one an admin removed. A Claude Code session a member's own trace key sends (their personal ingest key, over
   OpenTelemetry) while the setting is on is opened the same way, as its conversation: never the account, organization or
-  machine its spans name, nor the spans themselves, which stay the member's. Whose it is comes from the key, not from
+  machine its spans name, nor the spans themselves, which stay the member's. What a memory's own tools
+  answered in it is left out, as in a kept transcript. Whose it is comes from the key, not from
   the spans. No advice is learned in the org, whatever its `advice` setting says.
 - Their notes and own advice reach their org's admins (and the operator) one way: `/admin {"op": "advice_as"}`, the
   advice the member would be served for a question, now or as memory stood at a time, as they would be served it.

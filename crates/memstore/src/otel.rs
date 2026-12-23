@@ -405,7 +405,7 @@ pub fn own_session<'a>(org: &str, doc: &'a str, acl: &'a [String]) -> Option<(&'
 
 /// A Claude Code session's spans (OTLP JSON, as stored) as a kept transcript's paragraphs
 /// ([`memstore_client::hook::paragraphs`]), in the order they happened: what was asked and answered, each
-/// tool's call and what it returned. Nothing else a span says is in it: not the account, the organization or the
+/// tool's call and what it returned (memory's own tools', a reference to what they named). Nothing else a span says is in it: not the account, the organization or the
 /// machine that sent it.
 pub fn session_text(spans: &[String]) -> Vec<String> {
     /// What one span says: when (ns, then its event's place), and its heading and words, a call's result after it.
@@ -539,7 +539,14 @@ pub fn session_text(spans: &[String]) -> Vec<String> {
             }
         }
     }
-    out
+    // What a memory's own tools answered stays under that memory's access rules: a reference here, as the hooks keep it.
+    match out.is_empty() {
+        true => out,
+        false => memstore_client::hook::without_memory(&out.join("\n\n"))
+            .split("\n\n")
+            .map(String::from)
+            .collect(),
+    }
 }
 
 /// OTLP JSON attributes by key.

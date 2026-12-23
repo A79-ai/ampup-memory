@@ -3376,6 +3376,7 @@ async fn open_traces_reach_only_members(
             span(2, "", "claude_code.tool", &[("tool_name", "Bash"), ("tool_use_id", "one"), ("full_command", &format!("{tag}command"))], Some(&ran)),
             span(3, "", "claude_code.tool", &[("tool_name", "Read"), ("tool_use_id", "two"), ("file_path", "missing.txt")], None),
             span(4, &failed, "claude_code.tool.execution", &[("tool_use_id", "two"), ("success", "false"), ("error", &format!("{tag}failed"))], None),
+            span(5, "", "claude_code.tool", &[("tool_name", "mcp__acme__search_memory"), ("tool_use_id", "three"), ("tool_input", "launch")], Some(&format!("{tag}recalled\n\n{tag}recalled"))),
         ]}]}]});
         async move {
             for (path, body) in [("logs", logs), ("traces", spans)] {
@@ -3630,6 +3631,8 @@ async fn open_traces_reach_only_members(
          Result of Bash (call 1):\n  xotelopenran in /Users/user/launch\n\n\
          Claude called Read (call 2):\n  missing.txt\n\n\
          Error from Read (call 2):\n  xotelopenfailed\n\n\
+         Claude called mcp__acme__search_memory (call 3):\n  launch\n\n\
+         Result of mcp__acme__search_memory (call 3):\n  [left out: AmpUp Memory's answer, which stays in AmpUp Memory under its own access rules]\n\n\
          Claude:\n  xotelopenanswered"
     );
     for p in personal {
