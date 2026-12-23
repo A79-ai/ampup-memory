@@ -12457,3 +12457,347 @@ async fn a_forgotten_conversation_is_on_no_page_of_its_session() {
     }
     check(&again).await;
 }
+
+/// Once a person forgets some of a session's conversation, no whole text of it their client sends again is kept, on
+/// whichever server it arrives or waits: not as the conversation so far, nor in its end's record, a note, a model's
+/// prompt or the training log. The answer says so, the end keeps what is left, and a session of which nothing was
+/// forgotten keeps everything. `xback` is what was forgotten, `xagain` what only a whole text sent after it says,
+/// `xstays` what is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
+    if !crate::own_process("isolation::no_whole_text_of_a_session_is_kept_after_a_forget") {
+        return;
+    }
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let model = crate::advice_reads::router(seen.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("train-log");
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_EXTRACT", "off".to_string()),
+            ("AMPUP_MEMORY_DECIDE", "off".into()),
+            ("AMPUP_MEMORY_MODEL_CACHE", "off".into()),
+            ("AMPUP_MEMORY_ADVICE_ROUTE", "openrouter".into()),
+            (
+                "AMPUP_MEMORY_ADVICE_ROUTE_URL",
+                format!("http://127.0.0.1:{model}/v1"),
+            ),
+            ("AMPUP_MEMORY_ADVICE_ROUTE_KEY", "stand-in".into()),
+            ("AMPUP_MEMORY_TRAIN_LOG", log.display().to_string()),
+            // What is held is written when this says so.
+            ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600".into()),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let issuer = start_idp().await;
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let catalog = platform::local_dir(&dir.path().join("memory"))
+        .await
+        .unwrap();
+    let base = dir.path().join("index").display().to_string();
+    // The tables as they are, none held from before.
+    let store = || Store::new(catalog.clone()).with_index_base(base.clone());
+    store().ensure_scope(&Scope::Org).await.unwrap();
+    let mut servers = vec![];
+    for _ in 0..2 {
+        let auth = TokenAuth::new(Some(&keys.to_string()), None)
+            .unwrap()
+            .allow_local_issuers()
+            .with_oidc(
+                OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                    .await
+                    .unwrap(),
+            );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let options = Options {
+            listener: Some(listener),
+            catalog: Some(catalog.clone()),
+            index_base: Some(base.clone()),
+            token_auth: Some(auth),
+            ..Default::default()
+        };
+        tokio::spawn(serve_with(port, Scope::Org, vec![], options));
+        servers.push(format!("http://127.0.0.1:{port}"));
+    }
+    let (one, two) = (servers[0].as_str(), servers[1].as_str());
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "carol@acme.com"}]}),
+        json!({"op": "set_settings", "org": "acme", "settings": {"train_log": true}}),
+    ] {
+        admin(one, change).await;
+    }
+    let scope = Scope::org("acme").unwrap();
+    store().ensure_scope(&scope).await.unwrap();
+    let advice = [
+        crate::advice_reads::skill("onboard-a-customer", "ACME-SKILL-TEXT", &["*"]),
+        crate::advice_reads::index(
+            "index~all",
+            &[("onboard-a-customer", "a new customer is set up xonboard")],
+            &["*"],
+        ),
+    ];
+    store().commit(&scope, "test", &advice, &[]).await.unwrap();
+    let carol = id_token(&issuer, "carol@acme.com");
+    let ask = async |s: &str, path: &str, body: Value| -> Value {
+        // The other server may not have read the new org yet.
+        let up = Instant::now();
+        loop {
+            let (status, said) = post(&format!("{s}{path}?org=acme"), &carol, &body).await;
+            if status == 200 {
+                return serde_json::from_str(&said).unwrap();
+            }
+            assert!(
+                up.elapsed() < Duration::from_secs(30),
+                "{path} {body}: {status} {said}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let flush = async || memstore::sessions::flush().await.unwrap();
+    let start = async |task: &str| {
+        let v = ask(one, "/sessions", json!({"task": task, "context": task})).await;
+        flush().await;
+        v["session_id"].as_str().unwrap().to_string()
+    };
+    let stop = async |s: &str, id: &str, part: Option<(u64, u64)>, said: &str| -> Value {
+        let mut body =
+            json!({"session_id": id, "event": {"kind": "stop"}, "conversation_so_far": said});
+        if let Some((from, to)) = part {
+            body["conversation_from"] = json!(from);
+            body["conversation_to"] = json!(to);
+        }
+        ask(s, "/advice", body).await
+    };
+    // Every episode kept, forgotten or not, by its text.
+    let texts = async || -> Vec<(Episode, String)> {
+        let store = store();
+        let all = store.current_episodes(&scope).await.unwrap();
+        let mut bodies = store
+            .episode_bodies(&scope, all.keys().cloned().collect())
+            .await
+            .unwrap();
+        let said = |e: Episode| {
+            let b = bodies.remove(&e.episode_id).unwrap_or_default();
+            (e, String::from_utf8_lossy(&b).into_owned())
+        };
+        all.into_values().map(said).collect()
+    };
+    let forget = async |tag: &str| {
+        let all = texts().await;
+        let newest = all
+            .iter()
+            .filter(|(e, t)| t.contains(tag) && e.source.ends_with(":conversation"))
+            .max_by_key(|(e, _)| e.occurred_at);
+        let id = &newest
+            .unwrap_or_else(|| panic!("nothing kept says {tag}"))
+            .0
+            .episode_id;
+        ask(one, "/forget", json!({"episode_id": id})).await;
+    };
+    // The end's record of session `id`, if one was written.
+    let record = async |id: &str| -> Option<String> {
+        let tail = format!("memstore:session:{id}");
+        let of = texts().await;
+        of.into_iter()
+            .find(|(e, _)| e.source.ends_with(&tail))
+            .map(|(_, t)| t)
+    };
+    let page = async |s: &str, id: &str| -> String {
+        let page = json!({"op": "conversation", "org": "acme", "id": id, "full": true});
+        let (status, said) = post(&format!("{s}/admin"), ADMIN_KEY, &page).await;
+        assert_eq!(status, 200, "{id}: {said}");
+        said
+    };
+    let whole = |n: &str| {
+        format!("User: xstays{n} is said\nUser: xback{n} is said\nUser: xagain{n} is said")
+    };
+    let not_kept = |v: &Value| v.to_string().contains("was not kept");
+
+    // A conversation sent whole: forgotten, then sent with more.
+    let doc = start("draft the renewal").await;
+    let said = stop(one, &doc, None, "User: xbackdoc is said").await;
+    assert!(!not_kept(&said), "{said}");
+    flush().await;
+    forget("xbackdoc").await;
+    let said = stop(one, &doc, None, &whole("doc")).await;
+    assert!(not_kept(&said), "a stop says so: {said}");
+    assert!(!page(one, &doc).await.contains("xagain"), "held");
+    // Its opening ask is in nothing that was forgotten: the end keeps it, with the outcome.
+    let end = json!({"session_id": doc, "transcript": whole("doc"), "outcome": "sent it"});
+    let said = ask(one, "/sessions/end", end).await;
+    assert_eq!(said["forgotten"], true, "{said}");
+    assert!(not_kept(&said), "{said}");
+    flush().await;
+    let kept = record(&doc).await.expect("the end's record");
+    assert!(
+        kept.contains("draft the renewal") && kept.contains("sent it"),
+        "{kept}"
+    );
+
+    // The opening ask is in what was forgotten: no record says it again.
+    let asked = start("xbackasked for the renewal").await;
+    stop(one, &asked, None, "User: xbackasked for the renewal").await;
+    flush().await;
+    forget("xbackasked").await;
+    let end = json!({"session_id": asked, "transcript": whole("asked"), "outcome": "sent it"});
+    ask(one, "/sessions/end", end).await;
+    flush().await;
+    assert_eq!(record(&asked).await, None);
+
+    // One of a hook's parts forgotten, then all of it sent whole, a wider part of it, and its end with a transcript:
+    // what is left is the other part.
+    let parts = start("draft the renewal, in parts").await;
+    stop(one, &parts, Some((0, 2)), "User: xstaysparts is said").await;
+    stop(one, &parts, Some((2, 4)), "User: xbackparts is said").await;
+    flush().await;
+    forget("xbackparts").await;
+    stop(one, &parts, None, &whole("parts")).await;
+    let wider = "User: xbackparts is said\nUser: xagainwider is said";
+    stop(one, &parts, Some((2, 6)), wider).await;
+    flush().await;
+    let end = json!({"session_id": parts, "transcript": whole("parts"), "outcome": "sent it"});
+    ask(one, "/sessions/end", end).await;
+    flush().await;
+    let kept = record(&parts).await.expect("the end's record");
+    assert!(
+        kept.contains("xstaysparts") && kept.contains("sent it") && !kept.contains("xback"),
+        "{kept}"
+    );
+
+    // Kept whole at a step, then as a part that was forgotten: its end takes neither.
+    let mixed = start("draft the renewal, mixed").await;
+    stop(one, &mixed, None, "User: xbackmixed is said").await;
+    stop(one, &mixed, Some((0, 2)), "User: xbackmixed is said").await;
+    flush().await;
+    forget("xbackmixed").await;
+    ask(one, "/sessions/end", json!({"session_id": mixed})).await;
+    flush().await;
+    let kept = record(&mixed).await.expect("the end's record");
+    assert!(!kept.contains("xback"), "{kept}");
+
+    // What another server holds when the forget comes: a whole conversation, and an end's record.
+    let (held, ended) = (
+        start("draft the renewal, held").await,
+        start("draft the renewal, ended").await,
+    );
+    for (id, n) in [(&held, "held"), (&ended, "ended")] {
+        stop(one, id, None, &format!("User: xback{n} is said")).await;
+    }
+    flush().await;
+    let said = stop(two, &held, None, &whole("held")).await;
+    assert!(!not_kept(&said), "nothing was forgotten yet: {said}");
+    let end = json!({"session_id": ended, "transcript": whole("ended"), "outcome": "sent it"});
+    let said = ask(two, "/sessions/end", end).await;
+    assert!(said["forgotten"].is_null(), "{said}");
+    assert!(
+        page(two, &ended).await.contains("xagainended"),
+        "held there"
+    );
+    forget("xbackheld").await;
+    forget("xbackended").await;
+    flush().await;
+    for id in [&held, &ended] {
+        assert!(!page(two, id).await.contains("xagain"), "{id}");
+    }
+    assert_eq!(record(&ended).await, None);
+
+    // An ask for advice that brings the whole conversation, by either route; and one of a session of which nothing was
+    // forgotten, last: the notes are read from one text at a time.
+    let (advised, control) = (
+        start("draft the renewal, advised").await,
+        start("draft the renewal, control").await,
+    );
+    stop(one, &advised, None, "User: xbackadvised is said").await;
+    flush().await;
+    forget("xbackadvised").await;
+    let sent = seen.lock().unwrap().len();
+    for (id, n, gone) in [(&advised, "advised", true), (&control, "control", false)] {
+        let args =
+            |q: &str| json!({"session_id": id, "question": q, "conversation_so_far": whole(n)});
+        let up = Instant::now();
+        loop {
+            let v = ask(one, "/advice", args("how do I xonboard someone")).await;
+            assert_eq!(v["forgotten"] == true, gone, "{v}");
+            // The skill may take a moment to reach its reader, and is served once.
+            if v.to_string().contains("ACME-SKILL-TEXT") {
+                break;
+            }
+            assert!(up.elapsed() < Duration::from_secs(30), "{v}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        for moment in ["start", "stuck", "done"] {
+            let mut a = args("how do I xonboard another");
+            a["moment"] = json!(moment);
+            let (_, raw) = mcp_call(one, "?org=acme", &carol, "get_advice", a).await;
+            let (text, failed) = tool_text(&raw);
+            assert!(!failed, "{moment}: {raw}");
+            assert_eq!(text.contains("was not kept"), gone, "{moment}: {text}");
+        }
+        flush().await;
+    }
+    let end = json!({"session_id": control, "transcript": whole("control"), "outcome": "sent it"});
+    let said = ask(one, "/sessions/end", end).await;
+    assert!(said["forgotten"].is_null() && !not_kept(&said), "{said}");
+    flush().await;
+    let kept = record(&control).await.expect("the control's record");
+    assert!(
+        kept.contains("xbackcontrol") && kept.contains("xagaincontrol"),
+        "{kept}"
+    );
+    assert!(page(one, &control).await.contains("xagaincontrol"));
+
+    // Every copy, of what was sent after a forget. The control's are there, so each is looked for where it would be.
+    // `held` and `ended` were read for notes before their forget.
+    let logged = || {
+        let mut said = String::new();
+        let mut dirs = vec![log.clone()];
+        while let Some(d) = dirs.pop() {
+            for f in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                match f.path().is_dir() {
+                    true => dirs.push(f.path()),
+                    false => {
+                        said.push_str(&String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()))
+                    }
+                }
+            }
+        }
+        said
+    };
+    let up = Instant::now();
+    while !(seen.lock().unwrap().iter()).any(|p| p.contains("xagaincontrol"))
+        || !logged().contains("xagaincontrol")
+    {
+        assert!(up.elapsed() < Duration::from_secs(30), "no control");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let prompts = seen.lock().unwrap().join("\n");
+    let after = seen.lock().unwrap()[sent..].join("\n");
+    assert!(!after.contains("xbackadvised"), "a prompt says it again");
+    let kept: String = texts().await.into_iter().map(|(_, t)| t + "\n").collect();
+    assert!(kept.contains("xagaincontrol"));
+    for tag in [
+        "xagaindoc",
+        "xagainasked",
+        "xagainparts",
+        "xagainwider",
+        "xagainadvised",
+    ] {
+        for (what, said) in [("a prompt", &prompts), ("the training log", &logged())] {
+            assert!(!said.contains(tag), "{what} says {tag}");
+        }
+    }
+    for id in [&doc, &asked, &parts, &held, &ended, &advised] {
+        assert!(!page(one, id).await.contains("xagain"), "{id}");
+    }
+    for tag in kept.split(|c: char| !c.is_alphanumeric()) {
+        assert!(
+            !tag.starts_with("xagain") || tag == "xagaincontrol",
+            "an episode says {tag}"
+        );
+    }
+}
