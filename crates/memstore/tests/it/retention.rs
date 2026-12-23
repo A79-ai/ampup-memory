@@ -978,6 +978,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     for k in restatements.iter().chain(&served_keys) {
         assert!(!in_files(k).is_empty(), "{k} is stored");
     }
+    crate::put_long_ago(dir.path());
     let (ok, out, err) = memstore(&home, &["org", "purge", "acme"]);
     assert!(ok, "{out}{err}");
     let done: Value = serde_json::from_str(&out).unwrap();
@@ -1261,6 +1262,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     )
     .await;
     unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "stop_after_rewrite=episodes") };
+    crate::put_long_ago(dir.path());
     let (ok, out, err) = memstore(&home, &["org", "purge", "acme"]);
     unsafe { std::env::remove_var("AMPUP_MEMORY_TEST") };
     assert!(!ok, "the purge should have stopped: {out}{err}");
@@ -1439,6 +1441,7 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
 
     // Past the grace, a night's rewrites leave acme's aged-out and deleted messages out of every file: the
     // episodes, their bodies, their facts and the index. The young one stays, and so does all of globex.
+    crate::put_long_ago(dir.path());
     let t = Instant::now();
     while ["xqpurgeoldslack", "xqpurgedeleted"]
         .iter()
@@ -1868,6 +1871,7 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
     for t in ["xprofagednote", "xprofdeletednote"] {
         assert!(!in_files(t).is_empty(), "{t} is stored until the purge");
     }
+    crate::put_long_ago(dir.path());
     let t = Instant::now();
     while ["xprofagednote", "xprofdeletednote"]
         .iter()

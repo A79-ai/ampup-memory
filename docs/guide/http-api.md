@@ -400,9 +400,18 @@ as if it didn't exist.
   the same, and a purge erases it, but the same record (source and body) written again later is current again.
   `hold` defaults to `true`; only a `source_prefix` may set it to `false`. A delete of an exact source or episode
   stays for good.
+- A purge takes a record hidden so, or past its retention, only as it was when the purge started: what was written of it
+  since stays, and is current if its time is. One whose text was stored within the last hour is too recent to judge: it
+  stays hidden and is taken by a later purge. The purge is finished all the same; `left_for_later` in its answer says how
+  many there are and `oldest_left_secs` how long ago the first of them was released or ran out of its retention. One that
+  is sent again all the time with its old time waits for as long as that goes on.
+- `/admin {"op": "forget_source", "org": "...", "source_prefix": "..."}` deletes the same from storage at once,
+  however lately it was stored. Stop the source before running this; what it sends meanwhile may be removed too,
+  even where the send was answered as saved.
 - `/admin` `purge_retracted`, `forget_source`, `forget_repo_seeds` and `forget_user`, and
   `POST /tenants/{id}/users/{user}/forget`, answer 409 `{error, "code": "written_again", "finished": false, left_for_later}` where that many
-  records were still being written again as they ran: run it again to finish it. A 200 is a finished one.
+  records were still being written again as they ran: run it again to finish it. A 200 is a finished one, with
+  `left_for_later` from a purge too (above).
 
 ## Admin and operations
 

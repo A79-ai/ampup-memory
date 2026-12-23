@@ -134,6 +134,29 @@ pub fn own_process(test: &str) -> bool {
     false
 }
 
+/// Every episode body under `root` was put two hours ago: what a purge takes for no write's under way.
+pub fn put_long_ago(root: &std::path::Path) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        // What a running server deletes meanwhile is passed over.
+        for p in std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            if p.is_dir() {
+                stack.push(p);
+            } else if dir.ends_with("bodies")
+                && let Ok(body) = std::fs::File::options().write(true).open(&p)
+            {
+                body.set_modified(then).unwrap();
+            }
+        }
+    }
+}
+
 /// The bytes of the stored file `path`, as a search for a value left behind reads them ([`readable`]). None if it
 /// can't be read.
 pub fn stored_bytes(path: &std::path::Path) -> Option<Vec<u8>> {

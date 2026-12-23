@@ -519,9 +519,11 @@ async fn turn(
     // What the scheduled purge deletes, where the org asked for it: what the scope's sources deleted and what aged
     // past its retention, hidden for longer than the grace. Left out of the same rewrites that compact the tables,
     // after the dream step, which it never waits for beyond its budget.
-    let mut erasure = None;
+    let (mut erasure, mut waits) = (None, None);
     if let (Some(scope), Some(_)) = (scope, purges) {
         match store.purge_plan(scope, c.purge_grace).await {
+            // All of it waits: no table is rewritten for it, and the audit says so below.
+            Ok(Some(e)) if e.takes_nothing() => waits = Some(e),
             Ok(e) => erasure = e,
             Err(e) => {
                 let v = failed(&mut ended, &e);
@@ -566,7 +568,8 @@ async fn turn(
     }
     o.insert("rewrites".into(), Value::Object(rewrites));
     // What the purge took, in the org's audit as `org purge` records it: counts only, never what went.
-    if let (Some(scope), Some(p), Some(e)) = (scope, purges, erasure.as_mut()) {
+    let nothing_taken = waits.is_some();
+    if let (Some(scope), Some(p), Some(e)) = (scope, purges, erasure.as_mut().or(waits.as_mut())) {
         if purged_episodes {
             e.counts.episodes = e.episodes();
         }
@@ -576,17 +579,24 @@ async fn turn(
             + e.counts.quotes
             + e.counts.closures
             + e.counts.answers;
-        let failed = o["rewrites"][crate::EPISODES]["result"] == "failed";
-        let left = e.left();
+        let failed = !nothing_taken && o["rewrites"][crate::EPISODES]["result"] == "failed";
+        let (left, waiting) = (e.left(), e.counts.left_for_later);
         if left > 0 {
             v["finished"] = json!(false);
-            v["left_for_later"] = json!(left);
+            v["left_for_later"] = json!(left + waiting);
         }
-        if took > 0 || failed || left > 0 {
+        if took > 0 || failed || left > 0 || waiting > 0 {
             let detail = format!(
-                "scheduled purge (deleted at the source or past retention for over {}s): {}{}",
+                "scheduled purge (deleted at the source or past retention for over {}s): {}{}{}",
                 c.purge_grace.as_secs(),
                 serde_json::to_string(&e.counts).unwrap_or_default(),
+                match waiting {
+                    0 => String::new(),
+                    n => format!(
+                        ": {n} record(s) too recent to judge, taken by a later purge, the first due {}s ago",
+                        e.counts.oldest_left_secs
+                    ),
+                },
                 match (failed, left) {
                     (true, _) => ": unfinished (a later night or index round finishes it)".into(),
                     (_, 0) => String::new(),
@@ -599,7 +609,7 @@ async fn turn(
                 v["audit_error"] = json!(super::writer::redacted(&err));
             }
         }
-        if !purged_episodes {
+        if !purged_episodes && !nothing_taken {
             v["episodes_left_for_next_night"] = json!(e.episodes());
         }
         o.insert("purge".into(), v);

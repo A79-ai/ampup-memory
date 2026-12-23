@@ -24,6 +24,10 @@ cloud = [
   "opendal/services-gcs",
   "opendal/services-s3",
   "opendal/services-azdls",
+  "dep:opendal-conditional",
+  "opendal-conditional/services-gcs",
+  "opendal-conditional/services-s3",
+  "opendal-conditional/services-azdls",
   "iceberg-storage-opendal/opendal-gcs",
   "iceberg-storage-opendal/opendal-s3",
   "iceberg-storage-opendal/opendal-azdls",
@@ -65,6 +69,7 @@ reqsign-aws-v4 = { workspace = true, optional = true }
 iceberg-storage-opendal.workspace = true
 parquet.workspace = true
 opendal.workspace = true
+opendal-conditional = { workspace = true, optional = true }
 lance.workspace = true
 datafusion.workspace = true
 lance-index.workspace = true

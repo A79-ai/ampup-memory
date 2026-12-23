@@ -116,15 +116,27 @@ struct Resend {
     loads: usize,
     times: usize,
     rewritten: bool,
+    /// A fact of it alone, as an extraction of it writes.
+    fact_alone: bool,
+    /// Its text, put again as the purge begins: the sender's row comes later, before the episodes' rewrite commits.
+    text_first: Option<PathBuf>,
+}
+
+/// Commits `episodes` to acme with a fact of `record` that holds `tag`.
+async fn with_fact(store: &Store, record: &Episode, tag: &str, episodes: &[Episode]) {
+    let acme = Scope::org("acme").unwrap();
+    let mut fact = Fact::new("deal:again", "says", &format!("{tag}fact")).from_episodes(&[record]);
+    fact.valid_from = record.occurred_at;
+    store
+        .commit(&acme, "test", episodes, &[fact])
+        .await
+        .unwrap();
 }
 
 /// Commits `record` to acme with a fact and a span of it that hold `tag`.
 async fn with_fact_and_span(store: &Store, record: &Episode, tag: &str) {
     let acme = Scope::org("acme").unwrap();
-    let mut fact = Fact::new("deal:again", "says", &format!("{tag}fact")).from_episodes(&[record]);
-    fact.valid_from = record.occurred_at;
-    let one = std::slice::from_ref(record);
-    store.commit(&acme, "test", one, &[fact]).await.unwrap();
+    with_fact(store, record, tag, std::slice::from_ref(record)).await;
     let span = memstore::otel_spans::SpanRow {
         trace_id: "ab".repeat(16).into(),
         span_id: format!("{tag}span").into(),
@@ -223,12 +235,16 @@ impl Catalog for DemoteMidForget {
                 r.loads += 1;
                 (r.loads == r.nth).then(|| {
                     (r.rewritten, r.loads, r.times) = (false, 0, r.times - 1);
-                    (r.record.clone(), r.times)
+                    (r.record.clone(), r.times, r.fact_alone)
                 })
             })
         };
-        if let Some((record, n)) = again {
-            with_fact_and_span(&self.store, &record, &format!("xqagain{n}x")).await;
+        if let Some((record, n, fact_alone)) = again {
+            let tag = format!("xqagain{n}x");
+            match fact_alone {
+                true => with_fact(&self.store, &record, &tag, &[]).await,
+                false => with_fact_and_span(&self.store, &record, &tag).await,
+            }
         }
         let held = {
             let mut waits = self.waits.lock().unwrap();
@@ -325,6 +341,23 @@ impl Catalog for DemoteMidForget {
             && let Some(r) = self.resends.lock().unwrap().as_mut()
         {
             r.rewritten = true;
+            if let Some(body) = &r.text_first {
+                let body = std::fs::File::options().write(true).open(body).unwrap();
+                body.set_modified(std::time::SystemTime::now()).unwrap();
+            }
+        }
+        let comes = |r: &&mut Resend| r.rewritten && r.times > 0 && r.text_first.is_some();
+        let again = (id.name() == memstore::EPISODES)
+            .then(|| {
+                let mut resends = self.resends.lock().unwrap();
+                resends.as_mut().filter(comes).map(|r| {
+                    r.times -= 1;
+                    r.record.clone()
+                })
+            })
+            .flatten();
+        if let Some(record) = again {
+            with_fact_and_span(&self.store, &record, "xqagain0x").await;
         }
         // The swap is the update that names the files it replaces, for the sweep that follows.
         let sweeps = |t: &Table| {
@@ -5059,11 +5092,11 @@ async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
         late: Default::default(),
         made: Default::default(),
         dropped: Default::default(),
-        resends: Default::default(),
         gone: Default::default(),
         absent: Default::default(),
         after: Default::default(),
         waits: Default::default(),
+        resends: Default::default(),
     });
     let store = Store::new(served.clone());
     let acme = Scope::org("acme").unwrap();
@@ -8084,11 +8117,11 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         late: Default::default(),
         made: Default::default(),
         dropped: Default::default(),
-        resends: Default::default(),
         gone: Default::default(),
         absent: Default::default(),
         after: Default::default(),
         waits: Default::default(),
+        resends: Default::default(),
     });
     let store = Store::new(served.clone());
     let carol = "carol@acme.com";
@@ -8420,11 +8453,11 @@ async fn an_import_empties_a_purged_name_before_it_makes_the_team() {
         late: Default::default(),
         made: Default::default(),
         dropped: Default::default(),
-        resends: Default::default(),
         gone: Default::default(),
         absent: Default::default(),
         after: Default::default(),
         waits: Default::default(),
+        resends: Default::default(),
     });
     let url = servers(&store, &issuer, vec![served.clone()])
         .await
@@ -8758,11 +8791,11 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
             late: Default::default(),
             made: Default::default(),
             dropped: Default::default(),
-            resends: Default::default(),
             gone: Default::default(),
             absent: Default::default(),
             after: Default::default(),
             waits: Default::default(),
+            resends: Default::default(),
         })
     };
     let (served, other) = (through(), through());
@@ -9214,8 +9247,8 @@ async fn a_delete_by_source_leaves_no_record_without_its_text() {
 }
 
 /// A record deleted for good and written again while its delete runs, before the last table is rewritten or between the
-/// facts and the spans, leaves nothing in any file: for a delete by id, by source, a person forgotten, a record past
-/// its retention and the nightly window's purge. One written again for as long as a delete runs stops it at its last
+/// facts and the spans, leaves nothing in any file: for a delete by id, by source, a person forgotten and
+/// the nightly window's purge. One written again for as long as a delete runs stops it at its last
 /// pass: it answers that it isn't finished and how many records are left, says so in the audit, keeps the record's rows,
 /// and the next one takes the rest. So does the next night where a table before the episodes couldn't be rewritten.
 #[tokio::test(flavor = "multi_thread")]
@@ -9234,26 +9267,35 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
     let base = dir.path().join("index").display().to_string();
     let plain = Store::new(catalog.clone()).with_index_base(base.clone());
     plain.ensure_scope(&Scope::Org).await.unwrap();
-    let served = Arc::new(DemoteMidForget {
-        inner: catalog.clone(),
-        store: plain.clone(),
-        armed: Default::default(),
-        rewrite: Default::default(),
-        leaves: Default::default(),
-        panics: Default::default(),
-        compacts: Default::default(),
-        holds: Default::default(),
-        refuses: Default::default(),
-        stalls: Default::default(),
-        late: Default::default(),
-        made: Default::default(),
-        dropped: Default::default(),
-        gone: Default::default(),
-        absent: Default::default(),
-        after: Default::default(),
-        resends: Default::default(),
-        waits: Default::default(),
-    });
+    let wrapped = || {
+        Arc::new(DemoteMidForget {
+            inner: catalog.clone(),
+            store: plain.clone(),
+            armed: Default::default(),
+            rewrite: Default::default(),
+            leaves: Default::default(),
+            panics: Default::default(),
+            compacts: Default::default(),
+            holds: Default::default(),
+            refuses: Default::default(),
+            stalls: Default::default(),
+            late: Default::default(),
+            dropped: Default::default(),
+            gone: Default::default(),
+            absent: Default::default(),
+            after: Default::default(),
+            resends: Default::default(),
+            waits: Default::default(),
+            made: Default::default(),
+        })
+    };
+    // The purges run here go through a catalog of their own: the server's reads in the background would send again too,
+    // beside a purge and not in it.
+    let (served, own) = (wrapped(), wrapped());
+    let on = |how: &str| match how {
+        "store" | "purge" | "night" => own.clone(),
+        _ => served.clone(),
+    };
     let url = servers(&plain, &issuer, vec![served.clone()])
         .await
         .remove(0);
@@ -9270,7 +9312,7 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
     let left = || files_with(&warehouse, "xqagain");
     // One delete: None once it is finished, else how many records it says it leaves.
     let delete = async |how: &str, source: &str| -> Option<u64> {
-        let store = Store::new(served.clone()).with_index_base(base.clone());
+        let store = Store::new(on(how)).with_index_base(base.clone());
         let op = match how {
             // Nothing of the server's after it.
             "store" => {
@@ -9307,7 +9349,7 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
         );
         v["left_for_later"].as_u64()
     };
-    for how in ["id", "source", "person", "aged", "night"] {
+    for how in ["id", "source", "person", "night"] {
         for (before, times) in [
             (memstore::QUOTES, 1),
             ("governance", 1),
@@ -9315,14 +9357,10 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
         ] {
             let source = match how {
                 "person" => format!("mcp:remember_memory:carol{before}{times}@acme.com:note"),
-                "aged" => format!("old:{before}{times}"),
                 _ => format!("mail:{how}{before}{times}"),
             };
             let what = format!("{how}, written again {times} times before {before}");
-            let mut record = Episode::new(&source, format!("xqagain {what}").as_bytes(), &["*"]);
-            if how == "aged" {
-                record.occurred_at -= 60 * 86_400_000_000;
-            }
+            let record = Episode::new(&source, format!("xqagain {what}").as_bytes(), &["*"]);
             with_fact_and_span(&plain, &record, "xqagainfirst").await;
             if ["id", "night"].contains(&how) {
                 let target = AclTarget::Episode(record.episode_id.clone());
@@ -9332,16 +9370,18 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
                     .unwrap();
             }
             assert!(!left().is_empty(), "{what}: nothing to delete");
-            *served.resends.lock().unwrap() = Some(Resend {
+            *on(how).resends.lock().unwrap() = Some(Resend {
                 record: record.clone(),
                 before,
                 nth: 1,
                 loads: 0,
                 times,
                 rewritten: false,
+                fact_alone: false,
+                text_first: None,
             });
             let answer = delete(how, &source).await;
-            let sent = served.resends.lock().unwrap().take().unwrap();
+            let sent = on(how).resends.lock().unwrap().take().unwrap();
             assert!(sent.times < times, "{what}: never written again");
             // The night makes one pass, and the next one takes the rest.
             if times == usize::MAX || how == "night" {
@@ -9388,17 +9428,19 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
                 .retract_episodes(&acme, "test", &target)
                 .await
                 .unwrap();
-            *served.resends.lock().unwrap() = Some(Resend {
+            *on(how).resends.lock().unwrap() = Some(Resend {
                 record: record.clone(),
                 before: memstore::EPISODES,
                 nth,
                 loads: 0,
                 times: 1,
                 rewritten: false,
+                fact_alone: false,
+                text_first: None,
             });
             let answer = delete(how, "").await;
             assert!(answer.is_none() || how == "night", "{what}");
-            let sent = served.resends.lock().unwrap().take().unwrap();
+            let sent = on(how).resends.lock().unwrap().take().unwrap();
             if how == "night" {
                 assert_eq!(delete(how, "").await, None, "{what}, the next");
             }
@@ -9410,6 +9452,135 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
         }
     }
 
+    // One past its retention that is sent again: with a time inside it, it is a new record, kept with its text and its
+    // fact wherever the purge has come to, also where its text is put before the purge looks at it and its row lands
+    // after; with its old one it stays hidden, is counted, and goes with the first purge after the hour.
+    let bob = memstore::Principal::new("bob@acme.com", &[]);
+    for how in ["purge", "night"] {
+        for new_time in [true, false] {
+            let points = [
+                (memstore::QUOTES, 1),
+                ("governance", 1),
+                ("their commit", 1),
+            ];
+            let points = points
+                .into_iter()
+                .chain((1..).map(|n| (memstore::EPISODES, n)));
+            for (before, nth) in points {
+                let what = format!("{how}, new time {new_time}, sent again before {before} {nth}");
+                let mut again =
+                    Episode::new("old:aged", format!("xqagain {what}").as_bytes(), &["*"]);
+                let mut old = again.clone();
+                old.occurred_at -= 60 * 86_400_000_000;
+                if !new_time {
+                    again = old.clone();
+                }
+                with_fact_and_span(&plain, &old, "xqagainfirst").await;
+                if before == "their commit" {
+                    // One that goes, so the episodes' rewrite has something to commit.
+                    let goes =
+                        Episode::new("goes", format!("xqagain goes {what}").as_bytes(), &["*"]);
+                    let target = AclTarget::Episode(goes.episode_id.clone());
+                    plain.commit(&acme, "test", &[goes], &[]).await.unwrap();
+                    plain
+                        .retract_episodes(&acme, "test", &target)
+                        .await
+                        .unwrap();
+                }
+                crate::put_long_ago(dir.path());
+                *on(how).resends.lock().unwrap() = Some(Resend {
+                    record: again,
+                    before,
+                    nth,
+                    loads: 0,
+                    times: 1,
+                    rewritten: false,
+                    fact_alone: false,
+                    text_first: (before == "their commit").then(|| {
+                        let id = &old.episode_id;
+                        warehouse.join("memory_org_acme/episodes/bodies").join(id)
+                    }),
+                });
+                let store = Store::new(on(how)).with_index_base(base.clone());
+                let waits = match how {
+                    "purge" => {
+                        let done = store.purge_retracted_in(&acme.namespace()).await;
+                        done.unwrap().left_for_later
+                    }
+                    _ => {
+                        let mut plan = store.purge_plan(&acme, Duration::ZERO).await.unwrap();
+                        for table in memstore::offboard::ERASED_TABLES {
+                            store
+                                .rewrite_in(Some(&acme), table, false, plan.as_mut(), quiet)
+                                .await
+                                .unwrap();
+                        }
+                        let plan = plan.unwrap();
+                        assert_eq!(plan.left(), 0, "{what}");
+                        plan.counts.left_for_later
+                    }
+                };
+                let sent = on(how).resends.lock().unwrap().take().unwrap().times == 0;
+                assert_eq!(waits, usize::from(sent && !new_time), "{what}");
+                let first = || files_with(&warehouse, "xqagainfirstfact");
+                assert_eq!(first(), Vec::<PathBuf>::new(), "{what}");
+                // The purge after the hour takes the old one and leaves the new.
+                for later in [false, true] {
+                    if later {
+                        crate::put_long_ago(dir.path());
+                        plain.purge_retracted_in(&acme.namespace()).await.unwrap();
+                    }
+                    let fresh = Store::new(catalog.clone());
+                    let current = fresh.current_episodes(&acme).await.unwrap();
+                    let current = current.contains_key(&old.episode_id);
+                    assert_eq!(current, sent && new_time, "{what}, later {later}");
+                    if current {
+                        let text = fresh.episode_body(&acme, &bob, &old.episode_id).await;
+                        assert!(text.unwrap().is_some(), "{what}, later {later}: text");
+                        let fact = files_with(&warehouse, "xqagain0xfact");
+                        assert!(!fact.is_empty(), "{what}, later {later}: fact");
+                    }
+                }
+                if new_time {
+                    let target = AclTarget::Episode(old.episode_id.clone());
+                    plain
+                        .retract_episodes(&acme, "test", &target)
+                        .await
+                        .unwrap();
+                    plain.purge_retracted_in(&acme.namespace()).await.unwrap();
+                }
+                assert_eq!(left(), Vec::<PathBuf>::new(), "{what}, at the end");
+                if !sent {
+                    assert!(nth > 3, "{what}: a purge loads the episodes {nth} times");
+                    break;
+                }
+            }
+        }
+    }
+
+    // A fact alone, written once the night has passed the facts: it leaves the record too, by which the next finds it.
+    let record = Episode::new("mail:factalone", b"xqagain fact alone", &["*"]);
+    with_fact_and_span(&plain, &record, "xqagainfirst").await;
+    let target = AclTarget::Episode(record.episode_id.clone());
+    plain
+        .retract_episodes(&acme, "test", &target)
+        .await
+        .unwrap();
+    *own.resends.lock().unwrap() = Some(Resend {
+        record,
+        before: "governance",
+        nth: 1,
+        loads: 0,
+        times: 1,
+        rewritten: false,
+        fact_alone: true,
+        text_first: None,
+    });
+    assert_eq!(delete("night", "").await, Some(1), "a fact alone");
+    assert_eq!(own.resends.lock().unwrap().take().unwrap().times, 0);
+    assert_eq!(delete("night", "").await, None, "a fact alone, the next");
+    assert_eq!(left(), Vec::<PathBuf>::new(), "a fact alone");
+
     // One a delete held nothing back of is current again once it is written again: a purge keeps what was written.
     for how in ["id", "night"] {
         let source = format!("import:{how}");
@@ -9417,16 +9588,19 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
         with_fact_and_span(&plain, &record, "xqagainfirst").await;
         let target = AclTarget::SourcePrefix(source.clone());
         plain.release_all(&acme, "test", &[target]).await.unwrap();
-        *served.resends.lock().unwrap() = Some(Resend {
+        crate::put_long_ago(dir.path());
+        *on(how).resends.lock().unwrap() = Some(Resend {
             record: record.clone(),
             before: "governance",
             nth: 1,
             loads: 0,
             times: 1,
             rewritten: false,
+            fact_alone: false,
+            text_first: None,
         });
         assert_eq!(delete(how, "").await, None, "{how}, released");
-        assert_eq!(served.resends.lock().unwrap().take().unwrap().times, 0);
+        assert_eq!(on(how).resends.lock().unwrap().take().unwrap().times, 0);
         assert!(files_with(&warehouse, "xqagainfirstfact").is_empty());
         for of in [
             "xqagain0xfact",
@@ -10019,4 +10193,202 @@ async fn a_save_held_while_a_local_table_is_swept_leaves_it_readable() {
         let facts = after.read(&acme, &me, None).await.unwrap();
         assert_eq!(facts.len(), 3, "{table}");
     }
+}
+/// A record deleted without holding it back and written again while a purge takes it is a new one: its new rows and
+/// what cites them stay, with its body, however far the purge has come and also where they say what the old ones said.
+/// The rows from before go. Of a record deleted for good beside it everything goes, what was written or logged meanwhile
+/// too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_purge_keeps_a_released_record_written_again_and_nothing_of_a_deleted_one() {
+    let tables = memstore::offboard::ERASED_TABLES;
+    for sent_before in [tables[0], memstore::QUOTES, memstore::EPISODES] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::local_store(dir.path()).await;
+        let acme = Scope::org("acme").unwrap();
+        for scope in [&Scope::Org, &acme] {
+            store.ensure_scope(scope).await.unwrap();
+        }
+        let (again, held) = (
+            Episode::new("note:again", b"xqagainbody", &["*"]),
+            Episode::new("mail:held", b"xqheldbody", &["*"]),
+        );
+        let write = async |e: &Episode, tag: &str, when: &str| {
+            let facts = [format!("{tag}{when}fact"), format!("{tag}samefact")]
+                .map(|v| Fact::new("deal:x", "says", &v).from_episodes(&[e]));
+            let one = std::slice::from_ref(e);
+            store.commit(&acme, "test", one, &facts).await.unwrap();
+            let span = memstore::otel_spans::SpanRow {
+                trace_id: "ab".repeat(16).into(),
+                span_id: format!("{tag}{when}span").into(),
+                episode: e.episode_id.clone().into(),
+                span: "{}".into(),
+                ..Default::default()
+            };
+            store.write_otel_spans(&acme, &[span]).await.unwrap();
+        };
+        let log = async |e: &Episode, question: String| {
+            let table = store
+                .write_target(&acme.namespace(), memstore::QA_LOG)
+                .await;
+            let text = |v: &str| {
+                Arc::new(arrow_array::StringArray::from(vec![v.to_string()]))
+                    as arrow_array::ArrayRef
+            };
+            let now = || memstore::ts([Some(memstore::now_micros())]);
+            let columns = vec![
+                ("commit_id", text(&uuid::Uuid::new_v4().to_string())),
+                ("answer_id", text(&question)),
+                ("asker", text("bob@acme.com")),
+                ("question", text(&question)),
+                ("cited", text("")),
+                ("episodes", text(&e.episode_id)),
+                ("asked_at", now()),
+                ("recorded_at", now()),
+            ];
+            let recommit = memstore::OnConflict::Recommit;
+            memstore::appended(&*store.catalog(), &table.unwrap(), columns, recommit)
+                .await
+                .unwrap();
+        };
+        for (e, tag) in [(&again, "xqagain"), (&held, "xqheld")] {
+            write(e, tag, "old").await;
+            log(e, format!("{tag}oldanswer")).await;
+        }
+        let released = store.retract_released(&acme, "test", "note:").await;
+        assert_eq!(released.unwrap().len(), 1);
+        let target = AclTarget::Episode(held.episode_id.clone());
+        store
+            .retract_episodes(&acme, "test", &target)
+            .await
+            .unwrap();
+        crate::put_long_ago(dir.path());
+        let mut plan = store.purge_plan(&acme, Duration::ZERO).await.unwrap();
+        assert_eq!(plan.as_ref().map(|p| p.episodes()), Some(2));
+        let mut erase = async |table: &str| {
+            let quiet = &|_: &str| {};
+            store
+                .rewrite_in(Some(&acme), table, false, plan.as_mut(), quiet)
+                .await
+                .unwrap();
+        };
+        for table in tables {
+            if table == sent_before {
+                write(&again, "xqagain", "new").await;
+                write(&held, "xqheld", "new").await;
+                if table == memstore::QUOTES {
+                    // However long the purge takes from here, the new row says its text stays.
+                    crate::put_long_ago(dir.path());
+                }
+            }
+            if table == memstore::QA_LOG {
+                // This one's turn reads the answer log: what is logged now is late for the log's own.
+                erase(memstore::FEEDBACK).await;
+                log(&held, "xqheldnewanswer".into()).await;
+                log(&again, "xqagainnewanswer".into()).await;
+            }
+            erase(table).await;
+        }
+        let there = |tag: &str| !files_with(dir.path(), tag).is_empty();
+        // Of a deleted record all that was there as the first table was rewritten goes this night, and what was written
+        // since the next one, which leaves the released record alone.
+        assert!(sent_before != tables[0] || !there("xqheld"), "held at once");
+        store.purge_retracted_in(&acme.namespace()).await.unwrap();
+        assert!(!there("xqheld"), "{sent_before}: held");
+        for old in ["fact", "span", "answer"] {
+            assert!(!there(&format!("xqagainold{old}")), "{sent_before}: {old}");
+        }
+        // Rows the purge had passed by the time the record came again are its new ones.
+        for new in ["newfact", "samefact", "newspan", "newanswer", "body"] {
+            assert!(there(&format!("xqagain{new}")), "{sent_before}: {new}");
+        }
+        let current = store.current_episodes(&acme).await.unwrap();
+        let ids: Vec<&String> = current.keys().collect();
+        assert_eq!(ids, [&again.episode_id], "{sent_before}");
+        let bob = memstore::Principal::new("bob@acme.com", &[]);
+        let body = store.episode_body(&acme, &bob, &again.episode_id).await;
+        assert_eq!(body.unwrap().as_deref(), Some(&b"xqagainbody"[..]));
+    }
+}
+
+/// A purge leaves a released record whole while its body was put within the hour, says so, and takes all of it later,
+/// also when it stopped between the body and the rows. `forget_source` takes such a record at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_record_put_lately_waits_whole_for_a_later_purge_but_not_for_forget_source() {
+    let name =
+        "a_released_record_put_lately_waits_whole_for_a_later_purge_but_not_for_forget_source";
+    if !crate::own_process(&format!("offboarding::{name}")) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let acme = Scope::org("acme").unwrap();
+    for scope in [&Scope::Org, &acme] {
+        store.ensure_scope(scope).await.unwrap();
+    }
+    let org = Event::new("test", "org.create", "acme");
+    store.append_directory(&[org]).await.unwrap();
+    let write = async |source: &str, tag: &str| {
+        let e = Episode::new(source, format!("{tag}body").as_bytes(), &["*"]);
+        let fact = Fact::new("deal:x", "says", &format!("{tag}fact")).from_episodes(&[&e]);
+        let one = std::slice::from_ref(&e);
+        store.commit(&acme, "test", one, &[fact]).await.unwrap();
+        e
+    };
+    let left = |tag: &str| {
+        ["body", "fact"].map(|what| !files_with(dir.path(), &format!("{tag}{what}")).is_empty())
+    };
+    let ns = acme.namespace();
+    let lately = write("note:lately", "xqlately").await;
+    // Beside it, one deleted for good: that goes however lately it was put.
+    let held = write("mail:held", "xqheld").await;
+    let released = store.retract_released(&acme, "test", "note:").await;
+    assert_eq!(released.unwrap().len(), 1);
+    let target = AclTarget::Episode(held.episode_id.clone());
+    store
+        .retract_episodes(&acme, "test", &target)
+        .await
+        .unwrap();
+    let purged = store.purge_retracted_in(&ns).await.unwrap();
+    assert_eq!((purged.episodes, purged.left_for_later), (1, 1));
+    assert_eq!(left("xqheld"), [false, false]);
+    assert_eq!(left("xqlately"), [true, true]);
+    assert!(store.current_episodes(&acme).await.unwrap().is_empty());
+    // One picked while its body was old, and put again before the purge comes to it: it waits too.
+    crate::put_long_ago(dir.path());
+    let mut plan = store.purge_plan(&acme, Duration::ZERO).await.unwrap();
+    assert_eq!(plan.as_ref().map(|p| p.episodes()), Some(1));
+    for file in files_with(dir.path(), "xqlatelybody") {
+        std::fs::write(file, "xqlatelybody").unwrap();
+    }
+    for table in memstore::offboard::ERASED_TABLES {
+        store
+            .rewrite_in(Some(&acme), table, false, plan.as_mut(), &|_: &str| {})
+            .await
+            .unwrap();
+    }
+    assert_eq!(plan.unwrap().episodes(), 0);
+    assert!(left("xqlately")[0], "a body put again went");
+    // Later, by a purge killed once the bodies went, and the one after it.
+    crate::put_long_ago(dir.path());
+    // SAFETY: this test runs in a process of its own (`own_process`), and nothing else is under way.
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "stop_before_rewrite=episodes") };
+    let stopped = store.purge_retracted_in(&ns).await;
+    unsafe { std::env::remove_var("AMPUP_MEMORY_TEST") };
+    assert!(format!("{:#}", stopped.unwrap_err()).contains("stop_before_rewrite"));
+    assert_eq!(left("xqlately"), [false, false]);
+    let row = || files_with(dir.path(), &lately.episode_id);
+    assert!(!row().is_empty(), "nothing left for the next purge to find");
+    let purged = store.purge_retracted_in(&ns).await.unwrap();
+    assert_eq!((purged.episodes, purged.left_for_later), (1, 0));
+    write("import:one", "xqimport").await;
+    let operator = memstore::people::directory::Actor {
+        user: "svc:platform".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    let prefix = [AclTarget::SourcePrefix("import:".into())];
+    memstore::offboard::forget_sources(&store, &operator, "acme", None, &prefix, "import", false)
+        .await
+        .unwrap();
+    assert_eq!(left("xqimport"), [false, false]);
 }
