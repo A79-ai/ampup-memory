@@ -67,6 +67,7 @@ const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 /// those rows need, cut short.
 /// And, once `compacts` holds a table's name and a number, compacts the table right after that many loads of it, as
 /// another server would: the table handed out names files that are gone by then.
+/// And, once `refuses` holds a namespace, its next purge of a table fails.
 struct DemoteMidForget {
     inner: Arc<dyn Catalog>,
     /// The demotion's writer, straight on `inner`.
@@ -76,6 +77,7 @@ struct DemoteMidForget {
     leaves: std::sync::Mutex<Option<Event>>,
     panics: std::sync::Mutex<Option<NamespaceIdent>>,
     compacts: std::sync::Mutex<Option<(&'static str, usize)>>,
+    refuses: std::sync::Mutex<Option<NamespaceIdent>>,
 }
 
 impl std::fmt::Debug for DemoteMidForget {
@@ -153,6 +155,17 @@ impl Catalog for DemoteMidForget {
         self.inner.drop_table(table).await
     }
     async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        let refused = self
+            .refuses
+            .lock()
+            .unwrap()
+            .take_if(|ns| *ns == table.namespace);
+        if refused.is_some() {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                "refused, once",
+            ));
+        }
         self.inner.purge_table(table).await
     }
     async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
@@ -678,6 +691,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         leaves: Default::default(),
         panics: Default::default(),
         compacts: Default::default(),
+        refuses: Default::default(),
     });
     // The operator's admin key, and a plain file key the keys file gives alice's name.
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
@@ -4823,6 +4837,7 @@ async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
         leaves: Default::default(),
         panics: Default::default(),
         compacts: Default::default(),
+        refuses: Default::default(),
     });
     let store = Store::new(served.clone());
     let acme = Scope::org("acme").unwrap();
@@ -6763,6 +6778,7 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         leaves: Default::default(),
         panics: Default::default(),
         compacts: Default::default(),
+        refuses: Default::default(),
     });
     let store = Store::new(served.clone());
     let carol = "carol@acme.com";
@@ -6852,4 +6868,252 @@ async fn a_delete_by_source_takes_a_part_on_its_way() {
     assert!(kept.await.unwrap().is_some(), "it arrived after the delete");
     sent.push(("new".into(), new.episode_id.clone()));
     assert_eq!(found(&sent).await, ["besidefirst", "besideagain", "new"]);
+}
+
+/// A server on each of `catalogs`, up, all sharing `store`'s index: their addresses.
+async fn servers(store: &Store, issuer: &str, catalogs: Vec<Arc<dyn Catalog>>) -> Vec<String> {
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let mut urls = vec![];
+    for catalog in catalogs {
+        let token_auth = TokenAuth::new(Some(&keys.to_string()), None)
+            .unwrap()
+            .allow_local_issuers()
+            .with_oidc(
+                OidcConfig::discover(issuer, vec![CLIENT_ID.into()])
+                    .await
+                    .unwrap(),
+            );
+        let port = free_port();
+        tokio::spawn(serve_with(
+            port,
+            Scope::Org,
+            vec![],
+            Options {
+                catalog: Some(catalog),
+                index_base: Some(store.index_base().to_string()),
+                token_auth: Some(token_auth),
+                ..Default::default()
+            },
+        ));
+        let url = format!("http://127.0.0.1:{port}");
+        let up = Instant::now();
+        while reqwest::get(&url).await.is_err() {
+            assert!(up.elapsed() < Duration::from_secs(30), "no server came up");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        urls.push(url);
+    }
+    urls
+}
+
+/// An import that makes a purged team again deletes what is under the name first, as `create_team` does, and only then:
+/// - t1, purged and written to since by a server that lags, starts with none of that;
+/// - t2, made again after its purge and deleted keeping its memory, has it back;
+/// - t3, made again after its purge and there, keeps its memory;
+/// - t4, whose memory can't be deleted now, is left out: the answer says so, the rest applies, and the next import
+///   makes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_empties_a_purged_name_before_it_makes_the_team() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    let in_files = |tag: &str| files_with(&warehouse, tag);
+    let issuer = start_idp().await;
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let served = Arc::new(DemoteMidForget {
+        inner: catalog.clone(),
+        store: store.clone(),
+        armed: Default::default(),
+        rewrite: Default::default(),
+        leaves: Default::default(),
+        panics: Default::default(),
+        compacts: Default::default(),
+        refuses: Default::default(),
+    });
+    let url = servers(&store, &issuer, vec![served.clone()])
+        .await
+        .remove(0);
+    let s = url.as_str();
+    admin(
+        s,
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+    )
+    .await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let make = async |t: &str| {
+        admin(s, json!({"op": "create_team", "org": "acme", "team": t})).await;
+        let c = json!({"op": "add_to_team", "org": "acme", "team": t, "users": ["alice@acme.com"]});
+        admin(s, c).await;
+    };
+    for t in ["t1", "t2", "t3", "t4"] {
+        make(t).await;
+        let c = json!({"op": "purge_team", "org": "acme", "team": t, "confirm": t});
+        admin(s, c).await;
+    }
+    let lagging = Store::new(catalog.clone());
+    for t in ["t1", "t4"] {
+        let scope = Scope::team("acme", t).unwrap();
+        lagging.ensure_scope(&scope).await.unwrap();
+        let late = Episode::new("notes", format!("xqlate{t} an old note").as_bytes(), &["*"]);
+        lagging.commit(&scope, "test", &[late], &[]).await.unwrap();
+    }
+    for t in ["t2", "t3"] {
+        make(t).await;
+        let text = format!("xqkept{t} a note of the team");
+        remember(s, &format!("?org=acme&team={t}"), &alice, &text).await;
+    }
+    admin(s, json!({"op": "delete_team", "org": "acme", "team": "t2"})).await;
+
+    let import = json!({"op": "sync", "org": "acme", "keep_absent": false, "members": [
+        {"user": "alice@acme.com", "role": "admin", "teams": ["t2", "t3", "t4"]},
+        {"user": "carol@acme.com", "role": "member", "teams": ["t1", "t2", "t3", "t4"]}]});
+    let t4 = Scope::team("acme", "t4").unwrap();
+    *served.refuses.lock().unwrap() = Some(NamespaceIdent::new(t4.namespace()));
+    let said = admin(s, import.clone()).await;
+    assert_eq!(
+        in_files("xqlatet1"),
+        Vec::<PathBuf>::new(),
+        "t1 made again by an import holds what was written after its purge"
+    );
+    for t in ["t2", "t3"] {
+        assert!(
+            !in_files(&format!("xqkept{t}")).is_empty(),
+            "an import deleted {t}'s memory"
+        );
+    }
+    let left = said["left_out"].as_array().map_or(vec![], |l| {
+        l.iter().map(|l| l["team"].as_str().unwrap()).collect()
+    });
+    assert_eq!(left, ["t4"], "{said}");
+    assert!(!said.to_string().contains("remove"), "{said}");
+    let now = Directory::fresh(&store).await.unwrap();
+    let teams = &now.orgs["acme"].teams;
+    assert!(
+        ["t1", "t2", "t3"]
+            .iter()
+            .all(|t| teams[*t].contains("carol@acme.com"))
+    );
+    assert!(!teams.contains_key("t4"));
+
+    let said = admin(s, import).await;
+    assert!(said["left_out"].is_null(), "{said}");
+    let now = Directory::fresh(&store).await.unwrap();
+    assert!(now.orgs["acme"].teams["t4"].contains("carol@acme.com"));
+    assert_eq!(in_files("xqlatet4"), Vec::<PathBuf>::new());
+}
+
+/// What a server holds in its memory of a team or an org is that one's alone: once its name is purged and made again,
+/// neither the server that made it nor another serves any of it to who joined since, whatever is still stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_server_holds_of_a_purged_name_is_not_served_once_it_is_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    let issuer = start_idp().await;
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let urls = servers(&store, &issuer, vec![catalog.clone(), catalog.clone()]).await;
+    let (a, b) = (urls[0].as_str(), urls[1].as_str());
+    for (org, admin_) in [("acme", "alice@acme.com"), ("globex", "gary@globex.com")] {
+        let c = json!({"op": "create_org", "org": org, "admin": admin_});
+        admin(a, c).await;
+    }
+    admin(a, json!({"op": "create_team", "org": "acme", "team": "t1"})).await;
+    let c = json!({"op": "add_to_team", "org": "acme", "team": "t1", "users": ["alice@acme.com"]});
+    admin(a, c).await;
+    let c = json!({"op": "invite", "org": "acme", "members": [{"user": "carol@acme.com"}]});
+    admin(a, c).await;
+    let (t1, globex) = (
+        Scope::team("acme", "t1").unwrap(),
+        Scope::org("globex").unwrap(),
+    );
+    let team_note = seed(&store, &t1, "xqoldteam").await;
+    let org_note = seed(&store, &globex, "xqoldorg").await;
+    index(&store, &[t1.clone(), globex.clone()]).await;
+    let (alice, carol) = (
+        id_token(&issuer, "alice@acme.com"),
+        id_token(&issuer, "carol@acme.com"),
+    );
+    let gary = id_token(&issuer, "gary@globex.com");
+    let team = "?org=acme&team=t1";
+    for s in [a, b] {
+        for (sel, who, id, tag) in [
+            (team, &alice, &team_note, "xqoldteam"),
+            ("?org=globex", &gary, &org_note, "xqoldorg"),
+        ] {
+            until(s, sel, who, &[id], "held", |r| {
+                r.as_ref().is_some_and(|r| r.contains(tag))
+            })
+            .await;
+        }
+    }
+
+    // Read by `who` from the first moment they are let in, and until what is behind the first reads has caught up.
+    let none_of = async |s: &str, sel: &str, who: &str, id: &str, tag: &str| {
+        let t = Instant::now();
+        let mut let_in = None;
+        while let_in.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(4)) {
+            if let Some(r) = reads(s, sel, who, &[id]).await {
+                assert!(!r.contains(tag), "{sel}: {r}");
+                let_in.get_or_insert_with(Instant::now);
+            }
+            assert!(t.elapsed() < Duration::from_secs(60), "{sel}: never let in");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let export = async |s: &str, org: &str| {
+        admin(s, json!({"op": "export_org", "org": org}))
+            .await
+            .to_string()
+    };
+    // The org is deleted and its name taken again through one server, the other left alone since.
+    let c = json!({"op": "delete_org", "org": "globex", "confirm": "globex"});
+    admin(a, c).await;
+    let c = json!({"op": "create_org", "org": "globex", "admin": "gina@globex.com"});
+    admin(a, c).await;
+    let gina = id_token(&issuer, "gina@globex.com");
+    for s in [b, a] {
+        none_of(s, "?org=globex", &gina, &org_note, "xqoldorg").await;
+        assert!(!export(s, "globex").await.contains("xqoldorg"));
+    }
+
+    // t1 is purged and made again in the directory alone, by a writer that deletes nothing stored under the name.
+    let ev = |op: &str, user: Option<&str>| {
+        let mut e = Event::new("svc:platform", op, "acme");
+        e.team = Some("t1".into());
+        e.user = user.map(String::from);
+        e
+    };
+    store
+        .append_directory(&[ev("team.delete", None), ev("team.purged", None)])
+        .await
+        .unwrap();
+    store
+        .append_directory(&[
+            ev("team.create", None),
+            ev("team.add", Some("carol@acme.com")),
+        ])
+        .await
+        .unwrap();
+    for s in [a, b] {
+        none_of(s, team, &carol, &team_note, "xqoldteam").await;
+        assert!(!export(s, "acme").await.contains("xqoldteam"));
+        let id = remember(s, team, &carol, "xqnewteam a note of the owner").await;
+        until(s, team, &carol, &[&id], "the new team's own note", |r| {
+            r.as_ref()
+                .is_some_and(|r| r.contains("xqnewteam") && !r.contains("xqoldteam"))
+        })
+        .await;
+        assert!(!export(s, "acme").await.contains("xqoldteam"));
+    }
 }

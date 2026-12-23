@@ -145,6 +145,18 @@ directory as it is when the change commits. The fold does not re-check them.
 | purged | The memory is gone. Its `org.settings` changes are gone from the log, and the snapshots that held them replaced. A lagging replica may still have written to it. `CreateOrg` purges the namespaces again before creating. | `directory::apply` (`purge_memory`, before `append_directory_with`) |
 | re-created | This is a new org. Old audit rows and old changes are hidden from it. | `audit::collect` (the incarnation filter) |
 
+Making a purged team's name a team again, by `CreateTeam` or by an import (`Sync`), deletes what is under the name before
+the team is made or anyone is added to it. That holds only for a name whose last end was a purge
+(`Org::team_is_purged`): not for a team that is there, nor for one deleted keeping its memory. An import whose delete
+fails leaves that team out, applies the rest and names the team in `left_out`; it takes no one out of a team or the org
+for it, and the next import makes the team (`directory::apply_or_leave`).
+
+What a server holds in its memory is tied to whose it is, apart from any delete: each visibility state carries the
+`Org::since` and `Org::ledger_since` it was built under (`Store::own_since`), and is served, or added to, only while the
+directory this server holds gives the same. A commit older than the team is never added to one. When an org's `since`
+moves, the tables held of it are let go too. The directory that lets a new member in is the one these are read from, so
+no request is served what was held from before the team or org its caller joined.
+
 ## 2. Who may write each event
 
 Callers are the ones in the review's threat model. In the table, ✓ means allowed, ✗ means refused, and

@@ -6263,9 +6263,33 @@ fn team_context(dir: &Directory, actor: &Actor, change: &Change) -> bool {
         && dir.is_team_admin(&actor.user, &actor.via, org, team)
 }
 
+/// The teams `rows` make of names a purge ended last ([`Org::team_is_purged`]), as (org, team): what is under them goes
+/// before they are made.
+fn purged_names_taken(dir: &Directory, rows: &[Event]) -> BTreeSet<(String, String)> {
+    rows.iter()
+        .filter(|e| e.op == "team.create")
+        .filter_map(|e| Some((e.org.clone(), e.team.clone()?)))
+        .filter(|(o, t)| dir.orgs.get(o).is_some_and(|o| o.team_is_purged(t)))
+        .collect()
+}
+
+/// Why an import left a team out, as its answer says it.
+pub const LEFT_OUT: &str =
+    "its memory is still being deleted: the next import makes it and adds its members";
+
 /// Make `change` as `actor`: check it, write its events, and create the memory of any org or team it
 /// creates. Returns what changed (empty: nothing to do).
 pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
+    Ok(apply_or_leave(store, actor, change).await?.0)
+}
+
+/// [`apply`], and the teams an import (`sync`) left out: those of purged names whose memory it couldn't delete.
+/// Everything else in it applies, no one leaves a team or the org for it, and the next import makes them.
+pub async fn apply_or_leave(
+    store: &Store,
+    actor: &Actor,
+    change: &Change,
+) -> Result<(Vec<Event>, BTreeSet<String>)> {
     // A change that makes, purges or deletes an org's memory is that org's cell's: refused elsewhere before
     // anything is written, never left halfway (the directory changed, the memory not).
     if let Change::CreateOrg { org, .. }
@@ -6287,18 +6311,26 @@ pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<
     // A purged team's name taken again: whatever a lagging server wrote for the old team after its purge goes
     // first, so the new team starts with nothing of the old one's. One made again since and deleted keeping its
     // memory has it back.
-    if let Change::CreateTeam { org, team } = change
-        && Directory::fresh(store)
-            .await?
-            .orgs
-            .get(org)
-            .is_some_and(|o| o.team_is_purged(team))
-    {
-        plan(&Directory::fresh(store).await?, actor, change)?;
-        // An index left to the next index round is read by no search until then.
-        match crate::offboard::purge_team_memory(store, org, team).await {
-            Err(e) if !e.is::<crate::search::dropping::Unfinished>() => return Err(e),
-            _ => {}
+    let import = matches!(change, Change::Sync { .. });
+    let mut emptied = BTreeSet::new();
+    if import || matches!(change, Change::CreateTeam { .. }) {
+        let dir = Directory::fresh(store).await?;
+        for e in purged_names_taken(&dir, &plan(&dir, actor, change)?) {
+            // An index left to the next index round is read by no search until then.
+            match crate::offboard::purge_team_memory(store, &e.0, &e.1).await {
+                Err(why) if !why.is::<crate::search::dropping::Unfinished>() => {
+                    if !import {
+                        return Err(why);
+                    }
+                    // Without the team's name: it can say what people work on.
+                    let name = Scope::team(&e.0, &e.1)?.namespace();
+                    let why = crate::writer::redacted(&why).replace(&name, "<team>");
+                    eprintln!("an import into org {} left a team out: {why}", e.0);
+                }
+                _ => {
+                    emptied.insert(e);
+                }
+            }
         }
     }
     // Deleting an org rewrites the audit and key usage tables after the directory change: a catalog that
@@ -6315,8 +6347,22 @@ pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<
     }
     // Planned against the directory as it is when the change commits: if another writer commits first,
     // the change is re-read and re-planned (and refused, if it no longer holds), never committed stale.
+    let left = std::sync::Mutex::new(BTreeSet::new());
     let mut events = store
-        .append_directory_with(|dir| plan(dir, actor, change))
+        .append_directory_with(|dir| {
+            let mut rows = plan(dir, actor, change)?;
+            if import {
+                // A purged name not emptied above is not made a team, and no one is added to it.
+                let mut waits = purged_names_taken(dir, &rows);
+                waits.retain(|t| !emptied.contains(t));
+                rows.retain(|e| {
+                    let t = (e.org.clone(), e.team.clone().unwrap_or_default());
+                    !(matches!(e.op.as_str(), "team.create" | "team.add") && waits.contains(&t))
+                });
+                *left.lock().unwrap() = waits.into_iter().map(|t| t.1).collect();
+            }
+            Ok(rows)
+        })
         .await?;
     // Deleting an org deletes its memory: the directory change above has already cut off every key,
     // provider and member, so what follows only removes what nobody can read any more. Run again, it
@@ -6343,7 +6389,7 @@ pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<
             _ => {}
         }
     }
-    Ok(events)
+    Ok((events, left.into_inner().unwrap()))
 }
 
 /// An IdP export: JSON (`{"members": [...]}` or a list of `{"user", "role", "teams"}`), or CSV lines
