@@ -6,7 +6,8 @@
 //!   `link`, `name`, `merge`, `share`, `prune`), `status` (`applied`, `waiting`, `undone`, `dismissed`, `released`),
 //!   `entity` (those resting on a fact about it) and `since` (decided then or later, µs): what each did in plain
 //!   words, the facts it rests on (`view` `mine`, the default: only decisions whose facts the admin reads as a member;
-//!   `org`: the whole org's, whoever's memory each rests on), the model's reason where one was kept, and who
+//!   `org`: the whole org's, whoever's memory each rests on), the model's reason where one was kept (for a team
+//!   share, with `cites`: the ids of the notes it was shared from, never their text or who wrote them), and who
 //!   reviewed it; `total` is how many the filters keep, `counts` the scope's in all (and those applied in the last
 //!   seven days). With it, the newest pass that decided something (`last_pass`), when a pass last ran at all
 //!   (`last_run`: its last commit in the ledger, a change or not, and the pass it was), and whether one is running.
@@ -250,7 +251,7 @@ struct Listed {
     /// When a pass last ran, as the ledger has it ([`dream::last_run`]).
     last_run: Option<(i64, Option<i64>)>,
     /// The model's reason for each of them where one was kept, by decision.
-    reasons: HashMap<String, String>,
+    reasons: HashMap<String, Reason>,
     /// Whether older records were left out ([`MAX_READ`]).
     capped: bool,
     /// Whether the facts table's rows it read are of the snapshot the state it was asked at names
@@ -292,7 +293,12 @@ static LISTED: LazyLock<crate::kept_answers::Kept<Listed>> = LazyLock::new(|| {
                 + l.decisions.iter().map(decision).sum::<usize>()
                 + l.reasons
                     .iter()
-                    .map(|(k, v)| k.capacity() + v.capacity() + 56)
+                    .map(|(k, v)| {
+                        k.capacity()
+                            + v.why.capacity()
+                            + v.cites.iter().map(|c| c.capacity() + 24).sum::<usize>()
+                            + 80
+                    })
                     .sum::<usize>()
         })
 });
@@ -337,19 +343,8 @@ async fn listed(store: &Store, scope: &Scope, reader: &Principal, named: i64) ->
     let capped = read.capped;
     let decisions: Vec<Decision> = read.decisions.into_iter().filter(|d| d.readable).collect();
     let ids: HashSet<&str> = decisions.iter().map(|d| d.id.as_str()).collect();
-    // Through the last visibility state, as the decisions were read: a reason goes with what it cites. Only the
-    // reasons are copied out of the log, never the rest of it (a GB in a large org).
-    let reasons: HashMap<String, String> = crate::qa_log::list_where(store, scope, None, |l| {
-        l.kind.as_deref() == Some(dream::REASON_KIND) && ids.contains(l.answer_id.as_str())
-    })
-    .await?
-    .iter()
-    .filter_map(|l| {
-        l.answer
-            .as_deref()
-            .map(|a| (l.answer_id.clone(), a.to_string()))
-    })
-    .collect();
+    // Through the last visibility state, as the decisions were read: a reason goes with what it cites.
+    let reasons = reasons(store, scope, |id| ids.contains(id)).await?;
     // Worked out away from the request that asked (a kept answer's work), so its steps are said here when slow.
     if started.elapsed() > std::time::Duration::from_secs(1) {
         let ms = |d: std::time::Duration| d.as_millis();
@@ -915,7 +910,34 @@ fn summary(d: &Decision) -> String {
     }
 }
 
-fn view(d: &Decision, why: Option<&String>, shared_at: usize) -> Value {
+/// Why a decision was made, as its record in the log keeps it: the reason, and for a team share the ids of the notes
+/// it cites (never their text or who wrote them).
+struct Reason {
+    why: String,
+    cites: Vec<String>,
+}
+
+/// The kept reasons of the decisions `wanted` keeps, by decision. Only the reasons are copied out of the log, never
+/// the rest of it (a GB in a large org).
+async fn reasons(
+    store: &Store,
+    scope: &Scope,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<HashMap<String, Reason>> {
+    Ok(crate::qa_log::list_where(store, scope, None, |l| {
+        l.kind.as_deref() == Some(dream::REASON_KIND) && wanted(l.answer_id.as_str())
+    })
+    .await?
+    .iter()
+    .filter_map(|l| {
+        let why = l.answer.as_deref()?.to_string();
+        let cites = l.episodes.to_vec();
+        Some((l.answer_id.clone(), Reason { why, cites }))
+    })
+    .collect())
+}
+
+fn view(d: &Decision, why: Option<&Reason>, shared_at: usize) -> Value {
     let facts: Vec<Value> = d
         .facts
         .iter()
@@ -926,7 +948,8 @@ fn view(d: &Decision, why: Option<&String>, shared_at: usize) -> Value {
             })
         })
         .collect();
-    let why = why.cloned().or_else(|| match d.kind {
+    let cites = why.map_or(&[][..], |r| &r.cites[..]);
+    let why = why.map(|r| r.why.clone()).or_else(|| match d.kind {
         "share" => Some(format!(
             "At least {shared_at} people said the same, each in their own memory"
         )),
@@ -938,6 +961,7 @@ fn view(d: &Decision, why: Option<&String>, shared_at: usize) -> Value {
         "status": d.status.as_str(),
         "summary": summary(d),
         "why": why,
+        "cites": cites,
         "at": d.at,
         "pass": d.pass,
         "by": d.by,
@@ -1305,17 +1329,7 @@ async fn review(
     let after = decisions(store, scope, reader, true, MAX_READ, None)
         .await?
         .decisions;
-    let reasons: HashMap<String, String> = crate::qa_log::list_where(store, scope, None, |l| {
-        l.kind.as_deref() == Some(dream::REASON_KIND) && l.answer_id == id
-    })
-    .await?
-    .iter()
-    .filter_map(|l| {
-        l.answer
-            .as_deref()
-            .map(|a| (l.answer_id.clone(), a.to_string()))
-    })
-    .collect();
+    let reasons = reasons(store, scope, |i| i == id).await?;
     let shared_at = crate::keep::people_in(store, scope).await;
     Ok(after
         .iter()
