@@ -25778,7 +25778,7 @@ async fn remember_here(
 /// of what the user said, the session's row and the training log. Before, only what was stored was masked, and a
 /// key pasted as a prompt went to every one of those models and was kept whole in the training log.
 ///
-/// What `search_sessions` answered leaves a session's trace here too ([`turns::without_answers`]).
+/// What memory's own tools answered leaves a session's trace here too ([`turns::without_answers`]).
 fn said_redacted(mut args: Value) -> Value {
     fn mask(v: &mut Value) {
         if let Some(t) = v.as_str() {

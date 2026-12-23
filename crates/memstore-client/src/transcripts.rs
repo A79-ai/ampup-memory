@@ -169,7 +169,7 @@ pub fn memory_answer(text: &str) -> String {
 }
 
 /// Whether `name` is one of memstore's own tools ([`MEMORY_TOOLS`]), under any server's name.
-pub(super) fn memory_tool(name: &str) -> bool {
+pub fn memory_tool(name: &str) -> bool {
     MEMORY_TOOLS.iter().any(|t| {
         name == *t
             || name
