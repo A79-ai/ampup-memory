@@ -517,7 +517,7 @@ fn capped(text: &str) -> String {
 /// A turn as paragraphs: `head`, then `text` indented two spaces (a blank line in it is two spaces, so it never ends
 /// the paragraph), a line past [`WRAP`] going on on the next, the paragraph past [`UNIT_MAX`] going on in another
 /// headed `(continued)`. Secret-looking words redacted.
-fn paragraphs(head: &str, text: &str, out: &mut Vec<String>) {
+pub fn paragraphs(head: &str, text: &str, out: &mut Vec<String>) {
     let mut lines = vec![];
     for line in text.lines() {
         let mut rest = line;

@@ -297,8 +297,8 @@ pub enum OrgCmd {
         /// every note is served (default: the server's AMPUP_MEMORY_ADVICE_EVIDENCE, else 3)
         #[arg(long)]
         advice_evidence: Option<usize>,
-        /// The people a team note learned from runs, and each of its items, must come from (default: the server's
-        /// AMPUP_MEMORY_ADVICE_LEARN_PEOPLE, else 3; never below 2)
+        /// The people a team note learned from runs, and each of its items, must come from (default 2, never
+        /// below it)
         #[arg(long)]
         advice_learn_people: Option<usize>,
         /// The rewarded runs or sessions each person's own advice waits for, where fewer than the server's bars:
@@ -318,8 +318,7 @@ pub enum OrgCmd {
         #[arg(long)]
         advice_learn_exclude: Option<String>,
         /// How many people must each show the same thing in their own memory before everyone reads it: kept notes,
-        /// and with share_facts the facts the schema marks share (default: the server's AMPUP_MEMORY_SHARE_PEOPLE,
-        /// else 3; 2 to 50, 0 unsets it)
+        /// and with share_facts the facts the schema marks share (default: 3; 2 to 50, 0 unsets it)
         #[arg(long)]
         share_people: Option<usize>,
         /// The share of new sessions in the advice holdout arm, handed nothing memory holds (default: the server's
@@ -327,7 +326,7 @@ pub enum OrgCmd {
         #[arg(long)]
         advice_holdout: Option<f64>,
         /// The share of new sessions handed none of their person's recent sessions at their start, drawn apart from
-        /// the advice holdout (default: the server's AMPUP_MEMORY_HANDOVER_HOLDOUT, else 0; 0 to 1, 0 unsets it)
+        /// the advice holdout (default 0; 0 to 1, 0 unsets it)
         #[arg(long)]
         handover_holdout: Option<f64>,
         /// Write a fact the schema marks share (a repo's commands and conventions) as the org's once share_people
@@ -385,12 +384,12 @@ pub enum OrgCmd {
         #[arg(long)]
         conflicts: Option<bool>,
         /// Curate learned advice: withhold a note whose served runs do worse than the rest, change notes by small
-        /// edits, merge situations that are the same task (default true, or the server's AMPUP_MEMORY_ADVICE_CURATION)
+        /// edits, merge situations that are the same task (default true)
         #[arg(long)]
         advice_curation: Option<bool>,
         /// How hard curation merges duplicated situations: conservative (default: only ones sure to be one task,
         /// never undone) or aggressive (same intent or an overlapping lesson, each merge undoable with
-        /// unmerge_advice) ("" unsets it; the server's AMPUP_MEMORY_ADVICE_MERGE otherwise)
+        /// unmerge_advice) ("" unsets it)
         #[arg(long)]
         advice_merge: Option<String>,
         /// Route advice for sessions a program runs (a harness named `:sdk`: `claude -p`, an SDK run) (default
@@ -419,8 +418,7 @@ pub enum OrgCmd {
         #[arg(long)]
         notes_admins: Option<bool>,
         /// How the MCP instructions and the session tools' descriptions read: default (the session's call order)
-        /// or purpose (what memory is for and when it helps, no fixed procedure) ("" unsets it; default: the
-        /// server's AMPUP_MEMORY_INSTRUCTIONS)
+        /// or purpose (what memory is for and when it helps, no fixed procedure) ("" unsets it)
         #[arg(long)]
         instructions: Option<String>,
         /// The org's context, or the team's with --team, from a markdown file: who they are and how they work,
@@ -436,8 +434,7 @@ pub enum OrgCmd {
         #[arg(long)]
         notes_decide: Option<bool>,
         /// Flag a fact served in a session that the conversation shows wrong, as its person's negative feedback;
-        /// false checks nothing and stops counting the flags it gave (default: the server's
-        /// AMPUP_MEMORY_SERVED_FACT_CHECKS, on)
+        /// false checks nothing and stops counting the flags it gave (default true)
         #[arg(long)]
         fact_checks: Option<bool>,
         /// Other scopes of the org its readers also search, comma-separated (team:<org>/<team>; "" unsets them;

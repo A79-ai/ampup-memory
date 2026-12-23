@@ -54,6 +54,7 @@ ampup-memory service install                 # or keep it running in the backgro
 - Look at your memory: open `http://127.0.0.1:<port>/studio/` (or run `ampup-memory studio`). The Studio is built
   into the binary; one built from source without Node.js says how to build it in
   (`npm --prefix clients/studio ci && npm --prefix clients/studio run build`, then `cargo build` again). Other servers don't serve it.
+- To share one local server between agents on a VM, run it as a container with API keys: [on-prem.md](on-prem.md).
 - One process owns a directory at a time. Commands with `--local DIR` (`schema set`, `runs load`, `compile`,
   `advice`, `extract`, `load`, …) need the server stopped.
 
@@ -128,8 +129,7 @@ have one). A file removed from the repository stays in memory.
 The nightly maintenance window revises skills by itself (the skills' dream, after the facts' dream, whether or not
 that is on), in every org that doesn't set `skill_review` false: each imported or repository skill with new evidence
 since its last revision (three sessions that used it, one that failed, a new vote against it, or the skill changed), at
-most `AMPUP_MEMORY_DREAM_SKILLS` (default 10) a scope a night within `AMPUP_MEMORY_DREAM_SKILLS_BUDGET` (default
-`10m`). Each is two calls to the learning model: one reconciles the sessions that went wrong against what shows why
+most 10 a scope a night within 10 minutes. Each is two calls to the learning model: one reconciles the sessions that went wrong against what shows why
 (an error, the person's correction, a reward's reason, a vote's reason) and notes what went right; the other turns
 that into operations on the skill's rule ledger (add, reword, merge, refute, amend), each citing the sessions it rests
 on, which code applies. The revision keeps the skill's own text and adds a section of what was learned. An imported

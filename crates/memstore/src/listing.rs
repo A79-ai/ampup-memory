@@ -737,9 +737,7 @@ pub async fn advice(
     let dir = store.directory_behind().await?;
     let scope = session.scope();
     let bar = crate::sessions::min_evidence(Some(&dir.dir), scope);
-    let curates = dir
-        .dir
-        .curates_advice(scope, crate::advice_curate::from_env());
+    let curates = dir.dir.curates_advice(scope);
     let read = read_kept(store, session, who, space, curates).await?;
     for l in &read.mine {
         // A person's own: served to them at once, and nobody else's tally is theirs to see.

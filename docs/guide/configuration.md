@@ -74,11 +74,9 @@ now; one that kept something from happening stops the server instead, saying wha
 | `AMPUP_MEMORY_ADVICE_ROUTE`, `AMPUP_MEMORY_ADVICE_ROUTE_MODEL` | Routing `get_advice`. `AMPUP_MEMORY_ADVICE_ROUTE=off` turns `get_advice` off. |
 | `AMPUP_MEMORY_JUDGE`, `AMPUP_MEMORY_JUDGE_MODEL` | Judging sessions and runs. `AMPUP_MEMORY_JUDGE=off` judges nothing. |
 | `AMPUP_MEMORY_GRADE`, `AMPUP_MEMORY_GRADE_MODEL` | Grading each request of a session by the person's next message (falls back to the judge's backend). `AMPUP_MEMORY_GRADE=off` grades with the decisions model instead. |
-| `AMPUP_MEMORY_DREAM`, `AMPUP_MEMORY_AGGREGATE_MODEL`, `AMPUP_MEMORY_PROFILE_MODEL` | Dreaming, team sharing, profiles. |
+| `AMPUP_MEMORY_DREAM`, `AMPUP_MEMORY_AGGREGATE_MODEL` | Dreaming, team sharing. |
 | `AMPUP_MEMORY_REPLAY`, `AMPUP_MEMORY_REPLAY_MODEL` | The model a replayed model call (`POST /traces/replay`, Studio's Replay) is asked on by default (falls back to extraction's backend). The other roles' models, and the org's own model settings, are offered beside it. `AMPUP_MEMORY_REPLAY=off` offers none of its own. |
 | `AMPUP_MEMORY_DECIDE` | A decisions model (used for step advice relevance, whether a message starts a new task, and public-capability suggestions). |
-| `AMPUP_MEMORY_TASK_CUT_MIN` (0.7) | How likely a new task a later message must be for the hooks to cut its conversation's session there. |
-| `AMPUP_MEMORY_DREAM_CHECK` | How likely the decisions model (on the extraction's route) must find an ending the dream proposed for it to apply; below it, the ending waits for a person. Default `0.6`; `off` applies what the dream decides unchecked. |
 | `AMPUP_MEMORY_MODEL_CACHE` | Where model replies are cached: a directory, `gs://`, `s3://`, `file://`, or `off`. |
 | `AMPUP_MEMORY_MODEL_TIMEOUT_SECS` (600) | The longest one model request, or one run of a CLI, may take, its reply included. |
 
@@ -134,7 +132,6 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 | `AMPUP_MEMORY_EMBED_INPUT_BYTES` | The most bytes one embedding input holds before it is cut into pieces: by default the model's input limit at 3 bytes a token (24,000 for text-embedding-3, 96,000 for Qwen3 Embedding), 1,500 for a local model. Lower it if a provider refuses or silently cuts long inputs. |
 | `AMPUP_MEMORY_VIEW_FACTS` (200000) | Values and entities typed queries keep in memory; 0 keeps none. |
 | `AMPUP_MEMORY_FRESHNESS=1`, `AMPUP_MEMORY_FRESHNESS_MARKS` | Mark stale and restated values at read time. |
-| `AMPUP_MEMORY_ABSENCE_HOURS` (24) | How long a claim that something didn't happen, which nothing the store receives can check, reads as current; `0` or `off` turns the check of claims of absence off ([concepts.md](concepts.md#search)). |
 
 ### Switching to whole episodes
 
@@ -161,36 +158,29 @@ longer read.
 | Variable | What it does |
 |---|---|
 | `AMPUP_MEMORY_COMPILE_SOURCES` | Source prefixes the server's own scope compiles from (comma-separated, or `*`). |
-| `AMPUP_MEMORY_COMPILE_SECS` (60) | How often `serve` compiles. |
-| `AMPUP_MEMORY_COMPILE_BATCH` (12), `AMPUP_MEMORY_COMPILE_BATCH_CHARS`, `AMPUP_MEMORY_COMPILE_MAX_TOKENS` (16000), `AMPUP_MEMORY_COMPILE_PARALLEL` (4) | Round size and parallel graphs. |
+| `AMPUP_MEMORY_COMPILE_BATCH` (12), `AMPUP_MEMORY_COMPILE_BATCH_CHARS` (60000), `AMPUP_MEMORY_COMPILE_MAX_TOKENS` (16000), `AMPUP_MEMORY_COMPILE_PARALLEL` (4) | Round size and parallel graphs. |
 
 ## Advice and sessions
 
 | Variable | What it does |
 |---|---|
-| `AMPUP_MEMORY_ADVICE_SECS` (600) | How often `serve` learns. |
+| `AMPUP_MEMORY_ADVICE_SECS` (600) | How often `serve` learns; 0 stops the learning timer. |
 | `AMPUP_MEMORY_ADVICE_MIN_NEW` (10) | New rewarded runs before a learn; also the runs a person needs for personal notes. |
+| `AMPUP_MEMORY_ADVICE_PERSONAL_RUNS` | Rewarded runs a person's own advice waits for (unset: the server's usual bars). An org's or team's `advice_personal_runs` wins over it. |
 | `AMPUP_MEMORY_ADVICE_NOTE_MIN_NEW` (5) | New runs before a note is rewritten. |
-| `AMPUP_MEMORY_ADVICE_LEARN=off` | Stop the learning timer. |
-| `AMPUP_MEMORY_ADVICE_LEARN_PEOPLE` (3, never below 2) | People a team note's runs must come from, whatever rewarded them, for it to be learned and served. |
+| `AMPUP_MEMORY_ADVICE_BACKED_RUNS` (2) | Runs an outcome or a person rewarded that are enough for a note. |
+| `AMPUP_MEMORY_ADVICE_TRIALS` (on) | Try a note's rewrite against the note, on about half its sessions, before it replaces it. |
+| `AMPUP_MEMORY_ADVICE_TEAM` (`learn`) | Where team notes come from: `learn`, from runs; `promote`, once a night from what enough people's own notes say. |
 | `AMPUP_MEMORY_ADVICE_EVIDENCE` (3) | People a note must have helped before it is reported ratified (a team note must also be backed by outcomes or people's responses). Reported only: every note is served. |
 | `AMPUP_MEMORY_ADVICE_HOLDOUT` (0) | Share of sessions handed nothing memory holds (no advice, kept notes, recall, error leads, answers given for the person or recent sessions; the agent's own searches still answer), to measure what memory does. Learning and grading run in both arms. An org's or team's `advice_holdout` setting wins over it. See [advice.md](advice.md#holdout-arm). |
-| `AMPUP_MEMORY_HANDOVER_HOLDOUT` (0) | Share of sessions, drawn apart from the advice holdout, handed none of their person's recent sessions at their start, to measure the handover. An org's or team's `handover_holdout` setting wins over it. |
 | `AMPUP_MEMORY_ADVICE_PERSONAL_MAX` | People whose personal notes are learned per round (everyone with enough new runs); 0 turns personal notes off. |
-| `AMPUP_MEMORY_ADVICE_JUDGE=off`, `AMPUP_MEMORY_ADVICE_JUDGE_AFTER_SECS` (1800), `AMPUP_MEMORY_ADVICE_JUDGE_MAX` (50) | Judging unrewarded runs. |
-| `AMPUP_MEMORY_ADVICE_FORMAT` | `notes` (default) or `checklist`. |
-| `AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST` (60) | Lines above which routing shortlists first; 0 never. |
-| `AMPUP_MEMORY_ADVICE_CURATION=off`, `AMPUP_MEMORY_ADVICE_RETIRE_MIN` (8), `AMPUP_MEMORY_ADVICE_RETIRE_MARGIN` (0.2), `AMPUP_MEMORY_ADVICE_RETIRE_JUDGED` | Curation. |
-| `AMPUP_MEMORY_ADVICE_ASK_WAIT_MS` | How long an agent's `get_advice` waits before "still being looked up". |
-| `AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS` (2000), `AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS` (800), `AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS` (6000) | How long a hook waits for its advice step, and how long an event waits for the router (including the separate final-answer wait). Late advice can reach the session's next hook. Optional public suggestions use only the time left in the hook's budget. |
+| `AMPUP_MEMORY_ADVICE_JUDGE` (on), `AMPUP_MEMORY_ADVICE_JUDGE_AFTER_SECS` (1800), `AMPUP_MEMORY_ADVICE_JUDGE_MAX` (50) | Judging unrewarded runs: whether, how old they are first, and how many a round. Off, only sessions that were routed advice are judged, and no session is graded, given topics or checked for served facts it shows wrong. |
 | `AMPUP_MEMORY_PUBLIC_CAPABILITIES=off` | No public skill or MCP server suggestions. |
-| `AMPUP_MEMORY_SESSION_IDLE_SECS` (1800), `AMPUP_MEMORY_SESSION_SWEEP_SECS` (60) | Ending idle sessions; judging ended ones. |
+| `AMPUP_MEMORY_AUTO_REVIEW_EVERY` (30) | How often, in seconds, the server looks for proposed changes to decide. |
+| `AMPUP_MEMORY_SESSION_SWEEP_SECS` (60), `AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS` (600) | How often sessions idle for 30 minutes are ended and ended ones judged; how long after its last step a session is judged. |
 | `AMPUP_MEMORY_SESSION_FLUSH_SECS` (60) | How often the session rows a server holds are committed. |
 | `AMPUP_MEMORY_SESSION_ENDS_AT_ONCE` (4) | Session ends, each with its whole conversation, read at once; the rest are asked to come back. |
-| `AMPUP_MEMORY_SESSION_JUDGE_RETRY_SECS` (3600) | How long after a judge that failed a session is judged again, doubled after each further failure (five tries in all). |
 | `AMPUP_MEMORY_RUNS_PER_DAY` (10,000), `AMPUP_MEMORY_LOG_PER_DAY` (50,000), `AMPUP_MEMORY_SESSIONS_PER_DAY` (10,000) | Per-person daily caps. Past sessions `ampup-memory-client index` sends have none and never count toward these. |
-| `AMPUP_MEMORY_STEP_KEEPS_PER_DAY` (20,000), `AMPUP_MEMORY_FIRES_PER_DAY` (2,000) | Per-person daily ceilings inside started sessions: past one, a step's mid-session conversation keep (or a fire's model call) is skipped quietly; the step itself, and its advice, never are. Guards a looping client only. |
-| `AMPUP_MEMORY_IMPORT_RUNS_PER_DAY` (100,000) | Runs imported as an org's (`POST /runs {import}`) per scope a day, every import source together; never counted toward a person's caps. |
 
 ## Mail and the weekly digest
 
@@ -202,7 +192,7 @@ per person and week, by the replica holding the writer lease. A send that fails 
 same idempotency key, which Resend dedupes on; MailerSend takes none, so there a retry after a send whose answer was
 lost could mail it twice.
 
-It is off unless `AMPUP_MEMORY_DIGEST=on`, so a server set up to mail invites sends no digests until asked to, and `serve --local` sends none. Last week's digests go out only in the day after Monday at `AMPUP_MEMORY_DIGEST_HOUR`: a server started later in the week waits for the next Monday. `ampup-memory digest preview
+It is off unless `AMPUP_MEMORY_DIGEST=on`, so a server set up to mail invites sends no digests until asked to, and `serve --local` sends none. Last week's digests go out only in the day after Monday at 14:00 UTC: a server started later in the week waits for the next Monday. `ampup-memory digest preview
 --person <email> [--week last|this|2026-W46]` prints one without sending ([cli.md](cli.md)).
 
 | Variable | What it does |
@@ -211,8 +201,6 @@ It is off unless `AMPUP_MEMORY_DIGEST=on`, so a server set up to mail invites se
 | `RESEND_API_KEY` or `MAILERSEND_API_KEY` | The mail provider. |
 | `AMPUP_MEMORY_MAIL_URL` | Send the provider's request here instead (a relay, or a sink when checking locally). |
 | `AMPUP_MEMORY_DIGEST=on` | Send the weekly digest (off by default). It also needs mail (above), `AMPUP_MEMORY_PUBLIC_URL` (its unsubscribe links) and `AMPUP_MEMORY_SECRET_KEY` (to seal them); without either the server logs why there is none. |
-| `AMPUP_MEMORY_DIGEST_HOUR` (14) | The hour (UTC) on Mondays from which last week's digests go out, for a day. |
-| `AMPUP_MEMORY_DIGEST_CHECK_SECS` (900) | How often the server looks for digests due. |
 | `AMPUP_MEMORY_EXPLORER_URL` | The Explorer the digest links into, `{org}` standing for the org: `https://console.example.com/o/{org}/studio`. A lesson or session opens as `#/x/<episode id>`, a team's with `?team=<team>`. Without it the digest has no links but its unsubscribe one. |
 
 Opting out:
@@ -222,13 +210,13 @@ Opting out:
   It is recorded in the org's answer log as `digest:subscription:<person>`, and forgetting the person removes it.
 - **An org**: `ampup-memory org settings <org> --digest false` (or `/admin {"op": "set_settings", "settings":
   {"digest": false}}`) sends its members none. It is on by default, and an org-wide setting only: a team can't set it.
-- **A server**: leave `AMPUP_MEMORY_DIGEST` unset (or anything but `on`).
+- **A server**: leave `AMPUP_MEMORY_DIGEST` unset (or `off`).
 
 ## Memory of what users say
 
 | Variable | What it does |
 |---|---|
-| `AMPUP_MEMORY_KEEP=off` | Don't keep preferences and decisions from session text, and don't share them. |
+| `AMPUP_MEMORY_KEEP=off` | Don't keep preferences and decisions from session text, and don't share them. While it is on, what `share_people` (3) people each said is shared with their team, and ends for everyone once fewer of them still say it (one forgot theirs, or was offboarded). |
 | `AMPUP_MEMORY_PROFILE=1` | Fold each person's notes into a profile. |
 | `AMPUP_MEMORY_TRANSCRIPTS=0` | Keep no coding-agent session's whole transcript where a scope doesn't set `transcripts` (kept by default, for its person and their org's admins). |
 | `AMPUP_MEMORY_AGGREGATE_SECS` (3600) | The hourly pass for team sharing. |
@@ -254,8 +242,9 @@ and `activity: false` turns it off too. An org-wide setting only: a team can't s
 | `AMPUP_MEMORY_DAY_COMPACT=off`, `AMPUP_MEMORY_DAY_COMPACT_FILES` (200), `AMPUP_MEMORY_DAY_COMPACT_SECS` (900), `AMPUP_MEMORY_DAY_COMPACT_MAX_BYTES` (64 MiB), `AMPUP_MEMORY_DAY_COMPACT_TABLES` (`extractions,aggregate_requests,feedback`; `none`) | A scope's compaction during the day, outside the window, of the tables no read's state is made from. |
 | `AMPUP_MEMORY_DAY_COMPACT_FIRST_SECS` (90) | How long after a server's warm-up the first daytime round (facts tail and the tables above) runs; every interval after that. |
 | `AMPUP_MEMORY_PURGE_GRACE` (`7d`) | How long a deleted or aged-out episode stays hidden before a scheduled purge. |
-| `AMPUP_MEMORY_DREAM_ON`, `AMPUP_MEMORY_DREAM_SECS`, `AMPUP_MEMORY_DREAM_FACTS` (20 an audience), `AMPUP_MEMORY_DREAM_CALLS` (100 an audience, a pass), `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (2000 a scope), `AMPUP_MEMORY_DREAM_LOOK_SECS` (3600), `AMPUP_MEMORY_DREAM_PARALLEL` (8), `AMPUP_MEMORY_DREAM_BUDGET` (`10m`) | Dreaming. `AMPUP_MEMORY_DREAM_ON` lists scopes; an org's scope (`org:acme`) covers its teams, and an entry starting `-` (`-team:acme/eng`, `-team:acme/*`) leaves scopes out. A night's pass that was cut off or left work goes on in later passes that day (every `AMPUP_MEMORY_DREAM_LOOK_SECS`, once the window has closed) until nothing is left or the scope's passes made `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` calls that day. |
-| `AMPUP_MEMORY_DREAM_RULES` (on) | The dream's step over the team's standing rules, once a night on the scopes `AMPUP_MEMORY_DREAM_ON` names: one model call merges rules that say the same thing and rewrites garbled ones, each new sentence held to the share pass's check (words used by `share_people` of the people whose notes it cites); replaced rules end for everyone, restorable, never deleted. Then items of the team's task notes that only restate a standing rule are taken out, as a new version of each note (the old one stays). `off` turns the step off; read at every look. |
+| `AMPUP_MEMORY_DREAM_ON`, `AMPUP_MEMORY_DREAM_FACTS` (20 an audience), `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (2000 a scope), `AMPUP_MEMORY_DREAM_BUDGET` (`10m`) | Dreaming. `AMPUP_MEMORY_DREAM_ON` lists scopes; an org's scope (`org:acme`) covers its teams, and an entry starting `-` (`-team:acme/eng`, `-team:acme/*`) leaves scopes out. A night's pass that was cut off or left work goes on in later passes that day (hourly, once the window has closed) until nothing is left or the scope's passes made `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` calls that day. Once a night the dream also merges a team's standing rules that say the same thing and rewrites garbled ones, each new sentence held to the share pass's check (words used by `share_people` of the people whose notes it cites); replaced rules end for everyone, restorable, never deleted. Then items of the team's task notes that only restate a standing rule are taken out, as a new version of each note (the old one stays). |
+| `AMPUP_MEMORY_DREAM_SCHEDULER` (`internal`), `AMPUP_MEMORY_DREAM_JOB_TEMPLATE` | What starts passes: `internal`, this server; `kubernetes`, a CronJob. The template is the pod template file dreams are launched from as Kubernetes Jobs, in the pod's own namespace. |
+| `AMPUP_MEMORY_PRUNE` (`on`) | Retire stored text that its replacement holds whole, with 30 days to undo it: `on`, `dry-run` (plan and log only) or `off`. An org's or team's `prune` turns it on or off for them, but not over `off`. |
 | `AMPUP_MEMORY_DREAM_WAIT_DAYS` (7) | How long a decision the dream was unsure of waits for review. Once it has waited this long with no one applying or dismissing it, it applies on its own, recorded on Review as applied automatically (by `memstore:dream-wait`, with when and the days it waited); an admin may still undo it. `0` or `off`: it waits for a person however long. |
 
 ## Identity

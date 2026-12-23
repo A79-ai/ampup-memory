@@ -95,7 +95,7 @@ fn max_per_day() -> usize {
 /// The server's share of new sessions in the holdout arm: `AMPUP_MEMORY_ADVICE_HOLDOUT`, 0 to 1, default 0. A
 /// scope's own `advice_holdout` setting wins over it ([`advice_holdout_in`]).
 pub fn holdout_share() -> f64 {
-    share("AMPUP_MEMORY_ADVICE_HOLDOUT", 0.0)
+    crate::settings::ADVICE_HOLDOUT.get()
 }
 
 /// The share of `scope`'s new sessions in the holdout arm: its team's or org's `advice_holdout` setting
@@ -105,17 +105,11 @@ pub fn advice_holdout_in(dir: &Directory, scope: &Scope) -> f64 {
         .map_or_else(holdout_share, |h| h.clamp(0.0, 1.0))
 }
 
-/// The server's share of new sessions in the handover's holdout arm: `AMPUP_MEMORY_HANDOVER_HOLDOUT`, 0 to 1,
-/// default 0. A scope's own `handover_holdout` setting wins over it ([`handover_holdout_in`]).
-pub fn handover_holdout_share() -> f64 {
-    share("AMPUP_MEMORY_HANDOVER_HOLDOUT", 0.0)
-}
-
 /// The share of `scope`'s new sessions handed none of their person's recent sessions ([`hand_over`]): its team's or
-/// org's `handover_holdout` setting (`Directory::handover_holdout`), else the server's ([`handover_holdout_share`]).
+/// org's `handover_holdout` setting (`Directory::handover_holdout`), else none.
 pub fn handover_holdout_in(dir: &Directory, scope: &Scope) -> f64 {
     dir.handover_holdout(scope)
-        .map_or_else(handover_holdout_share, |h| h.clamp(0.0, 1.0))
+        .map_or(0.0, |h| h.clamp(0.0, 1.0))
 }
 
 /// The arm a session is handed nothing memory holds in ([`holdout_share`], [`ARM_VERSION`]), and the handover arm a
@@ -220,41 +214,27 @@ pub async fn held_out(
         .map(|l| l.session.is_some_and(|s| s.arm == HOLDOUT))
 }
 
-fn share(var: &str, default: f64) -> f64 {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .map_or(default, |s| s.clamp(0.0, 1.0))
-}
-
 /// The people a note must have helped before `scope` reports it ratified ([`Tally::ratified`]; a team note must also
 /// be backed by outcomes or people: [`crate::advice::team_ratified`]): its team's or org's `advice_evidence` setting
 /// (`Directory::advice_evidence`), else the server's `AMPUP_MEMORY_ADVICE_EVIDENCE`, default 3 (0: every note's
 /// evidence is enough). Reported only: every note is served whatever its tally.
 pub fn min_evidence(dir: Option<&Directory>, scope: &Scope) -> usize {
     dir.and_then(|d| d.advice_evidence(scope))
-        .unwrap_or_else(|| {
-            std::env::var("AMPUP_MEMORY_ADVICE_EVIDENCE")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(3)
-        })
+        .unwrap_or_else(|| crate::settings::ADVICE_EVIDENCE.get())
 }
 
 /// The people whose runs a team note, and each of its items, is learned from in `scope`
-/// ([`crate::advice`]): its team's or org's `advice_learn_people` setting, else the server's
-/// `AMPUP_MEMORY_ADVICE_LEARN_PEOPLE`, default 2, never below 2. Apart from [`min_evidence`]: an org that serves every
+/// ([`crate::advice`]): its team's or org's `advice_learn_people` setting, else
+/// [`LEARN_PEOPLE`], and never below it. Apart from [`min_evidence`]: an org that serves every
 /// note (0 there) still learns no team note from one person's traces.
 pub fn min_learn_people(dir: Option<&Directory>, scope: &Scope) -> usize {
     dir.and_then(|d| d.advice_learn_people(scope))
-        .unwrap_or_else(|| {
-            std::env::var("AMPUP_MEMORY_ADVICE_LEARN_PEOPLE")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(2)
-        })
-        .max(2)
+        .unwrap_or(LEARN_PEOPLE)
+        .max(LEARN_PEOPLE)
 }
+
+/// The fewest people a team note is ever learned from, and where no org or team says.
+const LEARN_PEOPLE: usize = 2;
 
 /// [`min_learn_people`] in `scope`, as the directory has it now.
 pub async fn learn_people_bar(store: &Store, scope: &Scope) -> Result<usize> {
@@ -269,27 +249,14 @@ pub async fn evidence_bar(store: &Store, scope: &Scope) -> Result<usize> {
     Ok(min_evidence(Some(&Directory::load(store).await?), scope))
 }
 
-/// How long a session may go without a step before the server ends it: `AMPUP_MEMORY_SESSION_IDLE_SECS`, default
-/// 30 minutes.
-pub fn idle() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_SESSION_IDLE_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1_800),
-    )
-}
+/// How long a session may go without a step before the server ends it.
+pub const IDLE: Duration = Duration::from_secs(1_800);
 
 /// How long after a session's last step the sweep waits to judge it: `AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS`, default
 /// 10 minutes, so what the person did next (their next message, an early PR event) is there for the judge to read
-/// ([`after`]). A session ended idle had its last step the idle time ago ([`idle`]): it is judged at once.
+/// ([`after`]). A session ended idle had its last step the idle time ago ([`IDLE`]): it is judged at once.
 pub fn judge_wait() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(600),
-    )
+    Duration::from_secs(crate::settings::SESSION_JUDGE_WAIT_SECS.get())
 }
 
 /// The most of a person's own ended sessions [`recent`] hands back at a start.
@@ -1485,7 +1452,7 @@ struct HeldTranscript {
 }
 
 impl HeldTranscript {
-    /// What it takes in memory, as [`transcript_budget`] counts it: its body, and the rest of what is held with it.
+    /// What it takes in memory, as [`TRANSCRIPT_BUDGET`] counts it: its body, and the rest of what is held with it.
     fn size(&self) -> usize {
         self.ep.body.len() + self.ep.source.len() + 1_024
     }
@@ -1511,7 +1478,7 @@ struct Transcripts {
 /// Session transcripts not committed yet. A session's end holds its transcript here and returns: [`flush`] commits
 /// them with the session rows, before the rows, so a committed row never names a transcript that isn't. Until then
 /// the transcript is read from here ([`bodies`]), and a held row naming it is not taken for one whose episode is
-/// gone ([`list`]). Bounded in bytes ([`transcript_budget`]). Held in this process, as the rows are: a server
+/// gone ([`list`]). Bounded in bytes ([`TRANSCRIPT_BUDGET`]). Held in this process, as the rows are: a server
 /// stopping flushes both, and one that dies loses the last interval's transcripts with their rows.
 static TRANSCRIPTS: std::sync::LazyLock<parking_lot::Mutex<Transcripts>> =
     std::sync::LazyLock::new(Default::default);
@@ -1522,22 +1489,12 @@ const ROOM_WAIT: Duration = Duration::from_secs(10);
 /// Commits of held transcripts a flush makes at once, each of one catalog, scope and asker ([`commit_held`]).
 const TRANSCRIPT_GROUPS_AT_ONCE: usize = 4;
 
-/// The most bytes of transcripts held at once: `AMPUP_MEMORY_SESSION_TRANSCRIPT_MB`, default 64, read once. Past half
-/// of it a flush starts at once; at it, an end waits for a flush to make room ([`hold_transcript`]).
-fn transcript_budget() -> usize {
-    static BUDGET: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_SESSION_TRANSCRIPT_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(64)
-            << 20
-    });
-    *BUDGET
-}
+/// The most bytes of transcripts held at once. Past half of it a flush starts at once; at it, an end waits for a
+/// flush to make room ([`hold_transcript`]).
+const TRANSCRIPT_BUDGET: usize = 64 << 20;
 
 /// Holds `ep`, session `l`'s transcript (its `asker`'s), for the next [`flush`]. Past half the
-/// [`transcript_budget`] a flush starts at once; at it, this waits for a flush to make room, and is refused for now
+/// [`TRANSCRIPT_BUDGET`] a flush starts at once; at it, this waits for a flush to make room, and is refused for now
 /// ([`EndBusy`]) when none is made in [`ROOM_WAIT`] (the catalog refusing the flush): a burst of ends waits on the
 /// flush instead of holding more. One transcript is always taken, however large.
 async fn hold_transcript(
@@ -1569,7 +1526,7 @@ async fn hold_record(
         asked_at,
         session: session.to_string(),
     };
-    let (size, budget) = (t.size(), transcript_budget());
+    let (size, budget) = (t.size(), TRANSCRIPT_BUDGET);
     let until = tokio::time::Instant::now() + ROOM_WAIT;
     loop {
         let room = ROOM.notified();
@@ -2102,22 +2059,18 @@ pub async fn tag_repos(
 /// it stops a client stuck in a loop from writing or calling the model without end, and nothing else.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Ceiling {
-    /// Mid-session conversation keeps (an episode commit each): `AMPUP_MEMORY_STEP_KEEPS_PER_DAY`, default 20,000.
+    /// Mid-session conversation keeps (an episode commit each): 20,000.
     Keeps,
-    /// Fires (a model call each): `AMPUP_MEMORY_FIRES_PER_DAY`, default 2,000.
+    /// Fires (a model call each): 2,000.
     Fires,
 }
 
 impl Ceiling {
     fn max(self) -> usize {
-        let (var, default) = match self {
-            Ceiling::Keeps => ("AMPUP_MEMORY_STEP_KEEPS_PER_DAY", 20_000),
-            Ceiling::Fires => ("AMPUP_MEMORY_FIRES_PER_DAY", 2_000),
-        };
-        std::env::var(var)
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(default)
+        match self {
+            Ceiling::Keeps => 20_000,
+            Ceiling::Fires => 2_000,
+        }
     }
 }
 
@@ -3514,6 +3467,7 @@ pub async fn advise(
             asked_at,
             conversation,
             None,
+            None,
         )
         .await
     ) {
@@ -3797,7 +3751,9 @@ pub fn conversation_so_far(source: &str) -> bool {
 /// signed `signed`; whether there was one to keep. A hook's `part` of it (what its transcript gained between two
 /// entries) is kept as a document of its own ([`part_key`]), its start and its end where it runs long, and read
 /// stitched with the session's other parts ([`stitched`]); anything else is the whole conversation, its tail, a new
-/// version of [`conversation_key`].
+/// version of [`conversation_key`]. It is dated by when it arrived, which a delete by its source goes by
+/// ([`crate::retracted`]): past any delete of it this server knows of, though the clock that delete was timed by is
+/// ahead of this one's; or, where it says some of what `arrived` before it, by that.
 #[allow(clippy::too_many_arguments)]
 async fn keep_conversation(
     store: &Store,
@@ -3809,6 +3765,7 @@ async fn keep_conversation(
     asked_at: i64,
     conversation: Option<&str>,
     part: Option<Part>,
+    arrived: Option<i64>,
 ) -> Result<bool> {
     let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) else {
         return Ok(false);
@@ -3818,7 +3775,7 @@ async fn keep_conversation(
         None => tail(c, MAX_TRANSCRIPT),
     });
     let acl: Vec<&str> = s.acl.iter().map(String::as_str).collect();
-    let ep = Episode::sourced(
+    let mut ep = Episode::sourced(
         &format!("{signed}{}{id}:conversation", crate::SESSION_SOURCE),
         body.as_bytes(),
         &acl,
@@ -3836,6 +3793,14 @@ async fn keep_conversation(
     // their org), and until then its readers read it from the buffer ([`held_conversation`]).
     if s.conversation.as_deref() != Some(ep.episode_id.as_str()) {
         let ep_id = ep.episode_id.clone();
+        ep.occurred_at = match arrived {
+            // Newer than the version it may replace.
+            Some(at) => at + 1,
+            None => {
+                let deleted = store.source_deleted_at(scope, &ep.source).await?;
+                ep.occurred_at.max(deleted.map_or(i64::MIN, |t| t + 1))
+            }
+        };
         hold_record(store, scope, who.user(), asked_at, id, ep).await?;
         s.conversation = Some(ep_id.into());
     }
@@ -3934,7 +3899,7 @@ pub(crate) async fn commit_unless_held(
 /// so a slot is let go in milliseconds; it still bounds the copies a burst of ends makes at once of what they were
 /// sent (a whole conversation each, before its tail is kept), and an end waiting for room among the held
 /// transcripts waits in its slot, so the ends behind it are refused for now ([`EndBusy`]) rather than queued. What
-/// the ends hold until the flush is bounded apart, in bytes ([`transcript_budget`]).
+/// the ends hold until the flush is bounded apart, in bytes ([`TRANSCRIPT_BUDGET`]).
 fn ends_at_once() -> usize {
     static AT_ONCE: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::settings::SESSION_ENDS_AT_ONCE.get());
@@ -4224,6 +4189,8 @@ struct Kept {
     part: Part,
     episode: String,
     gone: bool,
+    /// When it arrived ([`keep_conversation`]).
+    at: i64,
 }
 
 /// The parts of session `id`'s conversation on main as `vis` holds them.
@@ -4233,9 +4200,11 @@ fn parts_in(vis: &crate::Vis, id: &str) -> Vec<Kept> {
         .filter_map(|(k, versions)| {
             // Newest first.
             let here = versions.iter().find(|v| !vis.is_gone(v));
+            let episode = here.or(versions.first())?.to_string();
             Some(Kept {
                 part: part_of(id, k)?,
-                episode: here.or(versions.first())?.to_string(),
+                at: vis.version_occurred(k, &episode)?,
+                episode,
                 gone: here.is_none(),
             })
         })
@@ -4243,10 +4212,10 @@ fn parts_in(vis: &crate::Vis, id: &str) -> Vec<Kept> {
 }
 
 /// The parts this server committed that main's last state may not hold yet, by server, namespace and session, each
-/// with when: a read may be answered from the state before a commit ([`Store::lagging_visibility`]), and a part it
-/// doesn't show would be taken for lost and kept again. Only what [`placed`] reads, and only until the state holds
-/// it, which says from then on whether it was taken away; at most [`LANDED_FOR`].
-type Landed = std::collections::HashMap<(usize, String, String), Vec<(Part, String, i64)>>;
+/// with when it arrived and when it was committed: a read may be answered from the state before a commit
+/// ([`Store::lagging_visibility`]), and a part it doesn't show would be taken for lost and kept again. Only what
+/// [`placed`] reads, and only until the state holds it, which says from then on whether it was taken away; at most [`LANDED_FOR`].
+type Landed = std::collections::HashMap<(usize, String, String), Vec<(Part, String, i64, i64)>>;
 static LANDED: std::sync::LazyLock<std::sync::Mutex<Landed>> =
     std::sync::LazyLock::new(Default::default);
 const LANDED_FOR: Duration = Duration::from_secs(3600);
@@ -4256,14 +4225,14 @@ fn note_landed(store: &Store, scope: &Scope, episodes: &[Episode]) {
     let now = now_micros();
     let mut all = LANDED.lock().unwrap();
     all.retain(|_, v| {
-        v.retain(|(_, _, at)| now - at < LANDED_FOR.as_micros() as i64);
+        v.retain(|(.., at)| now - at < LANDED_FOR.as_micros() as i64);
         !v.is_empty()
     });
     for e in episodes {
         if let Some((session, part)) = e.document.as_deref().and_then(session_part) {
             all.entry((store.server_id(), scope.namespace(), session.to_string()))
                 .or_default()
-                .push((part, e.episode_id.clone(), now));
+                .push((part, e.episode_id.clone(), e.occurred_at, now));
         }
     }
 }
@@ -4275,11 +4244,12 @@ fn landed_since(store: &Store, scope: &Scope, vis: &crate::Vis, id: &str) -> Vec
     let Some(v) = all.get_mut(&key) else {
         return vec![];
     };
-    v.retain(|(_, e, _)| vis.document_of(e).is_none());
-    let kept = v.iter().map(|(part, e, _)| Kept {
+    v.retain(|(_, e, ..)| vis.document_of(e).is_none());
+    let kept = v.iter().map(|(part, e, at, _)| Kept {
         part: *part,
         episode: e.clone(),
         gone: false,
+        at: *at,
     });
     kept.collect()
 }
@@ -4296,12 +4266,16 @@ impl Part {
     }
 }
 
+/// A part to keep and its text, with when the first of the parts it says some of again arrived: a delete that takes
+/// that one takes this one too. None: it says nothing the memory has.
+type Piece = (Part, String, Option<i64>);
+
 /// Where a hook's part goes ([`placed`]).
 struct Placed {
     /// The part kept from its start, with what that one's hook had left out ([`filled`]).
-    fill: Option<(Part, String)>,
+    fill: Option<Piece>,
     /// What of it the memory doesn't have yet, and the entries that is. None: nothing to keep.
-    gain: Option<(Part, String)>,
+    gain: Option<Piece>,
     /// How far the memory has the conversation on main, from where the part starts.
     kept_to: u64,
 }
@@ -4331,16 +4305,26 @@ async fn placed(
         .iter()
         .map(|k| ((k.part.from, k.part.to), (k.episode.clone(), k.gone)))
         .collect();
+    let mut arrived: Vec<(Part, i64)> = main
+        .iter()
+        .filter(|k| !k.gone)
+        .map(|k| (k.part, k.at))
+        .collect();
     let mut held = std::collections::HashSet::new();
     for (k, ep) in held_conversation(store, scope, Some(who), id) {
         if let Some(h) = part_of(id, &k) {
             held.insert((h.from, h.to));
+            arrived.push((h, ep.occurred_at));
             let e = have.entry((h.from, h.to)).or_default();
             if !e.1 {
                 e.0 = ep.episode_id.clone();
             }
         }
     }
+    let first_arrived = |p: Part| {
+        let over = arrived.iter().filter(|(a, _)| a.overlaps(&p));
+        over.map(|(_, at)| *at).min()
+    };
     // Where the last forgotten part among the entries of `p` ends.
     let over_gone = |p: Part| {
         main.iter()
@@ -4382,13 +4366,11 @@ async fn placed(
         let ((from, to), _) = have
             .range((p.from, p.from + 1)..=(p.from, p.to))
             .next_back()?;
-        Some((
-            Part {
-                from: *from,
-                to: *to,
-            },
-            t,
-        ))
+        let part = Part {
+            from: *from,
+            to: *to,
+        };
+        Some((part, t, first_arrived(part)))
     });
     let rest = texts.and_then(|t| match gained(&said, &t) {
         Some(rest) => Some(rest.to_string()),
@@ -4416,7 +4398,7 @@ async fn placed(
         },
         None => Placed {
             fill,
-            gain: Some((part, text)),
+            gain: Some((part, text, first_arrived(part))),
             kept_to: reach(p.from),
         },
     })
@@ -4760,20 +4742,15 @@ pub async fn keep(
         Some(mut p) => (p.fill.take(), Some(p)),
         None => (None, None),
     };
-    let (conversation, part) = match placed {
-        None => (Some(conversation.to_string()), None),
-        Some(p) => p.gain.map(|(p, t)| (t, p)).unzip(),
+    let gain = match placed {
+        None => Some((conversation.to_string(), None, None)),
+        Some(p) => p.gain.map(|(p, t, at)| (t, Some(p), at)),
     };
     // The usage so far is kept with an unchanged conversation too, but never reopens one the server ended idle: only
     // more conversation does.
     let mut kept = false;
-    for (said, part) in [
-        fill.map(|(p, t)| (t, Some(p))),
-        conversation.map(|c| (c, part)),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    let fill = fill.map(|(p, t, at)| (t, Some(p), at));
+    for (said, part, arrived) in [fill, gain].into_iter().flatten() {
         kept |= Box::pin(keep_conversation(
             store,
             scope,
@@ -4784,6 +4761,7 @@ pub async fn keep(
             asked_at,
             Some(&said),
             part,
+            arrived,
         ))
         .await?;
     }
@@ -4916,7 +4894,7 @@ fn asked_in<R>(scope: &Scope, who: &Principal, id: &str, f: impl FnOnce(&mut Ask
     let key = format!("{scope}\0{}\0{id}", who.user());
     let mut all = ASKED.lock().unwrap();
     if all.len() >= MAX_TRACKED {
-        all.retain(|_, a| a.used.elapsed() < idle());
+        all.retain(|_, a| a.used.elapsed() < IDLE);
         if all.len() >= MAX_TRACKED {
             let mut by_age: Vec<_> = all.iter().map(|(k, a)| (a.used, k.clone())).collect();
             by_age.sort();
@@ -5004,7 +4982,7 @@ pub fn owe_notes(scope: &Scope, who: &Principal, id: &str) {
     asked_in(scope, who, id, |a| a.notes_owed = true);
 }
 
-/// Advice a hook's call in a session found after the hook stopped waiting for it ([`event_route_wait`], the hook's
+/// Advice a hook's call in a session found after the hook stopped waiting for it ([`EVENT_ROUTE_WAIT`], the hook's
 /// whole wait in the server): the session's next hook call that has nothing to say hands it on instead.
 #[derive(Clone, Debug)]
 pub struct Late {
@@ -5289,21 +5267,16 @@ pub enum Useful {
     WhenMismatch,
 }
 
-/// `AMPUP_MEMORY_ADVICE_USEFUL_MIN`: how useful the decisions model must find a note routed afresh at a hook's step
-/// for it to be served there ([`useful`], default 0.5). It was 0.4: on one production org from 11-04 to 11-19, 14 of
+/// How useful the decisions model must find a note routed afresh at a hook's step for it to be served there
+/// ([`useful`]). It was 0.4: on one production org from 11-04 to 11-19, 14 of
 /// the 25 hand-ons a judge read with the message they were handed at were for another task (a request to resolve
 /// review comments handed a note on investigating incidents), 8 of them scored 0.40 to 0.49, and every one judged
 /// to fit scored 0.5 or more.
-pub fn useful_min() -> f64 {
-    std::env::var("AMPUP_MEMORY_ADVICE_USEFUL_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0.5)
-}
+pub const USEFUL_MIN: f64 = 0.5;
 
 /// How useful the decisions model must find the lines of a note the session was served for a hook's step to hand
-/// them on ([`useful`]): `AMPUP_MEMORY_ADVICE_HAND_ON_MIN` (0.6) at a step a new message from the user came with,
-/// `AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN` (0.7) at one where the agent only moves on to its next step.
+/// them on ([`useful`]): 0.6 at a step a new message from the user came with, 0.7 at one where
+/// the agent only moves on to its next step.
 ///
 /// At 0.5 a step handed far more than it should. Replaying 332 real hook steps with their live state rebuilt (task,
 /// conversation end, `asked`, the note's `When` and the lines picked), the small decisions model handed lines on at
@@ -5318,21 +5291,14 @@ pub fn useful_min() -> f64 {
 /// sessions, and on 38 steps set aside while the bars were chosen, 16 hand-ons to 4 and kappa 0.02 to 0.28. A
 /// question reworded to ask about the very next step, or about what the agent would otherwise miss, did no
 /// better than these bars at any setting tried. A note routed afresh at a step was not in the replay and keeps
-/// [`useful_min`].
+/// [`USEFUL_MIN`].
 pub fn hand_on_min(asked: &crate::advice_route::Asked) -> f64 {
-    let (var, default) = match asked.no_user_message {
-        true => ("AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN", 0.7),
-        false => ("AMPUP_MEMORY_ADVICE_HAND_ON_MIN", 0.6),
-    };
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
+    if asked.no_user_message { 0.7 } else { 0.6 }
 }
 
 /// Whether `advice`, found for the agent's `task` and the end of its `conversation`, is relevant to what it is
 /// doing now and would help it next: a decisions model answers, and advice it scores below `min` is dropped
-/// ([`useful_min`] for a note routed afresh at a step, [`hand_on_min`] for the lines of one already served). With no decisions model, or none that answers, nothing is served: advice no one checked stays out of
+/// ([`USEFUL_MIN`] for a note routed afresh at a step, [`hand_on_min`] for the lines of one already served). With no decisions model, or none that answers, nothing is served: advice no one checked stays out of
 /// the way.
 ///
 /// With the `When` of the note the advice comes from, the same call also asks whether the agent's step is in that
@@ -5412,9 +5378,9 @@ pub async fn useful(
         );
         crate::advice_lookups::when_fitted(pw, ph);
         let (when_min, withhold_min, arrival_min) = (
-            crate::advice_route::when_min(),
-            crate::advice_route::withhold_min(),
-            crate::advice_route::arrival_min(),
+            crate::advice_route::WHEN_MIN,
+            crate::advice_route::WITHHOLD_MIN,
+            crate::advice_route::ARRIVAL_MIN,
         );
         eprintln!(
             "advice useful: {p:.2} (bar {min}), its When {pw:.2} (bar {when_min}){}{}",
@@ -5496,6 +5462,7 @@ pub async fn revisit(
         s,
         asked_at,
         conversation,
+        None,
         None,
     ))
     .await?
@@ -5760,16 +5727,9 @@ pub struct Fired {
     pub kept_to: Option<u64>,
 }
 
-/// Whether a `block` op is served as one: `AMPUP_MEMORY_ADVICE_BLOCK=on`. Off (the default), a block is served
-/// as an inform: a wrong block costs the agent the call, and the judge that would catch it isn't validated
-/// yet.
-pub fn block_enabled() -> bool {
-    std::env::var("AMPUP_MEMORY_ADVICE_BLOCK").is_ok_and(|v| v.trim() == "on")
-}
-
 /// Whether `tool` hands in the agent's final answer (`claude -p --json-schema`'s StructuredOutput): the run
-/// ends with it, so an inform there is never read. What fires before one is served as a block, once a session,
-/// [`block_enabled`] or not: a wrong one costs a turn, and the second try goes ahead.
+/// ends with it, so an inform there is never read. What fires before one is served as a block, once a session:
+/// a wrong one costs a turn, and the second try goes ahead.
 pub fn final_answer(tool: &str) -> bool {
     tool == "StructuredOutput"
 }
@@ -5809,8 +5769,9 @@ pub fn stopped(l: &Logged) -> Result<Fired> {
 /// An event's advice step of open session `l`: the note last served in the session (none served, nothing to
 /// say) has its Triggers matched against the event; one matching, the router `cx` reads the note's Triggers
 /// and Pitfalls with the event and answers an op, recorded on the session as a fire. A block is served as an
-/// inform unless [`block_enabled`], and before a [`final_answer`] any op is a block, once. Never routes a new situation: an event serves nothing the session wasn't
-/// already served. The router is waited for [`event_route_wait`] at most ([`final_route_wait`] before a final
+/// inform (a wrong block costs the agent the call, and the judge that would catch it isn't validated yet), and before
+/// a [`final_answer`] any op is a block, once. Never routes a new situation: an event serves nothing the session wasn't
+/// already served. The router is waited for [`EVENT_ROUTE_WAIT`] at most ([`FINAL_ROUTE_WAIT`] before a final
 /// answer): an op it gives later is recorded all the same, and handed on, as an inform, by the session's next event
 /// that has nothing to say.
 pub async fn fire(
@@ -5907,12 +5868,12 @@ async fn fire_now(
         event.kind
     );
     // The router's answer, recorded on the session, on a task of its own: the hook waits for it only so long
-    // ([`event_route_wait`]), and one given later is recorded all the same and handed on with the session's next
+    // ([`EVENT_ROUTE_WAIT`]), and one given later is recorded all the same and handed on with the session's next
     // event that has nothing to say ([`hand_late`]).
     let final_one = tool.is_some_and(final_answer) && event.kind == "pre_tool";
     let wait = match final_one {
-        true => final_route_wait(),
-        false => event_route_wait(),
+        true => FINAL_ROUTE_WAIT,
+        false => EVENT_ROUTE_WAIT,
     };
     let routing = Routing {
         store: store.clone(),
@@ -5980,27 +5941,13 @@ async fn fire_now(
     }
 }
 
-/// How long an event's advice step waits for the router: `AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS` (default 800). The hook
-/// that sent the event waits on the step; the router took 5 to 8 s on a busy deployment.
-pub fn event_route_wait() -> Duration {
-    wait_ms("AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS", 800)
-}
+/// How long an event's advice step waits for the router. The hook that sent the event waits on the step; the router
+/// took 5 to 8 s on a busy deployment.
+pub const EVENT_ROUTE_WAIT: Duration = Duration::from_millis(800);
 
-/// How long the event before a [`final_answer`] waits for the router: `AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS` (default
-/// 6,000), inside the 7 s its hook gives it. No event comes after a final answer to hand a later op on with, and
-/// what fires there is the session's one block.
-pub fn final_route_wait() -> Duration {
-    wait_ms("AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS", 6_000)
-}
-
-fn wait_ms(var: &str, default: u64) -> Duration {
-    Duration::from_millis(
-        std::env::var(var)
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(default),
-    )
-}
+/// How long the event before a [`final_answer`] waits for the router, inside the 7 s its hook gives it. No event comes
+/// after a final answer to hand a later op on with, and what fires there is the session's one block.
+pub const FINAL_ROUTE_WAIT: Duration = Duration::from_secs(6);
 
 /// An event's call to the router ([`fire`]), with what it needs to read the answer and record it on its own.
 struct Routing {
@@ -6055,14 +6002,7 @@ impl Routing {
             text = then;
         }
         let op = match v["op"].as_str() {
-            Some("block") if !text.is_empty() => {
-                if block_enabled() {
-                    Op::Block
-                } else {
-                    Op::Inform
-                }
-            }
-            Some("inform") if !text.is_empty() => Op::Inform,
+            Some("block" | "inform") if !text.is_empty() => Op::Inform,
             _ => Op::None,
         };
         let op = match tool {
@@ -6403,7 +6343,7 @@ pub async fn end(
     // One the sweep ended idle ended when it went idle, its idle time after its last step, not when a sweep came to
     // it: the person's next message is read against its last step ([`last_step`]).
     s.ended_at = Some(match args.is_null() {
-        true => (l.updated_at + idle().as_micros() as i64).min(now_micros()),
+        true => (l.updated_at + IDLE.as_micros() as i64).min(now_micros()),
         false => now_micros(),
     });
     // What its model calls used, from its hook client (the server drops it from anyone else's end).
@@ -7486,7 +7426,7 @@ fn verdicts(
 /// How soon after a session's last step its person's next session may begin to count as their next message
 /// ([`after`]): within the idle time ([`idle`]), as close as a step of the session itself could have come.
 fn next_within() -> i64 {
-    idle().as_micros() as i64
+    IDLE.as_micros() as i64
 }
 
 /// Whether session `l` still waits to be graded and judged: its last step is newer than `settled` ([`judge_wait`]), so
@@ -7531,23 +7471,16 @@ fn last_step(l: &Logged) -> i64 {
     let s = l.session.as_ref().expect("a session");
     let end = s.ended_at.unwrap_or(l.updated_at);
     match s.ended() {
-        Some(Ended::Idle) => (end - idle().as_micros() as i64).max(l.asked_at),
+        Some(Ended::Idle) => (end - IDLE.as_micros() as i64).max(l.asked_at),
         Some(Ended::Agent | Ended::Discarded | Ended::Empty | Ended::Cut) | None => end,
     }
 }
 
 /// How long after a session of one request its person's next session in the same client may grade it
-/// ([`grade_tasks`]): `AMPUP_MEMORY_NEXT_SESSION_SECS`, default a day. A client without hooks (claude.ai) keeps a
+/// ([`grade_tasks`]), in microseconds: a day. A client without hooks (claude.ai) keeps a
 /// conversation a session, and the person comes back to the next one hours later, not within the idle time: in one
 /// deployment, 5 of 34 such sessions had the person's next one within 30 minutes, 23 within a day.
-fn next_session_within() -> i64 {
-    std::env::var("AMPUP_MEMORY_NEXT_SESSION_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(86_400)
-        .max(idle().as_secs() as i64)
-        * 1_000_000
-}
+const NEXT_SESSION_WITHIN: i64 = 86_400 * 1_000_000;
 
 /// The person's next message after session `l`: the opening ask of the first of their own sessions in `all` begun
 /// after its last step (a sweep's span before it, which the idle end's time is uncertain by) and within `within` of
@@ -7769,19 +7702,12 @@ const NEXT_MOVES: [(&str, &str); 5] = [
 /// with 6 (graded again on Claude Haiku 5.5); with the notes kept from people's own messages as well, through sharing
 /// (2 people, the share's word check) and serving as it is, the lesson reached the session before the correction in 58
 /// of them with 5 and in 85 with 6. A session graded by an earlier version is graded again ([`regrade`]), so the yeses
-/// and rules of its last [`regrade_within`] teach too.
+/// and rules of its last [`REGRADE_WITHIN`] teach too.
 const GRADER: u64 = 6;
 
-/// How long after a session ended its requests graded by an earlier [`GRADER`] are graded again:
-/// `AMPUP_MEMORY_REGRADE_DAYS`, default 30. Older grades stand.
-fn regrade_within() -> i64 {
-    let days: i64 = std::env::var("AMPUP_MEMORY_REGRADE_DAYS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(30)
-        .max(0);
-    days * 24 * 3600 * 1_000_000
-}
+/// How long after a session ended its requests graded by an earlier [`GRADER`] are graded again,
+/// in microseconds: 30 days. Older grades stand.
+const REGRADE_WITHIN: i64 = 30 * 24 * 3600 * 1_000_000;
 
 /// Whether a session's grades `tasks` came from the current [`GRADER`].
 fn graded_now(tasks: &Value) -> bool {
@@ -7789,10 +7715,10 @@ fn graded_now(tasks: &Value) -> bool {
 }
 
 /// Whether a session with verdicts `v`, ended at `ended_at` (micros), is to be graded again at `now`: its requests
-/// were graded by an earlier [`GRADER`] and it ended within [`regrade_within`].
+/// were graded by an earlier [`GRADER`] and it ended within [`REGRADE_WITHIN`].
 fn regrade(v: &Value, ended_at: Option<i64>, now: i64) -> bool {
     v.get("tasks").is_some_and(|t| !graded_now(t))
-        && ended_at.is_some_and(|e| now - e <= regrade_within())
+        && ended_at.is_some_and(|e| now - e <= REGRADE_WITHIN)
 }
 
 /// How sure the decisions model must be of a request's grade for advice to learn from it ([`Grader::Decided`]).
@@ -7838,7 +7764,7 @@ pub(crate) async fn grade_tasks(
     // session of one request (a client without hooks keeps a conversation a session) waits up to a day for the
     // person's next one in the same client.
     let (within, same_client) = match asks.len() {
-        1 => (next_session_within(), true),
+        1 => (NEXT_SESSION_WITHIN, true),
         _ => (next_within(), false),
     };
     let next = next_message(l, all, within, same_client);
@@ -8320,15 +8246,11 @@ fn cut_off_by_limit(body: &str) -> bool {
 /// How many times the judge is asked about a session before its failing to answer stands ([`judge_failed`]).
 const JUDGE_TRIES: u64 = 5;
 
-/// How long after a judge that failed the sweep asks again: `AMPUP_MEMORY_SESSION_JUDGE_RETRY_SECS`, default an
-/// hour, doubled after each further failure, so [`JUDGE_TRIES`] span most of a day: an outage of the judge model
+/// How long after a judge that failed the sweep asks again: an hour, doubled after each further failure, so
+/// [`JUDGE_TRIES`] span most of a day: an outage of the judge model
 /// is waited out rather than costing every session its verdict.
 fn judge_retry(tries: u64) -> Duration {
-    let first = std::env::var("AMPUP_MEMORY_SESSION_JUDGE_RETRY_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(3_600u64);
-    Duration::from_secs(first.saturating_mul(1 << tries.saturating_sub(1).min(16)))
+    Duration::from_secs(3_600u64.saturating_mul(1 << tries.saturating_sub(1).min(16)))
 }
 
 /// The verdicts of session `s`'s judge that failed (its model call failed, or its reply held no verdict), saying
@@ -8477,8 +8399,8 @@ pub async fn sweep(
     let (mut tried, mut rejudged, mut regraded, mut synced, mut counted) = (0, 0, 0, 0, 0);
     let before = now_micros() - idle.as_micros() as i64;
     let settled = now_micros() - judge_wait().as_micros() as i64;
-    // What the served-fact checks do here (`crate::served_checks::Mode`): read once a sweep.
-    let fact_checks = crate::served_checks::Mode::of(store, scope).await;
+    // Whether served facts are checked here: read once a sweep.
+    let fact_checks = crate::served_checks::on(store, scope).await;
     let sessions: Vec<Arc<Logged>> =
         list_where(store, scope, |l| l.kind.as_deref() == Some(KIND)).await?;
     // The copies their harness ended ([`open_named`]): the session each was opened for joins it at this sweep, not
@@ -8618,7 +8540,7 @@ pub async fn sweep(
         // The facts served in it, checked against how it went once it settled (`crate::served_checks`): a person's
         // session, not a program's or an eval's, and only where advice learns: a team that turned learning off sends
         // no transcript to a model. Once checked, what it served is no longer held, so a later sweep asks nothing.
-        let checkable = fact_checks != crate::served_checks::Mode::Off
+        let checkable = fact_checks
             && learning
             && s.ended_at.is_some()
             && !automated(&l)
@@ -8848,10 +8770,10 @@ impl Tally {
     }
 
     /// The note's value by the outcomes people gave ([`checked_outcome`]): the success rate of the sessions it was
-    /// served in less that of the sessions it was withheld from, once each side has [`proof_sessions`] of them.
+    /// served in less that of the sessions it was withheld from, once each side has [`PROOF_SESSIONS`] of them.
     /// None until then.
     pub fn checked_value(&self) -> Option<f64> {
-        let n = proof_sessions();
+        let n = PROOF_SESSIONS;
         let (served, withheld) = (
             self.checked_served_succeeded + self.checked_served_failed,
             self.checked_withheld_succeeded + self.checked_withheld_failed,
@@ -9028,14 +8950,8 @@ pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
 }
 
 /// Sessions each side of a note's holdout comparison needs, by outcomes people gave, before it can prove the note
-/// ([`Tally::proven`]): `AMPUP_MEMORY_ADVICE_PROOF_SESSIONS`, default 5, at least 1.
-pub fn proof_sessions() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_PROOF_SESSIONS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(5)
-        .max(1)
-}
+/// ([`Tally::proven`]).
+pub const PROOF_SESSIONS: usize = 5;
 
 /// How session `l` turned out by what a person did, not by the judge's reading of it: the person's rating of it,
 /// else their next moves ([`graded_tasks`], [`by_requests`]): failed when they corrected more requests than they
@@ -9138,8 +9054,8 @@ pub fn evidence_of(log: &[Arc<Logged>]) -> BTreeMap<String, Tally> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BY_PEOPLE, GRADER, JUDGE_READ, Logged, OUTCOME_READ, SessionPart, by_requests, judged,
-        outcome_shown, regrade, regrade_within, settled, sync_outcome, verdicts,
+        BY_PEOPLE, GRADER, JUDGE_READ, Logged, OUTCOME_READ, REGRADE_WITHIN, SessionPart,
+        by_requests, judged, outcome_shown, regrade, settled, sync_outcome, verdicts,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -9296,7 +9212,7 @@ mod tests {
 
     #[test]
     fn grades_from_an_earlier_grader_are_redone_while_recent() {
-        let now = 100 * regrade_within();
+        let now = 100 * REGRADE_WITHIN;
         let day = 24 * 3600 * 1_000_000;
         let old = json!({"tasks": {"of": "e", "graded": []}});
         let current = json!({"tasks": {"of": "e", "graded": [], "v": GRADER}});
@@ -9306,7 +9222,7 @@ mod tests {
         // Graded by this grader: not again.
         assert!(!regrade(&current, Some(now - day), now));
         // Ended before the window: its grades stand.
-        assert!(!regrade(&old, Some(now - regrade_within() - day), now));
+        assert!(!regrade(&old, Some(now - REGRADE_WITHIN - day), now));
         // Never graded, or not ended: nothing to grade again.
         assert!(!regrade(&ungraded, Some(now - day), now));
         assert!(!regrade(&old, None, now));

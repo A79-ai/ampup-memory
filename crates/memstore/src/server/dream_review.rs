@@ -21,7 +21,7 @@
 //!   `apply_dream_decision` applies one waiting (or one undone or dismissed before, or one the dream released once
 //!   what it rests on is readable by its audience again: no pass decides it again, its parts being weighed). A
 //!   released share stays released: what it rests on was forgotten or deleted.
-//! - `dream_now`: a pass over the scope now, within the dream's budget (`AMPUP_MEMORY_DREAM_CALLS`) and under its scope
+//! - `dream_now`: a pass over the scope now, within the dream's budget ([`dream::Budget`]) and under its scope
 //!   lock, in the background.
 //!
 //! A decision applies to whoever may read its record (an ending's closure and a name's facts cite it, a link is
@@ -1255,7 +1255,7 @@ pub async fn pass_report(store: &Store, scope: &Scope, passes: usize) -> Result<
 /// last pass here (`here`, [`dream::last_pass`]) and the last that failed here.
 fn dreaming(scope: &Scope, here: Option<(i64, Value)>) -> Value {
     let key = scope.to_string();
-    let available = dream::internal_scheduler().unwrap_or(false)
+    let available = dream::internal_scheduler()
         && crate::extract::Extractor::dream_from_env()
             .ok()
             .flatten()
@@ -1473,18 +1473,7 @@ pub const AUTO_BY: &str = "memstore:dream-wait";
 /// How long a decision the model was unsure of waits for a person before it applies on its own
 /// (`AMPUP_MEMORY_DREAM_WAIT_DAYS`, default 7 days; `0` or `off`: it waits for a person however long).
 pub fn waited_days() -> Option<u64> {
-    match std::env::var("AMPUP_MEMORY_DREAM_WAIT_DAYS") {
-        Ok(v) if v.trim() == "off" => None,
-        Ok(v) => match v.trim().parse::<u64>() {
-            Ok(0) => None,
-            Ok(n) => Some(n),
-            Err(_) => {
-                eprintln!("AMPUP_MEMORY_DREAM_WAIT_DAYS={v:?} is not a number of days: waiting 7");
-                Some(7)
-            }
-        },
-        Err(_) => Some(7),
-    }
+    Some(crate::settings::DREAM_WAIT_DAYS.get()).filter(|n| *n > 0)
 }
 
 /// Applies each decision of `scope` that has waited for a person at least `days` (its record's `at`) with no one
@@ -1521,7 +1510,7 @@ pub async fn apply_waited(store: &Store, scope: &Scope, days: u64) -> Result<usi
 /// running anywhere holds it, and this one waits its turn), only where this server runs passes itself.
 async fn now(state: &Arc<State>, store: &Store, scope: &Scope, who: &Principal) -> Result<Value> {
     use crate::people::directory::Refused;
-    if !dream::internal_scheduler()? {
+    if !dream::internal_scheduler() {
         return Err(Refused(
             "here the dream runs as scheduled jobs: start a reconcile dream instead".into(),
         )
@@ -1530,7 +1519,7 @@ async fn now(state: &Arc<State>, store: &Store, scope: &Scope, who: &Principal) 
     let Some(ex) = crate::extract::Extractor::dream_from_env()? else {
         return Err(Refused("no dreaming model is configured (AMPUP_MEMORY_DREAM)".into()).into());
     };
-    let budget = dream::Budget::from_env()?;
+    let budget = dream::Budget::default();
     let key = scope.to_string();
     if !RUNNING.lock().unwrap().insert(key.clone()) {
         return Ok(json!({"started": false, "running": true}));

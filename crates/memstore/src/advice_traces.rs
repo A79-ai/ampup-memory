@@ -15,7 +15,7 @@
 //! Each part is an episode of its author's own (source `<signature>advice-trace:<session>`), readable by them alone,
 //! left out of passage search and never extracted; nothing is sent or kept twice (a part sent again is the same
 //! episode), and the export merges a session's parts into its one trace ([`merged`]). One person sends at most
-//! `AMPUP_MEMORY_ADVICE_TRACES_PER_DAY` (100,000) parts a day; past that the server answers 429 and the client sends again
+//! [`MAX_PER_DAY`] parts a day; past that the server answers 429 and the client sends again
 //! later. Forgetting them, a retention policy, offboarding their author and deleting the org remove them as any of
 //! their episodes. Only the org's admins (and the operator) read them all: `/admin {op: "advice_traces"}` answers one
 //! training example per call, the conversation up to and including the call (its `parentUuid` chain, each line with its
@@ -23,9 +23,8 @@
 //! agent's next turn, with the call's ids (its own, its line's and its answer's), its hook's event and `get_advice`'s
 //! input: what joins it to the session's advice lookups (`crate::advice_lookups`), by the session's `thread` and time.
 //!
-//! Off unless the operator turns it on for the org (`Settings::advice_traces`); where the org's setting is unset,
-//! the server's `AMPUP_MEMORY_ADVICE_TRACES` decides (off unless on), which is for a server of one org (a local one):
-//! on a server of many it would keep every org's that never set it. A directory that can't be read keeps nothing.
+//! Off unless the operator turns it on for the org (`Settings::advice_traces`). A directory that can't be read keeps
+//! nothing.
 //! An org whose `pii` setting is on has personal identifiers replaced in what is kept, as in all it stores.
 
 use std::collections::{BTreeMap, HashMap};
@@ -76,7 +75,7 @@ impl std::fmt::Debug for Refused {
 }
 impl std::error::Error for Refused {}
 
-/// A person past the day's most traces ([`max_per_day`]): kept again tomorrow, so the client sends it again.
+/// A person past the day's most traces ([`MAX_PER_DAY`]): kept again tomorrow, so the client sends it again.
 pub struct Limited(pub String);
 impl std::fmt::Display for Limited {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -101,17 +100,9 @@ pub fn is_trace(source: &str) -> bool {
         .is_some_and(|rest| rest.contains(&format!(":{SOURCE}")))
 }
 
-/// Whether `scope` keeps advice traces: its team's or org's setting, else the server's `AMPUP_MEMORY_ADVICE_TRACES`.
+/// Whether `scope` keeps advice traces: its team's or org's setting, off where neither says.
 pub fn keeps(dir: &Directory, scope: &Scope) -> bool {
-    match dir.keeps_advice_traces(scope) {
-        Some(on) => on,
-        None => std::env::var("AMPUP_MEMORY_ADVICE_TRACES").is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "on" | "true" | "yes"
-            )
-        }),
-    }
+    dir.keeps_advice_traces(scope).unwrap_or(false)
 }
 
 /// A session's or a file's id: letters, digits, `-`, `_` and `.`, not starting with `.`.
@@ -347,7 +338,7 @@ pub async fn keep(
     }
     let source = format!("{signed}{SOURCE}{session}");
     let today = sent_today(store, scope, &format!("{signed}{SOURCE}")).await?;
-    if today >= max_per_day() {
+    if today >= MAX_PER_DAY {
         return Err(Limited(format!(
             "{} has sent {today} advice traces in {scope} today, the most a day: it can't be kept right now",
             who.user()
@@ -404,14 +395,9 @@ async fn sent_today(store: &Store, scope: &Scope, prefix: &str) -> Result<usize>
     Ok(n)
 }
 
-/// Most parts of advice traces one person may send in a scope in a day: `AMPUP_MEMORY_ADVICE_TRACES_PER_DAY`, default
-/// 100,000. Each Stop that finds a new ask sends a part, so it counts sends, not sessions.
-fn max_per_day() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_TRACES_PER_DAY")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(100_000)
-}
+/// Most parts of advice traces one person may send in a scope in a day. Each Stop that finds a new ask sends a part, so
+/// it counts sends, not sessions.
+const MAX_PER_DAY: usize = 100_000;
 
 /// The lines on the `parentUuid` chain ending at `end`, in order.
 fn chain<'a>(by_uuid: &HashMap<&str, &'a Value>, end: &'a Value) -> Vec<&'a Value> {

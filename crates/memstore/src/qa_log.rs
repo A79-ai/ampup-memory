@@ -790,7 +790,7 @@ pub async fn runs_cap(store: &Store, scope: &Scope, who: &Principal, adding: usi
 }
 
 /// Refused when `adding` more imported runs would pass the most a scope imports in a day
-/// ([`crate::runs::max_imported_per_day`]), from every import source together. Counted as [`runs_cap`] counts a
+/// ([`crate::runs::MAX_IMPORTED_PER_DAY`]), from every import source together. Counted as [`runs_cap`] counts a
 /// person's, from every row ever written.
 pub async fn imports_cap(store: &Store, scope: &Scope, adding: usize) -> Result<()> {
     let since = now_micros() - DAY_MICROS;
@@ -812,7 +812,7 @@ pub async fn imports_cap(store: &Store, scope: &Scope, adding: usize) -> Result<
             }
         }
     }
-    let max = crate::runs::max_imported_per_day();
+    let max = crate::runs::MAX_IMPORTED_PER_DAY;
     if ids.len() + adding > max {
         return Err(Refused(format!(
             "{} runs were imported into {scope} today: {adding} more would pass the most a day, {max}; import the \
@@ -827,10 +827,7 @@ pub async fn imports_cap(store: &Store, scope: &Scope, adding: usize) -> Result<
 /// Most runs one person may record in a scope in a day: `AMPUP_MEMORY_RUNS_PER_DAY`, default 10,000, so an agent
 /// that records every run it makes, for advice to learn from (`crate::advice`), isn't stopped.
 fn max_runs_per_day() -> usize {
-    std::env::var("AMPUP_MEMORY_RUNS_PER_DAY")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(10_000)
+    crate::settings::RUNS_PER_DAY.get()
 }
 
 /// A run to log ([`log_runs`]).

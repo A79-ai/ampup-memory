@@ -1,6 +1,6 @@
 //! Advice routed for an agent that won't wait long on it. An agent calling `start_session` itself (not a hook,
 //! which waits in a copy no one waits on) gets its answer within [`wait`], and its own `get_advice` within
-//! [`ask_wait`]: the advice step runs as a job of its own, keyed by its session, and one still routing at the end
+//! [`ASK_WAIT`]: the advice step runs as a job of its own, keyed by its session, and one still routing at the end
 //! of the wait goes on. The session's next advice call (any question) hands its outcome on, so the routing's pick
 //! is never lost to a rephrased question.
 
@@ -22,40 +22,30 @@ static JOBS: LazyLock<Mutex<HashMap<(String, String), Job>>> = LazyLock::new(Def
 /// How long an outcome no call takes is kept: an agent that never asks again leaves nothing behind.
 const KEEP: Duration = Duration::from_secs(3_600);
 
-/// How long an agent's `start_session` waits for its opening advice: `AMPUP_MEMORY_ADVICE_WAIT_MS` (default 1,000).
+/// How long an agent's `start_session` waits for its opening advice.
 /// The agent needs its session id to go on; the advice can follow on its next `get_advice`.
 pub fn wait() -> Duration {
-    millis("AMPUP_MEMORY_ADVICE_WAIT_MS", 1_000)
+    Duration::from_millis(crate::settings::fixed("advice_wait_ms", 1_000))
 }
 
-/// How long an agent's own `get_advice`, all of it, waits for routing: `AMPUP_MEMORY_ADVICE_ASK_WAIT_MS` (default
-/// 30,000). The agent asked for the advice before its work, and a host without hooks (ChatGPT, Codex, Claude
+/// How long an agent's own `get_advice`, all of it, waits for routing. The agent asked for the
+/// advice before its work, and a host without hooks (ChatGPT, Codex, Claude
 /// Desktop) has no other way to get it: a second's wait answered nearly every call "still being looked up", as a
 /// route takes 1.5 to 12 s.
-pub fn ask_wait() -> Duration {
-    millis("AMPUP_MEMORY_ADVICE_ASK_WAIT_MS", 30_000)
-}
+pub const ASK_WAIT: Duration = Duration::from_secs(30);
 
-fn millis(var: &str, default: u64) -> Duration {
-    let ms = std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default);
-    Duration::from_millis(ms)
-}
-
-/// Advice routes, any caller's, that took longer than [`ask_wait`]: an agent's `get_advice` routed so long ran
+/// Advice routes, any caller's, that took longer than [`ASK_WAIT`]: an agent's `get_advice` routed so long ran
 /// out of its wait and answered "still being looked up". Served as `memstore_advice_slow_routes_total`; the
 /// `advice_slow` alert reads it.
 pub static SLOW_ROUTES: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
     prometheus::IntCounter::new(
         "memstore_advice_slow_routes_total",
-        "Advice routes that took longer than an agent's get_advice waits (AMPUP_MEMORY_ADVICE_ASK_WAIT_MS)",
+        "Advice routes that took longer than an agent's get_advice waits (30 s)",
     )
     .unwrap()
 });
 
-/// Counts an advice route in [`SLOW_ROUTES`] when it ends (done, failed or dropped) later than [`ask_wait`]
+/// Counts an advice route in [`SLOW_ROUTES`] when it ends (done, failed or dropped) later than [`ASK_WAIT`]
 /// after it began.
 pub struct Timed(Instant);
 
@@ -68,12 +58,12 @@ impl Timed {
 impl Drop for Timed {
     fn drop(&mut self) {
         let took = self.0.elapsed();
-        if took > ask_wait() {
+        if took > ASK_WAIT {
             SLOW_ROUTES.inc();
             eprintln!(
                 "advice: a route took {} ms, more than an agent's get_advice waits ({} ms)",
                 took.as_millis(),
-                ask_wait().as_millis()
+                ASK_WAIT.as_millis()
             );
         }
     }

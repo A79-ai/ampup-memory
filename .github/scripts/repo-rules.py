@@ -55,22 +55,6 @@ UNIT_TESTS = {
 # is without its AMPUP_MEMORY_; one in {braces} is built where it is read.
 SETTINGS = "crates/memstore-client/src/settings.rs"
 SETTINGS_LEFT = {
-    "crates/memstore/src/absence.rs": "ABSENCE_HOURS",
-    "crates/memstore/src/advice.rs":
-        "ADVICE_BACKED_RUNS ADVICE_BUDGET ADVICE_EDIT_IDLE_DAYS ADVICE_FORMAT ADVICE_MIN_RIGHT ADVICE_NOTE_MIN_NEW "
-        "ADVICE_PERSONAL_RUNS ADVICE_REFLECT ADVICE_STATE_DAYS ADVICE_TEAM ADVICE_TRIALS ADVICE_TRIAL_DAYS "
-        "ADVICE_TRIAL_RUNS",
-    "crates/memstore/src/advice_curate.rs":
-        "ADVICE_CURATION ADVICE_RETIRE_JUDGED ADVICE_RETIRE_MARGIN ADVICE_RETIRE_MIN",
-    "crates/memstore/src/advice_generic.rs": "ADVICE_GENERIC_GATE",
-    "crates/memstore/src/advice_loop.rs": "ADVICE_JUDGE ADVICE_JUDGE_AFTER_SECS ADVICE_JUDGE_MAX ADVICE_LEARN",
-    "crates/memstore/src/advice_merge.rs": "ADVICE_MERGE",
-    "crates/memstore/src/advice_requests.rs": "ADVICE_REQUESTS_SECS",
-    "crates/memstore/src/advice_route.rs":
-        "ADVICE_ARRIVAL_MIN ADVICE_DECIDE_KINDS ADVICE_DECIDE_WAIT_SECS ADVICE_FIT_MIN ADVICE_FIT_ORDERS "
-        "ADVICE_FIT_WAIT_SECS ADVICE_ITEM_FILTER ADVICE_ITEM_MIN ADVICE_LINE_VECTORS_BYTES ADVICE_ROUTE_MIN "
-        "ADVICE_ROUTE_SHORTLIST ADVICE_WHEN_MIN ADVICE_WITHHOLD_MIN",
-    "crates/memstore/src/advice_traces.rs": "ADVICE_TRACES ADVICE_TRACES_PER_DAY",
     "crates/memstore/src/agent/support.rs":
         "ADMIN_KEY ALERTS_EVAL_SECS API_KEYS AUDIT_FLUSH_SECS CALLER_IDENTITY CATALOG_FRESH_SECS "
         "CATALOG_REFRESH_SECS EMBED EMBED_DIMS EMBED_KEY EMBED_KEY_FILE EMBED_MODEL FLAG_FAST FLAG_SLOW FN_SECRET "
@@ -81,24 +65,13 @@ SETTINGS_LEFT = {
     "crates/memstore/src/alerts.rs": "WAREHOUSE",
     "crates/memstore/src/answer.rs": "ANSWER_AT",
     "crates/memstore/src/audit_sink.rs": "AUDIT_SINK",
-    "crates/memstore/src/auto_review.rs": "AUTO_REVIEW_EVERY",
     "crates/memstore/src/browse.rs": "WHOLE_LISTINGS",
     "crates/memstore/src/cloud_build.rs": "CLOUD_BIN CLOUD_URL PLATFORM TARGET",
-    "crates/memstore/src/compile.rs":
-        "AIP_MODEL COMPILE_BATCH COMPILE_BATCH_CHARS COMPILE_KIND COMPILE_MAX_TOKENS COMPILE_PARALLEL "
-        "COMPILE_SOURCES",
-    "crates/memstore/src/context_review.rs": "CONTEXT_REVIEW_SECS",
     "crates/memstore/src/decide.rs":
         "DECIDE DECIDE_KEY DECIDE_MODEL DECIDE_URL EXTRACT EXTRACT_KEY EXTRACT_KEY_FILE EXTRACT_URL",
     "crates/memstore/src/deployment.rs": "DEPLOYMENT_CREDENTIAL",
-    "crates/memstore/src/digest.rs": "DIGEST DIGEST_HOUR EXPLORER_URL PUBLIC_URL",
-    "crates/memstore/src/dream.rs":
-        "DREAM_AUDIENCES DREAM_CALLS DREAM_CALLS_PER_DAY DREAM_CHECK DREAM_COMMIT_EVERY DREAM_COMMIT_SECS "
-        "DREAM_FACTS DREAM_NAMES DREAM_ON DREAM_PARALLEL DREAM_SCHEDULER DREAM_SECS",
-    "crates/memstore/src/dream_jobs/kubernetes.rs":
-        "DREAM_JOB_API DREAM_JOB_NAMESPACE DREAM_JOB_TEMPLATE DREAM_LAUNCH_GRACE_SECS USAGE_PERSIST_SECS",
-    "crates/memstore/src/dream_rules.rs": "DREAM_RULES",
-    "crates/memstore/src/echo.rs": "ECHO_MINUTES",
+    "crates/memstore/src/digest.rs": "EXPLORER_URL PUBLIC_URL",
+    "crates/memstore/src/dream_jobs/kubernetes.rs": "USAGE_PERSIST_SECS",
     "crates/memstore/src/extract/batch.rs": "BATCH_GATHER_SECS BATCH_MAX_MB BATCH_MAX_REQUESTS",
     "crates/memstore/src/extract/cache.rs": "MODEL_CACHE",
     "crates/memstore/src/extract/calls.rs": "CALL_SETTLE_MINUTES",
@@ -108,26 +81,16 @@ SETTINGS_LEFT = {
         "ADVICE ADVICE_MODEL ADVICE_ROUTE ADVICE_ROUTE_MODEL ANSWER ANSWER_MODEL CALL_BATCH COMPILE DIRECTORY "
         "DREAM EXTRACT EXTRACT_GOAL_BLIND EXTRACT_SESSIONS EXTRACT_THINKING EXTRACT_WHAT_HAPPENED GRADE "
         "GRADE_MODEL JUDGE JUDGE_MODEL LLM REPLAY",
-    "crates/memstore/src/extract/train_log.rs": "TRAIN_LOG",
     "crates/memstore/src/extract/worth.rs": "DECIDE EXTRACT_JUDGE",
     "crates/memstore/src/harness/dataset.rs": "DATASETS",
     "crates/memstore/src/import/mod.rs": "LOCAL_INDEX_URI",
-    "crates/memstore/src/keep.rs": "KEEP SHARE_END_ON_BASIS_LOSS SHARE_PEOPLE",
     "crates/memstore/src/learned_from.rs": "SOURCES_INDEX_BYTES",
     "crates/memstore/src/mail.rs": "MAIL_FROM MAIL_URL",
     "crates/memstore/src/main.rs":
         "BACKFILL_REDO DREAM_SCHEDULE_TICK EVAL_GROUPS EXTRACT_PRICE KEYED_PORT LOCAL_INDEX_URI PLATFORM "
         "SERVE_BIND TELEMETRY_MIRROR TOKEN URL",
-    "crates/memstore/src/note_facts.rs": "NOTE_FACTS_SECS",
     "crates/memstore/src/people/cli.rs": "ADMIN_KEY API_KEY API_KEYS OIDC_CLIENT_SECRET",
-    "crates/memstore/src/profile.rs": "PROFILE_MODEL",
     "crates/memstore/src/provision.rs": "CALLER_IDENTITY INDEX_URI PLATFORM SERVE_BIND WHOAMI_FUNCTION",
-    "crates/memstore/src/prune.rs": "PRUNE PRUNE_UNDO_SECS",
-    "crates/memstore/src/public_capabilities.rs": "PUBLIC_CAPABILITIES",
-    "crates/memstore/src/qa_log.rs": "RUNS_PER_DAY",
-    "crates/memstore/src/runs.rs": "IMPORT_RUNS_PER_DAY",
-    "crates/memstore/src/schema_growth.rs": "SCHEMA_GROWTH_HOURS",
-    "crates/memstore/src/served_checks.rs": "SERVED_FACT_CHECKS SERVED_FACT_HOURS",
     "crates/memstore/src/server/agent_run.rs": "AGENT_BUDGET_SECS",
     "crates/memstore/src/server/atlas.rs": "ATLAS_PER_DAY",
     "crates/memstore/src/server/cell.rs": "CELL_MAX_READS CELL_READ_TIMEOUT_SECS CELL_URLS",
@@ -135,7 +98,6 @@ SETTINGS_LEFT = {
         "COMPACT DAY_COMPACT DAY_COMPACT_FIRST_SECS DAY_COMPACT_SECS DAY_COMPACT_TABLES "
         "DIRECTORY_COMPACT DIRECTORY_COMPACT_SECS FACTS_TAIL_BASE_BYTES FACTS_TAIL_FILES FACTS_TAIL_SECS "
         "LEDGER_COMPACT LEDGER_TAIL_BASE_BYTES LEDGER_TAIL_FILES LEDGER_TAIL_SECS",
-    "crates/memstore/src/server/dream_review.rs": "DREAM_WAIT_DAYS",
     "crates/memstore/src/server/home.rs": "HOME_AHEAD_SECS HOME_IDLE_RENEW_SECS HOME_WATCHED_SECS",
     "crates/memstore/src/server/home_readers.rs":
         "HOME_KEEP_WARM_SECS HOME_READERS_SECS PRIME_AT_ONCE PRIME_SECS READS_AHEAD_SECS",
@@ -145,11 +107,11 @@ SETTINGS_LEFT = {
     "crates/memstore/src/server/maintenance.rs":
         "DREAM_BUDGET MAINTAIN_BUDGET MAINTAIN_KEEP MAINTAIN_PACE MAINTAIN_WINDOW PURGE_GRACE",
     "crates/memstore/src/server/mod.rs":
-        "AGGREGATE_MODEL AGGREGATE_SECS AIP_MODEL ALERTS_EVAL_SECS ALLOWED_ORIGINS ALLOW_LOCAL_ISSUERS ANSWER "
+        "AGGREGATE_MODEL ALERTS_EVAL_SECS ALLOWED_ORIGINS ALLOW_LOCAL_ISSUERS ANSWER "
         "ANSWER_MODEL API_KEYS AUTH0_CLIENT_IDS AUTH0_CLI_CALLBACK_PORT AUTH0_CLI_CLIENT_ID AUTH0_ISSUER "
-        "AUTH0_OPERATORS_ORG BIGQUERY_CALLER BYOK CALLER_IDENTITY COMPILE_SECS CONSOLE_URL DEPLOYMENT_CREDENTIAL "
-        "DEPLOYMENT_ID DIGEST_CHECK_SECS DIRECTORY DISABLED_FILE DREAM_LOOK_SECS EXTRACT EXTRACT_SCOPES "
-        "EXTRACT_SECS FN_PORT FN_SECRET HOOK_ADVICE_WAIT_MS IAP_AUDIENCE ID_AUDIENCE INBOX_TABLE JUMP_MB "
+        "AUTH0_OPERATORS_ORG BIGQUERY_CALLER BYOK CALLER_IDENTITY CONSOLE_URL DEPLOYMENT_CREDENTIAL "
+        "DEPLOYMENT_ID DIRECTORY DISABLED_FILE EXTRACT EXTRACT_SCOPES "
+        "EXTRACT_SECS FN_PORT FN_SECRET IAP_AUDIENCE ID_AUDIENCE INBOX_TABLE JUMP_MB "
         "JWT_AUDIENCE JWT_GROUPS_CLAIM JWT_ISSUER JWT_JWKS_URL JWT_ORG_CLAIM JWT_PUBLIC_KEY "
         "JWT_REQUIRE_VERIFIED_EMAIL JWT_SECRET JWT_USER_CLAIMS KEEP_WARM_FULL_CACHE KEEP_WARM_IDLE_SECS "
         "MAINTAIN_KEEP MAINTAIN_SECS MAX_BLOCKING_THREADS MCP_TOOLS MEMORY_LOG_SECS METRICS_PORT OIDC_AUDIENCE "
@@ -163,27 +125,18 @@ SETTINGS_LEFT = {
     "crates/memstore/src/server/ratelimit.rs":
         "HEADER_TIMEOUT_SECS HOOK_START_RATE INGEST_RATE_LIMIT MAX_CONNECTIONS MAX_HOOKS MAX_IN_FLIGHT "
         "MAX_IN_FLIGHT_PER_CALLER MAX_SEARCHES RATE_LIMIT",
-    "crates/memstore/src/server/routing.rs": "ADVICE_ASK_WAIT_MS ADVICE_WAIT_MS",
     "crates/memstore/src/server/signin.rs": "CONSOLE_URL",
     "crates/memstore/src/server/upload.rs": "TRANSCRIBE_MAX_MB",
     "crates/memstore/src/server/wrapped_email.rs": "WRAPPED_HUBSPOT",
     "crates/memstore/src/server/write_budget.rs": "WRITE_BUDGET_BYTES",
     "crates/memstore/src/server/writer.rs": "WRITER_LEASE_IDENTITY_BUCKET",
-    "crates/memstore/src/sessions.rs":
-        "ADVICE_BLOCK ADVICE_EVIDENCE ADVICE_HAND_ON_MIN ADVICE_HAND_ON_NO_MESSAGE_MIN ADVICE_HOLDOUT "
-        "ADVICE_LEARN_PEOPLE ADVICE_PROOF_SESSIONS ADVICE_USEFUL_MIN EVENT_ROUTE_WAIT_MS FINAL_ROUTE_WAIT_MS "
-        "FIRES_PER_DAY HANDOVER_HOLDOUT NEXT_SESSION_SECS REGRADE_DAYS SESSION_IDLE_SECS SESSION_JUDGE_RETRY_SECS "
-        "SESSION_JUDGE_WAIT_SECS SESSION_TRANSCRIPT_MB STEP_KEEPS_PER_DAY",
-    "crates/memstore/src/skill_dream.rs": "DREAM_SKILLS DREAM_SKILLS_BUDGET",
     "crates/memstore/src/sources/github.rs": "GITHUB_API",
     "crates/memstore/src/sources/github_prs.rs": "GITHUB_API GITHUB_REVIEW_BOT",
     "crates/memstore/src/sources/sentry.rs": "SENTRY_TOKEN_FILE SENTRY_URL",
     "crates/memstore/src/sources/skills.rs": "GITHUB_API GITHUB_RAW",
     "crates/memstore/src/sources/slack.rs": "SLACK_API",
-    "crates/memstore/src/task_turns.rs": "TASK_CUT_MIN",
     "crates/memstore/src/telemetry.rs": "DEPLOYMENT_CREDENTIAL DEPLOYMENT_ID PLATFORM TELEMETRY TELEMETRY_MIRROR",
     "crates/memstore/src/trace_alerts.rs": "TRACE_ALERTS_SECS",
-    "crates/memstore/src/train_data.rs": "TRAIN_LOG_UNTRACKED_DAYS",
     "crates/memstore-client/src/client.rs": "CONFIG_DIR CONTEXT LAUNCHER LOGIN_PORT ORG TEAM TOKEN URL",
     "crates/memstore-client/src/hook.rs": "CONSOLE_URL HOOK_DETACHED ORG SCOPE TEAM TOKEN URL",
     "crates/memstore-client/src/hook_install.rs": "ORG SCOPE TEAM TOKEN URL",
@@ -211,7 +164,6 @@ SETTINGS_LEFT = {
         "BODY_TTL_MS CACHE_BYTES DIRECTORY_LAG_MS DIRECTORY_SNAPSHOT_EVERY HARD_STALENESS_MS MAINTAIN_GRACE_SECS "
         "MAINTAIN_KEEP SLOW_VISIBILITY_MS VIS_FULL_EVERY_SECS VIS_REFRESH_MS",
     "crates/memstore-core/src/loads.rs": "PLATFORM TABLE_UPDATES_PER_10S",
-    "crates/memstore-core/src/people/directory.rs": "ADVICE_EVAL INSTRUCTIONS",
     "crates/memstore-core/src/pins.rs": "PIN_MAX_AGE PIN_MAX_TTL PIN_TTL",
     "crates/memstore-core/src/platform.rs":
         "CATALOG_FRESH_SECS GLUE_DATABASE_PREFIX PLATFORM REST_PROPS REST_URI WAREHOUSE",

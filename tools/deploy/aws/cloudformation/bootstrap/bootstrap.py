@@ -416,6 +416,9 @@ VPC_ORIGIN_REFUSED_ZONES = {"use1-az3", "usw1-az2", "cac1-az3", "apne1-az3"}
 # while a node is replaced, plus the 16 EKS recommends for its own network interfaces.
 CLUSTER_FREE_IPS = 140
 ALB_FREE_IPS = 8  # an ALB needs 8 free addresses in each of its subnets
+# The reach test joins one subnet at a time, three to four minutes each, inside one run of this function (15 minutes).
+REACH_MAX_SUBNETS = 3
+REACH_DETACH_SECS = 60  # kept back from the test's time to detach the function again
 # An internet address to read network ACLs against (any public address outside the VPC does).
 SOME_INTERNET_HOST = ipaddress.ip_address("52.94.0.1")
 
@@ -484,6 +487,10 @@ def preflight(request, props, deadline):
         problems.append("SubnetIds must be in two or more zones")
     if len(zones_of(alb_ids)) < 2:
         problems.append("AlbSubnetIds must be in two or more zones")
+    if not installed and len(cluster_ids) > REACH_MAX_SUBNETS:
+        problems.append(f"SubnetIds has {len(cluster_ids)} subnets; give two or {REACH_MAX_SUBNETS} (one a zone): "
+                        "the install tests each from inside before it makes anything, and has time for "
+                        f"{REACH_MAX_SUBNETS}")
     for sid in cluster_ids:
         s = subnets[sid]
         if s["AvailabilityZoneId"] in EKS_REFUSED:
@@ -627,6 +634,11 @@ def reach_targets(props):
     region = props["Region"]
     out = [(f"api.ecr.{region}.amazonaws.com", 443, "ECR, the images"),
            (f"s3.{region}.amazonaws.com", 443, "S3, image layers and the memory"),
+           # The memory's bucket is reached by its own name, which a firewall's exact s3.<region> entry doesn't match.
+           # The bucket isn't made yet, so a name of the same shape stands in: S3 answers the handshake for any.
+           (f"ampup-memory-preflight.s3.{region}.amazonaws.com", 443,
+            f"S3 by a bucket's name, as the memory's bucket is reached: allow *.s3.{region}.amazonaws.com"),
+           (f"glue.{region}.amazonaws.com", 443, "AWS Glue, the memory's catalog"),
            (f"sts.{region}.amazonaws.com", 443, "STS"),
            (f"eks.{region}.amazonaws.com", 443, "EKS"),
            (f"eks-auth.{region}.api.aws", 443, "EKS Pod Identity, the engine's role")]
@@ -634,8 +646,14 @@ def reach_targets(props):
     if m:
         registry = m.group("repo").split("/")[0]
         out.append((registry, 443, "the engine's image registry"))
-        if ECR.match(m.group("repo")):
-            out.append((f"prod-{region}-starport-layer-bucket.s3.{region}.amazonaws.com", 443, "ECR image layers"))
+        ecr = ECR.match(m.group("repo"))
+        if ecr:
+            # ECR hands out the pull token and the layers in the image's own region, which isn't always the stack's.
+            home = ecr.group("region")
+            if home != region:
+                out.append((f"api.ecr.{home}.amazonaws.com", 443, "ECR, the engine's image"))
+            for r in dict.fromkeys((region, home)):
+                out.append((f"prod-{r}-starport-layer-bucket.s3.{r}.amazonaws.com", 443, "ECR image layers"))
     kubectl = props.get("KubectlImage", "").split("/")[0]
     if "." in kubectl:
         out.append((kubectl, 443, "the enrollment Job's image"))
@@ -656,24 +674,33 @@ def reach_targets(props):
 
 def reach_test(props, subnet_ids, deadline):
     """Runs ReachFunction inside each subnet in turn (an invocation of a function in several subnets runs in only
-    one), attached to them only for the test and then detached; then waits for its network interfaces to go, so
-    none outlives the test or holds up a rollback."""
+    one), attached to them only for the test and then detached. It always ends in time for the stack to be answered:
+    a subnet there is no time left to join fails the test by name, and nothing here waits past the deadline (a run
+    that outlived this function was never answered, and Lambda ran it again during the rollback). Lambda deletes the
+    test's network interfaces some minutes after the detach; a delete or rollback waits for them (reach_cleanup)."""
     lam = boto3.client("lambda", region_name=props["Region"])
     fn = props["ReachFunction"]
     targets = [list(t) for t in reach_targets(props)]
     failed = []
+    slowest = 0.0
     try:
-        for sid in subnet_ids:
-            attach(lam, fn, {"SubnetIds": [sid], "SecurityGroupIds": [props["ReachSecurityGroup"]]}, deadline)
+        for n, sid in enumerate(subnet_ids):
+            started = time.time()
+            if started + slowest > deadline - REACH_DETACH_SECS:
+                raise TimeoutError(
+                    f"the reach test ran out of time after {n} of {len(subnet_ids)} subnets (joining one took "
+                    f"{int(slowest)} seconds): launch again, with two or {REACH_MAX_SUBNETS} subnets in SubnetIds")
+            attach(lam, fn, {"SubnetIds": [sid], "SecurityGroupIds": [props["ReachSecurityGroup"]]},
+                   deadline - REACH_DETACH_SECS)
             answer = lam.invoke(FunctionName=fn, Payload=json.dumps({"targets": targets}).encode())
             result = json.loads(answer["Payload"].read())
             if answer.get("FunctionError"):
                 raise RuntimeError(f"the reach test failed: {result}")
             failed += [dict(f, subnet=sid) for f in result["failed"]]
+            slowest = max(slowest, time.time() - started)
     finally:
         try:
-            attach(lam, fn, {"SubnetIds": [], "SecurityGroupIds": []}, deadline + 120)
-            reach_interfaces_gone(props, min(deadline + 120, time.time() + 300))
+            attach(lam, fn, {"SubnetIds": [], "SecurityGroupIds": []}, deadline)
         except Exception:
             traceback.print_exc()
     return failed

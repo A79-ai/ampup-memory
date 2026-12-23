@@ -445,7 +445,7 @@ async fn advice_calls_are_logged_and_a_notes_outcome_is_joined() {
     // leaves it for the default 30 days, and removes it where none are kept.
     let done = memstore::train_data::sweep(&store, None).await.unwrap();
     assert_eq!(done.purged, 0, "{done:?}");
-    unsafe { std::env::set_var("AMPUP_MEMORY_TRAIN_LOG_UNTRACKED_DAYS", "0") };
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "train_log_untracked_days=0") };
     let done = memstore::train_data::sweep(&store, None).await.unwrap();
     assert!(done.purged >= 1, "{done:?}");
     let calls = train_log::calls(&scope).await.unwrap();

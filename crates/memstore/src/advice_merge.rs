@@ -1,6 +1,6 @@
 //! Aggressive merging of duplicated advice: where a scope curates advice ([`crate::advice_curate`]) and sets
-//! `advice_merge: "aggressive"` (`set_settings`, a team's over its org's, else the server's
-//! `AMPUP_MEMORY_ADVICE_MERGE`; `conservative` by default), each learn merges situations whose advice duplicates
+//! `advice_merge: "aggressive"` (`set_settings`, a team's over its org's;
+//! `conservative` by default), each learn merges situations whose advice duplicates
 //! each other, within one map: the team's, or one person's own. Never across people: one map per space, so no merge
 //! changes who reads a note (a person's notes reach the team only by the share rules, `crate::keep`).
 //!
@@ -112,24 +112,10 @@ pub enum Mode {
     Aggressive,
 }
 
-/// The mode the environment names where no setting does (`AMPUP_MEMORY_ADVICE_MERGE`): `conservative` unless it
-/// says `aggressive`.
-pub fn from_env() -> String {
-    std::env::var("AMPUP_MEMORY_ADVICE_MERGE")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| v == "aggressive")
-        .unwrap_or_else(|| "conservative".into())
-}
-
-/// How `scope` merges: its team's `advice_merge` setting, else its org's, else [`from_env`].
+/// How `scope` merges: its team's `advice_merge` setting, else its org's, else conservatively.
 pub async fn mode(store: &crate::Store, scope: &crate::Scope) -> Mode {
-    let m = match store.directory().await {
-        Ok(d) => d.dir.advice_merge(scope, &from_env()),
-        Err(_) => from_env(),
-    };
-    match m.as_str() {
-        "aggressive" => Mode::Aggressive,
+    match store.directory().await {
+        Ok(d) if d.dir.advice_merge(scope) == "aggressive" => Mode::Aggressive,
         _ => Mode::Conservative,
     }
 }
