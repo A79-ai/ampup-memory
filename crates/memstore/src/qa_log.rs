@@ -2320,6 +2320,19 @@ fn replaces(l: &Logged) -> &[String] {
     l.session.as_ref().map_or(&[], |s| &s.replaces)
 }
 
+/// Whose the answer that row `l` is of is: the asker of the first row written of it, wherever that comes in `chunks`, whose
+/// order a server's cache decides.
+fn owner<'a>(view: &View, chunks: &'a [Arc<Chunk>], l: &'a Logged) -> &'a str {
+    let id = l.answer_id.as_str();
+    let hash = ANSWER_HASH.hash_one(id);
+    let rows = chunks
+        .iter()
+        .flat_map(|c| c.positions(id, hash).map(move |i| &c[i]));
+    rows.filter(|r| view.is_committed(&r.commit))
+        .min_by_key(|r| r.logged.updated_at)
+        .map_or(l.asker.as_str(), |r| r.logged.asker.as_str())
+}
+
 impl Pass {
     /// Reads `chunks` from batch `from` on, and the rows it couldn't read before, as `view` lets them be read: false
     /// when a row read now holds PRs written before others already merged (their order would differ from one pass
@@ -2360,7 +2373,7 @@ impl Pass {
             Seen::Skipped => return Some(false),
             Seen::Takes => {
                 let of = l.episodes.iter().filter(|e| view.is_taken(e));
-                self.take(l, of);
+                self.take(id, owner(view, chunks, l), of);
                 return Some(true);
             }
             Seen::Unread => {
@@ -2372,11 +2385,11 @@ impl Pass {
         // The first row that replaces a record: what its session's rows said before it goes.
         let news = |t: &Taken| replaces(l).iter().any(|e| !t.episodes.contains(e));
         if !replaces(l).is_empty() && self.taken.get(id).is_none_or(news) {
-            let newest = self.newest.get(id).map(|(_, at)| &chunks[at.0][at.1]);
-            if newest.is_some_and(|n| n.logged.asker != l.asker) {
+            let whose = owner(view, chunks, l);
+            if whose != l.asker {
                 return Some(false);
             }
-            self.take(l, replaces(l).iter());
+            self.take(id, whose, replaces(l).iter());
         }
         if let Some(p) = &r.prs {
             if late {
@@ -2405,11 +2418,10 @@ impl Pass {
         Some(true)
     }
 
-    /// Takes away answer `l` as its rows so far said it, with records `of` of it.
-    fn take<'a>(&mut self, l: &Logged, of: impl Iterator<Item = &'a String>) {
-        let id = l.answer_id.as_str();
+    /// Takes away answer `id`, which is `whose`, as its rows so far said it, with records `of` of it.
+    fn take<'a>(&mut self, id: &str, whose: &str, of: impl Iterator<Item = &'a String>) {
         let taken = self.taken.entry(id.to_string()).or_insert_with(|| Taken {
-            asker: l.asker.clone(),
+            asker: whose.to_string(),
             ..Default::default()
         });
         taken.episodes.extend(of.cloned());
