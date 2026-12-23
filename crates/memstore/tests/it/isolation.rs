@@ -12933,6 +12933,8 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     flush().await;
     let said = stop(two, &held, None, &whole("held")).await;
     assert!(!not_kept(&said), "nothing was forgotten yet: {said}");
+    // It knows the session by now: ending one it doesn't opens a copy of it, under an id of its own.
+    page(two, &ended).await;
     let end = json!({"session_id": ended, "transcript": whole("ended"), "outcome": "sent it"});
     let said = ask(two, "/sessions/end", end).await;
     assert!(said["forgotten"].is_null(), "{said}");
@@ -12947,6 +12949,57 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         assert!(!page(two, id).await.contains("xagain"), "{id}");
     }
     assert_eq!(record(&ended).await, None);
+
+    // Text sent to a server that hasn't read the forget yet: one of the whole conversation (a stop, an ask by either
+    // route, an end), and a wider part of a conversation a part of which was forgotten.
+    let mut lagged: Vec<String> = vec![];
+    let mut last = (wide.clone(), "xbackwide".to_string());
+    let mut taken = vec![];
+    for n in ["lagstop", "lagask", "lagtool", "lagend", "lagpart"] {
+        let part = (n == "lagpart").then_some((0, 2));
+        // It may have built its next state meanwhile: then once more, with another session.
+        let mut tries = 0;
+        let id = &loop {
+            let id = start(&format!("draft the renewal, {n}")).await;
+            settled(&last.0, &last.1, &id).await;
+            stop(one, &id, part, &format!("User: xback{n} is said")).await;
+            flush().await;
+            if !page(two, &id).await.contains("xback") {
+                break id;
+            }
+            tries += 1;
+            assert!(tries < 5, "{n}: never behind");
+        };
+        forget(&format!("xback{n}"), part.is_some()).await;
+        let q = "how do I xonboard someone";
+        let ask_with = json!({"session_id": id, "question": q, "conversation_so_far": whole(n)});
+        let refused = match n {
+            "lagstop" => not_kept(&stop(two, id, None, &whole(n)).await),
+            "lagask" => ask(two, "/advice", ask_with).await["forgotten"] == true,
+            "lagtool" => {
+                let (_, raw) = mcp_call(two, "?org=acme", &carol, "get_advice", ask_with).await;
+                tool_text(&raw).0.contains("was not kept")
+            }
+            "lagend" => {
+                let end = json!({"session_id": id, "transcript": whole(n), "outcome": "sent it"});
+                ask(two, "/sessions/end", end).await["forgotten"] == true
+            }
+            // Placed by its entries: it starts at those forgotten.
+            _ => {
+                let wider = format!("User: xagain{n} is said\nUser: xagain{n} too");
+                stop(two, id, Some((0, 4)), &wider).await;
+                true
+            }
+        };
+        // Before anything held is written.
+        if !refused || page(two, id).await.contains("xagain") {
+            taken.push(n);
+        }
+        flush().await;
+        last = (id.clone(), format!("xback{n}"));
+        lagged.push(id.clone());
+    }
+    assert_eq!(taken, [""; 0], "taken by a server that is behind");
 
     // An ask for advice that brings the whole conversation, by either route; and one of a session of which nothing was
     // forgotten, last: the notes are read from one text at a time.
@@ -13046,12 +13099,21 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         "xagainmore",
         "xagainonly",
         "xagainadvised",
+        "xagainlagstop",
+        "xagainlagask",
+        "xagainlagtool",
+        "xagainlagend",
+        "xagainlagpart",
     ] {
         for (what, said) in [("a prompt", &prompts), ("the training log", &logged())] {
             assert!(!said.contains(tag), "{what} says {tag}");
         }
     }
-    for id in [&doc, &asked, &parts, &held, &ended, &advised] {
+    let behind = lagged.iter();
+    for id in [&doc, &asked, &parts, &held, &ended, &advised]
+        .into_iter()
+        .chain(behind)
+    {
         assert!(!page(one, id).await.contains("xagain"), "{id}");
     }
     for tag in kept.split(|c: char| !c.is_alphanumeric()) {
