@@ -191,7 +191,6 @@ found, 5 can't connect. A change that can't be undone asks first; without a term
 | `admin facts [list [--entity E] [--type T] [--predicate P] [--source S] [--search T] [--status open\|ended] [--since DATE] [--limit N]]`, `entities [TYPE]`, `show ENTITY`, `add ENTITY PREDICATE VALUE [--note N]`, `retract ID... [--reason R]` | What it knows. |
 | `admin episodes [list [--kind K] [--source S] [--about E] [--since DATE] [--until DATE] [--limit N]]`, `show ID` | The source records it was given. |
 | `admin traces [list [--days D] [--type session\|model] [--outcome good\|bad\|unclear\|open] [--agent A] [--person P] [--by person\|script] [--search T] [--limit N]]`, `show ID`, `review ID --good\|--bad [--reason R]` | Agents' sessions and OpenTelemetry model calls. `review` grades a session for advice to learn from. |
-| `admin feed` | The agent sessions open now (the `live_feed` setting turns it on). |
 | `admin review`, `review conflicts [resolve A B --keep A \| --value V]`, `review dream [apply\|undo\|dismiss ID \| now]`, `review proposals [show\|approve\|reject ID]` | What waits for a decision. |
 | `admin context [show]`, `edit [--file F]`, `history`, `approve [--file F]`, `reject` | Who you are, read by the models before they learn. |
 | `admin models [list]`, `set JOB=MODEL... [--dry-run]`, `reset JOB...` | The model each job uses, by the name the server's own gateway knows (`AMPUP_MEMORY_LLM_URL`). |
