@@ -10237,6 +10237,9 @@ impl Store {
                             true => passed_now,
                             false => HashMap::new(),
                         };
+                        if !lost {
+                            looked.clear();
+                        }
                         lost || aside
                     } =>
                 {
