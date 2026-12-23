@@ -8070,11 +8070,13 @@ async fn fact_text_hashes(
     if table.metadata().current_snapshot().is_none() {
         return Ok(out);
     }
-    let scan = table
-        .scan()
-        .select(["entity", "predicate", "value", "source_episodes"])
-        .build()?;
-    for task in crate::planned(scan).await? {
+    let scan = || {
+        Ok(table
+            .scan()
+            .select(["entity", "predicate", "value", "source_episodes"])
+            .build()?)
+    };
+    for task in crate::planned_whole(&table, scan).await? {
         for b in crate::read_task(&table, task).await? {
             let (e, p, v, src) = (
                 crate::strings(&b, "entity"),
