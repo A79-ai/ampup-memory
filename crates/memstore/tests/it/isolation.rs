@@ -12233,3 +12233,227 @@ async fn a_local_server_keeps_each_named_users_notes_from_the_others() {
         "ada was told of the local caller's session: {v}"
     );
 }
+
+/// What the author forgot of a session's conversation is in no page of the session (`/admin {op: "conversation"}`), no
+/// version of its document and no record its end writes, for its author, an org admin or the operator, and another
+/// member is refused the page: a part, a part that holds some of a forgotten one, and a conversation kept as one
+/// document, in every version. A server started afterwards says the same. What wasn't forgotten is still read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_conversation_is_on_no_page_of_its_session() {
+    if !crate::own_process("isolation::a_forgotten_conversation_is_on_no_page_of_its_session") {
+        return;
+    }
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        // What is held is written when this says so.
+        std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let issuer = start_idp().await;
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let catalog = platform::local_dir(dir.path()).await.unwrap();
+    let index = dir.path().join("index").display().to_string();
+    let serve = async || {
+        let auth = TokenAuth::new(Some(&keys.to_string()), None)
+            .unwrap()
+            .allow_local_issuers()
+            .with_oidc(
+                OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                    .await
+                    .unwrap(),
+            );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let options = Options {
+            listener: Some(listener),
+            catalog: Some(catalog.clone()),
+            index_base: Some(index.clone()),
+            token_auth: Some(auth),
+            ..Default::default()
+        };
+        let running = tokio::spawn(serve_with(port, Scope::Org, vec![], options));
+        (format!("http://127.0.0.1:{port}"), running)
+    };
+    // The tables as they are, none held from before.
+    let store = || Store::new(catalog.clone()).with_index_base(index.clone());
+    store().ensure_scope(&Scope::Org).await.unwrap();
+    let (first, running) = serve().await;
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
+    ] {
+        admin(&first, change).await;
+    }
+    let scope = Scope::org("acme").unwrap();
+    let [alice, bob, carol] =
+        ["alice", "bob", "carol"].map(|u| id_token(&issuer, &format!("{u}@acme.com")));
+    let ask = async |path: &str, body: Value| -> Value {
+        let (status, said) = post(&format!("{first}{path}?org=acme"), &carol, &body).await;
+        assert_eq!(status, 200, "{path} {body}: {said}");
+        serde_json::from_str(&said).unwrap()
+    };
+    let start = async || {
+        let v = ask("/sessions", json!({"task": "draft the renewal"})).await;
+        v["session_id"].as_str().unwrap().to_string()
+    };
+    // A stop that brings the conversation, or a part of it, written at once.
+    let stop = async |id: &str, part: Option<(u64, u64)>, said: &str| {
+        let mut body =
+            json!({"session_id": id, "event": {"kind": "stop"}, "conversation_so_far": said});
+        if let Some((from, to)) = part {
+            body["conversation_from"] = json!(from);
+            body["conversation_to"] = json!(to);
+        }
+        ask("/advice", body).await;
+        memstore::sessions::flush().await.unwrap();
+    };
+    // The kept episode that says `tag`, with its source.
+    let kept = async |tag: &str| -> Episode {
+        let store = store();
+        let all = store.current_episodes(&scope).await.unwrap();
+        let bodies = store
+            .episode_bodies(&scope, all.keys().cloned().collect())
+            .await
+            .unwrap();
+        let says = |e: &&Episode| String::from_utf8_lossy(&bodies[&e.episode_id]).contains(tag);
+        let mut of: Vec<&Episode> = all.values().filter(says).collect();
+        of.sort_by_key(|e| std::cmp::Reverse(e.occurred_at));
+        (*of.first()
+            .unwrap_or_else(|| panic!("nothing kept says {tag}")))
+        .clone()
+    };
+    let forget = async |tag: &str| {
+        let id = kept(tag).await.episode_id;
+        ask("/forget", json!({"episode_id": id})).await;
+    };
+    // Forgets that one episode alone, as a store may hold it.
+    let forget_one = async |e: &Episode| {
+        let mine = |_: &str| true;
+        let done = store()
+            .forget_with(&scope, "carol@acme.com", &e.episode_id, &mine, &[])
+            .await;
+        assert!(done.unwrap().is_some());
+    };
+
+    let mut sessions = vec![];
+    for ended in [false, true] {
+        let n = if ended { "ended" } else { "open" };
+        let [part, over, older, whole, alone, some] = [
+            start().await,
+            start().await,
+            start().await,
+            start().await,
+            start().await,
+            start().await,
+        ];
+        stop(&part, Some((0, 2)), &format!("User: xgonepart{n}")).await;
+        forget(&format!("xgonepart{n}")).await;
+
+        // A part that stands beside a forgotten one of some of the same entries, and a version from before one that
+        // was forgotten, each the last its session's row knows of.
+        stop(&over, Some((0, 4)), &format!("User: xgoneover{n}")).await;
+        stop(&older, None, &format!("User: xgoneolder{n}")).await;
+        for (tag, doc) in [
+            (
+                format!("xgoneover{n}"),
+                format!("sessions/{over}/conversation/0000000000-0000000002"),
+            ),
+            (
+                format!("xgoneolder{n}"),
+                format!("sessions/{older}/conversation"),
+            ),
+        ] {
+            let had = kept(&tag).await;
+            let acl: Vec<&str> = had.acl.iter().map(String::as_str).collect();
+            let other = Episode::sourced(&had.source, b"User: some of it", &acl).version_of(&doc);
+            store()
+                .commit(&scope, "carol@acme.com", std::slice::from_ref(&other), &[])
+                .await
+                .unwrap();
+            forget_one(&other).await;
+        }
+
+        // One document, its newest version forgotten by its author, or that version alone.
+        for (id, tag) in [(&whole, "xgonewhole"), (&alone, "xgonealone")] {
+            stop(id, None, &format!("User: {tag}{n}")).await;
+            stop(id, None, &format!("User: {tag}{n}\nUser: {tag}new{n}")).await;
+        }
+        forget(&format!("xgonewholenew{n}")).await;
+        forget_one(&kept(&format!("xgonealonenew{n}")).await).await;
+
+        stop(&some, Some((0, 2)), &format!("User: xstays{n}")).await;
+        stop(&some, Some((2, 4)), &format!("User: xgonesome{n}")).await;
+        forget(&format!("xgonesome{n}")).await;
+        for id in [part, over, older, whole, alone, some] {
+            // An end that brings no transcript is written from what the session kept.
+            if ended {
+                ask("/sessions/end", json!({"session_id": id})).await;
+                memstore::sessions::flush().await.unwrap();
+            }
+            sessions.push(id);
+        }
+    }
+
+    let check = async |s: &str| {
+        for (i, id) in sessions.iter().enumerate() {
+            let page = json!({"op": "conversation", "org": "acme", "id": id, "full": true});
+            for (who, bearer) in [
+                ("carol", carol.as_str()),
+                ("alice", &alice),
+                ("the operator", ADMIN_KEY),
+            ] {
+                let (status, said) = post(&format!("{s}/admin"), bearer, &page).await;
+                assert_eq!(status, 200, "{who} opens {id}: {said}");
+                assert!(!said.contains("xgone"), "{who}, session {i}: {said}");
+                // The last of each six keeps a part.
+                assert_eq!(
+                    said.contains("xstays"),
+                    i % 6 == 5,
+                    "{who}, session {i}: {said}"
+                );
+            }
+            let (status, said) = post(&format!("{s}/admin"), &bob, &page).await;
+            assert!((400..500).contains(&status), "bob opens {id}: {said}");
+            assert!(
+                !said.contains("xgone") && !said.contains("xstays"),
+                "{said}"
+            );
+            let doc = json!({"document": format!("sessions/{id}/conversation")});
+            for bearer in [&carol, &alice, &bob] {
+                let (_, said) = mcp_call(s, "?org=acme", bearer, "get_episode", doc.clone()).await;
+                assert!(!said.contains("xgone"), "session {i}'s document: {said}");
+            }
+        }
+    };
+    check(&first).await;
+    // Nothing that is still read says any of it, but for the three that stand as the store was given them.
+    let after = store();
+    let all = after.current_episodes(&scope).await.unwrap();
+    let vis = after
+        .fresh_visibility(&scope, memstore::MAIN)
+        .await
+        .unwrap();
+    let ids = all.keys().filter(|id| !vis.is_gone(id)).cloned().collect();
+    for (id, body) in after.episode_bodies(&scope, ids).await.unwrap() {
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let given = all[&id].source.ends_with(":conversation")
+            && ["xgoneover", "xgoneolder", "xgonealone"]
+                .iter()
+                .any(|t| body.contains(t));
+        assert!(
+            given || !body.contains("xgone"),
+            "{}: {body}",
+            all[&id].source
+        );
+    }
+    running.abort();
+    let (again, _running) = serve().await;
+    let up = Instant::now();
+    while CLIENT.get(&again).send().await.is_err() {
+        assert!(up.elapsed() < Duration::from_secs(30), "never came up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    check(&again).await;
+}

@@ -25451,7 +25451,8 @@ async fn forget(
         }
         if shared > 0 {
             said += &format!(
-                ", and {shared} other part{} of the same conversation holding some of it",
+                ", and {shared} other part{} or version{} of the same conversation holding some of it",
+                if shared == 1 { "" } else { "s" },
                 if shared == 1 { "" } else { "s" }
             );
         }

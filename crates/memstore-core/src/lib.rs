@@ -182,6 +182,15 @@ fn conversation_source(source: &str) -> bool {
         && own_record(source, &[SESSION_SOURCE]).is_some_and(|(_, own)| own != SESSION_SOURCE)
 }
 
+/// Whether `document` is a session's conversation so far kept as one document (`sessions/<id>/conversation`), each
+/// version the whole of it at the time; not one of a hook's parts of it, which are documents below it.
+pub fn whole_conversation(document: &str) -> bool {
+    document
+        .strip_prefix("sessions/")
+        .and_then(|d| d.strip_suffix("/conversation"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
 /// Whether `source` is a record of what a note's writer was served ([`SERVED_SOURCE_TAIL`]).
 pub fn is_served_source(source: &str) -> bool {
     own_record(source, &[SERVED_SOURCE_TAIL]).is_some_and(|(_, own)| own == SERVED_SOURCE_TAIL)
@@ -4389,10 +4398,19 @@ impl Vis {
     /// earlier row of it: that row would bring back what was taken.
     pub fn is_taken(&self, episode: &str) -> bool {
         (self.is_retracted(episode) && !self.superseded.contains_key(episode))
-            || self
-                .acls
-                .get(episode)
-                .is_some_and(|acl| acl.iter().all(|a| a == FORGOTTEN))
+            || self.is_forgotten(episode)
+    }
+
+    /// Whether its author forgot the episode (re-ACLed to [`FORGOTTEN`]).
+    pub fn is_forgotten(&self, episode: &str) -> bool {
+        self.acls
+            .get(episode)
+            .is_some_and(|acl| acl.iter().all(|a| a == FORGOTTEN))
+    }
+
+    /// Whether this state holds the episode at all, readable or not: one it doesn't may be committed since.
+    pub fn knows_episode(&self, episode: &str) -> bool {
+        self.acls.contains_key(episode)
     }
 
     /// Who made a committed commit.
@@ -4414,18 +4432,37 @@ impl Vis {
 
     /// The version of `document` this reader sees at `at` (microseconds since the epoch; `None` is
     /// now): the newest they may read that occurred by then, as (occurred_at, episode id).
+    /// Of a session's conversation kept as one document, none older than one its author forgot
+    /// ([`Vis::before_forgotten`]).
     pub fn version_at(
         &self,
         document: &str,
         who: &Principal,
         at: Option<i64>,
     ) -> Option<(i64, &str)> {
+        let whole = whole_conversation(document);
         self.documents
             .versions
             .get(document)?
             .iter()
+            // Newest first.
+            .take_while(|(_, id)| !(whole && self.is_forgotten(id)))
             .find(|(t, id)| at.is_none_or(|at| *t <= at) && self.can_see_episode(id, who))
             .map(|(t, id)| (*t, id.as_str()))
+    }
+
+    /// Whether `episode` is a version of a session's conversation kept as one document ([`whole_conversation`]) from
+    /// before one its author forgot: each version holds the one before it, so what was forgotten may be in both.
+    pub fn before_forgotten(&self, episode: &str) -> bool {
+        self.document_of(episode)
+            .filter(|d| whole_conversation(d))
+            .and_then(|d| self.documents.versions.get(d))
+            .is_some_and(|versions| {
+                versions
+                    .iter()
+                    .take_while(|(_, id)| id.as_str() != episode)
+                    .any(|(_, id)| self.is_forgotten(id))
+            })
     }
 
     /// Every committed version of each document under `prefix`, whoever may read it, newest first, by document
