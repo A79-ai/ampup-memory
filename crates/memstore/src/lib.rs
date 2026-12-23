@@ -56,7 +56,6 @@ pub mod audit_sink;
 pub mod auto_review;
 #[cfg(feature = "cloud")]
 pub mod aws;
-pub mod brief;
 pub mod browse;
 #[cfg(feature = "control-plane")]
 #[rustfmt::skip] // its files aren't in the public repository, where rustfmt would look for them and fail

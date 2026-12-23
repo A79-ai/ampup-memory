@@ -2,7 +2,7 @@
 //! and a time it expires at. None set is no limit, so an org nobody limited runs as it always did.
 //!
 //! - **Model tokens.** Every model call the engine makes for an org (extracting, learning and routing advice,
-//!   judging, dreaming, compiling, summarising, profiles, answering) counts the tokens it read and wrote against
+//!   judging, dreaming, compiling, sharing, profiles, answering) counts the tokens it read and wrote against
 //!   that org, per calendar month (UTC); an embedding doesn't (its cost is in [`SPEND`]), and a recording
 //!   transcribed counts its minutes at a token rate (`crate::transcribe::tokens_for`). Past the
 //!   allowance, the org's background model work waits (nothing it would have read is given up: it is read once
