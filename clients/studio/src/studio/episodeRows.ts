@@ -2,7 +2,7 @@
 // and the records that are one thing (an email exchange, a run of dependency updates) as one row.
 import { useEffect, useState } from "react";
 import { browse } from "../memory/api";
-import { displayName, humanize, named, opaqueKey, personName, sourceKind, sourceTitle } from "../memory/format";
+import { displayName, humanize, named, opaqueKey, personName, plain, sourceKind, sourceTitle } from "../memory/format";
 import { groupOf } from "../memory/sourceLinks";
 import type { EpisodeList, EpisodeRow, Selection } from "../memory/types";
 
@@ -52,7 +52,6 @@ export type Thing = {
 /** What names are read against: the reader's own company, and the channels' names by source prefix. */
 export type Known = { own: Set<string>; domains: Set<string>; channels: Map<string, string> };
 
-export const plain = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 export const kindIn = (source: string) => (source.split(":")[0] ?? "").toLowerCase();
 /** A source's kind as the memory names it; text or a recording someone added by hand is a document. */
 export const kindOf = (source: string) => (source.startsWith("mcp:remember_memory:") ? "memstore" : kindIn(source));
@@ -253,34 +252,21 @@ export function fold(things: Thing[]): Thing[] {
   return out;
 }
 
-const year = (d: Date): Intl.DateTimeFormatOptions => (d.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" });
-/** "Dec 22", with the year in another year. */
-export function dayOf(us: number): string {
-  const d = new Date(us / 1000);
-  return d.toLocaleDateString(undefined, { ...year(d), month: "short", day: "numeric" });
-}
-const clockOf = (us: number) => new Date(us / 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-/** When, as a row says it: "Dec 22, 8:14 AM". */
-export const stamp = (us: number) => `${dayOf(us)}, ${clockOf(us)}`;
 export const length = (min: number) =>
   min < 60 ? `${min} min` : `${Math.floor(min / 60)} h${min % 60 ? ` ${min % 60} min` : ""}`;
 
 /* ---------- Marks: what a record is and, in shape and colour, how it stands ---------- */
 
-export type MarkOf = { d: string; tone: string; dash?: boolean; say: string };
-const RING = "M8 2a6 6 0 1 0 0 12A6 6 0 1 0 8 2z";
-const LOST = `${RING}M6 6l4 4M10 6l-4 4`;
-const WON = `${RING}M5.5 8.1l1.7 1.7 3.3-3.4`;
-const PULL =
-  "M4.5 2a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM4.5 11a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM11.5 11a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM4.5 5v6M11.5 11V7a2 2 0 0 0-2-2H7M8.5 3.5L7 5l1.5 1.5";
-const DOC: MarkOf = { d: "M4 2.5h5.5L12 5v8.5H4zM9.5 2.5V5H12", tone: "doc", say: "Document" };
+/** `icon`: one of the shared icons (memory/ui.tsx). */
+export type MarkOf = { icon: string; tone: string; say: string };
+const DOC: MarkOf = { icon: "doc", tone: "doc", say: "Document" };
 const KIND: { [tab: string]: MarkOf } = {
-  code: { d: "M6 4L2.5 8 6 12M10 4l3.5 4-3.5 4", tone: "code", say: "Pull request" },
-  slack: { d: "M3 3.5h10v7H7l-3 2.5v-2.5H3z", tone: "slack", say: "Slack" },
-  tickets: { d: "M3 3h10v10H3zM5.5 8l2 2 3.5-4", tone: "ticket", say: "Ticket" },
-  meetings: { d: "M2.5 5h7v6h-7zM9.5 7l4-2v6l-4-2", tone: "call", say: "Call" },
-  email: { d: "M2.5 4h11v8h-11zM2.5 4.5L8 9l5.5-4.5", tone: "email", say: "Email" },
-  crm: { d: "M3 12.5V8M6.5 12.5V5M10 12.5V7M13.5 12.5V3.5", tone: "crm", say: "CRM" },
+  code: { icon: "code", tone: "code", say: "Pull request" },
+  slack: { icon: "chat", tone: "slack", say: "Slack" },
+  tickets: { icon: "ticket", tone: "ticket", say: "Ticket" },
+  meetings: { icon: "call", tone: "call", say: "Call" },
+  email: { icon: "mail", tone: "email", say: "Email" },
+  crm: { icon: "crm", tone: "crm", say: "CRM" },
 };
 /** What kind of record a source is. */
 export const kindMark = (source: string): MarkOf => KIND[tabOf(kindIn(source)).id] ?? DOC;
@@ -293,17 +279,18 @@ export function markOf(t: Pick<Thing, "source" | "state">): MarkOf {
   const is = (re: RegExp) => re.test(state);
   switch (kind.tone) {
     case "code":
-      return { d: PULL, tone: is(/merged/i) ? "merged" : is(/open/i) ? "good" : "gone", say };
+      if (is(/merged/i)) return { icon: "pr-merged", tone: "merged", say };
+      return is(/open/i) ? { icon: "pr-open", tone: "good", say } : { icon: "pr-closed", tone: "gone", say };
     case "ticket":
-      if (is(/triage/i)) return { d: `${RING}M5.2 6.6h5.6M9.4 5.2l1.4 1.4-1.4 1.4M10.8 9.4H5.2M6.6 8L5.2 9.4l1.4 1.4`, tone: "triage", say };
-      if (is(/done|complete|released/i)) return { d: WON, tone: "good", say };
-      if (is(/cancel|duplicate/i)) return { d: LOST, tone: "gone", say };
-      if (is(/review|progress/i)) return { d: `${RING}M8 5a3 3 0 1 1-3 3h3z`, tone: "review", say };
-      return { d: RING, tone: "todo", dash: true, say };
+      if (is(/triage/i)) return { icon: "state-triage", tone: "triage", say };
+      if (is(/done|complete|released/i)) return { icon: "state-done", tone: "good", say };
+      if (is(/cancel|duplicate/i)) return { icon: "state-lost", tone: "gone", say };
+      if (is(/review|progress/i)) return { icon: "state-review", tone: "review", say };
+      return { icon: "state-todo", tone: "todo", say };
     case "crm":
-      if (is(/lost/i)) return { d: LOST, tone: "lost", say };
-      if (is(/won/i)) return { d: WON, tone: "good", say };
-      return { d: RING, tone: "todo", dash: true, say };
+      if (is(/lost/i)) return { icon: "state-lost", tone: "lost", say };
+      if (is(/won/i)) return { icon: "state-done", tone: "good", say };
+      return { icon: "state-todo", tone: "todo", say };
     default:
       return kind;
   }

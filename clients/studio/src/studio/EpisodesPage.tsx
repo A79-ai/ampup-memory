@@ -6,10 +6,11 @@ import "./episodes-table.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../transport";
 import { browse, searchAll } from "../memory/api";
-import { displayName, when } from "../memory/format";
-import { Inspector } from "../memory/inspector";
+import { day, displayName, plain, when } from "../memory/format";
+import { initials, Inspector } from "../memory/inspector";
 import { groupOf } from "../memory/sourceLinks";
 import type { EpisodeList, EpisodeRow, Focus, Listing, OrgType, Selection } from "../memory/types";
+import { Icon } from "../memory/ui";
 import type { Answer, Item } from "../memory/universal";
 import { groupName, useEpisodesBeside } from "./EpisodesBeside";
 import {
@@ -24,10 +25,7 @@ import {
   NO_LIST,
   OTHER,
   PAGE,
-  plain,
   short,
-  dayOf,
-  stamp,
   tabOf,
   TABS,
   thingOf,
@@ -47,6 +45,9 @@ import {
   useSidePanel,
   type HeadCol,
 } from "./listKit";
+import { stamp } from "./Trace";
+import { WorthALook, type Worth } from "./worthLook";
+import "./traces.css";
 
 // Studio's Episodes page: the source records the memory was given (a meeting's transcript, a Slack thread, an email,
 // a pull request, a ticket, a document), newest first, each read whole beside the list. The list is the memory's own
@@ -111,14 +112,9 @@ const few = (n: number) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(1).repl
 
 type Found = { key: string; items?: EpisodeRow[]; said?: Item[]; error?: unknown };
 /** What is worth a look: a click shows its episodes, those already read (`rows`) or all of a kind. */
-type Tile = {
-  key: string;
-  tone: "bad" | "plain" | "warn";
-  big: string;
-  unit: string;
-  title: string;
-  text: string;
+type Tile = Omit<Worth, "go" | "on"> & {
   token: string;
+  /** The episodes it is about, already read; else every one of `kind`. */
   rows?: EpisodeRow[];
   kind?: string;
 };
@@ -654,28 +650,10 @@ export function EpisodesPage({
               <>
                 {kindTabs}
                 {!tab && !!tiles?.length && (
-                  <section className="ep-worth" aria-label="Worth a look">
-                    <h2>Worth a look</h2>
-                    <div>
-                      <div>
-                        {tiles.map((t) => (
-                          <button
-                            key={t.key}
-                            type="button"
-                            className={`ep-tile ep-tile-${t.tone}`}
-                            aria-pressed={tile === t.key}
-                            onClick={() => setTile(tile === t.key ? "" : t.key)}
-                          >
-                            <span className="ep-tile-n">{t.big}</span>
-                            <span className="ep-tile-unit">{t.unit}</span>
-                            <b>{t.title}</b>
-                            <span className="ep-tile-text">{t.text}</span>
-                            <span className="ep-go">{tile === t.key ? "Showing these episodes ×" : "Show these episodes →"}</span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </section>
+                  <WorthALook
+                    what="these episodes"
+                    list={tiles.map((t) => ({ ...t, on: tile === t.key, go: () => setTile(tile === t.key ? "" : t.key) }))}
+                  />
                 )}
                 {bar}
               </>
@@ -745,7 +723,7 @@ export function EpisodesPage({
                     <div data-id={t.ids[0]} className={`lv-item ep-row${t.kid ? " ep-kid" : ""}${episode && t.ids.includes(episode) ? " on" : ""}`}>
                       <span className="lv-item-top">
                         <span className="lv-item-title ep-what">
-                          <Glyph mark={markOf(t)} said />
+                          <Mark mark={markOf(t)} />
                           <button
                             className="ep-open"
                             aria-current={(!!episode && t.ids.includes(episode)) || undefined}
@@ -763,7 +741,7 @@ export function EpisodesPage({
                           </button>
                         </span>
                         <span className="lv-item-ago" title={when(t.at)}>
-                          {stamp(t.at)}
+                          {isThisYear(t.at) ? stamp(t.at) : when(t.at)}
                         </span>
                       </span>
                       <span className="lv-item-meta">
@@ -848,6 +826,7 @@ const asRow = (i: Item): EpisodeRow => ({
   says: i.state ? { state: i.state } : null,
 });
 
+const isThisYear = (us: number) => new Date(us / 1000).getFullYear() === new Date().getFullYear();
 const daysSince = (at: number) => Math.floor((Date.now() - at / 1000) / DAY_MS);
 const count = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 const CLOSED = /done|complete|released|cancel|duplicate/i;
@@ -886,9 +865,9 @@ async function tilesOf(all: EpisodeList | null, triage: EpisodeList | null, sel:
       key: "reports",
       tone: "bad",
       big: reports.length.toLocaleString(),
-      unit: reports.length === 1 ? "report waiting" : "reports waiting",
+      bigSay: reports.length === 1 ? "report waiting" : "reports waiting",
       title: "Customer reports in triage",
-      text: `${from.join(", ")}.${waited ? ` The oldest has waited ${count(waited, "day")}.` : ""}`,
+      line: `${from.join(", ")}.${waited ? ` The oldest has waited ${count(waited, "day")}.` : ""}`,
       token: "Customer reports in triage",
       rows: reports,
     });
@@ -925,9 +904,9 @@ async function tilesOf(all: EpisodeList | null, triage: EpisodeList | null, sel:
       key: "busiest",
       tone: "plain",
       big: things.length.toLocaleString(),
-      unit: "episodes this week",
+      bigSay: "episodes this week",
       title: `${name} came up most this week`,
-      text: `${list}.${open ? ` ${open} of the reports ${open === 1 ? "is" : "are"} still open.` : ""}`,
+      line: `${list}.${open ? ` ${open} of the reports ${open === 1 ? "is" : "are"} still open.` : ""}`,
       token: name,
       rows: week!.episodes,
     });
@@ -939,9 +918,9 @@ async function tilesOf(all: EpisodeList | null, triage: EpisodeList | null, sel:
       key: "quiet",
       tone: "warn",
       big: count(daysSince(quiet.latest), "day"),
-      unit: "since the last one",
+      bigSay: "since the last one",
       title: `${label} went quiet`,
-      text: `${quiet.count.toLocaleString()} arrived up to ${dayOf(quiet.latest)}, and none since. Is it still connected?`,
+      line: `${quiet.count.toLocaleString()} arrived up to ${day(quiet.latest)}, and none since. Is it still connected?`,
       token: label,
       kind: quiet.kind,
     });
@@ -995,30 +974,16 @@ function Pop({ at, onClose, children }: { at: PopAt; onClose: () => void; childr
   );
 }
 
-/** Someone's initials, one from each of their first two names; a company's or an outside person's in its own tone. */
-const Face = ({ name, outside, square }: { name: string; outside?: boolean; square?: boolean }) => {
-  const [a = "?", b = ""] = name.replace(/[^\p{L}. ]/gu, "").split(" ").filter(Boolean);
-  return (
-    <span className={`ep-face${outside ? " ep-out" : ""}${square ? " ep-square" : ""}`} aria-hidden>
-      {(a.charAt(0) + b.charAt(0)).toUpperCase()}
-    </span>
-  );
-};
+/** Someone's initials; a company's or an outside person's in its own tone. */
+const Face = ({ name, outside, square }: { name: string; outside?: boolean; square?: boolean }) => (
+  <span className={`ep-face${outside ? " ep-out" : ""}${square ? " ep-square" : ""}`} aria-hidden>
+    {initials(name).toUpperCase()}
+  </span>
+);
 
-/** A mark, drawn; said aloud only where it says more than the words beside it. */
-const Glyph = ({ mark, said }: { mark: MarkOf; said?: boolean }) => (
-  <svg
-    className={`ep-mark ep-t-${mark.tone}`}
-    viewBox="0 0 16 16"
-    width="15"
-    height="15"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.5"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    {...(said ? { role: "img", "aria-label": mark.say } : { "aria-hidden": true })}
-  >
-    <path d={mark.d} strokeDasharray={mark.dash ? "2.2 1.9" : undefined} />
-  </svg>
+/** A row's mark: what it is and how it stands, said aloud too. */
+const Mark = ({ mark }: { mark: MarkOf }) => (
+  <span className={`ep-mark ep-t-${mark.tone}`} role="img" aria-label={mark.say}>
+    <Icon name={mark.icon} size={15} />
+  </span>
 );

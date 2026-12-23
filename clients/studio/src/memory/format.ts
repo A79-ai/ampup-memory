@@ -310,6 +310,9 @@ export function ago(us: number | null | undefined): string {
 }
 
 /** An id cut short for a chip: its first characters. */
+/** Two names as they are matched: letters and digits only, lower case. */
+export const plain = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+
 export const short = (id: string, n = 8) => (id.length > n + 2 ? id.slice(0, n) : id);
 
 /** Dollars as Home shows them: to the cent, or to two significant digits under one. */
