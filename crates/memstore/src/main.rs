@@ -480,7 +480,7 @@ doesn't ask)."
         /// JSON lines, and commit nothing
         #[arg(long)]
         dry_run: bool,
-        /// Most model calls this pass (else AMPUP_MEMORY_DREAM_CALLS, default 100)
+        /// Most model calls this pass (default 100)
         #[arg(long)]
         calls: Option<usize>,
         /// Plan the prune instead: what memory holds twice and is no one's content (older versions of a session's
@@ -2599,7 +2599,7 @@ async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) 
     let ex =
         memstore::extract::Extractor::dream_from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
     let scope = Scope::parse(scope)?;
-    let mut budget = memstore::dream::Budget::from_env()?;
+    let mut budget = memstore::dream::Budget::default();
     if let Some(n) = calls {
         anyhow::ensure!(n > 0, "--calls is a whole number above 0");
         budget.calls = n;

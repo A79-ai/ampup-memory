@@ -96,7 +96,7 @@
 //! audience and only the batches after it, not every batch ever written. What a pass leaves (the budget ran
 //! out, a call failed, more pages of a thing than one pass weighs) stays new, and the least recently weighed goes
 //! first: what was never weighed, then the oldest. A share of every pass's calls is kept for names
-//! (`AMPUP_MEMORY_DREAM_NAMES`), so aliases are reached whatever the backlog of things.
+//! ([`Budget::names`]), so aliases are reached whatever the backlog of things.
 //!
 //! It commits as it goes. A pass commits its decisions in batches ([`Budget::commit_every`] decisions, or
 //! [`Budget::commit_secs`] since the last batch), each with the record of the parts and names it weighed to reach
@@ -108,7 +108,8 @@
 //! Gated, capped and undoable. The server runs a pass per scope a night, in the nightly maintenance window (once none
 //! has run since the window last opened, [`Gate::since`]: the clock, not the last pass, so it never drifts out; the
 //! hourly look runs it once the window has closed if the night had none; a Kubernetes CronJob's pass keeps to the same
-//! nights whenever it fires, [`Gate::scheduled`]; without a window, at most once per `AMPUP_MEMORY_DREAM_SECS`), over the audiences with 20 new facts each (`AMPUP_MEMORY_DREAM_FACTS`), each within its
+//! nights whenever it fires, [`Gate::scheduled`]; without a window, at most once a day), over the audiences with 20 new
+//! facts each (`AMPUP_MEMORY_DREAM_FACTS`), each within its
 //! own budget of model calls ([`Budget`]), and only on the scopes `AMPUP_MEMORY_DREAM_ON` names: off by default. A
 //! look with nothing to do reads no facts ([`look`]).
 //!
@@ -116,7 +117,7 @@
 //! in the window, a timeout, a restart) or left work (its calls ran out, a thing had more pages, a call failed) is
 //! gone on with by the passes after it the same day: the hourly look's, once the window has closed, and a scheduled
 //! job fired again. Every pass of a scope that day spends from one budget, `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` model
-//! calls (default [`CALLS_PER_DAY`]), so a backlog drains a day's calls at a time and a scope that caught up makes no
+//! calls (default 2,000), so a backlog drains a day's calls at a time and a scope that caught up makes no
 //! more until the next night. What the day's passes spent, and what the last one left, is a record of its own
 //! ([`DAY_RECORD`]), written with every batch and at each pass's end: a restart reads it, so it neither ends the
 //! night early nor starts the day's budget again, and the server's look comes a couple of minutes after its start, not
@@ -303,34 +304,17 @@ Reply with JSON only:
 /// `attribute`, `value` and `day`.
 pub const GATE_ENDS: &str = "The newer fact replaces the older one. Both answer the same question about this thing (the attribute may be named differently, or the question written into the value), they give different answers, and someone asking that question now should get only the newer answer: a new value, a moved date, a changed plan, setting or decision. Not so when the older is a record of something that happened on its day (a step taken, a result, an event), which stays true after a later one; when both are items of a list the thing keeps together (people, requirements, issues, steps, features); when the newer adds to the older; or when they answer different questions.";
 
-/// How likely the decisions model must find an ending ([`GATE_ENDS`]) for it to apply rather than wait for a person:
-/// `AMPUP_MEMORY_DREAM_CHECK` (default 0.6; `off` for none). On a production deployment's sales memory, checked
+/// How likely the decisions model must find an ending ([`GATE_ENDS`]) for it to apply rather than wait for a person.
+/// On a production deployment's sales memory, checked
 /// against labels, 0.6 sent 15% of endings to a person, caught two thirds of the wrong ones and held back 5% of the
 /// right ones. Links aren't checked: on them the model told right from wrong little better than chance.
 const GATE_MIN: f64 = 0.6;
 
 /// The decisions model on the extraction's route ([`crate::decide::Decider::on_extraction_route`]: the memory goes
-/// nowhere extraction doesn't send it) and the bar an ending must clear, or none.
-fn ending_check() -> Option<(crate::decide::Decider, f64)> {
-    let min = match std::env::var("AMPUP_MEMORY_DREAM_CHECK")
-        .ok()
-        .map(|v| v.trim().to_string())
-    {
-        Some(v) if v.eq_ignore_ascii_case("off") => return None,
-        Some(v) if !v.is_empty() => match v.parse::<f64>() {
-            Ok(m) if (0.0..=1.0).contains(&m) => m,
-            _ => {
-                eprintln!(
-                    "dream: AMPUP_MEMORY_DREAM_CHECK is off or a number in [0, 1], not {v:?}; using {GATE_MIN}"
-                );
-                GATE_MIN
-            }
-        },
-        _ => GATE_MIN,
-    };
+/// nowhere extraction doesn't send it), which each ending is checked with, or none.
+fn ending_check() -> Option<crate::decide::Decider> {
     match crate::decide::Decider::on_extraction_route() {
-        Ok(Some(d)) => Some((d, min)),
-        Ok(None) => None,
+        Ok(d) => d,
         Err(e) => {
             eprintln!("dream: no decisions model to check endings: {e:#}");
             None
@@ -378,48 +362,6 @@ impl Default for Budget {
     }
 }
 
-impl Budget {
-    /// `AMPUP_MEMORY_DREAM_CALLS` (an audience's, default 100), `AMPUP_MEMORY_DREAM_NAMES` (percent, default 25),
-    /// `AMPUP_MEMORY_DREAM_PARALLEL` (default 8), and a batch every `AMPUP_MEMORY_DREAM_COMMIT_EVERY` decisions
-    /// (default 100) or `AMPUP_MEMORY_DREAM_COMMIT_SECS` (default 120).
-    pub fn from_env() -> Result<Self> {
-        let d = Budget::default();
-        let names = match std::env::var("AMPUP_MEMORY_DREAM_NAMES") {
-            Err(_) => d.names,
-            Ok(v) => v
-                .trim()
-                .trim_end_matches('%')
-                .parse::<usize>()
-                .ok()
-                .filter(|n| *n <= 100)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "AMPUP_MEMORY_DREAM_NAMES is a percent from 0 to 100, not {v:?}"
-                    )
-                })?,
-        };
-        if std::env::var_os("AMPUP_MEMORY_DREAM_AUDIENCES").is_some() {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                eprintln!(
-                    "dream: AMPUP_MEMORY_DREAM_AUDIENCES is no longer read: every audience with enough new facts is weighed"
-                )
-            });
-        }
-        Ok(Budget {
-            calls: positive("AMPUP_MEMORY_DREAM_CALLS", d.calls)?,
-            names,
-            parallel: positive("AMPUP_MEMORY_DREAM_PARALLEL", d.parallel)?,
-            until: None,
-            commit_every: positive("AMPUP_MEMORY_DREAM_COMMIT_EVERY", d.commit_every)?,
-            commit_secs: Duration::from_secs(positive(
-                "AMPUP_MEMORY_DREAM_COMMIT_SECS",
-                d.commit_secs.as_secs() as usize,
-            )? as u64),
-        })
-    }
-}
-
 /// When the server dreams over a scope it may ([`On`]): once no pass has run since [`Gate::since`], over each
 /// audience with at least `facts` new facts of its own to weigh (none: no pass), and again while the night's passes
 /// left work and its day has calls to spend (`daily`).
@@ -430,6 +372,7 @@ pub struct Gate {
     pub budget: Budget,
     /// Model calls a scope's passes may make in a day ([`Gate::day`]), every audience together: a pass that was cut
     /// off or left work goes on in later passes the same day until it has none left or the day's calls are spent.
+    /// The default, 2,000, is at about $0.0016 a call on the default small model at most about $3 a scope a day.
     pub daily: usize,
     /// The nightly maintenance window this server runs (`crate::server::maintenance::running`), which passes keep
     /// to: a scope is due once no pass has run since the window last opened. A scheduled job's is the window its
@@ -446,30 +389,24 @@ pub struct Gate {
 
 const DAY: Duration = Duration::from_secs(86_400);
 
-/// Model calls a scope's passes may make in a day when `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` is not set ([`Gate::daily`]):
-/// at about $0.0016 a call on the default small model, at most about $3 a scope a day, spent only while a backlog
-/// waits (a scope whose night's pass left nothing makes no more that day).
-pub const CALLS_PER_DAY: usize = 2_000;
-
 /// How early a scheduled job may start and still be that night's pass ([`Gate::lead`]): a CronJob fired a little
 /// before the window opens (a clock's skew, a UTC schedule an hour off a local window across a change of summer time)
 /// counts for the coming night, not the one before, which already had its pass.
 pub const SCHEDULED_LEAD: Duration = Duration::from_secs(2 * 3600);
 
 impl Gate {
-    /// `AMPUP_MEMORY_DREAM_SECS` (default a day), `AMPUP_MEMORY_DREAM_FACTS` (an audience's, default 20),
-    /// `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (a scope's, default [`CALLS_PER_DAY`]) and the [`Budget`]; no window,
-    /// which the server's callers set.
-    pub fn from_env() -> Result<Self> {
-        Ok(Gate {
-            every: Duration::from_secs(positive("AMPUP_MEMORY_DREAM_SECS", 86_400)? as u64),
-            facts: positive("AMPUP_MEMORY_DREAM_FACTS", 20)?,
-            budget: Budget::from_env()?,
-            daily: positive("AMPUP_MEMORY_DREAM_CALLS_PER_DAY", CALLS_PER_DAY)?,
+    /// Every day, on `AMPUP_MEMORY_DREAM_FACTS` (an audience's), `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (a scope's) and
+    /// the [`Budget`]; no window, which the server's callers set.
+    pub fn from_env() -> Self {
+        Gate {
+            every: Duration::from_secs(crate::settings::fixed("dream_secs", 86_400)),
+            facts: crate::settings::DREAM_FACTS.get(),
+            budget: Budget::default(),
+            daily: crate::settings::DREAM_CALLS_PER_DAY.get(),
             window: None,
             fallback: false,
             lead: Duration::ZERO,
-        })
+        }
     }
 
     /// The gate of a pass a scheduler starts (`AMPUP_MEMORY_DREAM_SCHEDULER=kubernetes`: a CronJob's tick, run by a
@@ -482,7 +419,7 @@ impl Gate {
         Ok(Gate {
             window: Some(crate::server::maintenance::Window::from_env()?),
             lead: SCHEDULED_LEAD,
-            ..Gate::from_env()?
+            ..Gate::from_env()
         })
     }
 
@@ -529,26 +466,8 @@ impl Gate {
 }
 
 /// Kubernetes owns the trigger when selected; the engine keeps serving and other maintenance.
-pub fn internal_scheduler() -> Result<bool> {
-    match std::env::var("AMPUP_MEMORY_DREAM_SCHEDULER").as_deref() {
-        Err(_) | Ok("") | Ok("internal") => Ok(true),
-        Ok("kubernetes") => Ok(false),
-        Ok(other) => anyhow::bail!(
-            "AMPUP_MEMORY_DREAM_SCHEDULER must be internal or kubernetes, not {other:?}"
-        ),
-    }
-}
-
-fn positive(var: &str, default: usize) -> Result<usize> {
-    match std::env::var(var) {
-        Err(_) => Ok(default),
-        Ok(v) => v
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| anyhow::anyhow!("{var} is a whole number above 0, not {v:?}")),
-    }
+pub fn internal_scheduler() -> bool {
+    crate::settings::DREAM_SCHEDULER.get() == "internal"
 }
 
 /// The scopes the server dreams over: `AMPUP_MEMORY_DREAM_ON`, comma-separated scopes (`org:acme`, `team:acme/eng`),
@@ -563,12 +482,7 @@ pub struct On(Vec<String>);
 
 impl On {
     pub fn from_env() -> Option<Self> {
-        Self::from_var("AMPUP_MEMORY_DREAM_ON")
-    }
-
-    /// The scopes another variable names the same way.
-    pub fn from_var(var: &str) -> Option<Self> {
-        let v = std::env::var(var).ok()?;
+        let v = crate::settings::DREAM_ON.given()?;
         let names: Vec<String> = v
             .split(',')
             .map(|s| s.trim().to_string())
@@ -722,12 +636,8 @@ pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> 
 
 /// The step over the team's standing rules ([`crate::dream_rules::step`]) in a look at `scope`: at most once a night
 /// as `gate` counts them ([`Gate::since`]), never while the window is open for a look that only falls back on it, under
-/// a task lease of its own, and never failing the look: what it did, or why it didn't, as counts. None while it is
-/// off (`AMPUP_MEMORY_DREAM_RULES=off`).
+/// a task lease of its own, and never failing the look: what it did, or why it didn't, as counts.
 async fn rules_step(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Option<Value> {
-    if !crate::dream_rules::on() {
-        return None;
-    }
     let now = now_micros();
     if gate.held(now) {
         return Some(json!({"result": "skipped", "skipped_for": "window"}));
@@ -2856,8 +2766,8 @@ struct Audience<'a> {
     now: i64,
     /// The facts recorded in conflict with another ([`crate::conflicts`]), by id.
     disputed: &'a HashMap<&'a FactId, &'a Fact>,
-    /// The decisions model that checks each ending, and how likely it must find one to let it apply ([`ending_check`]).
-    gate: Option<&'a (crate::decide::Decider, f64)>,
+    /// The decisions model that checks each ending ([`ending_check`]).
+    gate: Option<&'a crate::decide::Decider>,
     /// For an audience narrower than everyone, the facts everyone (`*`) may read: a part of only these is everyone's
     /// pass's to weigh ([`Audience::covered`]).
     everyone: Option<&'a HashSet<&'a FactId>>,
@@ -3382,7 +3292,7 @@ async fn run_sweep<'a>(
         // a person. One it gives no answer for applies as the sweep decided.
         let ends: Vec<&Value> = reply["ends"].as_array().into_iter().flatten().collect();
         let mut checked: HashMap<usize, f64> = HashMap::new();
-        if let Some((decider, _)) = cx.gate {
+        if let Some(decider) = cx.gate {
             let asks: Vec<(usize, Value)> = ends
                 .iter()
                 .enumerate()
@@ -3453,7 +3363,7 @@ async fn run_sweep<'a>(
             *n += 1;
             writes.ended.insert(old.fact_id.clone());
             let check = checked.get(&i).copied();
-            let gated = check.is_some_and(|p| cx.gate.is_some_and(|(_, min)| p < *min));
+            let gated = check.is_some_and(|p| p < GATE_MIN);
             let unsure = e["unsure"] == true || gated;
             let mut body = json!({"dream": cx.reader, "kind": "ends", "audience": cx.entry,
                               "old": old.fact_id, "by": by.fact_id, "at": now_micros()});

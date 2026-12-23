@@ -40,7 +40,7 @@
 //! it used (another system's ids aren't this memory's). Their traces are kept to the org's admins as the directory
 //! has them at the import, or to the `acl` the import names: people of the org, or the whole org, never `*`. The
 //! org's admins also read any of them as they read every person's runs. A day's imports into a scope have one
-//! allowance of their own ([`max_imported_per_day`]), apart from every person's day's caps, which they never count
+//! allowance of their own ([`MAX_IMPORTED_PER_DAY`]), apart from every person's day's caps, which they never count
 //! toward; ids are made as a batch's are, from the import source rather than the sender, so the same file imported
 //! again, by anyone, records nothing new, and those runs count toward nothing. Advice weighs an imported run an
 //! outcome rewarded as evidence of what happened, not as one person's habit (`crate::advice`).
@@ -95,15 +95,9 @@ pub fn import_source(label: &str) -> Result<String> {
     Ok(format!("{IMPORT}{l}"))
 }
 
-/// Most imported runs a scope records in a day, from every import source together ([`import`]):
-/// `AMPUP_MEMORY_IMPORT_RUNS_PER_DAY`, default 100,000. Apart from the per-person caps, which imports never count
-/// toward.
-pub fn max_imported_per_day() -> usize {
-    std::env::var("AMPUP_MEMORY_IMPORT_RUNS_PER_DAY")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(100_000)
-}
+/// Most imported runs a scope records in a day, from every import source together ([`import`]).
+/// Apart from the per-person caps, which imports never count toward.
+pub const MAX_IMPORTED_PER_DAY: usize = 100_000;
 
 /// What [`import`] did: every run's id, in order, and how many of them were new (the rest were imported before).
 #[derive(Debug)]
@@ -116,7 +110,7 @@ pub struct Imported {
 /// the operator: the caller has checked who may), their traces readable by `acl` (the caller has checked it is
 /// within the scope's org). Each is checked as [`record_many`] checks one, and must come with its reward and name
 /// no facts it used. Runs imported before (the same id) are left as they are and counted toward nothing; the rest
-/// count toward the scope's day's imports ([`max_imported_per_day`]).
+/// count toward the scope's day's imports ([`MAX_IMPORTED_PER_DAY`]).
 pub async fn import(
     store: &Store,
     scope: &Scope,

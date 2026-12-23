@@ -318,8 +318,7 @@ pub enum OrgCmd {
         #[arg(long)]
         advice_learn_exclude: Option<String>,
         /// How many people must each show the same thing in their own memory before everyone reads it: kept notes,
-        /// and with share_facts the facts the schema marks share (default: the server's AMPUP_MEMORY_SHARE_PEOPLE,
-        /// else 3; 2 to 50, 0 unsets it)
+        /// and with share_facts the facts the schema marks share (default: 3; 2 to 50, 0 unsets it)
         #[arg(long)]
         share_people: Option<usize>,
         /// The share of new sessions in the advice holdout arm, handed nothing memory holds (default: the server's
