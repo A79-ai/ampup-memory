@@ -825,7 +825,7 @@ static REMOVED: &[(&str, Gone)] = &[
     (
         "AMPUP_MEMORY_IAP_KEYS_TTL_SECS",
         Gone::Refused {
-            restricts: |v| v.parse::<u64>().is_ok_and(|s| s < 3_600),
+            restricts: |v| !v.parse::<u64>().is_ok_and(|s| s >= 3_600),
             instead: "the proxy's keys are read again every hour, and at once for a key not held: unset it",
         },
     ),
