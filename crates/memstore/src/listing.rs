@@ -46,8 +46,8 @@
 //! With the page come `count` (every record the filters take), `week`
 //! (those of the last seven days), `latest` (the newest's time), `kinds` (how many of each kind, before `kind`
 //! narrows them, so a page's tabs keep their counts) and `groups` (the sources holding the most of them, a source
-//! without its last segment: a channel, a repository) and `busiest` (the account most of the last seven days' are
-//! about). `limit` is 50 by default and at most 200.
+//! without its last segment: a channel, a repository) and `busiest` (the accounts most of the last seven days'
+//! are about, five at most). `limit` is 50 by default and at most 200.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -429,6 +429,9 @@ struct EpisodeOrder {
     oldest: bool,
 }
 
+/// The accounts named as the week's busiest, at most: a page that counts an email exchange once picks among them.
+const BUSIEST: usize = 5;
+
 /// What [`episodes`] reads from the episodes table for one request, before its page is titled.
 struct EpisodePage {
     page: Vec<crate::browse::Ep>,
@@ -437,8 +440,8 @@ struct EpisodePage {
     latest: Option<i64>,
     kinds: Vec<Value>,
     groups: Vec<Value>,
-    /// The account most of the last seven days' records are about.
-    busiest: Option<String>,
+    /// The accounts most of the last seven days' records are about, most first, at most [`BUSIEST`].
+    busiest: Vec<String>,
     next: Option<String>,
 }
 
@@ -676,7 +679,7 @@ pub async fn episodes(
         .collect();
     let out = json!({"episodes": rows, "count": read.count, "week": read.week, "latest": read.latest,
                      "kinds": read.kinds, "groups": read.groups, "cursor": read.next,
-                     "busiest": read.busiest.map(|id| json!({"about": [id]}))});
+                     "busiest": (!read.busiest.is_empty()).then(|| json!({"about": read.busiest}))});
     // An entity a record is about is named by its `_name` fact, else by a record of it on this page.
     crate::names::attach(store, session, who, out, &read.page).await
 }
@@ -722,10 +725,13 @@ fn episode_page(
             *accounts.entry(a.as_str()).or_default() += 1;
         }
     }
+    let mut accounts: Vec<(&str, usize)> = accounts.into_iter().collect();
+    accounts.sort_by_key(|(a, n)| (Reverse(*n), *a));
     let busiest = accounts
         .into_iter()
-        .max_by_key(|(a, n)| (*n, Reverse(*a)))
-        .map(|(a, _)| a.to_string());
+        .take(BUSIEST)
+        .map(|(a, _)| a.to_string())
+        .collect();
     let latest = eps.iter().map(|(_, e)| e.occurred_at).max();
     let mut by_group: HashMap<&str, usize> = HashMap::new();
     for (_, e) in &eps {

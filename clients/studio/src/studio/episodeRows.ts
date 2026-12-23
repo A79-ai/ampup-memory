@@ -37,7 +37,7 @@ export type Thing = {
   from: string;
   who: Who[];
   deal?: Who;
-  /** The company a ticket was reported by ("Product Bug / Sitare: …"). */
+  /** The company a ticket was reported by ("Product Bug / Globex: …"). */
   org?: Who;
   state?: string;
   /** A GitHub or GitLab issue, not a pull request. */
@@ -90,10 +90,11 @@ export const short = (name: string) => {
 const readable = (id: string) => named(id) || !opaqueKey(id.slice(id.lastIndexOf(":") + 1));
 const TYPE = /^(?:\[[A-Z]+-\d+\]\s*)?(?:(?:feat|fix|bug|chore|docs|refactor|perf|test|ci|build|style|revert)(?:\([^)]*\))?!?:\s*)?/i;
 const GREETING = /^(?:hi|hey|hello)\b[\s,!]*(?:(?:all|team|everyone|folks|guys)\b)?[\s,!:-]*/i;
+// A mention may be left as its id (`@U01ABCDEFGH`).
 // ponytail: a mention is one or two capitalised words, so a capitalised first word right after a one-word name goes too.
-const MENTIONS = /^(?:@(?:\p{Lu}[\p{L}.'-]*(?: \p{Lu}[\p{L}.'-]*)?|\S+)[\s,:]*)+/u;
+const MENTIONS = /^(?:@(?:[UW][A-Z\d]{8,}\b|\p{Lu}[\p{L}.'-]*(?: \p{Lu}[\p{L}.'-]*)?|\S+)[\s,:]*)+/u;
 
-/** A meeting led by the company it was with: "Rivian <> AmpUp | Gamification plan" is "Rivian: Gamification plan". */
+/** A meeting led by the company it was with: "Globex <> AmpUp | Rollout plan" is "Globex: Rollout plan". */
 function meetingName(title: string, account: string | undefined, own: Set<string>): string {
   const said = title.replace(/^\s*\[[^\]]+\]\s*/, "");
   const all = said.split(/\s*(?:<>|\||↔)\s*|\s+[-–—x/]\s+|:\s+/).filter(Boolean);
@@ -171,7 +172,7 @@ export function thingOf(r: Record, known: Known): Thing {
     : about.filter((a) => (isEmail(source) ? /^(person|rep|contact):/ : /^(person|rep|contact|account):/).test(a) && readable(a)).map((id) => ({ id, name: "" }));
   for (const p of org ? [] : people) {
     const at = p.id?.split("@")[1]?.toLowerCase();
-    const said = !p.name ? (p.id ? displayName(p.id) : "") : p.name;
+    const said = p.name || (!p.id ? "" : p.id.startsWith("account:") ? companyName(p.id) : displayName(p.id));
     const one = said.includes("@") ? personName(`_:${said}`) : /^dependabot(\[bot\])?$/i.test(said) ? "Dependabot" : said;
     if (!one || who.some((w) => w.name === one)) continue;
     who.push({
@@ -312,18 +313,18 @@ export const NO_LIST: EpisodeList = { episodes: [], count: 0, week: 0, latest: n
 export type Got = { key: string; list?: EpisodeList; rows: EpisodeRow[]; more?: boolean; stuck?: boolean; error?: unknown };
 
 /**
- * The records `req` asks for, a page at a time, read again when `key` changes: null until they are read. `held` is
- * the answer where it is known already.
+ * The records `req` asks for, a page at a time, read again when `key` changes (null, not read yet): null until they
+ * are read. `held` is the answer where it is known already.
  */
 export function useEpisodeList(
-  key: string,
+  key: string | null,
   req: { [field: string]: unknown },
   sel: Selection,
   { held, onRead }: { held?: EpisodeList; onRead: (list: EpisodeList) => void },
-): { cur: Got | null; showMore: () => void } {
+): { cur: Got | null; showMore: (limit?: number) => void } {
   const [got, setGot] = useState<Got | null>(null);
   useEffect(() => {
-    if (got?.key === key) return;
+    if (key == null || got?.key === key) return;
     if (held) {
       setGot({ key, list: held, rows: held.episodes });
       return;
@@ -342,11 +343,11 @@ export function useEpisodeList(
     };
   }, [key]);
   const cur = got?.key === key ? got : null;
-  const showMore = () => {
+  const showMore = (limit = PAGE) => {
     if (!cur?.list?.cursor || cur.more) return;
     const at = cur.list.cursor;
     setGot({ ...cur, more: true, stuck: false });
-    browse<EpisodeList>({ ...req, cursor: at }, sel).then(
+    browse<EpisodeList>({ ...req, limit, cursor: at }, sel).then(
       (next) =>
         setGot((g) =>
           g?.key === key && g.list

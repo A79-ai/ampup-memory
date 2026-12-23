@@ -266,6 +266,11 @@
   .chip-type {
     color: var(--muted);
   }
+  .chip-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .badge {
     display: inline-flex;
     align-items: center;
@@ -987,6 +992,30 @@
     justify-content: flex-end;
     gap: 4px;
   }
+  /* By the list's own width, not the window's: beside another list it is narrow in a wide window. */
+  .facts {
+    container-type: inline-size;
+  }
+  @container (max-width: 760px) {
+    .fact {
+      grid-template-columns: minmax(0, 1fr);
+      gap: var(--s1);
+      padding: var(--s4);
+    }
+    .fact-side {
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-start;
+      text-align: left;
+      margin-top: var(--s2);
+      min-width: 0;
+    }
+    .evidence,
+    .fact-when {
+      justify-content: flex-start;
+    }
+  }
   .fact-past .fact-value {
     color: var(--muted);
     font-weight: 500;
@@ -1042,6 +1071,7 @@
     align-items: center;
     gap: 4px 6px;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
   .body-text {
     white-space: pre-wrap;
@@ -1969,24 +1999,6 @@
     }
     .pane-inner {
       padding: var(--s5) var(--s4) var(--s10);
-    }
-    .fact {
-      grid-template-columns: minmax(0, 1fr);
-      gap: var(--s1);
-      padding: var(--s4);
-    }
-    .fact-side {
-      flex-direction: row;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: flex-start;
-      text-align: left;
-      margin-top: var(--s2);
-      min-width: 0;
-    }
-    .evidence,
-    .fact-when {
-      justify-content: flex-start;
     }
     .meta {
       grid-template-columns: minmax(0, 1fr);

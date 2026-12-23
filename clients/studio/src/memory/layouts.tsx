@@ -16,7 +16,7 @@ export function EntityLink({ entity, onFocus }: { entity: string; onFocus: (f: F
     <button className="chip" title={entity} onClick={() => onFocus({ kind: "entity", path })}>
       <Icon name="entity" size={12} />
       {n.type && <span className="chip-type">{n.type}</span>}
-      {n.name}
+      <span className="chip-name">{n.name}</span>
     </button>
   );
 }

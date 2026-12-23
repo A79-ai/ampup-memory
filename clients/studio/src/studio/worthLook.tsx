@@ -22,12 +22,15 @@ export interface Worth {
 
 const still = () => typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+/** The figures counted up already: coming back to a page doesn't count them again. */
+const counted = new Set<string>();
+
 /** A figure that counts up to itself once, from its number's start (`13×` counts 0 → 13); text that is no number stays. */
 function Counted({ text }: { text: string }) {
   const m = /^(\D*)(\d+(?:\.\d+)?)(.*)$/.exec(text);
-  const [n, setN] = useState(() => (m && !still() ? 0 : null));
+  const [n, setN] = useState(() => (m && !still() && !counted.has(text) ? 0 : null));
   useEffect(() => {
-    if (!m || still()) return;
+    if (!m || still() || counted.has(text)) return;
     const to = parseFloat(m[2]!);
     const t0 = performance.now();
     let raf = 0;
@@ -36,7 +39,10 @@ function Counted({ text }: { text: string }) {
       const e = 1 - Math.pow(1 - p, 3);
       setN(to * e);
       if (p < 1) raf = requestAnimationFrame(step);
-      else setN(null);
+      else {
+        counted.add(text);
+        setN(null);
+      }
     };
     raf = requestAnimationFrame(step);
     return () => cancelAnimationFrame(raf);

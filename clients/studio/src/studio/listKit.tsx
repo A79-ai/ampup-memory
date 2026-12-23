@@ -1059,7 +1059,8 @@ function useListGlide(ref: React.RefObject<HTMLDivElement | null>, on: boolean) 
       if (!a || !was) return;
       // Keep the row clicked where it was: scroll the list so, or, where it can't scroll that far up, stripe the space.
       const need = list.scrollTop + (a.getBoundingClientRect().top - was.top);
-      const pad = need < 0 ? Math.round(-need) : 0;
+      // A `data-flush` split leaves no such space: with much above its table, it would look like rows still being read.
+      const pad = need < 0 && split.dataset.flush == null ? Math.round(-need) : 0;
       const stripe = Math.max(36, Math.round(a.getBoundingClientRect().height));
       if (pad) {
         ul.style.paddingTop = `${pad}px`;
