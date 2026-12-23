@@ -36,6 +36,7 @@ import { UrlText } from "./UrlText";
 import { WholeTranscript } from "./WholeTranscript";
 import { SidePanelBar } from "./listKit";
 import { optionsOf } from "../memory/hashOptions";
+import { useSaved } from "../memory/saved";
 import { briefOfSession, FixStrip } from "./sendToAgent";
 
 // One conversation from the answer log (`admin {op: "conversation"}`), as a tidy stack read top to bottom: what it
@@ -1140,8 +1141,10 @@ export function Trace({
   id: string;
   /** What else recorded the same session (its OpenTelemetry traces), shown under its header. */
   traced?: React.ReactNode;
-  onUser: (u: string) => void;
-  onEpisode: (id: string) => void;
+  /** Opens a person's traces; none, they are named and not linked. */
+  onUser?: (u: string) => void;
+  /** Opens a source record; none, it is named and not opened. */
+  onEpisode?: (id: string) => void;
   /** Opens another session of the same conversation as the one traced. */
   onOpen: (id: string) => void;
   /** Opens a note on the Advice page, by its lesson id (`key`, or `key@owner` for a person's own). */
@@ -1154,6 +1157,7 @@ export function Trace({
   /** What a session in the list it was opened from typically takes (medians), to say how much work this one was. */
   typical?: Typical;
 }) {
+  const savedPage = useSaved();
   const [got, setGot] = useState<{ id: string; c?: Conversation; error?: unknown } | null>(null);
   useEffect(() => {
     let live = true;
@@ -1844,9 +1848,13 @@ export function Trace({
             Traces
           </PageLink>
           <span aria-hidden="true">/</span>
-          <PageLink href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
+          {onUser ? (
+            <PageLink href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
+              <span title={c.user}>{person}</span>
+            </PageLink>
+          ) : (
             <span title={c.user}>{person}</span>
-          </PageLink>
+          )}
           <span aria-hidden="true">/</span>
           <span aria-current="page">{breadcrumb}</span>
         </nav>
@@ -1867,9 +1875,13 @@ export function Trace({
           </p>
         )}
         <div className="tr-meta">
-          <PageLink href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
+          {onUser ? (
+            <PageLink href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
+              <span title={c.user} data-l="Who">{person}</span>
+            </PageLink>
+          ) : (
             <span title={c.user} data-l="Who">{person}</span>
-          </PageLink>
+          )}
           {ranWith && <span data-l="Ran with">{ranWith}</span>}
           <span data-l="When">
             {stamp(start)}
@@ -2070,7 +2082,7 @@ export function Trace({
                                 Open advice →
                               </button>
                             )}
-                            {version && (
+                            {version && onEpisode && (
                               <button className="tr-link tr-quiet" onClick={() => onEpisode(version)}>
                                 The version it was given
                               </button>
@@ -2173,7 +2185,7 @@ export function Trace({
                 {allOpen ? "Collapse all" : "Expand all"}
               </button>
             )}
-            {c.session?.thread && (
+            {c.session?.thread && (!savedPage || savedPage.has("transcript", id)) && (
               <button type="button" className="tr-link" onClick={() => setWholeOf(whole ? null : id)}>
                 {whole ? "Back to the short record" : "Read the full transcript"}
               </button>
@@ -2320,7 +2332,7 @@ export function Trace({
                   ) : (
                     <p className="st-chips">
                       {c.episodes.map((e) => (
-                        <button key={e} className="st-chip mono" onClick={() => onEpisode(e)}>
+                        <button key={e} className="st-chip mono" disabled={!onEpisode} onClick={() => onEpisode?.(e)}>
                           {e.slice(0, 12)}
                         </button>
                       ))}

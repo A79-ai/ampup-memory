@@ -198,9 +198,7 @@ Queries are JSON, the same over `POST /query`, MCP `query_memory` and `ampup-mem
 - **Time:** a query that names a time (`Q3 2026`, `last year`, `2026-03-02`) also takes facts stated in that
   window as candidates and ranks them first.
 - A search takes the best 300 rows of each list, so its first hits are the same at every `k`.
-- `AMPUP_MEMORY_RANK_<knob>` overrides each weight for experiments.
-- **Graph** (on by default; `graph_ranking: false`, a team or org setting, turns it off, as does
-  `AMPUP_MEMORY_RANK_GRAPH=0` for every scope that doesn't set it), as Graphiti
+- **Graph** (on by default; `graph_ranking: false`, a team or org setting, turns it off), as Graphiti
   ranks: keyword and meaning are fused by reciprocal rank with k = 1, and merged the same way with a third list, the
   facts one link from where a walk starts. It starts at the entity a search names by link or id (a pull request's
   or an issue's URL, `owner/repo#N`), else at the entities behind the 5 best hits, and lists what their facts link

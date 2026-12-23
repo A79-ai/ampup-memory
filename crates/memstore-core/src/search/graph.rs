@@ -22,36 +22,21 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 
-use super::{Col, Filter, Hit, IndexPin, Lit, Miss, Rank, knob, named, scan, search_why_once};
+use super::{Col, Filter, Hit, IndexPin, Lit, Miss, Rank, named, scan, search_why_once};
 use crate::{FactId, Principal, Scope, Store};
 
-/// Whether a scope that doesn't say ranks by the graph (`AMPUP_MEMORY_RANK_GRAPH`): on unless set to 0.
-pub fn from_env() -> bool {
-    knob("GRAPH", 1.0) > 0.0
-}
+/// The reciprocal-rank constant of the graph ranking: Graphiti's 1, so a list's first fact scores 1, its second ½ and
+/// its third ⅓.
+pub const K: f32 = 1.0;
 
-/// The reciprocal-rank constant of the graph ranking (`AMPUP_MEMORY_RANK_GRAPH_K`): Graphiti's 1, so a list's first
-/// fact scores 1, its second ½ and its third ⅓.
-pub fn k() -> f32 {
-    knob("GRAPH_K", 1.0).max(0.01)
-}
+/// Hits at least each list holds: Graphiti's lists are twice the hits asked, so a page of 30 ranks over lists of 60.
+const LIST: usize = 60;
 
-/// Hits at least each list holds (`AMPUP_MEMORY_RANK_GRAPH_LIST`): Graphiti's lists are twice the hits asked, so a
-/// page of 30 ranks over lists of 60.
-fn list() -> usize {
-    knob("GRAPH_LIST", 60.0).max(1.0) as usize
-}
+/// How many of the best hits' entities a walk starts from when the query names none.
+const FROM: usize = 5;
 
-/// How many of the best hits' entities a walk starts from when the query names none
-/// (`AMPUP_MEMORY_RANK_GRAPH_FROM`).
-fn from() -> usize {
-    knob("GRAPH_FROM", 5.0).max(1.0) as usize
-}
-
-/// Entities a walk reaches at most each way, as the entity page lists at most (`AMPUP_MEMORY_RANK_GRAPH_LINKS`).
-fn links() -> usize {
-    knob("GRAPH_LINKS", 200.0).max(1.0) as usize
-}
+/// Entities a walk reaches at most each way, as the entity page lists at most.
+const LINKS: usize = 200;
 
 /// Whether `v` reads as an entity id: a type, a colon, a key (the entity page's test).
 fn entity_like(v: &str) -> bool {
@@ -115,9 +100,9 @@ async fn neighbours(
             into.insert(f.entity.to_string());
         }
     }
-    let mut near: Vec<String> = out.into_iter().take(links()).collect();
+    let mut near: Vec<String> = out.into_iter().take(LINKS).collect();
     let seen: HashSet<String> = near.iter().cloned().collect();
-    near.extend(into.into_iter().filter(|e| !seen.contains(e)).take(links()));
+    near.extend(into.into_iter().filter(|e| !seen.contains(e)).take(LINKS));
     Ok(near)
 }
 
@@ -180,7 +165,7 @@ pub(super) async fn candidates(
     rank: Rank,
     explain: bool,
 ) -> Result<Candidates> {
-    let list = k_hits.max(list());
+    let list = k_hits.max(LIST);
     let within = |only: Filter| Filter::and(filter.cloned().into_iter().chain([only]));
     let (main, missed) = search_why_once(
         store, scope, vis, pin, who, query, list, valid_at, filter, rank, explain,
@@ -226,7 +211,7 @@ pub(super) async fn candidates(
             main.iter()
                 .map(|h| h.fact.entity.to_string())
                 .filter(|e| seen.insert(e.clone()))
-                .take(from())
+                .take(FROM)
                 .collect()
         }
     };
@@ -306,14 +291,14 @@ pub(super) async fn walk(
         pin,
         who,
         query,
-        k_hits.max(list()),
+        k_hits.max(LIST),
         valid_at,
         Some(&in_near),
         rank,
         false,
     )
     .await?;
-    let rrf = k();
+    let rrf = K;
     for (r, h) in hits.iter_mut().enumerate() {
         let scale = match h.parts.origin > 0.0 {
             true => h.parts.origin,
@@ -345,7 +330,7 @@ pub fn merge_by_rank(found: Candidates) -> (Vec<Hit>, Vec<Miss>) {
     } = found;
     // Merge by rank. The main list's scores are its keyword and meaning ranks; a deeper pool's hits come after the
     // first pool's (see `search_why_once`), so its scores are kept from rising above those before them.
-    let rrf = k();
+    let rrf = K;
     let mut merged: Vec<Hit> = vec![];
     let mut at: HashMap<FactId, usize> = HashMap::new();
     let mut ceiling = f32::INFINITY;

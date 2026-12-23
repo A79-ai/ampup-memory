@@ -12,6 +12,8 @@
 //! - forgetting one of alice's copies leaves her the other; forgetting both takes it from her, never from bob;
 //! - erasing alice's copies leaves the text held for bob's alone; erasing his takes the text, its vector and its
 //!   occurrences out of the index;
+//! - a search answered from the index open here while a newer one lands behind it returns nothing deleted or un-shared
+//!   since the older one was built, nor anything to a member removed since, and finds what was written since;
 //! - deleting the org leaves nothing of the index behind.
 
 use std::collections::HashSet;
@@ -150,7 +152,7 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     }
     unsafe {
         std::env::set_var("AMPUP_MEMORY_PASSAGE_DEDUPE", "on");
-        std::env::set_var("AMPUP_MEMORY_INDEX_RETRIES", "0");
+        std::env::set_var("AMPUP_MEMORY_TEST", "index_retries=0");
         // The server's own index update stays out of the way of the test's.
         std::env::set_var("AMPUP_MEMORY_CATALOG_REFRESH_SECS", "3600");
     }
@@ -199,12 +201,17 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     for change in [
         json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
         json!({"op": "invite", "org": "acme", "members": [
-            {"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
+            {"user": "bob@acme.com"}, {"user": "carol@acme.com"}, {"user": "dave@acme.com"}]}),
     ] {
         admin(s, change).await;
     }
-    let [alice, bob, carol] =
-        ["alice@acme.com", "bob@acme.com", "carol@acme.com"].map(|u| id_token(&issuer, u));
+    let [alice, bob, carol, dave] = [
+        "alice@acme.com",
+        "bob@acme.com",
+        "carol@acme.com",
+        "dave@acme.com",
+    ]
+    .map(|u| id_token(&issuer, u));
 
     // The same text, three times: alice's older and newer notes (only the older about her deal), bob's Slack message.
     let scope = Scope::org("acme").unwrap();
@@ -315,8 +322,10 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
         if after_ranking {
             // No filter is few enough to hand the index.
             unsafe {
-                std::env::set_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_ROWS", "0");
-                std::env::set_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_SHARE", "0");
+                std::env::set_var(
+                    "AMPUP_MEMORY_TEST",
+                    "index_retries=0;passage_prefilter_rows=0",
+                );
             }
         }
         let (pre, post) = memstore::search::passages::filter_paths();
@@ -359,10 +368,7 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
             );
         }
     }
-    unsafe {
-        std::env::remove_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_ROWS");
-        std::env::remove_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_SHARE");
-    }
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "index_retries=0") };
 
     // Alice forgets her newer copy: she reads the older; bob his own.
     assert!(
@@ -422,14 +428,13 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     // Stop again with a recorded carry and one changed row written. The next update
     // must finish the other row without duplicating the carry.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_INDEX_CHUNK_ROWS", "4");
-        std::env::set_var("AMPUP_MEMORY_INDEX_PASSAGE_DEDUPE_BUDGET_SECS", "0");
+        std::env::set_var(
+            "AMPUP_MEMORY_TEST",
+            "index_retries=0;index_chunk_rows=4;passage_dedupe_budget_secs=0",
+        );
     }
     assert_eq!(dedupe::update(&store, &scope).await.unwrap(), (1, 0, 0));
-    unsafe {
-        std::env::remove_var("AMPUP_MEMORY_INDEX_CHUNK_ROWS");
-        std::env::remove_var("AMPUP_MEMORY_INDEX_PASSAGE_DEDUPE_BUDGET_SECS");
-    }
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "index_retries=0") };
     let (written, marked, _) = dedupe::update(&store, &scope).await.unwrap();
     assert!(marked > 0);
     assert_eq!(written, 1, "only the last changed row needs its body");
@@ -459,6 +464,109 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (0, 0));
     assert_eq!(files_with(&ns_index, TAG), Vec::<PathBuf>::new());
     finds(s, "bob", &bob, json!({}), &[]).await;
+
+    // An index update lands while the version before it is open: the next search is answered from the older one,
+    // which still holds the note carol deleted and the message bob stopped sharing. She reads neither, and does read
+    // the note written after it was built; dave, taken out of the org since, reads nothing. Bob shares enough more that
+    // she reads over a quarter of the org's episodes: the index isn't told which are hers, so only the check of each
+    // hit keeps the two from her.
+    let one = |source: &str, acl: &str, n: u32| {
+        let body = format!("{TAG} number {n}: the release checklist of week {n}, in {n} steps.");
+        let mut e = Episode::sourced(source, body.as_bytes(), &[acl]);
+        e.occurred_at = now - i64::from(n) * day;
+        e
+    };
+    let deleted = one("note:carol-deleted", "user:carol@acme.com", 3);
+    let unshared = one("slack:bob-unshared", "*", 2);
+    let kept: Vec<Episode> = (10..18)
+        .map(|n| one(&format!("slack:bob-kept-{n}"), "*", n))
+        .collect();
+    let kept_sources: Vec<String> = kept.iter().map(|e| e.source.clone()).collect();
+    let (deleted_id, unshared_id) = (deleted.episode_id.clone(), unshared.episode_id.clone());
+    let episodes = [vec![deleted, unshared], kept].concat();
+    let mut written: HashSet<String> = episodes.iter().map(|e| e.episode_id.clone()).collect();
+    store.commit(&scope, "test", &episodes, &[]).await.unwrap();
+    index(&store, &scope).await;
+    assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (10, 10));
+    let with_kept = |more: &[&str]| -> HashSet<String> {
+        let more = more.iter().map(|s| s.to_string());
+        kept_sources.iter().cloned().chain(more).collect()
+    };
+    let reads_only = async |more: &[&str]| {
+        let want = with_kept(more);
+        let t = Instant::now();
+        loop {
+            let got: HashSet<String> = found(s, &carol, json!({}))
+                .await
+                .into_iter()
+                .map(|(_, source)| source)
+                .collect();
+            if got == want {
+                return;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(30),
+                "carol found {got:?}, not {want:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    };
+    reads_only(&["note:carol-deleted", "slack:bob-unshared"]).await;
+    let sources = found(s, &dave, json!({})).await;
+    assert_eq!(sources.len(), 9, "dave reads what bob shared: {sources:?}");
+    assert!(
+        store
+            .forget(&scope, "carol@acme.com", &deleted_id, |_| true)
+            .await
+            .unwrap()
+    );
+    store
+        .change_acl(
+            &scope,
+            "bob@acme.com",
+            &memstore::AclTarget::Episode(unshared_id),
+            &["user:bob@acme.com".to_string()],
+        )
+        .await
+        .unwrap();
+    let new = one("note:carol-new", "user:carol@acme.com", 1);
+    written.insert(new.episode_id.clone());
+    store.commit(&scope, "test", &[new], &[]).await.unwrap();
+    // The server has read the three changes; its open index is still the one from before them.
+    reads_only(&["note:carol-new"]).await;
+    let older = || memstore::stage_timing::SEARCHES_OF_OLDER_INDEX.get();
+    let before = older();
+    index(&store, &scope).await;
+    admin(
+        s,
+        json!({"op": "remove_member", "org": "acme", "user": "dave@acme.com"}),
+    )
+    .await;
+    let q = json!({"query": {"find": "passages", "text": format!("{TAG} release checklist")}});
+    let (got, (status, raw)) = tokio::join!(
+        found(s, &carol, json!({})),
+        mcp_call(s, "?org=acme", &dave, "query_memory", q)
+    );
+    assert!(
+        !raw.contains(TAG) && !raw.contains("slack:bob"),
+        "dave reads after he was removed: {status} {raw}"
+    );
+    let got: HashSet<String> = got.into_iter().map(|(_, source)| source).collect();
+    assert!(
+        older() > before,
+        "the search was answered from the older index"
+    );
+    assert_eq!(
+        got,
+        with_kept(&["note:carol-new"]),
+        "the older index returned something deleted or no longer shared, or hid what is new"
+    );
+    // The same once the new version has taken its place.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    reads_only(&["note:carol-new"]).await;
+    store.erase_episodes(&scope, written).await.unwrap();
+    index(&store, &scope).await;
+    assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (0, 0));
 
     // The org deleted: nothing of its index is left.
     let again = episode("note:shared", "*", "deal:xdupone", now);

@@ -27,7 +27,7 @@ use lance_index::scalar::{
 };
 
 use crate::search::{self, informative, terms};
-use crate::stage_timing::{SEARCH_ROWS_READ, Search as Stage};
+use crate::stage_timing::{SEARCH_ROWS_READ, SEARCHES_OF_OLDER_INDEX, Search as Stage};
 use crate::{Principal, Scope, Store, Vis};
 
 #[path = "passages_v2.rs"]
@@ -43,35 +43,29 @@ const MAX_PREFILTER_IDS: usize = 5000;
 /// ...and at most one in this many of the scope's episodes: a reader who sees most of a scope is filtered
 /// after the scan (on CRMArena's 4,227 episodes, every reader's 4,227 ids went into both scans' filter).
 const PREFILTER_SHARE: usize = 4;
-/// A passage search this slow logs its phases (`AMPUP_MEMORY_RANK_PASSAGE_SLOW_MS`, in milliseconds).
-const SLOW_SEARCH_MS: f32 = 1000.0;
-/// Of the deduplicated layout, a filter that keeps at most this many occurrences
-/// (`AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_ROWS`), or this share of them (`AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_SHARE`) if
-/// that is more, is given to the index as the texts those occurrences name; one that keeps more is applied after
-/// ranking. At 20,000 rows alone, a production deployment's 1.5M occurrences let a date filter of more than about
-/// 1.3 days through to after ranking, where 99% of each round's candidates failed it and the search widened three
-/// or four times (30 s at the median, 110 s at worst). A filter over 5% leaves at least about one candidate in
-/// twenty to it.
+/// A passage search this slow logs its phases, in milliseconds.
+const SLOW_SEARCH_MS: u128 = 1_000;
+/// Of the deduplicated layout, a filter that keeps at most this many occurrences, or this share of
+/// them if that is more, is given to the index as the texts those occurrences name; one that keeps more is applied
+/// after ranking. At 20,000 rows alone, a production deployment's 1.5M occurrences let a date filter of more than about
+/// 1.3 days through to after ranking, where 99% of each round's candidates failed it and the search widened three or
+/// four times (30 s at the median, 110 s at worst). A filter over 5% leaves at least about one candidate in twenty to
+/// it.
 const PREFILTER_ROWS: f32 = 20_000.0;
 const PREFILTER_ROWS_SHARE: f32 = 0.05;
-/// ...but the share never past this many occurrences (`AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_MAX_ROWS`): a list of that
+/// ...but the share never past this many occurrences: a list of that
 /// many keys, and the row set made of them, is held for the search's length, and 5% of a far larger index would be
 /// hundreds of thousands.
 const PREFILTER_MAX_ROWS: f32 = 100_000.0;
+/// A search whose filter is applied after ranking, and less than this share of whose first round's rows its reader
+/// could see, isn't widened to a round of more than [`WIDEN_MAX_ROWS`] rows.
+const WIDEN_MIN_SHARE: f32 = 0.01;
+const WIDEN_MAX_ROWS: usize = 10_000;
 /// Fallbacks to filtering after ranking since the last line saying so, and when that was (seconds since the epoch):
 /// one line a minute at most, as a search with only `as_of` may fall back every time.
 static AFTER_UNLOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AFTER_LOGGED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// [`search::knob`] for a count or share: a value that isn't a finite number of at least 0 is taken as unset.
-fn count_knob(name: &str, default: f32) -> f32 {
-    let v = search::knob(name, default);
-    if v.is_finite() && v >= 0.0 {
-        v
-    } else {
-        default
-    }
-}
 /// Searches of the deduplicated layout whose filter went to the index as their texts' keys, and those whose filter
 /// was applied after ranking instead, since the process started.
 static FILTER_PREFILTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -99,7 +93,7 @@ const MAX_SCAN_ROWS: usize = 20_000;
 /// Unindexed episodes' chunks, by chunking and episode id, so repeated searches don't re-read bodies.
 static TAIL: std::sync::LazyLock<Mutex<TailCache>> = std::sync::LazyLock::new(Default::default);
 const TAIL_MAX: usize = 20_000;
-/// Most bytes of chunks [`TAIL`] holds before it starts over: a few searches' worth of [`tail_budget`].
+/// Most bytes of chunks [`TAIL`] holds before it starts over: a few searches' worth of [`TAIL_BYTES`].
 const TAIL_MAX_BYTES: usize = 128 << 20;
 /// Bodies one search reads at once for its unindexed tail.
 const TAIL_READS_AT_ONCE: usize = 32;
@@ -141,21 +135,16 @@ impl TailCache {
     }
 }
 
-/// How much of the unindexed tail one search takes: the newest `AMPUP_MEMORY_RANK_PASSAGE_TAIL_EPISODES` (default
-/// 2,000) episodes the reader may see, up to `AMPUP_MEMORY_RANK_PASSAGE_TAIL_MB` (default 32) MB of their text, and
-/// it stops reading bodies after `AMPUP_MEMORY_RANK_PASSAGE_TAIL_SECS` (default 10) s. The tail is what the index
+/// How much of the unindexed tail one search takes: the newest 2,000 episodes the reader may see, up to 32 MB of their
+/// text ([`TAIL_BYTES`]), and it stops reading bodies after 10 s ([`TAIL_WAIT`]). The tail is what the index
 /// update hasn't reached yet, normally a few hundred episodes at most; but right after the episodes table is
 /// rewritten (compaction) every episode is in a file the index hasn't marked yet, and a production scope's search
 /// then read all 296,000 bodies, holding them until the last was in: over 1 GB, 5 minutes, and its server killed
 /// for memory. 32 MB is about 24,000 chunks, whose stems ([`TAIL_STEMS`], ~7 KB a chunk with its text) fit in that
 /// cache's bytes.
-fn tail_budget() -> (usize, usize, std::time::Duration) {
-    (
-        (search::knob("PASSAGE_TAIL_EPISODES", 2000.0) as usize).max(1),
-        (search::knob("PASSAGE_TAIL_MB", 32.0).max(0.0) * 1048576.0) as usize,
-        std::time::Duration::from_secs_f32(search::knob("PASSAGE_TAIL_SECS", 10.0).max(0.0)),
-    )
-}
+const TAIL_EPISODES: usize = 2_000;
+const TAIL_BYTES: usize = 32 << 20;
+const TAIL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The tail's chunks as the full-text index would hold them (stemmed, stop words out), by the chunk's text, and the
 /// bytes they hold: stemming every unindexed chunk again for each search took ~1.2 s on 16,000 chunks.
@@ -287,12 +276,7 @@ pub fn is_whole(chunking: (usize, usize)) -> bool {
 /// answer are one row. Until a deployment's whole-episode index is built (a rebuild beside the chunked one, see
 /// `docs/guide/configuration.md`), the chunked index stays the default, and is what it reads.
 pub fn default_chunking() -> (usize, usize) {
-    if std::env::var("AMPUP_MEMORY_CHUNKING").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "off" | "whole" | "0" | "false"
-        )
-    }) {
+    if !crate::settings::CHUNKING.get() {
         return WHOLE;
     }
     let var = |k: &str, d: usize| {
@@ -984,14 +968,15 @@ const COLUMNS: &[&str] = &[
 ];
 
 /// Passage rows read from the index (see `search::rows`), with their data file: a chunk of text each (about
-/// 1 KB), so at most some tens of MB. `AMPUP_MEMORY_INDEX_PASSAGE_ROWS` overrides the rows,
-/// `AMPUP_MEMORY_INDEX_PASSAGE_ROWS_BYTES` the bytes (by default those rows at 2 KB, or 3% of the container's memory
-/// if that is less: [`search::rows_cap`]).
-const ROWS_MAX: usize = 50_000;
+/// 1 KB), so at most some tens of MB: `AMPUP_MEMORY_INDEX_PASSAGE_ROWS` rows, at 2 KB, or 3% of the
+/// container's memory if that is less ([`search::rows_cap`]).
+fn passage_rows_cap() -> (usize, usize) {
+    search::rows_cap(crate::settings::INDEX_PASSAGE_ROWS.get(), 2 << 10, 0.03)
+}
 
 static ROWS: std::sync::LazyLock<search::rows::RowCache<(String, Passage)>> =
     std::sync::LazyLock::new(|| {
-        let (rows, bytes) = search::rows_cap("PASSAGE_ROWS", ROWS_MAX, 2 << 10, 0.03);
+        let (rows, bytes) = passage_rows_cap();
         search::rows::RowCache::new(rows, bytes, |(file, p)| file.len() + passage_bytes(p))
     });
 
@@ -1418,11 +1403,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     )?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
     progress.clear().await?;
-    {
-        let mut open = OPEN.lock().unwrap();
-        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        open.remove(&p_uri);
-    }
+    supersede(store, scope);
     record_coverage(store, scope, heads).await?;
     for (part, name) in [(&p_uri, "passages"), (&f_uri, "files")] {
         if let Some(ds) = open(part).await? {
@@ -1561,8 +1542,7 @@ async fn tidy_night_first(store: &Store, scope: &Scope) -> Result<(usize, usize,
     let convert = !v2::reads(store, scope).await.unwrap_or(false);
     let (merged, compacted) = search::tidy_with(&mut ds, search::Tidy::Night, convert).await?;
     if merged > 0 || compacted || dropped > 0 {
-        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        OPEN.lock().unwrap().remove(&p_uri);
+        supersede(store, scope);
         // Other servers open the new version once the manifest says so (`search::record_tidied`).
         if let Some(d) = open(&p_uri).await? {
             let versions = [("passages".to_string(), d.version().version)].into();
@@ -1604,9 +1584,47 @@ struct OpenIndex {
     /// Whether this is the deduplicated layout.
     v2: bool,
     held: Arc<HashSet<String>>,
+    /// Whether an update of this process wrote a newer version since these handles were opened ([`supersede`]).
+    superseded: std::sync::atomic::AtomicBool,
 }
 
-/// Drop this process's open passage index of the scope (an update moved it on).
+impl OpenIndex {
+    /// Whether a newer version may have landed: a read looks for one, in the background when it can
+    /// ([`open_cached`]).
+    fn due(&self, store: &Store) -> bool {
+        self.superseded.load(std::sync::atomic::Ordering::SeqCst)
+            || self.checked.elapsed() >= store.max_staleness()
+    }
+}
+
+/// An update or a tidy of this process wrote a newer version of the scope's passage index. Searches go on with the
+/// one open while the new one is opened and loaded in the background ([`open_cached`]). An erasure doesn't come
+/// here: it drops the index ([`drop_open_of`]).
+pub(crate) fn supersede(store: &Store, scope: &Scope) {
+    let open = OPEN.lock().unwrap();
+    // A re-check begun before the write doesn't put back what it read then.
+    DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(o) = open.get(&uri(store, scope, "passages")) {
+        o.superseded
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether what `index` doesn't hold is little enough for a search to read it beside the index: at most
+/// [`search::TAIL_EMBED_MAX`] episodes, past which a search leaves their meaning out. A compaction renames the files
+/// an older index holds, so all of them would be read beside it.
+async fn covers_most(store: &Store, scope: &Scope, index: &OpenIndex) -> Result<bool> {
+    let behind: usize = store
+        .episode_files(scope)
+        .await?
+        .iter()
+        .filter(|(f, _)| !index.held.contains(*f))
+        .flat_map(|(_, bs)| bs.iter().map(RecordBatch::num_rows))
+        .sum();
+    Ok(behind <= search::TAIL_EMBED_MAX)
+}
+
+/// Drop this process's open passage index of the scope: something was erased from it.
 pub(crate) fn drop_open_of(store: &Store, scope: &Scope) {
     let mut open = OPEN.lock().unwrap();
     DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1620,18 +1638,32 @@ static OPEN: std::sync::LazyLock<Mutex<HashMap<String, Arc<OpenIndex>>>> =
 static OPENED: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Past the staleness window a read still gets the open index at once and a check for a newer one runs in
-/// the background, as for the facts index (see `search::open_cached`), for as long as `search::serves_held` allows.
+/// The scope's passage index. Past the staleness window, or once an update of this process replaced it
+/// ([`supersede`]), a read still gets the one open at once, and a newer one is looked for, opened and loaded in the
+/// background, then takes its place: waited for, an open took a search about a second, and every index update caused
+/// one. Until then what the older one doesn't hold is read beside it ([`tail`]), and nothing it still holds is shown
+/// on its word: each hit is checked against the request's own visibility state (`placed` and `shown` in
+/// [`search_once`]), never against the index.
+///
+/// A read waits for the index when none is open, when the one open was last found current longer ago than
+/// [`search::serves_held`] allows, and, once an update of this process replaced it, when too much is missing from it
+/// ([`covers_most`]).
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
     search::sweep_copies_later(store);
     let p_uri = uri(store, scope, "passages");
     let cached = OPEN.lock().unwrap().get(&p_uri).cloned();
     if let Some(o) = &cached {
-        let age = o.checked.elapsed();
-        if age < store.max_staleness() {
+        if !o.due(store) {
             return Ok(o.clone());
         }
-        if age < search::serves_held(store) {
+        let age = o.checked.elapsed();
+        let superseded = o.superseded.load(std::sync::atomic::Ordering::SeqCst);
+        let recent = age < store.hard_staleness() && !superseded;
+        if age < search::serves_held(store) && (!superseded || covers_most(store, scope, o).await?)
+        {
+            if !recent {
+                SEARCHES_OF_OLDER_INDEX.inc();
+            }
             if RECHECKING.lock().unwrap().insert(p_uri.clone()) {
                 let (store, scope, o) = (store.clone(), scope.clone(), o.clone());
                 tokio::spawn(async move {
@@ -1650,7 +1682,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             return Ok(o.clone());
         }
     }
-    // Opened here before (and dropped since by an update): a reopen, as one past its staleness is.
+    // Opened here before: a reopen, as one past its staleness is.
     let _t = match OPENED.lock().unwrap().contains(&p_uri) {
         true => Stage::IndexReopen.start(),
         false => Stage::IndexOpen.start(),
@@ -1773,6 +1805,7 @@ async fn recheck(
             occurrences: o.occurrences.clone(),
             v2,
             held: o.held.clone(),
+            superseded: Default::default(),
         },
         _ => {
             // The parts, once `files` is read (they are written before it), opened together with its coverage.
@@ -1838,6 +1871,7 @@ async fn recheck(
                 occurrences,
                 v2,
                 held: Arc::new(held),
+                superseded: Default::default(),
             }
         }
     };
@@ -1868,7 +1902,7 @@ async fn recheck(
 /// the index again while its caller waited, 0.7-1.1 s on a production deployment whose worker updated the index
 /// after each write. A version opened anew gets one vector query for `q`, for row ids only, as [`warm`] runs: its
 /// first search otherwise loaded the new segment's partitions, 0.5-1 s more; the segments it replaced were just
-/// dropped from the index cache, so they make the room. One this process dropped after updating it is opened again
+/// dropped from the index cache, so they make the room. One this process replaced or dropped is opened again
 /// the same way; an index this process never opened is left to its first search.
 pub async fn keep_current(
     store: &Store,
@@ -1878,7 +1912,7 @@ pub async fn keep_current(
     let p_uri = uri(store, scope, "passages");
     let cached = OPEN.lock().unwrap().get(&p_uri).cloned();
     match &cached {
-        Some(o) if o.checked.elapsed() < store.max_staleness() => return Ok(()),
+        Some(o) if !o.due(store) => return Ok(()),
         None if !OPENED.lock().unwrap().contains(&p_uri) => return Ok(()),
         _ => {}
     }
@@ -2016,6 +2050,7 @@ async fn index_for(
             occurrences: None,
             v2: false,
             held: Arc::default(),
+            superseded: Default::default(),
         }));
     };
     // Pinned to the layout its versions are of.
@@ -2062,15 +2097,16 @@ async fn index_for(
         occurrences,
         v2,
         held: Arc::new(held),
+        superseded: Default::default(),
     });
     OPEN.lock().unwrap().insert(key, o.clone());
     Ok(o)
 }
 
 /// Chunks of the episodes in files the index doesn't hold that `wanted` keeps (judged by the row alone, without its
-/// text), read from the table and the bodies: of the newest episodes, as many as [`tail_budget`] allows. Bodies are
-/// read a few at a time, newest first, each chunked as it arrives and dropped; while the server sheds work for memory
-/// ([`crate::running::shed`]) none is read, and only chunks already cached are used.
+/// text), read from the table and the bodies: of the newest episodes, as many as [`TAIL_EPISODES`] and [`TAIL_BYTES`]
+/// allow. Bodies are read a few at a time, newest first, each chunked as it arrives and dropped; while the server sheds
+/// work for memory ([`crate::running::shed`]) none is read, and only chunks already cached are used.
 async fn tail(
     store: &Store,
     scope: &Scope,
@@ -2096,8 +2132,7 @@ async fn tail(
     let mut order: Vec<(&str, i64)> = newest.into_iter().collect();
     order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     let total = order.len();
-    let (max_episodes, max_bytes, max_time) = tail_budget();
-    order.truncate(max_episodes);
+    order.truncate(TAIL_EPISODES);
     // Cached by chunking and episode: stores that chunk differently share the process.
     let (bytes, overlap) = store.chunking();
     let key = |id: &str| format!("{bytes}/{overlap}/{id}");
@@ -2148,7 +2183,7 @@ async fn tail(
     let mut kept: HashMap<&str, Arc<Vec<String>>> = HashMap::new();
     let (mut taken, mut read, mut unreadable, mut cut) = (0usize, 0usize, 0usize, None);
     for (id, _) in &order {
-        if taken >= max_bytes {
+        if taken >= TAIL_BYTES {
             cut = Some("its text budget");
             break;
         }
@@ -2165,7 +2200,7 @@ async fn tail(
                 }
                 // Read in the order asked, so the next body read is this episode's; a read still waiting (retrying)
                 // when the time is up is given up with the rest.
-                let left = max_time.saturating_sub(started.elapsed());
+                let left = TAIL_WAIT.saturating_sub(started.elapsed());
                 let Ok(next) = tokio::time::timeout(left, stream.next()).await else {
                     cut = Some("its time budget");
                     break;
@@ -2277,10 +2312,10 @@ async fn search_once(
     // Each phase's end, for the slow-search log below, and how busy the process was meanwhile.
     let t0 = std::time::Instant::now();
     let usage = crate::running::Usage::now();
-    let mut took: Vec<(&str, f64)> = vec![];
+    let mut took: Vec<(std::borrow::Cow<'static, str>, f64)> = vec![];
     macro_rules! mark {
         ($what:expr) => {
-            took.push(($what, t0.elapsed().as_secs_f64() * 1000.0))
+            took.push(($what.into(), t0.elapsed().as_secs_f64() * 1000.0))
         };
     }
     let index = index_for(store, scope, pin).await?;
@@ -2359,11 +2394,9 @@ async fn search_once(
                 Some(n) => n,
                 None => o.count_rows(None).await?,
             };
-            let share = (count_knob("PASSAGE_PREFILTER_SHARE", PREFILTER_ROWS_SHARE) as f64
-                * rows as f64)
-                .min(count_knob("PASSAGE_PREFILTER_MAX_ROWS", PREFILTER_MAX_ROWS) as f64);
-            let cap =
-                (count_knob("PASSAGE_PREFILTER_ROWS", PREFILTER_ROWS) as f64).max(share) as usize;
+            let share = (PREFILTER_ROWS_SHARE as f64 * rows as f64).min(PREFILTER_MAX_ROWS as f64);
+            let cap = (PREFILTER_ROWS as f64).max(share) as usize;
+            let cap = crate::settings::fixed("passage_prefilter_rows", cap);
             match v2::keys_where(o, f, cap).await? {
                 Some(keys) => {
                     FILTER_PREFILTERED.fetch_add(1, Relaxed);
@@ -2448,15 +2481,16 @@ async fn search_once(
     let q_terms = query_terms(text, extra);
     let mut fts: Vec<String> = q_terms.iter().cloned().collect();
     fts.sort_unstable();
-    // Of a longer query, the keyword list searches the `AMPUP_MEMORY_RANK_PASSAGE_MAX_TERMS` (default 256) terms
+    // Of a longer query, the keyword list searches the 256 terms
     // the fewest passages hold ([`search::fewest`]), as a fact search does its 64: on a busy production pod, where
     // agents searched with prompts of 900 words and more, passage lists took 1.4 s at the median and up to
     // 11 s, and a 400-word query's took half as long at 256 terms. Fewer cost relevance: at 64, whole prompts
     // of about 250 words found a relevant episode for 13 of 369 judged queries instead of 18. No budget of the
     // rows reached, as a fact search has: a passage list costs little a row (a trimmed prompt's words, in 4
     // times a production deployment's passages, 20 ms), and one changed which passages it found more than it saved.
-    let max = (search::knob("PASSAGE_MAX_TERMS", 256.0) as usize).max(1);
-    let keep = search::fewest(index.passages.as_ref(), &["text"], &fts, max, f64::INFINITY).await;
+    const MAX_TERMS: usize = 256;
+    let passages = index.passages.as_ref();
+    let keep = search::fewest(passages, &["text"], &fts, MAX_TERMS, f64::INFINITY).await;
     let searched = keep.as_ref().map_or(fts.len(), HashSet::len);
     fts.retain(|t| keep.as_ref().is_none_or(|k| k.contains(t)));
     let fts = fts.join(" ");
@@ -2480,16 +2514,13 @@ async fn search_once(
         fetch = first.max(fetch).min(search::MAX_FETCH);
     }
     let ds = index.passages.as_ref().filter(|_| !nothing);
-    // How a first round's rows are read ([`Reads`]), `AMPUP_MEMORY_INDEX_PASSAGE_KEYS_FIRST`: 0 its texts whole,
-    // then their occurrences; 1 keys, occurrences, then only the texts a place of the reader's names; 2 (the default)
-    // keys, then occurrences and texts at once. On a staging memory, of a first list's row reads, the occurrences
-    // took 0.3-2 s and the texts 0.2-0.6 s even for a few dozen, one after the other in either of the first two; a
-    // reader there saw a median 9% of the ranked rows. A filter applied after ranking, and every later round, read
-    // keys first (1): few of their rows are visible.
-    let first_reads = match (after_ranking, search::index_knob("PASSAGE_KEYS_FIRST", 2)) {
-        (true, _) | (false, 1) => Reads::KeysFirst,
-        (false, 0) => Reads::Whole,
-        _ => Reads::KeysThenBoth,
+    // What reading the rows needs besides them ([`Asked`]): ranking and access take their keys and occurrences alone;
+    // the texts of the hits returned are read once those are known.
+    let occurrence_filter = filter.to_sql();
+    let forgotten = |p: &Passage| vis.may_hold_forgotten(&p.source);
+    let asked = Asked {
+        occurrences: occurrence_filter.as_deref(),
+        text_decides: &forgotten,
     };
     // The first round's lists and their rows (into the row cache, where the round takes them from), each read as
     // soon as it can be: the keyword one while the query is embedded, the vector one when the embedding is in.
@@ -2544,7 +2575,7 @@ async fn search_once(
         let ms = q_t.elapsed().as_millis();
         let wanted: Vec<u64> = ids.iter().map(|(id, _)| *id).collect();
         let rows_t = std::time::Instant::now();
-        let (rows, taken) = candidates(index_ref, ds, &wanted, &placed, first_reads).await?;
+        let (rows, taken) = candidates(index_ref, ds, &wanted, &placed, asked).await?;
         anyhow::Ok(Some((ids, ms, rows, taken, rows_t.elapsed().as_millis())))
     };
     let embedded_at = std::sync::Mutex::new(None);
@@ -2576,11 +2607,13 @@ async fn search_once(
         }
     }
     if let Some(at) = embedded_at.into_inner().unwrap() {
-        took.push(("embed", at));
+        took.push(("embed".into(), at));
     }
     mark!("first lists");
     // (bm25, distance) per (episode, chunk), and the passage.
     let mut hits: HashMap<(String, i32), Ranked> = HashMap::new();
+    // The texts row of each hit whose text wasn't read ([`Cand::Placed`]).
+    let mut unread_texts: HashMap<(String, i32), u64> = HashMap::new();
     // Per round, for the slow search's line: how many it asked for, each query's own time and row count,
     // the rows' fetch, and how many of those rows the caller may see.
     let mut rounds: Vec<String> = vec![];
@@ -2665,12 +2698,7 @@ async fn search_once(
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            // A later round reads keys first: it was widened because too few rows were visible.
-            let reads = match rounds.is_empty() {
-                true => first_reads,
-                false => Reads::KeysFirst,
-            };
-            let (rows, t) = candidates(&index, ds, &unread, &placed, reads).await?;
+            let (rows, t) = candidates(&index, ds, &unread, &placed, asked).await?;
             known.extend(rows);
             taken.add(t);
             let fetched = round_t.elapsed().as_millis() - queried;
@@ -2683,6 +2711,9 @@ async fn search_once(
                         continue;
                     };
                     let p = &p;
+                    if matches!(known.get(&id), Some(Cand::Placed(_))) {
+                        unread_texts.insert((p.episode_id.clone(), p.chunk), id);
+                    }
                     seen += 1;
                     let x = x.unwrap_or(0.0);
                     let e = hits.entry((p.episode_id.clone(), p.chunk)).or_insert((
@@ -2712,8 +2743,8 @@ async fn search_once(
             }
             let next = (fetch * 4).min(search::MAX_FETCH);
             // A search whose filter is applied after ranking, and under 1% of whose first round's rows the reader
-            // could see (`AMPUP_MEMORY_RANK_PASSAGE_WIDEN_MIN_SHARE`), isn't widened to a round of more than 10,000
-            // rows (`AMPUP_MEMORY_RANK_PASSAGE_WIDEN_MAX_ROWS`): on a production deployment, a round of tens of
+            // could see, isn't widened to a round of more than 10,000
+            // rows: on a production deployment, a round of tens of
             // thousands of rows for such a search took 8-28 s and still found few. Only there: a reader who sees few
             // of an unfiltered index's rows still gets every round, as before.
             let lists_n = if q_vec.is_some() && !fts.is_empty() {
@@ -2722,10 +2753,7 @@ async fn search_once(
                 1
             };
             let rows = (next * lists_n).saturating_sub(known.len());
-            if after_ranking
-                && first_share < count_knob("PASSAGE_WIDEN_MIN_SHARE", 0.01) as f64
-                && rows as f32 > count_knob("PASSAGE_WIDEN_MAX_ROWS", 10_000.0)
-            {
+            if after_ranking && first_share < WIDEN_MIN_SHARE as f64 && rows > WIDEN_MAX_ROWS {
                 rounds.push(format!(
                     "not widened to fetch {next} (about {rows} new rows; {:.2}% of the first round visible)",
                     first_share * 100.0
@@ -2768,9 +2796,31 @@ async fn search_once(
     }
 
     mark!("tail ranked");
-    let out = fuse(hits.into_values().collect(), k, rank);
+    let mut out = fuse(hits.into_values().collect(), k, rank);
     mark!("fused");
-    if t0.elapsed().as_secs_f64() * 1000.0 >= count_knob("PASSAGE_SLOW_MS", SLOW_SEARCH_MS) as f64 {
+    if let Some(ds) = ds {
+        let (at, ids): (Vec<usize>, Vec<u64>) = out
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let place = (h.passage.episode_id.clone(), h.passage.chunk);
+                unread_texts.get(&place).map(|id| (i, *id))
+            })
+            .unzip();
+        if !ids.is_empty() {
+            let timer = Stage::RowReads.start();
+            let (texts, n) = v2::text_rows_counted(ds, &ids).await?;
+            drop(timer);
+            SEARCH_ROWS_READ
+                .with_label_values(&["texts"])
+                .inc_by(n as u64);
+            for (i, t) in at.into_iter().zip(texts) {
+                out[i].passage.text = t.1.clone();
+            }
+            mark!(format!("{n} texts of {} hits", ids.len()));
+        }
+    }
+    if t0.elapsed().as_millis() >= SLOW_SEARCH_MS {
         let phases: Vec<String> = took.iter().map(|(w, ms)| format!("{w} {ms:.0}")).collect();
         eprintln!(
             "slow passage search in {scope}: {} ms (ms since start: {}; {} tail passages, prefilter {:?} ids; \
@@ -2801,6 +2851,9 @@ fn list_stage(by_vector: bool) -> Stage {
 enum Cand {
     One(Arc<(String, Passage)>),
     Many(Arc<(String, String)>, Arc<Vec<Arc<v2::Occ>>>),
+    /// A text of the deduplicated layout with every place it occurs, its text not read: no
+    /// place of the reader's is of a source whose text could keep it from them ([`Asked::text_decides`]).
+    Placed(Arc<Vec<Arc<v2::Occ>>>),
     /// A text of the deduplicated layout none of whose places passes this search's checks short of the text
     /// (`placed`): it can't be shown, so its text was never read.
     Hidden,
@@ -2820,24 +2873,26 @@ impl Cand {
                         ..o.passage.clone()
                     })
             }
+            // Its text decides nothing here, so the empty one stands for it; the hits returned are given theirs.
+            Cand::Placed(occs) => occs
+                .iter()
+                .find(|o| shown(&o.file, &o.passage, ""))
+                .map(|o| o.passage.clone()),
             Cand::Hidden => None,
         }
     }
 }
 
-/// Rows a search took from the index rather than from memory: texts (or first-layout passages) and occurrences.
-/// How [`candidates`] reads the rows it doesn't hold.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Reads {
-    /// Their texts whole, then the occurrences of their keys.
-    Whole,
-    /// Their keys, the occurrences of those, then only the texts one of whose places passes `keep`.
-    KeysFirst,
-    /// Their keys, then the occurrences and every text at once; the texts of rows none of whose places passes are
-    /// dropped as `KeysFirst` would leave them unread.
-    KeysThenBoth,
+/// What a search asks [`candidates`] for.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    /// The occurrences worth reading, as a filter of theirs: every one the search may show passes it.
+    occurrences: Option<&'a str>,
+    /// Whether a place's text may keep it from the reader (its source's sayer forgot something).
+    text_decides: &'a (dyn Fn(&Passage) -> bool + Sync),
 }
 
+/// Rows a search took from the index rather than from memory: texts (or first-layout passages) and occurrences.
 #[derive(Clone, Copy, Default)]
 struct Taken {
     /// Texts' keys alone (of the deduplicated layout: read before deciding which texts to read).
@@ -2879,7 +2934,7 @@ impl std::fmt::Display for Taken {
 /// What the rows `ids` of `ds` (the index's part searched by keyword and vector) stand for, and the rows taken
 /// from the index to know.
 ///
-/// Of the deduplicated layout read by keys ([`Reads`]), `keep` (a place's data file and passage) is every check of a place but
+/// Of the deduplicated layout, `keep` (a place's data file and passage) is every check of a place but
 /// its text's own: a text none of whose places it keeps is [`Cand::Hidden`], its text not read. Either way only
 /// [`Cand::pick`] shows a row.
 async fn candidates(
@@ -2887,13 +2942,13 @@ async fn candidates(
     ds: &Dataset,
     ids: &[u64],
     keep: &impl Fn(&str, &Passage) -> bool,
-    reads: Reads,
+    asked: Asked<'_>,
 ) -> Result<(HashMap<u64, Cand>, Taken)> {
     if ids.is_empty() {
         return Ok(Default::default());
     }
     let _t = Stage::RowReads.start();
-    let (rows, taken) = candidates_read(index, ds, ids, keep, reads).await?;
+    let (rows, taken) = candidates_read(index, ds, ids, keep, asked).await?;
     for (part, n) in [
         ("keys", taken.keys),
         ("texts", taken.texts),
@@ -2909,7 +2964,7 @@ async fn candidates_read(
     ds: &Dataset,
     ids: &[u64],
     keep: &impl Fn(&str, &Passage) -> bool,
-    reads: Reads,
+    asked: Asked<'_>,
 ) -> Result<(HashMap<u64, Cand>, Taken)> {
     if !index.v2 {
         let at = std::time::Instant::now();
@@ -2929,10 +2984,9 @@ async fn candidates_read(
             taken,
         ));
     }
-    // Texts in memory already are used as they are. Read by keys, of the rest the keys are read first, then every
-    // place each occurs, and a text is used only when one of its places passes every check but the text's own
-    // (`keep`): on a production deployment, a filter applied after ranking threw away 99% of the texts read for it.
-    // `Whole` reads the rest whole, then their places.
+    // Texts in memory already are used as they are. Of the rest the keys are read, then every place each occurs, which
+    // is all ranking and access need: a text is read here only when one of its places passes `keep` and is of a source
+    // whose text decides whether it shows ([`Asked::text_decides`]). The hits returned are given theirs later.
     let in_memory = v2::texts_in_memory(ds, ids);
     let unread: Vec<u64> = ids
         .iter()
@@ -2942,8 +2996,10 @@ async fn candidates_read(
         .into_iter()
         .collect();
     let mut by_id: HashMap<u64, Arc<(String, String)>> = in_memory;
+    // The keys of the rows whose text is left for the hits returned.
+    let mut unread_places: HashMap<u64, String> = HashMap::new();
     let occurrences = async |keys: Vec<String>| match &index.occurrences {
-        Some(o) => v2::occurrences_of(o, &keys).await,
+        Some(o) => v2::occurrences_of(o, &keys, asked.occurrences).await,
         None => Ok((HashMap::new(), 0)),
     };
     let distinct = |keys: Vec<String>| -> Vec<String> {
@@ -2952,100 +3008,53 @@ async fn candidates_read(
             .into_iter()
             .collect()
     };
-    let (occs, taken) = if reads != Reads::Whole {
-        let at = std::time::Instant::now();
-        let unread_keys = v2::keys_of_rows(ds, &unread).await?;
-        let keys_ms = at.elapsed().as_millis();
-        let keys = by_id
-            .values()
-            .map(|t| t.0.clone())
-            .chain(unread_keys.iter().cloned())
-            .collect();
-        // Both reads at once (`KeysThenBoth`): every unread text is taken beside the occurrences, and only those of
-        // a row that passes are used, as when they are read after.
-        let found = async {
-            let at = std::time::Instant::now();
-            occurrences(distinct(keys))
-                .await
-                .map(|r| (r, at.elapsed().as_millis()))
-        };
-        let early = async {
-            let at = std::time::Instant::now();
-            match reads {
-                Reads::KeysThenBoth => v2::text_rows_counted(ds, &unread)
-                    .await
-                    .map(|r| (Some(r), at.elapsed().as_millis())),
-                _ => Ok((None, 0)),
-            }
-        };
-        let (found, early) = tokio::join!(found, early);
-        let ((occs, n_occs), occurrences_ms) = found?;
-        let (early, early_ms) = early?;
-        let passes = |key: &str| {
-            occs.get(key)
-                .is_some_and(|v| v.iter().any(|o| keep(&o.file, &o.passage)))
-        };
-        let passing: Vec<bool> = unread_keys.iter().map(|k| passes(k)).collect();
-        let (n_texts, texts_ms) = match early {
-            Some((texts, n)) => {
-                by_id.extend(
-                    unread
-                        .iter()
-                        .zip(texts)
-                        .zip(&passing)
-                        .filter(|(_, p)| **p)
-                        .map(|((id, t), _)| (*id, t)),
-                );
-                (n, early_ms)
-            }
-            None => {
-                let read: Vec<u64> = unread
-                    .iter()
-                    .zip(&passing)
-                    .filter(|(_, p)| **p)
-                    .map(|(id, _)| *id)
-                    .collect();
-                let at = std::time::Instant::now();
-                let (texts, n) = v2::text_rows_counted(ds, &read).await?;
-                by_id.extend(read.into_iter().zip(texts));
-                (n, at.elapsed().as_millis())
-            }
-        };
-        let taken = Taken {
-            keys: unread.len(),
-            texts: n_texts,
-            occurrences: n_occs,
-            keys_ms,
-            texts_ms,
-            occurrences_ms,
-        };
-        (occs, taken)
-    } else {
-        let at = std::time::Instant::now();
-        let (texts, n_texts) = v2::text_rows_counted(ds, &unread).await?;
-        by_id.extend(unread.into_iter().zip(texts));
-        let texts_ms = at.elapsed().as_millis();
-        let at = std::time::Instant::now();
-        let (occs, n_occs) =
-            occurrences(distinct(by_id.values().map(|t| t.0.clone()).collect())).await?;
-        let taken = Taken {
-            texts: n_texts,
-            occurrences: n_occs,
-            texts_ms,
-            occurrences_ms: at.elapsed().as_millis(),
-            ..Default::default()
-        };
-        (occs, taken)
+    let at = std::time::Instant::now();
+    let unread_keys = v2::keys_of_rows(ds, &unread).await?;
+    let keys_ms = at.elapsed().as_millis();
+    let keys = by_id
+        .values()
+        .map(|t| t.0.clone())
+        .chain(unread_keys.iter().cloned())
+        .collect();
+    let at = std::time::Instant::now();
+    let (occs, n_occs) = occurrences(distinct(keys)).await?;
+    let occurrences_ms = at.elapsed().as_millis();
+    let any = |key: &str, ok: &dyn Fn(&v2::Occ) -> bool| {
+        occs.get(key).is_some_and(|v| v.iter().any(|o| ok(o)))
+    };
+    let mut read: Vec<u64> = vec![];
+    for (id, key) in unread.iter().zip(unread_keys) {
+        if any(&key, &|o| {
+            keep(&o.file, &o.passage) && (asked.text_decides)(&o.passage)
+        }) {
+            read.push(*id);
+        } else if any(&key, &|o| keep(&o.file, &o.passage)) {
+            unread_places.insert(*id, key);
+        }
+    }
+    let at = std::time::Instant::now();
+    let (texts, n_texts) = v2::text_rows_counted(ds, &read).await?;
+    by_id.extend(read.into_iter().zip(texts));
+    let taken = Taken {
+        keys: unread.len(),
+        texts: n_texts,
+        occurrences: n_occs,
+        keys_ms,
+        texts_ms: at.elapsed().as_millis(),
+        occurrences_ms,
     };
     let occs: HashMap<String, Arc<Vec<Arc<v2::Occ>>>> =
         occs.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
     Ok((
         ids.iter()
             .map(|id| {
-                // Only a row read by keys none of whose places passes `keep`.
-                let cand = match by_id.get(id) {
-                    Some(t) => Cand::Many(t.clone(), occs.get(&t.0).cloned().unwrap_or_default()),
-                    None => Cand::Hidden,
+                // Hidden: only a row none of whose places passes `keep`.
+                let cand = match (by_id.get(id), unread_places.get(id)) {
+                    (Some(t), _) => {
+                        Cand::Many(t.clone(), occs.get(&t.0).cloned().unwrap_or_default())
+                    }
+                    (None, Some(key)) => Cand::Placed(occs.get(key).cloned().unwrap_or_default()),
+                    (None, None) => Cand::Hidden,
                 };
                 (*id, cand)
             })

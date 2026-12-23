@@ -588,9 +588,19 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     std::fs::create_dir_all(&warehouse).unwrap();
     // The index lives under this test's directory, so its files are checked too. Set before any store.
     unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir) };
-    // The local copies of index vectors a rerank reads (`search::rerank`), here for the server and the CLI alike.
+    // The local copies of index vectors a rerank reads (`search::rerank`), here for the server and the CLI alike; and
+    // who read a scope's Studio lately written down every second (`memstore::recent_readers`).
     let vectors_dir = dir.path().join("vectors");
-    unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_RERANK_DIR", &vectors_dir) };
+    unsafe {
+        std::env::set_var(
+            "AMPUP_MEMORY_TEST",
+            format!(
+                "index_rerank_dir={};maintain_pace_secs=0;ledger_compact_files=2;\
+                 home_readers_secs=1",
+                vectors_dir.display()
+            ),
+        )
+    };
     // Every audit event is also appended to this file as it is flushed (the SIEM sink).
     let sink_file = dir.path().join("audit-sink.ndjson");
     unsafe {
@@ -604,13 +614,6 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // in the night.
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_SECS", "1") };
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_WINDOW", "always") };
-    unsafe {
-        std::env::set_var(
-            "AMPUP_MEMORY_TEST",
-            "maintain_pace_secs=0;ledger_compact_files=2;home_readers_secs=1",
-        )
-    };
-    // Who read a scope's Studio lately is written down every second (`memstore::recent_readers`).
     // Each note without its fact is looked for every second (`memstore::note_facts::backfill`), not every six hours.
     unsafe { std::env::set_var("AMPUP_MEMORY_NOTE_FACTS_SECS", "1") };
     // Held session rows are committed only where the test flushes them (`sessions::flush`): a later step's
@@ -1939,8 +1942,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let trace = json!({"session_id": "s-xqtrace", "file": "s-xqtrace", "lines": [
         {"type": "user", "uuid": "u1", "parentUuid": null, "message": {"role": "user", "content": "fix the launch"}},
         {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cat plan"}}]}},
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cat plan"}},
+            {"type": "tool_use", "id": "t2", "name": "mcp__ampup-memory__get_episode", "input": {}}]}},
         {"type": "user", "uuid": "u2", "parentUuid": "a1", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t0", "content": format!("episode {}: xqcarolread in a call sent before", "a1".repeat(32))},
+            {"type": "tool_result", "tool_use_id": "t2", "content": "xqcarolread the launch notes"},
             {"type": "tool_result", "tool_use_id": "t1", "content": "xqcarolprefix launch plan"}]}},
         {"type": "assistant", "uuid": "a2", "parentUuid": "u2", "message": {"role": "assistant", "content": [
             {"type": "server_tool_use", "id": "v1", "name": "advisor", "input": {}}]}},
@@ -1969,6 +1975,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert!(
         in_files("xqencryptedadvice").is_empty(),
         "an encrypted reply is never kept"
+    );
+    assert!(
+        in_files("xqcarolread").is_empty(),
+        "what memory answered in a traced session is kept with it"
     );
     // As the session goes on, the next part carries only what it gained (the first came as a client from before
     // sends a transcript, whole); a part sent again is kept once; the export merges a session's parts, so the second
@@ -2155,12 +2165,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         let who = carol.clone();
         async move { post(&format!("{s}/mcp?org=acme"), &who, &call).await.1 }
     };
-    // A later session of hers searches her turns, through a hook client from before the tool, which sends an answer's
-    // start in the session's trace: while it runs (its middle cut, the rest of an answer after the cut) and as it
+    // A later session of hers searches memory and her turns, through a hook client that sends the start of any tool's
+    // answer in the session's trace: while it runs (its middle cut, the rest of an answer after the cut) and as it
     // ends. No file keeps the words found, so forgetting the turn leaves none; the rest of the trace is kept.
     let quoting = |kept: &str| {
         format!(
-            "User: find the launch plan {kept}\n  tool mcp__ampup-memory__search_sessions {{\"query\":\"launch\"}}\n    \
+            "User: find the launch plan {kept}\n  tool mcp__ampup-memory__search_memory {{\"query\":\"launch\"}}\n    -> \
+             1. xqcarolquoted owns the launch…\n  tool mcp__ampup-memory__search_sessions {{\"query\":\"launch\"}}\n    \
              -> [1200 tok] session s-xqscript turn 3 · user · [1b4d p1] xqcarolquoted launch…\nClaude: found it\n\
              [… 900 characters left out …]\nxqcarolquoted launch plan of a past turn…\nClaude: {kept} went on"
         )
@@ -2195,7 +2206,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert_eq!(
         files_with(dir.path(), "xqcarolquoted"),
         Vec::<PathBuf>::new(),
-        "a session that searched her turns keeps what it found"
+        "a session that searched memory keeps what it found"
     );
     // The session's OpenTelemetry exports are the same words kept a second way: the org's ingest key sends them, to
     // the readers it names, and each span says whose session it is (`user.email`). Forgetting a part of her

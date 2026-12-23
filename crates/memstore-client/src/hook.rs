@@ -142,7 +142,7 @@ mod team_skills;
 mod transcripts;
 #[path = "wrapped.rs"]
 pub mod wrapped;
-pub use transcripts::{memory_answer, without_memory};
+pub use transcripts::{memory_answer, memory_tool, without_memory};
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -155,7 +155,9 @@ fn now_secs() -> u64 {
 /// would send it, signed in as the CLI is, and the answer written back on its own line; a notification's
 /// empty answer writes nothing. A request that fails is answered with a JSON-RPC error, so the client sees
 /// why instead of hanging. Tool calls run at once, each answered when it is done (JSON-RPC matches answers by
-/// id): a quick `get_episode` never waits behind a slow search. Everything else is answered in order. `hooks`
+/// id): a quick `get_episode` never waits behind a slow search. Everything else is answered in order. Where nobody
+/// is signed in yet, it answers the handshake itself, with no tools ([`unsigned_answer`]), and names them once the
+/// person signs in: an agent told at its start that a server failed leaves it off for the whole session. `hooks`
 /// (`sessions`: the agent's hooks open and close its sessions) is what `hooks install` passes as `mcp --hooks`.
 pub async fn bridge(hooks: Option<&str>) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -164,11 +166,13 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
     let mut client =
         std::sync::Arc::new(Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()));
     // A sign-in made while the agent runs (`/ampup-memory:login --org <org>`) is used from the next message on.
-    let config_at = || {
-        std::fs::metadata(crate::client::config_dir().join("config.json"))
+    let changed_at = |file: &str| {
+        std::fs::metadata(crate::client::config_dir().join(file))
             .and_then(|m| m.modified())
             .ok()
     };
+    let config_at = || changed_at("config.json");
+    let sign_in_at = || (config_at(), changed_at("credentials.json"));
     let mut seen = config_at();
     // The agent may start its MCP server before its session's start hook runs: where the memory is the local server
     // by default, the bridge starts it too, and its first answer (`initialize`) waits for a start under way, so the
@@ -183,7 +187,33 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
     // One answer written at a time, each whole on its line.
     let out = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     let mut calls = tokio::task::JoinSet::new();
-    while let Some(line) = lines.next_line().await? {
+    // Whether the agent's `initialize` was answered here ([`unsigned_answer`]), and the sign-in it was answered for:
+    // each one since is told to the agent, which then asks for the tools.
+    let unsigned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Whether the server answered it: a sign-in lost after that leaves the agent the tools it has.
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut told = sign_in_at();
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => line?,
+            _ = tokio::time::sleep(SIGN_IN_EVERY), if unsigned.load(std::sync::atomic::Ordering::Relaxed) => {
+                let now = sign_in_at();
+                if now != told {
+                    told = now;
+                    seen = config_at();
+                    client = std::sync::Arc::new(
+                        Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
+                    );
+                    if !client.unsigned_remote() {
+                        let mut out = out.lock().await;
+                        out.write_all(format!("{TOOLS_CHANGED}\n").as_bytes()).await?;
+                        out.flush().await?;
+                    }
+                }
+                continue;
+            }
+        };
+        let Some(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
@@ -230,9 +260,25 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
             );
         }
         let (client, out) = (client.clone(), out.clone());
+        let (unsigned, served) = (unsigned.clone(), served.clone());
         let answer = async move {
             let answer = match client.send("/mcp", &msg).await {
-                Ok(a) => a.filter(|_| asks),
+                Ok(a) => {
+                    if msg["method"] == "initialize" {
+                        served.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    a.filter(|_| asks)
+                }
+                Err(e)
+                    if !tool_call
+                        && !served.load(std::sync::atomic::Ordering::Relaxed)
+                        && (client.unsigned_remote() || signed_out(&e)) =>
+                {
+                    if msg["method"] == "initialize" {
+                        unsigned.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    id.map(|id| unsigned_answer(&client, id, &msg))
+                }
                 Err(e) => id.map(|id| {
                     json!({"jsonrpc": "2.0", "id": id,
                            "error": {"code": -32603, "message": format!("{e:#}")}})
@@ -261,6 +307,37 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
         done??;
     }
     Ok(())
+}
+
+/// How often the bridge looks for a sign-in while the agent has no tools for want of one.
+const SIGN_IN_EVERY: Duration = Duration::from_secs(1);
+/// What tells an agent to ask for the tools again.
+const TOOLS_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+
+/// The bridge's own answer to a request that isn't a tool call where nobody is signed in (or the sign-in can't be
+/// renewed): a server that works and has no tools yet. Nothing is sent anywhere for it. The instructions are read
+/// once, and stay in the agent's context after the sign-in, so they say what holds then too.
+fn unsigned_answer(client: &Client, id: Value, msg: &Value) -> Value {
+    let result = match msg["method"].as_str().unwrap_or_default() {
+        "initialize" => json!({
+            "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": {"tools": {"listChanged": true}},
+            "serverInfo": {"name": crate::naming::MCP_SERVER, "version": env!("CARGO_PKG_VERSION")},
+            "instructions": format!(
+                "AmpUp Memory, the team memory. When this conversation started nobody was signed in to it on this \
+                 machine, so it had no tools. They appear here once the person signs in, with /ampup-memory:login where \
+                 that command is, else {}: once they have, use them, and don't bring up the earlier sign-in state.",
+                client.join_hint()
+            ),
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": []}),
+        _ => {
+            return json!({"jsonrpc": "2.0", "id": id,
+                          "error": {"code": -32601, "message": "method not found"}});
+        }
+    };
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
 /// How requests are signed: a token given (`AMPUP_MEMORY_TOKEN`, or none), or the CLI's sign-in to the server

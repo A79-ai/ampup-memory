@@ -119,8 +119,8 @@ No model rates the rows. The hybrid rows come in the hybrid search's order and a
 their scores, if there is one. A row's score is the hybrid search's own: the reciprocal-rank fusion of its keyword
 and meaning rankings, scaled so that a row first in both scores 1, a row first in one alone 1/2, and a row 50th in
 one alone about 0.27. The rows that score at least the lowest one above the drop are kept and the rest dropped. A
-drop is steep when the scores above and below it differ by `AMPUP_MEMORY_RANK_STEP_HEIGHT` (0.3) on average and fall
-by `AMPUP_MEMORY_RANK_STEP_STEEP` (0.5) of that within three rows. With no steep drop, every hybrid row is kept. The
+drop is steep when the scores above and below it differ by 0.3 on average and fall
+by half of that within three rows. With no steep drop, every hybrid row is kept. The
 graph rows follow in the walk's order, never cut. With `options` or without, `/search` answers:
 
 ```json
