@@ -12,9 +12,9 @@
 //!   org are almost never all done, and keep-warm that never ran would leave every read cold). A pause is taken
 //!   only where the loop holds nothing a read could wait on (a table's load lock, a visibility build), so a read is
 //!   never queued behind a paused loop.
-//! - A loop's table load takes a permit from a pool of 4 ([`LOADS`]) for as
-//!   long as it loads ([`crate::loads::turn`]), so a keep-warm touch or a refresh no one waits for never has more
-//!   than that in flight beside the reads. A request's loads never take one.
+//! - A loop's table load takes a permit from a pool of 4 ([`LOADS`]) for as long as it loads ([`crate::loads::turn`]),
+//!   so a keep-warm touch or a refresh no one waits for never has more than that in flight beside the reads. A
+//!   request's loads never take one.
 //!
 //! - A heavy background job (main's periodic full visibility build, a keep-warm touch, a round of reads made again
 //!   ahead) takes a turn ([`heavy_turn`]): one at a time, each started once no group commit is under way, so their
@@ -128,10 +128,9 @@ impl Drop for Committing {
     }
 }
 
-/// Heavy background jobs, one at once: main's periodic full
-/// visibility build, a keep-warm touch of a scope, a round of reads made again ahead. Each takes 1 to 2 GB for a
-/// few seconds on a large org; on staging (Nov 2026) a full build, a group commit and a round of reads ahead that
-/// ran together took a 12 GiB server from 9.7 to 11.2 GB.
+/// Heavy background jobs, one at once: main's periodic full visibility build, a keep-warm touch of a scope, a round of
+/// reads made again ahead. Each takes 1 to 2 GB for a few seconds on a large org; on staging (Nov 2026) a full build, a
+/// group commit and a round of reads ahead that ran together took a 12 GiB server from 9.7 to 11.2 GB.
 static HEAVY: Semaphore = Semaphore::const_new(1);
 
 /// The most a heavy job waits for group commits under way, once it has its turn: a commit lands in seconds, and a

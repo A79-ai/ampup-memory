@@ -6,8 +6,8 @@
 //!
 //! A write that finds no room waits a moment for some, then is answered 429 with `Retry-After`, unread.
 //!
-//! The budget is 5% of the memory this process may use
-//! ([`crate::metrics::memory_limit`]), at least 256 MiB; 1 GiB where no limit is known.
+//! The budget is 5% of the memory this process may use ([`crate::metrics::memory_limit`]), at least 256 MiB; 1 GiB
+//! where no limit is known.
 
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};

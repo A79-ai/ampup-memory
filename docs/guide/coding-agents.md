@@ -70,7 +70,7 @@ none is installed, and checks once a day for a newer one. With a client built fr
   holding up the turn.
 - **A long conversation is cut into tasks.** Each later message is checked by a decisions model, with the
   session's earlier messages and Claude's last answer: does it start a new task, or go on with the one under way?
-  When it is a new task (likelihood `AMPUP_MEMORY_TASK_CUT_MIN`, 0.7, or more), the session ends there with its
+  When it is a new task (likelihood 0.7 or more), the session ends there with its
   part of the transcript as its trace, and the next opens in the same conversation (same `thread`, `after` the one
   before) with that message as its task and its own advice. Each task is judged, named, rated (`+`/`-`) and graded
   by its PRs on its own. The kept transcript and advice traces stay one per conversation; each task records the
@@ -84,9 +84,8 @@ none is installed, and checks once a day for a newer one. With a client built fr
   the evidence contradicts it. The call runs in the background; the advice reaches Claude with the next hook.
 - **Advice at each step.** After a turn with tool calls, or a tool call that usually ends a step (a commit, a push,
   a build or test run), the hook asks for the `next` moment. The note already served is re-read (no model call) and
-  passed on only if a decisions model finds it useful now: 0.6 at a step a new message from the user came with
-  (`AMPUP_MEMORY_ADVICE_HAND_ON_MIN`), 0.7 at one where Claude only moves on to its next step
-  (`AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN`). At most one ask per 30 seconds and 12 pieces of advice per session.
+  passed on only if a decisions model finds it useful now: 0.6 at a step a new message from the user came with,
+  0.7 at one where Claude only moves on to its next step. At most one ask per 30 seconds and 12 pieces of advice per session.
 - **Live feed.** Each tool call tells the server what Claude is doing, at most once every 10 seconds a session,
   from a background copy so the hook never waits: the tool's name and what it ran on (a file's path in the repo, or
   its name alone outside the repo; a command's first word, never its arguments), redacted, with a subagent's
@@ -132,6 +131,11 @@ none is installed, and checks once a day for a newer one. With a client built fr
   shared as it is kept, private repositories included: select it only where you mean to
   (`AMPUP_MEMORY_ORG`), and set `AMPUP_MEMORY_CAPTURE=off` where you don't. `POST /forget {"trace": "<id>"}` takes one
   of yours back whole. One still running goes on sharing what it gains after that.
+  A member with no plugin sends theirs with Claude Code's OpenTelemetry alone: the settings under "By hand" below, with a
+  personal ingest key of their own (`/admin {"op": "create_key", "role": "ingest", "personal": true}`) and no
+  `x-memstore-readers`. In the environment one `claude` starts in, they send that session only; in
+  `~/.claude/settings.json`, every session on the machine, private repositories included. Claude Code ignores them in a
+  project's own settings files. Where an administrator's managed settings name another endpoint, nothing is sent here.
 - **Starter memory.** At session start the repo's `CLAUDE.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
   `.claude/rules` and `.cursor/rules`, and your Claude Code memory files for the repo, are imported into your own
   memory (`?scope=mine`), which no teammate reads. At most 40 files of up to 64 KB; a file is sent again only when
@@ -169,7 +173,6 @@ The prompt hook records a rating command before it expands, so none of them cost
 | `AMPUP_MEMORY_CAPTURE` | on | `off`: no notes, no session trace, no transcript. Advice and recall still work (the session is still opened, and advised). |
 | `AMPUP_MEMORY_HOOKS` | on | `off`: the hooks do nothing: no session, no advice, no call to any server. For `claude -p` run as a tool, where managed settings turn the plugin on. |
 | `AMPUP_MEMORY_RECALL` | first prompt | `every` recalls facts on every prompt. |
-| `AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS` | 1800 | The oldest a step's advice may be when it reaches Claude. Advice checked at the end of a turn waits for your next message; past this many seconds it is dropped, not handed on, and the hook says so on stderr. `0` or `off`: no limit. |
 | `AMPUP_MEMORY_QUICK_RATE` | on | `quiet`: `+` and `-` still rate the session, but Stop never says so. `off`: neither; a bare `+` or `-` goes to Claude. |
 | `AMPUP_MEMORY_INSTALL_DIR` | `~/.local/bin` | Where the plugin looks for `ampup-memory-client`, and a session's start for `ampup-memory`. |
 | `AMPUP_MEMORY_AUTOSTART` | on | `0`: a session's start never starts the local server. |

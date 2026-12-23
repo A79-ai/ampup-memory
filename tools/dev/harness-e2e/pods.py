@@ -50,7 +50,6 @@ UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 # (the hard limit shortened from 60 s, so a session joins its ended copy within two minutes, not three).
 FLUSH_SECS, MAX_STALE_MS, HARD_STALE_MS = 60, 1000, 5000
 # Production's idle time: a session left open must not be tidied up by the idle sweep inside the run.
-IDLE_SECS = 1800
 
 
 def compose(project, env, *args, timeout=600):
@@ -91,8 +90,7 @@ class Pods(check.Sandbox):
                                     "s3.region=us-east-1;s3.path-style-access=true",
             AMPUP_MEMORY_INDEX_URI=f"s3://memstore/index/pods-{self.run}", AWS_ACCESS_KEY_ID="admin",
             AWS_SECRET_ACCESS_KEY="password", AWS_REGION="us-east-1", AWS_ENDPOINT=self.s3, AWS_ALLOW_HTTP="true",
-            AMPUP_MEMORY_SESSION_FLUSH_SECS=str(FLUSH_SECS), AMPUP_MEMORY_SESSION_IDLE_SECS=str(IDLE_SECS),
-            AMPUP_MEMORY_MAX_STALENESS_MS=str(MAX_STALE_MS),
+            AMPUP_MEMORY_SESSION_FLUSH_SECS=str(FLUSH_SECS), AMPUP_MEMORY_MAX_STALENESS_MS=str(MAX_STALE_MS),
             AMPUP_MEMORY_TEST=";".join(v for v in (env.get("AMPUP_MEMORY_TEST"), f"hard_staleness_ms={HARD_STALE_MS}") if v),
         )
         # One after the other: on an empty catalog, the first creates the tables both use, as a deployment's first

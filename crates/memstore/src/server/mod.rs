@@ -1013,7 +1013,7 @@ pub async fn serve_with(
             // cites gone (aged out of its retention, which no commit shows) is let go and notes are dreamed over
             // once a day: a settled scope is gone over hourly.
             let hour = Duration::from_secs(3600);
-            let mut walk = ScopeWalk::waiting((crate::sessions::idle() * 2).max(hour))
+            let mut walk = ScopeWalk::waiting((crate::sessions::IDLE * 2).max(hour))
                 .every(Duration::from_secs(300))
                 .rechecked(hour);
             loop {
@@ -1047,7 +1047,7 @@ pub async fn serve_with(
                         &scope,
                         judge.as_ref(),
                         learning,
-                        crate::sessions::idle(),
+                        crate::sessions::IDLE,
                         signed,
                     );
                     let swept = crate::rounds::tried("sessions", &scope, swept).await;
@@ -1123,9 +1123,9 @@ pub async fn serve_with(
             }
         });
     }
-    // The weekly digest (`crate::digest`): last week's, from Monday at `AMPUP_MEMORY_DIGEST_HOUR` (UTC), sent by the
+    // The weekly digest (`crate::digest`): last week's, from Monday at 14:00 UTC, sent by the
     // writer lease's holder alone and recorded per person, so each goes once. Checked every
-    // `AMPUP_MEMORY_DIGEST_CHECK_SECS` (900).
+    // 15 minutes.
     // Speech to text for recordings people add (`crate::transcribe`): said once here, so a switch turned on without
     // its key is seen at start rather than at the first upload.
     match &*crate::transcribe::TRANSCRIBER {
@@ -1136,15 +1136,10 @@ pub async fn serve_with(
     match crate::digest::Sender::from_env() {
         Err(why) => eprintln!("weekly digest is off: {why}"),
         Ok(sender) => {
-            let every = std::env::var("AMPUP_MEMORY_DIGEST_CHECK_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .map_or(Duration::from_secs(900), |s: u64| {
-                    Duration::from_secs(s.max(5))
-                });
+            let every = Duration::from_secs(900);
             eprintln!(
                 "weekly digest: last week's from Mondays at {:02}:00 UTC, by {}",
-                crate::digest::hour(),
+                crate::digest::HOUR,
                 sender.mailer.provider()
             );
             let st = state.clone();
@@ -1267,7 +1262,7 @@ pub async fn serve_with(
             }
         );
         let agg = summariser(&ex);
-        let pass = aggregate_every()?;
+        let pass = aggregate_every();
         let parallel = EXTRACT_SCOPES;
         // Scopes whose last extraction round found nothing left to read: only in these is what people said shared, so
         // a share never rests on half of what's being read.
@@ -1369,9 +1364,9 @@ pub async fn serve_with(
         // Dreaming (`crate::dream`): off unless AMPUP_MEMORY_DREAM_ON names the scopes. Each hour, a scope it names
         // whose extraction has caught up releases what its dreams rest on that is gone (when memory lost something
         // since the last release), and gets a pass when none ran since the nightly maintenance window last opened
-        // (`dream::Gate::since`; without a window, `AMPUP_MEMORY_DREAM_SECS`) and an audience has 20 new facts
-        // (`AMPUP_MEMORY_DREAM_FACTS`), within its budget of model calls (`AMPUP_MEMORY_DREAM_CALLS`,
-        // `AMPUP_MEMORY_DREAM_PARALLEL` at a time). The window's dream step (`maintenance::dream_step`) runs that pass
+        // (`dream::Gate::since`; without a window, for a day) and an audience has 20 new facts
+        // (`AMPUP_MEMORY_DREAM_FACTS`), within its budget of model calls (`dream::Budget`). The window's dream step
+        // (`maintenance::dream_step`) runs that pass
         // each night; this loop runs one only while the window is closed, when the night had none (a restart, the
         // window closing before the scope's turn) or the night's passes left work: those go on hourly until nothing is
         // left or the day's `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` calls are spent. The gate reads the dreamer's passes in
@@ -1379,7 +1374,7 @@ pub async fn serve_with(
         // look comes a couple of minutes after a start (`DREAM_SOON`), so a deploy picks a pass up where the last
         // server's left it rather than an hour later.
         match (
-            if crate::dream::internal_scheduler()? {
+            if crate::dream::internal_scheduler() {
                 crate::dream::On::from_env()
             } else {
                 None
@@ -1389,14 +1384,10 @@ pub async fn serve_with(
             (None, _) => {}
             (Some(_), None) => eprintln!("dreaming is off: AMPUP_MEMORY_DREAM=off"),
             (Some(on), Some(dx)) => {
-                let gate = crate::dream::Gate::from_env()?;
-                // How often it looks (`AMPUP_MEMORY_DREAM_LOOK_SECS`, default an hour): the pace a backlog the night
-                // left drains at, a pass of `AMPUP_MEMORY_DREAM_CALLS` an audience each look.
-                let look = std::env::var("AMPUP_MEMORY_DREAM_LOOK_SECS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .filter(|s| *s > 0)
-                    .map_or(Duration::from_secs(3600), Duration::from_secs);
+                let gate = crate::dream::Gate::from_env();
+                // How often it looks: the pace a backlog the night left drains at, a pass of `dream::Budget::calls`
+                // an audience each look.
+                let look = Duration::from_secs(3600);
                 eprintln!(
                     "dreaming with {} on {on}: a pass a night in the maintenance window (else every {}s) once {} new \
                      facts wait, {} model calls an audience each, going on every {}s while work is left, up to {} \
@@ -1878,20 +1869,13 @@ pub async fn serve_with(
     // for the server.
     if let Some(cx) = crate::extract::Extractor::compile_from_env()? {
         let st = state.clone();
-        let every = std::env::var("AMPUP_MEMORY_COMPILE_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map_or(Duration::from_secs(60), Duration::from_secs);
+        let every = Duration::from_secs(60);
         eprintln!(
             "compiling skill libraries and AIP graphs with {}{}{}, where a scope has compile sources",
             cx.model(),
-            std::env::var("AMPUP_MEMORY_AIP_MODEL")
-                .ok()
-                .filter(|m| !m.trim().is_empty())
-                .map_or(String::new(), |m| format!(
-                    " (AIP graphs with {})",
-                    m.trim()
-                )),
+            crate::settings::AIP_MODEL
+                .given()
+                .map_or(String::new(), |m| format!(" (AIP graphs with {m})")),
             if cx.batched() {
                 " through OpenRouter's Batch API"
             } else {
@@ -1991,7 +1975,7 @@ pub async fn serve_with(
     // once enough rewarded runs are new. It reads every recorder's traces, so only where an org's or a team's
     // admins turned it on (`set_settings {advice}`), and in the own scope of a server that identifies no one,
     // whose operator owns every trace there: its one caller's, and those of each person a request named in
-    // `x-memstore-as` (operator trust), every one of which it learns from. Unless `AMPUP_MEMORY_ADVICE_LEARN=off`.
+    // `x-memstore-as` (operator trust), every one of which it learns from. Unless `AMPUP_MEMORY_ADVICE_SECS=0`.
     if crate::advice_loop::enabled()
         && let Some(cx) = crate::extract::Extractor::advice_from_env()?
     {
@@ -2083,7 +2067,7 @@ pub async fn serve_with(
         let st = state.clone();
         let lst = state.clone();
         lst.background("advice_requests", async move {
-            let every = crate::advice_requests::every();
+            let every = crate::advice_requests::EVERY;
             let mut walk = ScopeWalk::default();
             let mut scopes: Vec<Scope> = vec![];
             // From the ledger's start: a request queued while no server held the lease is applied by the next one.
@@ -7045,9 +7029,13 @@ async fn ingest_traces(
     // To the readers the export names, each one of its key's when the key names any; naming none, to the key's.
     let meta = &crate::otel::with_key_readers(meta, key.map_or(&[][..], |k| &k.readers))
         .map_err(Forbidden)?;
-    let pii = {
+    let (pii, opens) = {
         let store = state.store.read().unwrap().clone();
-        store.directory().await?.dir.redacts_pii(scope)
+        let dir = &store.directory().await?.dir;
+        (
+            dir.redacts_pii(scope),
+            scope.org_name().is_some_and(|o| dir.opens_traces(o)),
+        )
     };
     let bad = |e: anyhow::Error| BadRequest(format!("{e:#}"));
     let mut decoded = crate::otel::decode(raw, meta, pii).map_err(bad)?;
@@ -7055,13 +7043,18 @@ async fn ingest_traces(
     // Who sent the spans, to whom: a key's org and name (or the caller), and the readers it names. A trace whose
     // conversation the same sender sent before to the same readers has its late spans (a root that ended last) read
     // through that conversation's episode; to other readers, they are listed as any span of no conversation is.
-    let writer = crate::otel::writer(
-        &match key {
-            Some(k) => format!("key:{}/{}", k.org, k.name),
-            None => format!("caller:{actor}"),
-        },
-        meta,
-    );
+    // A member's own key in an org that opens its members' traces: the member, whichever key of theirs it is, so
+    // what they sent is known as theirs to open and to delete ([`crate::otel::own_writer`]).
+    let writer = match key.and_then(|k| Some((k, k.owner.as_deref()?))) {
+        Some((k, owner)) if opens => crate::otel::own_writer(&k.org, owner),
+        _ => crate::otel::writer(
+            &match key {
+                Some(k) => format!("key:{}/{}", k.org, k.name),
+                None => format!("caller:{actor}"),
+            },
+            meta,
+        ),
+    };
     // A span this sender stored before (an exporter's retry, or the same span again in a batch grouped otherwise) is
     // the same span: it is left out, so it is neither stored nor counted twice.
     let already = {
@@ -11431,7 +11424,7 @@ async fn handle(
         let max_chars = args["max_chars"].as_u64().map(|n| n.max(500) as usize);
         // `format` (notes or checklist) chooses how this answer is written; the server's setting otherwise.
         let format = match args["format"].as_str() {
-            None => crate::advice::Format::from_env(),
+            None => crate::advice::Format::default(),
             Some(f) => match crate::advice::Format::parse(f) {
                 Some(f) => f,
                 None => {
@@ -21055,7 +21048,7 @@ async fn doctor_report(
             "ratified": ratified,
             "proven": proof(true),
             "not_proven": proof(false),
-            "proof_sessions": crate::sessions::proof_sessions(),
+            "proof_sessions": crate::sessions::PROOF_SESSIONS,
             "evidence_bar": bar,
             "holdout": crate::sessions::holdout_share(),
         },
@@ -21115,7 +21108,7 @@ async fn advice_as(
     };
     let max_chars = req["max_chars"].as_u64().map(|n| n.max(500) as usize);
     let format = match req["format"].as_str() {
-        None => crate::advice::Format::from_env(),
+        None => crate::advice::Format::default(),
         Some(f) => crate::advice::Format::parse(f)
             .ok_or_else(|| Invalid("format is notes or checklist".into()))?,
     };
@@ -21759,7 +21752,7 @@ async fn open_session(
                 (&id, None),
                 context,
                 (args["conversation"].as_str(), None),
-                (crate::advice::Format::from_env(), max_chars, procedures),
+                (crate::advice::Format::default(), max_chars, procedures),
                 (false, args["keep"].as_bool() != Some(false), false),
                 also,
                 &state.live,
@@ -21811,7 +21804,7 @@ async fn open_session(
             (session.scope().namespace(), l.answer_id.clone()),
         );
         let job = async move {
-            let asked = (crate::advice::Format::from_env(), None, procedures);
+            let asked = (crate::advice::Format::default(), None, procedures);
             let routed = Box::pin(advice(
                 &session,
                 &store,
@@ -21849,7 +21842,7 @@ async fn open_session(
             store,
             who,
             context,
-            (crate::advice::Format::from_env(), max_chars, procedures),
+            (crate::advice::Format::default(), max_chars, procedures),
             true,
             &also,
             Some(crate::advice_route::Asked::opening()),
@@ -21973,7 +21966,7 @@ const REQUEST_TRIES: u32 = 6;
 /// scope's learn claim its caller holds, oldest first; whether every one was dealt with (applied, or given up on and
 /// said so). One refused (the model refused it, or it can't be applied: a note that isn't there) is given up on at
 /// once. One that failed otherwise (the model or the store down) stays queued, it and those after it, and is tried
-/// again in a later round, after [`crate::advice_requests::every`] and twice as long each time, [`REQUEST_TRIES`]
+/// again in a later round, after [`crate::advice_requests::EVERY`] and twice as long each time, [`REQUEST_TRIES`]
 /// times in all (counted in this process: a new lease holder starts again); then it is given up on. A request given
 /// up on is said in the scope's status, where `advice_status` shows its id and why ([`crate::advice_loop::
 /// request_failed`]). Ones it stopped writing during are left for the next holder of the lease.
@@ -22095,7 +22088,7 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
             ),
             // It may pass: tried again later, it and those after it waiting.
             Err(e) if e.downcast_ref::<Refused>().is_none() && tries + 1 < REQUEST_TRIES => {
-                let wait = crate::advice_requests::every() * 2u32.pow(tries);
+                let wait = crate::advice_requests::EVERY * 2u32.pow(tries);
                 RETRYING
                     .lock()
                     .unwrap()
@@ -22256,7 +22249,7 @@ async fn session_advice(
                             &text,
                             None,
                             Some(&said),
-                            crate::sessions::useful_min(),
+                            crate::sessions::USEFUL_MIN,
                         )
                         .await?
                         {
@@ -22296,10 +22289,10 @@ async fn session_advice(
         }
         return Ok(std::sync::Arc::new(served?));
     }
-    // An agent's own call waits on routing for at most `routing::ask_wait`, all told. What the session's last step
+    // An agent's own call waits on routing for at most `routing::ASK_WAIT`, all told. What the session's last step
     // routed after its caller went on is handed on first, whatever this question; one that served nothing gives way
     // to this question, routed in what is left of the wait.
-    let until = std::time::Instant::now() + routing::ask_wait();
+    let until = std::time::Instant::now() + routing::ASK_WAIT;
     let key = (session.scope().namespace(), l.answer_id.clone());
     if let Some(taken) = measure!("previous_route", routing::take(&key, until).await) {
         let taken = taken?;
@@ -22567,12 +22560,12 @@ async fn get_advice_tool(
     hook: bool,
 ) -> Result<String> {
     // A hook's call answers within its wait, whatever its step still waits on (a model, a read): see `advise_tool`.
-    // Not the event before a final answer, whose router has its own longer wait (`sessions::final_route_wait`).
+    // Not the event before a final answer, whose router has its own longer wait (`sessions::FINAL_ROUTE_WAIT`).
     // Nor a stop that sends a part of its conversation: it answers once the part is held, saying how far the
     // conversation is committed (`kept_to`), so the hook sends the next from there; answered before, the hook would
     // send all of it again.
     let until = (hook && !before_final_answer(args) && crate::sessions::Part::of(args).is_none())
-        .then(|| Instant::now() + hook_advice_wait());
+        .then(|| Instant::now() + HOOK_ADVICE_WAIT);
     crate::advice_lookups::traced(
         lookup_moment(args),
         Box::pin(advise_tool(
@@ -22582,17 +22575,10 @@ async fn get_advice_tool(
     .await
 }
 
-/// How long a hook's `get_advice` takes at most, from when its tool starts (after sign-in and the read's pin):
-/// `AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS` (default 2,000). What its step finds later is handed on with the session's next
+/// How long a hook's `get_advice` takes at most, from when its tool starts (after sign-in and the read's pin).
+/// What its step finds later is handed on with the session's next
 /// hook call that has nothing to say (`sessions::hand_late`).
-fn hook_advice_wait() -> Duration {
-    Duration::from_millis(
-        std::env::var("AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(2_000),
-    )
-}
+const HOOK_ADVICE_WAIT: Duration = Duration::from_secs(2);
 
 /// `text`, a hook's answer in session `id`, or where it says nothing, the session's advice found after an earlier
 /// call went on (`sessions::take_late`): as an event's inform, or as a step's advice.
@@ -23516,7 +23502,7 @@ async fn get_advice_step(
                     (conversation, args["conversation_so_far"].as_str()),
                     // A hook fits the advice to its context's cap (not offered to agents).
                     (
-                        crate::advice::Format::from_env(),
+                        crate::advice::Format::default(),
                         args["max_chars"].as_u64().map(|n| n.max(500) as usize),
                         procedures.unwrap_or_default(),
                     ),
@@ -23591,7 +23577,7 @@ async fn get_advice_step(
             .map_err(runs_error)
     } else {
         let asked = (
-            crate::advice::Format::from_env(),
+            crate::advice::Format::default(),
             None,
             procedures.unwrap_or_default(),
         );
@@ -24136,16 +24122,8 @@ fn summariser(ex: &crate::extract::Extractor) -> crate::extract::Extractor {
 }
 
 /// How often what enough people said is shared in a scope (`AMPUP_MEMORY_AGGREGATE_SECS`, default an hour).
-fn aggregate_every() -> Result<Duration> {
-    match std::env::var("AMPUP_MEMORY_AGGREGATE_SECS") {
-        Err(_) => Ok(Duration::from_secs(3600)),
-        Ok(v) => match v.parse::<u64>() {
-            Ok(n) if n > 0 => Ok(Duration::from_secs(n)),
-            _ => anyhow::bail!(
-                "AMPUP_MEMORY_AGGREGATE_SECS is a whole number of seconds above 0, not {v:?}"
-            ),
-        },
-    }
+fn aggregate_every() -> Duration {
+    Duration::from_secs(crate::settings::AGGREGATE_SECS.get())
 }
 
 /// `record_run`: the run's trace is the caller's own episode, readable by them alone (a server that identifies no
@@ -25277,10 +25255,25 @@ async fn forget_trace(
     who: &Principal,
     trace: &str,
 ) -> Result<()> {
-    let parts = crate::transcripts::own_parts(store, scope, who, trace).await?;
+    let (sent, parts) = crate::transcripts::own_parts(store, scope, who, trace).await?;
     let Some((first, rest)) = parts.split_first() else {
         return Err(ToolError(format!("no trace {trace} of yours in {scope}")).into());
     };
+    // One their own trace key sent: every episode of it, in one commit.
+    if sent {
+        let copy = |source: &str| crate::otel::is_session_copy(source);
+        let also: Vec<(String, &crate::IsAuthor<'_>)> = rest
+            .iter()
+            .map(|id| (id.clone(), &copy as &crate::IsAuthor<'_>))
+            .collect();
+        return match store
+            .forget_with(scope, who.user(), first, &copy, &also)
+            .await?
+        {
+            Some(_) => Ok(()),
+            None => Err(ToolError(format!("no trace {trace} of yours in {scope}")).into()),
+        };
+    }
     if !rest.is_empty() {
         let vis = store.fresh_visibility(scope, MAIN).await?;
         let mut ids: Vec<String> = vec![];

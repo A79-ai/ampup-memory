@@ -165,7 +165,8 @@ pub enum SettingsCmd {
 
 #[derive(Subcommand)]
 pub enum ForgetCmd {
-    /// Everything learned from sources starting with PREFIX (`slack:acme:`, `mcp:remember_memory:`)
+    /// Everything learned from sources starting with PREFIX (`slack:acme:`, `doc:policy/`): never files added with
+    /// `import` or agents' notes
     Source {
         prefix: String,
         #[arg(long)]

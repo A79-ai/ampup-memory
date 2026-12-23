@@ -10,7 +10,7 @@
 //! - **What they may read.** Everything in it is read as the person: their own sessions and runs, the notes of
 //!   their own space and those of the team's map their access reads ([`crate::advice::listed`]). A teammate's
 //!   session a team note was learned from is counted, never named.
-//! - **When.** `serve` sends last week's digests from Monday at `AMPUP_MEMORY_DIGEST_HOUR` (14, UTC) through the
+//! - **When.** `serve` sends last week's digests from Monday at 14:00 UTC through the
 //!   rest of that week, from the server holding the writer lease only.
 //! - **Exactly once.** A person's digest of a week is recorded in their org's answer log ([`KIND`], under their
 //!   name, so forgetting them takes it) as `sending` before the provider is called and `sent` after. A recorded
@@ -23,7 +23,7 @@
 //!   it): a server already set up to mail invites doesn't start mailing every org's members when it is upgraded.
 //!   The org setting `digest: false` turns it off for an org, and the link in every digest for one person
 //!   (`/digest/unsubscribe`, which also subscribes again).
-//! - **Only on Mondays.** Last week's digests go out in the day after Monday at [`hour`]: a server started later in
+//! - **Only on Mondays.** Last week's digests go out in the day after Monday at [`HOUR`]: a server started later in
 //!   the week sends none until the next Monday, rather than last week's days late.
 //! - **Preview.** `ampup-memory digest preview --person <email>` renders a person's digest without sending it.
 
@@ -1227,32 +1227,20 @@ pub fn open_link(key: &SecretKey, t: &str) -> Result<Unsubscribe> {
 
 // ---- Sending ----
 
-/// Whether `AMPUP_MEMORY_DIGEST` turns the digest on (it is off unless `on`).
-pub fn on_by_env() -> bool {
-    std::env::var("AMPUP_MEMORY_DIGEST")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true"))
-}
+/// The hour of Monday (UTC) from which last week's digests are sent.
+pub const HOUR: i64 = 14;
 
-/// The hour of Monday (UTC) from which last week's digests are sent: `AMPUP_MEMORY_DIGEST_HOUR`, default 14.
-pub fn hour() -> i64 {
-    std::env::var("AMPUP_MEMORY_DIGEST_HOUR")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|h| (0..24).contains(h))
-        .unwrap_or(14)
-}
-
-/// How long after Monday at [`hour`] last week's digests may still go out: a day, as long as a provider keeps a
+/// How long after Monday at [`HOUR`] last week's digests may still go out: a day, as long as a provider keeps a
 /// send's idempotency key, so a retry within it is never a second mail.
 const SEND_WINDOW_US: i64 = 24 * 3_600_000_000;
 
-/// When `week`'s digests go out (µs): the day from the next Monday at [`hour`], start and end.
+/// When `week`'s digests go out (µs): the day from the next Monday at [`HOUR`], start and end.
 fn window(week: Week) -> (i64, i64) {
-    let from = week.end() + hour() * 3_600_000_000;
+    let from = week.end() + HOUR * 3_600_000_000;
     (from, from + SEND_WINDOW_US)
 }
 
-/// The week whose digests are due at `now` (µs): last week's, in the day from Monday at [`hour`]; none at other times.
+/// The week whose digests are due at `now` (µs): last week's, in the day from Monday at [`HOUR`]; none at other times.
 pub fn due(now: i64) -> Option<Week> {
     let last = Week::containing(now).previous();
     let (from, to) = window(last);
@@ -1281,7 +1269,7 @@ pub struct Sender {
 impl Sender {
     /// The sender the environment configures, or why there is none.
     pub fn from_env() -> std::result::Result<Sender, String> {
-        if !on_by_env() {
+        if !crate::settings::DIGEST.get() {
             return Err("AMPUP_MEMORY_DIGEST isn't on".into());
         }
         let mailer = mail::from_env().ok_or(

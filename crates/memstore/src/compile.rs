@@ -19,7 +19,7 @@
 //! task's own goal's in our benchmark runs, so the prompt is the neutral one.
 //!
 //! **As episodes come in.** `memstore serve` runs this after extraction, on its own timer
-//! (`AMPUP_MEMORY_COMPILE_SECS`, default 60), in every scope that has compile sources and doesn't turn
+//! (once a minute), in every scope that has compile sources and doesn't turn
 //! compiling off (`compile: false`). Like an extraction, what it read is recorded in `extractions`, here
 //! under the compiler's id (`compile:<sources hash>:<model>@<prompt hash>`). So each episode is compiled once
 //! per sources, prompt and model: a new episode updates the library, and changed sources or a changed prompt
@@ -104,7 +104,7 @@ pub fn sources_for(
 ) -> Vec<String> {
     dir.and_then(|d| d.compile_sources(scope))
         .unwrap_or_else(|| {
-            parse_sources(&std::env::var("AMPUP_MEMORY_COMPILE_SOURCES").unwrap_or_default())
+            parse_sources(&crate::settings::COMPILE_SOURCES.given().unwrap_or_default())
         })
 }
 
@@ -300,29 +300,15 @@ fn records<'a>(names: impl IntoIterator<Item = &'a String>) -> usize {
         .len()
 }
 
-/// The kind `AMPUP_MEMORY_COMPILE_KIND` names, for a scope whose settings name none (a `serve --local` store has no
-/// settings).
-fn env_kind() -> Option<Kind> {
-    Kind::parse(std::env::var("AMPUP_MEMORY_COMPILE_KIND").ok()?.trim())
-}
-
 /// The compile options `scope` has: its team's `compile_batch` and `compile_kind`, else its org's; the default
-/// (the server's batch, the one prompt) where neither sets them, or with no directory. A kind no setting names is
-/// the server's `AMPUP_MEMORY_COMPILE_KIND`, if set.
+/// (the server's batch, the one prompt) where neither sets them, or with no directory.
 pub fn options_for(dir: Option<&crate::people::directory::Directory>, scope: &Scope) -> Options {
     let Some(d) = dir else {
-        return Options {
-            kind: env_kind(),
-            ..Options::default()
-        };
+        return Options::default();
     };
     Options {
         batch: d.compile_batch(scope),
-        kind: d
-            .compile_kind(scope)
-            .as_deref()
-            .and_then(Kind::parse)
-            .or_else(env_kind),
+        kind: d.compile_kind(scope).as_deref().and_then(Kind::parse),
         org_wide: None,
     }
 }
@@ -415,33 +401,23 @@ pub(crate) fn selects(sources: &[String], source: &str, document: Option<&str>) 
 /// since each sees the library the last one left (a round's AIP graphs are compiled while the next round's C2S
 /// runs), so a memory build over a large corpus raises both to make fewer, longer rounds.
 fn batch() -> usize {
-    env_count("AMPUP_MEMORY_COMPILE_BATCH", 12)
+    crate::settings::COMPILE_BATCH.get()
 }
 fn batch_chars() -> usize {
-    env_count("AMPUP_MEMORY_COMPILE_BATCH_CHARS", 60_000)
+    crate::settings::COMPILE_BATCH_CHARS.get()
 }
 /// The longest reply a library update may write, where the API takes a cap (`AMPUP_MEMORY_COMPILE_MAX_TOKENS`,
 /// default 16,000): a bigger round can change more skills at once.
 fn max_tokens() -> u32 {
-    env_count("AMPUP_MEMORY_COMPILE_MAX_TOKENS", 16_000) as u32
+    crate::settings::COMPILE_MAX_TOKENS.get()
 }
 /// The model each skill's AIP graph is compiled with: the one `cx` was given (an org's `aip_model`), else
 /// `AMPUP_MEMORY_AIP_MODEL`, on the compile backend; otherwise the compile model. A graph restates one skill, so a
 /// smaller model can write it while another writes the library.
 fn aip_model(cx: &Extractor) -> Option<String> {
-    cx.aip_model().map(str::to_string).or_else(|| {
-        std::env::var("AMPUP_MEMORY_AIP_MODEL")
-            .ok()
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-    })
-}
-fn env_count(var: &str, default: usize) -> usize {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(default)
+    cx.aip_model()
+        .map(str::to_string)
+        .or_else(|| crate::settings::AIP_MODEL.given())
 }
 /// Longest single source sent; a longer one is cut here.
 const MAX_SOURCE: usize = 12_000;
@@ -451,7 +427,7 @@ const CONTEXT_SKILLS: usize = 8;
 /// call, so a round that changes many skills (a large corpus, big batches) waits on them; more in flight finishes
 /// sooner, up to the API's rate limit.
 fn parallel() -> usize {
-    env_count("AMPUP_MEMORY_COMPILE_PARALLEL", 4)
+    crate::settings::COMPILE_PARALLEL.get()
 }
 
 const C2S_PROMPT: &str = "You maintain the skill library of an organization's memory: what its documents say \

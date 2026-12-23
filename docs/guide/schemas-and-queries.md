@@ -134,7 +134,7 @@ others, is a repeat from any source and however much later: the known fact keeps
 only a changed value supersedes. A repeat counts as support only from an independent source: another source than
 every one that stated the fact (a note's author counts once, whatever they label their notes), not an agent's text,
 and not an echo. An echo is a note whose writer was served the fact by a read (`search_memory`, `get_episode`,
-`/search`) on the same server in the hour before writing it (`AMPUP_MEMORY_ECHO_MINUTES`): it is dropped and counts
+`/search`) on the same server in the hour before writing it: it is dropped and counts
 for nothing. Reads give `corroboration`, how many independent sources the reader may read say what a fact says (a
 search's text says "3 sources say so" beside a value more than one says), and a value marked `stale` is fresh again
 only when an independent source states it again. Nothing ranks by `corroboration`: what is said often never ranks
@@ -224,7 +224,7 @@ Queries are JSON, the same over `POST /query`, MCP `query_memory` and `ampup-mem
 
   Claims of absence ("no new tickets since nine") are marked in the same place whatever the setting:
   `contradicted` when the store received episodes of what they name since, `absence` when it didn't, `stale` once
-  one nothing can check is older than `AMPUP_MEMORY_ABSENCE_HOURS` ([concepts.md](concepts.md#search)).
+  one nothing can check is older than 24 hours ([concepts.md](concepts.md#search)).
 
 ## Items, freshness and plans
 
@@ -267,8 +267,8 @@ filed under two ids.
   its own: what everyone may read is weighed once, in everyone's pass, and its decisions hold for everyone.
 - Code checks every decision: a list-valued or role predicate is never ended, a record of an event is never ended.
 - It runs only on scopes `AMPUP_MEMORY_DREAM_ON` names (an org's scope, `org:acme`, covers its teams; `-team:acme/eng`
-  or `-team:acme/*` leaves teams out), once a day (`AMPUP_MEMORY_DREAM_SECS`), over every audience
-  with at least `AMPUP_MEMORY_DREAM_FACTS` (20) new facts of its own, each within `AMPUP_MEMORY_DREAM_CALLS` (100)
+  or `-team:acme/*` leaves teams out), once a day, over every audience
+  with at least `AMPUP_MEMORY_DREAM_FACTS` (20) new facts of its own, each within 100
   model calls a pass. A pass that was cut off or left work is gone on with later that day, hourly, until nothing is
   left or the scope's passes made `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (2000) calls that day.
 - `ampup-memory dream [scope] [--dry-run] [--calls N] [--local DIR]` runs a pass now.

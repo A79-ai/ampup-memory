@@ -596,18 +596,14 @@ where
                     Err(e) => Err(e),
                 }
             } else {
-                match crate::dream::Budget::from_env() {
-                    Ok(mut budget) => {
-                        budget.until = Some(
-                            std::time::Instant::now()
-                                + Duration::from_secs_f64(
-                                    current.request.budget_seconds as f64 * 0.85,
-                                ),
-                        );
-                        crate::dream::pass(store, scope, &ex, &budget, false).await
-                    }
-                    Err(e) => Err(e),
-                }
+                let budget = crate::dream::Budget {
+                    until: Some(
+                        std::time::Instant::now()
+                            + Duration::from_secs_f64(current.request.budget_seconds as f64 * 0.85),
+                    ),
+                    ..Default::default()
+                };
+                crate::dream::pass(store, scope, &ex, &budget, false).await
             };
             let (input_tokens, output_tokens) = ex.usage();
             let calls = ex.calls();

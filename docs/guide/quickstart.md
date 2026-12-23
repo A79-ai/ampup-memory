@@ -179,7 +179,7 @@ curl -s localhost:8080/remember --data-binary @- <<'EOF'
 EOF
 ```
 
-The server compiles new sources every `AMPUP_MEMORY_COMPILE_SECS` (60). Compiling runs on the learning model (Claude
+The server compiles new sources every 60 seconds. Compiling runs on the learning model (Claude
 Opus 5.5 by default), so name sources narrowly.
 
 **Notes learned from rewarded runs.** Record runs with their outcomes, then learn:
@@ -198,8 +198,8 @@ OPENROUTER_API_KEY=... ampup-memory serve --local
 
 Rules this example works around, on purpose:
 
-- A team note is learned only from runs of at least 2 people (`AMPUP_MEMORY_ADVICE_LEARN_PEOPLE`, default 3, never
-  below 2). `serve --local` has one anonymous caller, so the runs are loaded as two people.
+- A team note is learned only from runs of at least 2 people (an org's or team's
+  `advice_learn_people` may ask for more). `serve --local` has one anonymous caller, so the runs are loaded as two people.
 - A situation needs at least 2 runs that went wrong (`--min-wrong`) or enough that went right.
 
 On a running `serve --local`, the same happens on its own: rewarded sessions and runs come in, and every 10 minutes

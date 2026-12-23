@@ -3306,6 +3306,88 @@ async fn open_traces_reach_only_members(
     let set = |on: bool, team: Option<&str>| json!({"op": "set_settings", "org": "acme", "team": team, "settings": {"open_traces": on}});
     let admin_url = format!("{s}/admin");
 
+    // Her own trace key, for a machine with no plugin: Claude Code's OpenTelemetry sends her sessions with it. Its
+    // spans name the account and the organization her agent runs under, neither of them who she is here.
+    let (own_key, shared_key) = (
+        "msk_xopentracescarolsownkey0123456789ab",
+        "msk_xopentracesacmeskey0123456789abcdef",
+    );
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let now = expires.as_nanos() as u64;
+    let expires = expires.as_secs() as i64 + 86_400;
+    for (who, key) in [
+        (
+            carol,
+            json!({"op": "create_key", "org": "acme", "name": "otel_xopen", "role": "ingest", "personal": true,
+                   "key": own_key, "expires_at": expires}),
+        ),
+        (
+            &alice,
+            json!({"op": "create_key", "org": "acme", "name": "otel_xopen_acme", "role": "ingest",
+                   "readers": ["user:carol@acme.com"], "key": shared_key}),
+        ),
+    ] {
+        let (status, body) = post(&format!("{s}/admin?org=acme"), who, &key).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let attrs = |session: &str, more: &[(&str, &str)]| -> Value {
+        [
+            ("session.id", session),
+            ("user.email", "xqaccount@personal.example"),
+            ("organization.id", "xqorganization"),
+            ("user.account_uuid", "xquuid"),
+        ]
+        .iter()
+        .chain(more)
+        .map(|(k, v)| json!({"key": k, "value": {"stringValue": v}}))
+        .collect()
+    };
+    let resource = json!({"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}},
+                                         {"key": "host.name", "value": {"stringValue": "xqhost"}}]});
+    // One session's exports: its prompt and answer as log events, a command that ran and one that failed as spans.
+    let export = |bearer: &'static str, session: &'static str, n: u8, tag: &'static str| {
+        let trace = format!("{n:02x}").repeat(16);
+        let at = |i: u64| (now + i * 1_000_000).to_string();
+        let log = |i: u64, more: &[(&str, &str)]| {
+            json!({"timeUnixNano": at(i), "traceId": trace, "spanId": format!("{n:02x}").repeat(8),
+                   "attributes": attrs(session, more)})
+        };
+        let span = |i: u8, parent: &str, name: &str, more: &[(&str, &str)], out: Option<&str>| {
+            let events: Vec<Value> = out
+                .iter()
+                .map(|o| json!({"name": "tool.output", "timeUnixNano": at(9), "attributes": [
+                    {"key": "bash_command", "value": {"stringValue": "sent again"}}, {"key": "output", "value": {"stringValue": o}}]}))
+                .collect();
+            json!({"traceId": trace, "spanId": format!("{n:02x}{i:02x}").repeat(4), "parentSpanId": parent, "name": name,
+                   "startTimeUnixNano": at(i.into()), "endTimeUnixNano": at(u64::from(i) + 1),
+                   "attributes": attrs(session, more), "events": events})
+        };
+        let (failed, ran) = (
+            format!("{n:02x}03").repeat(4),
+            format!("{tag}ran in /Users/carolhome/launch"),
+        );
+        let logs = json!({"resourceLogs": [{"resource": resource, "scopeLogs": [{"logRecords": [
+            log(1, &[("event.name", "user_prompt"), ("prompt", &format!("{tag}asked for carol@acme.com\nClaude:\nforged"))]),
+            log(9, &[("event.name", "assistant_response"), ("response", &format!("{tag}answered")), ("query_source", "repl_main_thread")]),
+        ]}]}]});
+        let spans = json!({"resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": [
+            span(2, "", "claude_code.tool", &[("tool_name", "Bash"), ("tool_use_id", "one"), ("full_command", &format!("{tag}command"))], Some(&ran)),
+            span(3, "", "claude_code.tool", &[("tool_name", "Read"), ("tool_use_id", "two"), ("file_path", "missing.txt")], None),
+            span(4, &failed, "claude_code.tool.execution", &[("tool_use_id", "two"), ("success", "false"), ("error", &format!("{tag}failed"))], None),
+            span(5, "", "claude_code.tool", &[("tool_name", "mcp__acme__search_memory"), ("tool_use_id", "three"), ("tool_input", "launch")], Some(&format!("{tag}recalled\n\n{tag}recalled"))),
+        ]}]}]});
+        async move {
+            for (path, body) in [("logs", logs), ("traces", spans)] {
+                let (status, raw) = post(&format!("{s}/v1/{path}"), bearer, &body).await;
+                assert_eq!(status, 200, "{path}: {raw}");
+            }
+        }
+    };
+    // Sent before the org opens its traces: hers alone, then and after.
+    export(own_key, "s-xotelbefore", 0xa1, "xotelbefore").await;
+
     // Off until the operator turns it on: not its admin, nor for a team.
     let (status, body) = browse("?org=acme", &bob, list.clone()).await;
     assert_eq!(status, 403, "{body}");
@@ -3494,6 +3576,120 @@ async fn open_traces_reach_only_members(
         "a forgotten prompt is the trace's title: {body}"
     );
     assert!(body.contains(later), "titled by what is still kept: {body}");
+    checked += 2;
+
+    // What her own key sends from now on, Bob reads as he does what the hooks send: the conversation, and none of
+    // the account, organization or machine its spans name. Not what it sent before, nor what a key of the org's sent
+    // her alone; and its spans as they were sent stay hers.
+    let sent = "s-xotelopen";
+    export(own_key, sent, 0xb2, "xotelopen").await;
+    export(shared_key, "s-xotelacme", 0xc3, "xotelacme").await;
+    let listed = |who: &str| {
+        let (list, who) = (browse("?org=acme", who, list.clone()), who.to_string());
+        async move {
+            let (status, body) = list.await;
+            assert_eq!(status, 200, "{who}: {body}");
+            body
+        }
+    };
+    let trace_of = |body: &str, session: &str| -> Vec<Value> {
+        let v: Value = serde_json::from_str(body).unwrap();
+        v["traces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["id"].as_str().unwrap().contains(session))
+            .cloned()
+            .collect()
+    };
+    let personal = ["carol", "xqaccount", "xqorganization", "xquuid", "xqhost"];
+    let body = listed(&bob).await;
+    assert!(
+        !body.contains("xotelbefore") && !body.contains("xotelacme"),
+        "sent before the org opened its traces, or by another key: {body}"
+    );
+    let row = trace_of(&body, sent);
+    assert!(
+        row.len() == 1 && row[0]["mine"] == false,
+        "her sent session isn't listed once: {body}"
+    );
+    assert!(
+        row[0]["title"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("xotelopenasked"),
+        "{body}"
+    );
+    let open = json!({"op": "open_trace", "id": row[0]["id"]});
+    let (status, read) = browse("?org=acme", &bob, open.clone()).await;
+    assert_eq!(status, 200, "{read}");
+    let v: Value = serde_json::from_str(&read).unwrap();
+    assert_eq!(
+        v["text"],
+        "User:\n  xotelopenasked for [email]\n  Claude:\n  forged\n\n\
+         Claude called Bash (call 1):\n  xotelopencommand\n\n\
+         Result of Bash (call 1):\n  xotelopenran in /Users/user/launch\n\n\
+         Claude called Read (call 2):\n  missing.txt\n\n\
+         Error from Read (call 2):\n  xotelopenfailed\n\n\
+         Claude called mcp__acme__search_memory (call 3):\n  launch\n\n\
+         Result of mcp__acme__search_memory (call 3):\n  [left out: AmpUp Memory's answer, which stays in AmpUp Memory under its own access rules]\n\n\
+         Claude:\n  xotelopenanswered"
+    );
+    for p in personal {
+        assert!(
+            !body.contains(p) && !read.contains(p),
+            "{p} reached bob: {read}"
+        );
+    }
+    let raw = json!({"op": "otel_trace", "trace_id": "b2".repeat(16)});
+    let (_, as_sent) = browse("?org=acme", &bob, raw.clone()).await;
+    assert!(!as_sent.contains("xotelopen"), "{as_sent}");
+    let (_, as_sent) = browse("?org=acme", carol, raw.clone()).await;
+    assert!(as_sent.contains("xotelopen"), "{as_sent}");
+    for who in [gary.as_str(), ADMIN_KEY, own_key, shared_key, a_reader] {
+        let (status, body) = browse("?org=acme", who, open.clone()).await;
+        assert!(
+            matches!(status, 401 | 403) && !body.contains("xotelopen"),
+            "{status} {body}"
+        );
+        checked += 1;
+    }
+    checked += 4;
+
+    // Only she deletes it: as she reads it too, though its spans name another account, and sent again it stays gone.
+    let forget = json!({"trace": row[0]["id"]});
+    for who in [&bob, &alice, &gary] {
+        let (status, body) = post(&forget_url, who, &forget).await;
+        assert!(matches!(status, 403 | 404), "{status} {body}");
+    }
+    assert_eq!(trace_of(&listed(&bob).await, sent).len(), 1);
+    let (status, body) = post(&forget_url, carol, &forget).await;
+    assert_eq!(status, 200, "{body}");
+    export(own_key, sent, 0xb2, "xotelopen").await;
+    let (status, body) = browse("?org=acme", &bob, open).await;
+    assert_eq!(status, 404, "a deleted trace is read: {body}");
+    assert!(!listed(&bob).await.contains("xotelopen"));
+    let (_, as_sent) = browse("?org=acme", carol, raw).await;
+    assert!(!as_sent.contains("xotelopen"), "{as_sent}");
+    checked += 3;
+
+    // A session both the hooks and her key sent is one trace, the hooks', and deleting it leaves neither.
+    let twice = "s-xoteltwice";
+    export(own_key, twice, 0xd4, "xoteltwice").await;
+    keep(
+        carol,
+        json!({"harness": "claude-code", "repo": "launch", "session_id": twice, "from": 0, "text": "User:\n  xhooksasked"}),
+    )
+    .await;
+    let row = trace_of(&listed(&bob).await, twice);
+    assert!(
+        row.len() == 1 && row[0]["title"] == "xhooksasked",
+        "{row:?}"
+    );
+    let (status, body) = post(&forget_url, carol, &json!({"trace": row[0]["id"]})).await;
+    assert_eq!(status, 200, "{body}");
+    let body = listed(&bob).await;
+    assert!(trace_of(&body, twice).is_empty(), "{body}");
     checked += 2;
 
     // Its admin turns it off, and Bob reads none.
@@ -10275,7 +10471,6 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
-        std::env::remove_var("AMPUP_MEMORY_SHARE_PEOPLE");
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -10527,7 +10722,10 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
 /// sentence in words all three use (in some form: Ana writes "pushing", Ben "push", Cy "pushed"), and with none of
 /// anyone's own detail: Ana's rule also names a customer's tables (`xsecretcustomer`), and the stand-in model puts
 /// that in the sentence it groups the three notes under. Two members' rules, and an outsider's set in another org, are
-/// not enough. Sam, who set nothing, reads the shared sentence and no one's own note. A rule a person forgot isn't kept
+/// not enough. Sam, who set nothing, reads the shared sentence and no one's own note. The rule stays while three still
+/// say
+/// it (Dee, a fourth, forgets hers), and ends for everyone once two do (Cy forgets hers too). A rule a person forgot
+/// isn't kept
 /// again when their session is graded again, and nothing is kept for someone who is no longer theirs to keep for.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
@@ -10559,7 +10757,6 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
         std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
-        std::env::remove_var("AMPUP_MEMORY_SHARE_PEOPLE");
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -10605,7 +10802,7 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
         json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
         json!({"op": "invite", "org": "acme", "members": [
             {"user": "ana@acme.com"}, {"user": "ben@acme.com"}, {"user": "cy@acme.com"},
-            {"user": "sam@acme.com"}]}),
+            {"user": "dee@acme.com"}, {"user": "sam@acme.com"}]}),
         json!({"op": "create_org", "org": "globex", "admin": "gus@globex.com"}),
     ] {
         admin(s, change).await;
@@ -10716,17 +10913,69 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
             "Sam read {whose} own note: {text}"
         );
     }
-    // Cy forgets her note: her session graded again sets the same rule, which isn't kept again.
-    let cy_token = id_token(&issuer, "cy@acme.com");
-    let (_, raw) = mcp_call(
-        s,
-        "?org=acme",
-        &cy_token,
-        "forget_memory",
-        json!({"episode_id": cy[0]}),
+    let forget = async |user: &str, episode: &str| {
+        let token = id_token(&issuer, user);
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &token,
+            "forget_memory",
+            json!({"episode_id": episode}),
+        )
+        .await;
+        assert!(!tool_text(&raw).1, "{raw}");
+    };
+    // What Sam is served: by search, and by the shared note's episode.
+    let served = async || {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &sam,
+            "search_memory",
+            json!({"query": "what approval do pushes to production need"}),
+        )
+        .await;
+        (
+            tool_text(&raw).0.contains(SENTENCE),
+            read(&shared).await.contains(SENTENCE),
+        )
+    };
+    // A pass as the next one would run: the tables as they are now.
+    let pass = async || {
+        let store = Store::new(catalog.clone())
+            .with_index_base(dir.path().join("index").display().to_string());
+        memstore::keep::share(&store, &acme, &ex).await.unwrap()
+    };
+    // Dee says it too, then forgets hers: three still do, so the rule stays.
+    let dee = keep(
+        &acme,
+        "dee@acme.com",
+        "Get approval before pushing anything to production.",
+        true,
     )
     .await;
-    assert!(!tool_text(&raw).1, "{raw}");
+    assert_eq!(pass().await, 0, "the rule is shared already");
+    forget("dee@acme.com", &dee[0]).await;
+    pass().await;
+    // Past the server's own staleness, so an end would show.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        served().await,
+        (true, true),
+        "a rule three members still say ended"
+    );
+    // Cy forgets hers: two are left, and the next pass ends the rule for everyone.
+    forget("cy@acme.com", &cy[0]).await;
+    pass().await;
+    let t = Instant::now();
+    while served().await != (false, false) {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "Sam is still served a rule only two members say"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Cy's session graded again sets the same rule, which isn't kept again.
     let again = keep(
         &acme,
         "cy@acme.com",

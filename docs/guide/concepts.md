@@ -118,7 +118,7 @@ A fact is `(entity, predicate, value)` with a valid-time window, a verbatim quot
   nothing the store receives ("the customer hasn't replied since Monday"), or narrows a kind of source to one
   customer, deal or project ("no new tickets from Acme"), or names only kinds of source the reader never received,
   it reads `a claim of absence, as of
-  <time>, not checked since`, and `stale:` after `AMPUP_MEMORY_ABSENCE_HOURS` (24). Claims are recognised by their
+  <time>, not checked since`, and `stale:` after 24 hours. Claims are recognised by their
   words (a negation with a period, nothing arriving, a feed or job that stalled or stopped) or by the tag
   `absence`, at read time: nothing is written and no model is asked. The notes a session's start or its first
   `get_advice` hands whole (what the user and their team asked to be remembered) are checked the same way: a
@@ -166,7 +166,7 @@ entry, so a membership change touches one caller, never the episodes. See [secur
 | Work | Command | Timer |
 |---|---|---|
 | Extract facts | `ampup-memory extract` | `AMPUP_MEMORY_EXTRACT_SECS` (5 s) |
-| Compile skills and AIP graphs | `ampup-memory compile` | `AMPUP_MEMORY_COMPILE_SECS` (60 s) |
+| Compile skills and AIP graphs | `ampup-memory compile` | every 60 s |
 | Learn advice | `ampup-memory advice` | `AMPUP_MEMORY_ADVICE_SECS` (600 s) |
 | End idle sessions, judge ended ones | | `AMPUP_MEMORY_SESSION_SWEEP_SECS` (60 s) |
 | Share what enough people said | | `AMPUP_MEMORY_AGGREGATE_SECS` (3600 s) |

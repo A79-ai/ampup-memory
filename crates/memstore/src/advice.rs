@@ -56,8 +56,8 @@
 //!
 //! [`get`] serves them (MCP `get_advice`, `POST /advice`). The routing model reads one line per kind of task the
 //! caller may be advised on: each situation the map holds, and each AIP skill no situation links (so a scope with
-//! skills and no runs yet is served its procedures); above `AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST`
-//! lines (60), only those that rank best for the question by keyword and embedding ([`crate::advice_route`]). The
+//! skills and no runs yet is served its procedures); above 60 lines,
+//! only those that rank best for the question by keyword and embedding ([`crate::advice_route`]). The
 //! decisions model weighs the situations first, all of them, and the compiled skills only where none fits, unless
 //! the scope's `advice_skills` says otherwise ([`Skills`]). It
 //! names one, or none (a key, or a name in words: [`crate::advice_route::named_line`]), and the answer is one text
@@ -126,7 +126,7 @@
 //! Learning uses a strong model: `AMPUP_MEMORY_ADVICE_MODEL`, else Claude Opus 5.5, on the backend `AMPUP_MEMORY_ADVICE`
 //! names (else compile's, then extraction's: [`Extractor::advice_from_env`]). Routing uses a small one, on every
 //! call: `AMPUP_MEMORY_ADVICE_ROUTE_MODEL`, else Claude Haiku 5.5, on extraction's backend
-//! ([`Extractor::route_from_env`]); learning reflects long runs with it too (`AMPUP_MEMORY_ADVICE_REFLECT=off` doesn't).
+//! ([`Extractor::route_from_env`]); learning reflects long runs with it too.
 
 use crate::advice_timing::measure;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -722,13 +722,8 @@ const KINDS: [&str; 9] = [
 /// facts that hold today rather than what a past case turned out to be, and no closed lists or remembered magnitudes.
 const NOTE_FORMAT: &str = "kinds-4-general";
 
-/// Days a `[state]` item is served after it was written (`AMPUP_MEMORY_ADVICE_STATE_DAYS`, default 7).
-fn state_days() -> i64 {
-    std::env::var("AMPUP_MEMORY_ADVICE_STATE_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(7)
-}
+/// Days a `[state]` item is served after it was written.
+const STATE_DAYS: i64 = 7;
 
 /// What the advisor is told about a situation's linked procedures; `{fence}` and `{text}` are filled in.
 const NOTE_PROCEDURES: &str = "
@@ -782,13 +777,6 @@ Say only what the trace shows. Name no person, and copy no secret, token, passwo
 /// again for the same prompt is read back from the log ([`train_log::Ctx::replays`]), not paid for again.
 static REFLECTED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> =
     std::sync::LazyLock::new(Default::default);
-
-/// Whether learning reflects long runs before writing notes from them ([`reflect`]):
-/// `AMPUP_MEMORY_ADVICE_REFLECT=off` turns it off.
-fn reflects() -> bool {
-    !std::env::var("AMPUP_MEMORY_ADVICE_REFLECT")
-        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
-}
 
 /// The map: categories and their situations, which run went where, and what each note was written from.
 #[derive(Default, Serialize, Deserialize)]
@@ -1072,41 +1060,24 @@ struct Trial {
     earlier: Vec<String>,
 }
 
-/// Whether a note's rewrite is tried against it before it replaces it (`AMPUP_MEMORY_ADVICE_TRIALS`, on unless set to
-/// `0`, `false`, `off` or `no`): a rewrite of a note that exists is kept as a candidate, served to about half the
+/// Whether a note's rewrite is tried against it before it replaces it (`AMPUP_MEMORY_ADVICE_TRIALS`, on by
+/// default): a rewrite of a note that exists is kept as a candidate, served to about half the
 /// sessions routed to it, and replaces the note only once the rewarded runs served it beat those served the note.
 pub fn trials() -> bool {
-    std::env::var("AMPUP_MEMORY_ADVICE_TRIALS").map_or(true, |v| {
-        !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
+    crate::settings::ADVICE_TRIALS.get()
 }
 
 /// How long a trial may wait for enough rewarded runs before its rewrite is dropped and the note may be written
-/// again (`AMPUP_MEMORY_ADVICE_TRIAL_DAYS`, default 14; 0 or less waits forever). Where few runs are rewarded, a trial
-/// would otherwise hold its note unchanged, and serve an untried rewrite to half its sessions, indefinitely.
-fn trial_days() -> f64 {
-    std::env::var("AMPUP_MEMORY_ADVICE_TRIAL_DAYS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(14.0)
-}
+/// again. Where few runs are rewarded, a trial would otherwise hold its note unchanged, and serve an untried rewrite to
+/// half its sessions, indefinitely.
+const TRIAL_DAYS: f64 = 14.0;
 
-/// The most rewarded runs a side a person's own note on trial needs (fewer where `AMPUP_MEMORY_ADVICE_TRIAL_RUNS` or
-/// their `advice_personal_runs` says so, never under 2): one person's sessions of one kind of task come slowly.
+/// The most rewarded runs a side a person's own note on trial needs (fewer where their `advice_personal_runs`
+/// says so, never under 2): one person's sessions of one kind of task come slowly.
 const PERSONAL_TRIAL_RUNS: usize = 3;
 
-/// Rewarded runs each version of a note on trial needs before the two are compared
-/// (`AMPUP_MEMORY_ADVICE_TRIAL_RUNS`, default 10).
-fn trial_runs() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_TRIAL_RUNS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(10)
-        .max(2)
-}
+/// Rewarded runs each version of a note on trial needs before the two are compared.
+const TRIAL_RUNS: usize = 10;
 
 /// Whether a session asking `question` is served the candidate of a note on trial since `since`: about half the
 /// questions, the same question always the same side for the trial's length.
@@ -1133,7 +1104,7 @@ struct Written {
     #[serde(default)]
     format: String,
     /// When the note was first written (µs), kept through rewrites; 0 for notes written before it was recorded. A
-    /// note is updated as its runs come in for its first [`edit_idle_days`], used or not ([`young`]).
+    /// note is updated as its runs come in for its first [`EDIT_IDLE_DAYS`], used or not ([`young`]).
     #[serde(default, skip_serializing_if = "unrecorded")]
     first: i64,
 }
@@ -1142,13 +1113,13 @@ fn unrecorded(n: &i64) -> bool {
     *n == 0
 }
 
-/// Whether a note first written at `first` (µs) is still in its first `idle_days`: updated as its runs come in
+/// Whether a note first written at `first` (µs) is still in its first [`EDIT_IDLE_DAYS`]: updated as its runs come in
 /// whether or not anyone was served it yet. A history imported at once (a person's last weeks of sessions) is judged
 /// and learned over many rounds, while nothing is served, so without this each note stayed as its first round wrote
 /// it, from the 2 runs that first crossed the bar: a note on fixing defects learned from 2 of 11 such runs named only
 /// the app those 2 fixed, and the fit check rightly refused it for every other defect.
-fn young(first: i64, idle_days: i64, now: i64) -> bool {
-    first > 0 && now - first < idle_days * 86_400_000_000
+fn young(first: i64, now: i64) -> bool {
+    first > 0 && now - first < EDIT_IDLE_DAYS * 86_400_000_000
 }
 
 /// Whether any of a situation's runs `rs` recorded since `since` (µs) was graded by what happened ([`Source::Outcome`]:
@@ -1162,15 +1133,8 @@ fn graded_lately(rs: &[&Run], since: i64) -> bool {
         .any(|r| r.at >= since && r.source == Source::Outcome)
 }
 
-/// Days a note may go unserved and unrouted before learning stops updating it (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`,
-/// default 14; `0` updates every note whose runs changed, as before).
-fn edit_idle_days() -> i64 {
-    std::env::var("AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(14)
-        .max(0)
-}
+/// Days a note may go unserved and unrouted before learning stops updating it.
+const EDIT_IDLE_DAYS: i64 = 14;
 
 /// The notes served, withheld (the holdout) or routed to in a session of `scope` active since `since` (µs), by the
 /// key a session names them with (`mine:` before a person's own): each session's served and withheld notes and the
@@ -1193,34 +1157,20 @@ async fn used_since(store: &Store, scope: &Scope, since: i64) -> Result<BTreeSet
 /// wrong runs, which say more ([`NOTE_MIN_WRONG`]). A rewrite is one long call to the learning model, the
 /// strongest, so it waits for enough new evidence to change the note.
 fn note_min_new() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_NOTE_MIN_NEW")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(5)
-        .max(1)
+    crate::settings::ADVICE_NOTE_MIN_NEW.get()
 }
 const NOTE_MIN_WRONG: usize = 2;
 
-/// Right runs a situation without enough wrong ones needs for a note of how it's done
-/// (`AMPUP_MEMORY_ADVICE_MIN_RIGHT`, default 4): a procedure seen working that often, never one run's.
-fn min_right() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_MIN_RIGHT")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(4)
-        .max(2)
-}
+/// Right runs a situation without enough wrong ones needs for a note of how it's done: a procedure seen working that
+/// often, never one run's.
+const MIN_RIGHT: usize = 4;
 
 /// Runs of a situation an outcome or a person rewarded (not only the judge, nor the agent's own word) that are enough
 /// for a note, whichever way they went (`AMPUP_MEMORY_ADVICE_BACKED_RUNS`, default 2): two runs of a kind of task with
-/// a real reward teach, where runs only a model read wait for [`min_right`]. A team note still needs its people
+/// a real reward teach, where runs only a model read wait for [`MIN_RIGHT`]. A team note still needs its people
 /// ([`crate::sessions::min_learn_people`]).
 fn backed_runs() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_BACKED_RUNS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(2)
-        .max(1)
+    crate::settings::ADVICE_BACKED_RUNS.get()
 }
 
 /// Whether a written note is rewritten now: its procedures changed, or it has enough new backed runs or new backed
@@ -1261,9 +1211,8 @@ pub async fn evals(store: &Store, scope: &Scope) -> bool {
 
 /// The server's `AMPUP_MEMORY_ADVICE_PERSONAL_RUNS`, where no team or org setting says ([`personal_runs`]).
 pub fn personal_runs_from_env() -> Option<usize> {
-    std::env::var("AMPUP_MEMORY_ADVICE_PERSONAL_RUNS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
+    crate::settings::ADVICE_PERSONAL_RUNS
+        .given()
         .filter(|n| *n > 0)
 }
 
@@ -1370,7 +1319,7 @@ impl Map {
             .values()
             .filter(|m| m.into == k && m.undo.is_some())
             .count();
-        note_budget() * (1 + merged).min(crate::advice_merge::BUDGET_MAX)
+        NOTE_BUDGET * (1 + merged).min(crate::advice_merge::BUDGET_MAX)
     }
 
     /// The keys of the team's situations whose task is the conversation itself ([`Situation::conversation`]).
@@ -1712,7 +1661,7 @@ pub struct Learned {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub generic_notes: usize,
     /// Notes with new runs left as they were because nobody was served or routed to them lately, and none of their
-    /// runs was graded lately (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`).
+    /// runs was graded lately ([`EDIT_IDLE_DAYS`]).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub idle: usize,
     /// What curating did, where the scope curates advice ([`crate::advice_curate`]).
@@ -1862,7 +1811,7 @@ pub struct Serving {
 /// from one PR as from several.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Skills {
-    /// The kinds of task first, every one (up to [`crate::advice_route::kinds_cap`]); the compiled skills only where
+    /// The kinds of task first, every one (up to [`crate::advice_route::DECIDE_KINDS`]); the compiled skills only where
     /// none of them is likely enough.
     #[default]
     Fallback,
@@ -1899,14 +1848,6 @@ impl Format {
             "checklist" => Some(Format::Checklist),
             _ => None,
         }
-    }
-
-    /// `AMPUP_MEMORY_ADVICE_FORMAT`: `notes` (the default) or `checklist`.
-    pub fn from_env() -> Format {
-        std::env::var("AMPUP_MEMORY_ADVICE_FORMAT")
-            .ok()
-            .and_then(|f| Format::parse(&f))
-            .unwrap_or_default()
     }
 }
 
@@ -3039,7 +2980,7 @@ pub async fn trail(
     }
     Ok(
         json!({"notes": notes.into_values().collect::<Vec<_>>(), "map": true, "evidence_bar": bar,
-              "proof_sessions": crate::sessions::proof_sessions()}),
+              "proof_sessions": crate::sessions::PROOF_SESSIONS}),
     )
 }
 
@@ -4727,8 +4668,7 @@ fn always_asks(question: &str) -> Option<&'static str> {
 /// ([`promote`]): an item reaches the team only once enough people's own notes say it. A person's own advice is
 /// learned as before either way.
 pub fn promotes() -> bool {
-    std::env::var("AMPUP_MEMORY_ADVICE_TEAM")
-        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("promote"))
+    crate::settings::ADVICE_TEAM.get() == "promote"
 }
 
 /// What the learning model is asked to promote people's own notes into a team note ([`promote`]).
@@ -5720,16 +5660,6 @@ fn redundant_items(
 /// told the budget ([`BUDGET_RULE`]), and a note past it keeps its highest-value items ([`curb`]).
 const NOTE_BUDGET: usize = 1_500;
 
-/// The characters of a note an agent is served: `AMPUP_MEMORY_ADVICE_BUDGET`, else [`NOTE_BUDGET`]. A task whose
-/// right and wrong runs part on several checks (telling one cause from its look-alikes) needs room for each.
-fn note_budget() -> usize {
-    std::env::var("AMPUP_MEMORY_ADVICE_BUDGET")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .filter(|n: &usize| *n >= 500)
-        .unwrap_or(NOTE_BUDGET)
-}
-
 /// What the writer and the editor are told of [`NOTE_BUDGET`]; `{budget}` is filled in.
 const BUDGET_RULE: &str = "Keep the note short: an agent is served all of it but Freshness and Evidence, at most \
 {budget} characters, and items past that are dropped, the least valuable first. Write When in one or two sentences, \
@@ -5737,7 +5667,7 @@ and keep the items that change most what an agent does: a failure people hit, a 
 ";
 
 fn budget_rule() -> String {
-    BUDGET_RULE.replace("{budget}", &note_budget().to_string())
+    BUDGET_RULE.replace("{budget}", &NOTE_BUDGET.to_string())
 }
 
 /// Sessions the judge must have found an item redundant in (the agent did what it says, and would have without the
@@ -6495,10 +6425,10 @@ fn all_elsewhere(note: &str) -> bool {
     })
 }
 
-/// A note as served on `today`: without its `[state]` items older than [`state_days`], its items' ids kept.
+/// A note as served on `today`: without its `[state]` items older than [`STATE_DAYS`], its items' ids kept.
 pub(crate) fn fresh(note: &str, today: chrono::NaiveDate) -> String {
     map_items(note, |_, item| match kind_of(item) {
-        Some(("state", Some(d))) if (today - d).num_days() > state_days() => None,
+        Some(("state", Some(d))) if (today - d).num_days() > STATE_DAYS => None,
         _ => Some(item.to_string()),
     })
     .0
@@ -6639,7 +6569,7 @@ pub struct AdminWrote {
 /// whatever runs come in, until an admin writes it again or takes it out. Taken out, its situation stays in the map
 /// only where runs are sorted into it or procedures linked to it, and learning may then write it a note from them; the
 /// note's document stays as its history, as a learned note's does. Served, it loses what every note does: its
-/// Evidence and Freshness, and its dated `[state]` items once they are older than [`state_days`].
+/// Evidence and Freshness, and its dated `[state]` items once they are older than [`STATE_DAYS`].
 ///
 /// Written for the map's audience: `acl` (default the map's, or everyone, `*`, for a scope with no advice yet) must
 /// be it, as one map serves all its notes. The caller holds the scope's learn claim, as for [`hold`].
@@ -6901,7 +6831,7 @@ pub async fn write_note(
 }
 
 /// Learns the scope's advice from its rewarded runs, for the audience `acl`; a situation gets a note once at
-/// least `min_wrong` of its runs went wrong, or [`min_right`] went right.
+/// least `min_wrong` of its runs went wrong, or [`MIN_RIGHT`] went right.
 pub async fn learn(
     store: &Store,
     scope: &Scope,
@@ -6936,7 +6866,7 @@ pub struct Pass {
     /// Notes, by key, written again whole now whatever changed: to mend one ([`malformed`]), or to write one under
     /// rules that changed since.
     pub rewrite: BTreeSet<String>,
-    /// Every note whose runs changed is updated, served lately or not (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`).
+    /// Every note whose runs changed is updated, served lately or not ([`EDIT_IDLE_DAYS`]).
     pub force: bool,
     /// Notes, by key, an earlier pass of the same learn wrote ([`crate::advice_loop::learn_all`]): updated once their
     /// runs changed, however few did, served lately or not, and never put on trial against themselves, as nobody was
@@ -7214,7 +7144,6 @@ async fn learn_space_with(
     // ([`backing`]), or whose last rewrite kept no backed step ([`REWRITE_UNBACKED`]): served, and not ratified until
     // they are.
     let mut needs_backing: BTreeMap<String, String> = BTreeMap::new();
-    let idle_days = edit_idle_days();
     // The notes served or routed to lately ([`used_since`]), read only once a note is found to need an update.
     let mut used: Option<BTreeSet<String>> = None;
     // A person's own notes, where the scope asks for them sooner ([`personal_runs`]): a note at that many of their
@@ -7232,7 +7161,7 @@ async fn learn_space_with(
             .filter_map(|r| r.rule.as_deref().map(|rule| (r.asker.as_str(), rule))),
     );
     let gate = match (&space.owner, deciding.as_ref()) {
-        (None, Some(d)) if generic::on() => Some(generic::Gate::new(&d.d, &corrections)),
+        (None, Some(d)) => Some(generic::Gate::new(&d.d, &corrections)),
         _ => None,
     };
     if let Some(g) = &gate {
@@ -7255,7 +7184,7 @@ async fn learn_space_with(
         // way they went ([`backed_runs`]): a model's reading alone never brings a note sooner.
         let backed = rs.iter().filter(|r| !judged(r)).count();
         if wrong < bar(min_wrong.max(1))
-            && rs.len() - wrong < bar(min_right())
+            && rs.len() - wrong < bar(MIN_RIGHT)
             && backed < bar(backed_runs())
         {
             done.too_few += 1;
@@ -7378,8 +7307,8 @@ async fn learn_space_with(
             // `advice_personal_runs` where that is fewer, never under 2): one person rarely brings 10 a side before
             // the trial's days run out, so their rewrite would always be dropped.
             let min = match space.owner {
-                Some(_) => bar(trial_runs().min(PERSONAL_TRIAL_RUNS)).max(2),
-                None => trial_runs(),
+                Some(_) => bar(PERSONAL_TRIAL_RUNS).max(2),
+                None => TRIAL_RUNS,
             };
             match candidate {
                 None => {
@@ -7403,9 +7332,8 @@ async fn learn_space_with(
                     }
                 }
                 Some(_) if tried.0 < min || stayed.0 < min => {
-                    let days = trial_days();
                     let age = (crate::now_micros() - t.since) as f64 / 86_400_000_000.0;
-                    if days > 0.0 && age >= days {
+                    if age >= TRIAL_DAYS {
                         // Too few rewarded runs to judge it in time: the note stays, and may be written again.
                         eprintln!(
                             "advice {served}: its rewrite on trial had {} rewarded runs and the note {} in {age:.1} days, \
@@ -7509,15 +7437,14 @@ async fn learn_space_with(
             && !rewriting
             && !just_written
             && !pass.force
-            && idle_days > 0
             && !map
                 .written
                 .get(&k)
-                .is_some_and(|w| young(w.first, idle_days, crate::now_micros()))
-            && !graded_lately(rs, crate::now_micros() - idle_days * 86_400_000_000)
+                .is_some_and(|w| young(w.first, crate::now_micros()))
+            && !graded_lately(rs, crate::now_micros() - EDIT_IDLE_DAYS * 86_400_000_000)
         {
             if used.is_none() {
-                let since = crate::now_micros() - idle_days * 86_400_000_000;
+                let since = crate::now_micros() - EDIT_IDLE_DAYS * 86_400_000_000;
                 let mut u = used_since(store, scope, since).await?;
                 u.extend(
                     runs.iter()
@@ -7640,8 +7567,8 @@ async fn learn_space_with(
     // The futures are made here, not in a stream's closure: a closure over borrowed runs would keep the
     // server's spawned learning from being `Send`. Each counts its own call's tokens, apart from the others'.
     // Long runs are read whole by the router's model, a chat model, before a note is written from them ([`reflect`]).
-    let reflector = reflects()
-        .then(|| Extractor::route_from_env().ok().flatten())
+    let reflector = Extractor::route_from_env()
+        .ok()
         .flatten()
         .map(|r| r.with_context(cx.context().to_string(), cx.context_said().to_string()));
     let reflector = reflector.as_ref();
@@ -8227,7 +8154,6 @@ fn retire(
     space: &Space,
     cur: &mut curate::Curated,
 ) {
-    let judged_count = curate::counts_judged();
     let aliases = curate::aliases(&map.merged);
     let mut decided: Vec<(String, Option<curate::Utility>)> = vec![];
     for ((c, s), rs) in groups {
@@ -8247,7 +8173,7 @@ fn retire(
         // The judge's decision of a session backs a note, but retires one only as its other readings do.
         let u = curate::utility(
             rs.iter()
-                .filter(|r| judged_count || !(judged(r) || r.source == Source::Decided))
+                .filter(|r| !(judged(r) || r.source == Source::Decided))
                 .map(|r| {
                     let keys: Vec<&str> = r
                         .advice
@@ -9183,7 +9109,7 @@ pub struct Advised {
     pub note: bool,
     /// The skills the text holds, in its order: the note's, then each procedure served in full.
     pub skills: Vec<Skill>,
-    /// How the routing call was shortlisted, when it had more lines than `AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST`.
+    /// How the routing call was shortlisted, when it had more than [`crate::advice_route::SHORTLIST`] lines.
     pub shortlist: Option<crate::advice_route::Shortlist>,
     /// The scope it was served from, when that is another scope the caller reads ([`get_across`]).
     pub scope: Option<String>,
@@ -9561,7 +9487,7 @@ async fn route(
             let (skills, kinds): (Vec<usize>, Vec<usize>) =
                 (0..lines.len()).partition(|&i| matches!(candidates[i].1, Candidate::Skill(_)));
             [
-                (kinds, crate::advice_route::kinds_cap()),
+                (kinds, crate::advice_route::DECIDE_KINDS),
                 (skills, crate::advice_route::DECIDE_LINES),
             ]
             .into_iter()
@@ -9945,12 +9871,11 @@ async fn route(
 }
 
 /// `note` (as it is served) with only its Steps, Pitfalls and Verification items the decisions model finds help with
-/// `question` ([`crate::advice_route::useful_items`], at [`crate::advice_route::item_min`]), steps numbered again and
+/// `question` ([`crate::advice_route::useful_items`], at [`crate::advice_route::ITEM_MIN`]), steps numbered again and
 /// sections left with no item taken out. Where none reaches the bar, the one found most helpful: the note was found to
-/// fit whole. None where every item is kept, the note has fewer than two, the filter is off, or the items weren't
+/// fit whole. None where every item is kept, the note has fewer than two, or the items weren't
 /// weighed: the note is served as it is.
 async fn helpful_items(d: &crate::decide::Decider, question: &str, note: &str) -> Option<String> {
-    let min = crate::advice_route::item_min()?;
     let items = std::cell::RefCell::new(vec![]);
     map_items(note, |_, item| {
         items.borrow_mut().push(item.to_string());
@@ -9961,7 +9886,10 @@ async fn helpful_items(d: &crate::decide::Decider, question: &str, note: &str) -
         return None;
     }
     let ps = crate::advice_route::useful_items(d, question, note, &items).await?;
-    let mut keep: Vec<bool> = ps.iter().map(|p| *p >= min).collect();
+    let mut keep: Vec<bool> = ps
+        .iter()
+        .map(|p| *p >= crate::advice_route::ITEM_MIN)
+        .collect();
     if !keep.contains(&true) {
         let best = (0..ps.len()).max_by(|&a, &b| ps[a].total_cmp(&ps[b]))?;
         keep[best] = true;
@@ -9969,8 +9897,9 @@ async fn helpful_items(d: &crate::decide::Decider, question: &str, note: &str) -
     let kept = keep.iter().filter(|k| **k).count();
     crate::advice_lookups::items_kept(kept, items.len());
     eprintln!(
-        "advice: {kept} of the note's {} items help with the request (bar {min}): {}",
+        "advice: {kept} of the note's {} items help with the request (bar {}): {}",
         items.len(),
+        crate::advice_route::ITEM_MIN,
         ps.iter()
             .map(|p| format!("{p:.2}"))
             .collect::<Vec<_>>()
@@ -10003,8 +9932,8 @@ async fn chat_pick(
 ) -> Result<Option<(usize, Option<crate::advice_route::Shortlist>)>> {
     // Above the shortlist's size, the router sees the lines that rank best for the question (`crate::advice_route`);
     // else every line, as before.
-    let size = crate::advice_route::shortlist_size();
-    let (shown, shortlist) = if size > 0 && among.len() > size {
+    let size = crate::advice_route::SHORTLIST;
+    let (shown, shortlist) = if among.len() > size {
         let texts: Vec<String> = among.iter().map(|&i| lines[i].1.clone()).collect();
         let (shown, s) = Box::pin(crate::advice_route::shortlist(question, &texts, size)).await;
         (

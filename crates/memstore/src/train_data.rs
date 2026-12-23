@@ -53,13 +53,9 @@ async fn episode_alive(store: &Store, scope: &Scope, id: &str, acl: &[String]) -
     Ok(false)
 }
 
-/// How many days a call that read nothing the memory can forget is kept (`AMPUP_MEMORY_TRAIN_LOG_UNTRACKED_DAYS`,
-/// default 30).
+/// How many days a call that read nothing the memory can forget is kept.
 fn untracked_days() -> i64 {
-    std::env::var("AMPUP_MEMORY_TRAIN_LOG_UNTRACKED_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30)
+    crate::settings::fixed("train_log_untracked_days", 30)
 }
 
 /// Whether the day (`YYYY-MM-DD`) a call was made is within what is kept.

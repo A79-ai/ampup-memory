@@ -3,8 +3,8 @@
 //! otherwise turn one claim into another confirmation of it. So a note's fact that only repeats what its writer was
 //! served supports nothing, is no new fact, and refreshes nothing.
 //!
-//! The server keeps, per scope and caller, the episodes its reads served them in the last [`window`]
-//! (`AMPUP_MEMORY_ECHO_MINUTES`, default 60; 0 turns it off): what a search's facts and passages cite, the episodes
+//! The server keeps, per scope and caller, the episodes its reads served them in the last hour
+//! ([`WINDOW`]): what a search's facts and passages cite, the episodes
 //! `get_episode` reads, as the audit's `read` rows name them ([`crate::audit::MAX_READ_IDS`] a read at most). It is
 //! held in memory, on the server that served the reads, and never written as such. A note (`remember_memory`,
 //! `/remember`) written while it holds any is committed with a record of them: a document of ids only,
@@ -44,14 +44,8 @@ pub const ACL: &str = "user:served@memstore.invalid";
 const MAX_CALLERS: usize = 10_000;
 const MAX_EPISODES: usize = 1_000;
 
-/// How far back a note's writer's reads count: `AMPUP_MEMORY_ECHO_MINUTES` (default 60), in microseconds. 0: none.
-pub fn window() -> i64 {
-    let minutes: i64 = std::env::var("AMPUP_MEMORY_ECHO_MINUTES")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(60);
-    minutes.max(0) * 60_000_000
-}
+/// How far back a note's writer's reads count, in microseconds: an hour.
+const WINDOW: i64 = 3_600_000_000;
 
 /// A caller's recent reads: each one's time and the episodes it served, oldest first.
 type Reads = VecDeque<(i64, Vec<String>)>;
@@ -61,14 +55,13 @@ static SERVED: LazyLock<Mutex<HashMap<(String, String), Reads>>> = LazyLock::new
 
 /// Note that a read of `user`'s in `scope` served these episodes, now.
 pub fn note(scope: &Scope, user: &str, episodes: &[String]) {
-    let w = window();
-    if w == 0 || episodes.is_empty() {
+    if episodes.is_empty() {
         return;
     }
     let now = now_micros();
     let mut held = SERVED.lock().unwrap();
     if held.len() >= MAX_CALLERS {
-        held.retain(|_, reads| reads.back().is_some_and(|(t, _)| now - t <= w));
+        held.retain(|_, reads| reads.back().is_some_and(|(t, _)| now - t <= WINDOW));
         if held.len() >= MAX_CALLERS {
             let oldest = held
                 .iter()
@@ -81,7 +74,7 @@ pub fn note(scope: &Scope, user: &str, episodes: &[String]) {
         .entry((scope.to_string(), user.to_string()))
         .or_default();
     reads.push_back((now, episodes.to_vec()));
-    while reads.front().is_some_and(|(t, _)| now - t > w)
+    while reads.front().is_some_and(|(t, _)| now - t > WINDOW)
         || reads.iter().map(|(_, e)| e.len()).sum::<usize>() > MAX_EPISODES
     {
         reads.pop_front();
@@ -90,7 +83,6 @@ pub fn note(scope: &Scope, user: &str, episodes: &[String]) {
 
 /// The episodes `user` was served in `scope` within the window before now, each once.
 pub fn before(scope: &Scope, user: &str) -> Vec<String> {
-    let w = window();
     let now = now_micros();
     let held = SERVED.lock().unwrap();
     let mut out: Vec<String> = vec![];
@@ -98,7 +90,7 @@ pub fn before(scope: &Scope, user: &str) -> Vec<String> {
         .get(&(scope.to_string(), user.to_string()))
         .into_iter()
         .flatten()
-        .filter(|(t, _)| now - t <= w)
+        .filter(|(t, _)| now - t <= WINDOW)
     {
         for e in eps {
             if !out.contains(e) {

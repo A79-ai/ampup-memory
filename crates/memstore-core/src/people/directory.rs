@@ -1340,7 +1340,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_evidence: Option<usize>,
     /// The people whose runs a team note learned from runs must come from, and each of its items (by the runs it
-    /// cites), over the server's `AMPUP_MEMORY_ADVICE_LEARN_PEOPLE` (3): so no team note holds one person's private
+    /// cites), over the server's 2: so no team note holds one person's private
     /// traces, or one person's preference as the team's. Never below 2 (`crate::advice`); a person's own notes are
     /// learned from that person alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1373,7 +1373,7 @@ pub struct Settings {
     pub advice_learn_exclude: Option<Vec<String>>,
     /// How many people must each show the same thing, each in their own memory, before everyone in the scope reads
     /// it: a note the server kept from what they typed (`memstore::keep`), and, where `share_facts` is on, a fact of a
-    /// predicate the schema marks `share` (`memstore::facts_share`). Over the server's `AMPUP_MEMORY_SHARE_PEOPLE` (3).
+    /// predicate the schema marks `share` (`memstore::facts_share`). 3 unless set.
     /// At least 2: one person's memory never crosses. 0 unsets it, back to the org's (or the server's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_people: Option<usize>,
@@ -1385,8 +1385,7 @@ pub struct Settings {
     pub advice_holdout: Option<f64>,
     /// The share of the scope's new sessions handed none of their person's recent sessions at their start
     /// (`crate::sessions::hand_over`), drawn apart from the advice holdout, so what the handover does is measured
-    /// against them. Over the server's `AMPUP_MEMORY_HANDOVER_HOLDOUT` (0). 0 to 1; 0 unsets it, back to the org's
-    /// (or the server's).
+    /// against them. 0 to 1; 0 unsets it, back to the org's (or none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover_holdout: Option<f64>,
     /// Whether a fact of a predicate the schema marks `share` (a repository's commands and conventions) that
@@ -1473,8 +1472,7 @@ pub struct Settings {
     /// Whether the scope's learned advice is curated as it is learned (`crate::advice`'s curation): a note whose
     /// served runs do worse than the rest of its situation's is withheld (kept, served to no one), a note changes
     /// by small edits instead of being rewritten whole (an update dropping more than a quarter of it is refused),
-    /// and situations that are the same task are merged. Unset, the server's `AMPUP_MEMORY_ADVICE_CURATION` decides
-    /// (on by default).
+    /// and situations that are the same task are merged. On by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_curation: Option<bool>,
     /// How hard curation merges situations whose advice duplicates each other (`crate::advice_merge`):
@@ -1482,7 +1480,7 @@ pub struct Settings {
     /// steps, and never undoes it; `aggressive` merges situations of the same intent or with an overlapping lesson,
     /// found by embedding and keyword over their kinds of task and their notes, confirmed by a cheaper bar, the
     /// merged note keeping every distinct item of both, and each merge recorded so `unmerge_advice` restores it.
-    /// Only where curation is on. Unset, the server's `AMPUP_MEMORY_ADVICE_MERGE` decides.
+    /// Only where curation is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_merge: Option<String>,
     /// Whether advice is routed for sessions a program runs (a harness named `:sdk`: `claude -p`, an SDK run, a
@@ -1528,8 +1526,7 @@ pub struct Settings {
     /// and `remember_memory` read: `default`, the session's call order (start_session first, get_advice when a
     /// task starts, remember_memory in the turn a preference is stated, end_session last); `purpose`, what memory
     /// is for and when it helps, with no fixed procedure, the judgment left to the agent. The tools, their
-    /// arguments and permissions are the same either way. Unset (`""`), the server's `AMPUP_MEMORY_INSTRUCTIONS`
-    /// decides (`default` unless set).
+    /// arguments and permissions are the same either way. Unset (`""`), `default`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     /// Whether the dream prunes what the scope holds twice (`memstore::prune`: an older version of a coding agent's
@@ -1539,7 +1536,7 @@ pub struct Settings {
     pub prune: Option<bool>,
     /// Whether a fact served in a session that the conversation shows wrong is flagged as its person's negative
     /// feedback (`memstore::served_checks`): true, flagged; false, not checked, and no flag it gave before is
-    /// counted. Unset, the server's `AMPUP_MEMORY_SERVED_FACT_CHECKS` decides (`on` unless set).
+    /// counted. On by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fact_checks: Option<bool>,
     /// Whether the notes a session is handed (a person's own and what their team shares) are picked by a decisions
@@ -1580,8 +1577,9 @@ pub struct Settings {
     /// Whether every member of the org reads every member's coding agent transcripts, read only and with no name on
     /// them (`crate::transcripts::open_list`): for an org people join to publish their traces. It opens what each
     /// person otherwise keeps to themselves and their admins, those kept before it was set too, so only the operator
-    /// turns it on; the org's admins may turn it off. An org setting (a team's is refused); off unless set true, and
-    /// off while `activity` is.
+    /// turns it on; the org's admins may turn it off. What a member's own trace key sends from then on is opened with
+    /// them (`crate::otel`), and no advice is learned in the org while it is on. An org setting (a team's is refused);
+    /// off unless set true, and off while `activity` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_traces: Option<bool>,
     /// Whether each session that writes gets a branch of its own (`crate::sessions`): what it remembers lands
@@ -3335,9 +3333,11 @@ impl Directory {
     /// Whether the engine learns advice in `scope` on its own and judges its unrewarded runs
     /// (`crate::advice_loop`): its team's `advice` setting, else its org's; on where neither sets it (the
     /// sessions its people end teach advice, served to everyone it is learned for; `advice: false` turns it off),
-    /// and off in a scope the directory doesn't hold.
+    /// off in a scope the directory doesn't hold, and off, whatever `advice` says, in an org that opens its traces
+    /// ([`Directory::opens_traces`]): people publish there, and nothing one of them ran is to steer another's agent.
     pub fn learns_advice(&self, scope: &crate::Scope) -> bool {
         self.setting(scope, |s| s.advice, self.holds(scope))
+            && !scope.org_name().is_some_and(|o| self.opens_traces(o))
     }
 
     /// Whether a session in `org` that writes gets a branch of its own (its `session_branches` setting): off unless
@@ -3595,17 +3595,16 @@ impl Directory {
     }
 
     /// Whether advice in `scope` is curated as it is learned (`Settings::advice_curation`): its team's setting,
-    /// else its org's, else `default` (the server's `AMPUP_MEMORY_ADVICE_CURATION`), which a scope the directory
-    /// doesn't hold also gets.
-    pub fn curates_advice(&self, scope: &crate::Scope, default: bool) -> bool {
-        self.setting(scope, |s| s.advice_curation, default)
+    /// else its org's; on where neither sets it, and in a scope the directory doesn't hold.
+    pub fn curates_advice(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.advice_curation, true)
     }
 
     /// How hard curation merges duplicated situations in `scope` (`Settings::advice_merge`): its team's setting, else
-    /// its org's (`""` is unset), else `default` (the server's `AMPUP_MEMORY_ADVICE_MERGE`).
-    pub fn advice_merge(&self, scope: &crate::Scope, default: &str) -> String {
+    /// its org's (`""` is unset), else `conservative`.
+    pub fn advice_merge(&self, scope: &crate::Scope) -> String {
         self.team_or_org(scope, |s| s.advice_merge.clone().filter(|k| !k.is_empty()))
-            .unwrap_or_else(|| default.to_string())
+            .unwrap_or_else(|| "conservative".into())
     }
 
     /// Whether advice in `scope` is routed for sessions a program runs (`Settings::advice_automated`): its team's
@@ -3614,11 +3613,10 @@ impl Directory {
         self.setting(scope, |s| s.advice_automated, true)
     }
 
-    /// Whether `scope` runs evals (`Settings::advice_eval`): its team's setting, else its org's, else the server's
-    /// `AMPUP_MEMORY_ADVICE_EVAL` (off unless set, [`evals_from_env`]), which a scope the directory doesn't hold (a
-    /// `serve --local` store's own) also gets.
+    /// Whether `scope` runs evals (`Settings::advice_eval`): its team's setting, else its org's; off where neither
+    /// sets it, and in a scope the directory doesn't hold (a `serve --local` store's own).
     pub fn runs_evals(&self, scope: &crate::Scope) -> bool {
-        self.setting(scope, |s| s.advice_eval, evals_from_env())
+        self.setting(scope, |s| s.advice_eval, false)
     }
 
     /// Whether `scope` folds each person's notes into a profile and hands it at a session's start
@@ -3654,10 +3652,10 @@ impl Directory {
     }
 
     /// Whether `scope`'s agents are told what memory is for rather than when to call each tool
-    /// (`Settings::instructions` `purpose`): its team's setting, else its org's (`""` is unset), else the server's
-    /// `AMPUP_MEMORY_INSTRUCTIONS` ([`purpose_from_env`]), which a scope the directory doesn't hold also gets.
+    /// (`Settings::instructions` `purpose`): its team's setting, else its org's (`""` is unset); not where
+    /// neither sets it, nor in a scope the directory doesn't hold.
     pub fn purpose_instructions(&self, scope: &crate::Scope) -> bool {
-        self.purpose_set(scope).unwrap_or_else(purpose_from_env)
+        self.purpose_set(scope).unwrap_or(false)
     }
 
     /// [`Self::purpose_instructions`] as `scope`'s team or org set it; none where neither did.
@@ -6361,26 +6359,8 @@ pub fn parse_members(text: &str) -> Result<Vec<SyncMember>> {
     Ok(out)
 }
 
-/// Whether the server's `AMPUP_MEMORY_ADVICE_EVAL` (`1`, `true`, `on` or `yes`) runs evals where no team or org setting
-/// says (`Settings::advice_eval`): its operator grades the `train` sessions, so one graded run teaches a note.
-pub fn evals_from_env() -> bool {
-    std::env::var("AMPUP_MEMORY_ADVICE_EVAL").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
-}
-
 /// Whether the server's `AMPUP_MEMORY_PROFILE` (`1`, `true`, `on` or `yes`) turns profiles on where no team or org
 /// setting says (`Settings::profile`).
 pub fn profiles_from_env() -> bool {
     crate::settings::PROFILE.get()
-}
-
-/// Whether the server's `AMPUP_MEMORY_INSTRUCTIONS=purpose` tells agents what memory is for rather than when to call
-/// each tool, where no team or org setting says (`Settings::instructions`).
-pub fn purpose_from_env() -> bool {
-    std::env::var("AMPUP_MEMORY_INSTRUCTIONS")
-        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("purpose"))
 }

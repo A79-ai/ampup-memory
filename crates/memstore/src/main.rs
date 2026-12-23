@@ -473,7 +473,7 @@ doesn't ask)."
         /// JSON lines, and commit nothing
         #[arg(long)]
         dry_run: bool,
-        /// Most model calls this pass (else AMPUP_MEMORY_DREAM_CALLS, default 100)
+        /// Most model calls this pass (default 100)
         #[arg(long)]
         calls: Option<usize>,
         /// Plan the prune instead: what memory holds twice and is no one's content (older versions of a session's
@@ -512,8 +512,7 @@ doesn't ask)."
         /// At most this many sources this time
         #[arg(long, default_value_t = 100_000)]
         limit: usize,
-        /// What the sources are, over the scope's compile_kind and compile_kinds settings (else
-        /// AMPUP_MEMORY_COMPILE_KIND): errors (error reports), changes (pull requests, tickets, commits: one skill
+        /// What the sources are, over the scope's compile_kind and compile_kinds settings: errors (error reports), changes (pull requests, tickets, commits: one skill
         /// per procedure they repeat, not one per change), or conversations (meetings, chat threads, email: one
         /// skill per procedure that recurs in them). Switching a library to changes or conversations compiles it
         /// again from the sources
@@ -2593,7 +2592,7 @@ async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) 
     let ex =
         memstore::extract::Extractor::dream_from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
     let scope = Scope::parse(scope)?;
-    let mut budget = memstore::dream::Budget::from_env()?;
+    let mut budget = memstore::dream::Budget::default();
     if let Some(n) = calls {
         anyhow::ensure!(n > 0, "--calls is a whole number above 0");
         budget.calls = n;

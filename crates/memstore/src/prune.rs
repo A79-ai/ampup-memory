@@ -120,27 +120,19 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn from_env() -> Result<Self> {
-        match std::env::var("AMPUP_MEMORY_PRUNE")
-            .as_deref()
-            .map(str::trim)
-        {
-            Err(_) | Ok("") | Ok("on") => Ok(Mode::On),
-            Ok("dry-run") => Ok(Mode::DryRun),
-            Ok("off") => Ok(Mode::Off),
-            Ok(other) => anyhow::bail!("AMPUP_MEMORY_PRUNE is on, dry-run or off, not {other:?}"),
+    pub fn from_env() -> Self {
+        match crate::settings::PRUNE.get() {
+            "off" => Mode::Off,
+            "dry-run" => Mode::DryRun,
+            _ => Mode::On,
         }
     }
 }
 
-/// How long a prune can be undone (`AMPUP_MEMORY_PRUNE_UNDO_SECS`, 30 days). A pruned version's body is kept, read by
+/// How long a prune can be undone: 30 days. A pruned version's body is kept, read by
 /// no reader, after it too: only a forget or a deletion erases it.
 pub fn undo_window() -> Duration {
-    let secs = std::env::var("AMPUP_MEMORY_PRUNE_UNDO_SECS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(30 * 86_400);
-    Duration::from_secs(secs)
+    Duration::from_secs(crate::settings::fixed("prune_undo_secs", 30 * 86_400))
 }
 
 /// One thing a pass would prune.
@@ -1427,11 +1419,7 @@ async fn mark_planned(store: &Store, scope: &Scope, at: i64) -> Result<()> {
 /// and ids, and applied where pruning is on ([`Mode`], the scope's `prune` setting). Never fails the sweep.
 pub fn sweep(store: &Store, scope: &Scope) {
     // Off plans nothing, but an earlier prune's undo still closes when its window does.
-    let mode = Mode::from_env().unwrap_or_else(|e| {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| eprintln!("prune is off: {e:#}"));
-        Mode::Off
-    });
+    let mode = Mode::from_env();
     let key = scope.to_string();
     let looked_at = crate::now_micros();
     {

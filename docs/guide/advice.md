@@ -23,7 +23,7 @@ A session is one conversation, start to end.
   together. `next` is sent by the Claude Code hooks when a step finishes.
 - Each note is served once per session; asked again, the answer says it was given earlier.
 - `get_advice` with no `session_id`, from a person, opens a session and returns its id.
-- A session nobody ends is ended after `AMPUP_MEMORY_SESSION_IDLE_SECS` (1800) without a step, with the last
+- A session nobody ends is ended after 30 minutes without a step, with the last
   conversation it was sent as its transcript.
 - The opening context, transcript and conversation are the caller's own episodes, readable by them alone, with
   secret-looking words redacted. At most `AMPUP_MEMORY_SESSIONS_PER_DAY` (10,000) sessions a person a day; past sessions `index` sends have no
@@ -46,8 +46,8 @@ helped, and per item whether it helped, was redundant (the agent would have done
 Where nothing the person did settled the outcome, the judge decides it from the transcript (succeeded, failed, or
 unclear only when the transcript shows nothing either way), kept as `judge_verdict` with `outcome_by: judge`. That
 gives the session its reward, 1 or -1, with a reason starting `judged: `. It backs the notes the session was served,
-as a reward someone gave does, and the advice writer sees it as the judge's decision; it counts toward retiring a
-note only as the judge's other readings do (`AMPUP_MEMORY_ADVICE_RETIRE_JUDGED=on`). A PR result, rating or grade that comes later replaces it. The judge
+as a reward someone gave does, and the advice writer sees it as the judge's decision; it doesn't count toward
+retiring a note. A PR result, rating or grade that comes later replaces it. The judge
 still gives credit only against an outcome people settled: where it decided the outcome itself, or none was
 decided, it says only what was applied and redundant. Each note keeps a tally (served, applied, helped, not helped),
 counting each person's latest judged session only.
@@ -88,7 +88,7 @@ replaces it. `by` is taken on the route alone: the `reward_run` MCP tool, whose 
 - Each session drawn while a holdout runs records `arm_version: 2` beside its `arm`, in both arms (shown by `/admin`
   `activity` and `conversation`). A session without it is from before the holdout withheld everything: then it
   withheld the team's material alone.
-- `AMPUP_MEMORY_HANDOVER_HOLDOUT` (0 to 1, default 0), or the `handover_holdout` setting: that share of new sessions,
+- The `handover_holdout` setting (0 to 1, default 0): that share of new sessions,
   drawn apart from the advice holdout, is handed none of its person's recent sessions at its start. Each session
   keeps its handover arm (`handover_arm`: `handover` or `holdout`) and what its start handed it (`handover`: the
   sessions' ids and harnesses and the characters sent, or in the holdout those withheld), shown by `/admin` `activity`
@@ -140,7 +140,7 @@ curl -s localhost:8080/runs/reward -d '{"run_id": "…", "reward": 1, "reason": 
   `POST /runs {"import": "ci-nightly", "runs": [...], "acl"?: [...]}`, or `ampup-memory runs load <scope> runs.jsonl
   --import ci-nightly`. Each run carries its `reward`. They are recorded as `import:ci-nightly`, not as a person;
   their traces are the org's admins' (or the `acl` named: members or `group:<org>.all`, never `*`). Importing the
-  same runs again records nothing new. Imports have their own `AMPUP_MEMORY_IMPORT_RUNS_PER_DAY` (100,000) per scope and
+  same runs again records nothing new. Imports have their own daily most (100,000 runs) per scope and
   never count toward a person's caps. An imported run its grader rewarded counts as evidence of an outcome, so an
   import alone can teach a team note; one person's own runs still need a second person.
 - Unrewarded runs older than `AMPUP_MEMORY_ADVICE_JUDGE_AFTER_SECS` (1800) are judged by a model (1, -1 or "can't
@@ -162,7 +162,7 @@ curl -s localhost:8080/runs/reward -d '{"run_id": "…", "reward": 1, "reason": 
 Rules that matter:
 
 - **Team notes need people, not backing.** A team note is learned, and served, once its situation's runs come from at
-  least `advice_learn_people` people (`AMPUP_MEMORY_ADVICE_LEARN_PEOPLE`, default 3, never below 2), whatever
+  least `advice_learn_people` people (default 2, never below it), whatever
   rewarded them: the judge's reading counts. Each step must cite runs of that many people, and each pitfall a run
   that went wrong. One person's traces can't make a team note. Whether outcomes or people back it decides only
   whether it is [ratified](#ratified); a note whose runs they don't back is written again after 5 new runs or 2 new
@@ -176,7 +176,7 @@ Rules that matter:
   also gets notes learned from those alone, served to them first, with no evidence bar.
 - **On its own.** Where an org's or team's admins set `advice: true`, `serve` learns every `AMPUP_MEMORY_ADVICE_SECS`
   (600) once `AMPUP_MEMORY_ADVICE_MIN_NEW` (10) new rewarded runs are in. `serve --local` learns in its own scope
-  without the setting. `AMPUP_MEMORY_ADVICE_LEARN=off` stops the timer; `AMPUP_MEMORY_ADVICE=off` stops learning.
+  without the setting. `AMPUP_MEMORY_ADVICE_SECS=0` stops the timer; `AMPUP_MEMORY_ADVICE=off` stops learning.
 - **Refusals don't stop a learn.** A sort batch the model refuses (a content filter, a reply with no JSON) is set
   aside, its run ids logged, and the learn goes on. Those runs are sorted at the next learn in a batch of their own;
   refused again, each alone; refused again alone, a run is parked (with why, in the map) and sorted again only by a
@@ -214,16 +214,16 @@ trace's end, not the outcome.
 ### Curation (on by default)
 
 Curation runs in each learn, for the team's advice and each person's own. `advice_curation: false` on an org or
-team (or `AMPUP_MEMORY_ADVICE_CURATION=off` on the server) turns it off. It adds three things:
+team turns it off. It adds three things:
 
 - **Withhold by reward.** A note is withheld when the runs served it score lower than its situation's other runs,
-  with at least `AMPUP_MEMORY_ADVICE_RETIRE_MIN` (8) runs a side, a margin of `AMPUP_MEMORY_ADVICE_RETIRE_MARGIN` (0.2) and
-  a one-sided z of at least 1.645. Only rewards somebody gave count, unless `AMPUP_MEMORY_ADVICE_RETIRE_JUDGED=on`.
+  with at least 8 runs a side, a margin of 0.2 and a one-sided z of at least 1.645. Only rewards somebody gave
+  count.
 - **Edit, don't rewrite.** The model returns item edits (add, modify, remove); an edit that would drop more than
   a quarter of the note's words is refused.
 - **Merge.** Situations that are the same task under two names are merged; the old names stay as aliases.
 
-`advice_merge: "aggressive"` (team over org; else `AMPUP_MEMORY_ADVICE_MERGE`; default `conservative`) merges
+`advice_merge: "aggressive"` (team over org; default `conservative`) merges
 duplicated advice harder, with an undo:
 
 - **Candidates** come from every pair of situations in the map, by embedding (kind of task or note) and by shared
@@ -253,11 +253,11 @@ The routing model reads one line per kind of task the caller may be advised on a
 The MCP answer starts `Situation: <key>`, then `Skill: <key> (version <n>), learned from <n> runs …`.
 `POST /advice` answers `{situation, advice, skills}`; each skill says `from: "runs"` or `from: "documents"`.
 
-Options on `POST /advice`: `format` (`notes` or `checklist`; also `AMPUP_MEMORY_ADVICE_FORMAT`), `max_chars` (at
+Options on `POST /advice`: `format` (`notes`, the default, or `checklist`), `max_chars` (at
 least 500), `procedures`, and `"notes": false` to serve compiled procedures only (an ablation a caller runs
 itself).
 
-- **Large libraries.** Above `AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST` (60) lines, lines are first ranked against the
+- **Large libraries.** Above 60 lines, lines are first ranked against the
   question (BM25 and embedding, fused by reciprocal rank) and the router sees the best 60.
 - **Prompt caching.** The index goes in the request's system part, marked cacheable where the provider needs a
   mark, so repeated questions reuse it.
@@ -302,7 +302,7 @@ advice as it is, and `get_advice` serves it for that kind of task:
 - **Served as written.** The note is markdown in a learned note's sections, its Steps made of `- ` or `1. ` items
   (detail indented under each); one whose Steps hold no item, or a line outside an item, is refused. Nothing trims
   it: no note budget, no redundant items dropped. Like any note, it is served without its Evidence and Freshness
-  sections, and without a dated `[state]` item once it is older than `AMPUP_MEMORY_ADVICE_STATE_DAYS`. `dry_run: true` writes nothing and answers the note as an agent would be served it.
+  sections, and without a dated `[state]` item once it is older than 7 days. `dry_run: true` writes nothing and answers the note as an agent would be served it.
 - **Marked as the admin's.** Its skill line says `written by an admin (<label>)`, its `Skill` is `"from": "admin"`,
   and `/lessons` (the Learned tab) and `list_advice` carry `written_by` with the label, so nobody takes it for a note
   learned from runs. It is ratified: an admin vouched for it.
@@ -356,8 +356,8 @@ ampup-memory compile org --sources kb: --local ./store                    # a la
   exception and message.
 - `compile_kind: changes` tells it its sources are records of single changes (pull requests, tickets, commits): a
   skill is a procedure people repeat (`add-a-database-migration`), which each change is folded into, not one skill
-  per change; a one-off change gives none. `AMPUP_MEMORY_COMPILE_KIND` sets a kind for a server whose settings name
-  none (`serve --local`), and `ampup-memory compile --kind` for one run.
+  per change; a one-off change gives none. `ampup-memory compile --kind` sets it for one
+  run.
 - `compile_kind: conversations` does the same for meetings, chat threads and email: a skill is a procedure people
   repeat in them (`run-a-discovery-call`, `handle-a-pricing-objection`, `triage-a-customer-reported-bug`), written
   only once at least two conversations show it, and later conversations fold into it; chatter, status updates and

@@ -573,7 +573,7 @@ async fn a_prunes_retired_text_stays_after_its_undo_window_closes() {
     }
     // No window: a prune can't be undone, and the next sweep closes it; the version stays retired with its text, so a
     // read of an earlier time finds it. SAFETY: alone in its process.
-    unsafe { std::env::set_var("AMPUP_MEMORY_PRUNE_UNDO_SECS", "0") };
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "prune_undo_secs=0") };
     let dir = tempfile::tempdir().unwrap();
     let store = crate::local_store(dir.path()).await;
     let scope = Scope::Org;

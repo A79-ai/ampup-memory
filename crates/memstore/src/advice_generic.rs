@@ -33,12 +33,6 @@ use serde_json::json;
 
 use crate::decide::{Decider, Question};
 
-/// Whether a team's notes are gated (`AMPUP_MEMORY_ADVICE_GENERIC_GATE`, on unless `off`).
-pub(crate) fn on() -> bool {
-    !std::env::var("AMPUP_MEMORY_ADVICE_GENERIC_GATE")
-        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
-}
-
 /// What the decisions model is asked of each item a note's writer or editor added, the item after it; the situation,
 /// its When and the whole note are its state.
 pub(crate) const GENERIC_ASK: &str = "The advice in the state was written for an organization's AI agents from their \

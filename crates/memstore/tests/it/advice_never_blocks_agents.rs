@@ -1,6 +1,6 @@
 //! An agent's own `start_session` never waits on routing: against a routing model that takes 3 s, an agent's
-//! session opens within the server's wait (`AMPUP_MEMORY_ADVICE_WAIT_MS`) with its advice pending. The session's next
-//! `get_advice`, whatever it asks, waits for that routing (up to `AMPUP_MEMORY_ADVICE_ASK_WAIT_MS`) and hands on what
+//! session opens within the server's wait (1 s) with its advice pending. The session's next
+//! `get_advice`, whatever it asks, waits for that routing (up to 30 s) and hands on what
 //! it picked, rather than answering "still being looked up". A hook's call (one that fits the advice to its
 //! context, `max_chars`) still waits for the advice.
 
@@ -123,7 +123,7 @@ async fn an_agents_session_opens_before_its_advice_is_routed() {
         std::env::set_var("AMPUP_MEMORY_ADVICE_ROUTE_KEY", "stand-in");
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_WAIT_MS", "500");
+        std::env::set_var("AMPUP_MEMORY_TEST", "advice_wait_ms=500");
         std::env::set_var("AMPUP_MEMORY_ADVICE_HOLDOUT", "0");
     }
     let dir = tempfile::tempdir().unwrap();

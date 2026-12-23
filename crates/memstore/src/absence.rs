@@ -24,7 +24,7 @@
 //!   row`), never more than 30 days earlier; words it can't read leave `valid_from`. Any arrived: `contradicted: 14 linear items arrived since ...`, and a read as of
 //!   now leaves it out (`as_of` and history reads keep it, marked). None arrived: it holds so far, and says so.
 //! - **Short-lived** where nothing checks it: `a claim of absence, as of ..., not checked since`, and `stale:`
-//!   once older than [`HOURS_ENV`] (24 hours unless set).
+//!   once older than [`WINDOW`].
 //!
 //! The marks are [`crate::freshness::Mark`]s, given where freshness marks are and in every scope whatever its
 //! `freshness` setting, and on the notes a session's start or its first ask for advice hands whole ([`handed`]):
@@ -40,33 +40,15 @@ use crate::arrivals::{self, Arrivals, Ask, Clock};
 use crate::freshness::Mark;
 use crate::{Fact, FactId, Principal, Session, SharedStr, Store};
 
-/// How long, in hours, a claim of absence nothing checks reads as current (`AMPUP_MEMORY_ABSENCE_HOURS=24`); `0`
-/// or `off` turns the whole check off.
-pub const HOURS_ENV: &str = "AMPUP_MEMORY_ABSENCE_HOURS";
-const HOURS: i64 = 24;
 const HOUR_US: i64 = 3_600_000_000;
+/// How long a claim of absence nothing checks reads as current, in microseconds: a day.
+const WINDOW: i64 = 24 * HOUR_US;
 
 /// The tag a writer gives a fact to say it is a claim of absence, whatever its words.
 pub const TAG: &str = "absence";
 
 /// Most arrivals counts one read makes for claims of absence; a claim past them reads as not checked.
 pub const CHECKS: usize = 16;
-
-/// How long an unchecked claim of absence holds, in microseconds; None: the check is off.
-pub fn window() -> Option<i64> {
-    match std::env::var(HOURS_ENV) {
-        Ok(v) if !v.trim().is_empty() => {
-            let v = v.trim().to_ascii_lowercase();
-            match v.parse::<f64>() {
-                Ok(h) if h > 0.0 => Some((h * HOUR_US as f64) as i64),
-                Ok(_) => None,
-                Err(_) if matches!(v.as_str(), "off" | "false" | "no") => None,
-                Err(_) => Some(HOURS * HOUR_US),
-            }
-        }
-        _ => Some(HOURS * HOUR_US),
-    }
-}
 
 /// Lets the store's structured queries (`/query`, `get_entity`) mark claims of absence as search does.
 pub fn register() {
@@ -684,12 +666,12 @@ fn stated_start(text: &str, at: i64) -> Option<i64> {
 }
 
 /// A claim of absence nothing checks, as of when it was stated (not the start of the period it names), and
-/// stale once older than `window` at `at`.
-fn unchecked(f: &Fact, at: i64, window: i64) -> Mark {
+/// stale once older than [`WINDOW`] at `at`.
+fn unchecked(f: &Fact, at: i64) -> Mark {
     Mark::Absent {
         since: f.valid_from,
         checked: None,
-        stale: at.saturating_sub(f.valid_from) > window,
+        stale: at.saturating_sub(f.valid_from) > WINDOW,
     }
 }
 
@@ -720,7 +702,7 @@ async fn arrived(
 
 /// The marks on the claims of absence among `facts`, read in `sessions` as `who` may read them, as of `at`, by
 /// fact id: `contradicted` where what arrived since says otherwise, else a claim that holds so far, or one nothing
-/// checks (stale once older than [`window`]). Counting that fails leaves a claim unchecked; it never fails a read.
+/// checks (stale once older than [`WINDOW`]). Counting that fails leaves a claim unchecked; it never fails a read.
 pub async fn marks(
     store: &Store,
     sessions: &[&Session],
@@ -730,9 +712,6 @@ pub async fn marks(
     memo: &Checked,
 ) -> HashMap<FactId, Mark> {
     let mut out = HashMap::new();
-    let Some(window) = window() else {
-        return out;
-    };
     let mut once = HashSet::new();
     let claims: Vec<&Fact> = facts
         .iter()
@@ -784,7 +763,7 @@ pub async fn marks(
             About::Kinds(k) => k.iter().map(String::as_str).collect(),
             About::Any => vec![],
             About::Nothing => {
-                out.insert(f.fact_id.clone(), unchecked(f, at, window));
+                out.insert(f.fact_id.clone(), unchecked(f, at));
                 continue;
             }
         };
@@ -832,7 +811,7 @@ pub async fn marks(
                 checked: Some(kinds.iter().map(|k| k.to_string()).collect()),
                 stale: false,
             },
-            None => unchecked(f, at, window),
+            None => unchecked(f, at),
         };
         out.insert(f.fact_id.clone(), mark);
     }

@@ -55,22 +55,6 @@ UNIT_TESTS = {
 # is without its AMPUP_MEMORY_; one in {braces} is built where it is read.
 SETTINGS = "crates/memstore-client/src/settings.rs"
 SETTINGS_LEFT = {
-    "crates/memstore/src/absence.rs": "ABSENCE_HOURS",
-    "crates/memstore/src/advice.rs":
-        "ADVICE_BACKED_RUNS ADVICE_BUDGET ADVICE_EDIT_IDLE_DAYS ADVICE_FORMAT ADVICE_MIN_RIGHT ADVICE_NOTE_MIN_NEW "
-        "ADVICE_PERSONAL_RUNS ADVICE_REFLECT ADVICE_STATE_DAYS ADVICE_TEAM ADVICE_TRIALS ADVICE_TRIAL_DAYS "
-        "ADVICE_TRIAL_RUNS",
-    "crates/memstore/src/advice_curate.rs":
-        "ADVICE_CURATION ADVICE_RETIRE_JUDGED ADVICE_RETIRE_MARGIN ADVICE_RETIRE_MIN",
-    "crates/memstore/src/advice_generic.rs": "ADVICE_GENERIC_GATE",
-    "crates/memstore/src/advice_loop.rs": "ADVICE_JUDGE ADVICE_JUDGE_AFTER_SECS ADVICE_JUDGE_MAX ADVICE_LEARN",
-    "crates/memstore/src/advice_merge.rs": "ADVICE_MERGE",
-    "crates/memstore/src/advice_requests.rs": "ADVICE_REQUESTS_SECS",
-    "crates/memstore/src/advice_route.rs":
-        "ADVICE_ARRIVAL_MIN ADVICE_DECIDE_KINDS ADVICE_DECIDE_WAIT_SECS ADVICE_FIT_MIN ADVICE_FIT_ORDERS "
-        "ADVICE_FIT_WAIT_SECS ADVICE_ITEM_FILTER ADVICE_ITEM_MIN ADVICE_LINE_VECTORS_BYTES ADVICE_ROUTE_MIN "
-        "ADVICE_ROUTE_SHORTLIST ADVICE_WHEN_MIN ADVICE_WITHHOLD_MIN",
-    "crates/memstore/src/advice_traces.rs": "ADVICE_TRACES ADVICE_TRACES_PER_DAY",
     "crates/memstore/src/agent/support.rs":
         "ADMIN_KEY API_KEYS CALLER_IDENTITY CATALOG_REFRESH_SECS EMBED EMBED_DIMS EMBED_KEY EMBED_KEY_FILE EMBED_MODEL "
         "FLAG_FAST FLAG_SLOW FN_SECRET GLUE_DATABASE_PREFIX JWT_SECRET MAX_STALENESS_MS METRICS_PORT "
@@ -78,22 +62,11 @@ SETTINGS_LEFT = {
         "TELEMETRY_INVENTORY_SECS",
     "crates/memstore/src/agent.rs": "EMBED EMBED_DIMS EMBED_MODEL FLAG_ FLAG_{}",
     "crates/memstore/src/answer.rs": "ANSWER_AT",
-    "crates/memstore/src/auto_review.rs": "AUTO_REVIEW_EVERY",
     "crates/memstore/src/cloud_build.rs": "CLOUD_BIN CLOUD_URL PLATFORM TARGET",
-    "crates/memstore/src/compile.rs":
-        "AIP_MODEL COMPILE_BATCH COMPILE_BATCH_CHARS COMPILE_KIND COMPILE_MAX_TOKENS COMPILE_PARALLEL COMPILE_SOURCES",
-    "crates/memstore/src/context_review.rs": "CONTEXT_REVIEW_SECS",
     "crates/memstore/src/decide.rs":
         "DECIDE DECIDE_KEY DECIDE_MODEL DECIDE_URL EXTRACT EXTRACT_KEY EXTRACT_KEY_FILE EXTRACT_URL",
     "crates/memstore/src/deployment.rs": "DEPLOYMENT_CREDENTIAL",
-    "crates/memstore/src/digest.rs": "DIGEST DIGEST_HOUR PUBLIC_URL",
-    "crates/memstore/src/dream.rs":
-        "DREAM_AUDIENCES DREAM_CALLS DREAM_CALLS_PER_DAY DREAM_CHECK DREAM_COMMIT_EVERY DREAM_COMMIT_SECS DREAM_FACTS "
-        "DREAM_NAMES DREAM_ON DREAM_PARALLEL DREAM_SCHEDULER DREAM_SECS",
-    "crates/memstore/src/dream_jobs/kubernetes.rs":
-        "DREAM_JOB_API DREAM_JOB_NAMESPACE DREAM_JOB_TEMPLATE DREAM_LAUNCH_GRACE_SECS",
-    "crates/memstore/src/dream_rules.rs": "DREAM_RULES",
-    "crates/memstore/src/echo.rs": "ECHO_MINUTES",
+    "crates/memstore/src/digest.rs": "PUBLIC_URL",
     "crates/memstore/src/extract/batch.rs": "BATCH_GATHER_SECS BATCH_MAX_MB BATCH_MAX_REQUESTS",
     "crates/memstore/src/extract/cache.rs": "MODEL_CACHE",
     "crates/memstore/src/extract/calls.rs": "CALL_SETTLE_MINUTES",
@@ -103,10 +76,8 @@ SETTINGS_LEFT = {
         "ADVICE ADVICE_MODEL ADVICE_ROUTE ADVICE_ROUTE_MODEL ANSWER ANSWER_MODEL CALL_BATCH COMPILE DIRECTORY DREAM "
         "EXTRACT EXTRACT_GOAL_BLIND EXTRACT_SESSIONS EXTRACT_THINKING EXTRACT_WHAT_HAPPENED GRADE GRADE_MODEL JUDGE "
         "JUDGE_MODEL LLM REPLAY",
-    "crates/memstore/src/extract/train_log.rs": "TRAIN_LOG",
     "crates/memstore/src/extract/worth.rs": "DECIDE EXTRACT_JUDGE",
     "crates/memstore/src/harness/dataset.rs": "DATASETS",
-    "crates/memstore/src/keep.rs": "KEEP SHARE_END_ON_BASIS_LOSS SHARE_PEOPLE",
     "crates/memstore/src/mail.rs": "MAIL_FROM MAIL_URL",
     "crates/memstore/src/main.rs":
         "AGENT_ADMIN_KEY_FILE AGENT_ALLOW_UNSIGNED AGENT_ALSO_DEPLOYMENTS AGENT_CONTAINER AGENT_COSIGN_KEY "
@@ -116,54 +87,35 @@ SETTINGS_LEFT = {
         "AGENT_SIGNATURE_REPOSITORY AGENT_STATE AGENT_SUPPORT_POLL_SECONDS AGENT_TARGET AGENT_TOFU BACKFILL_REDO "
         "CLIENT_UPDATE CONTROL_PLANE_KEY CONTROL_PLANE_URL DREAM_SCHEDULE_TICK EVAL_GROUPS EXTRACT_PRICE SERVE_BIND "
         "TELEMETRY_MIRROR TOKEN URL VERSION",
-    "crates/memstore/src/note_facts.rs": "NOTE_FACTS_SECS",
     "crates/memstore/src/people/cli.rs": "ADMIN_KEY API_KEY API_KEYS OIDC_CLIENT_SECRET",
-    "crates/memstore/src/profile.rs": "PROFILE_MODEL",
     "crates/memstore/src/provision.rs": "CALLER_IDENTITY INDEX_URI PLATFORM SERVE_BIND WHOAMI_FUNCTION",
-    "crates/memstore/src/prune.rs": "PRUNE PRUNE_UNDO_SECS",
-    "crates/memstore/src/public_capabilities.rs": "PUBLIC_CAPABILITIES",
-    "crates/memstore/src/qa_log.rs": "RUNS_PER_DAY",
-    "crates/memstore/src/runs.rs": "IMPORT_RUNS_PER_DAY",
-    "crates/memstore/src/schema_growth.rs": "SCHEMA_GROWTH_HOURS",
-    "crates/memstore/src/served_checks.rs": "SERVED_FACT_CHECKS SERVED_FACT_HOURS",
-    "crates/memstore/src/server/dream_review.rs": "DREAM_WAIT_DAYS",
     "crates/memstore/src/server/join.rs": "PUBLIC_URL",
     "crates/memstore/src/server/lobby.rs": "PUBLIC_URL",
     "crates/memstore/src/server/mod.rs":
-        "AGGREGATE_MODEL AGGREGATE_SECS AIP_MODEL ALLOWED_ORIGINS ALLOW_LOCAL_ISSUERS ANSWER ANSWER_MODEL API_KEYS "
-        "AUTH0_CLIENT_IDS AUTH0_CLI_CALLBACK_PORT AUTH0_CLI_CLIENT_ID AUTH0_ISSUER AUTH0_OPERATORS_ORG BIGQUERY_CALLER "
-        "BYOK CALLER_IDENTITY COMPILE_SECS DEPLOYMENT_CREDENTIAL DIGEST_CHECK_SECS DIRECTORY DISABLED_FILE "
-        "DREAM_LOOK_SECS EXTRACT EXTRACT_SECS FN_PORT FN_SECRET HOOK_ADVICE_WAIT_MS IAP_AUDIENCE ID_AUDIENCE "
-        "INBOX_TABLE JWT_AUDIENCE JWT_GROUPS_CLAIM JWT_ISSUER JWT_JWKS_URL JWT_ORG_CLAIM JWT_PUBLIC_KEY "
-        "JWT_REQUIRE_VERIFIED_EMAIL JWT_SECRET JWT_USER_CLAIMS OIDC_AUDIENCE OIDC_CLI_CALLBACK_PORT OIDC_CLI_CLIENT_ID "
-        "OIDC_CLI_CLIENT_SECRET OIDC_ISSUER ORG PRIVATE_ISSUER_CA PRIVATE_ISSUER_HOSTS PUBLIC_URL SERVE_ANY_SCOPE "
-        "SERVE_BIND SIGNUP_URL TEAM_CSV TELEMETRY_INTERVAL_SECS TELEMETRY_INVENTORY_SECS WHOAMI_FUNCTION WRITER_LEASE",
+        "AGGREGATE_MODEL ALLOWED_ORIGINS ALLOW_LOCAL_ISSUERS ANSWER ANSWER_MODEL API_KEYS AUTH0_CLIENT_IDS "
+        "AUTH0_CLI_CALLBACK_PORT AUTH0_CLI_CLIENT_ID AUTH0_ISSUER AUTH0_OPERATORS_ORG BIGQUERY_CALLER BYOK "
+        "CALLER_IDENTITY DEPLOYMENT_CREDENTIAL DIRECTORY DISABLED_FILE EXTRACT EXTRACT_SECS FN_PORT FN_SECRET "
+        "IAP_AUDIENCE ID_AUDIENCE INBOX_TABLE JWT_AUDIENCE JWT_GROUPS_CLAIM JWT_ISSUER JWT_JWKS_URL JWT_ORG_CLAIM "
+        "JWT_PUBLIC_KEY JWT_REQUIRE_VERIFIED_EMAIL JWT_SECRET JWT_USER_CLAIMS OIDC_AUDIENCE OIDC_CLI_CALLBACK_PORT "
+        "OIDC_CLI_CLIENT_ID OIDC_CLI_CLIENT_SECRET OIDC_ISSUER ORG PRIVATE_ISSUER_CA PRIVATE_ISSUER_HOSTS PUBLIC_URL "
+        "SERVE_ANY_SCOPE SERVE_BIND SIGNUP_URL TEAM_CSV TELEMETRY_INTERVAL_SECS TELEMETRY_INVENTORY_SECS "
+        "WHOAMI_FUNCTION WRITER_LEASE",
     "crates/memstore/src/server/ratelimit.rs": "RATE_LIMIT",
-    "crates/memstore/src/server/routing.rs": "ADVICE_ASK_WAIT_MS ADVICE_WAIT_MS",
     "crates/memstore/src/server/wrapped_email.rs": "WRAPPED_HUBSPOT",
     "crates/memstore/src/server/writer.rs": "WRITER_LEASE_IDENTITY_BUCKET",
-    "crates/memstore/src/sessions.rs":
-        "ADVICE_BLOCK ADVICE_EVIDENCE ADVICE_HAND_ON_MIN ADVICE_HAND_ON_NO_MESSAGE_MIN ADVICE_HOLDOUT "
-        "ADVICE_LEARN_PEOPLE ADVICE_PROOF_SESSIONS ADVICE_USEFUL_MIN EVENT_ROUTE_WAIT_MS FINAL_ROUTE_WAIT_MS "
-        "FIRES_PER_DAY HANDOVER_HOLDOUT NEXT_SESSION_SECS REGRADE_DAYS SESSION_IDLE_SECS SESSION_JUDGE_RETRY_SECS "
-        "SESSION_JUDGE_WAIT_SECS SESSION_TRANSCRIPT_MB STEP_KEEPS_PER_DAY",
-    "crates/memstore/src/skill_dream.rs": "DREAM_SKILLS DREAM_SKILLS_BUDGET",
     "crates/memstore/src/sources/github.rs": "GITHUB_API",
     "crates/memstore/src/sources/github_prs.rs": "GITHUB_API GITHUB_REVIEW_BOT",
     "crates/memstore/src/sources/sentry.rs": "SENTRY_TOKEN_FILE SENTRY_URL",
     "crates/memstore/src/sources/skills.rs": "GITHUB_API GITHUB_RAW",
     "crates/memstore/src/sources/slack.rs": "SLACK_API",
-    "crates/memstore/src/task_turns.rs": "TASK_CUT_MIN",
     "crates/memstore/src/telemetry.rs": "DEPLOYMENT_CREDENTIAL TELEMETRY TELEMETRY_MIRROR",
-    "crates/memstore/src/train_data.rs": "TRAIN_LOG_UNTRACKED_DAYS",
     "crates/memstore/src/transcribe.rs": "TRANSCRIBE TRANSCRIBE_TIMEOUT_SECS TRANSCRIBE_TOKENS_PER_MIN TRANSCRIBE_URL",
     "crates/memstore-client/src/advice_traces.rs": "CAPTURE",
     "crates/memstore-client/src/aider.rs": "AIDER",
     "crates/memstore-client/src/answer.rs": "AUTOANSWER AUTOANSWER_AWAY",
     "crates/memstore-client/src/client.rs": "CONFIG_DIR CONTEXT LAUNCHER LOGIN_PORT ORG TEAM TOKEN URL",
     "crates/memstore-client/src/hook.rs":
-        "CAPTURE CONSOLE_URL HOOKS HOOK_DETACHED ORG QUICK_RATE RECALL SCOPE SPLIT STARTER STEP_ADVICE_MAX_AGE_SECS "
-        "TASK_CUTS TEAM TOKEN URL",
+        "CAPTURE CONSOLE_URL HOOKS HOOK_DETACHED ORG QUICK_RATE RECALL SCOPE SPLIT STARTER TASK_CUTS TEAM TOKEN URL",
     "crates/memstore-client/src/hook_install.rs": "ORG SCOPE TEAM TOKEN URL",
     "crates/memstore-client/src/index.rs": "CAPTURE CONSOLE_URL",
     "crates/memstore-client/src/init.rs": "MANAGED_SETTINGS OTEL_INIT",
@@ -183,7 +135,6 @@ SETTINGS_LEFT = {
     "crates/memstore-core/src/conflicts.rs": "CONFLICTS",
     "crates/memstore-core/src/freshness.rs": "FRESHNESS FRESHNESS_MARKS",
     "crates/memstore-core/src/genai_trace.rs": "TRACE_ORGS",
-    "crates/memstore-core/src/people/directory.rs": "ADVICE_EVAL INSTRUCTIONS",
     "crates/memstore-core/src/platform.rs": "GLUE_DATABASE_PREFIX",
     "crates/memstore-core/src/search/embed.rs":
         "EMBED EMBED_DIMS EMBED_KEY EMBED_KEY_FILE EMBED_MODEL EMBED_URL MODEL_DIR",

@@ -66,7 +66,7 @@ For [your own VPC](#your-own-vpc), all empty otherwise:
 | Parameter | |
 |---|---|
 | `VpcId` | The VPC to install into. Empty: the stack makes its own. Fixed once the stack exists. |
-| `SubnetIds` | Two or more private subnets in different zones, comma-separated with no spaces, for the cluster and its nodes. |
+| `SubnetIds` | Two or three private subnets in different zones, comma-separated with no spaces, for the cluster and its nodes. |
 | `AlbSubnetIds` | Optional: private subnets in two or more zones for the internal ALB. Empty: `SubnetIds`. |
 | `EndpointSubnetIds` | Optional, with `ModelGatewayEndpointService`: subnets for the gateway's PrivateLink endpoint. Empty: those of `SubnetIds` in zones the endpoint service covers. |
 | `AllowedCidrs` | Optional: the only networks that may reach the stack's address, as IPv4 ranges separated by commas (`203.0.113.0/24,198.51.100.7/32`). Empty: anyone on the internet, who still has to sign in. See [Who can reach it](#who-can-reach-it). |
@@ -125,7 +125,7 @@ Before it makes anything, the stack checks your network and fails within minutes
 - The VPC has DNS resolution and DNS hostnames on (`aws ec2 describe-vpc-attribute --attribute enableDnsHostnames`).
 - An internet gateway is attached to the VPC. CloudFront's VPC origin requires one, though nothing is routed
   through it; your subnets keep their own routes.
-- `SubnetIds` are in two or more zones, none of them one EKS refuses (by zone id: `use1-az3`, `usw1-az2`,
+- `SubnetIds` are two or three subnets in different zones, none of them one EKS refuses (by zone id: `use1-az3`, `usw1-az2`,
   `cac1-az3`), each with 140 or more free addresses: about 30 pod addresses a node, times 2 nodes, times 2 while a
   node is replaced, plus 16 for EKS itself. A /24 is ample. `AlbSubnetIds` need 8 free each, in two or more zones,
   none of them one CloudFront's VPC origins can't use (`use1-az3`, `usw1-az2`, `cac1-az3`, `apne1-az3`).
@@ -146,13 +146,15 @@ aws ec2 describe-subnets --subnet-ids <ids> \
   --query 'Subnets[].[SubnetId,AvailabilityZoneId,AvailableIpAddressCount]' --output table
 ```
 
-What the install reaches out to, for a firewall's allow list (all TCP 443; `<region>` is the stack's):
+What the install reaches out to, for a firewall's allow list (all TCP 443; `<region>` is the stack's, and
+`<image region>` the one in `EngineImage`'s registry name, which isn't always the stack's):
 
 | Host | Why |
 |---|---|
-| `api.ecr.<region>.amazonaws.com`, `<account>.dkr.ecr.<region>.amazonaws.com`, `prod-<region>-starport-layer-bucket.s3.<region>.amazonaws.com` | The engine's image (ECR, its layers) |
-| `registry.k8s.io` (and where it redirects) | The enrollment Job's kubectl image (`KubectlImage`) |
-| `s3.<region>.amazonaws.com`, `sts.<region>.amazonaws.com`, `eks.<region>.amazonaws.com`, `eks-auth.<region>.api.aws` | The memory's bucket, the nodes' and pods' credentials, the cluster |
+| `api.ecr.<region>.amazonaws.com`, `prod-<region>-starport-layer-bucket.s3.<region>.amazonaws.com` | ECR in the stack's region |
+| `<account>.dkr.ecr.<image region>.amazonaws.com`, `api.ecr.<image region>.amazonaws.com`, `prod-<image region>-starport-layer-bucket.s3.<image region>.amazonaws.com` | The engine's image (`EngineImage`): its registry, the pull token and the layers, in the image's region |
+| `registry.k8s.io`, and the two hosts it redirects to: a Google Artifact Registry one (`<its region>-docker.pkg.dev`; `us-east5-docker.pkg.dev` from us-east-2) and an S3 one (`prod-registry-k8s-io-<region>.s3.dualstack.<region>.amazonaws.com`) | The enrollment Job's kubectl image (`KubectlImage`). Which two depends on where the request comes from, and Preflight tests only `registry.k8s.io` itself: a firewall's log names them. To skip all three, copy the image to a registry you allow and give it as `KubectlImage` |
+| `s3.<region>.amazonaws.com` and `*.s3.<region>.amazonaws.com` (the bucket is reached by its own name), `glue.<region>.amazonaws.com`, `sts.<region>.amazonaws.com`, `eks.<region>.amazonaws.com`, `eks-auth.<region>.api.aws` | The memory's bucket and its catalog (AWS Glue), the nodes' and pods' credentials, the cluster |
 | `ControlPlaneUrl`'s host | Enrollment, updates, usage counts |
 | `Auth0Issuer`'s host | Sign-in keys |
 | `bedrock-runtime.<region>.amazonaws.com`, `openrouter.ai` or your gateway | The models, by `ModelProvider` |

@@ -140,11 +140,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
                 eprintln!(
                     "savings {scope}: the directory wasn't read, so no account is set apart: {e:#}"
                 );
-                (
-                    BTreeSet::new(),
-                    crate::sessions::holdout_share(),
-                    crate::sessions::handover_holdout_share(),
-                )
+                (BTreeSet::new(), crate::sessions::holdout_share(), 0.0)
             }
         };
     let mut kinds = Kinds::new();

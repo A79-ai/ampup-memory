@@ -19,8 +19,8 @@
 //!   way), and the next hook hands it on.
 //! - `pre-tool` (PreToolUse) and `post-tool` (PostToolUse, only when the result reads as an error): the event
 //!   goes to `get_advice` in the session, which answers from the note the session was served: an `inform` is
-//!   added to Claude's context, a `block` refuses the call with its reason (served only where the server has
-//!   `AMPUP_MEMORY_ADVICE_BLOCK=on`). No note served, or none of its triggers matching: nothing, and no model call.
+//!   added to Claude's context, a `block` refuses the call with its reason (served only before the agent's final
+//!   answer). No note served, or none of its triggers matching: nothing, and no model call.
 //! - `pre-tool` also sends the live feed what the agent is doing (`POST /sessions/live`), at most every
 //!   [`LIVE_EVERY`] a session, from a copy: the tool, and a file's path in the repo or a command's first word, never
 //!   its arguments, a prompt or a result ([`live_beat`]). Once the server says the org's feed is off, or keeps no
@@ -61,7 +61,7 @@
 //! output. Nor does it wait on the memory: `session-start`, `prompt`, `pre-tool` and `post-tool` answer at once
 //! from what is on the machine and hand their calls to a copy of themselves, whose answer (the recall, the
 //! advice) reaches the agent with the session's next hook. A step's advice that waited there longer than
-//! `AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS` (1,800; `0` or `off`, no limit) is dropped, not handed on ([`take_inbox`]).
+//! 30 minutes is dropped, not handed on ([`take_inbox`]).
 //! Where the memory is and who calls it come from the CLI's context and sign-in (`memstore join`),
 //! renewed as needed; `AMPUP_MEMORY_URL` and `AMPUP_MEMORY_TOKEN` (a bearer token, such as a CI key) override them
 //! (`AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM` name the org and team there), and with neither, or in personal mode
@@ -142,7 +142,7 @@ mod team_skills;
 mod transcripts;
 #[path = "wrapped.rs"]
 pub mod wrapped;
-pub use transcripts::{memory_answer, memory_tool, without_memory};
+pub use transcripts::{memory_answer, memory_tool, paragraphs, without_memory};
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -4302,7 +4302,7 @@ fn say(harness: Harness, input: &Value, event: &str, parts: &[Option<String>]) -
 }
 
 /// [`say`] for a step's advice ([`decide_advice`]): from a copy it goes to the inbox marked as a step's, so the hook
-/// that would hand it on drops it once it is older than [`step_advice_max_age`].
+/// that would hand it on drops it once it is older than [`STEP_ADVICE_MAX_AGE`].
 fn say_step(harness: Harness, input: &Value, event: &str, advice: Option<String>) -> Result<()> {
     match (advice, std::env::var_os(DETACHED).is_some()) {
         (Some(text), true) => post_inbox(session_of(input), &text, STEP_SUFFIX),
@@ -4781,22 +4781,11 @@ fn post_inbox(session: &str, text: &str, suffix: &str) -> Result<()> {
 /// How an inbox entry holding a step's advice ([`say_step`]) ends its name.
 const STEP_SUFFIX: &str = ".step";
 
-/// How old a step's advice may be when a hook would hand it on: `AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS` (default
-/// 1,800; `0` or `off`, no limit). A turn's last step is checked at its Stop, so its advice reaches the agent with
+/// How old a step's advice may be when a hook would hand it on. A turn's last step is checked at its Stop, so its
+/// advice reaches the agent with
 /// the person's next message, however much later that comes. Past half an hour, that message had moved on to
 /// something else more often than not, and the advice is about a step the agent finished long ago.
-fn step_advice_max_age() -> Option<Duration> {
-    let v = std::env::var("AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS").unwrap_or_default();
-    let v = v.trim();
-    if v.eq_ignore_ascii_case("off") {
-        return None;
-    }
-    match v.parse::<u64>() {
-        Ok(0) => None,
-        Ok(secs) => Some(Duration::from_secs(secs)),
-        Err(_) => Some(Duration::from_secs(1_800)),
-    }
-}
+const STEP_ADVICE_MAX_AGE: Duration = Duration::from_secs(1_800);
 
 /// How long ago inbox entry `rest` (its name past the session's prefix: `<nanos>.<pid>.step`) was kept, if it holds
 /// a step's advice; None for any other answer, which is handed on whatever its age.
@@ -4813,7 +4802,7 @@ fn step_entry_age(rest: &str) -> Option<Duration> {
 
 /// What the session's inbox holds, oldest first, taken out of it, up to `budget` characters (an answer larger
 /// than the whole context goes alone): the rest waits for the next hook. Each answer is taken by one hook alone
-/// (the harness runs the hooks of parallel tool calls at once). A step's advice older than [`step_advice_max_age`]
+/// (the harness runs the hooks of parallel tool calls at once). A step's advice older than [`STEP_ADVICE_MAX_AGE`]
 /// is taken out and dropped, and said so on stderr and in the hook's run as `memstore doctor` shows it.
 fn take_inbox(session: &str, budget: usize) -> Option<String> {
     let first = marker("inbox", &format!("{session}."))?;
@@ -4825,20 +4814,18 @@ fn take_inbox(session: &str, budget: usize) -> Option<String> {
         .filter(|n| n.starts_with(&prefix))
         .collect();
     names.sort();
-    let max_age = step_advice_max_age();
     let (mut texts, mut used) = (vec![], 0);
     for name in names {
         let age = step_entry_age(&name[prefix.len()..]);
-        if let (Some(age), Some(max)) = (age, max_age)
-            && age > max
+        if let Some(age) = age
+            && age > STEP_ADVICE_MAX_AGE
         {
             let key = name.strip_prefix("inbox-").unwrap_or(&name);
             if claim_or_read("inbox", key, true).is_some() {
                 warn(format!(
-                    "a step's advice was dropped, not handed on: it is {} s old, past \
-                     AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS ({} s)",
+                    "a step's advice was dropped, not handed on: it is {} s old, past {} s",
                     age.as_secs(),
-                    max.as_secs()
+                    STEP_ADVICE_MAX_AGE.as_secs()
                 ));
             }
             continue;
