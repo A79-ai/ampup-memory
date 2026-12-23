@@ -36,7 +36,7 @@
 
 use crate::advice_timing::measure;
 use crate::qa_log::StoreQaLog as _;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -1449,6 +1449,8 @@ struct HeldTranscript {
     asked_at: i64,
     /// Its session's id.
     session: String,
+    /// What was forgotten of the session's conversation when this was made ([`forgotten`]).
+    forgot: BTreeSet<String>,
 }
 
 impl HeldTranscript {
@@ -1503,8 +1505,9 @@ async fn hold_transcript(
     asker: &str,
     l: &Logged,
     ep: Episode,
+    forgot: BTreeSet<String>,
 ) -> Result<()> {
-    hold_record(store, scope, asker, l.asked_at, &l.answer_id, ep).await
+    hold_record(store, scope, asker, l.asked_at, &l.answer_id, ep, forgot).await
 }
 
 /// Holds `ep`, a record of session `session` (its transcript, or its conversation so far), written by `asker`, for the
@@ -1516,6 +1519,7 @@ async fn hold_record(
     asked_at: i64,
     session: &str,
     ep: Episode,
+    forgot: BTreeSet<String>,
 ) -> Result<()> {
     let k = key(store, scope, &ep.episode_id);
     let t = HeldTranscript {
@@ -1525,6 +1529,7 @@ async fn hold_record(
         asker: asker.to_string(),
         asked_at,
         session: session.to_string(),
+        forgot,
     };
     let (size, budget) = (t.size(), TRANSCRIPT_BUDGET);
     let until = tokio::time::Instant::now() + ROOM_WAIT;
@@ -1822,8 +1827,8 @@ pub fn name_task(store: &Store, scope: &Scope, who: &Principal, l: &mut Logged, 
 /// `User:` turn after a line that says what it is. None when it was opened with none. A client without hooks whose
 /// agent opens a session a turn and never ends it leaves only this: its request, which the person's next message
 /// (their next session's opening) grades.
-fn opening_transcript(l: &Logged) -> Option<String> {
-    let q = l.question.trim();
+fn opening_transcript(ask: &str) -> Option<String> {
+    let q = ask.trim();
     an_ask(q).then(|| {
         format!(
             "(No transcript was kept: this is the person's message as it reached the memory; what the agent did is \
@@ -2290,10 +2295,25 @@ async fn directory_of(
 }
 
 /// Whether `e`, a transcript's commit failing, is a refusal that would refuse it again at every flush: its org's
-/// limits (its episode cap, its expiry, its ingestion stopped) or its scope's schema (an `about` it has no type for).
+/// limits (its episode cap, its expiry, its ingestion stopped), its scope's schema (an `about` it has no type for), or
+/// some of its conversation forgotten since ([`ForgottenSince`]).
 fn refused_for_good(e: &anyhow::Error) -> bool {
-    crate::limits::LimitReached::of(e).is_some() || e.chain().any(|c| c.is::<crate::AboutRefused>())
+    crate::limits::LimitReached::of(e).is_some()
+        || e.chain()
+            .any(|c| c.is::<crate::AboutRefused>() || c.is::<ForgottenSince>())
 }
+
+/// A held record that says what its person forgot since it was made ([`outdated`]): never written.
+#[derive(Debug)]
+struct ForgottenSince;
+
+impl std::fmt::Display for ForgottenSince {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("part of its conversation was forgotten since it was made")
+    }
+}
+
+impl std::error::Error for ForgottenSince {}
 
 /// Commits the held transcripts ([`TRANSCRIPTS`]): one commit per catalog, scope and asker ([`commit_held`]), those
 /// groups [`TRANSCRIPT_GROUPS_AT_ONCE`] at a time, so a flush of a burst of one person's ends is one commit, as their
@@ -2394,7 +2414,16 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
         crate::rounds::tried("session_flush", of, commit_together(held)).await
     };
     match commit(&group).await {
-        Ok(()) => group.into_iter().map(|(k, t)| (k, t, Ok(()))).collect(),
+        Ok(outdated) => group
+            .into_iter()
+            .map(|(k, t)| {
+                let r = match outdated.contains(&k.2) {
+                    true => Err(ForgottenSince.into()),
+                    false => Ok(()),
+                };
+                (k, t, r)
+            })
+            .collect(),
         Err(e) if group.len() == 1 => {
             let (k, t) = group.into_iter().next().expect("one");
             vec![(k, t, Err(e))]
@@ -2407,7 +2436,11 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
             );
             let mut done = vec![];
             for one in group {
-                let r = commit(std::slice::from_ref(&one)).await;
+                let r = match commit(std::slice::from_ref(&one)).await {
+                    Ok(outdated) if outdated.is_empty() => Ok(()),
+                    Ok(_) => Err(ForgottenSince.into()),
+                    Err(e) => Err(e),
+                };
                 done.push((one.0, one.1, r));
             }
             done
@@ -2418,9 +2451,13 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
 /// Commits `group` in one commit, each under its [`one_write`] turn, but those main holds already but for their time
 /// ([`Store::held_but_time`], as [`commit_unless_held`] checks one) and those no longer held once their turn comes:
 /// a delete naming one wrote it first ([`commit_named`]) and may have deleted it since, so it isn't written again.
-async fn commit_together(group: &[(Key, HeldTranscript)]) -> Result<()> {
+/// Answers the ids of those it didn't write because of what was forgotten since they were made ([`outdated`]).
+async fn commit_together(
+    group: &[(Key, HeldTranscript)],
+) -> Result<std::collections::HashSet<String>> {
+    let mut unwritten = std::collections::HashSet::new();
     let Some((_, first)) = group.first() else {
-        return Ok(());
+        return Ok(unwritten);
     };
     let (store, scope) = (&first.store, &first.scope);
     let mut ids: Vec<&str> = group.iter().map(|(k, _)| k.2.as_str()).collect();
@@ -2429,19 +2466,27 @@ async fn commit_together(group: &[(Key, HeldTranscript)]) -> Result<()> {
     for id in ids {
         turns.push(one_write(scope, id).await);
     }
-    let all: Vec<Episode> = {
+    let still: Vec<&HeldTranscript> = {
         let held = TRANSCRIPTS.lock();
         let still = group.iter().filter(|(k, _)| held.by_id.contains_key(k));
-        still.map(|(_, t)| (*t.ep).clone()).collect()
+        still.map(|(_, t)| t).collect()
     };
-    if all.is_empty() {
-        return Ok(());
+    if still.is_empty() {
+        return Ok(unwritten);
     }
+    let all: Vec<Episode> = still.iter().map(|t| (*t.ep).clone()).collect();
     let held = store.held_but_time(scope, &all).await?;
     let taken = taken(store, scope, &all).await?;
+    let made = still
+        .iter()
+        .map(|t| (&*t.ep, t.session.as_str(), t.asker.as_str(), &t.forgot));
+    unwritten = outdated(store, scope, made).await?;
     let rest: Vec<Episode> = all
         .into_iter()
-        .filter(|e| !held.contains(&e.episode_id) && !taken.contains(&e.episode_id))
+        .filter(|e| {
+            let id = &e.episode_id;
+            !held.contains(id) && !taken.contains(id) && !unwritten.contains(id)
+        })
         .collect();
     if !held.is_empty() {
         eprintln!(
@@ -2453,7 +2498,7 @@ async fn commit_together(group: &[(Key, HeldTranscript)]) -> Result<()> {
         store.commit_record(scope, &first.asker, &rest).await?;
         note_landed(store, scope, &rest);
     }
-    Ok(())
+    Ok(unwritten)
 }
 
 /// The episodes session row `l` names that a flush may hold back ([`TRANSCRIPTS`]): those its entry cites (its end's
@@ -3801,7 +3846,8 @@ async fn keep_conversation(
                 ep.occurred_at.max(deleted.map_or(i64::MIN, |t| t + 1))
             }
         };
-        hold_record(store, scope, who.user(), asked_at, id, ep).await?;
+        // Whole text comes here only where nothing of the conversation was forgotten ([`forgot_some`]).
+        hold_record(store, scope, who.user(), asked_at, id, ep, BTreeSet::new()).await?;
         s.conversation = Some(ep_id.into());
     }
     // The PRs it opened or pushed to so far, so what becomes of one finds the session while it is still open.
@@ -3851,6 +3897,98 @@ async fn taken(
         );
     }
     Ok(taken)
+}
+
+/// What their person forgot of session `id`'s conversation: every version of it kept whole ([`conversation_key`]) and
+/// every part of it ([`part_key`]) that its author forgot, under each id the session of `asker`'s goes by (a copy
+/// another server opened of it, [`named_copy`]). Not what a delete by source or retention took: what is sent after
+/// those is kept.
+pub(crate) fn forgotten(vis: &crate::Vis, id: &str, asker: &str) -> BTreeSet<String> {
+    let base = id
+        .rsplit_once('.')
+        .map(|(b, _)| b)
+        .filter(|b| named_copy(b, asker) == id)
+        .unwrap_or(id);
+    let mut out = BTreeSet::new();
+    for id in [base, &named_copy(base, asker)] {
+        let whole = conversation_key(id);
+        for (k, versions) in vis.document_versions(&whole) {
+            if k == whole || part_of(id, k).is_some() {
+                let gone = versions.into_iter().filter(|v| vis.is_forgotten(v));
+                out.extend(gone.map(String::from));
+            }
+        }
+    }
+    out
+}
+
+/// Whether some of session `id`'s conversation was forgotten ([`forgotten`]). From then on the memory takes no whole
+/// text of the session from its client (its conversation so far, its end's transcript): whole, it says again what was
+/// forgotten, and nothing in it tells which of it that is. A hook's part says which entries it holds, and is placed
+/// by them ([`placed`]). Checked as the text arrives, and again as what is held of it is written ([`outdated`]).
+///
+/// Read as a read of memory is ([`Store::lagging_visibility`]): no call waits for a build of what others just wrote, and
+/// a forget never lags.
+pub async fn forgot_some(store: &Store, scope: &Scope, asker: &str, id: &str) -> Result<bool> {
+    let vis = store.lagging_visibility(scope, MAIN).await?;
+    Ok(!forgotten(&vis, id, asker).is_empty())
+}
+
+/// What a client is told whose text wasn't kept ([`forgot_some`]).
+pub const NOT_KEPT: &str = "The conversation sent with this call was not kept: part of this session was forgotten, \
+                            and the whole text could bring it back.";
+
+/// Those of `records` (each with its session, that session's asker, and what was forgotten of the session's
+/// conversation when the record was made, [`forgotten`]) made before something more of it was forgotten: they may say
+/// it. A part of the conversation is told by its entries instead ([`taken`]). Read from the tables as they are now:
+/// another server may have taken the forget.
+async fn outdated<'a>(
+    store: &Store,
+    scope: &Scope,
+    records: impl Iterator<Item = (&'a Episode, &'a str, &'a str, &'a BTreeSet<String>)>,
+) -> Result<std::collections::HashSet<String>> {
+    let whole: Vec<_> = records
+        .filter(|(e, ..)| e.document.as_deref().and_then(session_part).is_none())
+        .collect();
+    if whole.is_empty() {
+        return Ok(Default::default());
+    }
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    Ok(whole
+        .into_iter()
+        .filter(|(_, session, asker, knew)| !forgotten(&vis, session, asker).is_subset(knew))
+        .map(|(e, ..)| e.episode_id.clone())
+        .collect())
+}
+
+/// `ask`, a session's opening message, as a record of the session may say it: empty where it is in what was forgotten
+/// of the conversation (`forgot`), or where that can't be told (its text is gone, or was cut).
+async fn ask_unforgotten(
+    store: &Store,
+    scope: &Scope,
+    forgot: &BTreeSet<String>,
+    ask: &str,
+) -> String {
+    let said = words_of(ask);
+    if forgot.is_empty() || said.is_empty() {
+        return ask.to_string();
+    }
+    let texts = bodies(store, scope, forgot.iter().cloned().collect())
+        .await
+        .unwrap_or_default();
+    let in_it = |b: &Vec<u8>| {
+        let t = String::from_utf8_lossy(b);
+        at_cut(&t).is_some()
+            || t.chars().count() >= MAX_TRANSCRIPT
+            || words_of(&t).contains(&said)
+            || typed_in(&t, true)
+                .iter()
+                .any(|m| same_message(&words_of(&m.said), &said))
+    };
+    match texts.len() < forgot.len() || texts.values().any(in_it) {
+        true => String::new(),
+        false => ask.to_string(),
+    }
 }
 
 /// Commits `ep`, the engine's record of a session (its conversation so far, its transcript), on main, unless main
@@ -4672,6 +4810,10 @@ async fn last_kept(
     if let Some(t) = stitched(store, scope, Some(&who), id).await? {
         return Ok(Some(t));
     }
+    // Some of it forgotten, only its parts tell what is left.
+    if forgot_some(store, scope, asker, id).await? {
+        return Ok(None);
+    }
     // A whole conversation held for the next flush is newer than main's.
     let whole = conversation_key(id);
     if let Some((_, ep)) = held_conversation(store, scope, Some(&who), id)
@@ -4755,6 +4897,15 @@ fn reopen_idle(l: &mut Logged) -> bool {
     true
 }
 
+/// What [`keep`] took of a conversation.
+pub struct Took {
+    /// How far main has it ([`Fired::kept_to`]).
+    pub kept_to: Option<u64>,
+    /// Of a session some of whose conversation was forgotten, the text it kept: what it left out may be that. None
+    /// where nothing was forgotten.
+    pub said: Option<String>,
+}
+
 /// Keeps `conversation` as session `id`'s conversation so far, with no model call: a harness's Stop hook sends it
 /// every few minutes, so a long session the server ends idle still has its conversation, and a session it ended
 /// idle while its owner was away reopens ([`reopen_idle`]). The name its harness gave the conversation so far
@@ -4762,7 +4913,8 @@ fn reopen_idle(l: &mut Logged) -> bool {
 /// usage of its own (one the server ends idle) keeps that.
 ///
 /// Of a hook's `part`, what the memory doesn't have yet ([`placed`]). Answers how far main has the conversation from
-/// where that part starts, where the hook's next part is to start; what is only held isn't said to be kept.
+/// where that part starts, where the hook's next part is to start ([`Took::kept_to`]); what is only held isn't said to
+/// be kept.
 #[allow(clippy::too_many_arguments)]
 pub async fn keep(
     store: &Store,
@@ -4774,7 +4926,7 @@ pub async fn keep(
     part: Option<Part>,
     name: Option<String>,
     usage: Option<crate::session_usage::Usage>,
-) -> Result<Option<u64>> {
+) -> Result<Took> {
     // A session's parts one at a time: each is placed after those before it.
     let _turn = match part {
         Some(_) => Some(one_write(scope, &conversation_key(id)).await),
@@ -4807,6 +4959,16 @@ pub async fn keep(
     // more conversation does.
     let mut kept = false;
     let fill = fill.map(|(p, t, at)| (t, Some(p), at));
+    let left = match part {
+        Some(_) => forgot_some(store, scope, who.user(), id).await?,
+        None => false,
+    };
+    let said = left.then(|| {
+        let took = [&fill, &gain].into_iter().flatten();
+        took.map(|(t, ..)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
     for (said, part, arrived) in [fill, gain].into_iter().flatten() {
         kept |= Box::pin(keep_conversation(
             store,
@@ -4829,7 +4991,7 @@ pub async fn keep(
         ))
         .await?;
     }
-    Ok(kept_to)
+    Ok(Took { kept_to, said })
 }
 
 /// The note of situation `k`, as the caller may read it.
@@ -6300,7 +6462,10 @@ pub fn discarded(l: &Logged) -> bool {
 /// ([`hold_transcript`]): the episode id the entry names is the one the flush commits, and what reads it meanwhile
 /// reads it from the buffer ([`bodies`]). With its `claim` ([`claim_end`], a caller's end; the idle sweep, one
 /// session at a time, has none), the transcript is read and built only in one of the [`ends_at_once`], refused for
-/// now ([`EndBusy`]) when none frees up.
+/// now ([`EndBusy`]) when none frees up. Where some of its conversation was forgotten, neither the transcript nor the
+/// task it is sent is taken ([`forgot_some`]): its record is what is left of the hook's parts, or with none the
+/// message it was opened with, unless that was forgotten too ([`ask_unforgotten`]). Whether it left a transcript out
+/// so, beside the entry.
 pub async fn end(
     store: &Store,
     scope: &Scope,
@@ -6309,7 +6474,7 @@ pub async fn end(
     mut l: Logged,
     args: &Value,
     claim: Option<EndClaim>,
-) -> Result<Logged> {
+) -> Result<(Logged, bool)> {
     let id = l.answer_id.clone();
     // Its owner ending a session the server ended idle, with the transcript: the whole transcript replaces the idle
     // end's. The sweep (no arguments) never reopens one, nor does an end with no transcript to replace it with.
@@ -6371,13 +6536,16 @@ pub async fn end(
     crate::phases::mark("end: transcript");
     let last = s.conversation.take().map(String::from);
     // A hook's parts, where it sent them, stitched: the row points at the last alone.
-    let parted = match discard || text(args, "transcript").is_some() {
+    let forgot = forgotten(&*store.visibility(scope, MAIN).await?, &id, asker);
+    let given = text(args, "transcript").filter(|_| forgot.is_empty());
+    let unkept = !forgot.is_empty() && text(args, "transcript").is_some();
+    let parted = match discard || given.is_some() {
         true => None,
         false => stitched(store, scope, Some(&reader(asker, &s.acl)), &id).await?,
     };
-    let transcript = match (text(args, "transcript"), last) {
+    let transcript = match (given, last) {
         _ if discard => None,
-        _ if parted.is_some() => parted,
+        _ if parted.is_some() || !forgot.is_empty() => parted,
         (Some(t), _) => Some(crate::hook::redact(&tail(t, MAX_TRANSCRIPT))),
         // Only ever an episode id (64 hex digits) the session wrote: anything else is no conversation.
         (None, Some(e))
@@ -6444,15 +6612,16 @@ pub async fn end(
     // One ended idle names none: the first thing its conversation has the user say stands in.
     if l.question.trim().is_empty()
         && let Some(t) = text(args, "task")
-            .filter(|t| an_ask(t))
+            .filter(|t| forgot.is_empty() && an_ask(t))
             .or_else(|| transcript.as_deref().and_then(first_said))
     {
         l.question = crate::hook::redact(&mentions_plain(&head(request_of(t), MAX_CONTEXT))).into();
     }
     // A session that kept no conversation (a client without hooks whose agent never ended it) keeps the message it
     // was opened with: its request, which the person's next message grades.
+    let asked = ask_unforgotten(store, scope, &forgot, &l.question).await;
     let transcript = match transcript {
-        None if !discard => opening_transcript(&l),
+        None if !discard => opening_transcript(&asked),
         t => t,
     };
     // A conversation the harness held with itself (the Codex app's suggestion and memory threads): its first
@@ -6501,15 +6670,7 @@ pub async fn end(
     });
     if let Some(t) = &transcript {
         let repo = repo_arg(args);
-        let mut ep = transcript_episode(
-            signed,
-            &id,
-            &l.question,
-            t,
-            outcome,
-            &s.acl,
-            repo.as_deref(),
-        );
+        let mut ep = transcript_episode(signed, &id, &asked, t, outcome, &s.acl, repo.as_deref());
         if let Some(at) = occurred {
             ep.occurred_at = at;
         }
@@ -6519,7 +6680,7 @@ pub async fn end(
             return Err(limit.into());
         }
         let kept = ep.episode_id.clone();
-        hold_transcript(store, scope, asker, &l, ep).await?;
+        hold_transcript(store, scope, asker, &l, ep, forgot).await?;
         Arc::make_mut(&mut l.episodes).push(kept);
     }
     l.answer = outcome.map(|o| head(o, MAX_OUTCOME).into());
@@ -6641,7 +6802,7 @@ pub async fn end(
             "sessions {scope}: {repo}#{n} {kind} in session {id}: {reached} other sessions of {asker}"
         );
     }
-    Ok(l)
+    Ok((l, unkept))
 }
 
 /// The repository of `asker`'s PR `number` a merge named none of (gh run in its checkout): the one their sessions
@@ -7056,6 +7217,12 @@ pub async fn judge(
     // Ended with none: the conversation it last kept, where its row lost the pointer to it (ended before `end` read
     // it from its document), is its transcript, kept as its end would have kept it once judged.
     let mut recovered = None;
+    let forgot = forgotten(
+        &*store.visibility(scope, MAIN).await?,
+        &l.answer_id,
+        &l.asker,
+    );
+    let asked = ask_unforgotten(store, scope, &forgot, &l.question).await;
     let kept = match kept {
         Some(k) => Some(k),
         None => last_kept(store, scope, &l.asker, &s.acl, &l.answer_id)
@@ -7065,7 +7232,7 @@ pub async fn judge(
                     Some(t) if l.question.trim().is_empty() => {
                         crate::hook::redact(&head(t, MAX_CONTEXT))
                     }
-                    _ => l.question.to_string(),
+                    _ => asked.clone(),
                 };
                 let ep = transcript_episode(signed, &l.answer_id, &task, &c, None, &s.acl, None);
                 let k = (
@@ -7147,6 +7314,14 @@ pub async fn judge(
         return Ok(fresh);
     }
     if let Some((ep, task, c)) = recovered {
+        // Some of it forgotten while the judge read it: judged again, from what is left.
+        let made = (&ep, l.answer_id.as_str(), l.asker.as_str(), &forgot);
+        if !outdated(store, scope, std::iter::once(made))
+            .await?
+            .is_empty()
+        {
+            return Ok(fresh);
+        }
         commit_unless_held(store, scope, &fresh.asker, &ep).await?;
         Arc::make_mut(&mut fresh.episodes).push(ep.episode_id);
         crate::session_prs::merge(Arc::make_mut(&mut fs.prs), crate::session_prs::links_in(&c));
@@ -8577,7 +8752,7 @@ pub async fn sweep(
             let signed = signed(&asker);
             let ending = end(store, scope, &asker, &signed, l, &Value::Null, None);
             match crate::rounds::tried("sessions", &id, ending).await {
-                Ok(l) => {
+                Ok((l, _)) => {
                     done.ended += 1;
                     l
                 }
