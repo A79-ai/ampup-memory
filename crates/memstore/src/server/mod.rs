@@ -11541,7 +11541,13 @@ async fn handle(
             let served = served.map(|s| served_json(&s));
             logged(served.as_ref().map_err(|_| ()), Some(id));
             return Ok(match served {
-                Ok(served) => {
+                Ok(mut served) => {
+                    let (args, unkept) =
+                        without_unkept(&store, &scope, &who, Some(id), &args).await;
+                    if unkept {
+                        served["forgotten"] = json!(true);
+                        served["why"] = json!(crate::sessions::NOT_KEPT);
+                    }
                     let suggestions =
                         public_suggestions(&store, &scope, &who, Some(id), &args).await;
                     reply(
@@ -22249,6 +22255,14 @@ async fn session_advice(
     {
         return Ok(std::sync::Arc::new(Served::None));
     }
+    // Of a session some of which was forgotten, the whole conversation is read by nothing here: not kept, no note
+    // drawn from it, and in no model's prompt (which the training log and an operator's traces keep).
+    let whole = conversation.or(seen);
+    let (conversation, seen) =
+        match unkept(store, session.scope(), who, &l.answer_id, whole).await? {
+            true => (None, None),
+            false => (conversation, seen),
+        };
     // Where in the session the question came, read before it names the task: its first request, a later message
     // (with `seen`, the conversation it was asked in), or the agent's own words.
     let place = match agent {
@@ -22436,6 +22450,13 @@ async fn session_moment(
     .await?;
     crate::phases::mark("session active");
     recorder_writes(via, &l)?;
+    // As [`session_advice`] reads it: a step is still a step, with no conversation to read it in.
+    let whole = conversation.or(step);
+    let (conversation, step) =
+        match unkept(store, session.scope(), who, &l.answer_id, whole).await? {
+            true => (None, step.map(|_| "")),
+            false => (conversation, step),
+        };
     // A hook's step (`decide`): the lines of the served notes that fit the step, not the note again.
     if let Some(step) = step {
         // A step whose last message is no one's ([`crate::sessions::an_ask`]: a compacted conversation's summary, a
@@ -23251,6 +23272,10 @@ async fn advise_tool(
         _ => text,
     };
     crate::phases::mark("late checked");
+    // What reads the call's conversation from here on, and what its answer says, once its session is known.
+    let sid = resolved.as_deref().or(id);
+    let (args, unkept) = without_unkept(store, scope, who, sid, args).await;
+    let args = &args;
     // The public catalog is optional. Its holdout check can read the session log again, and its
     // judge has its own model call. Neither should extend a hook's wait or delay learned advice past it.
     let suggest = public_suggestions(
@@ -23277,7 +23302,11 @@ async fn advise_tool(
         }
     );
     crate::phases::mark("suggestions");
-    let text = crate::public_capabilities::append_text(text, &suggestions, args);
+    let mut text = crate::public_capabilities::append_text(text, &suggestions, args);
+    // An event's answer says so itself ([`session_fire`]); a hook's step sends its conversation to be read, not kept.
+    if unkept && asks {
+        text = format!("{text}\n\n{}", crate::sessions::NOT_KEPT);
+    }
     // A session this call opened (the agent skipped start_session) named its task: none are owed in it.
     if id.is_none()
         && let Some(r) = resolved.as_deref()
@@ -23678,6 +23707,42 @@ async fn get_advice_step(
     }
 }
 
+/// Whether `text`, a conversation sent whole, is one the memory takes nothing of: `who`'s session `id` has some of it
+/// forgotten (`crate::sessions::forgot_some`).
+async fn unkept(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    text: Option<&str>,
+) -> Result<bool> {
+    if text.is_none_or(|t| t.trim().is_empty()) {
+        return Ok(false);
+    }
+    crate::sessions::forgot_some(store, scope, who.user(), id).await
+}
+
+/// `args` as a call that sent its conversation whole goes on with it once its session's step is done, and whether the
+/// text wasn't kept ([`unkept`]): without it then. One that can't be told now goes on without it too.
+async fn without_unkept(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: Option<&str>,
+    args: &Value,
+) -> (Value, bool) {
+    let mut args = args.clone();
+    let text = args["conversation_so_far"].as_str();
+    let left_out = match id {
+        Some(id) => unkept(store, scope, who, id, text).await,
+        None => Ok(false),
+    };
+    if !matches!(left_out, Ok(false)) {
+        args["conversation_so_far"] = Value::Null;
+    }
+    (args, left_out.unwrap_or(false))
+}
+
 /// An event in session `id`'s run (`crate::sessions::fire`): the op the note it was served says, if any. A hook's
 /// `part` of the conversation (what its transcript gained between two entries) is kept as one, and a stop says how
 /// far the conversation is committed.
@@ -23739,16 +23804,27 @@ async fn session_fire(
         }
         return Ok(answered);
     }
+    // Of a session some of which was forgotten, a conversation sent whole isn't kept, and a stop says so; its name
+    // and usage still are.
+    let whole = conversation.filter(|_| part.is_none());
+    let unkept = unkept(store, session.scope(), who, &l.answer_id, whole).await?;
+    let conversation = match unkept {
+        true => Some(""),
+        false => conversation,
+    };
     // A stop that sends a part answers once it is held ([`get_advice_tool`]).
-    if event.kind == "stop" && part.is_none() {
+    if event.kind == "stop" && part.is_none() && !unkept {
         stop_checked();
     }
     // The conversation so far, with the event (a harness's Stop sends it every few minutes): kept, with no model
     // call, and the row read again so steps that landed while it was kept aren't lost.
     let mut kept_to = None;
-    if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
+    if let Some(c) = conversation
+        .map(str::trim)
+        .filter(|c| !c.is_empty() || unkept)
+    {
         let signed = provenance(who, "");
-        kept_to = Box::pin(crate::sessions::keep(
+        let took = Box::pin(crate::sessions::keep(
             store,
             session.scope(),
             who,
@@ -23760,15 +23836,21 @@ async fn session_fire(
             usage,
         ))
         .await?;
+        kept_to = took.kept_to;
         l = Box::pin(crate::sessions::find(store, session.scope(), who, id)).await?;
         // The person's messages in it: the preferences in them are kept ([`crate::keep`]).
         if keep {
-            crate::sessions::keep_later(store, session.scope(), &l, &signed, c, true);
+            let said = took.said.as_deref().unwrap_or(c);
+            crate::sessions::keep_later(store, session.scope(), &l, &signed, said, true);
         }
     }
     if event.kind == "stop" {
-        return crate::sessions::stopped(&l)
-            .map(|f| json!(crate::sessions::Fired { kept_to, ..f }));
+        return crate::sessions::stopped(&l).map(|mut f| {
+            if unkept {
+                f.text = crate::sessions::NOT_KEPT.into();
+            }
+            json!(crate::sessions::Fired { kept_to, ..f })
+        });
     }
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError(NO_ROUTER.into()).into());
@@ -23847,12 +23929,13 @@ async fn end_session(
     let l = crate::sessions::find_in(store, scope, who, &resolved, read).await?;
     recorder_writes(via, &l)?;
     let signed = provenance(who, "");
-    let l = crate::sessions::end(store, scope, who.user(), &signed, l, args, Some(claim)).await?;
+    let (l, unkept) =
+        crate::sessions::end(store, scope, who.user(), &signed, l, args, Some(claim)).await?;
     // Ended: out of the live feed at once, not when its last heartbeat goes stale.
     state.live.end(scope, who, &resolved);
     state.live.end(scope, who, id);
     // The person's messages in its transcript the session hasn't read yet: the preferences in them are kept.
-    if args["keep"].as_bool() != Some(false) {
+    if args["keep"].as_bool() != Some(false) && !unkept {
         let t = args["transcript"].as_str().unwrap_or_default();
         crate::sessions::keep_later(store, scope, &l, &signed, t, true);
     }
@@ -23870,7 +23953,12 @@ async fn end_session(
             }
         }
     }
-    Ok(json!({"session_id": id, "ended": true, "served": served}))
+    let mut v = json!({"session_id": id, "ended": true, "served": served});
+    if unkept {
+        v["forgotten"] = json!(true);
+        v["why"] = json!(crate::sessions::NOT_KEPT);
+    }
+    Ok(v)
 }
 
 /// The session `id` stands for, for `who` (`crate::sessions::open_named`): a session's own id, or a name the caller

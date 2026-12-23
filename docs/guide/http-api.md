@@ -43,6 +43,9 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   version of that document.
 - `/sessions/end` and `/advice` in a session: only the person who started the session may use it; anyone else
   gets 404.
+- Once any of a session's conversation is forgotten, the memory keeps no whole text of that session again: a
+  `conversation_so_far` sent whole, or the `transcript` of its end, is left out, and the end's record is written from
+  the parts that are left. The answer says so: `{"forgotten": true, "why"}`, in `text` for a stop event.
 - `/sessions/live` is a session's heartbeat for the live feed: the tool its agent ran and on what (`target`, a file's
   path or a command's first word). Only the session's owner sends one (anyone else's gets 404), and who started it,
   its harness and its repository come from the session's own record. It is kept in the server's memory alone, for
