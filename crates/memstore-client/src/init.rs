@@ -57,6 +57,12 @@ const SIGNAL_ENDPOINTS: [&str; 2] = [
     "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
 ];
 
+/// The headers of one signal, as [`HEADERS`] is of both.
+const SIGNAL_HEADERS: [&str; 2] = [
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+];
+
 /// What `init` does.
 #[derive(Debug, Default)]
 pub struct Options {
@@ -370,6 +376,43 @@ fn our_helper(v: &str) -> bool {
     v.contains(" otel-headers ")
 }
 
+/// Where an export `init` turned on goes: the server and org its helper names, or for an older `init`'s, with its key in
+/// the settings, their endpoint and the mark's org (else the one in use).
+fn export_target(doc: &Value) -> Option<(String, String)> {
+    let env = env_of(doc);
+    let (_, org, set) = mark_parts(&env)?;
+    if let Some((_, args)) = doc[HELPER]
+        .as_str()
+        .and_then(|h| h.split_once(" otel-headers "))
+    {
+        let (server, org) = args.split_once(" --org ")?;
+        return Some((server.trim().to_string(), org.trim().to_string()));
+    }
+    set.iter().find(|s| *s == HEADERS)?;
+    let ours = env
+        .get(HEADERS)
+        .and_then(Value::as_str)
+        .is_some_and(our_key);
+    let server = env.get(ENDPOINT).and_then(Value::as_str).filter(|_| ours)?;
+    let org = org.or_else(|| Config::load().ok()?.context().get("org").map(String::from))?;
+    Some((server.trim_end_matches('/').to_string(), org))
+}
+
+/// Whether headers are an ingest key's, as an older `init` wrote them.
+fn our_key(v: &str) -> bool {
+    v.starts_with(&format!("Authorization=Bearer {}", crate::KEY_PREFIX))
+}
+
+/// Whether a setting [`MARK`] names still holds what `init` wrote, `server` being where its export went: a value the
+/// person changed since is theirs.
+fn init_wrote(name: &str, value: &str, server: Option<&str>) -> bool {
+    match name {
+        HEADERS => our_key(value),
+        ENDPOINT => server.is_some_and(|s| s.trim_end_matches('/') == value.trim_end_matches('/')),
+        _ => otel_env("").iter().any(|(k, w)| *k == name && w == value),
+    }
+}
+
 /// The ingest key an older `init` wrote into the settings, by name, where it is still there: replaced by the helper
 /// and revoked.
 fn old_key(settings: &Path) -> Option<String> {
@@ -379,7 +422,7 @@ fn old_key(settings: &Path) -> Option<String> {
     let ours = env
         .get(HEADERS)
         .and_then(Value::as_str)
-        .is_some_and(|v| v.starts_with(&format!("Authorization=Bearer {}", crate::KEY_PREFIX)));
+        .is_some_and(our_key);
     (set.iter().any(|s| s == HEADERS) && ours)
         .then_some(name)
         .flatten()
@@ -394,15 +437,16 @@ fn otel_edit(settings: &Path, server: &str, org: &str, dry: bool) -> Result<Opti
     }
     let mut env = env_of(&doc);
     let mut set: Vec<String> = mark_of(&env).map(|(_, s)| s).unwrap_or_default();
+    // What the person changed since is theirs: kept, and no longer marked.
+    let went = export_target(&doc).map(|(s, _)| s);
+    set.retain(|s| {
+        env.get(s)
+            .and_then(Value::as_str)
+            .is_none_or(|v| init_wrote(s, v, went.as_deref()))
+    });
     // An older install's ingest key: the helper sends the person's sign-in instead.
     if set.iter().any(|s| s == HEADERS) {
-        if env
-            .get(HEADERS)
-            .and_then(Value::as_str)
-            .is_some_and(|v| v.starts_with(&format!("Authorization=Bearer {}", crate::KEY_PREFIX)))
-        {
-            env.remove(HEADERS);
-        }
+        env.remove(HEADERS);
         set.retain(|s| s != HEADERS);
     }
     let mut kept = vec![];
@@ -445,16 +489,12 @@ fn otel_remove(settings: &Path, server: Option<&str>, dry: bool) -> Result<Optio
     let Some((name, set)) = mark_of(&env) else {
         return Ok(None);
     };
+    let went = export_target(&doc)
+        .map(|(s, _)| s)
+        .or(server.map(String::from));
     for s in &set {
-        let ours = match (s.as_str(), env.get(s).and_then(Value::as_str)) {
-            (HEADERS, Some(v)) => {
-                v.starts_with(&format!("Authorization=Bearer {}", crate::KEY_PREFIX))
-            }
-            (ENDPOINT, Some(v)) => server.is_none_or(|w| w.trim_end_matches('/') == v),
-            (n, Some(v)) => otel_env("").iter().any(|(k, w)| *k == n && w == v),
-            (_, None) => false,
-        };
-        if ours {
+        let v = env.get(s).and_then(Value::as_str);
+        if v.is_some_and(|v| init_wrote(s, v, went.as_deref())) {
             env.remove(s);
         }
     }
@@ -506,34 +546,60 @@ fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
     }
     let doc = hook_install::read_json(settings).unwrap_or(Value::Null);
     let env = env_of(&doc);
-    let ours: Vec<String> = mark_of(&env).map(|(_, s)| s).unwrap_or_default();
-    // Claude Code hands its commands the settings' `env`: an endpoint `init` set there, as this session started with it,
-    // is not the person's own.
-    let shell_ours = std::env::var(MARK).is_ok_and(|m| {
-        m.split(';')
-            .filter_map(|p| p.strip_prefix("set="))
-            .any(|s| s.split(',').any(|k| k == ENDPOINT))
-    });
+    let set: Vec<String> = mark_of(&env).map(|(_, s)| s).unwrap_or_default();
+    let went = export_target(&doc).map(|(s, _)| s);
+    // Claude Code hands its commands the settings' `env`: what `init` set there, as this session started with it, is
+    // not the person's own.
+    let shell_set: Vec<String> = std::env::var(MARK)
+        .ok()
+        .and_then(|m| {
+            m.split(';')
+                .find_map(|p| p.strip_prefix("set="))
+                .map(|s| s.split(',').map(String::from).collect())
+        })
+        .unwrap_or_default();
+    let theirs = |k: &str| -> Vec<(String, &'static str)> {
+        let file = env
+            .get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !(set.iter().any(|s| s == k) && init_wrote(k, v, went.as_deref())));
+        let shell = std::env::var(k)
+            .ok()
+            .filter(|v| !v.is_empty() && !shell_set.iter().any(|s| s == k));
+        file.map(|v| (v.to_string(), "settings"))
+            .into_iter()
+            .chain(shell.map(|v| (v, "your shell's environment")))
+            .collect()
+    };
     let mut elsewhere = vec![];
     if let Some(h) = doc[HELPER].as_str().filter(|h| !our_helper(h)) {
         elsewhere.push(format!("{HELPER}={h} (settings)"));
     }
     for k in std::iter::once(ENDPOINT).chain(SIGNAL_ENDPOINTS) {
-        let in_file = env
-            .get(k)
-            .and_then(Value::as_str)
-            .filter(|_| !ours.iter().any(|o| o == k));
-        let in_shell = std::env::var(k)
-            .ok()
-            .filter(|v| !v.is_empty() && !(shell_ours && k == ENDPOINT));
-        for (v, where_) in [
-            (in_file.map(String::from), "settings"),
-            (in_shell, "your shell's environment"),
-        ] {
-            if let Some(v) = v
-                && !v.trim_end_matches('/').starts_with(server)
-            {
-                elsewhere.push(format!("{k}={v} ({where_})"));
+        for (v, at) in theirs(k) {
+            if !v.trim_end_matches('/').starts_with(server) {
+                elsewhere.push(format!("{k}={v} ({at})"));
+            }
+        }
+    }
+    // Their own headers go with every export, to whatever endpoint: never on to ours. Named without the value, a secret.
+    for k in std::iter::once(HEADERS).chain(SIGNAL_HEADERS) {
+        for (_, at) in theirs(k) {
+            elsewhere.push(format!("{k} ({at})"));
+        }
+    }
+    // Set so the export is off, or so it can't reach an OTLP server over HTTP.
+    let fits: [(&str, fn(&str) -> bool); 4] = [
+        ("CLAUDE_CODE_ENABLE_TELEMETRY", |v| v == "1" || v == "true"),
+        ("OTEL_TRACES_EXPORTER", |v| v.contains("otlp")),
+        ("OTEL_LOGS_EXPORTER", |v| v.contains("otlp")),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", |v| v.starts_with("http/")),
+    ];
+    for (k, fit) in fits {
+        for (v, at) in theirs(k) {
+            // The settings' `env` comes before the shell's, so only what the settings leave out is the shell's to say.
+            if !fit(&v) && at == "settings" {
+                elsewhere.push(format!("{k}={v} ({at})"));
             }
         }
     }
@@ -541,7 +607,7 @@ fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     Ok(Some(format!(
-        "  it already goes elsewhere: {}.\n  init doesn't overwrite that. To send to both, point Claude Code at an \
+        "  your own settings decide it: {}.\n  They aren't overwritten. To send to both, point Claude Code at an \
          OpenTelemetry Collector whose\n  pipelines have two otlphttp exporters, yours and AmpUp Memory's:\n    \
          exporters:\n      otlphttp/yours: {{endpoint: <your endpoint>}}\n      otlphttp/ampup: {{endpoint: {server}, \
          headers: {{Authorization: \"Bearer <an ingest key of the org>\"}}}}\n    service:\n      pipelines:\n        traces: \
@@ -980,9 +1046,13 @@ struct OwnKey {
 }
 
 impl OwnKey {
-    /// Good for the person signed in to its org now, and not about to expire.
+    /// Known to be the person's who is signed in to its org now, and not about to expire.
     fn good(&self, user: Option<&str>) -> bool {
-        self.expires_at > now_secs() + KEY_RENEW_SECS && !self.anothers(user)
+        self.fresh() && user.is_some() && self.user.as_deref() == user
+    }
+
+    fn fresh(&self) -> bool {
+        self.expires_at > now_secs() + KEY_RENEW_SECS
     }
 
     fn anothers(&self, user: Option<&str>) -> bool {
@@ -999,12 +1069,14 @@ fn signed_in_as(server: &str, org: &str) -> Option<String> {
         .filter(|u| !u.is_empty())
 }
 
+/// The key kept for `server` and `org`, whoever's it is.
+fn key_of(server: &str, org: &str) -> Option<OwnKey> {
+    serde_json::from_value(read_keys().remove(&keys_slot(server, org))?).ok()
+}
+
 /// Whether a key for `server` and `org` is kept here that the person signed in can go on using.
 fn kept_key(server: &str, org: &str) -> bool {
-    read_keys()
-        .get(&keys_slot(server, org))
-        .and_then(|v| serde_json::from_value::<OwnKey>(v.clone()).ok())
-        .is_some_and(|k| k.good(signed_in_as(server, org).as_deref()))
+    key_of(server, org).is_some_and(|k| k.good(signed_in_as(server, org).as_deref()))
 }
 
 fn now_secs() -> i64 {
@@ -1103,11 +1175,12 @@ pub async fn otel_headers(server: &str, org: &str) -> Result<()> {
         .and_then(|v| serde_json::from_value(v.clone()).ok());
     let user = signed_in_as(server, org);
     let k = match kept {
-        Some(k) if k.good(user.as_deref()) => k,
         // Someone else's: this session is never sent as theirs, nor as this person's before they said yes to it.
         Some(k) if k.anothers(user.as_deref()) => bail!(
             "the telemetry key here is another person's: `ampup-memory-client telemetry on` makes yours"
         ),
+        // One from before keys said whose they are goes on until the next sign-in, which asks and replaces it.
+        Some(k) if k.fresh() => k,
         Some(k) => own_key(server, org, false).await.unwrap_or(k),
         None => {
             bail!("no personal ingest key for {org} on {server}: run `ampup-memory-client init`")
