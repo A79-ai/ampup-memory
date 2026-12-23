@@ -214,7 +214,8 @@ at claude.ai (**Organization settings > Claude Code > Managed settings**; per gr
 ampup-memory-client managed-settings                  # --no-telemetry: the plugin and the org alone
 ```
 
-They install the plugin, name the server and org, and turn the export on. Each person still runs `/ampup-memory:login` once:
+They install the plugin, name the server and org, and turn the export on. Claude Code installs the plugin in the background of
+the first session that has the settings, so each person restarts it once, then runs `/ampup-memory:login` once:
 their first session after it makes their own ingest key, so what they send is read by them and the org's admins, as when
 they turn it on themselves, and no key is in the settings. Until they sign in, nothing is sent. `/ampup-memory:login` doesn't
 ask them about telemetry then; it says that the organization sends it and what it carries. A person can't turn it off, and

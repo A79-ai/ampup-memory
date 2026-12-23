@@ -224,7 +224,8 @@ pub fn managed_settings(export: bool) -> Result<()> {
     println!("{doc:#}");
     eprintln!(
         "\nPaste it into Claude Code's managed settings (claude.ai: Organization settings > Claude Code > Managed \
-         settings; an Owner can), merged with what is there. Each person then runs /ampup-memory:login once.{}",
+         settings; an Owner can), merged with what is there. Each person then restarts Claude Code once, which loads the plugin, and runs \
+         /ampup-memory:login once.{}",
         match export {
             true => format!(
                 "\nNobody is asked about telemetry then, so tell people what is sent. {CARRIES}"
