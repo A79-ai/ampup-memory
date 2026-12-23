@@ -21042,15 +21042,15 @@ fn advice_procedures(args: &Value) -> Result<Option<bool>, ()> {
 
 /// `/admin {op: "advice_as", org, user, question, at?, team?, max_chars?, format?, procedures?}`: what `POST /advice`
 /// with no session answers `member` for `question` in `scope` (`situation`, `advice`, `skills`, their own note's
-/// `own_situation`, `shortlist`, `leads`, `scripts`, and as `advice_scope` what `/advice` calls `scope`, the other
+/// `own_situation`, `shortlist`, `leads`, and as `advice_scope` what `/advice` calls `scope`, the other
 /// scope a line came from), as memory stood at `at` (an RFC 3339 time or a pin, as
 /// `x-memstore-at` takes them) or now; and the notes they kept that bear on it, as their session's first ask hands
 /// them (`remembered_for_you`, theirs; `team_shared`, the team's, which a session of the holdout arm is not handed).
 /// Read as they read it: their id, the closure pushed for them and what is shared with the whole org.
 ///
 /// Strictly a read, through the same steps as `POST /advice` outside a session: no session is opened or found, no
-/// session id is passed on (so no holdout arm is drawn, nothing is recorded as served, handed or held back, and no
-/// script is marked seen), no lookup is traced into a session's row, and no advice call is logged for the member.
+/// session id is passed on (so no holdout arm is drawn and nothing is recorded as served, handed or held
+/// back), no lookup is traced into a session's row, and no advice call is logged for the member.
 async fn advice_as(
     state: &State,
     store: &Store,
