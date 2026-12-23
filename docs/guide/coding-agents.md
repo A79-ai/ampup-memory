@@ -145,7 +145,8 @@ values of `password=`, `token:` and similar).
 
 | Command | What it does |
 |---|---|
-| `/ampup-memory:login [<server>] [--org <org>]` | Signs in through the browser. |
+| `/ampup-memory:login [<server>] [--org <org>]` | Signs in through the browser, then asks, where they apply, whether to send Claude Code's telemetry to the org too and whether to index your last 30 days of sessions. |
+| `/ampup-memory:index [days]` | Indexes your last days of Claude Code sessions (30 unless you say) into the memory. |
 | `+` or `-` | Rates the session good or bad (typed alone as a prompt; never sent to Claude). |
 | `/ampup-memory:good [why]`, `/ampup-memory:bad [why]` | The same, with your reason. |
 | `/ampup-memory:outcome good\|bad [why]` | The same, as one command. |
@@ -184,7 +185,12 @@ OpenTelemetry export (its spans of each model call and tool call, with timings, 
 same server. Both are kept, and the session reads as one in Studio's Traces: the hooks' transcript stays the record,
 and the export fills in what the hooks don't see, sub-agents' calls among them.
 
-`ampup-memory-client init` does all of this in one go: it signs in, installs the plugin in Claude Code (and Codex),
+With the plugin installed, `/ampup-memory:login` offers it after the sign-in, says what it carries and who reads it, and turns
+it on only on a yes; a no is remembered. In a terminal, `ampup-memory-client telemetry` says whether it is on and what turning
+it on would change, `telemetry on` turns it on (or moves it to the org in use now) and `telemetry off` takes it out and
+revokes its key. Signing in to another org leaves it going where it went until you say yes to moving it.
+
+On a machine without the plugin, `ampup-memory-client init` does all of this in one go: it signs in, installs the plugin in Claude Code (and Codex),
 writes the settings below into the `env` of `~/.claude/settings.json` and sets its `otelHeadersHelper` to
 `ampup-memory-client otel-headers`, which hands Claude Code your personal ingest key: one `init` makes for you,
 signed in as yourself (no admin needed), that sends only your traces (`/v1/traces` and `/v1/logs`, nothing else, no

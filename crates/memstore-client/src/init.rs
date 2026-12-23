@@ -29,6 +29,8 @@ use crate::client::{self, Config};
 use crate::hook::Harness;
 use crate::hook_install::{self, Mcp, Preview};
 
+pub mod telemetry;
+
 /// The setting in Claude Code's `env` that marks what `init` added: `org=<org>;set=<names>` (an older install's
 /// also `key=<the ingest key's name>`).
 pub const MARK: &str = "AMPUP_MEMORY_OTEL_INIT";
@@ -42,6 +44,11 @@ const KEYS_FILE: &str = "otel-keys.json";
 /// A day short of the most a personal key may last, so a clock ahead of the server's doesn't ask for more.
 const KEY_LASTS_SECS: i64 = 364 * 86_400;
 const KEY_RENEW_SECS: i64 = 30 * 86_400;
+/// What the export carries and who reads it, said before anyone is asked to turn it on.
+const CARRIES: &str = "It carries each model and tool call's timings, tokens and cost, and also your prompts, the \
+                       tools' inputs and outputs and Claude's answers (as the plugin's transcript does), read by you \
+                       and the org's admins. Its copy of a session the plugin records is merged into that session and \
+                       costs nothing extra.";
 const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
 const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 /// The endpoints that send a signal elsewhere when set, whatever [`ENDPOINT`] says.
@@ -88,19 +95,16 @@ pub async fn run(o: Options) -> Result<()> {
 
     // OpenTelemetry, for Claude Code: one question, yes by default.
     let claude = hosts.contains(&Harness::ClaudeCode);
-    let settings = home.join(".claude/settings.json");
+    let settings = claude_settings(&home, o.path.is_some());
     let mut otel = claude && !o.no_otel;
     if otel {
         if let Some(why) = blocked(&settings, &server)? {
             println!("\nClaude Code's OpenTelemetry export stays as it is:\n{why}");
             otel = false;
         } else if !o.yes {
-            otel = yes_no(
-                "\nAlso send Claude Code's OpenTelemetry to the same org? It carries each model and tool call's \
-                 timings, tokens and cost, and also your prompts, the tools' inputs and outputs and Claude's answers \
-                 (as the plugin's transcript does), read by you and the org's admins. Its copy of a session the \
-                 plugin records is merged into that session and costs nothing extra. [Y/n] ",
-            )?;
+            otel = yes_no(&format!(
+                "\nAlso send Claude Code's OpenTelemetry to the same org? {CARRIES} [Y/n] "
+            ))?;
         }
     }
 
@@ -171,6 +175,15 @@ pub async fn run(o: Options) -> Result<()> {
         verify(&server, &org, otel).await?;
     }
     Ok(())
+}
+
+/// The settings Claude Code reads the export's from: under `CLAUDE_CONFIG_DIR` where that is set and no other home
+/// was named, else `~/.claude`.
+fn claude_settings(home: &Path, home_named: bool) -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty() && !home_named)
+        .map_or_else(|| home.join(".claude"), PathBuf::from)
+        .join("settings.json")
 }
 
 fn home(o: &Options) -> Result<PathBuf> {
@@ -494,6 +507,13 @@ fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
     let doc = hook_install::read_json(settings).unwrap_or(Value::Null);
     let env = env_of(&doc);
     let ours: Vec<String> = mark_of(&env).map(|(_, s)| s).unwrap_or_default();
+    // Claude Code hands its commands the settings' `env`: an endpoint `init` set there, as this session started with it,
+    // is not the person's own.
+    let shell_ours = std::env::var(MARK).is_ok_and(|m| {
+        m.split(';')
+            .filter_map(|p| p.strip_prefix("set="))
+            .any(|s| s.split(',').any(|k| k == ENDPOINT))
+    });
     let mut elsewhere = vec![];
     if let Some(h) = doc[HELPER].as_str().filter(|h| !our_helper(h)) {
         elsewhere.push(format!("{HELPER}={h} (settings)"));
@@ -503,7 +523,9 @@ fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
             .get(k)
             .and_then(Value::as_str)
             .filter(|_| !ours.iter().any(|o| o == k));
-        let in_shell = std::env::var(k).ok().filter(|v| !v.is_empty());
+        let in_shell = std::env::var(k)
+            .ok()
+            .filter(|v| !v.is_empty() && !(shell_ours && k == ENDPOINT));
         for (v, where_) in [
             (in_file.map(String::from), "settings"),
             (in_shell, "your shell's environment"),
@@ -546,7 +568,7 @@ fn managed_settings() -> Option<PathBuf> {
 
 /// `init --remove`: the plugin out of each agent, `init`'s export settings out of Claude Code's, and its key revoked.
 async fn remove(o: &Options, home: &Path, hosts: &[Harness]) -> Result<()> {
-    let settings = home.join(".claude/settings.json");
+    let settings = claude_settings(home, o.path.is_some());
     let ctx = Config::load()?.context();
     let server = o.server.clone().or(ctx.get("server").map(String::from));
     let org = o.org.clone().or(ctx.get("org").map(String::from));
@@ -597,7 +619,7 @@ async fn revoke(server: &str, org: &str, name: &str) {
     match client::call_on(server, Some(org), None, "POST", "/admin", Some(body)).await {
         Ok(_) => println!("Revoked the ingest key {name}."),
         Err(e) => println!(
-            "The ingest key {name} an older init made still works ({e:#}): an org admin revokes it with \
+            "The ingest key {name} still works ({e:#}): an org admin revokes it with \
              `ampup-memory apikey revoke {name} --org {org}`."
         ),
     }
@@ -951,6 +973,38 @@ struct OwnKey {
     key: String,
     /// Seconds since the epoch.
     expires_at: i64,
+    /// Whose it is, as their sign-in names them: another person signing in on this machine makes their own. None: made
+    /// before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+}
+
+impl OwnKey {
+    /// Good for the person signed in to its org now, and not about to expire.
+    fn good(&self, user: Option<&str>) -> bool {
+        self.expires_at > now_secs() + KEY_RENEW_SECS && !self.anothers(user)
+    }
+
+    fn anothers(&self, user: Option<&str>) -> bool {
+        matches!((self.user.as_deref(), user), (Some(a), Some(b)) if a != b)
+    }
+}
+
+/// Who is signed in to `org` on `server`.
+fn signed_in_as(server: &str, org: &str) -> Option<String> {
+    client::Credentials::load_for(server, Some(org))
+        .ok()
+        .flatten()
+        .map(|c| c.user)
+        .filter(|u| !u.is_empty())
+}
+
+/// Whether a key for `server` and `org` is kept here that the person signed in can go on using.
+fn kept_key(server: &str, org: &str) -> bool {
+    read_keys()
+        .get(&keys_slot(server, org))
+        .and_then(|v| serde_json::from_value::<OwnKey>(v.clone()).ok())
+        .is_some_and(|k| k.good(signed_in_as(server, org).as_deref()))
 }
 
 fn now_secs() -> i64 {
@@ -995,10 +1049,8 @@ async fn own_key(server: &str, org: &str, say: bool) -> Result<OwnKey> {
     let kept: Option<OwnKey> = read_keys()
         .get(&slot)
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    if let Some(k) = kept
-        .as_ref()
-        .filter(|k| k.expires_at > now_secs() + KEY_RENEW_SECS)
-    {
+    let user = signed_in_as(server, org);
+    if let Some(k) = kept.as_ref().filter(|k| k.good(user.as_deref())) {
         return Ok(k.clone());
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -1011,6 +1063,7 @@ async fn own_key(server: &str, org: &str, say: bool) -> Result<OwnKey> {
             uuid::Uuid::new_v4().simple()
         ),
         expires_at: now_secs() + KEY_LASTS_SECS,
+        user,
     };
     let body = json!({
         "op": "create_key",
@@ -1048,8 +1101,13 @@ pub async fn otel_headers(server: &str, org: &str) -> Result<()> {
     let kept: Option<OwnKey> = read_keys()
         .get(&keys_slot(server, org))
         .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let user = signed_in_as(server, org);
     let k = match kept {
-        Some(k) if k.expires_at > now_secs() + KEY_RENEW_SECS => k,
+        Some(k) if k.good(user.as_deref()) => k,
+        // Someone else's: this session is never sent as theirs, nor as this person's before they said yes to it.
+        Some(k) if k.anothers(user.as_deref()) => bail!(
+            "the telemetry key here is another person's: `ampup-memory-client telemetry on` makes yours"
+        ),
         Some(k) => own_key(server, org, false).await.unwrap_or(k),
         None => {
             bail!("no personal ingest key for {org} on {server}: run `ampup-memory-client init`")
