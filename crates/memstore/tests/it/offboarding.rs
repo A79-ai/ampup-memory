@@ -5958,7 +5958,8 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         );
     }
 
-    // Rows as a server might write them, each ended by its agent as the session's own is. Only one of the session's own, that replaces every record taken, is read.
+    // Rows as a server might write them, each ended by its agent as the session's own is. Only one of the session's
+    // own, that replaces every record taken, is read.
     let craft = async |id: &str, asker: &str, says: &str, of: &str, replaces: &str| {
         let text = |t: &str| -> arrow_array::ArrayRef {
             Arc::new(arrow_array::StringArray::from(vec![t.to_string()]))
@@ -5996,6 +5997,18 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     let kept = row(one).await;
     let all = kept.session.as_ref().unwrap().replaces.join(",");
     let (mine, record) = (kept.asker.as_str(), first.episode_id.as_str());
+    // A server that has read the log before: it reads each new row after those, where one that starts reads them in
+    // any order.
+    let running = now();
+    let later = async |id: &str| {
+        let main = running.fresh_visibility(&scope, memstore::MAIN).await;
+        main.unwrap();
+        running.invalidate(&scope.namespace(), memstore::QA_LOG);
+        let log = memstore::qa_log::list(&running, &scope, None).await;
+        let l = log.unwrap().into_iter().find(|l| l.answer_id == id);
+        l.unwrap_or_else(|| panic!("{id} is not listed"))
+    };
+    assert_eq!(later(one).await, kept);
     for (id, asker, says, of, replaces) in [
         (one, "mallory", "xcraft another person's", "", all.as_str()),
         (one, mine, "xcraft one from before the forget", "", ""),
@@ -6010,12 +6023,15 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         ),
     ] {
         craft(id, asker, says, of, replaces).await;
-        let l = row(id).await;
-        assert!(!l.question.contains("xcraft") && l.asker == mine, "{says}");
+        for l in [row(id).await, later(id).await] {
+            assert!(!l.question.contains("xcraft") && l.asker == mine, "{says}");
+        }
     }
     assert!(!page(one).await.contains("xcraft"));
     craft(one, mine, "xcraft its own", "", &all).await;
-    assert_eq!(&*row(one).await.question, "xcraft its own", "the control");
+    for l in [row(one).await, later(one).await] {
+        assert_eq!(&*l.question, "xcraft its own", "the control");
+    }
 }
 
 /// A conversation still held for the next flush when its person is forgotten is never written; someone else's, held
