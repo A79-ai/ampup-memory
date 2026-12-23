@@ -67,7 +67,9 @@ const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 /// those rows need, cut short.
 /// And, once `compacts` holds a table's name and a number, compacts the table right after that many loads of it, as
 /// another server would: the table handed out names files that are gone by then.
-/// And, once `refuses` holds a namespace, its next purge of a table fails.
+/// And, once `holds` holds a namespace, its next listing of tables waits (a purge about to delete them); once
+/// `refuses` does, its next purge of a table fails. And, once `stalls` does, the first directory commit after that
+/// namespace is dropped waits.
 struct DemoteMidForget {
     inner: Arc<dyn Catalog>,
     /// The demotion's writer, straight on `inner`.
@@ -77,7 +79,17 @@ struct DemoteMidForget {
     leaves: std::sync::Mutex<Option<Event>>,
     panics: std::sync::Mutex<Option<NamespaceIdent>>,
     compacts: std::sync::Mutex<Option<(&'static str, usize)>>,
+    holds: std::sync::Mutex<Option<Held>>,
     refuses: std::sync::Mutex<Option<NamespaceIdent>>,
+    stalls: std::sync::Mutex<Option<Held>>,
+    dropped: AtomicBool,
+}
+
+/// What waits on namespace `ns`: `reached` as it starts to, until `go`.
+struct Held {
+    ns: NamespaceIdent,
+    reached: tokio::sync::oneshot::Sender<()>,
+    go: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl std::fmt::Debug for DemoteMidForget {
@@ -115,9 +127,19 @@ impl Catalog for DemoteMidForget {
         self.inner.update_namespace(ns, props).await
     }
     async fn drop_namespace(&self, ns: &NamespaceIdent) -> iceberg::Result<()> {
-        self.inner.drop_namespace(ns).await
+        self.inner.drop_namespace(ns).await?;
+        let stalls = self.stalls.lock().unwrap();
+        if stalls.as_ref().is_some_and(|h| h.ns == *ns) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+        Ok(())
     }
     async fn list_tables(&self, ns: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
+        let held = self.holds.lock().unwrap().take_if(|h| h.ns == *ns);
+        if let Some(h) = held {
+            let _ = h.reached.send(());
+            let _ = h.go.await;
+        }
         self.inner.list_tables(ns).await
     }
     async fn create_table(
@@ -187,6 +209,11 @@ impl Catalog for DemoteMidForget {
         let directory =
             id.namespace().to_url_string() == "memory_system" && id.name() == "directory";
         let rows = (id.name() == memstore::QA_LOG).then(|| id.namespace().clone());
+        if directory && self.dropped.swap(false, Ordering::SeqCst) {
+            let held = self.stalls.lock().unwrap().take().unwrap();
+            let _ = held.reached.send(());
+            let _ = held.go.await;
+        }
         let table = self.inner.update_table(commit).await?;
         if let Some(ns) = rows {
             let removal = self
@@ -691,7 +718,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         leaves: Default::default(),
         panics: Default::default(),
         compacts: Default::default(),
+        holds: Default::default(),
         refuses: Default::default(),
+        stalls: Default::default(),
+        dropped: Default::default(),
     });
     // The operator's admin key, and a plain file key the keys file gives alice's name.
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
@@ -4837,7 +4867,10 @@ async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
         leaves: Default::default(),
         panics: Default::default(),
         compacts: Default::default(),
+        holds: Default::default(),
         refuses: Default::default(),
+        stalls: Default::default(),
+        dropped: Default::default(),
     });
     let store = Store::new(served.clone());
     let acme = Scope::org("acme").unwrap();
@@ -6778,7 +6811,10 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         leaves: Default::default(),
         panics: Default::default(),
         compacts: Default::default(),
+        holds: Default::default(),
         refuses: Default::default(),
+        stalls: Default::default(),
+        dropped: Default::default(),
     });
     let store = Store::new(served.clone());
     let carol = "carol@acme.com";
@@ -7103,7 +7139,10 @@ async fn an_import_empties_a_purged_name_before_it_makes_the_team() {
         leaves: Default::default(),
         panics: Default::default(),
         compacts: Default::default(),
+        holds: Default::default(),
         refuses: Default::default(),
+        stalls: Default::default(),
+        dropped: Default::default(),
     });
     let url = servers(&store, &issuer, vec![served.clone()])
         .await
@@ -7399,4 +7438,301 @@ async fn an_erasure_keeps_a_trace_stored_while_it_runs() {
     assert_eq!(left("xqbefore"), Vec::<&str>::new(), "the purge after it");
     assert_eq!(left("xqnew"), all, "the purge after it");
     assert_eq!(left("xqstays"), all, "the purge after it");
+}
+
+/// A team's purge is one server's at a time ([`memstore::team_purge`]), and never of a team made since:
+/// - two admins make a purged team again at once, through two servers, and one writes a note there as soon as it is
+///   made: the other's request, stopped just before it deletes what is under the name, takes nothing of it;
+/// - a purge that stopped partway is finished by the nightly retry, which the org's audit says, and no one makes the
+///   team before; one still running is left alone;
+/// - a team deleted keeping its memory is no purge's to finish, whatever was purged under its name before;
+/// - what is under a purged name with no purge under way is only counted, unless asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    let in_files = |tag: &str| files_with(&warehouse, tag);
+    let issuer = start_idp().await;
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let through = || {
+        Arc::new(DemoteMidForget {
+            inner: catalog.clone(),
+            store: store.clone(),
+            armed: Default::default(),
+            rewrite: Default::default(),
+            leaves: Default::default(),
+            panics: Default::default(),
+            compacts: Default::default(),
+            holds: Default::default(),
+            refuses: Default::default(),
+            stalls: Default::default(),
+            dropped: Default::default(),
+        })
+    };
+    let (served, other) = (through(), through());
+    let urls = servers(&store, &issuer, vec![served.clone(), other.clone()]).await;
+    let (a, b) = (urls[0].as_str(), urls[1].as_str());
+    admin(
+        b,
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+    )
+    .await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let create = |t: &str| json!({"op": "create_team", "org": "acme", "team": t});
+    let purge = |t: &str| json!({"op": "purge_team", "org": "acme", "team": t, "confirm": t});
+    let ns = |t: &str| NamespaceIdent::new(Scope::team("acme", t).unwrap().namespace());
+    let note = async |t: &str, text: &str| {
+        let c = json!({"op": "add_to_team", "org": "acme", "team": t, "users": ["alice@acme.com"]});
+        admin(b, c).await;
+        remember(b, &format!("?org=acme&team={t}"), &alice, text).await
+    };
+    let night = || chrono::Utc::now() + Duration::from_secs(600);
+
+    // Two requests make a purged name a team again, admins' or an import's; the first is held as it is about to delete
+    // what is under the name.
+    let import = |t: &str| {
+        json!({"op": "sync", "org": "acme", "keep_absent": true, "members": [
+            {"user": "alice@acme.com", "role": "admin", "teams": ["t1", "t4", t]}]})
+    };
+    for (t, one, other) in [
+        ("t1", create("t1"), create("t1")),
+        ("t4", import("t4"), create("t4")),
+        ("t5", create("t5"), import("t5")),
+    ] {
+        let tag = format!("xqraced{t}");
+        admin(b, create(t)).await;
+        admin(b, purge(t)).await;
+        let late = Store::new(catalog.clone());
+        late.ensure_scope(&Scope::team("acme", t).unwrap())
+            .await
+            .unwrap();
+        let (reached, about_to) = tokio::sync::oneshot::channel();
+        let (go, held) = tokio::sync::oneshot::channel();
+        *served.holds.lock().unwrap() = Some(Held {
+            ns: ns(t),
+            reached,
+            go: held,
+        });
+        let first = tokio::spawn({
+            let a = a.to_string();
+            async move { admin_as(&a, ADMIN_KEY, one).await }
+        });
+        about_to.await.unwrap();
+        // The purge under way is no night's to finish.
+        let r = memstore::team_purge::retry(&store, true, night())
+            .await
+            .unwrap();
+        assert_eq!((r.finished.len(), r.running), (0, 1), "{t}: {r:?}");
+        let (second, said) = admin_as(b, ADMIN_KEY, other).await;
+        let waits = said.contains("still being deleted");
+        let id = if second == 200 && !waits {
+            let id = note(t, &format!("{tag} the {t} note")).await;
+            go.send(()).unwrap();
+            first.await.unwrap();
+            id
+        } else {
+            // An import goes on without the team; making it is refused for now.
+            let as_import = t == "t5";
+            assert!(
+                waits && second == if as_import { 200 } else { 503 },
+                "{t}: {second} {said}"
+            );
+            go.send(()).unwrap();
+            let (status, said) = first.await.unwrap();
+            assert!(status == 200 && !said.contains("left_out"), "{t}: {said}");
+            let id = note(t, &format!("{tag} the {t} note")).await;
+            let (status, said) = admin_as(b, ADMIN_KEY, create(t)).await;
+            assert!(status == 403 && said.contains("already exists"), "{said}");
+            id
+        };
+        assert!(!in_files(&tag).is_empty(), "{t}'s note was deleted");
+        until(
+            b,
+            &format!("?org=acme&team={t}"),
+            &alice,
+            &[&id],
+            "the team two requests made at once",
+            |r| r.as_ref().is_some_and(|r| r.contains(&tag)),
+        )
+        .await;
+    }
+
+    // A purge that stops partway: t2 is out of the directory, its note still in its files.
+    admin(b, create("t2")).await;
+    note("t2", "xqstopped the t2 note").await;
+    *served.refuses.lock().unwrap() = Some(ns("t2"));
+    let (status, said) = admin_as(a, ADMIN_KEY, purge("t2")).await;
+    assert_ne!(status, 200, "{said}");
+    let t2 = Scope::team("acme", "t2").unwrap();
+    assert!(catalog.namespace_exists(&ns("t2")).await.unwrap());
+    // An import that names t2 while its purge runs elsewhere does the rest and says so: no one leaves t1 or the org.
+    let import = json!({"op": "sync", "org": "acme", "keep_absent": false, "members": [
+        {"user": "alice@acme.com", "role": "admin", "teams": ["t1", "t2", "t4", "t5"]},
+        {"user": "carol@acme.com", "role": "member", "teams": ["t2", "t3"]}]});
+    let turn = memstore::writer::Turn::acquire(&store, &format!("purge:{t2}"), night())
+        .await
+        .unwrap();
+    let said = admin(b, import.clone()).await;
+    assert_eq!(said["left_out"][0]["team"], "t2", "{said}");
+    assert!(!said.to_string().contains("remove"), "{said}");
+    // And a dry run says the same: it doesn't show the team as one it would make.
+    let mut dry = import.clone();
+    dry["dry_run"] = json!(true);
+    let said = admin(b, dry).await;
+    assert_eq!(said["left_out"][0]["team"], "t2", "{said}");
+    assert_eq!(said["changes"], json!([]), "{said}");
+    turn.finish(&store).await;
+    let now = memstore::people::directory::Directory::fresh(&store)
+        .await
+        .unwrap();
+    let acme = &now.orgs["acme"];
+    assert!(acme.teams["t1"].contains("alice@acme.com"));
+    assert!(acme.teams["t3"].contains("carol@acme.com") && !acme.teams.contains_key("t2"));
+    // t1, purged once, made again and deleted keeping its memory: not the retry's.
+    admin(b, json!({"op": "delete_team", "org": "acme", "team": "t1"})).await;
+    let r = memstore::team_purge::retry(&store, true, night())
+        .await
+        .unwrap();
+    assert_eq!(r.finished, std::slice::from_ref(&t2), "{r:?}");
+    assert!(!catalog.namespace_exists(&ns("t2")).await.unwrap());
+    assert_eq!(in_files("xqstopped"), Vec::<PathBuf>::new());
+    assert!(
+        !in_files("xqracedt1").is_empty(),
+        "the retry deleted a team's memory that was kept"
+    );
+    let audit = admin(b, json!({"op": "audit", "org": "acme", "since_secs": 3600})).await;
+    assert!(
+        audit.to_string().contains("purge team acme/t2, retried"),
+        "{audit}"
+    );
+
+    // Written under t2's name after its purge: counted, and deleted once asked for.
+    let lagging = Store::new(catalog.clone());
+    lagging.ensure_scope(&t2).await.unwrap();
+    let left = Episode::new("notes", b"xqleftover the old t2 note", &["*"]);
+    lagging.commit(&t2, "test", &[left], &[]).await.unwrap();
+    let r = memstore::team_purge::retry(&store, false, night())
+        .await
+        .unwrap();
+    assert_eq!((r.finished.len(), r.leftovers.len()), (0, 1), "{r:?}");
+    assert!(!in_files("xqleftover").is_empty());
+    let r = memstore::team_purge::retry(&store, true, night())
+        .await
+        .unwrap();
+    assert_eq!(r.finished, std::slice::from_ref(&t2), "{r:?}");
+    assert_eq!(in_files("xqleftover"), Vec::<PathBuf>::new());
+
+    // The import makes t2 again, with nothing of what was written under its name after the purge.
+    lagging.ensure_scope(&t2).await.unwrap();
+    let left = Episode::new("notes", b"xqimported the old t2 note", &["*"]);
+    lagging.commit(&t2, "test", &[left], &[]).await.unwrap();
+    let said = admin(b, import).await;
+    assert!(said["left_out"].is_null(), "{said}");
+    assert_eq!(in_files("xqimported"), Vec::<PathBuf>::new());
+
+    // A request that stalls past its lease while another takes the purge over. As a server that stopped beating for
+    // too long: the lease has a newer epoch, and the other request can take it at once.
+    let lose_lease = |t: &str| {
+        let key = format!("purge:{}", Scope::team("acme", t).unwrap());
+        let task = auth::hex(&sha2::Sha256::digest(key.as_bytes()));
+        let dir = warehouse.join(format!("memory_system/_task-{task}"));
+        let epochs = std::fs::read_dir(&dir).unwrap().filter_map(|f| {
+            let name = f.unwrap().file_name().into_string().unwrap();
+            name.strip_prefix("epoch-")?.parse::<u64>().ok()
+        });
+        let next = epochs.max().unwrap() + 1;
+        let body = json!({"holder": "another", "at": 0, "released": true}).to_string();
+        for f in ["beat", "epoch"] {
+            std::fs::write(dir.join(format!("{f}-{next:020}")), &body).unwrap();
+        }
+    };
+    let hold = |t: &str| {
+        let (reached, about_to) = tokio::sync::oneshot::channel();
+        let (go, held) = tokio::sync::oneshot::channel();
+        let ns = ns(t);
+        let held = Held {
+            ns,
+            reached,
+            go: held,
+        };
+        (held, about_to, go)
+    };
+    let ask = |url: &str, req: Value| {
+        let url = url.to_string();
+        tokio::spawn(async move { admin_as(&url, ADMIN_KEY, req).await })
+    };
+    let purged_with_tables = async |t: &str| {
+        admin(b, create(t)).await;
+        admin(b, purge(t)).await;
+        let late = Store::new(catalog.clone());
+        late.ensure_scope(&Scope::team("acme", t).unwrap())
+            .await
+            .unwrap();
+    };
+    let there = async |t: &str| {
+        let dir = memstore::people::directory::Directory::fresh(&store)
+            .await
+            .unwrap();
+        dir.orgs["acme"].teams.contains_key(t)
+    };
+
+    // Stalled as it is about to delete; the other request makes the team. The first deletes nothing of it.
+    purged_with_tables("t7").await;
+    let (held, about_to, go) = hold("t7");
+    *served.holds.lock().unwrap() = Some(held);
+    let first = ask(a, create("t7"));
+    about_to.await.unwrap();
+    lose_lease("t7");
+    // Until the first has seen it.
+    tokio::time::sleep(memstore::writer::BEAT + Duration::from_secs(3)).await;
+    admin(b, create("t7")).await;
+    note("t7", "xqstalledt7 the t7 note").await;
+    go.send(()).unwrap();
+    let (status, said) = first.await.unwrap();
+    assert!(
+        !in_files("xqstalledt7").is_empty(),
+        "a request without its lease deleted the new team's note"
+    );
+    assert!(status != 200 && there("t7").await, "{status} {said}");
+
+    // Stalled once it has deleted, as it is about to make the team; the other request is a purge, held as it is about
+    // to delete. The first makes no team: what was written in it would go with that purge.
+    purged_with_tables("t8").await;
+    let (held, about_to, go) = hold("t8");
+    *served.stalls.lock().unwrap() = Some(held);
+    let first = ask(a, create("t8"));
+    about_to.await.unwrap();
+    lose_lease("t8");
+    let late = Store::new(catalog.clone());
+    late.ensure_scope(&Scope::team("acme", "t8").unwrap())
+        .await
+        .unwrap();
+    let (held, about_to, go_second) = hold("t8");
+    *other.holds.lock().unwrap() = Some(held);
+    let second = ask(b, purge("t8"));
+    about_to.await.unwrap();
+    go.send(()).unwrap();
+    let (status, said) = first.await.unwrap();
+    let made = there("t8").await;
+    if made {
+        note("t8", "xqstalledt8 the t8 note").await;
+    }
+    go_second.send(()).unwrap();
+    let purged = second.await.unwrap();
+    if !made {
+        assert_eq!(status, 503, "{said}");
+        assert_eq!(purged.0, 200, "{}", purged.1);
+        admin(b, create("t8")).await;
+        note("t8", "xqstalledt8 the t8 note").await;
+    }
+    assert!(
+        !in_files("xqstalledt8").is_empty(),
+        "a team made during another's purge lost its note"
+    );
 }

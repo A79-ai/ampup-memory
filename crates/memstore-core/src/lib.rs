@@ -66,6 +66,7 @@ pub mod scripts;
 pub mod search;
 pub mod shared;
 pub mod stage_timing;
+pub mod team_purge;
 pub mod usage;
 pub mod workspace;
 pub mod writer;

@@ -18,7 +18,8 @@
 //!   the night's queue, tried again after a longer pause (up to [`THROTTLE_TRIES`] times), and if it is still
 //!   refused it goes first the next night.
 //!
-//! The system tables (the ledger, the directory, the audit log, ...) come first, by the default cell. Then, in each scope, in this order:
+//! The system tables (the ledger, the directory, the audit log, ...) come first, by the default cell. Then the purges of
+//! teams that stopped partway are finished ([`crate::team_purge::retry`]). Then, in each scope, in this order:
 //!
 //! 1. the dream step ([`dream_step`], `crate::dream`, on the scopes `AMPUP_MEMORY_DREAM_ON` names): a pass over the
 //!    scope's memory before it is rewritten. It never holds back what follows: a failure, or a pass past its budget
@@ -761,6 +762,33 @@ pub(super) fn start(st: &Arc<State>, c: Config, tick: Duration) {
     });
 }
 
+/// Finishes the purges of teams that stopped partway ([`crate::team_purge::retry`]), once a night, each cell its orgs';
+/// what it did for the night's log, none when there was nothing to do.
+async fn finish_team_purges(
+    st: &Arc<State>,
+    store: &Store,
+    deadline: DateTime<Utc>,
+) -> Option<Value> {
+    let leftovers = crate::settings::PURGE_TEAM_LEFTOVERS.get();
+    let r = match crate::team_purge::retry(store, leftovers, deadline).await {
+        Ok(r) => r,
+        Err(e) => {
+            return Some(json!({"result": "none", "error": super::writer::redacted(&e)}));
+        }
+    };
+    for scope in &r.finished {
+        // As after the purge itself: nothing of it is served from here, nor kept in the training log.
+        st.live.drop_scope(scope);
+        if let Err(e) = crate::extract::train_log::purge_scope(scope).await {
+            let org = scope.org_name().unwrap_or_default();
+            eprintln!("training log: purging the calls of a team of org {org} failed: {e:#}");
+        }
+    }
+    let nothing =
+        r.finished.is_empty() && r.failed + r.running + r.left == 0 && r.leftovers.is_empty();
+    (!nothing).then(|| r.line())
+}
+
 /// How a turn that panicked ended: failed, as one a step failed in.
 fn panicked(night: &Night, scope: Option<&Scope>) -> (Ended, Value) {
     let scope = scope.map_or("memory_system".into(), |s| s.to_string());
@@ -796,6 +824,15 @@ async fn pass(
         let (ended, l) = system.unwrap_or_else(|_| panicked(night, None));
         line(ended, &l);
         first = false;
+    }
+    running.step("maintenance night: team purges");
+    let retried = finish_team_purges(st, &store, deadline);
+    let retried = crate::rounds::caught("maintenance_window", "team purges", retried).await;
+    if let Some(l) = retried.unwrap_or_else(|_| Some(json!({"result": "failed"}))) {
+        eprintln!(
+            "maintenance: {}",
+            json!({"night": night.name, "team_purges": l})
+        );
     }
     running.step("maintenance night: scopes");
     // Which orgs asked for the scheduled purge: none tonight if the directory can't be read.

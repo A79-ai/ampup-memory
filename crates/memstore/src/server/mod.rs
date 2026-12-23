@@ -683,6 +683,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::search::embed_cache::LOOKUPS.clone()));
     metrics.register(Box::new(crate::extract::cache::CALLS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
+    metrics.register(Box::new(crate::metrics::TEAM_PURGE_RETRY_FAILURES.clone()));
     metrics.register(Box::new(crate::rounds::PANICS.clone()));
     metrics.register(Box::new(crate::metrics::EXPIRED_KEY_REFUSALS.clone()));
     // This server's own keys file, whichever other servers share the process (tests run many in one).
@@ -9112,6 +9113,27 @@ async fn handle(
                         // The catalog or the object store refused for load (BigLake's 429, a 503): refused no
                         // one, so not audited as a refusal, and asked again after the wait the upstream named.
                         None if e.is::<search::dropping::Unfinished>() => index_left(&e),
+                        None if let Some(m) = e.downcast_ref::<crate::team_purge::MadeAgain>() => {
+                            let said = json!({"error": m.to_string(), "code": "team_made_again"});
+                            reply(StatusCode::CONFLICT, said)
+                        }
+                        // Nothing changed, and the same request does later.
+                        None if let Some(p) =
+                            e.downcast_ref::<crate::team_purge::StillPurging>() =>
+                        {
+                            let (status, code) = match p.by_hand {
+                                false => (StatusCode::SERVICE_UNAVAILABLE, "team_purging"),
+                                // No wait ends it.
+                                true => (StatusCode::CONFLICT, "team_purge_unfinished"),
+                            };
+                            let mut r =
+                                reply(status, json!({"error": p.to_string(), "code": code}));
+                            if !p.by_hand {
+                                r.headers_mut()
+                                    .insert(hyper::header::RETRY_AFTER, 60.into());
+                            }
+                            r
+                        }
                         None if memstore_core::is_transient(&e) => {
                             let message = match e.downcast_ref::<crate::people::directory::Busy>() {
                                 Some(b) => b.0.clone(),
@@ -14376,7 +14398,7 @@ async fn directory_change(
     body: &[u8],
 ) -> Result<Value> {
     use crate::people::directory::{
-        Actor, Change, Directory, Invalid, Refused, apply, apply_or_leave, plan,
+        Actor, Change, Directory, Invalid, Refused, apply, apply_or_leave, plan, teams_left_out,
     };
     // A server that identifies no one manages nothing, but for `serve --local`'s caller, the admin of its org.
     if state.fixed() && via.local_admin.is_none() {
@@ -16823,7 +16845,13 @@ async fn directory_change(
     // The teams an import leaves for the next one.
     let mut left = Default::default();
     let events = if dry_run {
-        plan(&Directory::load(&store).await?, &actor, &change)?
+        let dir = Directory::load(&store).await?;
+        let events = match plan(&dir, &actor, &change) {
+            Ok(events) => events,
+            Err(e) => return Err(crate::team_purge::explained(&store, e).await),
+        };
+        left = teams_left_out(&dir, &change);
+        events
     } else if let Some(org) = &deleting {
         // In a task of its own, as `DELETE /tenants/{id}`'s: an org's purge paced to the catalog's update rate
         // takes minutes, and a caller that hangs up first (the CLI's wait, a proxy's) would stop it halfway,
@@ -16904,9 +16932,10 @@ async fn directory_change(
     let changes: Vec<String> = events.iter().map(|e| e.describe()).collect();
     let mut said = json!({"changes": changes, "dry_run": dry_run});
     if !left.is_empty() {
+        let why = crate::team_purge::left_out_why(&store).await;
         said["left_out"] = left
             .iter()
-            .map(|t| json!({"team": t, "why": crate::people::directory::LEFT_OUT}))
+            .map(|t| json!({"team": t, "why": why}))
             .collect();
     }
     Ok(said)
