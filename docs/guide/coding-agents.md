@@ -84,9 +84,8 @@ none is installed, and checks once a day for a newer one. With a client built fr
   the evidence contradicts it. The call runs in the background; the advice reaches Claude with the next hook.
 - **Advice at each step.** After a turn with tool calls, or a tool call that usually ends a step (a commit, a push,
   a build or test run), the hook asks for the `next` moment. The note already served is re-read (no model call) and
-  passed on only if a decisions model finds it useful now: 0.6 at a step a new message from the user came with
-  (`AMPUP_MEMORY_ADVICE_HAND_ON_MIN`), 0.7 at one where Claude only moves on to its next step
-  (`AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN`). At most one ask per 30 seconds and 12 pieces of advice per session.
+  passed on only if a decisions model finds it useful now: 0.6 at a step a new message from the user came with,
+  0.7 at one where Claude only moves on to its next step. At most one ask per 30 seconds and 12 pieces of advice per session.
 - **Live feed.** Each tool call tells the server what Claude is doing, at most once every 10 seconds a session,
   from a background copy so the hook never waits: the tool's name and what it ran on (a file's path in the repo, or
   its name alone outside the repo; a command's first word, never its arguments), redacted, with a subagent's

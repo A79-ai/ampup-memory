@@ -519,8 +519,7 @@ doesn't ask)."
         /// At most this many sources this time
         #[arg(long, default_value_t = 100_000)]
         limit: usize,
-        /// What the sources are, over the scope's compile_kind and compile_kinds settings (else
-        /// AMPUP_MEMORY_COMPILE_KIND): errors (error reports), changes (pull requests, tickets, commits: one skill
+        /// What the sources are, over the scope's compile_kind and compile_kinds settings: errors (error reports), changes (pull requests, tickets, commits: one skill
         /// per procedure they repeat, not one per change), or conversations (meetings, chat threads, email: one
         /// skill per procedure that recurs in them). Switching a library to changes or conversations compiles it
         /// again from the sources

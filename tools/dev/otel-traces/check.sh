@@ -103,7 +103,7 @@ for p in $R $S $T; do
 done
 
 fast=(AMPUP_MEMORY_ADVICE_SECS=20 AMPUP_MEMORY_CONTEXT_REVIEW_SECS=20 AMPUP_MEMORY_AUTO_REVIEW_EVERY=20
-  AMPUP_MEMORY_COMPILE_SECS=20 AMPUP_MEMORY_AGGREGATE_SECS=20)
+  AMPUP_MEMORY_AGGREGATE_SECS=20)
 if [ "$mode" = "--real" ]; then
   : "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:?--real exports where the environment says}"
   env "${fast[@]}" "$bin" serve --local "$work/traced" $T >"$work/traced.log" 2>&1 &

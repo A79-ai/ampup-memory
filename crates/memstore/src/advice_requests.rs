@@ -5,7 +5,7 @@
 //! the lease is elsewhere. An admin reaches only the serving pods, so the request is queued for the writer instead of
 //! refused: a document of the scope (`advice-requests/<id>`) that no reader reads, committed as `advice:queued:<asker>`.
 //!
-//! The writer looks every [`every`] (`AMPUP_MEMORY_ADVICE_REQUESTS_SECS`, default 30) for commits of that actor in the
+//! The writer looks every [`EVERY`] for commits of that actor in the
 //! ledger, which every server reads anyway, so it reads only the scopes a request was queued in. It applies each
 //! request there, oldest first, and marks it applied by giving it to no one (an applied request is gone from the
 //! scope's documents). One that fails for a reason that may pass (the model or the store down) stays queued, with
@@ -71,14 +71,8 @@ pub struct Request {
     pub own: bool,
 }
 
-/// How often the writer looks for queued requests: `AMPUP_MEMORY_ADVICE_REQUESTS_SECS`, default 30.
-pub fn every() -> Duration {
-    let secs = std::env::var("AMPUP_MEMORY_ADVICE_REQUESTS_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(30);
-    Duration::from_secs(secs.max(1))
-}
+/// How often the writer looks for queued requests.
+pub const EVERY: Duration = Duration::from_secs(30);
 
 /// Queues `r` in `scope` for the writer. Its id.
 pub async fn queue(store: &Store, scope: &Scope, r: &Request) -> Result<String> {

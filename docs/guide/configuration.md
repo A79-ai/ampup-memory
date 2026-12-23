@@ -74,7 +74,7 @@ now; one that kept something from happening stops the server instead, saying wha
 | `AMPUP_MEMORY_ADVICE_ROUTE`, `AMPUP_MEMORY_ADVICE_ROUTE_MODEL` | Routing `get_advice`. `AMPUP_MEMORY_ADVICE_ROUTE=off` turns `get_advice` off. |
 | `AMPUP_MEMORY_JUDGE`, `AMPUP_MEMORY_JUDGE_MODEL` | Judging sessions and runs. `AMPUP_MEMORY_JUDGE=off` judges nothing. |
 | `AMPUP_MEMORY_GRADE`, `AMPUP_MEMORY_GRADE_MODEL` | Grading each request of a session by the person's next message (falls back to the judge's backend). `AMPUP_MEMORY_GRADE=off` grades with the decisions model instead. |
-| `AMPUP_MEMORY_DREAM`, `AMPUP_MEMORY_AGGREGATE_MODEL`, `AMPUP_MEMORY_PROFILE_MODEL` | Dreaming, team sharing, profiles. |
+| `AMPUP_MEMORY_DREAM`, `AMPUP_MEMORY_AGGREGATE_MODEL` | Dreaming, team sharing. |
 | `AMPUP_MEMORY_REPLAY`, `AMPUP_MEMORY_REPLAY_MODEL` | The model a replayed model call (`POST /traces/replay`, Studio's Replay) is asked on by default (falls back to extraction's backend). The other roles' models, and the org's own model settings, are offered beside it. `AMPUP_MEMORY_REPLAY=off` offers none of its own. |
 | `AMPUP_MEMORY_DECIDE` | A decisions model (used for step advice relevance, whether a message starts a new task, and public-capability suggestions). |
 | `AMPUP_MEMORY_TASK_CUT_MIN` (0.7) | How likely a new task a later message must be for the hooks to cut its conversation's session there. |
@@ -161,28 +161,23 @@ longer read.
 | Variable | What it does |
 |---|---|
 | `AMPUP_MEMORY_COMPILE_SOURCES` | Source prefixes the server's own scope compiles from (comma-separated, or `*`). |
-| `AMPUP_MEMORY_COMPILE_SECS` (60) | How often `serve` compiles. |
-| `AMPUP_MEMORY_COMPILE_BATCH` (12), `AMPUP_MEMORY_COMPILE_BATCH_CHARS`, `AMPUP_MEMORY_COMPILE_MAX_TOKENS` (16000), `AMPUP_MEMORY_COMPILE_PARALLEL` (4) | Round size and parallel graphs. |
+| `AMPUP_MEMORY_COMPILE_BATCH` (12), `AMPUP_MEMORY_COMPILE_BATCH_CHARS` (60000), `AMPUP_MEMORY_COMPILE_MAX_TOKENS` (16000), `AMPUP_MEMORY_COMPILE_PARALLEL` (4) | Round size and parallel graphs. |
 
 ## Advice and sessions
 
 | Variable | What it does |
 |---|---|
-| `AMPUP_MEMORY_ADVICE_SECS` (600) | How often `serve` learns. |
+| `AMPUP_MEMORY_ADVICE_SECS` (600) | How often `serve` learns; 0 stops the learning timer. |
 | `AMPUP_MEMORY_ADVICE_MIN_NEW` (10) | New rewarded runs before a learn; also the runs a person needs for personal notes. |
+| `AMPUP_MEMORY_ADVICE_PERSONAL_RUNS` | Rewarded runs a person's own advice waits for (unset: the server's usual bars). An org's or team's `advice_personal_runs` wins over it. |
 | `AMPUP_MEMORY_ADVICE_NOTE_MIN_NEW` (5) | New runs before a note is rewritten. |
-| `AMPUP_MEMORY_ADVICE_LEARN=off` | Stop the learning timer. |
-| `AMPUP_MEMORY_ADVICE_LEARN_PEOPLE` (3, never below 2) | People a team note's runs must come from, whatever rewarded them, for it to be learned and served. |
+| `AMPUP_MEMORY_ADVICE_BACKED_RUNS` (2) | Runs an outcome or a person rewarded that are enough for a note. |
+| `AMPUP_MEMORY_ADVICE_TRIALS` (on) | Try a note's rewrite against the note, on about half its sessions, before it replaces it. |
+| `AMPUP_MEMORY_ADVICE_TEAM` (`learn`) | Where team notes come from: `learn`, from runs; `promote`, once a night from what enough people's own notes say. |
 | `AMPUP_MEMORY_ADVICE_EVIDENCE` (3) | People a note must have helped before it is reported ratified (a team note must also be backed by outcomes or people's responses). Reported only: every note is served. |
 | `AMPUP_MEMORY_ADVICE_HOLDOUT` (0) | Share of sessions handed nothing memory holds (no advice, kept notes, recall, error leads, answers given for the person or recent sessions; the agent's own searches still answer), to measure what memory does. Learning and grading run in both arms. An org's or team's `advice_holdout` setting wins over it. See [advice.md](advice.md#holdout-arm). |
-| `AMPUP_MEMORY_HANDOVER_HOLDOUT` (0) | Share of sessions, drawn apart from the advice holdout, handed none of their person's recent sessions at their start, to measure the handover. An org's or team's `handover_holdout` setting wins over it. |
 | `AMPUP_MEMORY_ADVICE_PERSONAL_MAX` | People whose personal notes are learned per round (everyone with enough new runs); 0 turns personal notes off. |
-| `AMPUP_MEMORY_ADVICE_JUDGE=off`, `AMPUP_MEMORY_ADVICE_JUDGE_AFTER_SECS` (1800), `AMPUP_MEMORY_ADVICE_JUDGE_MAX` (50) | Judging unrewarded runs. |
-| `AMPUP_MEMORY_ADVICE_FORMAT` | `notes` (default) or `checklist`. |
-| `AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST` (60) | Lines above which routing shortlists first; 0 never. |
-| `AMPUP_MEMORY_ADVICE_CURATION=off`, `AMPUP_MEMORY_ADVICE_RETIRE_MIN` (8), `AMPUP_MEMORY_ADVICE_RETIRE_MARGIN` (0.2), `AMPUP_MEMORY_ADVICE_RETIRE_JUDGED` | Curation. |
-| `AMPUP_MEMORY_ADVICE_ASK_WAIT_MS` | How long an agent's `get_advice` waits before "still being looked up". |
-| `AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS` (2000), `AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS` (800), `AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS` (6000) | How long a hook waits for its advice step, and how long an event waits for the router (including the separate final-answer wait). Late advice can reach the session's next hook. Optional public suggestions use only the time left in the hook's budget. |
+| `AMPUP_MEMORY_ADVICE_JUDGE` (on), `AMPUP_MEMORY_ADVICE_JUDGE_AFTER_SECS` (1800), `AMPUP_MEMORY_ADVICE_JUDGE_MAX` (50) | Judging unrewarded runs: whether, how old they are first, and how many a round. Off, only sessions that were routed advice are judged, and no session is graded, given topics or checked for served facts it shows wrong. |
 | `AMPUP_MEMORY_PUBLIC_CAPABILITIES=off` | No public skill or MCP server suggestions. |
 | `AMPUP_MEMORY_SESSION_IDLE_SECS` (1800), `AMPUP_MEMORY_SESSION_SWEEP_SECS` (60) | Ending idle sessions; judging ended ones. |
 | `AMPUP_MEMORY_SESSION_FLUSH_SECS` (60) | How often the session rows a server holds are committed. |
