@@ -1,6 +1,6 @@
-//! Alerts on applications' traces: rules a scope's admins set (`POST /traces/monitors`, [`crate::trace_monitors`])
-//! over the figures of [`crate::trace_metrics`], checked every `AMPUP_MEMORY_TRACE_ALERTS_SECS` (300 by default, 30
-//! at least) by the server that holds the writer lease, and on asking (`{op: "evaluate"}`).
+//! Alerts on applications' traces: rules a scope's admins set (`POST /traces/monitors`, [`crate::trace_monitors`]) over
+//! the figures of [`crate::trace_metrics`], checked every 5 minutes by the server that holds the writer lease, and on
+//! asking (`{op: "evaluate"}`).
 //!
 //! A rule is `{name, metric, over, window_hours?, service?, kind?, model?, prompt?}`: it fires when `metric`, over the
 //! last `window_hours` (1 to 720, 1 by default), of the traces `service`, `kind` and `model` narrow to, is above
@@ -38,7 +38,6 @@ pub const METRICS: [&str; 12] = [
 ];
 /// Seconds between checks by default, and the least they may be set to.
 pub const EVAL_SECS: u64 = 300;
-pub const MIN_EVAL_SECS: u64 = 30;
 
 /// One alert rule.
 #[derive(Clone, Debug)]
@@ -296,11 +295,8 @@ pub async fn evaluate(
     Ok(json!({"alerts": out}))
 }
 
-/// Seconds between scheduled checks (`AMPUP_MEMORY_TRACE_ALERTS_SECS`); 0 turns them off.
+/// The time between scheduled checks: [`EVAL_SECS`]. A test can turn them off.
 pub fn every() -> Option<std::time::Duration> {
-    let secs = std::env::var("AMPUP_MEMORY_TRACE_ALERTS_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(EVAL_SECS);
-    (secs > 0).then(|| std::time::Duration::from_secs(secs.max(MIN_EVAL_SECS)))
+    let secs = crate::settings::fixed("trace_alerts_secs", EVAL_SECS);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }

@@ -8,7 +8,7 @@
 //!   carry it. Every part but the last holds exactly [`PART`] bytes, the last the rest, so the pieces kept add up to
 //!   the size named; a part sent again replaces itself. The type is checked, and that this server transcribes it, on
 //!   the first part, before anything is kept.
-//! - A recording is at most `AMPUP_MEMORY_TRANSCRIBE_MAX_MB` (default 200) MB.
+//! - A recording is at most 200 MB ([`MAX_BYTES`]).
 //! - Its pieces are under the caller's own folder (their scope's and their own hash), so an upload id reaches only
 //!   what its sender sent. What's left of an upload never finished is deleted after a day, at the sender's next
 //!   upload; what came of one, after a week.
@@ -41,14 +41,7 @@ const LONG: Duration = Duration::from_secs(30 * 60);
 static RUNNING: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| tokio::sync::Semaphore::new(2));
 
 /// The largest recording sent in parts.
-fn max_bytes() -> usize {
-    std::env::var("AMPUP_MEMORY_TRANSCRIBE_MAX_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(200)
-        << 20
-}
+const MAX_BYTES: usize = 200 << 20;
 
 /// What a part item came to: still uploading, or the last, now transcribing.
 pub(super) enum Part {
@@ -152,11 +145,11 @@ pub(super) async fn part(
             if size == 0 {
                 return Err(refuse("a recording's first part says its size in bytes"));
             }
-            if size > max_bytes() {
+            if size > MAX_BYTES {
                 return Err(refuse(format!(
                     "it's {:.0} MB: a recording of at most {} MB is transcribed here",
                     size as f64 / (1 << 20) as f64,
-                    max_bytes() >> 20
+                    MAX_BYTES >> 20
                 )));
             }
             // The first part checked before anything is kept.

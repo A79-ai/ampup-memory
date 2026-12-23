@@ -328,13 +328,9 @@ pub(crate) struct Held {
     clock: AtomicU64,
 }
 
-/// The most bytes of decoded facts held, all scopes together (`AMPUP_MEMORY_DECODED_FACTS_BYTES`; default 2 GiB, or
-/// 15% of the memory limit when that is less; 0 no cap).
+/// The most bytes of decoded facts held, all scopes together: 2 GiB, or 15% of the memory limit when that is less.
 pub fn budget() -> usize {
-    std::env::var("AMPUP_MEMORY_DECODED_FACTS_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| crate::metrics::sized(2 << 30, 0.15))
+    crate::metrics::sized(2 << 30, 0.15)
 }
 
 impl Held {
@@ -352,7 +348,7 @@ impl Held {
         prune(&mut by);
         let mut total: usize = by.values().map(Decoded::bytes).sum();
         let mut dropped = vec![];
-        if budget == 0 || total <= budget {
+        if total <= budget {
             return dropped;
         }
         let mut victims: Vec<(String, u64, usize)> = by

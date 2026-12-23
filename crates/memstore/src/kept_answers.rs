@@ -120,7 +120,7 @@ pub const SUMMARY_STALE: Duration = Duration::from_secs(3600);
 
 /// How long after a loop worked a kept answer out ahead ([`ahead`]), or found it still current, a read that finds main
 /// moved on since is answered it without working its next out in the background: the loop works it out again first
-/// (`AMPUP_MEMORY_READS_AHEAD_SECS` apart, at most half of this). Never past a loss, as any kept answer.
+/// (every 4 minutes: at most half of this). Never past a loss, as any kept answer.
 pub const AHEAD_FRESH: Duration = Duration::from_secs(600);
 
 tokio::task_local! {

@@ -25,15 +25,13 @@ struct Cells {
 }
 
 static CELLS: LazyLock<Cells> = LazyLock::new(|| {
-    let me = std::env::var("AMPUP_MEMORY_CELL")
-        .ok()
-        .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty())
+    let me = crate::settings::CELL
+        .given()
         .unwrap_or_else(|| DEFAULT.into());
-    let map = match std::env::var("AMPUP_MEMORY_CELL_MAP") {
-        Ok(v) if !v.trim().is_empty() => serde_json::from_str(&v)
+    let map = match crate::settings::CELL_MAP.given() {
+        Some(v) => serde_json::from_str(&v)
             .unwrap_or_else(|e| panic!("AMPUP_MEMORY_CELL_MAP is a JSON object of strings: {e}")),
-        _ => HashMap::new(),
+        None => HashMap::new(),
     };
     Cells { me, map }
 });

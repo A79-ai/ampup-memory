@@ -90,8 +90,8 @@ class Pods(check.Sandbox):
                                     "s3.region=us-east-1;s3.path-style-access=true",
             AMPUP_MEMORY_INDEX_URI=f"s3://memstore/index/pods-{self.run}", AWS_ACCESS_KEY_ID="admin",
             AWS_SECRET_ACCESS_KEY="password", AWS_REGION="us-east-1", AWS_ENDPOINT=self.s3, AWS_ALLOW_HTTP="true",
-            AMPUP_MEMORY_SESSION_FLUSH_SECS=str(FLUSH_SECS),
-            AMPUP_MEMORY_MAX_STALENESS_MS=str(MAX_STALE_MS), AMPUP_MEMORY_HARD_STALENESS_MS=str(HARD_STALE_MS),
+            AMPUP_MEMORY_SESSION_FLUSH_SECS=str(FLUSH_SECS), AMPUP_MEMORY_MAX_STALENESS_MS=str(MAX_STALE_MS),
+            AMPUP_MEMORY_TEST=";".join(v for v in (env.get("AMPUP_MEMORY_TEST"), f"hard_staleness_ms={HARD_STALE_MS}") if v),
         )
         # One after the other: on an empty catalog, the first creates the tables both use, as a deployment's first
         # pod did long before its second.

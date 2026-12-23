@@ -14,6 +14,7 @@
 
 use std::str::FromStr;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use crate::naming::{old_env_name, set_by_old_name};
 
@@ -50,9 +51,13 @@ const NUMBER: Kind<f64> = Kind {
     parse: |v| v.parse().ok().filter(|n: &f64| n.is_finite()),
 };
 
-const POSITIVE_NUMBER: Kind<f64> = Kind {
-    expected: "a number above 0",
-    parse: |v| v.parse().ok().filter(|n: &f64| n.is_finite() && *n > 0.0),
+/// A number of seconds, or none for `off`.
+const SECS_OR_OFF: Kind<Option<u64>> = Kind {
+    expected: "a number of seconds above 0, or off",
+    parse: |v| match v.eq_ignore_ascii_case("off") {
+        true => Some(None),
+        false => v.parse().ok().filter(|n| *n > 0).map(Some),
+    },
 };
 
 const SWITCH: Kind<bool> = Kind {
@@ -63,6 +68,25 @@ const SWITCH: Kind<bool> = Kind {
         _ => None,
     },
 };
+
+const SPAN: Kind<Duration> = Kind {
+    expected: "a time like 7d, 24h, 90m or 30s, or a number of seconds",
+    parse: span,
+};
+
+/// `24h`, `90m`, `45s`, `2d`, or a number of seconds.
+pub fn span(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let (n, per) = match s.char_indices().last()? {
+        (i, 'd') => (&s[..i], 86_400),
+        (i, 'h') => (&s[..i], 3_600),
+        (i, 'm') => (&s[..i], 60),
+        (i, 's') => (&s[..i], 1),
+        _ => (s, 1),
+    };
+    let n: u64 = n.trim().parse().ok()?;
+    Some(Duration::from_secs(n.checked_mul(per)?))
+}
 
 /// [`SWITCH`], with `whole` for off: how [`CHUNKING`] was first spelled.
 const CHUNK_SWITCH: Kind<bool> = Kind {
@@ -329,17 +353,39 @@ macro_rules! settings {
 }
 
 settings! {
+    // Storage.
+    PLATFORM = "AMPUP_MEMORY_PLATFORM": String, TEXT, None, plain, "The catalog: local, rest, gcp, aws, snowflake or databricks.";
+    WAREHOUSE = "AMPUP_MEMORY_WAREHOUSE": String, TEXT, None, plain, "Where the rest and local catalogs keep tables; on aws, s3:// and S3_BUCKET unless set.";
+    REST_URI = "AMPUP_MEMORY_REST_URI": String, TEXT, None, plain, "The rest catalog's address.";
+    REST_PROPS = "AMPUP_MEMORY_REST_PROPS": String, TEXT, None, secret, "More properties of the rest catalog and its storage, key=value;key=value.";
+    // Maintenance.
+    COMPACT = "AMPUP_MEMORY_COMPACT": bool, SWITCH, Some(true), plain, "Merge tables' small files, by night and by day; off stops every compaction.";
+    COMPACT_MAX_FILES = "AMPUP_MEMORY_COMPACT_MAX_FILES": usize, at_least::<200>("a whole number, 200 or more"), Some(20_000), plain, "The most data files of a table the nightly window compacts.";
+    COMPACT_MAX_BYTES = "AMPUP_MEMORY_COMPACT_MAX_BYTES": u64, whole(), Some(256 << 20), plain, "The most bytes of a table the nightly window compacts.";
+    MAINTAIN_SECS = "AMPUP_MEMORY_MAINTAIN_SECS": u64, whole(), Some(600), plain, "How often old table snapshots are expired; 0 stops that, every compaction and the scheduled purge.";
+    MAINTAIN_WINDOW = "AMPUP_MEMORY_MAINTAIN_WINDOW": String, TEXT, None, plain, "When the nightly rewrites run: HH:MM-HH:MM and a time zone, always or off.";
+    PURGE_GRACE = "AMPUP_MEMORY_PURGE_GRACE": Duration, SPAN, Some(Duration::from_secs(7 * 86_400)), plain, "How long deleted or aged-out memory stays hidden before a scheduled purge erases it.";
     // Server.
     MAX_STALENESS_MS = "AMPUP_MEMORY_MAX_STALENESS_MS": u64, whole(), Some(1000), plain, "How stale a cached read may be before a background refresh, in milliseconds.";
     CATALOG_REFRESH_SECS = "AMPUP_MEMORY_CATALOG_REFRESH_SECS": u64, whole(), Some(300), plain, "How often the catalog connection is rebuilt for fresh tokens.";
     STORAGE_REQUESTS = "AMPUP_MEMORY_STORAGE_REQUESTS": usize, positive(), Some(64), plain, "Object-store requests in flight per process.";
     MEMORY_BYTES = "AMPUP_MEMORY_MEMORY_BYTES": u64, whole(), None, plain, "The memory the process may use; unset, its container's limit.";
-    KEEP_WARM_SECS = "AMPUP_MEMORY_KEEP_WARM_SECS": u64, whole(), Some(20), plain, "How often scopes read lately are kept warm; 0 never.";
     BACKGROUND_CATALOG_READS_PER_MIN = "AMPUP_MEMORY_BACKGROUND_CATALOG_READS_PER_MIN": f64, NUMBER, Some(0.0), plain, "Catalog loads background work may make a minute; 0 for no limit.";
     HEAP_PROFILE_SECS = "AMPUP_MEMORY_HEAP_PROFILE_SECS": u64, whole(), Some(0), plain, "How often the heap's largest allocation sites are logged; 0 never.";
+    ROLE = "AMPUP_MEMORY_ROLE": String, TEXT, None, plain, "What this server does: all (the default), serve or worker.";
+    CELL = "AMPUP_MEMORY_CELL": String, TEXT, None, plain, "This server's cell; unset, the default one.";
+    CELL_MAP = "AMPUP_MEMORY_CELL_MAP": String, TEXT, None, plain, "Which cell holds which org, a JSON object.";
+    CELL_URLS = "AMPUP_MEMORY_CELL_URLS": String, TEXT, None, plain, "Where the default cell reaches the others, a JSON object.";
+    METRICS_PORT = "AMPUP_MEMORY_METRICS_PORT": u16, whole(), None, plain, "Serve /metrics on this port to anyone who reaches it; unset, on the public port to the admin key.";
+    CONSOLE_URL = "AMPUP_MEMORY_CONSOLE_URL": String, TEXT, None, plain, "The console that links in mail and in the doctor's report open.";
+    EXPLORER_URL = "AMPUP_MEMORY_EXPLORER_URL": String, TEXT, None, plain, "Where the weekly digest's links go, {org} standing for the org; unset, it has none.";
+    MCP_TOOLS = "AMPUP_MEMORY_MCP_TOOLS": String, TEXT, None, plain, "The tools /mcp lists: all, or names; unset, a short list.";
+    RATE_LIMIT = "AMPUP_MEMORY_RATE_LIMIT": String, TEXT, None, plain, "Requests each key and person may make, like 60/min:120; ingest keys ten times that; off lifts the hooks' own limit too.";
+    HEADER_TIMEOUT_SECS = "AMPUP_MEMORY_HEADER_TIMEOUT_SECS": Option<u64>, SECS_OR_OFF, Some(Some(660)), plain, "How long a connection may take to send a request's headers, idle ones too.";
+    STUDIO_PRELOAD = "AMPUP_MEMORY_STUDIO_PRELOAD": bool, SWITCH, Some(true), plain, "Load what Studio and searches read ahead of the requests for it; off loads it as it is asked for.";
+    WARM_SKIP = "AMPUP_MEMORY_WARM_SKIP": String, TEXT, None, plain, "Orgs the start never warms: names, a trailing * matching any ending.";
+    AUDIT_SINK = "AMPUP_MEMORY_AUDIT_SINK": String, TEXT, None, plain, "Where audit events are copied: stdout, file:<path> or an https URL.";
     AUDIT_SINK_TOKEN = "AMPUP_MEMORY_AUDIT_SINK_TOKEN": String, TEXT, None, secret, "The bearer token sent to an https audit sink.";
-    HELD_DAYS = "AMPUP_MEMORY_HELD_DAYS": f64, POSITIVE_NUMBER, Some(14.0), plain, "Days a held key's writes wait for approval before they are dropped.";
-    HELD_MAX = "AMPUP_MEMORY_HELD_MAX": usize, whole(), Some(200), plain, "The most writes one held key may have waiting.";
     // Administering a local server.
     ADMIN_KEY = "AMPUP_MEMORY_ADMIN_KEY": String, TEXT, None, secret, "A server's admin key: what a local server's first start makes its own from, and what the client signs in with.";
     ADMIN_URL = "AMPUP_MEMORY_ADMIN_URL": String, TEXT, None, plain, "The server `ampup-memory-client admin` administers, with AMPUP_MEMORY_ADMIN_KEY; unset, the one saved by admin login.";
@@ -581,12 +627,43 @@ pub enum Gone {
         into: &'static str,
         value: fn(&str) -> Option<String>,
     },
+    /// A number that is fixed at `now`, but whose old value `off` turned something off, as setting `into` to off does:
+    /// honoured as [`Gone::Merged`] is.
+    Fixed {
+        now: &'static str,
+        off: &'static str,
+        into: &'static str,
+    },
     /// It kept something from happening, which ignoring it would let happen: refused where `restricts` says of its
     /// value that it did, and then `instead` says what to set. Any other value is only said to be gone.
     Refused {
         restricts: fn(&str) -> bool,
         instead: &'static str,
     },
+}
+
+/// A switch of one kind of compaction, which `AMPUP_MEMORY_COMPACT` took over.
+const COMPACTION: Gone = Gone::Merged {
+    into: "AMPUP_MEMORY_COMPACT",
+    value: |v| (v == "off").then(|| "off".to_string()),
+};
+
+/// How often one kind of compaction ran, where 0 was never.
+const fn compacted(now: &'static str) -> Gone {
+    Gone::Fixed {
+        now,
+        off: "0",
+        into: "AMPUP_MEMORY_COMPACT",
+    }
+}
+
+/// A number of work done ahead of the requests for it, where 0 was none of it.
+const fn preloaded(now: &'static str) -> Gone {
+    Gone::Fixed {
+        now,
+        off: "0",
+        into: "AMPUP_MEMORY_STUDIO_PRELOAD",
+    }
 }
 
 /// The settings taken away, by their new names (their `MEMSTORE_` spellings are read as those by then). A row goes in
@@ -909,6 +986,280 @@ static REMOVED: &[(&str, Gone)] = &[
         Gone::Now("nothing counts a note's lessons said again"),
     ),
     (
+        "AMPUP_MEMORY_HARD_STALENESS_MS",
+        Gone::Refused {
+            restricts: |v| v.parse::<u64>().is_ok_and(|ms| ms < 60_000),
+            instead: "a read waits for fresh rows once its own are 6 times AMPUP_MEMORY_MAX_STALENESS_MS old, a minute at least, and can't be told to sooner: remove it",
+        },
+    ),
+    (
+        "AMPUP_MEMORY_CATALOG_FRESH_SECS",
+        Gone::Now("a catalog is opened again after 45 minutes, or before its token runs out"),
+    ),
+    (
+        "AMPUP_MEMORY_TABLE_UPDATES_PER_10S",
+        Gone::Now("it is 4 on gcp, no limit elsewhere"),
+    ),
+    ("AMPUP_MEMORY_BODY_TTL_MS", Gone::Now("it is 60000")),
+    (
+        "AMPUP_MEMORY_DIRECTORY_LAG_MS",
+        Gone::Now("it is 5000, or AMPUP_MEMORY_MAX_STALENESS_MS if that is more"),
+    ),
+    (
+        "AMPUP_MEMORY_DIRECTORY_SNAPSHOT_EVERY",
+        Gone::Now("it is 500"),
+    ),
+    ("AMPUP_MEMORY_VIS_REFRESH_MS", Gone::Now("it is 5000")),
+    ("AMPUP_MEMORY_VIS_FULL_EVERY_SECS", Gone::Now("it is 600")),
+    ("AMPUP_MEMORY_SLOW_VISIBILITY_MS", Gone::Now("it is 200")),
+    (
+        "AMPUP_MEMORY_CACHE_BYTES",
+        Gone::Now(
+            "it is 3 GiB, or a quarter of the memory limit (AMPUP_MEMORY_MEMORY_BYTES) if that is less",
+        ),
+    ),
+    (
+        "AMPUP_MEMORY_DECODED_FACTS_BYTES",
+        Gone::Now(
+            "it is 2 GiB, or 15% of the memory limit (AMPUP_MEMORY_MEMORY_BYTES) if that is less",
+        ),
+    ),
+    (
+        "AMPUP_MEMORY_SOURCES_INDEX_BYTES",
+        Gone::Now(
+            "it is 64 MiB, or 1% of the memory limit (AMPUP_MEMORY_MEMORY_BYTES) if that is less",
+        ),
+    ),
+    (
+        "AMPUP_MEMORY_WRITE_BUDGET_BYTES",
+        Gone::Now(
+            "it is 5% of the memory limit (AMPUP_MEMORY_MEMORY_BYTES), 256 MiB at least; 1 GiB with no limit",
+        ),
+    ),
+    ("AMPUP_MEMORY_VIEW_FACTS", Gone::Now("it is 200000")),
+    ("AMPUP_MEMORY_WHOLE_LISTINGS", Gone::Now("it is 3")),
+    ("AMPUP_MEMORY_SQL_METRIC_MB", Gone::Now("it is 512")),
+    ("AMPUP_MEMORY_SQL_METRIC_SECS", Gone::Now("it is 30")),
+    ("AMPUP_MEMORY_BACKGROUND_YIELD_MS", Gone::Now("it is 1500")),
+    ("AMPUP_MEMORY_BACKGROUND_LOADS", Gone::Now("it is 4")),
+    ("AMPUP_MEMORY_BACKGROUND_HEAVY", Gone::Now("it is 1")),
+    (
+        "AMPUP_MEMORY_BACKGROUND_COMMIT_WAIT_MS",
+        Gone::Now("it is 10000"),
+    ),
+    (
+        "AMPUP_MEMORY_MAINTAIN_KEEP",
+        Gone::Now("it is 10 snapshots of each table; ampup-memory maintain takes another number"),
+    ),
+    ("AMPUP_MEMORY_MAINTAIN_GRACE_SECS", Gone::Now("it is 120")),
+    ("AMPUP_MEMORY_MAINTAIN_PACE", Gone::Now("it is 2s")),
+    (
+        "AMPUP_MEMORY_MAINTAIN_BUDGET",
+        Gone::Now("a night's work ends as AMPUP_MEMORY_MAINTAIN_WINDOW closes"),
+    ),
+    ("AMPUP_MEMORY_DREAM_BUDGET", Gone::Now("it is 10m a scope")),
+    ("AMPUP_MEMORY_COMPACT_FILES", Gone::Now("it is 200")),
+    (
+        "AMPUP_MEMORY_COMPACT_EVERY",
+        Gone::Now("by the number of files alone"),
+    ),
+    ("AMPUP_MEMORY_LEDGER_COMPACT", COMPACTION),
+    ("AMPUP_MEMORY_LEDGER_COMPACT_FILES", Gone::Now("it is 500")),
+    ("AMPUP_MEMORY_LEDGER_COMPACT_EVERY", Gone::Now("it is 24h")),
+    (
+        "AMPUP_MEMORY_LEDGER_COMPACT_MAX_FILES",
+        Gone::Now("it is 100000"),
+    ),
+    (
+        "AMPUP_MEMORY_LEDGER_COMPACT_MAX_BYTES",
+        Gone::Now("it is 256 MiB"),
+    ),
+    (
+        "AMPUP_MEMORY_LEDGER_TAIL_SECS",
+        compacted("it is every 600 s"),
+    ),
+    ("AMPUP_MEMORY_LEDGER_TAIL_FILES", Gone::Now("it is 100")),
+    (
+        "AMPUP_MEMORY_LEDGER_TAIL_BASE_BYTES",
+        Gone::Now("it is 1 MiB"),
+    ),
+    (
+        "AMPUP_MEMORY_FACTS_TAIL_SECS",
+        compacted("it is every 900 s"),
+    ),
+    ("AMPUP_MEMORY_FACTS_TAIL_FILES", Gone::Now("it is 100")),
+    (
+        "AMPUP_MEMORY_FACTS_TAIL_BASE_BYTES",
+        Gone::Now("it is 1 MiB"),
+    ),
+    ("AMPUP_MEMORY_DIRECTORY_COMPACT", COMPACTION),
+    (
+        "AMPUP_MEMORY_DIRECTORY_COMPACT_SECS",
+        compacted("it is every 60 s"),
+    ),
+    (
+        "AMPUP_MEMORY_DIRECTORY_COMPACT_FILES",
+        Gone::Now("it is 100"),
+    ),
+    (
+        "AMPUP_MEMORY_DIRECTORY_COMPACT_EVERY",
+        Gone::Now("by the number of files alone"),
+    ),
+    (
+        "AMPUP_MEMORY_DIRECTORY_COMPACT_MAX_FILES",
+        Gone::Now("it is 20000"),
+    ),
+    (
+        "AMPUP_MEMORY_DIRECTORY_COMPACT_MAX_BYTES",
+        Gone::Now("it is 256 MiB"),
+    ),
+    ("AMPUP_MEMORY_DAY_COMPACT", COMPACTION),
+    (
+        "AMPUP_MEMORY_DAY_COMPACT_SECS",
+        compacted("it is every 900 s"),
+    ),
+    ("AMPUP_MEMORY_DAY_COMPACT_FIRST_SECS", Gone::Now("it is 90")),
+    ("AMPUP_MEMORY_DAY_COMPACT_FILES", Gone::Now("it is 200")),
+    (
+        "AMPUP_MEMORY_DAY_COMPACT_EVERY",
+        Gone::Now("by the number of files alone"),
+    ),
+    (
+        "AMPUP_MEMORY_DAY_COMPACT_MAX_FILES",
+        Gone::Now("it is 20000"),
+    ),
+    (
+        "AMPUP_MEMORY_DAY_COMPACT_MAX_BYTES",
+        Gone::Now("it is 64 MiB"),
+    ),
+    (
+        "AMPUP_MEMORY_DAY_COMPACT_TABLES",
+        Gone::Fixed {
+            now: "extractions, aggregate_requests and feedback",
+            off: "none",
+            into: "AMPUP_MEMORY_COMPACT",
+        },
+    ),
+    (
+        "AMPUP_MEMORY_SERVE_WORKSPACES",
+        Gone::Now("start it with serve --workspaces"),
+    ),
+    (
+        "AMPUP_MEMORY_KEYED_PORT",
+        Gone::Now("start it with serve --keyed-port PORT"),
+    ),
+    (
+        "AMPUP_MEMORY_LOCAL_INDEX_URI",
+        Gone::Now("a local store's index is in its own directory"),
+    ),
+    (
+        "AMPUP_MEMORY_DEPLOYMENT_ID",
+        Gone::Now("it is the id in AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL"),
+    ),
+    (
+        "AMPUP_MEMORY_INGEST_RATE_LIMIT",
+        Gone::Refused {
+            restricts: |v| !v.eq_ignore_ascii_case("off"),
+            instead: "ingest keys get ten times AMPUP_MEMORY_RATE_LIMIT: set that, and remove this",
+        },
+    ),
+    (
+        "AMPUP_MEMORY_HOOK_START_RATE",
+        Gone::Now("it is 6/min:20, and AMPUP_MEMORY_RATE_LIMIT=off lifts it"),
+    ),
+    ("AMPUP_MEMORY_MAX_CONNECTIONS", Gone::Now("it is 4096")),
+    ("AMPUP_MEMORY_MAX_IN_FLIGHT", Gone::Now("it is 1024")),
+    (
+        "AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER",
+        Gone::Now("it is 64"),
+    ),
+    (
+        "AMPUP_MEMORY_MAX_SEARCHES",
+        Gone::Now("it is the CPUs this server may use, at least 2"),
+    ),
+    (
+        "AMPUP_MEMORY_MAX_HOOKS",
+        Gone::Now("it is two for each CPU this server may use, at least 4"),
+    ),
+    ("AMPUP_MEMORY_MAX_BLOCKING_THREADS", Gone::Now("it is 512")),
+    ("AMPUP_MEMORY_CELL_MAX_READS", Gone::Now("it is 64")),
+    ("AMPUP_MEMORY_CELL_READ_TIMEOUT_SECS", Gone::Now("it is 45")),
+    ("AMPUP_MEMORY_EXTRACT_SCOPES", Gone::Now("it is 4")),
+    ("AMPUP_MEMORY_MEMORY_LOG_SECS", Gone::Now("it is 30")),
+    ("AMPUP_MEMORY_JUMP_MB", Gone::Now("it is 1024")),
+    ("AMPUP_MEMORY_STALL_MS", Gone::Now("it is 1000")),
+    (
+        "AMPUP_MEMORY_STALL_STACKS",
+        Gone::Now("a stall's log line always has them"),
+    ),
+    ("AMPUP_MEMORY_SHED_HIGH_PERCENT", Gone::Now("it is 85")),
+    ("AMPUP_MEMORY_SHED_LOW_PERCENT", Gone::Now("it is 75")),
+    ("AMPUP_MEMORY_SLOW_REQUEST_MS", Gone::Now("it is 1000")),
+    (
+        "AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS",
+        Gone::Now("it is 5, and 0 on a loopback port"),
+    ),
+    ("AMPUP_MEMORY_SHUTDOWN_WAIT_SECS", Gone::Now("it is 60")),
+    ("AMPUP_MEMORY_READY_TIMEOUT_SECS", Gone::Now("it is 300")),
+    ("AMPUP_MEMORY_WARM_DAYS", Gone::Now("it is 7")),
+    ("AMPUP_MEMORY_WARM_CONCURRENCY", Gone::Now("it is 1")),
+    ("AMPUP_MEMORY_WARM_GRACE_SECS", Gone::Now("it is 300")),
+    (
+        "AMPUP_MEMORY_STUDIO_PRELOAD_DELAY_SECS",
+        Gone::Now("it is 90"),
+    ),
+    ("AMPUP_MEMORY_PRIME_SECS", Gone::Now("it is 60")),
+    ("AMPUP_MEMORY_KEEP_WARM_IDLE_SECS", Gone::Now("it is 1800")),
+    (
+        "AMPUP_MEMORY_KEEP_WARM_FULL_CACHE",
+        Gone::Now("a scope's search isn't warmed while the index cache is full"),
+    ),
+    ("AMPUP_MEMORY_HOME_AHEAD_SECS", Gone::Now("it is 60")),
+    ("AMPUP_MEMORY_HOME_WATCHED_SECS", Gone::Now("it is 1800")),
+    ("AMPUP_MEMORY_HOME_IDLE_RENEW_SECS", Gone::Now("it is 2400")),
+    ("AMPUP_MEMORY_HOME_KEEP_WARM_SECS", Gone::Now("it is 300")),
+    ("AMPUP_MEMORY_HOME_READERS_SECS", Gone::Now("it is 60")),
+    (
+        "AMPUP_MEMORY_PIN_TTL",
+        Gone::Now("it is 3600; a request may ask for its own"),
+    ),
+    ("AMPUP_MEMORY_PIN_MAX_TTL", Gone::Now("it is 86400")),
+    ("AMPUP_MEMORY_PIN_MAX_AGE", Gone::Now("it is 7 days")),
+    ("AMPUP_MEMORY_KEEP_WARM_SECS", preloaded("it is every 20 s")),
+    ("AMPUP_MEMORY_PRIME_AT_ONCE", preloaded("it is 1")),
+    (
+        "AMPUP_MEMORY_READS_AHEAD_SECS",
+        preloaded("it is every 240 s"),
+    ),
+    (
+        "AMPUP_MEMORY_HELD_DAYS",
+        Gone::Refused {
+            restricts: |v| v.parse::<f64>().is_ok_and(|d| d < 14.0),
+            instead: "a held write waits 14 days for approval and can't be told to go sooner: remove it",
+        },
+    ),
+    ("AMPUP_MEMORY_HELD_MAX", Gone::Now("it is 200")),
+    ("AMPUP_MEMORY_AUDIT_FLUSH_SECS", Gone::Now("it is 60")),
+    ("AMPUP_MEMORY_ALERTS_EVAL_SECS", Gone::Now("it is 60")),
+    (
+        "AMPUP_MEMORY_USAGE_PERSIST_SECS",
+        Gone::Now("it is 60, and 30 in a dream's own job"),
+    ),
+    (
+        "AMPUP_MEMORY_TRACE_INGESTS",
+        Gone::Now("exports are stored as they come"),
+    ),
+    ("AMPUP_MEMORY_TRACE_BEHIND", Gone::Now("it is 32")),
+    ("AMPUP_MEMORY_TRACE_ANSWER_MS", Gone::Now("it is 4000")),
+    ("AMPUP_MEMORY_TRACE_ALERTS_SECS", Gone::Now("it is 300")),
+    ("AMPUP_MEMORY_TRAIN_LOG_FOLLOW_SECS", Gone::Now("it is 30")),
+    ("AMPUP_MEMORY_TRAIN_LOG_SWEEP_SECS", Gone::Now("it is 3600")),
+    ("AMPUP_MEMORY_LENS_SECS", Gone::Now("it is 120")),
+    ("AMPUP_MEMORY_LENS_EPISODES", Gone::Now("it is 50")),
+    ("AMPUP_MEMORY_AGENT_BUDGET_SECS", Gone::Now("it is 45")),
+    ("AMPUP_MEMORY_ATLAS_PER_DAY", Gone::Now("it is 200")),
+    ("AMPUP_MEMORY_TRANSCRIBE_MAX_MB", Gone::Now("it is 200")),
+    (
         "AMPUP_MEMORY_MANAGED_SETTINGS",
         Gone::Now("Claude Code's own path for this system is read"),
     ),
@@ -1221,6 +1572,9 @@ pub fn removed_note(name: &str) -> Option<String> {
                 "{name} is {into} now (set that instead: the old name stops working in a later release)"
             )
         }
+        Gone::Fixed { now, off, into } => {
+            format!("{name} is no longer a setting: {now} ({into}=off does what {off} did)")
+        }
         Gone::Refused { instead, .. } => format!("{name} is no longer a setting: {instead}"),
     })
 }
@@ -1241,27 +1595,10 @@ pub(crate) unsafe fn adopt_removed() {
         if v.is_empty() {
             continue;
         }
-        match gone {
-            Gone::Now(_) => {}
-            Gone::Merged { into, value } => {
-                if let Some(new) = value(&v) {
-                    match std::env::var(into).ok().filter(|s| !s.trim().is_empty()) {
-                        None => {
-                            // SAFETY: the caller's: no other thread runs yet.
-                            unsafe { std::env::set_var(into, new) };
-                        }
-                        Some(set) if set.trim() == new => {}
-                        Some(_) => {
-                            found.refused.push(format!(
-                                "{name} and {into}, which took it over, say different things: remove {name}"
-                            ));
-                            continue;
-                        }
-                    }
-                }
-                // SAFETY: as above.
-                unsafe { std::env::remove_var(name) };
-            }
+        let merged = match gone {
+            Gone::Now(_) => None,
+            Gone::Merged { into, value } => Some((*into, value(&v))),
+            Gone::Fixed { off, into, .. } => Some((*into, (v == *off).then(|| "off".to_string()))),
             Gone::Refused { restricts, instead } => {
                 if restricts(&v) {
                     found
@@ -1269,7 +1606,27 @@ pub(crate) unsafe fn adopt_removed() {
                         .push(format!("{name} is no longer a setting: {instead}"));
                     continue;
                 }
+                None
             }
+        };
+        if let Some((into, new)) = merged {
+            if let Some(new) = new {
+                match std::env::var(into).ok().filter(|s| !s.trim().is_empty()) {
+                    None => {
+                        // SAFETY: the caller's: no other thread runs yet.
+                        unsafe { std::env::set_var(into, new) };
+                    }
+                    Some(set) if set.trim() == new => {}
+                    Some(_) => {
+                        found.refused.push(format!(
+                                "{name} and {into}, which took it over, say different things: remove {name}"
+                            ));
+                        continue;
+                    }
+                }
+            }
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(name) };
         }
         found.notes.extend(removed_note(name));
     }

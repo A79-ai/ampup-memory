@@ -37,11 +37,11 @@
 //!
 //! **An admin's learn learns from every run** ([`learn_all`]). The server that learns is often not the one the runs
 //! were recorded on (a serving pod records them, the worker holding the writer lease learns), and a server reads
-//! another's writes from its cache, up to `AMPUP_MEMORY_HARD_STALENESS_MS` (60 s) behind. A learn queued right after
-//! a load read the answer log as the worker had last cached it: on staging, Nov 24 2026, it sorted the 229 runs of
-//! the first three recorders' batches of six (454 runs), and the rest waited for the timer's next round. So an
-//! admin's learn reads the log as it is now, and learns again, up to [`LEARN_PASSES`] passes, while enough runs it
-//! hadn't seen are still unsorted after a pass (recorded while it learned).
+//! another's writes from its cache, up to the hard limit ([`crate::Store::hard_staleness`], 60 s by default) behind. A
+//! learn queued right after a load read the answer log as the worker had last cached it: on staging, Nov 24 2026, it
+//! sorted the 229 runs of the first three recorders' batches of six (454 runs), and the rest waited for the timer's
+//! next round. So an admin's learn reads the log as it is now, and learns again, up to [`LEARN_PASSES`] passes, while
+//! enough runs it hadn't seen are still unsorted after a pass (recorded while it learned).
 //!
 //! **Where it stands** ([`status`], the admin op `advice_status`): the scope's rewarded runs, how many the map has
 //! sorted and how many wait, its situations and notes, what the last learn did and skipped, the learn in progress,
@@ -715,7 +715,7 @@ fn team_timer(now: chrono::DateTime<chrono::Utc>) -> Value {
     if window == Window::Off {
         return json!({"learns": "every_round", "promoted": true});
     }
-    let open = window.open_at(now, None);
+    let open = window.open_at(now);
     json!({
         "learns": "nightly",
         "promoted": true,
@@ -1025,7 +1025,7 @@ fn tonight(scope: &Scope, fresh: usize, min: usize, resume: bool) -> Option<Opti
     if window == Window::Off {
         return (fresh >= min || resume).then_some(None);
     }
-    let night = window.open_at(chrono::Utc::now(), None)?;
+    let night = window.open_at(chrono::Utc::now())?;
     let done = NIGHTLY.lock().unwrap().get(scope) == Some(&night.name);
     (!done && (fresh > 0 || resume)).then_some(Some(night.name))
 }

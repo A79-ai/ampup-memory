@@ -712,7 +712,8 @@ pub fn transcripts_of(log: &[Arc<Logged>], user: &str) -> std::collections::Hash
 }
 
 /// Entry `id` of `log` with its transcript (its end, past [`TRANSCRIPT_MAX`] characters), for an org's admin
-/// (`/admin {op: "conversation"}`): read whatever its ACL, since the admins read their people's activity.
+/// (`/admin {op: "conversation"}`): read whatever its ACL, since the admins read their people's activity, but for
+/// what was deleted or forgotten, which no one reads ([`crate::sessions::pointed`]).
 /// A session's also carries what memory saved it ([`savings`]) and what its advice is known to do
 /// ([`advice_effect`]): `admin` says whether its situation is compared over everyone's sessions or the reader's own.
 /// None: no such entry.
@@ -758,10 +759,7 @@ pub async fn transcript(
     let body = match transcript_of(l).filter(|_| kind_of(l) != "answer") {
         _ if parted.is_some() => parted,
         // A transcript still held for the next flush is read from where it is held: a session just ended opens whole.
-        Some(e) => crate::sessions::bodies(store, scope, vec![e.to_string()])
-            .await?
-            .remove(e)
-            .map(|b| String::from_utf8_lossy(&b).into_owned()),
+        Some(e) => crate::sessions::pointed(store, scope, None, e).await?,
         None => None,
     };
     if let Some(t) = body {

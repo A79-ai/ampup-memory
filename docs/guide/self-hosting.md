@@ -267,12 +267,11 @@ Any number of servers may share a catalog.
 - **Readiness.** Route traffic only after `GET /ready` returns 200. The server must load the sign-in directory
   and disabled users where configured, the ledger and the served scope. A serving replica must also check
   the embedding provider, fact and passage indexes, advice maps and skill lines, session log and extraction data.
-  This covers the served scope, a dedicated cell's org, and scopes with recent commits (seven days by default,
-  set by `AMPUP_MEMORY_WARM_DAYS`). Idle or explicitly
+  This covers the served scope, a dedicated cell's org, and scopes with recent commits (in the last seven days). Idle or explicitly
   skipped scopes can still load on demand. Workers skip read-side warm-up. Studio page caches are filled in the
   background after readiness. A live chat model call isn't required.
-- **Slow startup.** Required reads retry with backoff up to 30 seconds. `AMPUP_MEMORY_READY_TIMEOUT_SECS`
-  (300 by default) logs a warning and keeps the pod out of rotation. During startup, pods return 503 with
+- **Slow startup.** Required reads retry with backoff up to 30 seconds. Past 5 minutes the
+  server logs a warning and keeps the pod out of rotation. During startup, pods return 503 with
   `Retry-After: 1` for direct traffic. An all-in-one engine on loopback outside Kubernetes can wait up to this
   interval before returning 503. Check the server log if startup stalls. For rolling deployments use `maxUnavailable: 0` and
   room for a surge replica so the previous server stays available. A failed cold start without an older
@@ -282,9 +281,9 @@ Any number of servers may share a catalog.
   once the lease is lost. `AMPUP_MEMORY_WRITER_LEASE=off` skips it, for a catalog no other server shares. Alert on
   `sum(memstore_writer_lease_held) == 0` for 5 minutes.
 - **Freshness.** A server reads other servers' writes within `AMPUP_MEMORY_MAX_STALENESS_MS` (1000); a read blocks only
-  on a cold cache, right after its own write, or past `AMPUP_MEMORY_HARD_STALENESS_MS` (60000).
+  on a cold cache, right after its own write, or once what it holds is six times that old, a minute at least.
 - **Stopping.** On SIGTERM a server answers `/ready` with 503 but keeps answering for
-  `AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS` (5), then finishes in-flight requests for up to `AMPUP_MEMORY_SHUTDOWN_WAIT_SECS` (60).
+  5 seconds, then finishes in-flight requests for up to 60.
   A Kubernetes `terminationGracePeriodSeconds` must cover both plus about 30 seconds.
 - **Behind a load balancer.** With sign-in (`AMPUP_MEMORY_CALLER_IDENTITY=token`), set `AMPUP_MEMORY_PUBLIC_URL` to the
   URL people reach; a server listening beyond loopback won't start without it. Keep `AMPUP_MEMORY_API_KEYS` the same
@@ -296,14 +295,15 @@ Any number of servers may share a catalog.
 
 ## Maintenance
 
-- Every commit expires its table's snapshots past `AMPUP_MEMORY_MAINTAIN_KEEP` (10). `ampup-memory maintain <scope> [keep]`
+- Every commit expires its table's snapshots past the newest 10. `ampup-memory maintain <scope> [keep]`
   does it at once.
 - Rewrites (table and ledger compaction, scheduled purges, dream passes) run only in a nightly window,
   `AMPUP_MEMORY_MAINTAIN_WINDOW` (default `02:00-06:00 America/Los_Angeles`; `always` or `off`), one scope at a time.
   Each scope's turn logs one `maintenance: {…}` line of counts.
 - `ampup-memory compact-ledger [--dry-run] [--local DIR]` compacts the ledger at once; the window does it up to
-  `AMPUP_MEMORY_LEDGER_COMPACT_MAX_FILES` (2000) data files and asks for the command past that
+  100,000 data files and asks for the command past that
   (`memstore_ledger_compaction_cli_needed`).
+- `AMPUP_MEMORY_COMPACT=off` stops every compaction, by night and by day.
 - Deletion never waits for the window: forget and retract take effect on request.
 
 ## Backup and restore
@@ -335,7 +335,7 @@ ledger last. A backup holds what was deleted after it: apply forgets and deletes
   search's time) and `memstore_write_stage_seconds`; `memstore_search_rows_read_total` (index rows searches read from
   storage) and `memstore_write_searchable_seconds` (from a commit to the first state reads are served from that holds
   it).
-- **Slow requests.** A request taking `AMPUP_MEMORY_SLOW_REQUEST_MS` (1000) or longer is logged with its route and time.
+- **Slow requests.** A request taking a second or longer is logged with its route and time.
   Every advice call and every MCP request is logged once with the caller's app and outcome.
 - **Errors to Sentry.** Set `SENTRY_DSN` (and `SENTRY_ENVIRONMENT` other than `local`) to report 500s and panics.
   No DSN is compiled in. Crash reports, there and in the log, carry the location, not the message.

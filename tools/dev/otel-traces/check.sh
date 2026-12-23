@@ -115,7 +115,7 @@ else
 # every role that can be off is.
 python3 -I "$here/stub.py" $S >"$work/stub.log" 2>&1 &
 pids+=($!)
-env -u OPENROUTER_API_KEY -u OPENAI_API_KEY AMPUP_MEMORY_TRACE_ALERTS_SECS=0 \
+env -u OPENROUTER_API_KEY -u OPENAI_API_KEY AMPUP_MEMORY_TEST=trace_alerts_secs=0 \
   AMPUP_MEMORY_LLM_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_LLM_MODEL=stub-model AMPUP_MEMORY_LLM_KEY=stub \
   AMPUP_MEMORY_ADVICE=off AMPUP_MEMORY_ADVICE_ROUTE=off AMPUP_MEMORY_COMPILE=off AMPUP_MEMORY_DREAM=off \
   AMPUP_MEMORY_GRADE=off OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:$R/v1/traces \

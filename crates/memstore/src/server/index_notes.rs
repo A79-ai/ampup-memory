@@ -12,10 +12,10 @@
 //!   it is one, by the same filter extraction keeps facts by ([`crate::extract::worth::facts_factual`]). No chat
 //!   model is asked.
 //!
-//! The caller sends only the repeats (`items`: what its sessions went back for, each with its id and first sample)
-//! and a model by name; the prompt is this server's, so no caller runs a prompt of its own on the server's account. At most
-//! [`MAX_ITEMS`] repeats and [`MAX_BODY`] characters a call, and [`max_per_day`] calls a person a day (in this server's memory: each replica keeps its own count); metered as an
-//! ask, and stopped where asking is (`crate::limits`).
+//! The caller sends only the repeats (`items`: what its sessions went back for, each with its id and first sample) and
+//! a model by name; the prompt is this server's, so no caller runs a prompt of its own on the server's account. At most
+//! [`MAX_ITEMS`] repeats and [`MAX_BODY`] characters a call, and [`MAX_PER_DAY`] calls a person a day (in this server's
+//! memory: each replica keeps its own count); metered as an ask, and stopped where asking is (`crate::limits`).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};

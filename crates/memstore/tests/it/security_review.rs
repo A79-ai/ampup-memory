@@ -2512,9 +2512,10 @@ async fn requests_under_way_are_capped_and_another_cell_s_body_waits_for_its_sen
     let (far, heard) = counting_listener("127.0.0.1:0").await.unwrap();
     // SAFETY: this test runs in a process of its own (`own_process`), before the server reads them.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER", "2");
-        std::env::set_var("AMPUP_MEMORY_MAX_IN_FLIGHT", "3");
-        std::env::set_var("AMPUP_MEMORY_MAX_HOOKS", "1");
+        std::env::set_var(
+            "AMPUP_MEMORY_TEST",
+            "max_in_flight_per_caller=2;max_in_flight=3;max_hooks=1",
+        );
         std::env::set_var("AMPUP_MEMORY_CELL_MAP", r#"{"farco": "far"}"#);
         std::env::set_var(
             "AMPUP_MEMORY_CELL_URLS",

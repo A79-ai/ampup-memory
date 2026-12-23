@@ -3,7 +3,7 @@
 //! it. Atlas only proposes: the text comes back to the editor, who reviews it and saves it (or not) as any edit.
 //!
 //! The prompt is this server's; the caller sends the text and what to change, each held to a most
-//! ([`MAX_TEXT`], [`MAX_ASK`]), and makes at most [`max_per_day`] calls a day (in this server's memory). Metered as
+//! ([`MAX_TEXT`], [`MAX_ASK`]), and makes at most [`MAX_PER_DAY`] calls a day (in this server's memory). Metered as
 //! an ask, and stopped where asking is.
 
 use std::collections::HashMap;
@@ -66,13 +66,8 @@ impl Ask {
     }
 }
 
-/// Calls a person may make a day: `AMPUP_MEMORY_ATLAS_PER_DAY`, default 200.
-fn max_per_day() -> usize {
-    std::env::var("AMPUP_MEMORY_ATLAS_PER_DAY")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(200)
-}
+/// Calls a person may make a day.
+const MAX_PER_DAY: usize = 200;
 
 /// Each person's calls in the last day, in this server's memory.
 static CALLS: LazyLock<Mutex<HashMap<String, Vec<std::time::Instant>>>> =
@@ -84,7 +79,7 @@ pub(super) fn take(user: &str) -> Result<(), String> {
     let mut calls = CALLS.lock().unwrap();
     let mine = calls.entry(user.to_string()).or_default();
     mine.retain(|t| t.elapsed() < day);
-    let max = max_per_day();
+    let max = MAX_PER_DAY;
     if mine.len() >= max {
         return Err(format!(
             "{user} has edited with Atlas {max} times today, the most a day: edit by hand, or try again tomorrow"
