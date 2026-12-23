@@ -12586,7 +12586,15 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     }
     let scope = Scope::org("acme").unwrap();
     store().ensure_scope(&scope).await.unwrap();
+    let map = json!({"categories": {"alerts": {"description": "d", "situations": {
+            "triage-an-alert": {"when": "an alert fires and needs an owner xtriage", "skills": []}}}},
+        "assign": {}, "notes": {"alerts/triage-an-alert": "h"}, "acl": ["*"], "linked": "",
+        "written": {"alerts/triage-an-alert": {"runs": 4, "wrong": 0, "context": ""}}});
+    let note = "# Advice: triage an alert\n\n## When\nan alert fires\n\n## Steps\n1. [how-to] find its owner\n\n\
+                ## Pitfalls\n- [pitfall] ACME-NOTE-TEXT\n";
     let advice = [
+        crate::advice_versions::doc("advice/map", &map.to_string()),
+        crate::advice_versions::doc("advice/alerts/triage-an-alert", note),
         crate::advice_reads::skill("onboard-a-customer", "ACME-SKILL-TEXT", &["*"]),
         crate::advice_reads::index(
             "index~all",
@@ -12889,16 +12897,21 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     for (id, n, gone) in [(&advised, "advised", true), (&control, "control", false)] {
         let args =
             |q: &str| json!({"session_id": id, "question": q, "conversation_so_far": whole(n)});
-        let up = Instant::now();
-        loop {
-            let v = ask(one, "/advice", args("how do I xonboard someone")).await;
-            assert_eq!(v["forgotten"] == true, gone, "{v}");
-            // The skill may take a moment to reach its reader, and is served once.
-            if v.to_string().contains("ACME-SKILL-TEXT") {
-                break;
+        for (q, served) in [
+            ("how do I xonboard someone", "ACME-SKILL-TEXT"),
+            ("an xtriage alert fired", "ACME-NOTE-TEXT"),
+        ] {
+            let up = Instant::now();
+            loop {
+                let v = ask(one, "/advice", args(q)).await;
+                assert_eq!(v["forgotten"] == true, gone, "{v}");
+                // It may take a moment to reach its reader, and is served once.
+                if v.to_string().contains(served) {
+                    break;
+                }
+                assert!(up.elapsed() < Duration::from_secs(30), "{v}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            assert!(up.elapsed() < Duration::from_secs(30), "{v}");
-            tokio::time::sleep(Duration::from_millis(200)).await;
         }
         for moment in ["start", "stuck", "done"] {
             let mut a = args("how do I xonboard another");
@@ -12947,6 +12960,12 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     }
     let prompts = seen.lock().unwrap().join("\n");
     let after = seen.lock().unwrap()[sent..].join("\n");
+    // The note served is read against the run at a later moment.
+    assert!(
+        (seen.lock().unwrap().iter())
+            .any(|p| p.contains("at a moment of its work") && p.contains("xagaincontrol")),
+        "no control at a moment"
+    );
     assert!(!after.contains("xbackadvised"), "a prompt says it again");
     let kept: String = texts().await.into_iter().map(|(_, t)| t + "\n").collect();
     assert!(kept.contains("xagaincontrol"));
