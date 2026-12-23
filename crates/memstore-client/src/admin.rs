@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::client::{config_dir, write_private};
+use crate::settings::{self, Row as _};
 
 /// The admin's saved servers, beside the client's other config (mode 0600: it holds keys).
 mod pages;
@@ -232,11 +233,11 @@ fn save(s: &Saved) -> Result<()> {
 
 /// The server to administer: AMPUP_MEMORY_ADMIN_URL with AMPUP_MEMORY_ADMIN_KEY, else the saved one.
 fn server() -> Result<Server, Exit> {
-    if let (Ok(url), Ok(key)) = (
-        std::env::var("AMPUP_MEMORY_ADMIN_URL"),
-        std::env::var("AMPUP_MEMORY_ADMIN_KEY"),
-    ) {
-        let allow = std::env::var("AMPUP_MEMORY_ADMIN_ALLOW_HTTP").is_ok_and(|v| v == "1");
+    if let (Some(url), Some(key)) = (settings::ADMIN_URL.given(), settings::ADMIN_KEY.given()) {
+        if let Some(wrong) = settings::ADMIN_ALLOW_HTTP.wrong() {
+            return Err(Exit(2, wrong));
+        }
+        let allow = settings::ADMIN_ALLOW_HTTP.get();
         let url = check_url(&url, allow)?;
         return Ok(Server {
             url,

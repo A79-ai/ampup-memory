@@ -13574,15 +13574,14 @@ async fn first_admin_key(store: &Store, dir: &std::path::Path, org: &str) -> Res
         .chain((2..).map(|n| format!("admin_{n}")))
         .find(|n| !taken(n))
         .expect("a free name");
-    let key = match std::env::var("AMPUP_MEMORY_ADMIN_KEY") {
-        Ok(k) if !k.trim().is_empty() => k.trim().to_string(),
-        _ => format!(
+    let key = crate::settings::ADMIN_KEY.given().unwrap_or_else(|| {
+        format!(
             "{}{}{}",
             auth::KEY_PREFIX,
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
-        ),
-    };
+        )
+    });
     let actor = Actor {
         user: "serve-local".into(),
         superuser: true,
