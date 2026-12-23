@@ -97,11 +97,17 @@ export function SearchBox({
   value,
   onChange,
   label,
+  hint = true,
+  children,
 }: {
   value: string;
   onChange: (v: string) => void;
   /** What it searches, as its placeholder says it ("Search advice"). */
   label: string;
+  /** Whether that shows in the empty box: not beside the filters on. */
+  hint?: boolean;
+  /** What is before the words: the filters on, each with its remove. */
+  children?: React.ReactNode;
 }) {
   return (
     <label className="lv-search">
@@ -109,9 +115,10 @@ export function SearchBox({
         <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
         <path d="M10.5 10.5L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
       </svg>
+      {children}
       <input
         type="search"
-        placeholder={label}
+        placeholder={hint ? label : undefined}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         aria-label={label}
@@ -980,7 +987,7 @@ export function MetaStyle({ page, meta }: { page: string; meta: CardMeta }) {
 /* ---------- Opening an item from the table: its row stays where it was and grows into its card ---------- */
 
 type Ghost = { el: HTMLElement; left: number; scroll: number };
-type Snap = { at: number; row: number; rects: DOMRect[]; ghost: Ghost | null };
+type Snap = { at: number; row: number; ids: (string | undefined)[]; rects: DOMRect[]; ghost: Ghost | null };
 
 /** The table as it is, copied to fade out over the cards as they take its place. It sits in a split that is not
  * "picked" of its own, beside the real one, so it keeps drawing as a table. */
@@ -1038,6 +1045,7 @@ function useListGlide(ref: React.RefObject<HTMLDivElement | null>, on: boolean) 
       snap = {
         at: performance.now(),
         row,
+        ids: rows.map((r) => r.dataset.id),
         rects: rows.map((r) => r.getBoundingClientRect()),
         ghost: ghostOf(split, list as HTMLElement),
       };
@@ -1047,7 +1055,9 @@ function useListGlide(ref: React.RefObject<HTMLDivElement | null>, on: boolean) 
       const ul = list?.querySelector<HTMLElement>(".lv-items");
       if (!list || !ul) return;
       const rows = rowsOf(list);
-      const a = rows[s.row];
+      // The same rows in the same order, or, where the cards are not the table's own, each by what it is of (`data-id`).
+      const wasAt = (r: HTMLElement, i: number) => (r.dataset.id ? s.ids.indexOf(r.dataset.id) : i);
+      const a = rows.find((r, i) => wasAt(r, i) === s.row);
       const was = s.rects[s.row];
       if (!a || !was) return;
       // Keep the row clicked where it was: scroll the list so, or, where it can't scroll that far up, stripe the space.
@@ -1067,7 +1077,7 @@ function useListGlide(ref: React.RefObject<HTMLDivElement | null>, on: boolean) 
         const li = rows[i]!;
         const now = li.getBoundingClientRect();
         if (now.bottom < view.top || now.top > view.bottom) continue;
-        const old = s.rects[i];
+        const old = s.rects[wasAt(li, i)];
         if (!old) continue;
         // Every row's head starts where its head was and its foot grows down from there. Each row's foot is the next
         // one's head at every frame, so they never overlap or part, and no title is ever cut.

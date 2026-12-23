@@ -2,75 +2,69 @@ import "./advice-page.css";
 import "./learned.css";
 import "./facts-page.css";
 import "./episodes-page.css";
-import { useEffect, useMemo, useState } from "react";
+import "./episodes-table.css";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../transport";
 import { browse, searchAll } from "../memory/api";
-import { ago, displayName, humanize, sourceKind, sourceTitle, when } from "../memory/format";
+import { displayName, when } from "../memory/format";
 import { Inspector } from "../memory/inspector";
-import { refOf } from "../memory/sourceLinks";
-import { Icon } from "../memory/ui";
-import { quoteOf, titleOf, type Answer, type Item } from "../memory/universal";
+import { groupOf } from "../memory/sourceLinks";
+import type { EpisodeList, EpisodeRow, Focus, Listing, OrgType, Selection } from "../memory/types";
+import type { Answer, Item } from "../memory/universal";
+import { groupName, useEpisodesBeside } from "./EpisodesBeside";
 import {
-  FilterSection,
+  appOf,
+  fold,
+  kindIn,
+  isWith,
+  kindMark,
+  kindOf,
+  length,
+  markOf,
+  NO_LIST,
+  OTHER,
+  PAGE,
+  plain,
+  short,
+  dayOf,
+  stamp,
+  tabOf,
+  TABS,
+  thingOf,
+  useEpisodeList,
+  type Known,
+  type MarkOf,
+  type Thing,
+  type Who,
+} from "./episodeRows";
+import {
   ListBar,
   ListHead,
   ListSplit,
-  Pick,
   SearchBox,
-  Seg,
   SidePanel,
   SidePanelBar,
-  SortFilter,
   useSidePanel,
   type HeadCol,
 } from "./listKit";
-import type { EpisodeList, EpisodeRow, Focus, OrgType, Selection } from "../memory/types";
 
 // Studio's Episodes page: the source records the memory was given (a meeting's transcript, a Slack thread, an email,
 // a pull request, a ticket, a document), newest first, each read whole beside the list. The list is the memory's own
-// (`/browse {op: "episodes"}`): only what the reader may read, a page at a time, with how many there are of each kind
-// (the tabs), which places hold the most (the tile, the filter) and how many facts cite each. Typing in the search
-// asks the memory's search instead and lists the records it finds, best match first. Laid out as Facts and Advice
-// are: a search, sort and filter (listKit.tsx) over the tiles, then the list, and the record picked beside it.
+// (`/browse {op: "episodes"}`): only what the reader may read, a page at a time. Typing in the search asks the
+// memory's search instead and lists the records it finds, best match first. The kinds as tabs, what is worth a look,
+// then the search and the table Traces has (listKit.tsx), whose headings and cells filter it too.
 
-/** A tab: the kinds of source it holds, as the memory names them (what a source starts with). */
-type Tab = { id: string; label: string; kinds: string[] };
-const TABS: Tab[] = [
-  { id: "meetings", label: "Meetings", kinds: ["ampup", "meeting", "call", "gong", "zoom", "recall", "granola", "fireflies"] },
-  { id: "slack", label: "Slack", kinds: ["slack"] },
-  { id: "code", label: "Code", kinds: ["github", "gitlab", "git"] },
-  { id: "tickets", label: "Tickets", kinds: ["linear", "jira"] },
-  { id: "email", label: "Email", kinds: ["gmail", "email", "outlook"] },
-  { id: "crm", label: "CRM", kinds: ["hubspot", "salesforce", "dynamicscrm", "crm"] },
-  { id: "incidents", label: "Incidents", kinds: ["sentry", "incident", "pagerduty"] },
-];
-/** Every other kind (a document someone added, a wiki page, a program's feed): one tab, which names no kind itself. */
-const OTHER: Tab = { id: "documents", label: "Documents", kinds: [] };
-const tabOf = (kind: string) => TABS.find((t) => t.kinds.includes(kind)) ?? OTHER;
+const PRIORITIES = ["Urgent", "High", "Medium", "Low"];
 
-type SortBy = "happened" | "added";
-const SORTS: [SortBy, string, string][] = [
-  ["happened", "Newest", "when it happened"],
-  ["added", "Recently added", "when it reached memory"],
-];
+const DAY_MS = 86_400_000;
+/** A feed that has sent this many, and none for this many days, is one that went quiet. */
+const FEED = 100;
+const QUIET_DAYS = 14;
+/** The least a week's busiest company is about to be worth saying. */
+const BUSY = 3;
 
-/** How far back the list goes: a number of days, or all of it. */
-const WINDOWS: [string, string][] = [
-  ["", "Any time"],
-  ["7", "7 days"],
-  ["30", "30 days"],
-  ["90", "90 days"],
-];
-
-/** A page of the list, and how many each "Show more" adds. */
-const PAGE = 50;
-/** The entities the About filter offers, at most: those the rows read so far are about, most common first. */
-const ABOUT = 30;
-/** The entities a row names before "+n". */
-const ROW_ABOUT = 2;
 /** What the search finds that is no source record: the memory's own writing and an agent's sessions. */
 const NOT_RECORDS = new Set(["fact", "advice", "skill", "session"]);
-
 /** Whether a source the search found is a source record, as the list takes one: of a person's own filings, only text
  * or a recording they added in Studio and what a program filed with a service key, never an agent's notes. */
 const isRecord = (source: string) =>
@@ -78,39 +72,59 @@ const isRecord = (source: string) =>
   source.startsWith("mcp:remember_memory:key:") ||
   /:memstore:(learn|recording)(:|$)/.test(source);
 
-/** A source's kind as the memory names it: what it starts with; text or a recording someone added by hand is a
- * document. */
-const kindOf = (source: string) =>
-  source.startsWith("mcp:remember_memory:") ? "memstore" : (source.split(":")[0] ?? "").toLowerCase();
-
-/** Where a record came from, as a row says it: its kind and, where its source says, its channel, repository or
- * ticket ("Slack · #support", "GitHub · acme/api #12"). */
-function placeOf(source: string): string {
-  const kind = sourceKind(source).label;
-  const { ref } = refOf(source);
-  const said = ref.replace(/^slack · /, "");
-  // A reference that is only an id (a meeting's, a note's) says nothing a person reads.
-  const readable = said.length <= 48 && !said.includes("://") && !/[0-9a-f]{12,}/i.test(said);
-  return readable && said && said.toLowerCase() !== kind.toLowerCase() ? `${kind} · ${said}` : kind;
+/** The filters, each "" where it is off. `about` is every id one name goes by, a line each. */
+type Filters = { from: string; about: string; aboutName: string; days: string; since: string; until: string; priority: string };
+const NONE: Filters = { from: "", about: "", aboutName: "", days: "", since: "", until: "", priority: "" };
+/** A `YYYY-MM-DD` as the start of that day here (µs), `plus` days on. */
+function dayAt(date: string, plus = 0): number {
+  const [y = 0, m = 1, d = 1] = date.split("-").map(Number);
+  return new Date(y, m - 1, d + plus).getTime() * 1000;
 }
-
-/** A group of sources (a channel, a repository) as the filter and the tile name it. */
-function groupName(group: string): string {
-  const said = refOf(`${group}:`).ref.replace(/^slack · /, "").replace(/[:/#]+$/, "");
-  const kind = sourceKind(group).label;
-  return said && said.length <= 48 && !said.includes("://") ? `${kind} · ${said}` : sourceTitle(group);
+/** Today here, as a date input says it. */
+const today = () => new Date().toLocaleDateString("en-CA");
+const niceDay = (date: string) =>
+  new Date(dayAt(date) / 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+const rangeSaid = (f: Filters) =>
+  f.since && f.until
+    ? f.since === f.until
+      ? niceDay(f.since)
+      : `${niceDay(f.since)} to ${niceDay(f.until)}`
+    : f.since
+      ? `Since ${niceDay(f.since)}`
+      : f.until
+        ? `Up to ${niceDay(f.until)}`
+        : "";
+/** What a source to filter by is called: an app, a channel, or the repository or place the Filter offers. */
+function placeName(from: string, channels: Known["channels"]): string {
+  const app = appOf(from, channels);
+  return /[:/]$/.test(from) || app.startsWith("#") ? app : groupName(from);
 }
+/** The window the filters ask for (µs), if any. */
+function windowOf(f: Filters): { gte?: number; lt?: number } | null {
+  if (f.days) return { gte: (Math.floor(Date.now() / DAY_MS) - Number(f.days)) * DAY_MS * 1000 };
+  if (!f.since && !f.until) return null;
+  return { ...(f.since ? { gte: dayAt(f.since) } : {}), ...(f.until ? { lt: dayAt(f.until, 1) } : {}) };
+}
+const within = (at: number, w: ReturnType<typeof windowOf>) => !w || (at >= (w.gte ?? -Infinity) && at < (w.lt ?? Infinity));
+/** 1,418 as "1.4k", so the tabs stay in a line. */
+const few = (n: number) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`);
 
-type Got = {
+type Found = { key: string; items?: EpisodeRow[]; said?: Item[]; error?: unknown };
+/** What is worth a look: a click shows its episodes, those already read (`rows`) or all of a kind. */
+type Tile = {
   key: string;
-  list?: EpisodeList;
-  rows: EpisodeRow[];
-  /** Whether the next page is being read. */
-  more?: boolean;
-  error?: unknown;
+  tone: "bad" | "plain" | "warn";
+  big: string;
+  unit: string;
+  title: string;
+  text: string;
+  token: string;
+  rows?: EpisodeRow[];
+  kind?: string;
 };
-
-type Found = { key: string; items?: Item[]; error?: unknown };
+/** A choice in a heading's or a cell's list. */
+type Choice = { key: string; label: string; on: boolean; face?: boolean; outside?: boolean; square?: boolean; pick: () => void };
+type PopAt = { title: string; find?: string; items: Choice[]; dates?: boolean; x: number; y: number };
 
 export function EpisodesPage({
   sel,
@@ -135,18 +149,27 @@ export function EpisodesPage({
   onPick: (id: string) => void;
   /** Closes the record open, back to the list alone (`#/episodes`). */
   onClose: () => void;
-  /** Anything else a record's page links to (an entity, a search): opened where it lives. */
+  /** Anything else the page links to: opened where it lives. */
   onFocus: (f: Focus) => void;
 }) {
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState("");
-  const [place, setPlace] = useState("");
-  const [days, setDays] = useState("");
-  const [about, setAbout] = useState("");
-  const [sort, setSort] = useState<SortBy>("happened");
-  const [desc, setDesc] = useState(true);
+  const [f, setF] = useState(NONE);
+  const [tile, setTile] = useState("");
+  const [sorted, setSorted] = useState<{ by: "minutes" | "amount"; desc: boolean } | null>(null);
+  const [grown, setGrown] = useState(false);
+  const [pop, setPop] = useState<PopAt | null>(null);
   const [n, setN] = useState(0);
   const panel = useSidePanel(episode);
+  const [near, setNear] = useState(false);
+  const [want, setWant] = useState<string | null>(null);
+  const narrow = (change: Partial<Filters>) => setF((was) => ({ ...was, ...change }));
+  const pickTab = (id: string) => {
+    setTab(id);
+    setTile("");
+    setSorted(null);
+    narrow({ priority: "" });
+  };
 
   // The search waits for the typing to pause.
   const [q, setQ] = useState("");
@@ -155,210 +178,441 @@ export function EpisodesPage({
     return () => clearTimeout(t);
   }, [query]);
 
-  // The kinds the memory holds, as its last answer counted them: a tab asks for those of its kinds.
-  const [kinds, setKinds] = useState<EpisodeList["kinds"]>([]);
-  const tabKinds = useMemo(() => {
-    if (!tab) return [];
-    return kinds.map((k) => k.kind).filter((k) => tabOf(k).id === tab);
-  }, [tab, kinds]);
-  const since = days ? Math.floor(Date.now() / 86_400_000 - Number(days)) * 86_400_000_000 : null;
-  const req = useMemo(
-    () => ({
-      op: "episodes",
-      limit: PAGE,
-      ...(tabKinds.length ? { kind: tabKinds } : {}),
-      ...(place ? { source: place } : {}),
-      ...(about ? { about } : {}),
-      ...(since != null ? { occurred: { gte: since } } : {}),
-      ...(desc ? {} : { order: "oldest" }),
-      ...(sort === "added" ? { by: "recorded" } : {}),
-    }),
-    [tabKinds.join(","), place, about, since, desc, sort],
-  );
-  const key = JSON.stringify([sel.org, sel.team, sel.branch, req, n]);
-  const [got, setGot] = useState<Got | null>(null);
+  // What is worth a look, from the whole memory rather than what the filters leave: read once, before the list shows,
+  // so nothing moves when it comes.
+  const [tiles, setTiles] = useState<Tile[] | null>(null);
+  // The memory with nothing narrowing it: the tabs' counts and what there is to filter by stay its own.
+  const [whole, setWhole] = useState<EpisodeList | null>(null);
+  const kinds = useMemo(() => whole?.kinds ?? [], [whole]);
+  const [channels, setChannels] = useState<Known["channels"]>(new Map());
+  const who = [sel.org, sel.team, sel.branch].join("|");
   useEffect(() => {
-    // A tab with none of its kinds left (the filters changed) lists nothing: no read asks for every kind instead.
-    if (tab && !tabKinds.length && kinds.length) {
-      setGot({ key, rows: [], list: { episodes: [], count: 0, week: 0, latest: null, kinds, groups: [], cursor: null } });
-      return;
-    }
     let live = true;
-    browse<EpisodeList>(req, sel).then(
-      (list) => {
-        if (!live) return;
-        setKinds(list.kinds ?? []);
-        setGot({ key, list, rows: list.episodes ?? [] });
-      },
-      (error) => live && setGot({ key, rows: [], error }),
-    );
+    Promise.allSettled([
+      browse<EpisodeList>({ op: "episodes", grouped: true, limit: PAGE }, sel),
+      browse<EpisodeList>({ op: "episodes", ticket: { state: "Triage" }, limit: 200 }, sel),
+    ]).then(async ([all, triage]) => {
+      const read = all.status === "fulfilled" ? all.value : null;
+      const found = await tilesOf(read, triage.status === "fulfilled" ? triage.value : null, sel);
+      if (!live) return;
+      setTiles(found);
+      if (read) setWhole((w) => w ?? read);
+    });
     return () => {
       live = false;
     };
-  }, [key]);
-  const cur = got?.key === key ? got : null;
+  }, [who]);
+  const lit = tiles?.find((t) => t.key === tile);
+
+  const tabKinds = useMemo(() => (tab ? kinds.map((k) => k.kind).filter((k) => tabOf(k).id === tab) : []), [tab, kinds]);
+  const occurred = windowOf(f);
+  const req = useMemo(
+    () => ({
+      op: "episodes",
+      grouped: true,
+      limit: PAGE,
+      ...(tabKinds.length ? { kind: tabKinds } : {}),
+      ...(f.from ? { source: f.from } : {}),
+      ...(f.about ? { about: f.about.split("\n") } : {}),
+      ...(occurred ? { occurred } : {}),
+      ...(f.priority ? { ticket: { priority: f.priority } } : {}),
+      ...(lit?.kind ? { kind: lit.kind } : {}),
+    }),
+    [tabKinds.join(","), f, lit],
+  );
+  const key = JSON.stringify([who, req, n, tile]);
+  // A tile's own episodes are read already: the filters narrow those. A tab with none of its kinds left (the filters
+  // changed) lists nothing: no read asks for every kind instead.
+  const kept = lit?.rows?.filter((e) => e.source.startsWith(f.from) && isWith(e, f.about) && within(e.occurred_at, occurred));
+  const none = !!tab && !tabKinds.length && !!kinds.length;
+  const { cur, showMore } = useEpisodeList(key, req, sel, {
+    held: kept || none ? { ...NO_LIST, episodes: kept ?? [], count: kept?.length ?? 0, kinds } : undefined,
+    onRead: (list) => !tab && !lit && Object.values(f).every((v) => !v) && setWhole(list),
+  });
   const list = cur?.list;
   const rows = cur?.rows ?? [];
-  const showMore = () => {
-    if (!cur?.list?.cursor || cur.more) return;
-    const at = cur.list.cursor;
-    setGot({ ...cur, more: true });
-    browse<EpisodeList>({ ...req, cursor: at }, sel).then(
-      (next) =>
-        setGot((g) =>
-          g?.key === key && g.list
-            ? { ...g, more: false, rows: [...g.rows, ...(next.episodes ?? [])], list: { ...g.list, cursor: next.cursor } }
-            : g,
-        ),
-      () => setGot((g) => (g?.key === key ? { ...g, more: false } : g)),
-    );
-  };
+
+  // Reaching the last row reads the next page.
+  const column = useRef<HTMLElement>(null);
+  const end = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (!end.current || !cur?.list?.cursor || cur.more) return;
+    const seen = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && showMore(), {
+      root: column.current,
+      rootMargin: "400px",
+    });
+    seen.observe(end.current);
+    return () => seen.disconnect();
+  });
+
+  // The channels' names, where the host gives their folders one (their sources carry only an id).
+  const unnamed = [
+    ...new Set((list?.groups ?? []).map((g) => g.source).filter((s) => kindIn(s) === "slack" && !/:#/.test(s)).map(groupOf)),
+  ].sort();
+  useEffect(() => {
+    if (!unnamed.length) return;
+    let live = true;
+    Promise.allSettled(unnamed.map((p) => browse<Listing>({ op: "ls", path: ["sources", ...p.split(":")] }, sel))).then((read) => {
+      if (!live) return;
+      const folders = read.flatMap((r) => (r.status === "fulfilled" ? (r.value.children ?? []) : []));
+      const said = folders.flatMap((c): [string, string][] => (c.title ? [[c.path.slice(1).join(":"), c.title]] : []));
+      if (said.length) setChannels((was) => new Map([...was, ...said]));
+    });
+    return () => {
+      live = false;
+    };
+  }, [who, unnamed.join(",")]);
 
   // Searching: the memory's search, its source records alone, best match first.
-  const searchKey = JSON.stringify([sel.org, sel.team, sel.branch, q]);
+  const searchKey = JSON.stringify([who, q]);
   const [found, setFound] = useState<Found | null>(null);
+  const [asked, setAsked] = useState(0);
   useEffect(() => {
     if (!q) return;
     let live = true;
     searchAll<Answer>(q, {}, sel).then(
-      (a) => {
-        if (!live) return;
+      async (a) => {
         const seen = new Set<string>();
         const items = [...(a.named ?? []), ...(a.passages ?? [])].filter((i) => {
           if (NOT_RECORDS.has(i.kind) || !isRecord(i.source) || !i.episode_id || seen.has(i.episode_id)) return false;
           seen.add(i.episode_id);
           return true;
         });
-        setFound({ key: searchKey, items });
+        // The same records as the list has them, for what a hit doesn't say: who is in them, their state, their length.
+        const ids = items.map((i) => i.episode_id!);
+        const listed = ids.length
+          ? await browse<EpisodeList>({ op: "episodes", ids, limit: 200 }, sel).catch(() => null)
+          : null;
+        const rows = new Map((listed?.episodes ?? []).map((e) => [e.episode_id, e]));
+        if (live) setFound({ key: searchKey, said: items, items: items.map((i) => rows.get(i.episode_id!) ?? asRow(i)) });
       },
       (error) => live && setFound({ key: searchKey, error }),
     );
     return () => {
       live = false;
     };
-  }, [searchKey]);
+  }, [searchKey, asked]);
   const hits = q && found?.key === searchKey ? found : null;
-  const matched = useMemo(
-    () => (hits?.items ?? []).filter((i) => !tab || tabOf(kindOf(i.source)).id === tab),
-    [hits, tab],
-  );
+  const matched = useMemo(() => {
+    const w = windowOf(f);
+    return (hits?.items ?? []).filter(
+      (i) =>
+        i.source.startsWith(f.from) &&
+        isWith(i, f.about) &&
+        (!f.priority || i.says?.priority === f.priority) &&
+        within(i.occurred_at, w) &&
+        (!lit || (lit.rows ? lit.rows.some((r) => [r.episode_id, ...(r.parts ?? [])].includes(i.episode_id)) : i.kind === lit.kind)),
+    );
+  }, [hits, f, lit]);
 
-  // The tabs: every kind the memory holds (or the search found), most first, each with its count.
+  // The tabs: every kind the memory holds, each with its count, whatever narrows the list.
   const tabs = useMemo(() => {
     const count = new Map<string, number>();
-    if (q) for (const i of hits?.items ?? []) count.set(tabOf(kindOf(i.source)).id, (count.get(tabOf(kindOf(i.source)).id) ?? 0) + 1);
-    else for (const k of kinds) count.set(tabOf(k.kind).id, (count.get(tabOf(k.kind).id) ?? 0) + k.count);
+    const add = (kind: string, by: number) => count.set(tabOf(kind).id, (count.get(tabOf(kind).id) ?? 0) + by);
+    for (const k of kinds) add(k.kind, k.count);
     const all = [...count.values()].reduce((a, b) => a + b, 0);
     return [
-      { id: "", label: "All", n: all },
-      ...[...TABS, OTHER].filter((t) => count.has(t.id)).map((t) => ({ id: t.id, label: t.label, n: count.get(t.id)! })),
+      { id: "", label: "All", what: "episodes", n: all },
+      ...[...TABS, OTHER].filter((t) => count.has(t.id) || t.id === tab).map((t) => ({ ...t, n: count.get(t.id) ?? 0 })),
     ];
-  }, [q, hits, kinds]);
+  }, [kinds, tab]);
+  const onTab = tabs.find((t) => t.id === tab) ?? tabs[0]!;
 
-  // Who the rows read so far are about, most common first: what the About filter offers.
-  const abouts = useMemo(() => {
-    const count = new Map<string, number>();
-    for (const r of rows) for (const a of r.about) count.set(a, (count.get(a) ?? 0) + 1);
-    const top = [...count.entries()].sort((a, b) => b[1] - a[1]).slice(0, ABOUT).map(([a]) => a);
-    return about && !top.includes(about) ? [about, ...top] : top;
-  }, [rows, about]);
-  const places = useMemo(() => {
-    const groups = list?.groups ?? [];
-    return place && !groups.some((g) => g.source === place) ? [{ source: place, count: list?.count ?? 0 }, ...groups] : groups;
-  }, [list, place]);
+  // The rows as a person would say them.
+  const known = useMemo<Known>(() => {
+    const domains = new Set(me?.includes("@") ? [me.split("@")[1]!.toLowerCase()] : []);
+    for (const r of [...(whole?.episodes ?? []), ...rows, ...matched])
+      for (const p of r.says?.people ?? []) if (p.id?.startsWith("rep:") && p.id.includes("@")) domains.add(p.id.split("@")[1]!.toLowerCase());
+    return { domains, own: new Set([sel.org ?? "", ...[...domains].map((d) => d.split(".")[0]!)].map(plain).filter(Boolean)), channels };
+  }, [whole, rows, matched, me, sel.org, channels]);
+  const things = useMemo(() => {
+    const said = (q ? matched.filter((i) => !tab || tabOf(kindOf(i.source)).id === tab) : rows).map((r) => thingOf(r, known));
+    const one = fold(said);
+    if (!sorted) return one;
+    // ponytail: orders the rows read so far; a server-side order if people sort long lists.
+    const { by, desc } = sorted;
+    return [...one].sort((a, b) => {
+      const [x, y] = [a[by], b[by]];
+      if (x == null || y == null) return Number(x == null) - Number(y == null);
+      return desc ? y - x : x - y;
+    });
+  }, [q, matched, tab, rows, known, sorted]);
+  const shown = things.flatMap((t) => (t.bumps && grown ? [t, ...t.bumps] : [t]));
 
-  const narrowed = !!(place || days || about);
-  const clear = () => {
-    setSort("happened");
-    setDesc(true);
-    setPlace("");
-    setDays("");
-    setAbout("");
+  const open = (t: Thing) => setWant(t.ids[0]!);
+
+  /* ---------- What the headings, the cells and the Filter offer ---------- */
+
+  // Someone may be known by more than one id (their email, their CRM record): one name is one choice, of all of them.
+  const all = [...(whole?.episodes ?? []).map((r) => thingOf(r, known)), ...things];
+  const about = all.filter((t) => !tab || tabOf(kindIn(t.source)).id === tab);
+  const ids = new Map<string, Set<string>>();
+  for (const t of all)
+    for (const w of [...t.who, ...(t.deal ? [t.deal] : [])])
+      if (w.id) ids.set(w.name, (ids.get(w.name) ?? new Set()).add(w.id));
+  const byWho = (w: Who, square = false): Choice => {
+    const on = !!f.about && f.aboutName === w.name;
+    const key = on ? f.about : [...(ids.get(w.name) ?? [w.id!])].join("\n");
+    return {
+      key,
+      label: w.name,
+      on,
+      face: true,
+      outside: w.outside,
+      square,
+      pick: () => narrow(on ? { about: "", aboutName: "" } : { about: key, aboutName: w.name }),
+    };
   };
-  const bar = (
-    <ListBar title="Episodes">
-      <SearchBox value={query} onChange={setQuery} label="Search episodes" />
-      {!q && (
-        <SortFilter
-          sorts={SORTS}
-          sort={sort}
-          setSort={setSort}
-          desc={desc}
-          setDesc={setDesc}
-          narrowed={narrowed}
-          onClear={clear}
-        >
-          <FilterSection title="When it happened">
-            <Seg label="When it happened" items={WINDOWS} on={days} set={setDays} />
-          </FilterSection>
-          {places.length > 1 || place ? (
-            <FilterSection title="Channel, repository or place">
-              <Pick
-                label="Channel, repository or place"
-                items={[
-                  ["", "Everywhere"],
-                  ...places.map((g): [string, string] => [g.source, `${groupName(g.source)} (${g.count.toLocaleString()})`]),
-                ]}
-                on={place}
-                set={setPlace}
-              />
-            </FilterSection>
-          ) : null}
-          {abouts.length ? (
-            <FilterSection title="About">
-              <Pick
-                label="About"
-                items={[["", "Anyone or anything"], ...abouts.map((a): [string, string] => [a, displayName(a)])]}
-                on={about}
-                set={setAbout}
-              />
-            </FilterSection>
-          ) : null}
-        </SortFilter>
-      )}
-    </ListBar>
-  );
+  const bySource = (from: string, label = placeName(from, channels)): Choice => ({
+    key: from,
+    label,
+    on: f.from === from,
+    pick: () => narrow({ from: f.from === from ? "" : from }),
+  });
+  const once = (all: Choice[]) => {
+    const seen = new Set<string>();
+    return all
+      .filter((c) => !seen.has(c.key) && seen.add(c.key))
+      .sort((a, b) => Number(b.on) - Number(a.on) || a.label.replace("#", "").localeCompare(b.label.replace("#", "")));
+  };
+  const picked: Who[] = f.about ? [{ id: f.about, name: f.aboutName }] : [];
+  const sources = once([
+    ...(f.from ? [bySource(f.from)] : []),
+    ...kinds.filter((k) => k.kind !== "slack" && (!tab || tabOf(k.kind).id === tab)).map((k) => bySource(`${k.kind}:`)),
+    ...(whole?.groups ?? []).filter((g) => (!tab || tab === "slack") && kindIn(g.source) === "slack" && appOf(g.source, channels) !== "Slack").map((g) => bySource(g.source)),
+    ...(kinds.some((k) => k.kind === "slack") && (!tab || tab === "slack") ? [bySource("slack:", "Slack, every channel")] : []),
+  ]);
+  const people = once([...picked, ...about.flatMap((t) => [...t.who, ...(t.deal && !t.who.some((w) => w.id === t.deal!.id) ? [t.deal] : [])]).filter((w) => w.id)].map((w) => byWho(w)));
+  const deals = once(about.flatMap((t) => (t.deal ? [byWho(t.deal, true)] : [])));
+  const priorities = PRIORITIES.map((p) => ({
+    key: p,
+    label: p,
+    on: f.priority === p,
+    pick: () => narrow({ priority: f.priority === p ? "" : p }),
+  }));
 
-  const top = list?.groups?.[0];
-  const cols: HeadCol[] = [
+  const popFrom = (e: React.MouseEvent<HTMLElement>, pop: Omit<PopAt, "x" | "y">, head = false) => {
+    const box = e.currentTarget.getBoundingClientRect();
+    const tall = pop.dates ? 122 : Math.min(372, 44 + 34 * pop.items.length + (pop.find && pop.items.length > 5 ? 42 : 0));
+    const under = box.bottom + (head ? 6 : 4);
+    setPop({
+      ...pop,
+      x: Math.max(8, Math.min(box.left - (head ? 10 : 0), innerWidth - 272)),
+      y: under + tall > innerHeight ? Math.max(8, box.top - tall - 4) : under,
+    });
+  };
+  const filterHead = (label: string, pop: Omit<PopAt, "x" | "y">, on = pop.items.some((c) => c.on)) => (
+    <button
+      type="button"
+      className={`tt-sort${on ? " on" : ""}`}
+      aria-haspopup="dialog"
+      aria-label={`${label}. ${pop.title}${on ? ", on" : ""}`}
+      onClick={(e) => popFrom(e, pop, true)}
+    >
+      <span className="tt-sort-t">{label}</span>
+      <svg viewBox="0 0 10 6" width="8" height="5" aria-hidden>
+        <path d="M0 0h10L5 6z" fill="currentColor" />
+      </svg>
+    </button>
+  );
+  // Highest first, then lowest, then back to newest.
+  const sortHead = (label: string, by: "minutes" | "amount") => {
+    const way = sorted?.by !== by ? "" : sorted.desc ? "down" : "up";
+    const d = { "": "M3.5 2v8M1.5 4l2-2 2 2M8.5 10V2M6.5 8l2 2 2-2", down: "M6 2v8M3 7l3 3 3-3", up: "M6 10V2M3 5l3-3 3 3" }[way];
+    const next = { "": "Sort highest first", down: "Sort lowest first", up: "Go back to newest first" }[way];
+    return (
+      <button
+        type="button"
+        className={`tt-sort${way ? " on" : ""}`}
+        aria-label={`${label}. ${next}`}
+        onClick={() => setSorted(way === "" ? { by, desc: true } : way === "down" ? { by, desc: false } : null)}
+      >
+        <span className="tt-sort-t">{label}</span>
+        <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d={d} />
+        </svg>
+      </button>
+    );
+  };
+
+  const HEADS: Record<string, HeadCol<string>> = {
+    minutes: { id: "minutes", label: sortHead("Duration", "minutes") },
+    amount: { id: "amount", label: sortHead("Amount", "amount") },
+    priority: { label: filterHead("Priority", { title: "Filter by priority", items: priorities }) },
+    deal: { label: filterHead("Deal", { title: "Filter by deal", find: "Filter deals", items: deals }) },
+    source: { label: filterHead("Source", { title: "Filter by source", find: "Filter sources", items: sources }) },
+    who: { label: filterHead("People", { title: "Filter by person or company", find: "Filter people", items: people }) },
+  };
+  const cols =
+    { meetings: ["minutes", "source", "who"], tickets: ["priority", "source", "who"], email: ["deal", "who"], crm: ["amount", "source"] }[tab] ??
+    ["source", "who"];
+  const heads: HeadCol<string>[] = [
     { label: "Episode" },
-    { label: "Source" },
-    { label: "About" },
-    { label: q ? "When" : sort === "added" ? "Added" : "When" },
+    ...cols.map((c) => HEADS[c]!),
+    { label: filterHead("Time", { title: "Filter by date", items: [], dates: true }, !!(f.since || f.until)) },
   ];
+  // The title takes its share of the table and the time its own width; the rest is shared evenly.
+  const widths = `${tab === "meetings" ? 38 : 47}cqi repeat(${cols.length}, minmax(0, 1fr)) 148px`;
+
+  const cell = (t: Thing, c: string) => {
+    if (c === "minutes") return t.minutes ? length(t.minutes) : "—";
+    if (c === "amount") return t.amount?.toLocaleString() ?? "—";
+    if (c === "priority") return t.priority ?? "—";
+    if (c === "source")
+      return (
+        <button
+          className="ep-cell"
+          aria-haspopup="dialog"
+          aria-label={`Source, ${t.app}. Filter by it`}
+          onClick={(e) => popFrom(e, { title: "Show only episodes from", items: [bySource(t.from, t.app)] })}
+        >
+          <span className="ep-cut">{t.app}</span>
+        </button>
+      );
+    const square = c === "deal";
+    const all = square ? (t.deal ? [t.deal] : []) : t.who;
+    const first = all[0];
+    if (!first) return "—";
+    const text = (
+      <>
+        <Face name={first.name} outside={first.outside} square={square} />
+        <span className="ep-cut">{all.length > 1 ? short(first.name) : first.name}</span>
+        {all.length > 1 && <span className="ep-plus">+{all.length - 1}</span>}
+      </>
+    );
+    const names = all.map((w) => w.name).join(", ");
+    const pickable = all.filter((w) => w.id).map((w) => byWho(w, square));
+    return pickable.length ? (
+      <button
+        className="ep-cell"
+        title={all.length > 1 ? names : undefined}
+        aria-haspopup="dialog"
+        aria-label={`${square ? "Deal" : "People"}, ${names}. Filter by one`}
+        onClick={(e) => popFrom(e, { title: "Show only episodes with", items: pickable })}
+      >
+        {text}
+      </button>
+    ) : (
+      <span className="ep-cell" title={all.length > 1 ? names : undefined}>
+        {text}
+      </span>
+    );
+  };
+
+  /* ---------- The page ---------- */
+
+  const clear = () => {
+    setF(NONE);
+    setTile("");
+  };
+  const range = rangeSaid(f);
+  const tokens: { label: string; off: () => void }[] = [
+    ...(lit ? [{ label: lit.token, off: () => setTile("") }] : []),
+    ...(f.days ? [{ label: `Last ${f.days} days`, off: () => narrow({ days: "" }) }] : []),
+    ...(range ? [{ label: range, off: () => narrow({ since: "", until: "" }) }] : []),
+    ...(f.from ? [{ label: placeName(f.from, channels), off: () => narrow({ from: "" }) }] : []),
+    ...(f.about ? [{ label: picked[0]!.name, off: () => narrow({ about: "", aboutName: "" }) }] : []),
+    ...(f.priority ? [{ label: f.priority, off: () => narrow({ priority: "" }) }] : []),
+  ];
+  const narrowed = tokens.length > 0;
   // Nothing at all, with nothing narrowing it: a memory no source has reached yet.
   const empty = !q && !narrowed && !tab && !!list && list.count === 0 && kinds.length === 0;
   const failed = q ? hits?.error : cur?.error;
-  const reading = q ? !hits : !cur;
+  const reading = q ? !hits : !cur || !tiles;
 
-  // The tabs by kind: over the list, and in its column while a record is open beside it.
-  const kindTabs =
-    tabs.length > 2 ? (
-      <div className="lv-tabs ep-tabs" role="tablist" aria-label="Kind of source">
-        {tabs.map((t) => (
-          <button
-            key={t.id}
-            role="tab"
-            aria-selected={tab === t.id}
-            className={`lv-tab${tab === t.id ? " on" : ""}`}
-            onClick={() => setTab(t.id)}
-          >
+  const kindTabs = (
+    <div className="lv-tabs ep-tabs" role="tablist" aria-label="Type">
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          role="tab"
+          aria-selected={tab === t.id}
+          aria-label={`${t.label}, ${t.n.toLocaleString()} ${t.n === 1 ? "episode" : "episodes"}`}
+          className={`lv-tab${tab === t.id ? " on" : ""}`}
+          onClick={() => pickTab(t.id)}
+        >
+          {t.label}
+          <span className="lv-tab-n">{few(t.n)}</span>
+        </button>
+      ))}
+    </div>
+  );
+
+  // The list beside an open record, read as soon as the pointer is over the table so that opening one waits for nothing.
+  const beside = useEpisodesBeside({
+    sel,
+    on: near || !!want || panel.beside,
+    episode: want ?? episode,
+    search: {
+      query,
+      setQuery,
+      q,
+      hits: hits && { items: hits.said, error: hits.error },
+      retry: () => {
+        setFound(null);
+        setAsked((x) => x + 1);
+      },
+    },
+    tab,
+    setTab: pickTab,
+    place: f.from,
+    setPlace: (from) => narrow({ from }),
+    days: rangeSaid(f) ? null : f.days,
+    setDays: (days) => narrow({ days, since: "", until: "" }),
+    about: f.about,
+    aboutName: f.aboutName,
+    setAbout: (about) => narrow({ about, aboutName: about && displayName(about) }),
+    occurred,
+    narrow: { ...(f.priority ? { ticket: { priority: f.priority } } : {}), ...(lit?.kind ? { kind: lit.kind } : {}) },
+    only: lit?.rows && rows,
+    narrowed,
+    onClear: clear,
+    table: { list, rows, kinds },
+    show: panel.show,
+    onPick,
+    onFocus,
+  });
+
+  const bar = (
+    <ListBar>
+      <SearchBox
+        value={query}
+        onChange={setQuery}
+        label={narrowed ? "Search episodes" : `Search ${onTab.n.toLocaleString()} ${onTab.what}`}
+        hint={!narrowed}
+      >
+        {tokens.map((t) => (
+          <button key={t.label} type="button" className="ep-token" aria-label={`Remove ${t.label}`} onClick={t.off}>
             {t.label}
-            <span className="lv-tab-n">{t.n.toLocaleString()}</span>
+            <svg viewBox="0 0 16 16" width="10" height="10" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+              <path d="M4 4l8 8M12 4l-8 8" />
+            </svg>
           </button>
         ))}
-      </div>
-    ) : null;
+      </SearchBox>
+      {beside.filter}
+    </ListBar>
+  );
+
+  // A row clicked opens once the list it opens into is read, so it stays where it was; not later than this, though.
+  useEffect(() => {
+    if (!want) return;
+    const go = () => {
+      setWant(null);
+      panel.show();
+      onPick(want);
+    };
+    const t = setTimeout(go, beside.ready ? 0 : 400);
+    return () => clearTimeout(t);
+  }, [want, beside.ready]);
 
   return (
-    <div className="studio ap lr ad">
-      <header className="lv-top">
+    // The table's look is the table's alone: beside an open record the page is as it was.
+    <div className={`studio ap lr ad${panel.beside ? "" : " ep-page"}`}>
+      <header className="lv-top ep-top">
         <div>
           <h1>Episodes</h1>
-          <p className="ap-muted">
-            The raw records the memory was given: a meeting, a Slack thread, an email, a pull request, a ticket. Each
-            is kept word for word.
-          </p>
+          <p className="ap-muted">Everything your memory was given, kept word for word.</p>
         </div>
       </header>
       {empty && !episode ? (
@@ -394,43 +648,49 @@ export function EpisodesPage({
       ) : (
         <ListSplit
           state={panel}
-          bar={bar}
+          bar={panel.beside ? beside.bar : null}
           above={
-            <>
-              {!q && list ? (
-                <dl className="lv-tiles">
-                  <div>
-                    <dt>Episodes</dt>
-                    <dd>
-                      {list.count.toLocaleString()} <small>you may read</small>
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Last 7 days</dt>
-                    <dd>
-                      {list.week.toLocaleString()} <small>happened</small>
-                    </dd>
-                  </div>
-                  {top ? (
+            panel.beside ? null : (
+              <>
+                {kindTabs}
+                {!tab && !!tiles?.length && (
+                  <section className="ep-worth" aria-label="Worth a look">
+                    <h2>Worth a look</h2>
                     <div>
-                      <dt>Most from</dt>
-                      <dd>
-                        {groupName(top.source)} <small>{top.count.toLocaleString()}</small>
-                      </dd>
+                      <div>
+                        {tiles.map((t) => (
+                          <button
+                            key={t.key}
+                            type="button"
+                            className={`ep-tile ep-tile-${t.tone}`}
+                            aria-pressed={tile === t.key}
+                            onClick={() => setTile(tile === t.key ? "" : t.key)}
+                          >
+                            <span className="ep-tile-n">{t.big}</span>
+                            <span className="ep-tile-unit">{t.unit}</span>
+                            <b>{t.title}</b>
+                            <span className="ep-tile-text">{t.text}</span>
+                            <span className="ep-go">{tile === t.key ? "Showing these episodes ×" : "Show these episodes →"}</span>
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  ) : null}
-                  {list.latest != null ? (
-                    <div>
-                      <dt>Latest</dt>
-                      <dd title={when(list.latest)}>{ago(list.latest)}</dd>
-                    </div>
-                  ) : null}
-                </dl>
-              ) : null}
-              {!panel.beside && kindTabs}
-            </>
+                  </section>
+                )}
+                {bar}
+              </>
+            )
           }
-          list={{ label: "Episodes", className: "lv-cols-episodes ep-list" }}
+          list={{
+            label: "Episodes",
+            ref: column,
+            onPointerEnter: () => setNear(true),
+            onPointerLeave: () => setNear(false),
+            onFocus: () => setNear(true),
+            ...(panel.beside
+              ? { className: "lv-cols-episodes ep-list" }
+              : { className: "ep-table", style: { "--lv-cols": widths } as React.CSSProperties }),
+          }}
           panel={
             episode ? (
               <SidePanel label="Episode" className="fp-detail">
@@ -453,166 +713,312 @@ export function EpisodesPage({
             ) : null
           }
         >
-          {panel.beside && kindTabs}
+          {panel.beside ? (
+            <>
+              {beside.tabs}
+              {beside.list}
+            </>
+          ) : (
+            <>
+          <ListHead cols={heads} sort={{ by: sorted?.by ?? "", desc: sorted?.desc ?? true, sortBy: () => undefined }} />
           {failed ? (
-            <p className="lv-pad ap-error" role="alert">
+            <p className="ep-note ap-error" role="alert">
               {errorText(failed)}{" "}
-              <button className="ap-btn2" onClick={() => (q ? setFound(null) : setN((x) => x + 1))}>
+              <button
+                className="ap-btn2"
+                onClick={() => {
+                  setFound(null);
+                  if (q) setAsked((x) => x + 1);
+                  else setN((x) => x + 1);
+                }}
+              >
                 Try again
               </button>
             </p>
           ) : reading ? (
-            <p className="ap-muted lv-pad">{q ? "Searching…" : "Reading the episodes…"}</p>
-          ) : q ? (
-            matched.length ? (
-              <>
-                <ListHead cols={cols} />
-                <ul className="lv-items">
-                  {matched.map((i) => (
-                    <Row
-                      key={i.episode_id}
-                      source={i.source}
-                      title={titleOf(i) || sourceTitle(i.source)}
-                      line={quoteOf(i.text, 160)}
-                      about={[]}
-                      at={i.occurred_at}
-                      on={episode === i.episode_id}
-                      pick={() => {
-                        panel.show();
-                        onPick(i.episode_id);
-                      }}
-                    />
-                  ))}
-                </ul>
-                <p className="ap-muted ap-small lv-pad">
-                  The best matches for “{q}”, best first. Clear the search to see every episode.
-                </p>
-              </>
-            ) : (
-              <p className="ap-muted lv-pad">No episode matches “{q}”.</p>
-            )
-          ) : rows.length ? (
+            <p className="ep-note">{q ? "Searching…" : "Reading the episodes…"}</p>
+          ) : shown.length ? (
             <>
-              <ListHead cols={cols} />
               <ul className="lv-items">
-                {rows.map((r) => (
-                  <Row
-                    key={r.episode_id}
-                    source={r.source}
-                    title={r.title || sourceTitle(r.source)}
-                    line={r.line ?? ""}
-                    about={r.about}
-                    facts={r.facts}
-                    at={sort === "added" ? r.recorded_at : r.occurred_at}
-                    on={episode === r.episode_id}
-                    pick={() => {
-                      panel.show();
-                      onPick(r.episode_id);
-                    }}
-                  />
+                {shown.map((t) => (
+                  <li key={t.bumps ? "bumps" : t.ids[0]}>
+                    <div data-id={t.ids[0]} className={`lv-item ep-row${t.kid ? " ep-kid" : ""}${episode && t.ids.includes(episode) ? " on" : ""}`}>
+                      <span className="lv-item-top">
+                        <span className="lv-item-title ep-what">
+                          <Glyph mark={markOf(t)} said />
+                          <button
+                            className="ep-open"
+                            aria-current={(!!episode && t.ids.includes(episode)) || undefined}
+                            aria-expanded={t.bumps ? grown : undefined}
+                            onClick={() => (t.bumps ? setGrown(!grown) : open(t))}
+                          >
+                            {t.pre && <span className="ep-pre">{t.pre}</span>}
+                            <span className="ep-cut">{t.name}</span>
+                            {t.ids.length > 1 && (
+                              <span className="ep-n" aria-label={`${t.ids.length} records`}>
+                                {t.ids.length}
+                              </span>
+                            )}
+                            {t.bumps && <span className="ep-all">{grown ? "Hide them" : `Show all ${t.bumps.length}`}</span>}
+                          </button>
+                        </span>
+                        <span className="lv-item-ago" title={when(t.at)}>
+                          {stamp(t.at)}
+                        </span>
+                      </span>
+                      <span className="lv-item-meta">
+                        {cols.map((c) => (
+                          <span key={c} className="lv-c">
+                            {cell(t, c)}
+                          </span>
+                        ))}
+                      </span>
+                    </div>
+                  </li>
                 ))}
+                <li ref={end} aria-hidden />
               </ul>
-              <p className="ap-muted ap-small lv-pad">
-                {rows.length.toLocaleString()} of {(list?.count ?? rows.length).toLocaleString()}
-                {list?.cursor ? (
-                  <>
-                    {" · "}
-                    <button className="ap-link" disabled={cur?.more} onClick={showMore}>
-                      {cur?.more ? "Reading…" : "Show more"}
-                    </button>
-                  </>
-                ) : null}
-                {" · "}An agent’s own sessions are under{" "}
-                <button className="ap-link" onClick={() => onFocus({ kind: "folder", path: ["sessions"] })}>
-                  Traces
-                </button>
-                .
-              </p>
+              {cur?.more && <p className="ep-note">Reading more…</p>}
             </>
           ) : (
-            <p className="ap-muted lv-pad">
-              {narrowed || tab ? (
-                <>
-                  Nothing matches these filters.{" "}
-                  <button
-                    className="ap-link"
-                    onClick={() => {
-                      clear();
-                      setTab("");
-                    }}
-                  >
-                    Clear them
-                  </button>
-                </>
-              ) : (
-                "No episodes in this view."
-              )}
-            </p>
+            <div className="ep-none" role="status">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden>
+                <circle cx="7" cy="7" r="4.5" />
+                <path d="M10.5 10.5L14 14M5.3 7h3.4" />
+              </svg>
+              <h2>{q ? `No ${onTab.what} match “${q}”` : `No ${onTab.what} match these filters`}</h2>
+              <p>
+                {f.since && dayAt(f.since) > Date.now() * 1000
+                  ? `${niceDay(f.since)} is still to come. Pick an earlier date, or clear`
+                  : range || f.days
+                    ? "Try a wider range of dates, or clear"
+                    : "Clear"}{" "}
+                {!q ? "the filters" : narrowed ? "the search and the filters" : "the search"} to see{" "}
+                {onTab.n === 1 ? "the one there is" : `all ${onTab.n.toLocaleString()}`}.
+              </p>
+              <button
+                onClick={() => {
+                  clear();
+                  setQuery("");
+                }}
+              >
+                {!q ? "Clear the filters" : narrowed ? "Clear everything" : "Clear the search"}
+              </button>
+            </div>
+          )}
+            </>
           )}
         </ListSplit>
+      )}
+      {pop && (
+        <Pop at={pop} onClose={() => setPop(null)}>
+          {pop.dates && (
+            <div className="ep-dates">
+              {(["since", "until"] as const).map((k) => (
+                <label key={k} className="ep-date">
+                  <span>{k === "since" ? "From" : "To"}</span>
+                  <input
+                    type="date"
+                    value={f[k]}
+                    min={k === "until" ? f.since : undefined}
+                    max={(k === "since" && f.until) || today()}
+                    onChange={(e) => narrow({ [k]: e.target.value, days: "" })}
+                  />
+                </label>
+              ))}
+            </div>
+          )}
+        </Pop>
       )}
     </div>
   );
 }
 
-/** One record in the list: what it is (and its first line), where it came from, who it is about, and when. */
-function Row({
-  source,
-  title,
-  line,
-  about,
-  facts,
-  at,
-  on,
-  pick,
-}: {
-  source: string;
-  title: string;
-  line: string;
-  about: string[];
-  facts?: number;
-  at: number;
-  on: boolean;
-  pick: () => void;
-}) {
-  const k = sourceKind(source);
-  const shown = about.slice(0, ROW_ABOUT);
+/** A hit of the search as a row, for what the list doesn't have. */
+const asRow = (i: Item): EpisodeRow => ({
+  episode_id: i.episode_id!,
+  source: i.source,
+  kind: kindOf(i.source),
+  occurred_at: i.occurred_at,
+  recorded_at: i.occurred_at,
+  title: i.title,
+  line: null,
+  about: [],
+  facts: 0,
+  says: i.state ? { state: i.state } : null,
+});
+
+const daysSince = (at: number) => Math.floor((Date.now() - at / 1000) / DAY_MS);
+const count = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const CLOSED = /done|complete|released|cancel|duplicate/i;
+/** What a row is called when a tile counts it. */
+const nounOf = (t: Thing): [string, string] => {
+  const nouns: { [tone: string]: [string, string] } = {
+    ticket: t.org ? ["report", "reports"] : ["ticket", "tickets"],
+    call: ["call", "calls"],
+    slack: ["Slack thread", "Slack threads"],
+    email: ["email", "emails"],
+    code: ["pull request", "pull requests"],
+    crm: ["CRM change", "CRM changes"],
+  };
+  return nouns[kindMark(t.source).tone] ?? ["document", "documents"];
+};
+
+/**
+ * What is worth a look in the whole memory: customers' reports nobody picked up, the company the week was about, a feed
+ * that stopped. A tile's number is the rows a click on it shows.
+ */
+async function tilesOf(all: EpisodeList | null, triage: EpisodeList | null, sel: Selection): Promise<Tile[]> {
+  const nothing: Known = { own: new Set(), domains: new Set(), channels: new Map() };
+  const out: Tile[] = [];
+  // A host that doesn't pass the ticket filter on answers with every kind: only what says it is in triage counts.
+  // ponytail: of the newest 200 in triage; read on by cursor if a queue is ever longer.
+  const reports = (triage?.episodes ?? []).filter((r) => r.says?.state === "Triage" && thingOf(r, nothing).org);
+  if (reports.length) {
+    const by = new Map<string, number>();
+    for (const r of reports) {
+      const { name } = thingOf(r, nothing).org!;
+      by.set(name, (by.get(name) ?? 0) + 1);
+    }
+    const from = [...by].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([o, k]) => `${k} from ${o}`);
+    const waited = daysSince(Math.min(...reports.map((r) => r.occurred_at)));
+    out.push({
+      key: "reports",
+      tone: "bad",
+      big: reports.length.toLocaleString(),
+      unit: reports.length === 1 ? "report waiting" : "reports waiting",
+      title: "Customer reports in triage",
+      text: `${from.join(", ")}.${waited ? ` The oldest has waited ${count(waited, "day")}.` : ""}`,
+      token: "Customer reports in triage",
+      rows: reports,
+    });
+  }
+
+  const busy = all?.busiest?.about[0];
+  const name = busy && thingOf({ episode_id: "", source: "", occurred_at: 0, about: [busy] }, nothing).deal?.name;
+  // Only against others still coming in: a memory that is quiet as a whole says so by its list.
+  const quiet =
+    all?.latest && daysSince(all.latest) < 7
+      ? all.kinds.filter((k) => k.count >= FEED && daysSince(k.latest) >= QUIET_DAYS).sort((a, b) => b.count - a.count)[0]
+      : undefined;
+  const [week, last] = await Promise.all([
+    name
+      ? browse<EpisodeList>(
+          { op: "episodes", grouped: true, about: busy, occurred: { gte: (Date.now() - 7 * DAY_MS) * 1000 }, limit: 200 },
+          sel,
+        ).catch(() => null)
+      : null,
+    quiet ? browse<EpisodeList>({ op: "episodes", kind: quiet.kind, limit: 1 }, sel).catch(() => null) : null,
+  ]);
+  const things = fold((week?.episodes ?? []).map((r) => thingOf(r, nothing)));
+  if (name && things.length >= BUSY) {
+    const by = new Map<string, { n: number; many: string }>();
+    for (const t of things) {
+      const [one, many] = nounOf(t);
+      by.set(one, { n: (by.get(one)?.n ?? 0) + 1, many });
+    }
+    const said = [...by].sort((a, b) => b[1].n - a[1].n).map(([one, { n, many }]) => count(n, one, many));
+    const filed = things.filter((t) => t.org);
+    const open = filed.filter((t) => !CLOSED.test(t.state ?? "")).length;
+    const list = said.length > 1 ? `${said.slice(0, -1).join(", ")} and ${said[said.length - 1]}` : said[0];
+    out.push({
+      key: "busiest",
+      tone: "plain",
+      big: things.length.toLocaleString(),
+      unit: "episodes this week",
+      title: `${name} came up most this week`,
+      text: `${list}.${open ? ` ${open} of the reports ${open === 1 ? "is" : "are"} still open.` : ""}`,
+      token: name,
+      rows: week!.episodes,
+    });
+  }
+  if (quiet) {
+    const of = last?.episodes[0]?.source ?? `${quiet.kind}:`;
+    const label = `${appOf(of, nothing.channels)} ${of.startsWith("doc:agentapp/") ? "events" : "episodes"}`;
+    out.push({
+      key: "quiet",
+      tone: "warn",
+      big: count(daysSince(quiet.latest), "day"),
+      unit: "since the last one",
+      title: `${label} went quiet`,
+      text: `${quiet.count.toLocaleString()} arrived up to ${dayOf(quiet.latest)}, and none since. Is it still connected?`,
+      token: label,
+      kind: quiet.kind,
+    });
+  }
+  return out;
+}
+
+/** The list a heading or a cell opens: what to filter by, found by typing when there are many. */
+function Pop({ at, onClose, children }: { at: PopAt; onClose: () => void; children?: React.ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [find, setFind] = useState("");
+  // The browser's own dialog: over everything, Escape closes it, and the focus goes back where it was.
+  useEffect(() => ref.current?.showModal(), []);
+  const items = at.items.filter((c) => c.label.toLowerCase().includes(find.trim().toLowerCase()));
   return (
-    <li>
-      <button className={`lv-item ep-row${on ? " on" : ""}`} aria-current={on || undefined} onClick={pick}>
-        <span className="lv-item-top">
-          <span className="lv-item-title ep-title">
-            <span className={`ep-kind ep-k-${k.kind}`} aria-hidden>
-              <Icon name={k.kind} size={14} />
-            </span>
-            <span className="lv-item-main">
-              <span className="ep-name">{title}</span>
-              {line && <span className="ep-line">{line}</span>}
-            </span>
-          </span>
-          <span className="lv-item-ago" title={when(at)}>
-            {ago(at)}
-          </span>
-        </span>
-        <span className="lv-item-meta">
-          <span className="lv-c ap-muted" title={source}>
-            {placeOf(source)}
-            {facts ? ` · ${facts.toLocaleString()} ${facts === 1 ? "fact" : "facts"}` : null}
-          </span>
-          <span className="lv-c ap-muted ep-about" title={about.map((a) => displayName(a)).join(", ")}>
-            {shown.map((a) => {
-              const type = a.includes(":") ? a.slice(0, a.indexOf(":")) : "";
-              return (
-                <span key={a} className="ep-chip">
-                  {type && <span className="ep-chip-type">{humanize(type).toLowerCase()}</span>}
-                  {displayName(a)}
-                </span>
-              );
-            })}
-            {about.length > shown.length && <span className="ep-more">+{about.length - shown.length}</span>}
-          </span>
-        </span>
-      </button>
-    </li>
+    <dialog
+      ref={ref}
+      className="ep-pop"
+      aria-label={at.title}
+      style={{ left: at.x, top: at.y }}
+      onClose={onClose}
+      onClick={(e) => e.target === ref.current && ref.current.close()}
+    >
+      <div>
+        <p>{at.title}</p>
+        {at.find && at.items.length > 5 && (
+          <input type="search" aria-label={at.find} placeholder={at.find} value={find} onChange={(e) => setFind(e.target.value)} />
+        )}
+        <div className="ep-opts">
+          {items.map((c) => (
+            <button
+              key={c.key}
+              type="button"
+              className="ep-opt"
+              aria-pressed={c.on}
+              onClick={() => {
+                c.pick();
+                ref.current?.close();
+              }}
+            >
+              {c.face && <Face name={c.label} outside={c.outside} square={c.square} />}
+              <span className="ep-cut">{c.label}</span>
+              {c.on && <span className="ep-off">Remove</span>}
+            </button>
+          ))}
+          {!at.dates && !items.length && <p className="ep-nope">{at.items.length ? "No matches" : "None here"}</p>}
+        </div>
+        {children}
+      </div>
+    </dialog>
   );
 }
+
+/** Someone's initials, one from each of their first two names; a company's or an outside person's in its own tone. */
+const Face = ({ name, outside, square }: { name: string; outside?: boolean; square?: boolean }) => {
+  const [a = "?", b = ""] = name.replace(/[^\p{L}. ]/gu, "").split(" ").filter(Boolean);
+  return (
+    <span className={`ep-face${outside ? " ep-out" : ""}${square ? " ep-square" : ""}`} aria-hidden>
+      {(a.charAt(0) + b.charAt(0)).toUpperCase()}
+    </span>
+  );
+};
+
+/** A mark, drawn; said aloud only where it says more than the words beside it. */
+const Glyph = ({ mark, said }: { mark: MarkOf; said?: boolean }) => (
+  <svg
+    className={`ep-mark ep-t-${mark.tone}`}
+    viewBox="0 0 16 16"
+    width="15"
+    height="15"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    {...(said ? { role: "img", "aria-label": mark.say } : { "aria-hidden": true })}
+  >
+    <path d={mark.d} strokeDasharray={mark.dash ? "2.2 1.9" : undefined} />
+  </svg>
+);
