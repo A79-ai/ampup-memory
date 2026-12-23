@@ -153,12 +153,7 @@ static SLOTS: LazyLock<tokio::sync::Semaphore> =
 
 /// How long one run may take.
 fn timeout() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_MODEL_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(600),
-    )
+    Duration::from_secs(crate::settings::MODEL_TIMEOUT_SECS.get())
 }
 
 /// An empty directory each run works in, so no project's files or instructions are near it.

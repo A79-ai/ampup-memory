@@ -3636,13 +3636,7 @@ impl Directory {
     /// else its org's, else the server's `AMPUP_MEMORY_TRANSCRIPTS` (on unless set to `0`, `false`, `off` or `no`),
     /// which a scope the directory doesn't hold also gets.
     pub fn keeps_transcripts(&self, scope: &crate::Scope) -> bool {
-        let env = std::env::var("AMPUP_MEMORY_TRANSCRIPTS").map_or(true, |v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        });
-        self.setting(scope, |s| s.transcripts, env)
+        self.setting(scope, |s| s.transcripts, crate::settings::TRANSCRIPTS.get())
     }
 
     /// Whether `org`'s admins may read its members' session transcripts (`Settings::transcripts_admins`): on unless
@@ -6377,12 +6371,7 @@ pub fn evals_from_env() -> bool {
 /// Whether the server's `AMPUP_MEMORY_PROFILE` (`1`, `true`, `on` or `yes`) turns profiles on where no team or org
 /// setting says (`Settings::profile`).
 pub fn profiles_from_env() -> bool {
-    std::env::var("AMPUP_MEMORY_PROFILE").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
+    crate::settings::PROFILE.get()
 }
 
 /// Whether the server's `AMPUP_MEMORY_INSTRUCTIONS=purpose` tells agents what memory is for rather than when to call

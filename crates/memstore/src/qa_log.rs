@@ -47,10 +47,7 @@ const MAX_CITED: usize = 100;
 /// Most entries (answers, runs, ratings and rewards) one person may log in a scope in a day:
 /// `AMPUP_MEMORY_LOG_PER_DAY`, default 50,000.
 fn max_per_day() -> usize {
-    std::env::var("AMPUP_MEMORY_LOG_PER_DAY")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(50_000)
+    crate::settings::LOG_PER_DAY.get()
 }
 
 /// A caller's mistake, said back to them as is.
