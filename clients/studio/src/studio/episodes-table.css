@@ -169,6 +169,28 @@
 .ep-table .lv-item:hover {
   background: var(--ep-hover);
 }
+/* A row's own records branch off a line that comes down from its mark. */
+.lv-list.ep-table .ep-kid {
+  padding-left: 50px;
+}
+.ep-kid::before,
+li:has(+ li > .ep-kid) > .ep-kid::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 31px;
+  border-left: 1px solid var(--ep-edge);
+  pointer-events: none;
+}
+.ep-kid::before {
+  width: 13px;
+  height: 22px;
+  border-bottom: 1px solid var(--ep-edge);
+  border-bottom-left-radius: 7px;
+}
+li:has(+ li > .ep-kid) > .ep-kid::after {
+  bottom: -1px;
+}
 .ep-what {
   display: flex;
   align-items: center;
@@ -254,11 +276,7 @@
   font-weight: 500;
 }
 .ep-n {
-  all: unset;
-  position: relative;
-  z-index: 1;
   flex: none;
-  cursor: pointer;
   padding: 0 7px;
   border-radius: 999px;
   background: var(--ep-pill);
@@ -266,12 +284,6 @@
   font-size: 12px;
   font-weight: 400;
   line-height: 18px;
-}
-.ep-n:hover {
-  color: var(--ep-strong);
-}
-.ep-n:focus-visible {
-  outline: 2px solid var(--accent);
 }
 .ep-all {
   flex: none;
@@ -396,12 +408,17 @@ button.ep-cell:focus-visible {
   }
   .lv-list.ep-table .lv-item.ep-kid {
     min-height: 41px;
+    padding-left: 22px;
+  }
+  .ep-kid::before,
+  li:has(+ li > .ep-kid) > .ep-kid::after {
+    left: 29px;
   }
   .ep-table li:nth-last-child(2) > .lv-item {
     border-bottom: 0;
   }
   .ep-table .ep-kid .ep-what {
-    padding-left: 18px;
+    padding-left: 26px;
   }
   .lv-list.ep-table .lv-item-title {
     line-height: inherit;

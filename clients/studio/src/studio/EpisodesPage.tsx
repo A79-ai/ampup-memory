@@ -761,24 +761,18 @@ export function EpisodesPage({
                           <button
                             className="ep-open"
                             aria-current={isOpen(t) || undefined}
-                            aria-expanded={t.bumps ? grown : undefined}
-                            onClick={() => (t.bumps ? setGrown(!grown) : open(t))}
+                            aria-expanded={t.bumps ? grown : t.ids.length > 1 ? !!kids[t.ids[0]!] : undefined}
+                            onClick={() => (t.bumps ? setGrown(!grown) : t.ids.length > 1 ? unfold(t) : open(t))}
                           >
                             {t.pre && <span className="ep-pre">{t.pre}</span>}
                             <span className="ep-cut">{t.name}</span>
+                            {t.ids.length > 1 && (
+                              <span className="ep-n" aria-label={`${t.ids.length} records`}>
+                                {t.ids.length}
+                              </span>
+                            )}
                             {t.bumps && <span className="ep-all">{grown ? "Hide them" : `Show all ${t.bumps.length}`}</span>}
                           </button>
-                          {t.ids.length > 1 && (
-                            <button
-                              className="ep-n"
-                              aria-expanded={!!kids[t.ids[0]!]}
-                              aria-label={`${t.ids.length} records`}
-                              title={kids[t.ids[0]!] ? "Hide its records" : `Show its ${t.ids.length} records`}
-                              onClick={() => unfold(t)}
-                            >
-                              {t.ids.length}
-                            </button>
-                          )}
                         </span>
                         <span className="lv-item-ago" title={when(t.at)}>
                           {isThisYear(t.at) ? stamp(t.at) : when(t.at)}
@@ -794,7 +788,7 @@ export function EpisodesPage({
                     </div>
                     {!t.kid && kids[t.ids[0]!] === null && (
                       <p className="ep-note ap-error" role="alert">
-                        Couldn’t read its records. Click {t.ids.length} to try again.
+                        Couldn’t read its records. Click it to try again.
                       </p>
                     )}
                   </li>
