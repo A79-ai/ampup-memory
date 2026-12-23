@@ -180,7 +180,7 @@ export type EpisodeList = {
   groups: { source: string; count: number }[];
   cursor: string | null;
   /** The account most of the last seven days' records are about. */
-  busiest?: { about: string[]; count: number } | null;
+  busiest?: { about: string[] } | null;
 };
 
 export type Me = {

@@ -166,7 +166,7 @@ export function thingOf(r: Record, known: Known): Thing {
   let who: Who[] = [];
   const people = says.people?.length
     ? says.people
-    : about.filter((a) => /^(person|rep|contact|account):/.test(a) && readable(a)).map((id) => ({ id, name: "" }));
+    : about.filter((a) => (isEmail(source) ? /^(person|rep|contact):/ : /^(person|rep|contact|account):/).test(a) && readable(a)).map((id) => ({ id, name: "" }));
   for (const p of org ? [] : people) {
     const at = p.id?.split("@")[1]?.toLowerCase();
     const said = !p.name ? (p.id ? displayName(p.id) : "") : p.name;
