@@ -1546,6 +1546,8 @@ struct CacheEntry {
     /// Bumped by each own-write invalidation, so a refresh that started before the write
     /// cannot mark its older rows fresh.
     generation: u64,
+    /// When the load that read these rows began: none for those an own write left ([`Store::wrote`]).
+    began: Option<Instant>,
     loaded: Instant,
     files: HashMap<String, Arc<Vec<RecordBatch>>>,
     planned: Planned,
@@ -7383,7 +7385,15 @@ impl Store {
                 left_stale(&key, why);
                 return;
             }
-            if let Err(e) = install(&self.cache, key.clone(), prev, after.clone(), before + 1).await
+            if let Err(e) = install(
+                &self.cache,
+                key.clone(),
+                prev,
+                after.clone(),
+                before + 1,
+                None,
+            )
+            .await
             {
                 eprintln!("memstore: caching the rows written to {ns}.{name} failed: {e:#}");
             }
@@ -13441,7 +13451,8 @@ impl Store {
     /// doesn't exist), for a check that must not act on rows another writer has moved past. Loaded here and cached
     /// as fresh for every reader, without first marking the cached rows stale as [`Store::invalidate`] does: that
     /// sends every other reader of the table to the catalog meanwhile, each waiting for its own load, and a check
-    /// that runs on every commit (the publication gate) then kept an org's tables from ever serving warm.
+    /// that runs on every commit (the publication gate) then kept an org's tables from ever serving warm. Calls that
+    /// come while one loads wait for one load between them, begun after they came.
     pub async fn side_rows_now(&self, ns: &str, name: &str) -> Result<Arc<Vec<RecordBatch>>> {
         let key = format!("{ns}.{name}");
         let known = self.cache.entries.lock().unwrap().contains_key(&key);
@@ -13463,6 +13474,10 @@ impl Store {
         let loading = self.cache.loading(&key);
         let _turn = loading.lock().await;
         let waited = started.elapsed();
+        let since = |e: &&CacheEntry| e.fetched.is_some() && e.began.is_some_and(|b| b >= started);
+        if let Some(e) = self.cache.entries.lock().unwrap().get(&key).filter(since) {
+            return Ok(e.snap.rows.clone());
+        }
         let loading_at = Instant::now();
         let snap = refresh(&*self.catalog(), &self.cache, ns, name).await?;
         slow_table_read(
@@ -13473,6 +13488,34 @@ impl Store {
         );
         self.trim(ns);
         Ok(snap.rows)
+    }
+
+    /// The episodes of `scope` a forget wrote a row for, on whichever server, of those whose document `of` accepts:
+    /// one catalog read, and no visibility state built. A forget writes its rows before its commit, so an episode here
+    /// may not be forgotten (yet), and one not here isn't.
+    pub async fn forget_rows_now(
+        &self,
+        scope: &Scope,
+        of: impl Fn(&str) -> bool,
+    ) -> Result<HashSet<String>> {
+        let rows = self.side_rows_now(&scope.namespace(), EPISODES).await?;
+        let mut found = HashSet::new();
+        for b in rows.iter() {
+            let (Some(id), Some(acl)) = (text_of(b, "episode_id"), text_of(b, "acl")) else {
+                anyhow::bail!("episodes have no episode_id or acl");
+            };
+            // None in a batch from before episodes had documents.
+            let Some(document) = text_of(b, "document") else {
+                continue;
+            };
+            found.extend(
+                (0..b.num_rows())
+                    .filter(|&i| acl.value(i) == FORGOTTEN)
+                    .filter(|&i| !document.is_null(i) && of(document.value(i)))
+                    .map(|i| id.value(i).to_string()),
+            );
+        }
+        Ok(found)
     }
 
     /// The facts table's plan for `ns`: its table and data files. Same policy as `rows`: the cached plan,
@@ -17761,6 +17804,7 @@ async fn refresh_once(
             .unwrap_or(0)
     };
     let started_generation = generation_now();
+    let began = Some(Instant::now());
     let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
     let table = catalog
         .load_table(&ident)
@@ -17775,7 +17819,7 @@ async fn refresh_once(
     {
         return Err(Rewriting.into());
     }
-    install(cache, key, prev, table, started_generation).await
+    install(cache, key, prev, table, started_generation, began).await
 }
 
 /// Says, at most every 10 s, that an own write to `key` left its cached rows stale (`why`), so the next read of it
@@ -17793,13 +17837,15 @@ fn left_stale(key: &str, why: &str) {
 }
 
 /// Caches `table`'s rows under `key`: from `prev`'s files, reading only the files appended since, as fresh when the
-/// table's generation is still `started_generation` (no own write noted since `table` was read).
+/// table's generation is still `started_generation` (no own write noted since `table` was read). `began`: when the
+/// load that read `table` did, if one did.
 async fn install(
     cache: &Cache,
     key: String,
     prev: Option<CacheEntry>,
     table: Table,
     started_generation: u64,
+    began: Option<Instant>,
 ) -> Result<Snapshot> {
     let generation_now = || {
         cache
@@ -17891,6 +17937,7 @@ async fn install(
             snapshot_id,
             schema_id,
             generation,
+            began,
             loaded: Instant::now(),
             files,
             planned,

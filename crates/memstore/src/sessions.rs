@@ -3963,11 +3963,35 @@ pub(crate) fn forgotten(vis: &crate::Vis, id: &str, asker: &str) -> BTreeSet<Str
 /// forgotten, and nothing in it tells which of it that is. A hook's part says which entries it holds, and is placed
 /// by them ([`placed`]). Checked as the text arrives, and again as what is held of it is written ([`outdated`]).
 ///
-/// Read as a read of memory is ([`Store::lagging_visibility`]): no call waits for a build of what others just wrote, and
-/// a forget never lags.
+/// Read as [`forgotten_now`] reads it: a model reads what is taken, long before it is written.
 pub async fn forgot_some(store: &Store, scope: &Scope, asker: &str, id: &str) -> Result<bool> {
-    let vis = store.lagging_visibility(scope, MAIN).await?;
-    Ok(!forgotten(&vis, id, asker).is_empty())
+    Ok(!forgotten_now(store, scope, asker, id).await?.is_empty())
+}
+
+/// [`forgotten`], by a forget another server took a moment ago too. One catalog read, and no wait for a build of what
+/// others just wrote but where a forget of the session's is new here: every later read of the request holds it then.
+async fn forgotten_now(
+    store: &Store,
+    scope: &Scope,
+    asker: &str,
+    id: &str,
+) -> Result<BTreeSet<String>> {
+    let base = base_of(id, asker);
+    let ids = [base.to_string(), named_copy(base, asker)];
+    let theirs = |d: &str| {
+        ids.iter()
+            .any(|id| d == conversation_key(id) || part_of(id, d).is_some())
+    };
+    let rows = store.forget_rows_now(scope, theirs).await?;
+    let known = forgotten(&*store.lagging_visibility(scope, MAIN).await?, id, asker);
+    if rows.is_subset(&known.iter().cloned().collect()) {
+        return Ok(known);
+    }
+    // Whether it was committed.
+    store.side_rows_now(crate::SYSTEM_NS, crate::LEDGER).await?;
+    // The request's reads so far were served a state from before it: the next ones aren't.
+    crate::request_wrote_to(scope);
+    Ok(forgotten(&*store.visibility(scope, MAIN).await?, id, asker))
 }
 
 /// What a client is told whose text wasn't kept ([`forgot_some`]).
@@ -3993,6 +4017,7 @@ async fn outdated<'a>(
     store
         .side_rows_now(&scope.namespace(), crate::EPISODES)
         .await?;
+    crate::request_wrote_to(scope);
     let vis = store.visibility(scope, MAIN).await?;
     Ok(records
         .filter(|(e, session, asker, knew)| {
@@ -5142,6 +5167,11 @@ pub async fn keep(
     if s.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
     }
+    // Before it is placed: the state that reads holds every forget then.
+    let left = match part {
+        Some(_) => forgot_some(store, scope, who.user(), id).await?,
+        None => false,
+    };
     let placed = match part {
         Some(p) => {
             let said = crate::hook::redact(&both_ends_of(conversation.trim(), MAX_TRANSCRIPT));
@@ -5172,10 +5202,6 @@ pub async fn keep(
     // more conversation does.
     let mut kept = false;
     let fill = fill.map(|(p, t, at)| (t, Some(p), at));
-    let left = match part {
-        Some(_) => forgot_some(store, scope, who.user(), id).await?,
-        None => false,
-    };
     let said = left.then(|| {
         let took = [&fill, &gain].into_iter().flatten();
         took.map(|(t, ..)| t.as_str())
@@ -6749,7 +6775,7 @@ pub async fn end(
     crate::phases::mark("end: transcript");
     let last = s.conversation.take().map(String::from);
     // A hook's parts, where it sent them, stitched: the row points at the last alone.
-    let forgot = forgotten(&*store.visibility(scope, MAIN).await?, &id, asker);
+    let forgot = forgotten_now(store, scope, asker, &id).await?;
     let given = text(args, "transcript").filter(|_| forgot.is_empty());
     let unkept = !forgot.is_empty() && text(args, "transcript").is_some();
     let parted = match discard || given.is_some() {
