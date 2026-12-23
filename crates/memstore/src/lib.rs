@@ -41,7 +41,6 @@ pub mod advice_lookups;
 pub mod advice_loop;
 pub mod advice_merge;
 pub mod advice_recur;
-pub mod advice_regressions;
 pub mod advice_requests;
 pub mod advice_route;
 mod advice_timing;
