@@ -593,7 +593,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     unsafe {
         std::env::set_var(
             "AMPUP_MEMORY_TEST",
-            format!("index_rerank_dir={}", vectors_dir.display()),
+            format!(
+                "index_rerank_dir={};maintain_pace_secs=0;ledger_compact_files=2",
+                vectors_dir.display()
+            ),
         )
     };
     // Every audit event is also appended to this file as it is flushed (the SIEM sink).
@@ -609,12 +612,6 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // in the night.
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_SECS", "1") };
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_WINDOW", "always") };
-    unsafe {
-        std::env::set_var(
-            "AMPUP_MEMORY_TEST",
-            "maintain_pace_secs=0;ledger_compact_files=2",
-        )
-    };
     // Who read a scope's Studio lately is written down every second (`memstore::recent_readers`).
     unsafe { std::env::set_var("AMPUP_MEMORY_HOME_READERS_SECS", "1") };
     // Each note without its fact is looked for every second (`memstore::note_facts::backfill`), not every six hours.
