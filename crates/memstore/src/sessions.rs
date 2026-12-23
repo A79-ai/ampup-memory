@@ -3908,15 +3908,20 @@ async fn taken(
     Ok(taken)
 }
 
+/// The id session `id` of `asker`'s was opened under, where `id` is the copy another server opened of it
+/// ([`named_copy`]); else `id`.
+fn base_of<'a>(id: &'a str, asker: &str) -> &'a str {
+    id.rsplit_once('.')
+        .map(|(b, _)| b)
+        .filter(|b| named_copy(b, asker) == id)
+        .unwrap_or(id)
+}
+
 /// Every version on main of session `id`'s conversation, each with the part of it that it is, none where it is the
 /// conversation kept whole ([`conversation_key`]): under each id the session of `asker`'s goes by (a copy another server
 /// opened of it, [`named_copy`]).
 fn said_in<'a>(vis: &'a crate::Vis, id: &str, asker: &str) -> Vec<(Option<Part>, &'a str)> {
-    let base = id
-        .rsplit_once('.')
-        .map(|(b, _)| b)
-        .filter(|b| named_copy(b, asker) == id)
-        .unwrap_or(id);
+    let base = base_of(id, asker);
     let mut out = vec![];
     for id in [base, &named_copy(base, asker)] {
         let whole = conversation_key(id);
@@ -4712,17 +4717,8 @@ fn past_cut<'a>(said: &'a str, had: &[String]) -> Option<&'a str> {
 /// a whole text tells which entries it holds. They go with it in the same commit. [`is_theirs`] says which are the
 /// person's own.
 pub fn overlapping(vis: &crate::Vis, id: &str, person: &str) -> Vec<String> {
-    let Some(doc) = vis.document_of(id) else {
+    let Some((session, of)) = vis.document_of(id).and_then(conversation_in) else {
         return vec![];
-    };
-    let (session, of) = match session_part(doc) {
-        Some((session, part)) => (session, Some(part)),
-        None if crate::whole_conversation(doc) => {
-            let session = doc.strip_prefix("sessions/");
-            let session = session.and_then(|d| d.strip_suffix("/conversation"));
-            (session.unwrap_or_default(), None)
-        }
-        None => return vec![],
     };
     said_in(vis, session, person)
         .into_iter()
@@ -4734,6 +4730,55 @@ pub fn overlapping(vis: &crate::Vis, id: &str, person: &str) -> Vec<String> {
         .filter(|v| *v != id && !vis.is_gone(v))
         .map(String::from)
         .collect()
+}
+
+/// The session whose conversation document `doc` holds, and the part of it that is, none where it is all of it.
+fn conversation_in(doc: &str) -> Option<(&str, Option<Part>)> {
+    if let Some((session, part)) = session_part(doc) {
+        return Some((session, Some(part)));
+    }
+    let session = doc
+        .strip_prefix("sessions/")?
+        .strip_suffix("/conversation")?;
+    crate::whole_conversation(doc).then_some((session, None))
+}
+
+/// When `person` forgets episode `id`, some of a session's conversation: their own records of that session
+/// ([`transcript_episode`]), each written as it ended (one that ended idle and went on has more than one). A record
+/// copies the conversation, for everyone the session is shared with, so it goes in the same commit as the part, and
+/// with it what rests on it, as when the record itself is forgotten: the facts that cite it, and the session's entry.
+pub async fn records_of(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    id: &str,
+    person: &str,
+) -> Result<Vec<String>> {
+    let Some((session, _)) = vis.document_of(id).and_then(conversation_in) else {
+        return Ok(vec![]);
+    };
+    let base = base_of(session, person);
+    let ids = [base.to_string(), named_copy(base, person)];
+    let theirs = |source: &str, _: Option<&str>| {
+        is_their_record(source, person)
+            && ids.iter().any(|id| {
+                source
+                    .strip_suffix(id.as_str())
+                    .is_some_and(|s| s.ends_with(crate::SESSION_SOURCE))
+            })
+    };
+    let found = store
+        .current_episodes_seen_where(scope, vis, theirs)
+        .await?;
+    Ok(found.into_keys().filter(|id| !vis.is_gone(id)).collect())
+}
+
+/// Whether `source` is that of a record of `person`'s own session, written as it ended ([`records_of`]).
+pub fn is_their_record(source: &str, person: &str) -> bool {
+    crate::own_source(source).is_some_and(|(p, own)| {
+        let session = own.strip_prefix(crate::SESSION_SOURCE);
+        p == person && session.is_some_and(|id| !id.is_empty() && !id.contains(':'))
+    })
 }
 
 /// Whether `source` is that of `person`'s own session's conversation ([`overlapping`]).
