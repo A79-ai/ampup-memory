@@ -1,22 +1,29 @@
-//! One switch for every model the engine asks, so a laptop runs on one local model (or one key) without
-//! naming it for each role. `AMPUP_MEMORY_LLM` picks the backend for every role (extracting, compiling, learning
-//! advice, judging, routing, dreaming, sharing) whose own variable (`AMPUP_MEMORY_EXTRACT`,
-//! `AMPUP_MEMORY_ADVICE`, ...) names none; a role's own variables always win.
+//! The one provider every role's models are called at (extracting, sharing, compiling, learning advice, judging,
+//! grading, routing, dreaming, replaying), so a laptop runs on one local model (or one key) and no role's calls, nor
+//! its key, go anywhere else.
 //!
-//! - `AMPUP_MEMORY_LLM`: `ollama` (a local Ollama, through its own chat API), `gemini` (a Gemini API key,
-//!   `GEMINI_API_KEY` or `GOOGLE_API_KEY`), `claude` or `codex` (the coding agent's CLI the person is signed in to,
-//!   run for each call: [`super::command`]), `command` (`claude`, `codex` or any command line
-//!   `AMPUP_MEMORY_LLM_COMMAND` names), any backend `AMPUP_MEMORY_EXTRACT` takes (`openai` for any
-//!   OpenAI-compatible server: LM Studio, llama.cpp's server, vLLM), or `off`.
+//! - `AMPUP_MEMORY_LLM`: `openrouter`, `openrouter-batch` (its Batch API, for experiments), `openai` (or any
+//!   OpenAI-compatible server: LM Studio, llama.cpp's server, vLLM), `anthropic`, `gemini` (a Gemini API key,
+//!   `GEMINI_API_KEY` or `GOOGLE_API_KEY`), `ollama` (a local Ollama, through its own chat API), `claude` or `codex`
+//!   (the coding agent's CLI the person is signed in to, run for each call: [`super::command`]), `command`
+//!   (`claude`, `codex` or any command line `AMPUP_MEMORY_LLM_COMMAND` names), `bedrock`, `vertex`, `cortex`, or
+//!   `off`. Unset, OpenRouter where there is an `OPENROUTER_API_KEY`, else none.
 //! - `AMPUP_MEMORY_LLM_COMMAND`: the command `command` runs (default: `claude`, else `codex`, whichever is
 //!   installed). Set alone, it means `command`.
 //! - `AMPUP_MEMORY_LLM_MODEL`: one model for every role, the strong ones too (default for `ollama`:
-//!   [`OLLAMA_MODEL`]; for another backend, its own defaults per role).
+//!   [`OLLAMA_MODEL`]; for another provider, its own small one, and its strong one to learn and compile, which
+//!   `AMPUP_MEMORY_ADVICE_MODEL` names).
 //! - `AMPUP_MEMORY_LLM_URL`: the server's base URL (default for `ollama`: [`OLLAMA_URL`]). Set alone, it means
 //!   `openai` at that URL.
-//! - `AMPUP_MEMORY_LLM_KEY`: the key it is sent (none by default for `ollama` and a URL of its own).
-//! - `AMPUP_MEMORY_LLM_CONTEXT`: the context Ollama is asked to load the model with, in tokens (default
-//!   [`OLLAMA_CONTEXT`]).
+//! - `AMPUP_MEMORY_LLM_KEY` (or `_KEY_FILE`): the key it is sent. Unset, the provider's own variable, never sent to a
+//!   URL named here.
+//! - `AMPUP_MEMORY_LLM_REGION`: where `bedrock` and `vertex` run.
+//! - `AMPUP_MEMORY_LLM_CONTEXT`: the context Ollama is asked to load the model with, in tokens (32,768
+//!   by default: a prompt of 60,000 characters is about 15,000, with room for the reply).
+//!
+//! `AMPUP_MEMORY_EXTRACT` is `AMPUP_MEMORY_LLM`'s first name, and `AMPUP_MEMORY_EXTRACT_MODEL` the model of the roles
+//! that followed extraction's: AWS stacks in the field carry both and can't be rewritten, so they stay, meaning what
+//! they always did. [`chosen`] doesn't count them.
 //!
 //! Ollama is asked through its own `/api/chat`, not its OpenAI-compatible `/v1`, because only its own API takes
 //! the context size per request (`options.num_ctx`): `/v1` ignores it, and the server's default (4,096 tokens on
@@ -32,19 +39,18 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::settings;
+
 /// Where Ollama answers unless `AMPUP_MEMORY_LLM_URL` says otherwise.
 pub const OLLAMA_URL: &str = "http://localhost:11434";
-/// The model asked through Ollama unless `AMPUP_MEMORY_LLM_MODEL` (or a role's `_MODEL`) names another: small
+/// The model asked through Ollama unless `AMPUP_MEMORY_LLM_MODEL` names another: small
 /// (a 1.9 GB download), quick on a laptop, with a 32k-token context and JSON it keeps to. A larger one
 /// (`qwen2.5:7b`, `qwen2.5:14b`) learns better advice where the machine has the memory.
 pub const OLLAMA_MODEL: &str = "qwen2.5:3b";
-/// The context Ollama loads the model with: a prompt of 60,000 characters is about 15,000 tokens, with room
-/// for the reply.
-pub const OLLAMA_CONTEXT: u32 = 32_768;
 
 /// Google's OpenAI-compatible endpoint for the Gemini API, which a Gemini API key reaches.
 pub const GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
-/// The Gemini model each call goes to unless `AMPUP_MEMORY_LLM_MODEL` (or a role's `_MODEL`) names another.
+/// The Gemini model each call goes to unless `AMPUP_MEMORY_LLM_MODEL` names another.
 pub const GEMINI_MODEL: &str = "gemini-3.8-flash";
 /// The Gemini model the memory learns with (compiling, learning advice, dreaming over notes): Google's alias for
 /// its current Pro model.
@@ -78,10 +84,10 @@ fn var(k: &str) -> Option<String> {
 /// The backend the environment's switch names: `AMPUP_MEMORY_LLM`, else `openai` where `AMPUP_MEMORY_LLM_URL` is
 /// set, else `command` where `AMPUP_MEMORY_LLM_COMMAND` is.
 fn env_provider() -> Option<String> {
-    var("AMPUP_MEMORY_LLM")
-        .or_else(|| var("AMPUP_MEMORY_LLM_URL").map(|_| "openai".into()))
-        .or_else(|| var("AMPUP_MEMORY_LLM_COMMAND").map(|_| "command".into()))
-        .map(|p| p.to_ascii_lowercase())
+    (settings::LLM.given())
+        .or_else(|| settings::LLM_URL.given().map(|_| "openai"))
+        .or_else(|| settings::LLM_COMMAND.given().map(|_| "command"))
+        .map(String::from)
 }
 
 /// The switch the environment sets, else the one `serve --local` saved, with `AMPUP_MEMORY_LLM_MODEL`, `_KEY` and
@@ -101,11 +107,230 @@ pub fn configured() -> Option<Llm> {
     };
     Some(Llm {
         provider: provider.to_ascii_lowercase(),
-        url: var("AMPUP_MEMORY_LLM_URL").or(base.url),
-        model: var("AMPUP_MEMORY_LLM_MODEL").or(base.model),
-        key: var("AMPUP_MEMORY_LLM_KEY").or(base.key),
-        command: var("AMPUP_MEMORY_LLM_COMMAND").or(base.command),
+        url: settings::LLM_URL.given().or(base.url),
+        model: settings::LLM_MODEL.given().or(base.model),
+        key: settings::llm_key().or(base.key),
+        command: settings::LLM_COMMAND.given().or(base.command),
     })
+}
+
+/// Where a role's calls go, and what with.
+#[derive(Clone, Default)]
+pub(crate) struct Route {
+    pub provider: String,
+    /// The setting that named the provider, for an error.
+    pub by: &'static str,
+    /// Its address, where it isn't the provider's own.
+    pub url: Option<String>,
+    /// The address is `AMPUP_MEMORY_EXTRACT_URL`'s, which was sent the provider's own variable.
+    old_url: bool,
+    pub key: Option<String>,
+    pub region: Option<String>,
+    pub command: Option<String>,
+    /// The model of every role.
+    pub model: Option<String>,
+}
+
+impl Route {
+    /// Every role's: `AMPUP_MEMORY_EXTRACT`, else the switch ([`configured`]), else OpenRouter where there is a key
+    /// for it; None where nothing names one. May be `off`.
+    pub(crate) fn of_roles() -> Option<Self> {
+        Self::named_by(settings::EXTRACT.given())
+    }
+
+    /// [`Route::of_roles`] for grading, which `AMPUP_MEMORY_EXTRACT=off` leaves on: only `AMPUP_MEMORY_GRADE=off`
+    /// and `AMPUP_MEMORY_LLM=off` stop it.
+    pub(crate) fn of_grading() -> Option<Self> {
+        Self::named_by(settings::EXTRACT.given().filter(|p| *p != "off"))
+    }
+
+    fn named_by(extract: Option<&str>) -> Option<Self> {
+        let key = settings::extract_with("KEY");
+        let route = match extract {
+            Some(p) => Self {
+                provider: p.into(),
+                by: settings::EXTRACT.name,
+                // `AMPUP_MEMORY_LLM_KEY_FILE`'s: `LLM_KEY` beside `EXTRACT` is refused at start.
+                key: settings::llm_key(),
+                region: settings::LLM_REGION.given(),
+                ..Self::default()
+            },
+            None => match configured() {
+                Some(l) => Self::of_switch(l),
+                None if key.is_some() || var("OPENROUTER_API_KEY").is_some() => Self {
+                    provider: "openrouter".into(),
+                    by: settings::LLM.name,
+                    ..Self::default()
+                },
+                None => return None,
+            },
+        };
+        let url = settings::extract_with("URL");
+        Some(Self {
+            old_url: url.is_some(),
+            url: url.or(route.url),
+            key: key.or(route.key),
+            region: settings::extract_with("REGION").or(route.region),
+            command: settings::extract_with("COMMAND").or(route.command),
+            ..route
+        })
+    }
+
+    /// The switch's alone.
+    pub(crate) fn of_switch(l: Llm) -> Self {
+        Self {
+            provider: l.provider,
+            by: settings::LLM.name,
+            url: l.url,
+            old_url: false,
+            key: l.key,
+            region: settings::LLM_REGION.given(),
+            command: l.command,
+            model: l.model,
+        }
+    }
+
+    /// `ask_memory`'s, on the provider `AMPUP_MEMORY_ANSWER` names: every role's where that is theirs, else that
+    /// provider's own address with its own variable, and never the key or address of theirs.
+    pub(crate) fn of_answers(provider: &str) -> Self {
+        let vendor = |p: &str| p.trim_end_matches("-batch") == provider.trim_end_matches("-batch");
+        let roles = Self::of_roles();
+        let region = match &roles {
+            Some(r) if matches!(r.provider.as_str(), "bedrock" | "vertex") => None,
+            _ => settings::extract_with("REGION").or_else(|| settings::LLM_REGION.given()),
+        };
+        let mut route = Self {
+            provider: provider.into(),
+            by: settings::ANSWER.name,
+            ..roles.filter(|r| vendor(&r.provider)).unwrap_or(Self {
+                region,
+                ..Self::default()
+            })
+        };
+        // At the provider's own address its small model answers, not the one the other roles call. A server of one's
+        // own may have no other.
+        if (route.url.as_deref()).is_none_or(|u| route.old_url || providers_own(provider, u)) {
+            route.model = None;
+        }
+        route
+    }
+
+    /// The address answers are asked at where it is the switch's (`AMPUP_MEMORY_LLM_URL`, or `llm.json`'s): under
+    /// `AMPUP_MEMORY_EXTRACT_URL` they always were.
+    fn of_answers_url() -> Option<String> {
+        let r = Self::of_answers(settings::ANSWER.given()?);
+        r.url.filter(|_| !r.old_url)
+    }
+
+    /// With `model` where one is given.
+    pub(crate) fn with_model(self, model: Option<String>) -> Self {
+        Self {
+            model: model.or(self.model),
+            ..self
+        }
+    }
+
+    /// Through the provider's synchronous API, for work that waits on its answers: the Batch API's take minutes.
+    pub(crate) fn unbatched(mut self) -> Self {
+        if self.provider == "openrouter-batch" {
+            self.provider = "openrouter".into();
+        }
+        self
+    }
+
+    /// Whether the provider's own variable may go to the address: it is the provider's own, or `EXTRACT_URL` names
+    /// one of the provider's. A key set for a provider is never sent to anybody else.
+    pub(crate) fn own_address(&self) -> bool {
+        match &self.url {
+            None => true,
+            Some(u) => self.old_url && providers_own(&self.provider, u),
+        }
+    }
+
+    /// Refuses `AMPUP_MEMORY_EXTRACT_URL` where it is somebody else's address and the key it was sent is the
+    /// provider's own variable (`own`: whether there is one). An address `AMPUP_MEMORY_LLM_URL` names never was.
+    pub(crate) fn key_stays(&self, own: bool) -> Result<()> {
+        // `llm.json`'s key is for its own address too.
+        let given = settings::extract_with("KEY").or_else(settings::llm_key);
+        let own = own || self.key.is_some();
+        if self.old_url && given.is_none() && own && !self.own_address() {
+            anyhow::bail!(
+                "AMPUP_MEMORY_EXTRACT_URL isn't {}'s own address, so {} isn't sent to it any more: set \
+                 AMPUP_MEMORY_LLM_URL in its place (with AMPUP_MEMORY_LLM for AMPUP_MEMORY_EXTRACT), and the key it \
+                 takes, if any, as AMPUP_MEMORY_LLM_KEY",
+                self.provider,
+                match self.provider.as_str() {
+                    "bedrock" => "AWS_BEARER_TOKEN_BEDROCK",
+                    "vertex" => "a Google access token",
+                    "cortex" => "SNOWFLAKE_PAT",
+                    p => vendor_keys(p)
+                        .iter()
+                        .find(|k| var(k).is_some())
+                        .unwrap_or(&"its key"),
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Whether `url` is one of `provider`'s own API addresses, over TLS.
+pub(crate) fn providers_own(provider: &str, url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = u.host_str().filter(|_| u.scheme() == "https") else {
+        return false;
+    };
+    let is = |own: &str| host == own || host.ends_with(&format!(".{own}"));
+    match provider {
+        "openrouter" | "openrouter-batch" => is("openrouter.ai"),
+        "openai" => is("api.openai.com"),
+        "anthropic" => is("api.anthropic.com"),
+        "gemini" => is("generativelanguage.googleapis.com"),
+        "vertex" => is("aiplatform.googleapis.com") || host.ends_with("-aiplatform.googleapis.com"),
+        "cortex" => is("snowflakecomputing.com"),
+        "bedrock" => {
+            host.split('.')
+                .any(|l| l == "bedrock-runtime" || l == "bedrock-runtime-fips")
+                && is("amazonaws.com")
+        }
+        _ => false,
+    }
+}
+
+/// Refuses `ask_memory` on the roles' own provider where they are called at another address than the provider's and
+/// answers went to the provider's, with its variable: they go where the rest go now, and never without a word.
+fn answers_stay() -> Result<()> {
+    let (Some(p), Some(url)) = (settings::ANSWER.given(), Route::of_answers_url()) else {
+        return Ok(());
+    };
+    if vendor_key(p).is_some() && settings::answer_url().is_none() && !providers_own(p, &url) {
+        anyhow::bail!(
+            "AMPUP_MEMORY_ANSWER={p} was asked at {p}'s own address: it is asked at AMPUP_MEMORY_LLM_URL's now, as \
+             every role on that provider is. Set AMPUP_MEMORY_ANSWER_URL to that address too, to say so (it is read \
+             for this alone, and no more in a later release), or AMPUP_MEMORY_ANSWER to another provider, or off"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses to start where a key can't be read, or would no longer reach the address it was sent to
+/// ([`Route::key_stays`]). After [`settings::check`], whose settings it reads.
+pub fn check() -> Result<()> {
+    if let (None, Some(f)) = (settings::LLM_KEY.given(), settings::LLM_KEY_FILE.given()) {
+        std::fs::read_to_string(&f).with_context(|| format!("AMPUP_MEMORY_LLM_KEY_FILE: {f}"))?;
+    }
+    if let Some(r) = Route::of_roles() {
+        r.key_stays(match r.provider.as_str() {
+            "bedrock" => var("AWS_BEARER_TOKEN_BEDROCK").is_some(),
+            "vertex" => true,
+            "cortex" => crate::platform::snowflake_pat().is_some(),
+            p => vendor_key(p).is_some(),
+        })?;
+    }
+    answers_stay()?;
+    crate::decide::check()
 }
 
 /// Whether the one switch decides where model calls go: the environment sets it, or `serve --local` read a choice
@@ -117,10 +342,7 @@ pub fn chosen() -> bool {
 
 /// The context Ollama is asked to load the model with (`AMPUP_MEMORY_LLM_CONTEXT`).
 pub fn ollama_context() -> u32 {
-    var("AMPUP_MEMORY_LLM_CONTEXT")
-        .and_then(|v| v.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(OLLAMA_CONTEXT)
+    settings::LLM_CONTEXT.get()
 }
 
 /// An Ollama base URL as given (`http://host:11434`, with or without `/v1` or `/api`), as its own API's base.
@@ -194,7 +416,7 @@ fn vendor_key(provider: &str) -> Option<String> {
 /// `AMPUP_MEMORY_LLM_COMMAND`) kept as the path it is found at, since a background service's PATH may not reach
 /// it; a command line as it is. None for any other backend, and where neither CLI is installed.
 fn command_of(provider: &str) -> Option<String> {
-    let named = var("AMPUP_MEMORY_LLM_COMMAND")
+    let named = (settings::LLM_COMMAND.given())
         .or_else(|| matches!(provider, "claude" | "codex").then(|| provider.to_string()));
     if !matches!(provider, "command" | "claude" | "codex") {
         return None;
@@ -213,7 +435,8 @@ fn command_of(provider: &str) -> Option<String> {
 
 /// For a server that runs without this environment (`ampup-memory service install`): keeps the model this
 /// environment names in `dir/llm.json`, where that server reads it, key included (the file is the owner's
-/// alone). `AMPUP_MEMORY_LLM` (or `_URL`) wins, with `_MODEL` and `_KEY` (else the vendor's key variable);
+/// alone). `AMPUP_MEMORY_LLM` (or `_URL`) wins, with `_MODEL` and `_KEY` (else, at the vendor's own address, the
+/// vendor's key variable);
 /// else a vendor's key (`OPENROUTER_API_KEY`, then `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`) is kept where
 /// nothing is saved, no model was chosen, or the same vendor was (its key refreshed). A different backend chosen
 /// before (a local Ollama) is kept: `AMPUP_MEMORY_LLM` switches it. Says what it did, never the key; None where
@@ -222,11 +445,20 @@ pub fn adopt_env(dir: &Path) -> Result<Option<String>> {
     let saved = read(dir)?;
     let want = match env_provider() {
         Some(p) => {
-            let key = var("AMPUP_MEMORY_LLM_KEY").or_else(|| vendor_key(&p));
+            let url = settings::LLM_URL.given();
+            // The vendor's own variable is for the vendor's own address alone.
+            let own = url.as_ref().is_none_or(|u| providers_own(&p, u));
+            let key = settings::llm_key().or_else(|| vendor_key(&p).filter(|_| own));
+            if key.is_none() && vendor_key(&p).is_some() {
+                eprintln!(
+                    "model: {p}'s key isn't saved, as AMPUP_MEMORY_LLM_URL isn't {p}'s own address: set \
+                     AMPUP_MEMORY_LLM_KEY where it takes a key"
+                );
+            }
             let command = command_of(&p);
             Llm {
-                url: var("AMPUP_MEMORY_LLM_URL"),
-                model: var("AMPUP_MEMORY_LLM_MODEL"),
+                url,
+                model: settings::LLM_MODEL.given(),
                 key: if p == "off" || command.is_some() {
                     None
                 } else {
@@ -247,15 +479,22 @@ pub fn adopt_env(dir: &Path) -> Result<Option<String>> {
             let chosen = saved.as_ref().map(|s| s.provider.as_str());
             match chosen {
                 // The vendor chosen before: its key refreshed, its model and URL kept.
-                Some(p) if vendors.contains(&p) && has(p).is_some() => Llm {
-                    key: has(p),
-                    ..saved.clone().unwrap_or_default()
-                },
+                Some(p)
+                    if vendors.contains(&p)
+                        && has(p).is_some()
+                        && (saved.as_ref().and_then(|s| s.url.as_ref()))
+                            .is_none_or(|u| providers_own(p, u)) =>
+                {
+                    Llm {
+                        key: has(p),
+                        ..saved.clone().unwrap_or_default()
+                    }
+                }
                 None | Some("off") => match vendors.iter().find(|p| has(p).is_some()) {
                     Some(p) => Llm {
                         provider: p.to_string(),
                         key: has(p),
-                        model: var("AMPUP_MEMORY_LLM_MODEL"),
+                        model: settings::LLM_MODEL.given(),
                         url: None,
                         command: None,
                     },
@@ -351,10 +590,15 @@ service, `ampup-memory service install`) in a terminal to choose";
 pub async fn first_run(dir: &Path) -> Result<()> {
     let saved = read(dir)?;
     let decided = saved.is_some()
-        || var("AMPUP_MEMORY_EXTRACT").is_some()
+        || settings::EXTRACT.given().is_some()
         || super::Extractor::from_env()?.is_some();
     if let Some(s) = saved {
         let _ = SAVED.set(s);
+        // What the environment alone says of where the roles' calls go was checked at start: not this choice.
+        if let Some(e) = Route::of_roles().and_then(|r| settings::named_elsewhere(&r.provider)) {
+            anyhow::bail!("{e}");
+        }
+        answers_stay()?;
     }
     if decided {
         announce().await;
@@ -367,7 +611,9 @@ pub async fn first_run(dir: &Path) -> Result<()> {
         );
         return Ok(());
     }
-    let base = var("AMPUP_MEMORY_LLM_URL").unwrap_or_else(|| OLLAMA_URL.into());
+    let base = settings::LLM_URL
+        .given()
+        .unwrap_or_else(|| OLLAMA_URL.into());
     let ollama = ollama_models(&base).await;
     let clis: Vec<&str> = ["claude", "codex"]
         .into_iter()
@@ -479,7 +725,7 @@ pub async fn first_run(dir: &Path) -> Result<()> {
             }
             Llm {
                 provider: "ollama".into(),
-                url: var("AMPUP_MEMORY_LLM_URL"),
+                url: settings::LLM_URL.given(),
                 model: Some(model),
                 ..Default::default()
             }

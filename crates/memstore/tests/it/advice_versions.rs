@@ -262,12 +262,10 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
         std::env::set_var("AMPUP_MEMORY_GRADE", "off");
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "1");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_ROUTE", "openrouter");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_ROUTE_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_ADVICE_ROUTE_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openrouter");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
         std::env::set_var("AMPUP_MEMORY_ADVICE_EVIDENCE", "0");
         // Each rewrite replaces the note at once, so its versions follow one another (trials would hold it back).
         std::env::set_var("AMPUP_MEMORY_ADVICE_TRIALS", "off");

@@ -111,20 +111,20 @@ if [ "$mode" = "--real" ]; then
   up $T "$work/traced.log"
 else
 # Its alerts checked only when monitors.ts asks (`evaluate`), never on a schedule that could fire one first.
-# Its one model is replay's, the stub (replay.ts asks it), and its own calls are traced to itself, as a service of
-# their own: no other work of its asks a model.
+# Its model is the stub, which replay.ts asks, and its own calls are traced to itself, as a service of their own:
+# every role that can be off is.
 python3 -I "$here/stub.py" $S >"$work/stub.log" 2>&1 &
 pids+=($!)
-env -u OPENROUTER_API_KEY -u OPENAI_API_KEY AMPUP_MEMORY_LLM=off AMPUP_MEMORY_TRACE_ALERTS_SECS=0 \
-  AMPUP_MEMORY_REPLAY=openai AMPUP_MEMORY_REPLAY_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_REPLAY_MODEL=stub-model \
-  AMPUP_MEMORY_REPLAY_KEY=stub OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:$R/v1/traces \
+env -u OPENROUTER_API_KEY -u OPENAI_API_KEY AMPUP_MEMORY_TRACE_ALERTS_SECS=0 \
+  AMPUP_MEMORY_LLM_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_LLM_MODEL=stub-model AMPUP_MEMORY_LLM_KEY=stub \
+  AMPUP_MEMORY_ADVICE=off AMPUP_MEMORY_ADVICE_ROUTE=off AMPUP_MEMORY_COMPILE=off AMPUP_MEMORY_DREAM=off \
+  AMPUP_MEMORY_GRADE=off OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:$R/v1/traces \
   OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-memstore-readers=group%3Alocal" OTEL_SERVICE_NAME=memstore-replay-check \
   "$bin" serve --local "$work/receiver" $R >"$work/receiver.log" 2>&1 &
 pids+=($!)
 env -u OPENROUTER_API_KEY -u OPENAI_API_KEY -u AMPUP_MEMORY_LLM \
   AMPUP_MEMORY_LLM_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_LLM_MODEL=stub-model AMPUP_MEMORY_LLM_KEY=stub \
-  AMPUP_MEMORY_EXTRACT=openai AMPUP_MEMORY_EXTRACT_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_EXTRACT_MODEL=stub-model \
-  AMPUP_MEMORY_EXTRACT_KEY=stub AMPUP_MEMORY_DECIDE=openai AMPUP_MEMORY_DECIDE_URL=http://127.0.0.1:$S/decisions AMPUP_MEMORY_DECIDE_KEY=stub \
+  AMPUP_MEMORY_DECIDE=openai AMPUP_MEMORY_DECIDE_URL=http://127.0.0.1:$S/decisions AMPUP_MEMORY_DECIDE_KEY=stub \
   "${fast[@]}" \
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:$R/v1/traces \
   OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-memstore-readers=group%3Alocal" OTEL_SERVICE_NAME=memstore-check \

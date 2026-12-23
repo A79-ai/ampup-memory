@@ -157,12 +157,12 @@ async fn advice_leads_an_error_to_similar_past_ones_and_their_fixes_where_a_scop
     // SAFETY: this test runs alone in its process (`own_process`).
     unsafe {
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
-        std::env::set_var("AMPUP_MEMORY_ADVICE_ROUTE", "openrouter");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openrouter");
         std::env::set_var(
-            "AMPUP_MEMORY_ADVICE_ROUTE_URL",
+            "AMPUP_MEMORY_LLM_URL",
             format!("http://127.0.0.1:{model}/v1"),
         );
-        std::env::set_var("AMPUP_MEMORY_ADVICE_ROUTE_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
     }
     let issuer = start_idp().await;

@@ -213,8 +213,8 @@ fn decider() -> Option<Decider> {
 
 /// What judges facts read by `ex`: its route's decisions model, else `ex` itself where the one switch chose the
 /// model (`AMPUP_MEMORY_LLM`, or `llm.json`: [`crate::extract::llm::chosen`]) and nothing set `AMPUP_MEMORY_DECIDE`
-/// (`off`, or naming a route, keeps its meaning: no decisions model, nothing judged). A deployment that names its
-/// extraction route itself (`AMPUP_MEMORY_EXTRACT`) judges only with a decisions model.
+/// (`off`, or naming a route, keeps its meaning: no decisions model, nothing judged). A deployment that names it
+/// by the switch's first name (`AMPUP_MEMORY_EXTRACT`) judges only with a decisions model.
 enum Judge {
     Decisions(Decider),
     Chat(Extractor),
@@ -226,10 +226,7 @@ fn judge(ex: &Extractor) -> Option<Judge> {
     }
     match Decider::on_extraction_route() {
         Ok(Some(d)) => Some(Judge::Decisions(d)),
-        Ok(None)
-            if !crate::extract::llm::chosen()
-                || std::env::var("AMPUP_MEMORY_DECIDE").is_ok_and(|v| !v.trim().is_empty()) =>
-        {
+        Ok(None) if !crate::extract::llm::chosen() || crate::settings::DECIDE.given().is_some() => {
             None
         }
         Ok(None) => Some(Judge::Chat(ex.unbatched())),

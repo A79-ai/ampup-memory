@@ -328,14 +328,12 @@ impl Rig {
         unsafe {
             for (k, v) in [
                 ("AMPUP_MEMORY_MODEL_CACHE", "off"),
-                ("AMPUP_MEMORY_EXTRACT", "openai"),
-                ("AMPUP_MEMORY_EXTRACT_URL", models),
-                ("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in"),
                 // Every episode is offered to extraction, so the one it is never offered is a choice.
                 ("AMPUP_MEMORY_EXTRACT_GOAL_BLIND", "1"),
-                ("AMPUP_MEMORY_ADVICE_ROUTE", "openrouter"),
-                ("AMPUP_MEMORY_ADVICE_ROUTE_URL", models),
-                ("AMPUP_MEMORY_ADVICE_ROUTE_KEY", "stand-in"),
+                ("AMPUP_MEMORY_LLM", "openai"),
+                ("AMPUP_MEMORY_LLM_URL", models),
+                ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+                ("AMPUP_MEMORY_LLM_KEY", "stand-in"),
                 // Requests are graded by the stand-in decisions model.
                 ("AMPUP_MEMORY_GRADE", "off"),
                 ("AMPUP_MEMORY_DECIDE", "openrouter"),

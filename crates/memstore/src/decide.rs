@@ -6,15 +6,15 @@
 //! thousandths of a chat call. A caller acts only on answers it is sure enough of.
 //!
 //! `AMPUP_MEMORY_DECIDE` (`openai`, `openrouter` or `off`), `AMPUP_MEMORY_DECIDE_MODEL` (default `gpt-6-luna`, or
-//! `typesafe/jev-1.13` on OpenRouter), `AMPUP_MEMORY_DECIDE_URL` (default the backend's decisions endpoint) and
-//! `AMPUP_MEMORY_DECIDE_KEY` (else `OPENAI_API_KEY` or `OPENROUTER_API_KEY`). Unset, it is OpenAI's where there is an
-//! OpenAI key, else OpenRouter's where there is an OpenRouter key, else off. Where `AMPUP_MEMORY_LLM` (or a choice
-//! `serve --local` saved in `llm.json`) runs every model, it follows that choice and no other key in the
-//! environment: OpenAI's decisions model where the choice is OpenAI's own API, OpenRouter's where it is OpenRouter,
-//! each with the choice's key; off for any other (Ollama, Gemini, a CLI, a server of its own), as a decisions model
-//! is OpenAI's or OpenRouter's alone, and callers match by word overlap instead (which of a session's facts are
-//! worth keeping is asked of the chosen chat model there: `crate::extract::worth`). A person's own notes go only to
-//! the one on the route extraction takes ([`Decider::on_extraction_route`]).
+//! `typesafe/jev-1.13` on OpenRouter), `AMPUP_MEMORY_DECIDE_URL` (default the vendor's decisions endpoint) and
+//! `AMPUP_MEMORY_DECIDE_KEY` (else `OPENAI_API_KEY` or `OPENROUTER_API_KEY`, for the vendor's own address alone).
+//! Unset, it is OpenAI's where there is an OpenAI key, else OpenRouter's where there is an OpenRouter key, else off.
+//! Where `AMPUP_MEMORY_LLM` (or a choice `serve --local` saved in `llm.json`) runs every model, it follows that choice
+//! and no other key in the environment: OpenAI's decisions model where the choice is OpenAI's own API, OpenRouter's
+//! where it is OpenRouter, each with the choice's key; off for any other (Ollama, Gemini, a CLI, a server of its own),
+//! as a decisions model is OpenAI's or OpenRouter's alone, and callers match by word overlap instead (which of a
+//! session's facts are worth keeping is asked of the chosen chat model there: `crate::extract::worth`). A person's own
+//! notes go only to the one on the route every other model call takes ([`Decider::on_extraction_route`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::extract::llm::{self, Route, providers_own};
+use crate::settings;
+
 /// The two APIs: OpenAI's (`input`, a list of named questions, `predicate`) and OpenRouter's (`state`, questions
 /// by name, `noul`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +33,55 @@ enum Api {
     OpenAi,
     OpenRouter,
 }
+
+impl Api {
+    /// What `AMPUP_MEMORY_DECIDE` says: nothing (None), `off` (`Some(None)`) or whose.
+    fn named() -> Option<Option<Self>> {
+        settings::DECIDE.given().map(|d| match d {
+            "openai" => Some(Api::OpenAi),
+            "openrouter" => Some(Api::OpenRouter),
+            _ => None,
+        })
+    }
+
+    fn vendor(self) -> &'static str {
+        match self {
+            Api::OpenAi => "openai",
+            Api::OpenRouter => "openrouter",
+        }
+    }
+
+    fn url(self) -> &'static str {
+        match self {
+            Api::OpenAi => "https://api.openai.com/v1/decisions",
+            Api::OpenRouter => "https://openrouter.ai/api/alpha/decisions",
+        }
+    }
+
+    fn model(self) -> &'static str {
+        match self {
+            Api::OpenAi => "gpt-6-luna",
+            Api::OpenRouter => "typesafe/jev-1.13",
+        }
+    }
+
+    /// The vendor's own variable.
+    fn key(self) -> Option<String> {
+        let name = match self {
+            Api::OpenAi => "OPENAI_API_KEY",
+            Api::OpenRouter => "OPENROUTER_API_KEY",
+        };
+        std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    }
+}
+
+/// Refuses to start where a key would be sent to somebody else's address ([`Decider::configured`]).
+pub(crate) fn check() -> Result<()> {
+    Decider::from_env()?;
+    Decider::on_extraction_route()?;
+    Ok(())
+}
+
 /// Questions per request: a request's state is read once for all of them.
 pub(crate) const QUESTIONS_PER_REQUEST: usize = 40;
 
@@ -135,174 +187,113 @@ impl std::fmt::Display for Progress {
 impl Decider {
     /// The decisions model the environment configures, if any.
     pub fn from_env() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let api = match var("AMPUP_MEMORY_DECIDE") {
-            Some(c) if c.eq_ignore_ascii_case("off") => return Ok(None),
-            Some(c) if c.eq_ignore_ascii_case("openai") => Api::OpenAi,
-            Some(c) if c.eq_ignore_ascii_case("openrouter") => Api::OpenRouter,
-            Some(c) => anyhow::bail!("AMPUP_MEMORY_DECIDE is openai, openrouter or off, not {c:?}"),
+        let api = match Api::named() {
+            Some(Some(api)) => api,
+            Some(None) => return Ok(None),
             // Every model on the one switch (`AMPUP_MEMORY_LLM`, or `llm.json`): its route or none, whatever keys
-            // the environment holds, so nothing goes where the switch doesn't send it ([`Decider::on_switch`]).
-            None if crate::extract::llm::chosen() => return Ok(Self::on_switch()),
-            None if var("OPENAI_API_KEY").is_some() => Api::OpenAi,
-            None if var("OPENROUTER_API_KEY").is_some() => Api::OpenRouter,
-            None if var("AMPUP_MEMORY_DECIDE_KEY").is_some()
-                || var("AMPUP_MEMORY_DECIDE_URL").is_some() =>
+            // the environment holds, so nothing goes where the switch doesn't send it.
+            None if llm::chosen() => {
+                return llm::configured()
+                    .map_or(Ok(None), |l| Self::on_route(&Route::of_switch(l)));
+            }
+            None if Api::OpenAi.key().is_some() => Api::OpenAi,
+            None if Api::OpenRouter.key().is_some() => Api::OpenRouter,
+            None if settings::DECIDE_KEY.given().is_some()
+                || settings::DECIDE_URL.given().is_some() =>
             {
                 Api::OpenAi
             }
             None => return Ok(None),
         };
-        let (url, model, key) = match api {
-            Api::OpenAi => (
-                "https://api.openai.com/v1/decisions",
-                "gpt-6-luna",
-                var("OPENAI_API_KEY"),
-            ),
-            Api::OpenRouter => (
-                "https://openrouter.ai/api/alpha/decisions",
-                "typesafe/jev-1.13",
-                var("OPENROUTER_API_KEY"),
-            ),
-        };
-        Ok(Some(Decider {
-            api,
-            url: var("AMPUP_MEMORY_DECIDE_URL").unwrap_or_else(|| url.into()),
-            key: var("AMPUP_MEMORY_DECIDE_KEY").or(key),
-            model: var("AMPUP_MEMORY_DECIDE_MODEL").unwrap_or_else(|| model.into()),
-            spent: Arc::default(),
-        }))
+        Self::configured(api, api.key()).map(Some)
     }
 
-    /// The decisions model on the route the server's extraction takes (`AMPUP_MEMORY_EXTRACT`, else OpenRouter where
-    /// there is its key), for what only that route may read: a person's own notes, which they keep for themselves.
-    /// OpenRouter's decisions model where extraction runs on OpenRouter (with the extraction's key, so its account's
-    /// data and provider settings apply), OpenAI's where it runs on OpenAI's own API. None where extraction runs
-    /// elsewhere (Anthropic, Bedrock, Vertex, Cortex, a server of its own at `AMPUP_MEMORY_EXTRACT_URL`) or is off,
-    /// and none where `AMPUP_MEMORY_DECIDE` is off or names another route. Where it names this one, its `_URL`,
-    /// `_MODEL` and `_KEY` apply ([`Decider::from_env`]). So an OpenAI key in the environment never takes notes to
-    /// OpenAI when extraction goes through OpenRouter.
-    pub fn on_extraction_route() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let extraction_key = || {
-            var("AMPUP_MEMORY_EXTRACT_KEY").or_else(|| {
-                var("AMPUP_MEMORY_EXTRACT_KEY_FILE")
-                    .and_then(|f| std::fs::read_to_string(f).ok())
-                    .map(|k| k.trim().to_string())
-                    .filter(|k| !k.is_empty())
-            })
-        };
-        let route = match var("AMPUP_MEMORY_EXTRACT") {
-            Some(c) => c.to_ascii_lowercase(),
-            // Extraction on the one switch (`AMPUP_MEMORY_LLM`, or what `serve --local` saved): its own route,
-            // unless extraction's own URL or key sends it somewhere else (a gateway), where none is.
-            None if crate::extract::llm::chosen() => {
-                let own = [
-                    "AMPUP_MEMORY_EXTRACT_URL",
-                    "AMPUP_MEMORY_EXTRACT_KEY",
-                    "AMPUP_MEMORY_EXTRACT_KEY_FILE",
-                ]
-                .iter()
-                .any(|k| var(k).is_some());
-                return Ok(if own { None } else { Self::on_switch() });
-            }
-            None if extraction_key().is_some() || var("OPENROUTER_API_KEY").is_some() => {
-                "openrouter".into()
-            }
-            None => return Ok(None),
-        };
-        let (api, host) = match route.as_str() {
-            "openrouter" | "openrouter-batch" => (Api::OpenRouter, "openrouter.ai"),
-            "openai" => (Api::OpenAi, "api.openai.com"),
-            _ => return Ok(None),
-        };
-        match var("AMPUP_MEMORY_DECIDE").map(|c| c.to_ascii_lowercase()) {
-            Some(c) if c == "off" => return Ok(None),
-            Some(c) if c == "openai" || c == "openrouter" => {
-                let named = if c == "openai" {
-                    Api::OpenAi
-                } else {
-                    Api::OpenRouter
-                };
-                return match named == api {
-                    true => Self::from_env(),
-                    false => Ok(None),
-                };
-            }
-            Some(c) => anyhow::bail!("AMPUP_MEMORY_DECIDE is openai, openrouter or off, not {c:?}"),
-            None => {}
+    /// `api`'s decisions model as `AMPUP_MEMORY_DECIDE_URL`, `_KEY` and `_MODEL` have it, else at the vendor's own
+    /// address with `key`, which is the vendor's and goes nowhere else.
+    fn configured(api: Api, key: Option<String>) -> Result<Self> {
+        let url = settings::DECIDE_URL.given();
+        let own = settings::DECIDE_KEY.given();
+        if own.is_none()
+            && key.is_some()
+            && let Some(u) = &url
+            && !providers_own(api.vendor(), u)
+        {
+            anyhow::bail!(
+                "AMPUP_MEMORY_DECIDE_URL isn't {}'s own address, so {}'s key isn't sent to it: set the key it takes \
+                 as AMPUP_MEMORY_DECIDE_KEY",
+                api.vendor(),
+                api.vendor()
+            );
         }
-        // Extraction sent to a server of its own (a gateway, a local model): not the vendor's decisions endpoint.
-        if var("AMPUP_MEMORY_EXTRACT_URL").is_some_and(|u| {
-            u.split("://").nth(1).unwrap_or(&u).split(['/', ':']).next() != Some(host)
-        }) {
+        Ok(Self {
+            url: url.unwrap_or_else(|| api.url().into()),
+            key: own.or(key),
+            ..Self::at_vendor(api, None)
+        })
+    }
+
+    /// `api`'s decisions model at the vendor's own address.
+    fn at_vendor(api: Api, key: Option<String>) -> Self {
+        Self {
+            api,
+            url: api.url().into(),
+            key,
+            model: (settings::DECIDE_MODEL.given()).unwrap_or_else(|| api.model().into()),
+            spent: Arc::default(),
+        }
+    }
+
+    /// The decisions model on the route every role's model takes ([`Route::of_roles`]), for what only that route may
+    /// read: a person's own notes, which they keep for themselves. OpenRouter's decisions model where the roles run on
+    /// OpenRouter (with their key, so its account's data and provider settings apply), OpenAI's where they run on
+    /// OpenAI's own API. None where they run elsewhere (Anthropic, Bedrock, Vertex, Cortex) or are off, and none where
+    /// `AMPUP_MEMORY_DECIDE` is off or names another vendor. Where they run on a server of its own
+    /// (`AMPUP_MEMORY_LLM_URL`), none but one that same server has: `AMPUP_MEMORY_DECIDE` names the vendor whose API it
+    /// speaks, and `AMPUP_MEMORY_DECIDE_URL` an address on it. So an OpenAI key in the environment never takes notes to
+    /// OpenAI when the rest goes through OpenRouter.
+    pub fn on_extraction_route() -> Result<Option<Self>> {
+        // `llm.json` says off and a key set since turned the roles on: `from_env` asks no decisions model there either.
+        if settings::EXTRACT.given().is_none() && llm::chosen() && llm::configured().is_none() {
             return Ok(None);
         }
-        let (url, model, key) = match api {
-            Api::OpenAi => (
-                "https://api.openai.com/v1/decisions",
-                "gpt-6-luna",
-                var("OPENAI_API_KEY"),
-            ),
-            Api::OpenRouter => (
-                "https://openrouter.ai/api/alpha/decisions",
-                "typesafe/jev-1.13",
-                var("OPENROUTER_API_KEY"),
-            ),
-        };
-        Ok(Some(Decider {
-            api,
-            url: url.into(),
-            key: extraction_key().or(key),
-            model: model.into(),
-            spent: Arc::default(),
+        let on = Route::of_roles().map_or(Ok(None), |r| Self::on_route(&r))?;
+        // `AMPUP_MEMORY_DECIDE_MODEL` is `from_env`'s vendor's, which a key alone in the environment may have chosen.
+        let default = Api::named().is_none() && !llm::chosen();
+        Ok(on.map(|d| Self {
+            model: if default {
+                d.api.model().into()
+            } else {
+                d.model
+            },
+            ..d
         }))
     }
 
-    /// The decisions model on the route the one switch chose ([`crate::extract::llm::configured`]): OpenAI's where
-    /// it is OpenAI's own API, OpenRouter's where it is OpenRouter, with the key it chose (else that vendor's own
-    /// variable); none for any other backend, a server at a URL of its own, or none chosen (memory learns nothing),
-    /// and none where `AMPUP_MEMORY_DECIDE` is off or names the other route. `AMPUP_MEMORY_DECIDE_MODEL` still names
-    /// the model.
-    fn on_switch() -> Option<Self> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let l = crate::extract::llm::configured()?;
-        if l.url.is_some() {
-            return None;
-        }
-        let (api, url, model, key) = match l.provider.as_str() {
-            "openai" => (
-                Api::OpenAi,
-                "https://api.openai.com/v1/decisions",
-                "gpt-6-luna",
-                l.key.or_else(|| var("OPENAI_API_KEY")),
-            ),
-            "openrouter" | "openrouter-batch" => (
-                Api::OpenRouter,
-                "https://openrouter.ai/api/alpha/decisions",
-                "typesafe/jev-1.13",
-                l.key.or_else(|| var("OPENROUTER_API_KEY")),
-            ),
-            _ => return None,
+    fn on_route(route: &Route) -> Result<Option<Self>> {
+        let api = match route.provider.as_str() {
+            "openai" => Api::OpenAi,
+            "openrouter" | "openrouter-batch" => Api::OpenRouter,
+            _ => return Ok(None),
         };
-        // `AMPUP_MEMORY_DECIDE` off, or naming the other route, turns it off.
-        if let Some(d) = var("AMPUP_MEMORY_DECIDE").map(|d| d.to_ascii_lowercase()) {
-            let named = match d.as_str() {
-                "openai" => Api::OpenAi,
-                "openrouter" => Api::OpenRouter,
-                _ => return None,
-            };
-            if named != api {
-                return None;
+        let named = match Api::named() {
+            Some(named) if named != Some(api) => return Ok(None),
+            named => named.is_some(),
+        };
+        if !route.own_address() {
+            let there = |u: Option<&String>| Some(reqwest::Url::parse(u?).ok()?.origin());
+            let decide = settings::DECIDE_URL.given();
+            if !named || decide.is_none() || there(decide.as_ref()) != there(route.url.as_ref()) {
+                return Ok(None);
             }
+            return Self::configured(api, None).map(Some);
         }
-        Some(Decider {
-            api,
-            url: url.into(),
-            key: Some(key?),
-            model: var("AMPUP_MEMORY_DECIDE_MODEL").unwrap_or_else(|| model.into()),
-            spent: Arc::default(),
-        })
+        let Some(key) = route.key.clone().or_else(|| api.key()) else {
+            return Ok(None);
+        };
+        match named {
+            true => Self::configured(api, Some(key)).map(Some),
+            false => Ok(Some(Self::at_vendor(api, Some(key)))),
+        }
     }
 
     pub fn model(&self) -> &str {

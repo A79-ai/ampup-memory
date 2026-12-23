@@ -27,7 +27,8 @@ pub enum Provider {
     Codex,
     /// OpenRouter, with OPENROUTER_API_KEY from this shell.
     Openrouter,
-    /// OpenAI (or any OpenAI-compatible server with --model-url), with OPENAI_API_KEY from this shell.
+    /// OpenAI (or any OpenAI-compatible server with --model-url, and its key as AMPUP_MEMORY_LLM_KEY), with
+    /// OPENAI_API_KEY from this shell.
     Openai,
     /// Anthropic, with ANTHROPIC_API_KEY from this shell.
     Anthropic,
@@ -433,7 +434,13 @@ fn save_model(eng: &Engine, dir: &Path, p: Provider, a: &Args) -> Result<String>
             p.name()
         );
     }
-    if !p.key_vars().is_empty() {
+    // A server of one's own has a key of its own: the vendor's is saved only for the vendor's address.
+    let own_key = (a.model_url.as_ref())
+        .filter(|_| !p.key_vars().is_empty())
+        .and_then(|_| memstore_client::settings::llm_key());
+    if let Some(k) = own_key {
+        cmd.env("AMPUP_MEMORY_LLM_KEY", k);
+    } else if !p.key_vars().is_empty() {
         let found = p.key_vars().iter().find_map(|var| {
             std::env::var(var)
                 .ok()
@@ -466,6 +473,10 @@ fn save_model(eng: &Engine, dir: &Path, p: Provider, a: &Args) -> Result<String>
             "saving the model failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
+    }
+    for note in (String::from_utf8_lossy(&out.stderr).lines()).filter(|l| l.starts_with("model: "))
+    {
+        println!("  {note}");
     }
     let saved = std::fs::read_to_string(dir.join(files::LLM_FILE))
         .ok()
