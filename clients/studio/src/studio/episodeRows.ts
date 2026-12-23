@@ -72,6 +72,10 @@ export function appOf(prefix: string, channels: Known["channels"]): string {
   return k.kind === "call" ? humanize(kind) : k.label;
 }
 
+/** The channel a Slack record's title opens with, where its source is a permalink (`#deals · thread: …`). */
+export const channelIn = (r: { source: string; title?: string | null }) =>
+  /^slack:https?:/.test(r.source) ? /^#*\s*(\S+) · (?:thread|channel posts)\b/.exec(r.title ?? "")?.[1] : undefined;
+
 /** The source prefix a row's Source filters by: its Slack channel, else its app. */
 function fromOf(source: string): string {
   if (kindIn(source) === "slack") return groupOf(source);
@@ -186,7 +190,8 @@ export function thingOf(r: Record, known: Known): Thing {
   // Those from outside first: they are who a meeting or an email was with.
   if (deal) who = [{ name: deal, outside: true, id: company ?? about.find((a) => /^(account|deal):/.test(a)) }];
   who = reported ? [reported] : [...who.filter((w) => w.outside), ...who.filter((w) => !w.outside)];
-  const app = appOf(source, known.channels);
+  const channel = channelIn(r);
+  const app = channel ? `#${channel}` : appOf(source, known.channels);
   return {
     ids: [r.episode_id, ...(r.parts ?? [])],
     source,
