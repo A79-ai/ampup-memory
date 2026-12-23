@@ -93,7 +93,7 @@ fn new_session() -> (Arc<Session>, Arc<super::cache::IndexCache>) {
     let (index, metadata) = budget();
     let cache = Arc::new(super::cache::IndexCache::new(
         index / EACH,
-        super::cache_hot(),
+        super::CACHE_HOT,
     ));
     let session = Session::with_index_cache_backend(
         cache.clone(),

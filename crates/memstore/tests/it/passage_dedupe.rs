@@ -150,7 +150,7 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     }
     unsafe {
         std::env::set_var("AMPUP_MEMORY_PASSAGE_DEDUPE", "on");
-        std::env::set_var("AMPUP_MEMORY_INDEX_RETRIES", "0");
+        std::env::set_var("AMPUP_MEMORY_TEST", "index_retries=0");
         // The server's own index update stays out of the way of the test's.
         std::env::set_var("AMPUP_MEMORY_CATALOG_REFRESH_SECS", "3600");
     }
@@ -315,8 +315,10 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
         if after_ranking {
             // No filter is few enough to hand the index.
             unsafe {
-                std::env::set_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_ROWS", "0");
-                std::env::set_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_SHARE", "0");
+                std::env::set_var(
+                    "AMPUP_MEMORY_TEST",
+                    "index_retries=0;passage_prefilter_rows=0",
+                );
             }
         }
         let (pre, post) = memstore::search::passages::filter_paths();
@@ -359,10 +361,7 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
             );
         }
     }
-    unsafe {
-        std::env::remove_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_ROWS");
-        std::env::remove_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_SHARE");
-    }
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "index_retries=0") };
 
     // Alice forgets her newer copy: she reads the older; bob his own.
     assert!(
@@ -422,14 +421,13 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     // Stop again with a recorded carry and one changed row written. The next update
     // must finish the other row without duplicating the carry.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_INDEX_CHUNK_ROWS", "4");
-        std::env::set_var("AMPUP_MEMORY_INDEX_PASSAGE_DEDUPE_BUDGET_SECS", "0");
+        std::env::set_var(
+            "AMPUP_MEMORY_TEST",
+            "index_retries=0;index_chunk_rows=4;passage_dedupe_budget_secs=0",
+        );
     }
     assert_eq!(dedupe::update(&store, &scope).await.unwrap(), (1, 0, 0));
-    unsafe {
-        std::env::remove_var("AMPUP_MEMORY_INDEX_CHUNK_ROWS");
-        std::env::remove_var("AMPUP_MEMORY_INDEX_PASSAGE_DEDUPE_BUDGET_SECS");
-    }
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "index_retries=0") };
     let (written, marked, _) = dedupe::update(&store, &scope).await.unwrap();
     assert!(marked > 0);
     assert_eq!(written, 1, "only the last changed row needs its body");

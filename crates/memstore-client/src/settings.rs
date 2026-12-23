@@ -64,6 +64,23 @@ const SWITCH: Kind<bool> = Kind {
     },
 };
 
+/// [`SWITCH`], with `whole` for off: how [`CHUNKING`] was first spelled.
+const CHUNK_SWITCH: Kind<bool> = Kind {
+    expected: SWITCH.expected,
+    parse: |v| match v.eq_ignore_ascii_case("whole") {
+        true => Some(false),
+        false => (SWITCH.parse)(v),
+    },
+};
+
+const DEDUPE: Kind<&'static str> = Kind {
+    expected: "on, build or off",
+    parse: |v| match v.to_ascii_lowercase().as_str() {
+        "build" => Some("build"),
+        v => (SWITCH.parse)(v).map(|on| if on { "on" } else { "off" }),
+    },
+};
+
 const TEXT: Kind<String> = Kind {
     expected: "text",
     parse: |v| Some(v.to_string()),
@@ -178,8 +195,13 @@ settings! {
     // Embeddings and search.
     EMBED_QUERY_TIMEOUT_MS = "AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS": u64, whole(), Some(1000), plain, "How long one try at embedding a search's query through an API may take.";
     EMBED_INPUT_BYTES = "AMPUP_MEMORY_EMBED_INPUT_BYTES": usize, at_least::<MIN_EMBED_INPUT_BYTES>("a whole number, 3000 or more"), None, plain, "The most bytes one embedding input holds before it is cut; unset, by the model's own limit.";
+    INDEX_URI = "AMPUP_MEMORY_INDEX_URI": String, TEXT, None, plain, "Where search indexes live: a path, gs://… or s3://…; unset, ~/.cache/memstore/index.";
     INDEX_CACHE_BYTES = "AMPUP_MEMORY_INDEX_CACHE_BYTES": usize, whole(), None, plain, "Memory for search index files; unset, 1 GiB or a tenth of the memory limit if that is less.";
     INDEX_RQ_BITS = "AMPUP_MEMORY_INDEX_RQ_BITS": usize, whole(), Some(0), plain, "Bits a dimension of a compressed vector index; 0 builds the uncompressed kind.";
+    INDEX_RERANK = "AMPUP_MEMORY_INDEX_RERANK": usize, whole(), Some(0), plain, "Times the rows a vector search wants that it scores again exactly, from a copy on local disk; 0 none.";
+    INDEX_PASSAGE_ROWS = "AMPUP_MEMORY_INDEX_PASSAGE_ROWS": usize, whole(), Some(50_000), plain, "Passage rows kept in memory.";
+    PASSAGE_DEDUPE = "AMPUP_MEMORY_PASSAGE_DEDUPE": &'static str, DEDUPE, Some("off"), plain, "The passage index that holds each text once: on, off, or build (kept up to date but not read).";
+    CHUNKING = "AMPUP_MEMORY_CHUNKING": bool, CHUNK_SWITCH, Some(true), plain, "Index episodes in chunks; off, each whole.";
     // Advice and sessions.
     ADVICE_SECS = "AMPUP_MEMORY_ADVICE_SECS": u64, whole(), Some(600), plain, "How often the server learns advice.";
     ADVICE_MIN_NEW = "AMPUP_MEMORY_ADVICE_MIN_NEW": u64, whole(), Some(10), plain, "New rewarded runs before a learn.";
@@ -234,6 +256,211 @@ pub enum Gone {
 /// with the change that stops reading the setting, never before: until then it still works. A name that is in neither
 /// table is never mentioned: other programs' variables share the prefix.
 static REMOVED: &[(&str, Gone)] = &[
+    (
+        "AMPUP_MEMORY_INDEX_METADATA_BYTES",
+        Gone::Now("256 MiB, or 2.5% of the memory limit if that is less"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_CACHE_HOT",
+        Gone::Now("half the index cache is kept for what is read again"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_FLAT_BYTES",
+        Gone::Now("1 GiB, or a tenth of the memory limit if that is less"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_RESIDENT_BYTES",
+        Gone::Now("1 GiB, or a tenth of the memory limit if that is less"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_TAIL_VECTORS_BYTES",
+        Gone::Now("300 MB, or 2% of the memory limit if that is less"),
+    ),
+    ("AMPUP_MEMORY_INDEX_FACT_ROWS", Gone::Now("100,000 rows")),
+    (
+        "AMPUP_MEMORY_INDEX_FACT_ROWS_BYTES",
+        Gone::Now("600 MB, or 3% of the memory limit if that is less"),
+    ),
+    ("AMPUP_MEMORY_INDEX_KEYED_ROWS", Gone::Now("200,000 rows")),
+    (
+        "AMPUP_MEMORY_INDEX_KEYED_ROWS_BYTES",
+        Gone::Now("200 MB, or 2% of the memory limit if that is less"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_PASSAGE_ROWS_BYTES",
+        Gone::Now(
+            "2 KB for each of AMPUP_MEMORY_INDEX_PASSAGE_ROWS, or 3% of the memory limit if that is less",
+        ),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_PASSAGE_OCC_ROWS",
+        Gone::Now("200,000 rows"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_PASSAGE_OCC_ROWS_BYTES",
+        Gone::Now("100 MB, or 1% of the memory limit if that is less"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_RERANK_DIR",
+        Gone::Now("the copies are under the temporary directory (TMPDIR)"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_RERANK_SWEEP_SECS",
+        Gone::Now("every 600 s"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_REFINE",
+        Gone::Now("AMPUP_MEMORY_INDEX_RERANK does it from local disk"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_NPROBES",
+        Gone::Now("every partition is searched"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_PREWARM",
+        Gone::Now("new index files are always loaded before searches use them"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_KEEP_VERSIONS_SECS",
+        Gone::Now("a replaced index version is kept an hour"),
+    ),
+    ("AMPUP_MEMORY_INDEX_SERVE_HELD_SECS", Gone::Now("600 s")),
+    ("AMPUP_MEMORY_INDEX_RETRIES", Gone::Now("5 more tries")),
+    ("AMPUP_MEMORY_INDEX_STEP_ROWS", Gone::Now("250,000 rows")),
+    ("AMPUP_MEMORY_INDEX_CHUNK_ROWS", Gone::Now("5,000 rows")),
+    ("AMPUP_MEMORY_INDEX_MAX_FRAGMENTS", Gone::Now("32 files")),
+    ("AMPUP_MEMORY_INDEX_MAX_DELTAS", Gone::Now("4 deltas")),
+    (
+        "AMPUP_MEMORY_INDEX_MAX_VECTOR_SEGMENTS",
+        Gone::Now("2 segments"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_SPLIT_ROWS",
+        Gone::Now("32,768 rows, or 16,384 in a compressed index"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_PASSAGE_KEYS_FIRST",
+        Gone::Now("keys are read first, then occurrences and texts at once"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_PASSAGE_DEDUPE_BUDGET_SECS",
+        Gone::Now("120 s"),
+    ),
+    (
+        "AMPUP_MEMORY_INDEX_NOTES_PER_DAY",
+        Gone::Now("a person may ask 500 times a day"),
+    ),
+    ("AMPUP_MEMORY_INDEX_MODEL", Gone::Now("give index --model")),
+    (
+        "AMPUP_MEMORY_RANK_GRAPH",
+        Gone::Now("on, unless an org's or team's graph_ranking is off"),
+    ),
+    ("AMPUP_MEMORY_RANK_GRAPH_K", Gone::Now("1")),
+    ("AMPUP_MEMORY_RANK_GRAPH_LIST", Gone::Now("60 hits")),
+    ("AMPUP_MEMORY_RANK_GRAPH_FROM", Gone::Now("5 entities")),
+    ("AMPUP_MEMORY_RANK_GRAPH_LINKS", Gone::Now("200 entities")),
+    ("AMPUP_MEMORY_RANK_STEP_HEIGHT", Gone::Now("0.3")),
+    ("AMPUP_MEMORY_RANK_STEP_STEEP", Gone::Now("0.5")),
+    (
+        "AMPUP_MEMORY_RANK_GROUP",
+        Gone::Now("a hit brings at most 4 other facts"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_GROUP_POOL",
+        Gone::Now("a group takes any fact of its hit's entity"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_RECENCY",
+        Gone::Now("only an org's or team's classic_ranking scales by age"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_WEAK_SIMILARITY",
+        Gone::Now("set by the embedding model"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_PHRASE",
+        Gone::Now("phrases aren't searched for"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_AND",
+        Gone::Now("any of a query's words match"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_KEYWORD_VECS_FROM_INDEX",
+        Gone::Now("keyword hits are scored by the vector index"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_DIGITS",
+        Gone::Now("numbers in a query are searched for"),
+    ),
+    ("AMPUP_MEMORY_RANK_MAX_TERMS", Gone::Now("64 words")),
+    ("AMPUP_MEMORY_RANK_TERM_ROWS", Gone::Now("1.5")),
+    ("AMPUP_MEMORY_RANK_W_VALUE", Gone::Now("1")),
+    ("AMPUP_MEMORY_RANK_W_SUBJECT", Gone::Now("0.6")),
+    ("AMPUP_MEMORY_RANK_W_QUOTE", Gone::Now("0.5")),
+    ("AMPUP_MEMORY_RANK_W_PRED", Gone::Now("0.2")),
+    ("AMPUP_MEMORY_RANK_W_DATE", Gone::Now("0.2")),
+    ("AMPUP_MEMORY_RANK_POOL", Gone::Now("300 rows")),
+    ("AMPUP_MEMORY_RANK_SLOW_MS", Gone::Now("1,000 ms")),
+    (
+        "AMPUP_MEMORY_RANK_TIME",
+        Gone::Now("the time a query names is ranked by, but not with classic_ranking"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_TIME_WORDS",
+        Gone::Now("a named time's year isn't searched for as a word"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_TIME_MODE",
+        Gone::Now("facts of the time a query names come first"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_TIME_BOOST",
+        Gone::Now("facts of the time a query names come first"),
+    ),
+    ("AMPUP_MEMORY_RANK_TIME_DAMP", Gone::Now("0.7")),
+    ("AMPUP_MEMORY_RANK_ALPHA", Gone::Now("0.4")),
+    (
+        "AMPUP_MEMORY_RANK_RRF",
+        Gone::Now("scores are fused by rank with graph_ranking or classic_ranking"),
+    ),
+    ("AMPUP_MEMORY_RANK_AGENT", Gone::Now("0.8")),
+    ("AMPUP_MEMORY_RANK_COVER", Gone::Now("0.8")),
+    (
+        "AMPUP_MEMORY_RANK_DEDUP",
+        Gone::Now("near-duplicates are shown once, but not with classic_ranking"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_PASSAGE_TAIL_EPISODES",
+        Gone::Now("2,000 episodes"),
+    ),
+    ("AMPUP_MEMORY_RANK_PASSAGE_TAIL_MB", Gone::Now("32 MB")),
+    ("AMPUP_MEMORY_RANK_PASSAGE_TAIL_SECS", Gone::Now("10 s")),
+    (
+        "AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_ROWS",
+        Gone::Now("20,000 rows"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_SHARE",
+        Gone::Now("0.05"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_MAX_ROWS",
+        Gone::Now("100,000 rows"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_PASSAGE_MAX_TERMS",
+        Gone::Now("256 words"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_PASSAGE_WIDEN_MIN_SHARE",
+        Gone::Now("0.01"),
+    ),
+    (
+        "AMPUP_MEMORY_RANK_PASSAGE_WIDEN_MAX_ROWS",
+        Gone::Now("10,000 rows"),
+    ),
+    ("AMPUP_MEMORY_RANK_PASSAGE_SLOW_MS", Gone::Now("1,000 ms")),
     (
         "AMPUP_MEMORY_RANK_JUDGED",
         Gone::Now("no model ranks a search"),

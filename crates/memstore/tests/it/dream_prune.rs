@@ -88,7 +88,7 @@ async fn a_retired_versions_passages_leave_the_deduplicated_index_and_its_files(
 
 async fn retired_versions_leave_the_index() {
     // Old versions of the index go as soon as no reader may be on them. SAFETY: alone in its process.
-    unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_KEEP_VERSIONS_SECS", "0") };
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "index_keep_versions_secs=0") };
     let dir = tempfile::tempdir().unwrap();
     let index = dir.path().join("index");
     let store = crate::local_store(dir.path()).await;

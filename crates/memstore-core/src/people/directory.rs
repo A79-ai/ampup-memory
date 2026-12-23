@@ -1441,8 +1441,8 @@ pub struct Settings {
     /// Whether fact search in the scope also ranks by the graph (`search::Rank::graph`), as Graphiti does: the
     /// keyword list, the meaning list and a list of facts one link from the entity the query names (else from the
     /// entities behind its best hits) merged by reciprocal rank, then, when the query names an entity, its facts
-    /// first, those of what links to it or from it next, the rest after. Unset, the server's
-    /// `AMPUP_MEMORY_RANK_GRAPH` decides (on unless set to 0); `classic_ranking` wins over it.
+    /// first, those of what links to it or from it next, the rest after. Unset, on;
+    /// `classic_ranking` wins over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_ranking: Option<bool>,
     /// Whether the scope's reads mark what its schema says has gone stale (`crate::freshness`): a value not
@@ -3563,10 +3563,9 @@ impl Directory {
     }
 
     /// Whether fact search in `scope` also ranks by the graph (`Settings::graph_ranking`): its team's setting, else
-    /// its org's, else the server's `AMPUP_MEMORY_RANK_GRAPH` (on unless set to 0), which a scope the directory doesn't
-    /// hold also gets.
+    /// its org's, else on, as for a scope the directory doesn't hold.
     pub fn ranks_by_graph(&self, scope: &crate::Scope) -> bool {
-        self.setting(scope, |s| s.graph_ranking, crate::search::graph::from_env())
+        self.setting(scope, |s| s.graph_ranking, true)
     }
 
     /// Whether reads in `scope` mark stale facts and passed plans (`Settings::freshness`): its team's setting,

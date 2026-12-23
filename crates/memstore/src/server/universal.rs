@@ -178,29 +178,23 @@ fn scaled(score: f32) -> f64 {
     f64::from(score) * f64::from(search::RRF_K) / 2.0
 }
 
-/// A ranking knob (`search::knob`) read to six places: as `f32`, 0.3 is 0.3000000119, and a score of exactly 0.3
-/// is to meet a knob set to 0.3.
-fn six_places(name: &str, default: f32) -> f64 {
-    (f64::from(search::knob(name, default)) * 1e6).round() / 1e6
-}
-
 /// Rows of a window around a cut that [`step`] reads the fall across: a drop is steep only if enough of it happens
 /// within this many rows in a row.
 const STEP_ROWS: usize = 3;
 
 /// How many of a general search's hybrid rows to keep, given their scores sorted high to low ([`scaled`]; [`step`],
-/// with the deployment's knobs): the rows above the steep drop in the scores, all of them where there is none.
+/// at [`STEP_HEIGHT`] and [`STEP_STEEP`]): the rows above the steep drop in the scores, all of them where there is
+/// none.
 ///
-/// A drop is steep when both hold: the rows above it score at least `AMPUP_MEMORY_RANK_STEP_HEIGHT` (0.3 when unset)
-/// more on average than the rows below, and at least `AMPUP_MEMORY_RANK_STEP_STEEP` of that (0.5 when unset) falls
+/// A drop is steep when both hold: the rows above it score at least [`STEP_HEIGHT`]
+/// more on average than the rows below, and at least [`STEP_STEEP`] of that falls
 /// within three rows in a row.
 fn step_cut(sorted: &[f64]) -> usize {
-    step(
-        sorted,
-        six_places("STEP_HEIGHT", 0.3),
-        six_places("STEP_STEEP", 0.5),
-    )
+    step(sorted, STEP_HEIGHT, STEP_STEEP)
 }
+
+const STEP_HEIGHT: f64 = 0.3;
+const STEP_STEEP: f64 = 0.5;
 
 /// How many of `sorted` (scores, high to low) come before the steep drop in them: the rows a search keeps.
 ///

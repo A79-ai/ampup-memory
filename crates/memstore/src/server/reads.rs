@@ -203,8 +203,7 @@ async fn keep_as(
     rank: search::Rank,
     explain: bool,
 ) -> Result<Option<(crate::kept_answers::At, String)>> {
-    let recency = rank.classic || search::knob("RECENCY", 0.0) > 0.0;
-    if explain || recency || !s.on_main_now() || s.index_pin().is_some() {
+    if explain || rank.classic || !s.on_main_now() || s.index_pin().is_some() {
         return Ok(None);
     }
     let mark = crate::kept_answers::Mark::read(store, s.scope()).await?;
