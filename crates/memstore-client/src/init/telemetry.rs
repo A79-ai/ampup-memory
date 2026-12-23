@@ -236,11 +236,13 @@ pub fn managed_settings(export: bool) -> Result<()> {
 }
 
 /// The helper for every machine: the client where the plugin installs it, as a POSIX shell finds it, else as
-/// Windows' cmd does; before it is installed, no headers rather than an error in each session.
+/// Windows' cmd does; before it is installed, no headers rather than an error in each session. cmd expands no `${HOME:?}`,
+/// and `?` is in no Windows file's name: a plain `$HOME` there would be a folder of that name in the repository the
+/// session runs in, and what it holds would run.
 fn managed_helper(server: &str, org: &str) -> String {
     let args = format!("otel-headers {server} --org {org} --managed");
     format!(
-        "\"$HOME/.local/bin/ampup-memory-client\" {args} || \"%USERPROFILE%\\.local\\bin\\ampup-memory-client.exe\" \
+        "\"${{HOME:?}}/.local/bin/ampup-memory-client\" {args} || \"%USERPROFILE%\\.local\\bin\\ampup-memory-client.exe\" \
          {args} || echo {{}}"
     )
 }
