@@ -25275,7 +25275,7 @@ async fn forget(
     let asked = episode_id;
     // Whether it is a note (not a record AmpUp Memory keeps of a session): records of their sessions may quote it.
     let note = std::sync::Mutex::new(false);
-    let (parts, records, (copies, mixed), overlapping, episode_id) = {
+    let (parts, records, (copies, mixed), overlapping, ended, episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
         let session = store.pin(scope, MAIN).await?;
@@ -25310,16 +25310,19 @@ async fn forget(
             (copies, mixed),
             // A session's conversation is kept in parts and whole, some holding the same words.
             crate::sessions::overlapping(session.vis(), &episode_id, me),
+            // And copied into the session's record as it ended.
+            crate::sessions::records_of(store, scope, session.vis(), &episode_id, me).await?,
             episode_id,
         )
     };
     let episode_id = episode_id.as_str();
     crate::phases::mark("forget: versions");
-    let (part, record, copy, conversation) = (
+    let (part, record, copy, conversation, end) = (
         |s: &str| crate::transcripts::is_theirs(s, me),
         |s: &str| crate::echo::is_theirs(s, me),
         |s: &str| crate::otel::is_session_copy(s),
         |s: &str| crate::sessions::is_theirs(s, me),
+        |s: &str| crate::sessions::is_their_record(s, me),
     );
     let also: Vec<(String, &crate::IsAuthor<'_>)> = parts
         .iter()
@@ -25339,6 +25342,11 @@ async fn forget(
                 .iter()
                 .map(|v| (v.clone(), &conversation as &crate::IsAuthor<'_>)),
         )
+        .chain(
+            ended
+                .iter()
+                .map(|v| (v.clone(), &end as &crate::IsAuthor<'_>)),
+        )
         .collect();
     let mine = |source: &str| remembered_by(source) == Some(me);
     if let Some(forgot) = store
@@ -25351,12 +25359,21 @@ async fn forget(
         if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", episode_id).await {
             eprintln!("training log: not purged of episode {episode_id}: {e:#}");
         }
+        // As are those that read the rest of the conversation that went, or the session's record.
+        let session_from = parts.len() + records.len() + copies.len();
+        for ((id, _), _) in (also.iter().zip(&forgot).skip(session_from)).filter(|(_, f)| **f) {
+            if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", id).await {
+                eprintln!("training log: not purged of episode {id}: {e:#}");
+            }
+        }
         crate::phases::mark("forget: training log");
         // And what it gave their profile: no version of it keeps what the note said.
         crate::profile::forgotten(store, scope, me, state.fixed(), episode_id).await?;
         crate::phases::mark("forget: profile");
         let (traces, shared) = forgot[parts.len() + records.len()..].split_at(copies.len());
-        let [traces, shared] = [traces, shared].map(|f| f.iter().filter(|f| **f).count());
+        let (shared, ended) = shared.split_at(overlapping.len());
+        let [traces, shared, ended] =
+            [traces, shared, ended].map(|f| f.iter().filter(|f| **f).count());
         let mut said = format!("forgot episode {episode_id}");
         if more > 0 {
             said += &format!(
@@ -25370,6 +25387,9 @@ async fn forget(
                 if shared == 1 { "" } else { "s" },
                 if shared == 1 { "" } else { "s" }
             );
+        }
+        if ended > 0 {
+            said += ", and the session's record, written from it as it ended";
         }
         if traces > 0 {
             said += &format!(
