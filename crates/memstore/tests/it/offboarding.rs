@@ -5927,11 +5927,17 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         record.contains("xendstaysone") && !record.contains("xendback"),
         "{record}"
     );
-    let said = page(&sessions[0]).await;
-    assert!(
-        said.contains("xendstaysone") && !said.contains("xendback"),
-        "{said}"
-    );
+    // The server reads what the sweep wrote a moment later.
+    let up = std::time::Instant::now();
+    loop {
+        let said = page(&sessions[0]).await;
+        assert!(!said.contains("xendback"), "{said}");
+        if said.contains("xendstaysone") {
+            break;
+        }
+        assert!(up.elapsed() < Duration::from_secs(30), "{said}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let read = seen.lock().unwrap().join("\n");
     assert!(
         read.contains("xendstaysone") && read.contains("xendbacktwo"),
