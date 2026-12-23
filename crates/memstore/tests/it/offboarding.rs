@@ -5720,14 +5720,15 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     let url = crate::advice_versions::model(seen.clone()).await;
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
-        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let judge = memstore::extract::Extractor::from_env().unwrap().unwrap();
     // SAFETY: as above.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        std::env::set_var("AMPUP_MEMORY_LLM", "off");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
         std::env::set_var("AMPUP_MEMORY_GRADE", "off");
         std::env::set_var("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0");
@@ -6030,7 +6031,7 @@ async fn a_conversation_held_as_its_person_is_forgotten_is_never_written() {
     }
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
-        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        std::env::set_var("AMPUP_MEMORY_LLM", "off");
         // What is held is written when this says so.
         std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600");
     }
