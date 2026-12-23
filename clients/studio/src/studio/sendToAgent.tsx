@@ -3,6 +3,7 @@
 // analysed ahead of time; the prompt is put together when someone asks, from what the page already read.
 import "./send-agent.css";
 import { useEffect, useRef, useState } from "react";
+import { useSaved } from "../memory/saved";
 import type { TraceModel } from "./traceModel";
 import type { TRow } from "./traceTable";
 
@@ -218,6 +219,8 @@ export function briefOfSession(b: Omit<TraceBrief, "link" | "failed"> & { id: st
 /** Over a session that went wrong or whose tools failed: what happened, and the way to hand it to an agent. */
 export function FixStrip({ brief, said, detail }: { brief: TraceBrief; said: string; detail?: string }) {
   const [sending, setSending] = useState<Agent | null>(null);
+  // An agent is sent the trace's link: a saved page has none to give.
+  if (useSaved()) return null;
   return (
     <section className="sa-banner sa-strip" role="status" aria-label="Fix this session">
       <svg className="sa-banner-i" width="16" height="16" viewBox="0 0 16 16" aria-hidden>

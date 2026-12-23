@@ -17,11 +17,11 @@ pub(super) const TOOL: &str = "search_sessions";
 /// arrow and size.
 const HALF_LINE: usize = 240;
 
-/// A session's trace (`  tool <name> <input>`, then `    -> <answer>`) with what [`TOOL`] answered left out, as the
-/// hooks leave out what memory's tools answer: the turns stay where they are kept, so forgetting one leaves no copy in
-/// the record of a session that searched for it. None where there is nothing to leave out. The server does it because
-/// a hook client from before the tool sends the answer's start as any other tool's. Where a client cut the trace's
-/// middle, the rest of the line it cut may be such an answer without its call, so that goes too.
+/// A session's trace (`  tool <name> <input>`, then `    -> <answer>`) with what memory's own tools answered left out,
+/// each a reference to what it named, as the hooks leave them out ([`crate::hook::memory_tool`]): what they answer stays
+/// where it is kept, under its own access rules. None where there is nothing to leave out. The server does it too, so it
+/// holds whichever version of the client sent the trace. Where a client cut the trace's middle, the rest of the line it
+/// cut may be such an answer without its call, so that goes too.
 pub(super) fn without_answers(trace: &str) -> Option<String> {
     let (mut out, mut changed) = (Vec::<String>::new(), false);
     let (mut asked, mut cut) = (false, false);
@@ -46,7 +46,7 @@ pub(super) fn without_answers(trace: &str) -> Option<String> {
         asked = line
             .strip_prefix("  tool ")
             .and_then(|l| l.split(' ').next())
-            .is_some_and(|name| name.ends_with(TOOL));
+            .is_some_and(crate::hook::memory_tool);
     }
     changed.then(|| out.join("\n"))
 }

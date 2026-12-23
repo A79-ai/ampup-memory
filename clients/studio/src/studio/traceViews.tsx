@@ -2,6 +2,7 @@
 // itself (traceKinds.ts: its name, title and its one line in the list) with the view that draws it. A kind no view
 // was written for opens in the generic one, and so can any trace when asked to. Every view is the same header over
 // the shared waterfall and drawer (traceSpans.tsx), with what is the kind's own.
+import { useSaved } from "../memory/saved";
 import "./trace-views.css";
 import { useEffect, useMemo, useState } from "react";
 import { browse } from "../memory/api";
@@ -113,6 +114,8 @@ function Header({
     return () => clearTimeout(t);
   }, [said]);
   const lists = useCanAddToLists();
+  // A saved page has no server to compare or note on, nor a link to send an agent.
+  const live = !useSaved();
   // Send to agent: the whole trace as a prompt for Claude Code or Codex (the banner's Fix with…, or the menu's).
   const [sending, setSending] = useState<Agent | null>(null);
   const brief = briefOfModel(m, cutAt(heading, 160));
@@ -140,17 +143,20 @@ function Header({
               {p.fb && <FeedbackThumbs fb={p.fb} target={target} what="trace" onBad={() => setPanel("bad")} />}
               <ActionMenu
                 items={[
-                  ["Send to agent…", () => setSending("claude")],
-                  null,
-                  ["Compare with…", () => setPanel("compare")],
+                  ...(live
+                    ? ([
+                        ["Send to agent…", () => setSending("claude")],
+                        null,
+                        ["Compare with…", () => setPanel("compare")],
+                      ] as ([string, () => void] | null)[])
+                    : []),
                   ...(p.asGeneric
                     ? ([[`Open in the ${specOf(m.kind).label.toLowerCase()} view`, () => p.setGeneric(false)]] as [string, () => void][])
                     : spec.kind !== "generic"
                       ? ([["Open in generic view", () => p.setGeneric(true)]] as [string, () => void][])
                       : []),
                   ["Download OTLP JSON", () => download(a, m.traceId)],
-                  null,
-                  ["Add a note…", () => setPanel("note")],
+                  ...(live ? ([null, ["Add a note…", () => setPanel("note")]] as ([string, () => void] | null)[]) : []),
                   ...(lists
                     ? ([
                         ["Add to test set…", () => setPanel("set")],
@@ -206,7 +212,7 @@ function Header({
             <span className="tv-c">no errors</span>
           )}
         </div>
-        {m.failed.length > 0 && <FixBanner brief={brief} onFix={setSending} />}
+        {live && m.failed.length > 0 && <FixBanner brief={brief} onFix={setSending} />}
         {jumps.length > 0 && (
           <div className="tv-acts">
             {jumps.map(({ label, t }) => (

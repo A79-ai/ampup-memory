@@ -6,6 +6,7 @@ import "./looks.css";
 import "./trace-table.css";
 import { useEffect, useState, type ReactNode } from "react";
 import { when } from "../memory/format";
+import { useSaved } from "../memory/saved";
 import { otelId, otelSessionId, type OtelListed } from "./otelSteps";
 import { badgeOf, type FeedbackCounts } from "./traceFeedback";
 import { briefOfRow, SendToAgent } from "./sendToAgent";
@@ -573,6 +574,7 @@ export function TableRow({
   const [sending, setSending] = useState(false);
   const cells = view.cols.filter((c) => c.id !== "name" && c.id !== "started");
   const wrong = r.status.tone === "bad" || r.status.tone === "warn";
+  const saved = useSaved();
   return (
     <li className="tt-row" data-wrong={wrong || undefined}>
       <button
@@ -611,7 +613,7 @@ export function TableRow({
         <Stacked r={r} />
         <Card r={r} scale={scale} meta={meta} />
       </button>
-      {wrong && (
+      {wrong && !saved && (
         <button
           type="button"
           className="tt-fix"

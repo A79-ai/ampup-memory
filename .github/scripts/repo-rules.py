@@ -132,11 +132,9 @@ SETTINGS_LEFT = {
     "crates/memstore/src/server/atlas.rs": "ATLAS_PER_DAY",
     "crates/memstore/src/server/cell.rs": "CELL_MAX_READS CELL_READ_TIMEOUT_SECS CELL_URLS",
     "crates/memstore/src/server/dream_review.rs": "DREAM_WAIT_DAYS",
-    "crates/memstore/src/server/fact_search.rs": "RANK_GROUP",
     "crates/memstore/src/server/home.rs": "HOME_AHEAD_SECS HOME_IDLE_RENEW_SECS HOME_WATCHED_SECS",
     "crates/memstore/src/server/home_readers.rs":
         "HOME_KEEP_WARM_SECS HOME_READERS_SECS PRIME_AT_ONCE PRIME_SECS READS_AHEAD_SECS",
-    "crates/memstore/src/server/index_notes.rs": "INDEX_NOTES_PER_DAY",
     "crates/memstore/src/server/join.rs": "PUBLIC_URL",
     "crates/memstore/src/server/lenses.rs": "LENS_EPISODES LENS_SECS",
     "crates/memstore/src/server/lobby.rs": "PUBLIC_URL",
@@ -149,15 +147,14 @@ SETTINGS_LEFT = {
         "JWT_GROUPS_CLAIM JWT_ISSUER JWT_JWKS_URL JWT_ORG_CLAIM JWT_PUBLIC_KEY JWT_REQUIRE_VERIFIED_EMAIL JWT_SECRET "
         "JWT_USER_CLAIMS KEEP_WARM_FULL_CACHE KEEP_WARM_IDLE_SECS MAX_BLOCKING_THREADS MCP_TOOLS MEMORY_LOG_SECS "
         "METRICS_PORT OIDC_AUDIENCE OIDC_CLI_CALLBACK_PORT OIDC_CLI_CLIENT_ID OIDC_CLI_CLIENT_SECRET OIDC_ISSUER ORG "
-        "PRIVATE_ISSUER_CA PRIVATE_ISSUER_HOSTS PUBLIC_URL RANK_WEAK_SIMILARITY READY_TIMEOUT_SECS ROLE "
-        "SERVE_ANY_SCOPE SERVE_BIND SERVE_WORKSPACES SHUTDOWN_DRAIN_SECS SHUTDOWN_WAIT_SECS SIGNUP_URL SLOW_REQUEST_MS "
-        "STALL_MS STUDIO_PRELOAD STUDIO_PRELOAD_DELAY_SECS TEAM_CSV TELEMETRY_INTERVAL_SECS TELEMETRY_INVENTORY_SECS "
-        "TRACE_ANSWER_MS TRACE_BEHIND TRACE_INGESTS TRAIN_LOG_FOLLOW_SECS TRAIN_LOG_SWEEP_SECS USAGE_PERSIST_SECS "
-        "WARM_CONCURRENCY WARM_DAYS WARM_GRACE_SECS WARM_SKIP WHOAMI_FUNCTION WRITER_LEASE",
+        "PRIVATE_ISSUER_CA PRIVATE_ISSUER_HOSTS PUBLIC_URL READY_TIMEOUT_SECS ROLE SERVE_ANY_SCOPE SERVE_BIND "
+        "SERVE_WORKSPACES SHUTDOWN_DRAIN_SECS SHUTDOWN_WAIT_SECS SIGNUP_URL SLOW_REQUEST_MS STALL_MS STUDIO_PRELOAD "
+        "STUDIO_PRELOAD_DELAY_SECS TEAM_CSV TELEMETRY_INTERVAL_SECS TELEMETRY_INVENTORY_SECS TRACE_ANSWER_MS "
+        "TRACE_BEHIND TRACE_INGESTS TRAIN_LOG_FOLLOW_SECS TRAIN_LOG_SWEEP_SECS USAGE_PERSIST_SECS WARM_CONCURRENCY "
+        "WARM_DAYS WARM_GRACE_SECS WARM_SKIP WHOAMI_FUNCTION WRITER_LEASE",
     "crates/memstore/src/server/ratelimit.rs":
         "HEADER_TIMEOUT_SECS HOOK_START_RATE INGEST_RATE_LIMIT MAX_CONNECTIONS MAX_HOOKS MAX_IN_FLIGHT "
         "MAX_IN_FLIGHT_PER_CALLER MAX_SEARCHES RATE_LIMIT",
-    "crates/memstore/src/server/reads.rs": "RANK_RECENCY",
     "crates/memstore/src/server/routing.rs": "ADVICE_ASK_WAIT_MS ADVICE_WAIT_MS",
     "crates/memstore/src/server/signin.rs": "CONSOLE_URL",
     "crates/memstore/src/server/upload.rs": "TRANSCRIBE_MAX_MB",
@@ -193,7 +190,7 @@ SETTINGS_LEFT = {
     "crates/memstore-client/src/local.rs":
         "AUTOSTART CLIENT_UPDATE CONFIG_DIR CONTEXT DEFAULT_SERVER EMBED INSTALL INSTALL_DIR LLM LLM_COMMAND LLM_KEY "
         "LLM_MODEL LLM_URL LOCAL_PORT LOG_FILE ORG PERSONAL REPO SCOPE TEAM TELEMETRY TOKEN URL VERSION",
-    "crates/memstore-client/src/main.rs": "API_KEY HOOK_DETACHED INDEX_MODEL",
+    "crates/memstore-client/src/main.rs": "API_KEY HOOK_DETACHED",
     "crates/memstore-client/src/team_skills.rs": "TEAM_SKILLS",
     "crates/memstore-client/src/transcripts.rs": "CAPTURE",
     "crates/memstore-client/src/update.rs": "CLIENT_REPO CLIENT_UPDATE CLIENT_UPDATED INSTALL INSTALL_DIR REPO VERSION",
@@ -215,25 +212,9 @@ SETTINGS_LEFT = {
     "crates/memstore-core/src/search/embed.rs":
         "EMBED EMBED_DIMS EMBED_KEY EMBED_KEY_FILE EMBED_MODEL EMBED_URL MODEL_DIR",
     "crates/memstore-core/src/search/embed_cache.rs": "EMBED_CACHE",
-    "crates/memstore-core/src/search/graph.rs":
-        "RANK_GRAPH RANK_GRAPH_FROM RANK_GRAPH_K RANK_GRAPH_LINKS RANK_GRAPH_LIST",
-    "crates/memstore-core/src/search/mod.rs":
-        "EMBED_DELAY_MS INDEX_CACHE_HOT INDEX_CHUNK_ROWS INDEX_FACT_ROWS INDEX_FLAT_BYTES INDEX_KEEP_VERSIONS_SECS "
-        "INDEX_KEYED_ROWS INDEX_MAX_DELTAS INDEX_MAX_FRAGMENTS INDEX_MAX_VECTOR_SEGMENTS INDEX_METADATA_BYTES "
-        "INDEX_NPROBES INDEX_PREWARM INDEX_REFINE INDEX_RESIDENT_BYTES INDEX_RETRIES INDEX_SERVE_HELD_SECS "
-        "INDEX_SPLIT_ROWS INDEX_STEP_ROWS INDEX_TAIL_VECTORS_BYTES INDEX_URI INDEX_{name} RANK_AGENT RANK_ALPHA "
-        "RANK_AND RANK_COVER RANK_DEDUP RANK_DIGITS RANK_GROUP_POOL RANK_KEYWORD_VECS_FROM_INDEX RANK_MAX_TERMS "
-        "RANK_PHRASE RANK_POOL RANK_RECENCY RANK_RRF RANK_SLOW_MS RANK_TERM_ROWS RANK_TIME RANK_TIME_BOOST "
-        "RANK_TIME_DAMP RANK_TIME_MODE RANK_TIME_WORDS RANK_{name}",
+    "crates/memstore-core/src/search/mod.rs": "EMBED_DELAY_MS",
     "crates/memstore-core/src/search/ort_lib.rs": "ORT_URL",
-    "crates/memstore-core/src/search/passages.rs":
-        "CHUNKING CHUNK_BYTES CHUNK_OVERLAP INDEX_PASSAGE_KEYS_FIRST INDEX_PASSAGE_ROWS RANK_PASSAGE_MAX_TERMS "
-        "RANK_PASSAGE_PREFILTER_MAX_ROWS RANK_PASSAGE_PREFILTER_ROWS RANK_PASSAGE_PREFILTER_SHARE RANK_PASSAGE_SLOW_MS "
-        "RANK_PASSAGE_TAIL_EPISODES RANK_PASSAGE_TAIL_MB RANK_PASSAGE_TAIL_SECS RANK_PASSAGE_WIDEN_MAX_ROWS "
-        "RANK_PASSAGE_WIDEN_MIN_SHARE",
-    "crates/memstore-core/src/search/passages_v2.rs":
-        "INDEX_PASSAGE_DEDUPE_BUDGET_SECS INDEX_PASSAGE_OCC_ROWS INDEX_PASSAGE_ROWS PASSAGE_DEDUPE",
-    "crates/memstore-core/src/search/rerank.rs": "INDEX_RERANK INDEX_RERANK_DIR INDEX_RERANK_SWEEP_SECS",
+    "crates/memstore-core/src/search/passages.rs": "CHUNK_BYTES CHUNK_OVERLAP",
     "crates/memstore-core/src/usage.rs": "BYOK",
     "crates/memstore-core/src/workspace.rs": "MAX_EPISODES",
     "crates/memstore-front/src/engine.rs": "EMBED EXTRACT_GOAL_BLIND TELEMETRY",
@@ -390,15 +371,12 @@ def static_releases():
 SETTING = re.compile(r'"(?:AMPUP_MEMORY|MEMSTORE)_((?:[A-Z0-9_]|\{[a-z_]*\})*)"')
 # A child process given one, not a read.
 SETTING_GIVEN = re.compile(r"\.env(?:_remove)?\(\s*$")
-# The helpers that add the rest of the name: RANK_ and INDEX_ (crates/memstore-core/src/search).
-KNOB = re.compile(r'\b(index_knob|rows_cap|count_knob|knob)\(\s*"([A-Z0-9_]+)"')
 
 
 def settings_in(src):
     """The settings `src` names in code, without their prefix."""
     src = re.sub(r"^\s*//.*$", "", src, flags=re.M)
     names = {m.group(1) for m in SETTING.finditer(src) if not SETTING_GIVEN.search(src[max(0, m.start() - 60):m.start()])}
-    names |= {("RANK_" if m.group(1) in ("knob", "count_knob") else "INDEX_") + m.group(2) for m in KNOB.finditer(src)}
     return names - {""}
 
 

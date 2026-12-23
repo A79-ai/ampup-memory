@@ -99,11 +99,11 @@ pub(super) async fn rank(reads: &Reads, store: &Store, plan: &Plan<'_>) -> searc
             d.dir.ranks_classic(reads.scope()),
             d.dir.ranks_by_graph(reads.scope()),
         ),
-        Err(_) => (false, search::graph::from_env()),
+        Err(_) => (false, true),
     };
     let graph = graph && !classic;
     let group = match plan.grouped && !classic {
-        true => search::knob("GROUP", search::GROUP as f32) as usize,
+        true => search::GROUP,
         false => 0,
     };
     search::Rank {

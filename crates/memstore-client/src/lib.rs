@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 
+pub mod admin;
 pub mod client;
 pub mod hook;
 pub mod hook_install;

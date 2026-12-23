@@ -1,0 +1,27 @@
+/* A page saved for one note or one trace: that item alone, with no list beside it, no way back to one, and no close. */
+[data-one] .lv-list,
+[data-one] .lv-resize,
+[data-one] .lv-top,
+[data-one] .lv-tiles,
+[data-one] .lv-bar,
+[data-one] .tr-crumbs,
+[data-one] .lv-close,
+[data-one] .lv-back {
+  display: none;
+}
+[data-one] .lv-split.lv-split {
+  display: block;
+  border: 0;
+}
+[data-one] .lv-split > .lv-detail.lv-detail {
+  max-width: 980px;
+  margin: 24px auto;
+  animation: none;
+  border: 1px solid var(--local-line);
+  border-radius: 12px;
+  box-shadow: none;
+}
+/* The search over the table, with no tiles between them. */
+.trc .lv-bar {
+  margin-bottom: 14px;
+}
