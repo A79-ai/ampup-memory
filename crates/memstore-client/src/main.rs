@@ -157,8 +157,14 @@ enum Cmd {
         #[arg(long)]
         no_verify: bool,
     },
+    /// Claude Code's OpenTelemetry export to your org: whether it is on and what turning it on would change; `on` or
+    /// `off` switches it
+    Telemetry {
+        #[arg(value_enum)]
+        switch: Option<memstore_client::init::telemetry::Switch>,
+    },
     /// The headers Claude Code's OpenTelemetry export sends (its `otelHeadersHelper`, as `init` sets it): your
-    /// sign-in to the org, as JSON
+    /// personal ingest key for the org, as JSON
     #[command(hide = true)]
     OtelHeaders {
         server: String,
@@ -215,6 +221,9 @@ enum Cmd {
         /// --report-only), and do nothing
         #[arg(long)]
         estimate: bool,
+        /// With --estimate: tell and ask the memory nothing
+        #[arg(long, hide = true, requires = "estimate")]
+        local: bool,
         /// Your own skills (~/.claude/skills) to import as the team's, by folder name, comma-separated (`all`: every
         /// one `--estimate` lists); none unless named, since the whole org reads what is imported
         #[arg(long, value_delimiter = ',')]
@@ -379,6 +388,7 @@ async fn run() -> Result<()> {
             })
             .await
         }
+        Cmd::Telemetry { switch } => memstore_client::init::telemetry::run(switch).await,
         Cmd::OtelHeaders { server, org } => {
             memstore_client::init::otel_headers(&server, &org).await
         }
@@ -439,6 +449,7 @@ async fn run() -> Result<()> {
             model,
             notes_with,
             estimate,
+            local,
             personal_skills,
             share,
             open,
@@ -451,6 +462,7 @@ async fn run() -> Result<()> {
                 model,
                 notes_with,
                 estimate,
+                local,
                 personal_skills: personal_skills
                     .into_iter()
                     .map(|s| s.trim().to_string())

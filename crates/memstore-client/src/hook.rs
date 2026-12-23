@@ -302,6 +302,11 @@ const HOOK_AGENT: &str = concat!("memstore-hook/", env!("CARGO_PKG_VERSION"));
 const BRIDGE_AGENT: &str = concat!("ampup-memory-bridge/", env!("CARGO_PKG_VERSION"));
 
 impl Client {
+    /// The server and org its requests go to.
+    pub(crate) fn place(&self) -> (String, Option<String>) {
+        (self.url.clone(), self.org.clone())
+    }
+
     /// Where the memory is and how to sign in to it: `AMPUP_MEMORY_URL` (with `AMPUP_MEMORY_TOKEN`, if set) when set;
     /// otherwise the CLI's current context (its server, org and team) and its sign-in there, so after
     /// `memstore join` nothing needs setting and the token never goes stale; otherwise a local server, unsigned.
