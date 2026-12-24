@@ -31,7 +31,10 @@ export interface TracerProviderLike {
 }
 
 export interface TracingOptions {
-  /** The OTLP traces URL (`https://memory.example.com/v1/traces`); default the `OTEL_EXPORTER_OTLP_*` environment. */
+  /**
+   * The OTLP traces URL (`https://memory.example.com/v1/traces`); default the `OTEL_EXPORTER_OTLP_*` environment.
+   * The environment's headers go with its own endpoint only: give this one its key as `token`.
+   */
   endpoint?: string;
   /** Its bearer token. */
   token?: string;
@@ -946,8 +949,9 @@ class OtlpSink implements Sink {
     const base = env.OTEL_EXPORTER_OTLP_ENDPOINT;
     const named =
       env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT || (base ? `${base.replace(/\/+$/, "")}/v1/traces` : undefined);
-    // The environment's headers are its endpoint's (another backend's key, say): never another host's, given here.
-    const theirs = !opts.endpoint || !named || originOf(named) === originOf(opts.endpoint);
+    // The environment's headers are its endpoint's (another backend's key, say): never another host's, given here,
+    // nor one's given here where the environment names no endpoint for them.
+    const theirs = !opts.endpoint || (!!named && originOf(named) === originOf(opts.endpoint) && !!originOf(named));
     const to = withoutPassword(opts.endpoint || named || "http://localhost:4318/v1/traces");
     this.url = to.url;
     this.headers = sendable({

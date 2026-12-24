@@ -158,7 +158,8 @@ OTLP backend takes them. An AmpUp Memory server takes them at `<server>/v1/trace
 session's traces into one conversation its readers can search; `readers` names them (a server refuses a batch that
 names none, unless its ingest key does).
 
-Where the spans go is the standard environment, or `endpoint` and `token`:
+Where the spans go is the standard environment, or `endpoint` and `token` (the environment's headers are sent to its
+own endpoint only):
 
 ```sh
 export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://memory.example.com/v1/traces

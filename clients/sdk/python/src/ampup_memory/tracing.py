@@ -31,7 +31,7 @@ from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace import Event, ReadableSpan, Span, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 from opentelemetry.trace import SpanContext, SpanKind, Status, StatusCode
@@ -92,7 +92,7 @@ class _WholeRuns(SpanProcessor):
                 return
         if not top:
             for s in [*(held or []), span]:
-                self._export.on_end(s)
+                self._emit(s)
             return
         done = self._ends.submit(self._send, held or [], span)
         with self._lock:
@@ -106,7 +106,11 @@ class _WholeRuns(SpanProcessor):
             log.warning("AmpUp Memory: trace sent as traced: %s", e)
             spans = [*held, top]
         for s in spans:
-            self._export.on_end(s)
+            self._emit(s)
+
+    def _emit(self, span: ReadableSpan) -> None:
+        """The one way out: every span, whatever held it or traced it, without what is hidden."""
+        self._export.on_end(_scrubbed(span))
 
     def _settled(self, done: Future[None]) -> None:
         with self._lock:
@@ -125,7 +129,7 @@ class _WholeRuns(SpanProcessor):
             held, self._held = self._held, {}
         for spans in held.values():
             for s in spans:
-                self._export.on_end(s)
+                self._emit(s)
         return self._export.force_flush(timeout_millis)
 
 
@@ -152,8 +156,7 @@ def _run(spans: list[ReadableSpan], top: ReadableSpan) -> list[ReadableSpan]:
             return any(t == name or t.endswith(f"__{name}") for t in tools)
         return _setup(method)
 
-    kept = [_scrubbed(s) for s in spans if not mcp_copy(s)]
-    top = _scrubbed(top)
+    kept = [s for s in spans if not mcp_copy(s)]
     session = str((top.attributes or {}).get("session.id") or "")
     start, end = (top.start_time or 0) / 1e9, (top.end_time or 0) / 1e9
     result = _take(_results, session, start, end)
@@ -431,7 +434,8 @@ def _hook_spans(hooks: list[dict[str, Any]], spans: list[ReadableSpan], top: Rea
             f"{h['event']} hook", tools.get(h.get("tool_use_id") or "", top.context), top, attrs, h["start"], h["end"]
         )
         if h.get("error"):
-            span = _copy(span, status=Status(StatusCode.ERROR, h["error"]))
+            kind = {"error.type": h["error"].split(":")[0]}  # said even where what it said is hidden
+            span = _copy(span, attrs={**attrs, **kind}, status=Status(StatusCode.ERROR, h["error"]))
         out.append(span)
     return out
 
@@ -490,15 +494,17 @@ def _hidden(what: str) -> bool:
 
 
 def _scrubbed(span: ReadableSpan) -> ReadableSpan:
-    """A span without what the instrumentor leaves in it where inputs or outputs are hidden: a tool's arguments
-    (its own span's `tool.parameters`, the run's messages' tool calls), and what a tool failed with (its span's
-    status and exception event)."""
+    """A span without what an instrumentor leaves in it where inputs or outputs are hidden: a tool's arguments (its
+    own span's `tool.parameters`, a message's tool calls), and what it failed with (its status and its events, of
+    which an exception's type stays)."""
     attrs = dict(span.attributes or {})
     arguments = [k for k in attrs if k == "tool.parameters" or k.endswith(".tool_call.function.arguments")]
     if arguments and _hidden("hide_inputs"):
         span = _copy(span, attrs={**attrs, **dict.fromkeys(arguments, _REDACTED)})
-    if _kind(span) == "TOOL" and (span.events or span.status.description) and _hidden("hide_outputs"):
-        span = _copy(span, status=Status(span.status.status_code), events=())
+    if (span.events or span.status.description) and _hidden("hide_outputs"):
+        kinds = [(e, (e.attributes or {}).get("exception.type")) for e in span.events]
+        events = [Event(e.name, {"exception.type": kind} if kind else {}, e.timestamp) for e, kind in kinds]
+        span = _copy(span, status=Status(span.status.status_code), events=events)
     return span
 
 
