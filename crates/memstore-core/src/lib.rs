@@ -1568,6 +1568,10 @@ struct Planned {
     pub(crate) template: Option<FileScanTask>,
 }
 
+/// When a shared read began, and what it read or why it failed ([`Store::side_rows_shared`]). The rows are the cache's:
+/// not kept from being evicted here.
+type SharedRead = (Instant, Result<std::sync::Weak<Vec<RecordBatch>>, String>);
+
 #[derive(Default)]
 struct Cache {
     entries: Mutex<HashMap<String, CacheEntry>>,
@@ -1583,6 +1587,8 @@ struct Cache {
     /// Per table: held by the reader doing a blocking refresh, so readers that arrive meanwhile wait for
     /// its rows instead of each asking the catalog.
     loading: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per table: the last shared read of it, held by whoever makes the next ([`Store::side_rows_shared`]).
+    shared: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<SharedRead>>>>>,
     /// Per scope: its ledger as last read from the cached ledger table ([`Store::ledger_held`]).
     ledgers: Mutex<HashMap<String, HeldLedger>>,
     /// Per scope: its facts table's rows decoded, shared by the reads of every fact ([`fact_rows`]).
@@ -6499,6 +6505,8 @@ pub struct Store {
     /// Whether this store may still write ([`Store::fenced`]): checked before each commit and each
     /// write to a side table. None: always.
     fence: Option<Fence>,
+    /// How far apart its shared reads are ([`Store::reads_apart`]).
+    apart: Duration,
 }
 
 /// [`Store::system_storage`].
@@ -6601,6 +6609,7 @@ impl Store {
             catalog: Arc::new(std::sync::RwLock::new(catalog)),
             cache: Arc::default(),
             max_staleness,
+            apart: Duration::ZERO,
             hard_staleness: hard_staleness(max_staleness),
             plans: Arc::default(),
             plan_generation: Arc::default(),
@@ -10718,6 +10727,15 @@ impl Store {
         &self.index_base
     }
 
+    /// This store for background work that can wait: its [`Store::side_rows_shared`] reads of a table begin at least
+    /// `apart` after one another, so they are bounded by time, not by how many ask.
+    pub fn reads_apart(&self, apart: Duration) -> Self {
+        Store {
+            apart,
+            ..self.clone()
+        }
+    }
+
     /// Keep this store's indexes somewhere else (a local path, `gs://…` or `s3://…`).
     pub fn with_index_base(mut self, base: impl Into<String>) -> Self {
         self.index_base = base.into();
@@ -13629,6 +13647,39 @@ impl Store {
         Ok(snap.rows)
     }
 
+    /// [`Store::side_rows_now`], shared by the callers whose store waits between reads ([`Store::reads_apart`]): a read
+    /// serves everyone who asked before it began, and one who asks after waits for the next. One that fails fails for
+    /// all of them. On any other store, read at once.
+    pub async fn side_rows_shared(&self, ns: &str, name: &str) -> Result<Arc<Vec<RecordBatch>>> {
+        if self.apart.is_zero() {
+            return self.side_rows_now(ns, name).await;
+        }
+        let asked = Instant::now();
+        let last = {
+            let mut shared = self.cache.shared.lock().unwrap();
+            shared.entry(format!("{ns}.{name}")).or_default().clone()
+        };
+        let mut last = last.lock().await;
+        if let Some((began, read)) = &*last {
+            if *began >= asked {
+                match read {
+                    Err(why) => anyhow::bail!("{ns}.{name} wasn't read: {why}"),
+                    Ok(rows) => {
+                        if let Some(rows) = rows.upgrade() {
+                            return Ok(rows);
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep_until((*began + self.apart).into()).await;
+        }
+        let began = Instant::now();
+        let read = self.side_rows_now(ns, name).await;
+        let kept = read.as_ref().map(Arc::downgrade);
+        *last = Some((began, kept.map_err(|e| format!("{e:#}"))));
+        read
+    }
+
     /// The episodes of `scope` a forget wrote a row for, on whichever server, of those whose document `of` accepts:
     /// one catalog read, and no visibility state built. A forget writes its rows before its commit, so an episode here
     /// may not be forgotten (yet), and one not here isn't. `since`: a read begun by then or later will do.
@@ -13674,7 +13725,7 @@ impl Store {
         if ids.is_empty() {
             return Ok(HashSet::new());
         }
-        let rows = self.side_rows_now(&scope.namespace(), EPISODES).await?;
+        let rows = self.side_rows_shared(&scope.namespace(), EPISODES).await?;
         self.forgotten_in(scope, &rows, ids).await
     }
 
