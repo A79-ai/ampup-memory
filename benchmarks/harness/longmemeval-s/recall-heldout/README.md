@@ -22,3 +22,22 @@ What a search of source text (no model, no extracted facts: the default since De
 
 `corpus.py` writes a corpus; `ampup-memory load <corpus> --local <store>` and `index <scope> --local <store>` build it;
 `ev.py` searches; `metrics.py`, `shown.py` and `qa.py` score. Paths at their top are the ones they ran with.
+
+## Result (Dec 24, 2026)
+
+Before: release v0.2.50. After: a search row shows the part of its episode that holds the most different words of the
+query. Which episodes come back, and their order, is the same in all 120. Per question: `heldout-120.csv`.
+
+| Held out, 120 questions | Before | After | Difference [95% CI] | Won / lost |
+|---|---|---|---|---|
+| Answers right, as planned | 74.2% | 78.3% | +4.2 [−0.8, +9.2], within noise | 7 / 2 |
+| Answers right, 14 questions asked again (below) | 80.8% | 85.8% | +5.0 [−0.8, +10.8], within noise | 10 / 4 |
+| Evidence the returned text holds | 72.2% | 79.9% | +7.6 [+2.3, +13.1] | 22 / 7 |
+
+All the evidence was in the first 10 rows for 66.7% of questions and in the first 50 for 85.8%, before and after.
+
+**The 14.** The dataset dates some evidence after the question that asks for it, and `end_date` hid it from both sides.
+Found after the planned run; those 14 were searched and answered again on both sides with no `end_date`.
+
+**Not comparable** with the published 120-question recall table: other questions, another harness and prompt, no
+extracted facts, and a judge reading ten answers a call. 299 `claude -p` calls in all.

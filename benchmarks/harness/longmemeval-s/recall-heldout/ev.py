@@ -18,7 +18,7 @@ try:
     done=set(open(f"{here}/{store}.done").read().split())
     for q,v in g.items():
         if v["scope"] not in done: continue
-        t=time.time(); r=post(f"/search?scope={v['scope']}",{"data":[[0,v["question"],50,None,None,None,{"end_date":v["date"]}]]})
+        t=time.time(); r=post(f"/search?scope={v['scope']}",{"data":[[0,v["question"],50,None,None,None,{} if os.environ.get("RH_NODATE") else {"end_date":v["date"]}]]})
         a=r["data"][0][1]
         out[q]={"ms":int(1000*(time.time()-t)),"rows":[{k:x.get(k) for k in("episode_id","title","text","score","source","occurred_at")} for x in (a.get("named") or [])+a["passages"]],"partial":a.get("partial")}
 finally:
