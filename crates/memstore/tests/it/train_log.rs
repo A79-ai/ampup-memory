@@ -88,6 +88,9 @@ async fn model() -> String {
                     "`work/do-it`".to_string()
                 } else if prompt.starts_with("You review one run") {
                     "{\"reward\": 1, \"reason\": \"it got there\"}".to_string()
+                } else if prompt.contains("For each request in `requests`") {
+                    // The person's next message corrected the first request.
+                    "{\"1\": {\"why\": \"w\", \"grade\": \"corrected\"}}".to_string()
                 } else {
                     // The text is between the last two fence lines.
                     let lines: Vec<&str> = prompt.lines().collect();
@@ -469,7 +472,9 @@ async fn advice_calls_are_logged_and_a_notes_outcome_is_joined() {
 }
 
 /// A run forgotten as a call that read it is being logged leaves none of that call in the log: forgotten before the
-/// call is filed, between its markers and its record, and with the record written while the log is being cleared.
+/// call is filed, between its markers and its record, and with the record written while the log is being cleared. So
+/// does a session that teaches by its graded requests, whose calls are filed under the session. Nor is a call kept
+/// whose marker can't be looked up once its record is there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_logged_as_its_run_is_forgotten_is_not_kept() {
     if !crate::own_process("train_log::a_call_logged_as_its_run_is_forgotten_is_not_kept") {
@@ -487,6 +492,7 @@ async fn a_call_logged_as_its_run_is_forgotten_is_not_kept() {
         std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
         std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+        std::env::set_var("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0");
         let held = format!("train_log_hold={}", hold.display());
         std::env::set_var("AMPUP_MEMORY_TEST", held);
     }
@@ -504,10 +510,42 @@ async fn a_call_logged_as_its_run_is_forgotten_is_not_kept() {
         }
     };
     let waits = |point: &str| hold.join(format!("{point}.at")).exists();
+    let mode = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode;
 
-    for case in ["call", "record", "purge"] {
+    // A session of alice's whose first request her next message corrected.
+    let graded = async |tag: &str| -> String {
+        use memstore::sessions;
+        let alice = memstore::Principal::new("alice", &[]);
+        let task = format!("Rank the accounts by churn {tag}");
+        let args = serde_json::json!({"task": task});
+        let acl = ["user:alice".to_string()];
+        let l = sessions::start(&store, &scope, &alice, &acl, &args, None, false, None);
+        let l = l.await.unwrap();
+        let id = l.answer_id.clone();
+        let opened = sessions::opened(&store, &scope, l.clone(), None).await;
+        opened.unwrap();
+        let said = format!("User: {task}\n\nClaude: queried the table\n\nUser: no, by revenue");
+        let args = serde_json::json!({"outcome": "done", "transcript": said});
+        let signed = |a: &str| format!("mcp:remember_memory:{a}:");
+        let ended = sessions::end(&store, &scope, "alice", &signed("alice"), l, &args, None).await;
+        ended.unwrap();
+        sessions::flush().await.unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        let swept = sessions::sweep(&store, &scope, None, true, hour, signed).await;
+        assert_eq!(swept.unwrap().graded, 1);
+        sessions::flush().await.unwrap();
+        id
+    };
+
+    for case in ["call", "record", "purge", "graded", "unsure"] {
         let mut ids = vec![];
+        if case == "graded" {
+            ids.push(graded("xgradedalice").await);
+        }
         for who in ["alice", "bob", "carol"] {
+            if case == "graded" && who == "alice" {
+                continue;
+            }
             let p = memstore::Principal::new(who, &[]);
             let run = serde_json::json!({"task": format!("Rank the accounts by churn x{case}{who}"),
                 "trace": "queried the table", "outcome": "done", "reward": -1, "reason": "checked"});
@@ -520,19 +558,32 @@ async fn a_call_logged_as_its_run_is_forgotten_is_not_kept() {
         let read = run.episodes.last().expect("its trace").clone();
         let says = |who: &str| crate::offboarding::files_with(&log, &format!("x{case}{who}"));
 
-        let point = if case == "call" { "call" } else { "record" };
+        let point = match case {
+            "call" | "graded" => "call",
+            _ => "record",
+        };
         holds(point);
         let everyone = ["*".to_string()];
         let learns = memstore::advice::learn(&store, &scope, &ex, &everyone, 3);
         let forgets = async {
             until("no call was logged", &|| waits(point)).await;
+            if case == "unsure" {
+                // `<log>/v1/<org>/_by/<scope>/run/<id>`: the markers of the calls that read the run.
+                let scopes = std::fs::read_dir(log.join("v1/default/_by")).unwrap();
+                let runs = scopes.map(|s| s.unwrap().path().join("run").join(&ids[0]));
+                let markers = runs.into_iter().find(|d| d.exists()).expect("a marker");
+                std::fs::set_permissions(&markers, mode(0o000)).unwrap();
+                lets_go(point);
+                return Some(markers);
+            }
             let forgot = store.forget(&scope, "alice", &read, |_| true).await;
             assert!(forgot.unwrap());
             let clears = train_log::purge_ref(&scope, "run", &ids[0]);
             if case != "purge" {
                 clears.await.unwrap();
                 assert!(says("alice").is_empty(), "{case}: held");
-                return lets_go(point);
+                lets_go(point);
+                return None;
             }
             holds("purge");
             let written = async {
@@ -542,9 +593,13 @@ async fn a_call_logged_as_its_run_is_forgotten_is_not_kept() {
                 lets_go("purge");
             };
             tokio::join!(async { clears.await.unwrap() }, written);
+            None
         };
-        let (learned, ()) = tokio::join!(learns, forgets);
+        let (learned, closed) = tokio::join!(learns, forgets);
         learned.unwrap();
+        if let Some(markers) = closed {
+            std::fs::set_permissions(&markers, mode(0o755)).unwrap();
+        }
         let kept = says("alice");
         assert!(kept.is_empty(), "{case}: {kept:?}");
         for f in std::fs::read_dir(&hold).unwrap() {
@@ -558,10 +613,23 @@ async fn a_call_logged_as_its_run_is_forgotten_is_not_kept() {
     let run = [run];
     let loaded = memstore::runs::load(&store, &scope, Some(&p), &[], &run);
     loaded.await.unwrap();
+    let session = graded("xsessionstays").await;
     let everyone = ["*".to_string()];
     let learned = memstore::advice::learn(&store, &scope, &ex, &everyone, 3).await;
     learned.unwrap();
     assert!(!crate::offboarding::files_with(&log, "xstays").is_empty());
+    let calls = train_log::calls(&scope).await.unwrap();
+    let sorted = calls.iter().any(|c| {
+        let said = c.record["prompt"].as_str().unwrap_or_default();
+        let runs = c.record["refs"]["run_ids"].as_array();
+        c.record["role"] == "advice_sort"
+            && said.contains("xsessionstays")
+            && runs.is_some_and(|r| r.iter().any(|r| *r == session.as_str()))
+    });
+    assert!(
+        sorted,
+        "the sort that read the session isn't filed under it"
+    );
 }
 
 /// A call that showed another episode's fact goes with that episode too, and the same words read in two scopes of one

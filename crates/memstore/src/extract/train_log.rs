@@ -557,12 +557,15 @@ pub(crate) async fn record(call: Call<'_>) {
     )
     .await;
     // A purge that came between a marker and the record found the marker alone: it took that, and the record goes too
-    // ([`purge_call`] looks for the record again once the marker is gone, for one put after it first looked).
+    // ([`purge_call`] looks for the record again once the marker is gone, for one put after it first looked). So does
+    // one whose marker can't be looked up.
     for at in &marked {
-        if matches!(sink.op.exists(at).await, Ok(false)) {
+        if !matches!(sink.op.exists(at).await, Ok(true)) {
             let dir = key(org, role, &id, "");
             if let Err(e) = sink.op.delete_with(&dir).recursive(true).await {
-                eprintln!("training log: a call whose marker is gone was not removed: {e:#}");
+                eprintln!(
+                    "training log: a call whose marker is gone, or can't be looked up, was not removed: {e:#}"
+                );
             }
             return;
         }

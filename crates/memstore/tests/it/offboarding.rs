@@ -6362,6 +6362,7 @@ async fn a_review_under_way_shows_no_model_what_was_forgotten() {
         stalls: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
+        late: Default::default(),
         waits: Default::default(),
         gone: Default::default(),
         absent: Default::default(),
@@ -9242,6 +9243,7 @@ async fn a_purge_that_ends_a_stopped_rewrite_keeps_every_other_fact() {
         absent: Default::default(),
         after: Default::default(),
         resends: Default::default(),
+        waits: Default::default(),
     });
     let acme = Scope::org("acme").unwrap();
     for tag in ["xqstays", "xqstaystoo"] {
