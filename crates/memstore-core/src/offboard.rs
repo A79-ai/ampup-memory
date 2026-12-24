@@ -2520,12 +2520,8 @@ impl Store {
             dropping::finish_one(self, ns).await?;
             return Ok(Forgotten::default());
         }
-        let n = gone.len();
-        let mut out = self
-            .erase_in(ns, Erasure::of(gone).with_facts(facts), &quiet)
-            .await?;
-        out.episodes = n;
-        Ok(out)
+        self.erase_in(ns, Erasure::of_deleted(gone).with_facts(facts), &quiet)
+            .await
     }
 
     /// The team lenses' facts of `ns` a purge deletes, those still stored: the ones retracted by id (a purged
@@ -2856,12 +2852,16 @@ impl Store {
         let ns = scope.namespace();
         let gone = self.purgeable_in(&ns, grace).await?;
         let facts = self.purgeable_lens_facts(&ns, grace).await?;
-        Ok((!gone.is_empty() || !facts.is_empty()).then(|| Erasure::of(gone).with_facts(facts)))
+        Ok((!gone.is_empty() || !facts.is_empty())
+            .then(|| Erasure::of_deleted(gone).with_facts(facts)))
     }
 
     /// Delete what `erasure` names from one namespace ([`Erasure`]): a table at a time, each rewritten leaving its
     /// rows out, the facts first and the episodes last, so a run stopped halfway finds the same episodes again.
-    /// `episodes` is left as the erasure holds it.
+    /// A record written again while it runs is taken by another pass over the tables, [`ERASE_PASSES`] in all; one
+    /// still written again in the last keeps its rows, for the next purge to find, and the answer is
+    /// [`WrittenAgain`]. A purge leaves one that is current again by then ([`Erasure::of_deleted`]). `episodes` is
+    /// left as the erasure holds it.
     async fn erase_in(
         &self,
         ns: &str,
@@ -2869,11 +2869,151 @@ impl Store {
         progress: Progress<'_>,
     ) -> Result<Forgotten> {
         let _losing = crate::Losing::of(ns);
-        for name in ERASED_TABLES {
-            self.rewrite_ns(ns, name, false, Some(&mut erasure), progress)
-                .await?;
+        let mut counts = Forgotten::default();
+        let mut episodes = erasure.gone.len();
+        for pass in 1.. {
+            for name in ERASED_TABLES {
+                self.rewrite_ns(ns, name, false, Some(&mut erasure), progress)
+                    .await?;
+            }
+            counts.add(&erasure.counts);
+            let kept = std::mem::take(&mut erasure.kept);
+            let mut again = self.written_since(ns, &erasure).await?;
+            again.extend(kept.iter().cloned());
+            episodes -= self.leave_current(ns, &erasure, &mut again).await?;
+            if again.is_empty() {
+                break;
+            }
+            let rows_stay = !again.is_disjoint(&kept);
+            progress(&format!(
+                "{ns}: pass {pass}: {} record(s) were written again meanwhile",
+                again.len()
+            ));
+            // Where no row of any is left, one pass more takes what is, however many ran.
+            if pass >= ERASE_PASSES + usize::from(!rows_stay) {
+                return Err(WrittenAgain(again.len()).into());
+            }
+            erasure = erasure.again(again);
         }
-        Ok(erasure.counts)
+        counts.episodes = episodes;
+        Ok(counts)
+    }
+
+    /// Takes out of `ids` those stored that a purge no longer deletes, as they were written again since: how many.
+    async fn leave_current(
+        &self,
+        ns: &str,
+        erasure: &Erasure<'_>,
+        ids: &mut HashSet<String>,
+    ) -> Result<usize> {
+        if !erasure.deleted_only || ids.is_empty() {
+            return Ok(0);
+        }
+        let stored = self.rows_taken(ns, erasure).await?.by_id;
+        let deleted = self.purgeable_in(ns, std::time::Duration::ZERO).await?;
+        let before = ids.len();
+        ids.retain(|id| !stored.contains_key(id) || deleted.contains(id));
+        Ok(before - ids.len())
+    }
+
+    /// The rows of the episodes table of `ns` that `erasure` takes, by episode: the commits that wrote them.
+    async fn rows_taken(&self, ns: &str, erasure: &Erasure<'_>) -> Result<Taken> {
+        let mut out = Taken::default();
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
+        let nothing = erasure.rows.is_none() && erasure.gone.is_empty();
+        if nothing || !self.has_table(&ident).await? {
+            return Ok(out);
+        }
+        for b in self
+            .rows_now(ns, EPISODES, Some(&["commit_id", "episode_id", "source"]))
+            .await?
+        {
+            let (commits, ids) = (strings(&b, "commit_id"), strings(&b, "episode_id"));
+            for ((commit, id), source) in commits.into_iter().zip(ids).zip(strings(&b, "source")) {
+                match erasure.takes(&id, &source) {
+                    true => out.by_id.entry(id).or_default().push(commit),
+                    // Another's row of the same id.
+                    false if erasure.rows.is_some() => {
+                        out.shared.insert(id);
+                    }
+                    false => {}
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Those of `commits` the ledger holds now.
+    async fn landed(&self, commits: &HashSet<String>) -> Result<HashSet<String>> {
+        if commits.is_empty() {
+            return Ok(HashSet::new());
+        }
+        Ok(self
+            .rows_now(SYSTEM_NS, LEDGER, Some(&["commit_id"]))
+            .await?
+            .iter()
+            .flat_map(|b| strings(b, "commit_id"))
+            .filter(|c| commits.contains(c))
+            .collect())
+    }
+
+    /// Reads, before the first table is rewritten, which rows `erasure` takes. A commit's rows are all written before
+    /// it lands, so what a commit landed by now wrote is there for every rewrite that follows.
+    async fn begin_erasure(&self, ns: &str, erasure: &mut Erasure<'_>) -> Result<()> {
+        let taken = self.rows_taken(ns, erasure).await?;
+        let seen: HashSet<String> = taken.by_id.values().flatten().cloned().collect();
+        let landed = self.landed(&seen).await?;
+        for (id, commits) in taken.by_id {
+            for c in commits.into_iter().filter(|c| !landed.contains(c)) {
+                erasure.pending.entry(c).or_default().push(id.clone());
+            }
+        }
+        erasure.seen = Some(seen);
+        Ok(())
+    }
+
+    /// The episodes `erasure` takes that something was written of since it began, after the tables before may have
+    /// been rewritten: a commit of theirs landed since, or a fact cites one.
+    async fn written_since(&self, ns: &str, erasure: &Erasure<'_>) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        let pending: HashSet<String> = erasure.pending.keys().cloned().collect();
+        for c in self.landed(&pending).await? {
+            out.extend(erasure.pending[&c].iter().cloned());
+        }
+        let facts = TableIdent::new(NamespaceIdent::new(ns.into()), FACTS.into());
+        if !erasure.gone.is_empty() && self.has_table(&facts).await? {
+            for b in self.rows_now(ns, FACTS, Some(&["source_episodes"])).await? {
+                for src in strings(&b, "source_episodes") {
+                    let cited = src.split(',').map(str::trim);
+                    out.extend(
+                        cited
+                            .filter(|e| erasure.gone.contains(*e))
+                            .map(String::from),
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Before the episodes' rewrite: those of `erasure` written again since it began stay, every row and body of each,
+    /// so that what was written of them after its table's rewrite is found by them. The next pass or purge takes them.
+    async fn keep_written_again(&self, ns: &str, erasure: &mut Erasure<'_>) -> Result<()> {
+        let taken = self.rows_taken(ns, erasure).await?;
+        let mut kept = self.written_since(ns, erasure).await?;
+        if let Some(seen) = &erasure.seen {
+            let new = |commits: &Vec<String>| commits.iter().any(|c| !seen.contains(c));
+            kept.extend(
+                (taken.by_id.iter())
+                    .filter(|(_, commits)| new(commits))
+                    .map(|(id, _)| id.clone()),
+            );
+        }
+        // One no row is left of has nothing to be found by.
+        kept.retain(|id| taken.by_id.contains_key(id));
+        erasure.shared = taken.shared;
+        erasure.kept = kept;
+        Ok(())
     }
 
     /// One table of `scope` (a system table for None) rewritten in the nightly window: compacted when `compact`
@@ -2891,7 +3031,24 @@ impl Store {
             .is_some()
             .then(|| crate::Losing::of(scope.map_or(SYSTEM_NS.to_string(), Scope::namespace)));
         let ns = scope.map_or(SYSTEM_NS.to_string(), Scope::namespace);
-        self.rewrite_ns(&ns, name, compact, erasure, progress).await
+        let Some(erasure) = erasure else {
+            return self.rewrite_ns(&ns, name, compact, None, progress).await;
+        };
+        let done = self
+            .rewrite_ns(&ns, name, compact, Some(&mut *erasure), progress)
+            .await?;
+        if name == EPISODES {
+            let mut left = std::mem::take(&mut erasure.kept);
+            let was = left.clone();
+            if let Err(e) = self.leave_current(&ns, erasure, &mut left).await {
+                eprintln!("memstore: {ns}: not known which records are current again: {e:#}");
+            }
+            for current in was.difference(&left) {
+                erasure.gone.remove(current);
+            }
+            erasure.kept = left;
+        }
+        Ok(done)
     }
 
     /// Delete the bodies of the episodes `ids` of `ns`, those still there. One gone already, or deleted between a
@@ -2933,17 +3090,41 @@ impl Store {
         erasure: Option<&mut Erasure<'_>>,
         progress: Progress<'_>,
     ) -> Result<Option<Compacted>> {
-        if erasure.is_none() || name != EPISODES {
+        let Some(erasure) = erasure else {
             return self
-                .rewrite_ns_with(ns, name, compact, erasure, progress, None)
+                .rewrite_ns_with(ns, name, compact, None, progress, None)
                 .await;
+        };
+        if erasure.seen.is_none() {
+            let begun = self.begin_erasure(ns, erasure).await;
+            erasure.stopped |= begun.is_err();
+            begun?;
         }
+        if name != EPISODES {
+            let done = self
+                .rewrite_ns_with(ns, name, compact, Some(&mut *erasure), progress, None)
+                .await;
+            erasure.stopped |= done.is_err();
+            return done;
+        }
+        // What is left in a table before it is found by the episodes alone.
+        anyhow::ensure!(
+            !erasure.stopped,
+            "{ns}.{name}: left as it is, a table before it was not rewritten"
+        );
         progress(&format!("{ns}.{name}: waiting for the index update"));
         let mut dropping = Dropping::begin(self, ns, true).await?;
         let done = dropping
             .store()
             .clone()
-            .rewrite_ns_with(ns, name, compact, erasure, progress, Some(&mut dropping))
+            .rewrite_ns_with(
+                ns,
+                name,
+                compact,
+                Some(erasure),
+                progress,
+                Some(&mut dropping),
+            )
             .await;
         match done {
             Ok(done) => dropping.finish().await.map(|()| done),
@@ -2969,9 +3150,11 @@ impl Store {
             progress(&format!("{ns}.{name}: erasing"));
         }
         if let Some(dropping) = dropping.as_mut() {
-            let gone = &erasure.as_ref().unwrap().gone;
-            progress(&format!("{ns}.{name}: deleting {} bodies", gone.len()));
-            self.delete_bodies(ns, gone).await?;
+            let e = erasure.as_mut().unwrap();
+            self.keep_written_again(ns, e).await?;
+            let (gone, bodies) = (&e.gone, e.bodies());
+            progress(&format!("{ns}.{name}: deleting {} bodies", bodies.len()));
+            self.delete_bodies(ns, &bodies).await?;
             // The vectors of the facts that stay are kept for the update that builds the index again, by their text's
             // hash and without the text.
             progress(&format!("{ns}.{name}: keeping the fact vectors"));
@@ -3083,7 +3266,7 @@ impl Store {
             // one written back meanwhile, by a write that read it before it went (an ACL change of a profile
             // version, say), belongs to no row left.
             if let Some(e) = erasure.as_ref().filter(|e| e.rows.is_none()) {
-                self.delete_bodies(ns, &e.gone).await?;
+                self.delete_bodies(ns, &e.bodies()).await?;
             }
             // And the bodies of the records (of conflicts, restatements and what a note's writer was served) that went
             // with what they name.
@@ -3126,6 +3309,42 @@ impl Store {
 
 /// Which episode rows go, by id and source.
 type RowsGone<'a> = dyn Fn(&str, &str) -> bool + Send + Sync + 'a;
+
+/// How many passes over the tables an erasure makes for records written again while it runs: a source that never stops
+/// sending doesn't keep it running.
+const ERASE_PASSES: usize = 3;
+
+/// An erasure stopped at its last pass ([`ERASE_PASSES`]): this many records were still being written again.
+#[derive(Debug)]
+pub struct WrittenAgain(pub usize);
+
+impl WrittenAgain {
+    /// The answer to the delete that stopped.
+    pub fn answer(&self) -> Value {
+        json!({"error": self.to_string(), "code": "written_again", "finished": false, "left_for_later": self.0})
+    }
+}
+
+impl std::fmt::Display for WrittenAgain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "not finished: {} record(s) were written again while it ran and are left for the next run. Run it again; if \
+             something keeps sending them, stop that first",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for WrittenAgain {}
+
+/// The rows of the episodes table an erasure takes ([`Store::rows_taken`]).
+#[derive(Default)]
+struct Taken {
+    by_id: HashMap<String, Vec<String>>,
+    /// Ids with a row that stays.
+    shared: HashSet<String>,
+}
 
 /// Those of [`ERASED_TABLES`] whose rows name the episodes they are drawn from or read through, each of them stored
 /// before the row is.
@@ -3196,6 +3415,20 @@ pub struct Erasure<'a> {
     /// The review proposals citing a gone episode, read when the governance table is rewritten: they go, with
     /// the decisions on them.
     gone_proposals: HashSet<String>,
+    /// The commits of the rows it takes of the episodes table, read before the first table is rewritten: only rows of
+    /// these go.
+    seen: Option<HashSet<String>>,
+    /// Those of `seen` that had not landed then, with their episodes.
+    pending: HashMap<String, Vec<String>>,
+    /// The episodes written again since: their rows stay ([`Store::keep_written_again`]).
+    kept: HashSet<String>,
+    /// Ids with a row that isn't one of `rows`: never taken whole.
+    shared: HashSet<String>,
+    /// A table's rewrite failed.
+    stopped: bool,
+    /// Only what is still deleted goes: a record a delete held nothing back of (`"hold": false`) that is written again
+    /// meanwhile is current again.
+    deleted_only: bool,
     /// What went, as the audit and `org purge` report it (`episodes` as the caller counts them).
     pub counts: Forgotten,
 }
@@ -3214,8 +3447,55 @@ impl<'a> Erasure<'a> {
             there: HashMap::new(),
             gone_answers: HashMap::new(),
             gone_proposals: HashSet::new(),
+            seen: None,
+            pending: HashMap::new(),
+            kept: HashSet::new(),
+            shared: HashSet::new(),
+            stopped: false,
+            deleted_only: false,
             counts: Forgotten::default(),
         }
+    }
+
+    /// [`Erasure::of`] what a purge found deleted, for as long as it is.
+    fn of_deleted(gone: HashSet<String>) -> Self {
+        Erasure {
+            deleted_only: true,
+            ..Erasure::of(gone)
+        }
+    }
+
+    /// The next pass, over the episodes `again` names.
+    fn again(&self, mut again: HashSet<String>) -> Self {
+        again.retain(|id| self.gone.contains(id) || !self.shared.contains(id));
+        Erasure {
+            rows: self.rows,
+            deleted_only: self.deleted_only,
+            ..Erasure::of(again)
+        }
+    }
+
+    /// Whether it takes the row of episode `id` from `source`.
+    fn takes(&self, id: &str, source: &str) -> bool {
+        match self.rows {
+            Some(f) => f(id, source),
+            None => self.gone.contains(id),
+        }
+    }
+
+    /// The episodes whose bodies go.
+    fn bodies(&self) -> HashSet<String> {
+        self.gone.difference(&self.kept).cloned().collect()
+    }
+
+    /// A table was not rewritten: the episodes stay.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+    }
+
+    /// How many records it leaves for the next one, written again since it began.
+    pub fn left(&self) -> usize {
+        self.kept.len()
     }
 
     /// Only the rows of the episodes table `rows` marks (by id and source) go; what cites `gone` goes whole.
@@ -3234,7 +3514,7 @@ impl<'a> Erasure<'a> {
 
     /// How many episodes it deletes.
     pub fn episodes(&self) -> usize {
-        self.gone.len()
+        self.gone.difference(&self.kept).count()
     }
 
     /// Which rows of `table` stay, as a `keep` for [`Store::rewrite`]; None if it takes nothing from the table.
@@ -3343,17 +3623,19 @@ impl<'a> Erasure<'a> {
             // outlive nothing they name. So do the records of restatements and of what a note's writer was served
             // that name what goes, read before the rewrite (`Store::records_naming`).
             EPISODES => {
-                let rows = self.rows;
+                let (rows, seen, kept) = (self.rows, self.seen.as_ref(), &mut self.kept);
                 let (dropped, records) = (&self.dropped_facts, &mut self.dropped_records);
                 let naming = self.naming.as_ref();
                 Some(Box::new(move |b, _| {
                     let (ids, sources) = (strings(b, "episode_id"), strings(b, "source"));
                     let documents = optional_strings(b, "document");
+                    let commits = strings(b, "commit_id");
                     Ok(ids
                         .iter()
                         .zip(sources)
                         .zip(documents)
-                        .map(|((id, source), document)| {
+                        .zip(commits)
+                        .map(|(((id, source), document), commit)| {
                             let record = (source.starts_with(crate::conflicts::SOURCE)
                                 && document
                                     .as_deref()
@@ -3365,13 +3647,15 @@ impl<'a> Erasure<'a> {
                             if record {
                                 records.insert(id.clone());
                             }
-                            Some(
-                                !(record
-                                    || match rows {
-                                        Some(f) => f(id, &source),
-                                        None => gone.contains(id),
-                                    }),
-                            )
+                            let taken = match rows {
+                                Some(f) => f(id, &source),
+                                None => gone.contains(id),
+                            };
+                            // One written since the look before this rewrite stays, for the next to find.
+                            if taken && seen.is_some_and(|s| !s.contains(&commit)) {
+                                kept.insert(id.clone());
+                            }
+                            Some(!(record || (taken && !kept.contains(id))))
                         })
                         .collect())
                 }))
@@ -4216,7 +4500,15 @@ pub async fn purge_memory(
 fn first_error(so_far: Result<()>, ns: &str, e: anyhow::Error) -> Result<()> {
     eprintln!("memstore: {ns}: its delete is not finished: {e:#}");
     match so_far {
-        Err(before) if !before.is::<Unfinished>() => Err(before),
+        Err(before) if !before.is::<Unfinished>() => match (
+            before.downcast_ref::<WrittenAgain>(),
+            e.downcast_ref::<WrittenAgain>(),
+        ) {
+            (Some(a), Some(b)) => Err(WrittenAgain(a.0 + b.0).into()),
+            // One that stopped partway says so before one that ran to its end.
+            (Some(_), None) if !e.is::<Unfinished>() => Err(e),
+            _ => Err(before),
+        },
         _ => Err(e),
     }
 }
@@ -4229,11 +4521,15 @@ async fn unfinished<T>(
     r: Result<T>,
 ) -> Result<T> {
     if let Err(e) = &r {
-        let next = match e.is::<Unfinished>() {
-            true => {
-                "a search index is not all deleted yet, a server finishes it at its next index round"
+        let next = match e.downcast_ref::<WrittenAgain>() {
+            Some(w) => format!(
+                "{} record(s) were written again while it ran and are left for the next run, run it again to finish it",
+                w.0
+            ),
+            None if e.is::<Unfinished>() => {
+                "a search index is not all deleted yet, a server finishes it at its next index round".into()
             }
-            false => "stopped partway, run it again to finish it",
+            None => "stopped partway, run it again to finish it".into(),
         };
         let row = crate::audit::Entry {
             detail: Some(format!("{what}: unfinished ({next})")),
@@ -4795,7 +5091,9 @@ pub async fn forget_user(
             }
         }
         let row = delete_row(&actor.user, Some(o), dir.orgs.get(o).map(|o| o.created_at));
-        // An index left to the next index round holds nothing else back: the person is forgotten all the same.
+        // An index left to the next index round holds nothing else back: the person is forgotten all the same. Records
+        // left do: no tombstone yet, as a tenant's user forgotten is the next member of that name, and running it
+        // again would look for that one's.
         match unfinished(store, row, "forget a person", stopped).await {
             Err(e) if e.is::<Unfinished>() => left = Err(e),
             other => other?,
@@ -5059,8 +5357,8 @@ pub type ExportFile = (String, Vec<Value>);
 
 /// `memstore org export`: the org's memory as committed facts, the entities they describe, and the
 /// episodes with their text. The operator (`reader` unused) takes all of it: the org's scope and every
-/// team's, whatever the episodes' ACLs, but what was retracted or forgotten (and the facts citing it), which
-/// no one reads until a purge deletes it. An org admin (`reader`: who they are signed in as, holding what
+/// team's, whatever the episodes' ACLs, but what was retracted or forgotten (and the facts citing it, or a record no
+/// longer stored), which no one reads until a purge deletes it. An org admin (`reader`: who they are signed in as, holding what
 /// the org shares with all its members, `group:<org>.all`, as a read the directory resolves gives them) takes
 /// what they may read: the org's scope and the teams they are members of (a team is isolated from the rest of
 /// its org, admins included), and only the episodes their ACLs let them see and the facts all of whose
@@ -5143,10 +5441,9 @@ async fn export_facts(
                 None => {
                     vis.committed.contains(&commit)
                         && !vis.withheld(&f)
-                        && !f
-                            .source_episodes
-                            .iter()
-                            .any(|e| vis.is_retracted(e) || forgotten(vis, e))
+                        && !f.source_episodes.iter().any(|e| {
+                            !vis.acls.contains_key(&**e) || vis.is_retracted(e) || forgotten(vis, e)
+                        })
                 }
                 Some(who) => vis.allows(&commit, &f, who, None),
             };

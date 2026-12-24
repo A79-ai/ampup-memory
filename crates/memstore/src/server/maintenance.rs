@@ -521,7 +521,14 @@ async fn turn(
         };
         let v = match compaction::run(store, t, config, as_of, erasure.as_mut()).await {
             Ok(v) => summary(&v),
-            Err(e) => failed(&mut ended, &e),
+            Err(e) => {
+                if let Some(erasure) = erasure.as_mut()
+                    && crate::offboard::ERASED_TABLES.contains(&table)
+                {
+                    erasure.stop();
+                }
+                failed(&mut ended, &e)
+            }
         };
         if table == crate::EPISODES && erasure.is_some() && v["result"] == "ok" {
             purged_episodes = true;
@@ -548,15 +555,22 @@ async fn turn(
             + e.counts.closures
             + e.counts.answers;
         let failed = o["rewrites"][crate::EPISODES]["result"] == "failed";
-        if took > 0 || failed {
+        let left = e.left();
+        if left > 0 {
+            v["finished"] = json!(false);
+            v["left_for_later"] = json!(left);
+        }
+        if took > 0 || failed || left > 0 {
             let detail = format!(
                 "scheduled purge (deleted at the source or past retention for over {}s): {}{}",
                 c.purge_grace.as_secs(),
                 serde_json::to_string(&e.counts).unwrap_or_default(),
-                if failed {
-                    ": unfinished (a later night or index round finishes it)"
-                } else {
-                    ""
+                match (failed, left) {
+                    (true, _) => ": unfinished (a later night or index round finishes it)".into(),
+                    (_, 0) => String::new(),
+                    (_, n) => format!(
+                        ": unfinished ({n} record(s) were written again while it ran and are left for the next night)"
+                    ),
                 }
             );
             if let Err(err) = audit_purge(store, scope, p, detail).await {
