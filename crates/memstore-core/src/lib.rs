@@ -13612,13 +13612,23 @@ impl Store {
 
     /// The episodes of `scope` a forget wrote a row for, on whichever server, of those whose document `of` accepts:
     /// one catalog read, and no visibility state built. A forget writes its rows before its commit, so an episode here
-    /// may not be forgotten (yet), and one not here isn't.
+    /// may not be forgotten (yet), and one not here isn't. `since`: a read begun by then or later will do.
     pub async fn forget_rows_now(
         &self,
         scope: &Scope,
+        since: Option<Instant>,
         of: impl Fn(&str) -> bool,
     ) -> Result<HashSet<String>> {
-        let rows = self.side_rows_now(&scope.namespace(), EPISODES).await?;
+        let ns = scope.namespace();
+        let held = since.and_then(|since| {
+            let entries = self.cache.entries.lock().unwrap();
+            let e = entries.get(&format!("{ns}.{EPISODES}"))?;
+            (e.fetched.is_some() && e.began? >= since).then(|| e.snap.rows.clone())
+        });
+        let rows = match held {
+            Some(rows) => rows,
+            None => self.side_rows_now(&ns, EPISODES).await?,
+        };
         let mut found = HashSet::new();
         for b in rows.iter() {
             let (Some(id), Some(acl)) = (text_of(b, "episode_id"), text_of(b, "acl")) else {

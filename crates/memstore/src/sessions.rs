@@ -3965,7 +3965,20 @@ pub(crate) fn forgotten(vis: &crate::Vis, id: &str, asker: &str) -> BTreeSet<Str
 ///
 /// Read as [`forgotten_now`] reads it: a model reads what is taken, long before it is written.
 pub async fn forgot_some(store: &Store, scope: &Scope, asker: &str, id: &str) -> Result<bool> {
-    Ok(!forgotten_now(store, scope, asker, id).await?.is_empty())
+    forgot_some_since(store, scope, asker, id, None).await
+}
+
+/// [`forgot_some`], again for the call whose text it is: a read begun since the call came (`since`) will do.
+pub async fn forgot_some_since(
+    store: &Store,
+    scope: &Scope,
+    asker: &str,
+    id: &str,
+    since: Option<std::time::Instant>,
+) -> Result<bool> {
+    let forgot = forgotten_now(store, scope, asker, id, since).await?;
+    crate::phases::mark("forgets checked");
+    Ok(!forgot.is_empty())
 }
 
 /// [`forgotten`], by a forget another server took a moment ago too. One catalog read, and no wait for a build of what
@@ -3975,6 +3988,7 @@ async fn forgotten_now(
     scope: &Scope,
     asker: &str,
     id: &str,
+    since: Option<std::time::Instant>,
 ) -> Result<BTreeSet<String>> {
     let base = base_of(id, asker);
     let ids = [base.to_string(), named_copy(base, asker)];
@@ -3982,7 +3996,7 @@ async fn forgotten_now(
         ids.iter()
             .any(|id| d == conversation_key(id) || part_of(id, d).is_some())
     };
-    let rows = store.forget_rows_now(scope, theirs).await?;
+    let rows = store.forget_rows_now(scope, since, theirs).await?;
     let known = forgotten(&*store.lagging_visibility(scope, MAIN).await?, id, asker);
     if rows.is_subset(&known.iter().cloned().collect()) {
         return Ok(known);
@@ -6775,7 +6789,7 @@ pub async fn end(
     crate::phases::mark("end: transcript");
     let last = s.conversation.take().map(String::from);
     // A hook's parts, where it sent them, stitched: the row points at the last alone.
-    let forgot = forgotten_now(store, scope, asker, &id).await?;
+    let forgot = forgotten_now(store, scope, asker, &id, None).await?;
     let given = text(args, "transcript").filter(|_| forgot.is_empty());
     let unkept = !forgot.is_empty() && text(args, "transcript").is_some();
     let parted = match discard || given.is_some() {

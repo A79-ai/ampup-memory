@@ -11512,6 +11512,7 @@ async fn handle(
                 ));
             }
             let conversation = args["conversation_so_far"].as_str();
+            let came = Instant::now();
             let also = advice_reads(&state, &store, &session).await;
             let moment = match lookup_moment(&args) {
                 "agent" => "prompt",
@@ -11540,7 +11541,7 @@ async fn handle(
             return Ok(match served {
                 Ok(mut served) => {
                     let (args, unkept) =
-                        without_unkept(&store, &scope, &who, Some(id), &args).await;
+                        without_unkept(&store, &scope, &who, Some(id), &args, (came, None)).await;
                     if unkept {
                         served["forgotten"] = json!(true);
                         served["why"] = json!(crate::sessions::NOT_KEPT);
@@ -22998,6 +22999,7 @@ async fn advise_tool(
     args: &Value,
     until: Option<Instant>,
 ) -> Result<String> {
+    let came = Instant::now();
     // A hook's first ask of a session (`remembered`) is answered with the notes that bear on its task, alongside the
     // advice: the session's start came before the task was known, and handed none. So is an agent's first ask in a
     // session it opened with no context (`crate::sessions::notes_at_start`), its notes after the advice's text.
@@ -23259,7 +23261,7 @@ async fn advise_tool(
     crate::phases::mark("late checked");
     // What reads the call's conversation from here on, and what its answer says, once its session is known.
     let sid = resolved.as_deref().or(id);
-    let (args, unkept) = without_unkept(store, scope, who, sid, args).await;
+    let (args, unkept) = without_unkept(store, scope, who, sid, args, (came, until)).await;
     let args = &args;
     // The public catalog is optional. Its holdout check can read the session log again, and its
     // judge has its own model call. Neither should extend a hook's wait or delay learned advice past it.
@@ -23708,18 +23710,32 @@ async fn unkept(
 }
 
 /// `args` as a call that sent its conversation whole goes on with it once its session's step is done, and whether the
-/// text wasn't kept ([`unkept`]): without it then. One that can't be told now goes on without it too.
+/// text wasn't kept ([`unkept`]): without it then. One that can't be told now, or by the end of a hook's wait
+/// (`until`), goes on without it too. The step checked it for what it read: what that check read since the call
+/// `came` is not read again.
 async fn without_unkept(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     id: Option<&str>,
     args: &Value,
+    (came, until): (Instant, Option<Instant>),
 ) -> (Value, bool) {
     let mut args = args.clone();
-    let text = args["conversation_so_far"].as_str();
-    let left_out = match id {
-        Some(id) => unkept(store, scope, who, id, text).await,
+    let sent = args["conversation_so_far"]
+        .as_str()
+        .is_some_and(|t| !t.trim().is_empty());
+    let left_out = match id.filter(|_| sent) {
+        Some(id) => {
+            let forgot =
+                crate::sessions::forgot_some_since(store, scope, who.user(), id, Some(came));
+            match until {
+                None => forgot.await,
+                Some(u) => tokio::time::timeout_at(u.into(), forgot)
+                    .await
+                    .unwrap_or_else(|e| Err(e.into())),
+            }
+        }
         None => Ok(false),
     };
     if !matches!(left_out, Ok(false)) {
