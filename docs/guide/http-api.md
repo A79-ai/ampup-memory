@@ -19,7 +19,6 @@ Examples below run against `ampup-memory serve --local` on `localhost:8080`.
 | `POST /runs` | `{task, trace, used?, outcome?, advice?}` or `{runs: [...]}`; an org admin's `{import: <label>, runs: [...], acl?}` | `{run_id}` or `{run_ids}` (an import: `{run_ids, recorded, already, import}`) |
 | `POST /runs/reward` | `{run_id, reward, reason?}` or `{rewards: [...]}` | `{run_id}` or `{run_ids}` |
 | `POST /sessions/prs` | `{repo, number, branch?, event, at?, by?}` | how many sessions it reached |
-| `POST /sessions/live` | `{session_id, tool, target?, agent_id?}` | `{live_feed}`: whether the org's live feed is on (nothing is kept while it is off) |
 | `POST /advice/seed` | any | `{advises: false, why}`: removed; kept so older clients stop sending a repository's material |
 
 ```bash
@@ -48,18 +47,6 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   the parts that are left. The answer says so: `{"forgotten": true, "why"}`, in `text` for a stop event. Forgetting
   some of a session that has ended takes its record too: the session stays listed without its name, outcome and
   verdicts, and without its opening ask where that was forgotten.
-- `/sessions/live` is a session's heartbeat for the live feed: the tool its agent ran and on what (`target`, a file's
-  path or a command's first word). Only the session's owner sends one (anyone else's gets 404), and who started it,
-  its harness and its repository come from the session's own record. It is kept in the server's memory alone, for
-  2 minutes after the last one, and goes at once when the session ends or its person is forgotten. Readers of the
-  memory it runs in read it with `/browse {"op": "live"}` (and agents with the MCP tool `working_now`), while the
-  org's `live_feed` setting is on (403 while off; always on for `serve --local`, whose one caller alone reads it and
-  whose sessions alone it holds: a person named in `x-memstore-user` is told `{"live_feed": false}`). Each session
-  there has a `task`, what it was asked to do in a few words, once the routing model has written it from the
-  session's first request (null before, and where the server has no routing model); readers see that line, never the
-  request. Its `last` step is null until its first heartbeat. A session on the same work as others of the same read
-  (the same repository, and task lines that name the same issue or say most of the same) lists them in `same_work`,
-  each `{key, why}`. The Studio's Feed page shows this read, listed while `/me` says `live_feed`.
 - `/browse {"op": "open_traces", "mine"?, "limit"?, "offset"?}` lists every member's session transcripts, newest first,
   to each member of an org whose `open_traces` setting is on (403 otherwise, to every key, and in a team's memory):
   `{traces: [{id, title, harness, repo, parts, first_at, last_at, mine}], total, next_offset}`. `{"op": "open_trace",
@@ -89,7 +76,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /advice/list` | `{space?, category?, situation?, text?, …}` | Situations whose advice the caller may read, with evidence tallies |
 | `POST /lessons` | `{space?, person?, key?, since?, limit?, days?, as_usage?}` | What it learned: each lesson with the runs it came from and the sessions it was served in, and how each went |
 | `POST /pin` | `{ttl_secs?}`, `{renew}`, `{release}` | A leased pin; read through it with `x-memstore-at: pin_…` or `?at=` |
-| `GET /me` | | The caller, their groups, selected scope and its `org`, memberships, the org's memory profile, and `capabilities`: for each org they belong to, `{admin, activity, review, lessons, advice_everyone, about, context, live_feed}`, what the `/admin` reads of its admins, owner review, `/lessons`, `advice_usage` with `"person": "*"`, `/about`, the context and the live feed (`/browse {"op": "live"}`) would answer them (from the directory, so an org whose cell is down still says) |
+| `GET /me` | | The caller, their groups, selected scope and its `org`, memberships, the org's memory profile, and `capabilities`: for each org they belong to, `{admin, activity, review, lessons, advice_everyone, about, context, open_traces}`, what the `/admin` reads of its admins, owner review, `/lessons`, `advice_usage` with `"person": "*"`, `/about`, the context and every member's traces (`/browse {"op": "open_traces"}`) would answer them (from the directory, so an org whose cell is down still says) |
 | `GET /doctor` | | What the memory runs for this caller: extraction, compiling, advice and its evidence bar |
 | `GET /ready` | | 503 during startup, shutdown, or blocked directory or writer state. 200 when ready to receive traffic |
 

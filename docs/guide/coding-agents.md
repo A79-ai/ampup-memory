@@ -89,17 +89,10 @@ once, and 3 days later the client updates it in the background. `AMPUP_MEMORY_PL
   a build or test run), the hook asks for the `next` moment. The note already served is re-read (no model call) and
   passed on only if a decisions model finds it useful now: 0.6 at a step a new message from the user came with,
   0.7 at one where Claude only moves on to its next step. At most one ask per 30 seconds and 12 pieces of advice per session.
-- **Live feed.** Each tool call tells the server what Claude is doing, at most once every 10 seconds a session,
-  from a background copy so the hook never waits: the tool's name and what it ran on (a file's path in the repo, or
-  its name alone outside the repo; a command's first word, never its arguments), redacted, with a subagent's
-  `agent_id`. Who, which agent and which repo come from the session's own record. The server keeps it in memory for
-  2 minutes, and only while the org's `live_feed` setting is on, which shows the org's readers of that memory what
-  each agent is doing now. Once the server answers that the feed is off, the session sends no more. While it is on,
-  the routing model also writes the session's task line from its first prompt (what it was asked to do, in a few
-  words, such as "Fixing the login bug ENG-142"): teammates see that line, never the prompt. Agents read the feed
-  with the MCP tool `working_now`. A session's first prompt that is on the same work as another session open in that
-  memory (the same repository, and an issue id the prompt names or most of that session's task line) comes with a
-  line about it, ahead of the notes, so Claude can check with that person before doing the work twice.
+- **Same work.** Each prompt is checked against the agent sessions running now in that memory: one in the same
+  repository whose first request names an issue the prompt names, or says most of the same, comes with a line about
+  it, ahead of the notes (whose it is, its agent, when it started and was last active, and why; never its request),
+  so Claude can check with that person before doing the work twice. Each session is told of another once.
 - **Recall.** Facts the memory holds about the repo are asked for once the session is open, in it, and reach Claude
   with the next hook (the first prompt); the first prompt's best-matching facts come with the advice.
 - **Ended with its trace.** SessionEnd ends the session with a trace (each prompt, each answer shortened, each tool

@@ -35,16 +35,16 @@ A caller is offered only the tools it may call: an ingest key gets `remember_mem
 `search_memory` also takes `as_of`, `format: "json"`, `predicates`, `episode_type`, `tags`, `order` and
 `max_chars` by name; `AMPUP_MEMORY_MCP_TOOLS=all` lists them.
 
-`working_now {}` is listed after these while the org's `live_feed` setting is on, to whoever reads the memory: the
-agent sessions open in it now, newest first, each with whose it is, its harness and repository, what it was asked to
-do in a few words (its task line) and its last step. It is the same feed `/browse {"op": "live"}` reads
-([http-api.md](http-api.md)). On `serve --local` it is the local caller's alone. While the feed is off it says so.
-
-While the feed is on, a task's start is also checked against the sessions open in the same memory: `start_session`
-with context, and `get_advice` with no `moment`, name the ones in the same repository whose task line names an issue
-the request names (`ENG-142`, `#88`) or whose words the request has, at most three, someone else's first. The start's
-answer carries them as `working_now` (a line each); `get_advice` adds them after its text. A session is told of
-another once.
+A task's start is checked against the agent sessions running now in the same memory (as Traces lists them: not
+ended, active in the last two hours, not a program's), so two agents don't do the same work unknowingly:
+`start_session` with context, `get_advice` with no `moment`, and each message a hook asks with, name the ones in the
+same repository whose first request names an issue this one names (`ENG-142`, `#88`), or says most of what the
+shorter of the two asks, at most three, someone else's first. Each is a line: whose it is (or that it is the
+caller's own other session), its harness, when it started and was last active, and why it looks like the same work;
+never its request or its id. The start's answer carries them as `working_now`; `get_advice` adds them after its text.
+A session is told of another once. Every org has it, in its own memory and its teams' (never a person's own); a
+team's sessions are told only in that team's memory. On `serve --local` the local caller is told of its own sessions
+alone, and a person named in `x-memstore-user` of none.
 
 ## Other tools
 

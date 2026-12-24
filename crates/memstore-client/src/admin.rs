@@ -93,8 +93,6 @@ pub enum AdminCmd {
         #[command(subcommand)]
         what: Option<pages::TracesCmd>,
     },
-    /// The agent sessions open right now
-    Feed,
     /// What waits for a decision: conflicts, dream, proposals
     Review {
         #[command(subcommand)]
@@ -531,7 +529,6 @@ async fn go(cmd: AdminCmd, as_json: bool) -> Result<(), Exit> {
         AdminCmd::Facts { what } => pages::facts(what, as_json).await?,
         AdminCmd::Episodes { what } => pages::episodes(what, as_json).await?,
         AdminCmd::Traces { what } => pages::traces(what, as_json).await?,
-        AdminCmd::Feed => pages::feed(as_json).await?,
         AdminCmd::Review { what } => pages::review(what, as_json).await?,
         AdminCmd::Context { what } => pages::context(what, as_json).await?,
         AdminCmd::Models { what } => pages::models(what, as_json).await?,

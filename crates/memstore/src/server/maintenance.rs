@@ -778,11 +778,7 @@ pub(super) fn start(st: &Arc<State>, c: Config, tick: Duration) {
 
 /// Finishes the purges of teams that stopped partway ([`crate::team_purge::retry`]), once a night, each cell its orgs';
 /// what it did for the night's log, none when there was nothing to do.
-async fn finish_team_purges(
-    st: &Arc<State>,
-    store: &Store,
-    deadline: DateTime<Utc>,
-) -> Option<Value> {
+async fn finish_team_purges(store: &Store, deadline: DateTime<Utc>) -> Option<Value> {
     let leftovers = crate::settings::PURGE_TEAM_LEFTOVERS.get();
     let r = match crate::team_purge::retry(store, leftovers, deadline).await {
         Ok(r) => r,
@@ -791,8 +787,7 @@ async fn finish_team_purges(
         }
     };
     for scope in &r.finished {
-        // As after the purge itself: nothing of it is served from here, nor kept in the training log.
-        st.live.drop_scope(scope);
+        // As after the purge itself: nothing of it is kept in the training log.
         if let Err(e) = crate::extract::train_log::purge_scope(scope).await {
             let org = scope.org_name().unwrap_or_default();
             eprintln!("training log: purging the calls of a team of org {org} failed: {e:#}");
@@ -840,7 +835,7 @@ async fn pass(
         first = false;
     }
     running.step("maintenance night: team purges");
-    let retried = finish_team_purges(st, &store, deadline);
+    let retried = finish_team_purges(&store, deadline);
     let retried = crate::rounds::caught("maintenance_window", "team purges", retried).await;
     if let Some(l) = retried.unwrap_or_else(|_| Some(json!({"result": "failed"}))) {
         eprintln!(

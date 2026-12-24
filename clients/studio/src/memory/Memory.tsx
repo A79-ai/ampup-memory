@@ -41,7 +41,6 @@ import { isOtelCompare } from "../studio/traceCompare";
 import { Traces, type Whose } from "../studio/Traces";
 import { Telemetry } from "../studio/Telemetry";
 import { OpenTraces } from "../studio/OpenTraces";
-import { Feed } from "../studio/Feed";
 import {
   NAVIGATE,
   optionsOf,
@@ -91,7 +90,6 @@ import "../theme.css";
 //   #/facts/<type>/<key>        Facts (every entity with how many facts it holds, one picked)
 //   #/held                      Waiting (what paired apps asked a local memory to remember, held for approval)
 //   #/open-traces/<id>         Traces in an org that opens its members' traces to each other: one member's, read
-//   #/feed                      Feed (the memory's open agent sessions right now, while the org's live feed is on)
 //                               (People onwards: the org's admins')
 // After the view, its options as a query (`#/not-answered?days=7&open=<entry>`: hashOptions.ts): its window, the
 // tab, the row opened, the filters, so every one of them can be linked to.
@@ -202,8 +200,6 @@ function toHash(f: Focus | null): string {
       return at("held");
     case "open-traces":
       return at("open-traces", f.trace ? encodeURIComponent(f.trace) : "");
-    case "feed":
-      return at("feed");
   }
 }
 
@@ -279,8 +275,6 @@ function fromHash(hash: string): Focus | null {
       return { kind: "held" };
     case "open-traces":
       return { kind: "open-traces", trace: decodeURIComponent(rest) || undefined };
-    case "feed":
-      return { kind: "feed" };
     case "ask":
     case "lookup": {
       // `#/ask` is the Ask page, as the sidebar names it. With a question after it, or `#/lookup/<parts>/<question>`,
@@ -324,7 +318,6 @@ type Section =
   | "home"
   | "about"
   | "held"
-  | "feed"
   | "import"
   | "handover"
   | "advice"
@@ -381,8 +374,6 @@ const NEEDS: Partial<Record<Section, keyof Resolved>> = {
   "skill-proposals": "repoSkills",
   // A local server's own caller's, on its local port (never a keyed port's, nor a console's).
   held: "held",
-  // While the org's live feed is on (`/me`'s `live_feed`).
-  feed: "live",
 };
 function sectionOf(f: Focus | null, start: Section): Section {
   if (!f) return start;
@@ -391,8 +382,6 @@ function sectionOf(f: Focus | null, start: Section): Section {
       return "home";
     case "held":
       return "held";
-    case "feed":
-      return "feed";
     case "import":
       return "import";
     case "about":
@@ -559,15 +548,6 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         label: "Traces",
         icon: "notes",
         to: { kind: "folder", path: ["sessions"] },
-        reads: true,
-      },
-      // What the memory's agents are doing right now, beside what they did (Traces): listed while the org's live feed
-      // is on.
-      {
-        id: "feed",
-        label: "Feed",
-        icon: "pulse",
-        to: { kind: "feed" },
         reads: true,
       },
       // OpenTelemetry: the model-call traces' dashboard, prompts, review queues, test sets and alerts, off Traces' list.
@@ -1388,17 +1368,6 @@ export function MemoryStudio({
             onPick={(trace) => go({ kind: "open-traces", trace })}
             onClose={() => go({ kind: "folder", path: ["sessions"] })}
           />
-        </section>
-      </Frame>
-    );
-  }
-
-  if (section === "feed") {
-    return (
-      <Frame root={root} write={can.write} label={orgLabel}>
-        {nav}
-        <section className="studio-goals">
-          <Feed sel={sel} />
         </section>
       </Frame>
     );
