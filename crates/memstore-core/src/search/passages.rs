@@ -269,12 +269,12 @@ pub fn is_whole(chunking: (usize, usize)) -> bool {
     chunking.0 == 0
 }
 
-/// The chunking a store starts with, as (bytes, overlap): [`WHOLE`] with `AMPUP_MEMORY_CHUNKING=off`, else
-/// [`CHUNK_BYTES`] and [`OVERLAP_BYTES`].
+/// The chunking a store starts with, as (bytes, overlap): [`WHOLE`] by default, [`CHUNK_BYTES`] and
+/// [`OVERLAP_BYTES`] with `AMPUP_MEMORY_CHUNKING=on`.
 ///
 /// Chunking is deprecated: an episode indexed whole is found by every word in it, and a thread's question and its
-/// answer are one row. Until a deployment's whole-episode index is built (a rebuild beside the chunked one, see
-/// `docs/guide/configuration.md`), the chunked index stays the default, and is what it reads.
+/// answer are one row. A deployment whose whole-episode index isn't built yet keeps reading its chunked one with
+/// `AMPUP_MEMORY_CHUNKING=on` while the whole one is built beside it (`docs/guide/configuration.md`).
 pub fn default_chunking() -> (usize, usize) {
     match crate::settings::CHUNKING.get() {
         true => (CHUNK_BYTES, OVERLAP_BYTES),

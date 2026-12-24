@@ -837,6 +837,9 @@ async fn a_kept_repeat_stands_in_only_for_its_own_readers_and_goes_with_its_epis
     ) {
         return;
     }
+    // The repeat is a chunk each send shares: indexed whole, no two sends hold the same text. Chunking is
+    // deprecated but still what a deployment pinned to `AMPUP_MEMORY_CHUNKING=on` prunes. SAFETY: alone in its process.
+    unsafe { std::env::set_var("AMPUP_MEMORY_CHUNKING", "on") };
     let (dir, store, s, issuer) = serve_acme().await;
     let s = s.as_str();
     let [alice, bob, carol] =
@@ -1071,6 +1074,10 @@ async fn an_older_versions_pruned_passage_stays_hidden_from_everyone_and_goes_wi
     ) {
         return;
     }
+    // The passage an older version loses is a chunk its newer version shares: indexed whole, the versions hold no
+    // text in common. Chunking is deprecated but still what a deployment pinned to `AMPUP_MEMORY_CHUNKING=on`
+    // prunes. SAFETY: alone in its process.
+    unsafe { std::env::set_var("AMPUP_MEMORY_CHUNKING", "on") };
     let (dir, store, s, issuer) = serve_acme().await;
     let s = s.as_str();
     let [alice, bob, carol] =

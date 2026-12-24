@@ -542,7 +542,7 @@ settings! {
     INDEX_RERANK = "AMPUP_MEMORY_INDEX_RERANK": usize, whole(), Some(0), plain, "Times the rows a vector search wants that it scores again exactly, from a copy on local disk; 0 none.";
     INDEX_PASSAGE_ROWS = "AMPUP_MEMORY_INDEX_PASSAGE_ROWS": usize, whole(), Some(50_000), plain, "Passage rows kept in memory.";
     PASSAGE_DEDUPE = "AMPUP_MEMORY_PASSAGE_DEDUPE": &'static str, DEDUPE, Some("off"), plain, "The passage index that holds each text once: on, off, or build (kept up to date but not read).";
-    CHUNKING = "AMPUP_MEMORY_CHUNKING": bool, CHUNK_SWITCH, Some(true), plain, "Index episodes in chunks; off, each whole.";
+    CHUNKING = "AMPUP_MEMORY_CHUNKING": bool, CHUNK_SWITCH, Some(false), plain, "Index episodes in chunks (deprecated); off, the default, each whole.";
     FRESHNESS = "AMPUP_MEMORY_FRESHNESS": bool, SWITCH, Some(false), plain, "Mark facts that have gone stale as reads serve them, where no org or team says.";
     FRESHNESS_MARKS = "AMPUP_MEMORY_FRESHNESS_MARKS": String, TEXT, None, plain, "Which marks reads give, of later, overdue and stale; unset, later and overdue.";
     CONFLICTS = "AMPUP_MEMORY_CONFLICTS": bool, SWITCH, Some(false), plain, "Record facts that disagree and mark them as reads serve them, where no org or team says.";
@@ -864,11 +864,11 @@ static REMOVED: &[(&str, Gone)] = &[
     ),
     (
         "AMPUP_MEMORY_CHUNK_BYTES",
-        Gone::Now("1,500 bytes, while AMPUP_MEMORY_CHUNKING isn't off"),
+        Gone::Now("1,500 bytes, with AMPUP_MEMORY_CHUNKING=on"),
     ),
     (
         "AMPUP_MEMORY_CHUNK_OVERLAP",
-        Gone::Now("150 bytes, while AMPUP_MEMORY_CHUNKING isn't off"),
+        Gone::Now("150 bytes, with AMPUP_MEMORY_CHUNKING=on"),
     ),
     (
         "AMPUP_MEMORY_ORT_URL",
