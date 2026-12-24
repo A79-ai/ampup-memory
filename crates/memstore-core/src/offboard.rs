@@ -4398,6 +4398,50 @@ pub async fn purge_team(
     team: &str,
     confirm: Option<&str>,
 ) -> Result<Value> {
+    purge_team_if(store, actor, org, team, confirm, false).await
+}
+
+/// `finish_team_purge`: [`purge_team`] run again after it stopped partway, only while the name is still purged and not
+/// made since ([`crate::people::directory::Org::team_is_purged`]), by the directory its claim commits on. A team made
+/// again is never its to delete, nor the memory of one made again and then deleted keeping it: refused, deleting
+/// nothing ([`crate::team_purge::NotPurged`]). An op of its own, so a server that doesn't know the condition
+/// refuses the request.
+pub async fn finish_team_purge(
+    store: &Store,
+    actor: &Actor,
+    org: &str,
+    team: &str,
+    confirm: Option<&str>,
+) -> Result<Value> {
+    purge_team_if(store, actor, org, team, confirm, true).await
+}
+
+/// `finish_team_purge` as a dry run: whether the name is one it would purge (refused as it would be), and whether a
+/// purge of it is still open (`purging`), running or stopped. Changes nothing.
+pub async fn team_purge_state(
+    store: &Store,
+    actor: &Actor,
+    org: &str,
+    team: &str,
+) -> Result<Value> {
+    let dir = may_purge_team(store, actor, org, team).await?;
+    let o = &dir.orgs[org];
+    if !o.team_is_purged(team) {
+        return Err(not_purged(org, team));
+    }
+    Ok(json!({"org": org, "team": team, "dry_run": true, "purging": o.purge_of(team).is_some()}))
+}
+
+fn not_purged(org: &str, team: &str) -> anyhow::Error {
+    crate::team_purge::NotPurged {
+        org: org.into(),
+        team: team.into(),
+    }
+    .into()
+}
+
+/// The directory as it is now, where `actor` may purge `team` of `org` by it: one of its orgs.
+async fn may_purge_team(store: &Store, actor: &Actor, org: &str, team: &str) -> Result<Directory> {
     if crate::check_name("org", org).is_err() {
         return Err(Invalid(format!("invalid org name {org:?}")).into());
     }
@@ -4418,16 +4462,28 @@ pub async fn purge_team(
         org,
         &format!("delete team {team} and its memory"),
     )?;
-    let Some(entry) = dir.orgs.get(org) else {
+    if !dir.orgs.contains_key(org) {
         return Err(refused(format!("no org {org}")));
-    };
+    }
+    Ok(dir)
+}
+
+async fn purge_team_if(
+    store: &Store,
+    actor: &Actor,
+    org: &str,
+    team: &str,
+    confirm: Option<&str>,
+    only_purged: bool,
+) -> Result<Value> {
+    let dir = may_purge_team(store, actor, org, team).await?;
     if confirm != Some(team) {
         return Err(Invalid(format!(
             "this deletes team {org}/{team} and all of its memory for good: confirm with \"confirm\": \"{team}\""
         ))
         .into());
     }
-    let had_team = entry.teams.contains_key(team);
+    let had_team = dir.orgs[org].teams.contains_key(team);
     // Out of the directory and claimed as this purge in one commit: no reader or writer from then on, and no other
     // purge or remake of the name beside this one ([`crate::team_purge`]).
     let purge = TeamPurge::begin(store, &actor.user, org, team, For::Asked, |dir| {
@@ -4440,6 +4496,9 @@ pub async fn purge_team(
         let Some(o) = dir.orgs.get(org) else {
             return Err(refused(format!("no org {org}")));
         };
+        if only_purged && !o.team_is_purged(team) {
+            return Err(not_purged(org, team));
+        }
         if !o.teams.contains_key(team) {
             return Ok(vec![]);
         }

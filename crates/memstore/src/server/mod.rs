@@ -9113,6 +9113,10 @@ async fn handle(
                         // The catalog or the object store refused for load (BigLake's 429, a 503): refused no
                         // one, so not audited as a refusal, and asked again after the wait the upstream named.
                         None if e.is::<search::dropping::Unfinished>() => index_left(&e),
+                        None if let Some(n) = e.downcast_ref::<crate::team_purge::NotPurged>() => {
+                            let said = json!({"error": n.to_string(), "code": "team_not_purged"});
+                            reply(StatusCode::CONFLICT, said)
+                        }
                         None if let Some(m) = e.downcast_ref::<crate::team_purge::MadeAgain>() => {
                             let said = json!({"error": m.to_string(), "code": "team_made_again"});
                             reply(StatusCode::CONFLICT, said)
@@ -16416,8 +16420,10 @@ async fn directory_change(
                    "status": {"op": "advice_status", "org": org, "team": req["team"]}}),
         );
     }
-    if req["op"] == "purge_team" {
-        // An org's admins (and the operator) delete a team and its memory (`crate::offboard::purge_team`).
+    if req["op"] == "purge_team" || req["op"] == "finish_team_purge" {
+        // An org's admins (and the operator) delete a team and its memory (`crate::offboard::purge_team`), or finish a
+        // purge of one that stopped (`crate::offboard::finish_team_purge`).
+        let finish = req["op"] == "finish_team_purge";
         let actor = Actor {
             user: who.user().to_string(),
             superuser,
@@ -16434,11 +16440,19 @@ async fn directory_change(
             .ok_or_else(|| Invalid("which team?".into()))?
             .to_string();
         let confirm = req["confirm"].as_str().map(String::from);
+        if finish && req["dry_run"] == true {
+            return crate::offboard::team_purge_state(&store, &actor, &org, &team).await;
+        }
         let state = state.clone();
         // Detached, as a clear is: a caller that stops waiting never stops it halfway.
         let purging = tokio::spawn(async move {
-            let done =
-                crate::offboard::purge_team(&store, &actor, &org, &team, confirm.as_deref()).await;
+            let confirm = confirm.as_deref();
+            let done = match finish {
+                true => {
+                    crate::offboard::finish_team_purge(&store, &actor, &org, &team, confirm).await
+                }
+                false => crate::offboard::purge_team(&store, &actor, &org, &team, confirm).await,
+            };
             // Not held through the training log's purge below: the store is replaced, and its caches go with it.
             drop(store);
             let refused = done.as_ref().err().is_some_and(|e| {
@@ -16446,6 +16460,7 @@ async fn directory_change(
                     .is_some()
                     || e.downcast_ref::<crate::people::directory::Refused>()
                         .is_some()
+                    || e.is::<crate::team_purge::NotPurged>()
             });
             if !refused {
                 // Nothing of the team is served from this server's caches, nor kept in the training log.
@@ -17049,7 +17064,8 @@ fn index_left(e: &anyhow::Error) -> Reply {
     let said = e
         .downcast_ref::<search::dropping::Unfinished>()
         .map(ToString::to_string);
-    let mut r = json_reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": said}));
+    let said = json!({"error": said, "code": "index_left"});
+    let mut r = json_reply(StatusCode::SERVICE_UNAVAILABLE, said);
     r.headers_mut()
         .insert(hyper::header::RETRY_AFTER, 300.into());
     r

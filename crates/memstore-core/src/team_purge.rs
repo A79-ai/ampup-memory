@@ -121,6 +121,26 @@ impl std::fmt::Display for MadeAgain {
 
 impl std::error::Error for MadeAgain {}
 
+/// [`crate::offboard::finish_team_purge`] of a name whose last purge isn't what ended it: the team is there, or was
+/// made since and deleted keeping its memory, or was never purged. Nothing was deleted.
+#[derive(Debug)]
+pub struct NotPurged {
+    pub org: String,
+    pub team: String,
+}
+
+impl std::fmt::Display for NotPurged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "nothing was deleted: team {}/{} has been made since its last purge, or was never purged",
+            self.org, self.team
+        )
+    }
+}
+
+impl std::error::Error for NotPurged {}
+
 pub(crate) fn still_purging(org: &str, team: &str) -> anyhow::Error {
     StillPurging {
         org: org.into(),

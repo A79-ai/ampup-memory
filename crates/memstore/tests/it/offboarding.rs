@@ -7445,7 +7445,8 @@ async fn an_erasure_keeps_a_trace_stored_while_it_runs() {
 ///   made: the other's request, stopped just before it deletes what is under the name, takes nothing of it;
 /// - a purge that stopped partway is finished by the nightly retry, which the org's audit says, and no one makes the
 ///   team before; one still running is left alone;
-/// - a team deleted keeping its memory is no purge's to finish, whatever was purged under its name before;
+/// - a team deleted keeping its memory is no purge's to finish, the retry's or an admin's asked for again, whatever was
+///   purged under its name before;
 /// - what is under a purged name with no purge under way is only counted, unless asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
@@ -7606,6 +7607,27 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
         !in_files("xqracedt1").is_empty(),
         "the retry deleted a team's memory that was kept"
     );
+    // Nor someone's who asks again for that purge to be finished.
+    let finish =
+        |t: &str| json!({"op": "finish_team_purge", "org": "acme", "team": t, "confirm": t});
+    let (status, said) = admin_as(a, ADMIN_KEY, finish("t1")).await;
+    assert!(
+        !in_files("xqracedt1").is_empty(),
+        "finishing a purge deleted a team's memory that was kept"
+    );
+    assert!(status == 409 && said.contains("team_not_purged"), "{said}");
+    // One that stopped is finished so: nothing of its team's is left.
+    admin(b, create("t9")).await;
+    note("t9", "xqfinished the t9 note").await;
+    *served.refuses.lock().unwrap() = Some(ns("t9"));
+    assert_ne!(admin_as(a, ADMIN_KEY, purge("t9")).await.0, 200);
+    let mut open = finish("t9");
+    open["dry_run"] = json!(true);
+    assert_eq!(admin(b, open.clone()).await["purging"], true);
+    assert!(!in_files("xqfinished").is_empty());
+    admin(b, finish("t9")).await;
+    assert_eq!(in_files("xqfinished"), Vec::<PathBuf>::new());
+    assert_eq!(admin(b, open).await["purging"], false);
     let audit = admin(b, json!({"op": "audit", "org": "acme", "since_secs": 3600})).await;
     assert!(
         audit.to_string().contains("purge team acme/t2, retried"),
