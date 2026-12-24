@@ -427,7 +427,7 @@ pub(crate) async fn replayed(backend: &str, model: &str, body: &str) -> Option<S
 /// Waits at `point` while a test holds it: while that file is in the directory `AMPUP_MEMORY_TEST` gives as
 /// `train_log_hold`. `<point>.at` there says that something waits. Debug builds only.
 #[cfg(debug_assertions)]
-async fn held(point: &str) {
+pub(crate) async fn held(point: &str) {
     let Some(dir) = crate::settings::test("train_log_hold") else {
         return;
     };

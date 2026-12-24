@@ -5961,7 +5961,7 @@ fn rule_said(prompt: &str) -> String {
 
 /// A standing rule a person's session set becomes a note of theirs only from what they haven't forgotten: not where a
 /// server whose tables are from before the forget grades the session, nor where the forget lands while the grader reads
-/// it. A session graded beside them gives its note.
+/// it, or before the rule is kept. A session graded beside them gives its note.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_from_what_was_forgotten_is_never_kept() {
     if !crate::own_process("offboarding::a_rule_from_what_was_forgotten_is_never_kept") {
@@ -5969,6 +5969,8 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
     }
     let url = crate::isolation::chat_stand_in(rule_said).await;
     let (url, mut calls) = gate(&url).await;
+    let hold = tempfile::tempdir().unwrap();
+    let held = format!("train_log_hold={}", hold.path().display());
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
         for (k, v) in [
@@ -5984,6 +5986,7 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
             ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
             ("AMPUP_MEMORY_SESSION_SWEEP_SECS", "3600"),
             ("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0"),
+            ("AMPUP_MEMORY_TEST", &held),
             // What is held is written when this says so.
             ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600"),
         ] {
@@ -6110,20 +6113,34 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
     };
     let before = now();
     tokio::join!(sweep(&before), lands);
-    // One graded after it, whose note is kept after any of its own would be.
-    ended("xrulelast").await;
-    let go_on = async {
-        while let Some(go) = calls.recv().await {
-            go.send(()).unwrap();
-        }
+    let mut graded = async || {
+        let go_on = async {
+            while let Some(go) = calls.recv().await {
+                go.send(()).unwrap();
+            }
+        };
+        let last = now();
+        tokio::select! { _ = sweep(&last) => {}, _ = go_on => {} }
     };
-    let last = now();
-    tokio::select! { _ = sweep(&last) => {}, _ = go_on => {} }
+    // Forgotten once it is graded, before its rule is kept.
+    let (at, waits) = (hold.path().join("rules"), hold.path().join("rules.at"));
+    std::fs::write(&at, "").unwrap();
+    let graded_then = ended("xrulethen").await;
+    graded().await;
+    let up = std::time::Instant::now();
+    while !waits.exists() {
+        assert!(up.elapsed() < Duration::from_secs(30), "no rule is kept");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    forget(&graded_then).await;
+    std::fs::remove_file(&at).unwrap();
+    // One graded after them, whose note is kept after any of theirs would be.
+    ended("xrulelast").await;
+    graded().await;
     let said = notes("xrulelast").await;
-    assert!(
-        !said.contains("xrulelate") && !said.contains("xrulegone"),
-        "{said}"
-    );
+    for tag in ["xrulelate", "xrulegone", "xrulethen"] {
+        assert!(!said.contains(tag), "{tag}: {said}");
+    }
 }
 
 /// The reviser's answer: a rule for each session it is shown whose conversation has a word starting `xback`, saying
@@ -7300,6 +7317,28 @@ async fn the_model_that_reads_runs_is_shown_nothing_forgotten() {
         "{shown:?}"
     );
     assert!(raven(verdicts(&ahead).await) && !logged("xrunbackopen"));
+    // Forgotten before, of one that went on, and whose person then asked the same again: its row says the ask, and no
+    // model is shown it, reading that session or the one before.
+    let (_, again) = (ended("prev").await, opened("again").await);
+    let idle = |a: &str| format!("mcp:remember_memory:{a}:");
+    memstore::sessions::sweep(&now(), &scope, None, false, Duration::ZERO, idle)
+        .await
+        .unwrap();
+    memstore::sessions::flush().await.unwrap();
+    forget(&again).await;
+    let same = json!({"session_id": again, "question": "draft the renewal xrunbackagain"});
+    ask(&servers[1], "/advice", same).await;
+    let end = json!({"session_id": again, "outcome": "sent"});
+    ask(&servers[1], "/sessions/end", end).await;
+    memstore::sessions::flush().await.unwrap();
+    let log = memstore::qa_log::list(&now(), &scope, None).await.unwrap();
+    let row = log.into_iter().find(|l| l.answer_id == again).unwrap();
+    assert!(row.question.contains("xrunbackagain"), "{row:?}");
+    let shown = asked(None).await.join("\n");
+    for tag in ["xrunstaysprev", "xrunstaysagain"] {
+        assert!(shown.contains(tag), "the control, {tag}: {shown}");
+    }
+    assert!(!shown.contains("xrunbackagain"), "{shown}");
 }
 
 /// A conversation still held for the next flush when its person is forgotten is never written; someone else's, held
