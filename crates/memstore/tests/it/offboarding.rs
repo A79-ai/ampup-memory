@@ -83,6 +83,8 @@ struct DemoteMidForget {
     holds: std::sync::Mutex<Option<Held>>,
     refuses: std::sync::Mutex<Option<NamespaceIdent>>,
     stalls: std::sync::Mutex<Option<Held>>,
+    /// The table whose update waits, and how many of its updates from now that is.
+    late: std::sync::Mutex<Option<(&'static str, usize, Held)>>,
     dropped: AtomicBool,
     resends: std::sync::Mutex<Option<Resend>>,
 }
@@ -253,6 +255,20 @@ impl Catalog for DemoteMidForget {
         let directory =
             id.namespace().to_url_string() == "memory_system" && id.name() == "directory";
         let rows = (id.name() == memstore::QA_LOG).then(|| id.namespace().clone());
+        let late = {
+            let mut late = self.late.lock().unwrap();
+            if let Some((name, left, h)) = late.as_mut()
+                && *name == id.name()
+                && h.ns == *id.namespace()
+            {
+                *left -= 1;
+            }
+            late.take_if(|(_, left, _)| *left == 0)
+        };
+        if let Some((_, _, held)) = late {
+            let _ = held.reached.send(());
+            let _ = held.go.await;
+        }
         if directory && self.dropped.swap(false, Ordering::SeqCst) {
             let held = self.stalls.lock().unwrap().take().unwrap();
             let _ = held.reached.send(());
@@ -770,6 +786,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         holds: Default::default(),
         refuses: Default::default(),
         stalls: Default::default(),
+        late: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
     });
@@ -4920,6 +4937,7 @@ async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
         holds: Default::default(),
         refuses: Default::default(),
         stalls: Default::default(),
+        late: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
     });
@@ -6865,6 +6883,7 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         holds: Default::default(),
         refuses: Default::default(),
         stalls: Default::default(),
+        late: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
     });
@@ -7194,6 +7213,7 @@ async fn an_import_empties_a_purged_name_before_it_makes_the_team() {
         holds: Default::default(),
         refuses: Default::default(),
         stalls: Default::default(),
+        late: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
     });
@@ -7526,6 +7546,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
             holds: Default::default(),
             refuses: Default::default(),
             stalls: Default::default(),
+            late: Default::default(),
             dropped: Default::default(),
             resends: Default::default(),
         })
@@ -7845,6 +7866,7 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
         holds: Default::default(),
         refuses: Default::default(),
         stalls: Default::default(),
+        late: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
     });
@@ -8069,4 +8091,120 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
         .to_string();
     assert!(export.contains("xqcitesnone"), "{export}");
     assert!(!export.contains("xqcitesgone"), "{export}");
+}
+
+/// A purge that ends two rewrites which stopped, the facts' with its commit still on its way, and is stopped itself
+/// before it deleted the episodes' copy of the purged text: the next one finishes, no file holds that text, and every
+/// other fact is read as before once the late commit arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_that_ends_a_stopped_rewrite_keeps_every_other_fact() {
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let plain = Store::new(catalog.clone());
+    let served = Arc::new(DemoteMidForget {
+        inner: catalog.clone(),
+        store: plain.clone(),
+        armed: Default::default(),
+        rewrite: Default::default(),
+        leaves: Default::default(),
+        panics: Default::default(),
+        compacts: Default::default(),
+        holds: Default::default(),
+        refuses: Default::default(),
+        stalls: Default::default(),
+        late: Default::default(),
+        dropped: Default::default(),
+        resends: Default::default(),
+    });
+    let acme = Scope::org("acme").unwrap();
+    for tag in ["xqstays", "xqstaystoo"] {
+        seed(&plain, &acme, tag).await;
+    }
+    // No fact cites it, so the purge has nothing of its own to rewrite in the facts.
+    let source = "slack:gone:1";
+    let mut gone = Episode::new(source, b"xqpurgednote", &["*"]);
+    // In its row too, which a rewrite of the episodes copies.
+    gone.about = vec!["person:xqpurgednote".into()];
+    plain.commit(&acme, "test", &[gone], &[]).await.unwrap();
+
+    // A rewrite of `table`, held at its commit (its third update: after its name, and that refreshed) and not
+    // refreshed for two hours: itself, what lets it go on, and its folder.
+    let stopped = async |table: &'static str| {
+        let ident = TableIdent::new(NamespaceIdent::new(acme.namespace()), table.into());
+        let (reached, waits) = tokio::sync::oneshot::channel();
+        let (go, held) = tokio::sync::oneshot::channel();
+        let ns = ident.namespace().clone();
+        let hold = Held {
+            ns,
+            reached,
+            go: held,
+        };
+        *served.late.lock().unwrap() = Some((table, 3, hold));
+        let (store, scope) = (Store::new(served.clone()), acme.clone());
+        let run = tokio::spawn(async move {
+            let quiet = &memstore::offboard::quiet;
+            store
+                .rewrite_in(Some(&scope), table, true, None, quiet)
+                .await
+        });
+        waits.await.unwrap();
+        let t = catalog.load_table(&ident).await.unwrap();
+        let prefix = "memstore.rewrite-pending.";
+        let props = t.metadata().properties();
+        let name = props.keys().find(|k| k.starts_with(prefix)).unwrap();
+        let old = (chrono::Utc::now().timestamp_millis() - 2 * 3_600_000).to_string();
+        let tx = Transaction::new(&t);
+        tx.update_table_properties()
+            .set(name.clone(), old)
+            .apply(tx)
+            .unwrap()
+            .commit(&*catalog)
+            .await
+            .unwrap();
+        let at = t.metadata().location().trim_start_matches("file://");
+        let folder = format!("{at}/data/rewrite-{}", &name[prefix.len()..]);
+        (run, go, PathBuf::from(folder))
+    };
+    let (dead, _never, copy) = stopped(memstore::EPISODES).await;
+    dead.abort();
+    let (late, go, facts) = stopped(memstore::FACTS).await;
+    let purged_in = |at: &Path| files_with(at, "xqpurgednote");
+    assert!(!purged_in(&copy).is_empty(), "the rewrite copied the note");
+
+    plain
+        .retract_episodes(&acme, "test", &AclTarget::Source(source.into()))
+        .await
+        .unwrap();
+    let deletable = |mode| {
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    deletable(0o555);
+    let cut = plain.purge_retracted_in(&acme.namespace()).await;
+    deletable(0o755);
+    assert!(cut.is_err(), "{cut:?}");
+    let purged = plain.purge_retracted_in(&acme.namespace()).await.unwrap();
+    assert_eq!(purged.episodes, 1);
+    let left = purged_in(dir.path());
+    assert!(left.is_empty(), "{left:?}");
+    assert!(!facts.exists(), "files of the facts' ended rewrite");
+
+    go.send(()).unwrap();
+    let late = late.await.unwrap();
+    // Refused, and not tried again: it finds that it was ended.
+    let why = format!("{:#}", late.expect_err("the late rewrite landed"));
+    assert!(why.contains("taken for one that died"), "{why}");
+    let who = memstore::Principal::new("alice@acme.com", &[]);
+    let mut read: Vec<String> = Store::new(catalog)
+        .read(&acme, &who, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.value)
+        .collect();
+    read.sort();
+    assert_eq!(read, ["xqstays", "xqstaystoo"]);
 }
