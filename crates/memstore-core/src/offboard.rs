@@ -2215,7 +2215,11 @@ impl Store {
     ///
     /// A catalog that refuses a step for load (BigLake's 429 RESOURCE_EXHAUSTED, a 503) says nothing about what
     /// it can do: that is [`Busy`], tried again later, never refused as a catalog that can't.
-    pub async fn check_rewrites(&self) -> Result<()> {
+    ///
+    /// Answers whether it can also end a rewrite that stopped ([`Store::end_passes`]): it takes a snapshot with nothing
+    /// new in it, and refuses a commit made on the snapshot before. False (logged and counted, nothing refused) if it
+    /// can't or that isn't known: a sweep that has to end one then fails by itself, and deletes nothing.
+    pub async fn check_rewrites(&self) -> Result<bool> {
         let nsi = NamespaceIdent::new(SYSTEM_NS.into());
         let id = &uuid::Uuid::new_v4().simple().to_string()[..12];
         let secs = chrono::Utc::now().timestamp();
@@ -2261,7 +2265,7 @@ impl Store {
     async fn probe_rewrite(
         &self,
         ident: &TableIdent,
-    ) -> std::result::Result<(), (&'static str, anyhow::Error)> {
+    ) -> std::result::Result<bool, (&'static str, anyhow::Error)> {
         fn at<E: Into<anyhow::Error>>(
             step: &'static str,
         ) -> impl Fn(E) -> (&'static str, anyhow::Error) {
@@ -2337,11 +2341,64 @@ impl Store {
                 ));
             }
         }
+        let ends = self.probe_ending(&table).await;
+        let outcome = match &ends {
+            Ok(()) => "ok",
+            Err(e) if crate::is_transient(e) => "unknown",
+            Err(_) => "failed",
+        };
+        crate::metrics::ENDING_CHECKS
+            .with_label_values(&[outcome])
+            .inc();
+        if let Err(e) = &ends {
+            eprintln!(
+                "memstore: whether this catalog can end a stopped rewrite: {outcome} ({e:#})"
+            );
+        }
         self.catalog()
             .purge_table(ident)
             .await
             .map_err(at("drop a table with purge"))?;
-        Ok(())
+        Ok(ends.is_ok())
+    }
+
+    /// Commits nothing new on `table`, the probe's as rewritten, reads it back, and commits the same again on the
+    /// snapshot before: an error unless the first is taken and the second refused.
+    async fn probe_ending(&self, table: &iceberg::table::Table) -> Result<()> {
+        let catalog = self.catalog();
+        let pinned = crate::PinnedCatalog {
+            inner: &*catalog,
+            pinned: without_retries(table, serde_json::to_value(table.metadata())?)?,
+        };
+        let nothing_new = async || {
+            let tx = Transaction::new(&pinned.pinned);
+            tx.fast_append()
+                .with_check_duplicate(false)
+                .set_snapshot_properties(HashMap::from([(ENDED_PROP.into(), "0".into())]))
+                .apply(tx)?
+                .commit(&pinned)
+                .await
+        };
+        let after = nothing_new()
+            .await
+            .context("commit a snapshot with nothing new in it")?;
+        let rows: Vec<String> = read_files(&after, HashMap::new())
+            .await
+            .context("read a table after a snapshot with nothing new in it")?
+            .values()
+            .flat_map(|v| v.iter())
+            .flat_map(|b| strings(b, "x"))
+            .collect();
+        anyhow::ensure!(
+            rows == ["kept"] && after.metadata().snapshots().count() == 2,
+            "a snapshot with nothing new in it left {rows:?} in {} snapshots",
+            after.metadata().snapshots().count()
+        );
+        match nothing_new().await {
+            Err(e) if e.kind() == iceberg::ErrorKind::CatalogCommitConflicts => Ok(()),
+            Err(e) => Err(e).context("have a commit on the snapshot before refused as a conflict"),
+            Ok(_) => anyhow::bail!("it took a commit made on the snapshot before"),
+        }
     }
 
     /// Purge a table a rewrite leaves behind (the old one renamed aside, or an unfinished new one). It shares
@@ -4463,7 +4520,7 @@ async fn with_manifests(
     manifests: &[iceberg::spec::ManifestFile],
     totals: (u64, u64, u64),
 ) -> Result<iceberg::table::Table> {
-    use iceberg::spec::{FormatVersion, ManifestListWriter, TableMetadata, TableProperties};
+    use iceberg::spec::{FormatVersion, ManifestListWriter};
     let meta = table.metadata();
     let current = meta
         .current_snapshot()
@@ -4503,10 +4560,19 @@ async fn with_manifests(
             }
         }
     }
-    json["properties"][TableProperties::PROPERTY_COMMIT_NUM_RETRIES] = json!("0");
-    let bare: TableMetadata = serde_json::from_value(json)?;
+    without_retries(table, json)
+}
+
+/// `table` with `meta` as its metadata, and automatic commit retry off.
+fn without_retries(
+    table: &iceberg::table::Table,
+    mut meta: Value,
+) -> Result<iceberg::table::Table> {
+    use iceberg::spec::{TableMetadata, TableProperties};
+    meta["properties"][TableProperties::PROPERTY_COMMIT_NUM_RETRIES] = json!("0");
+    let meta: TableMetadata = serde_json::from_value(meta)?;
     let mut builder = iceberg::table::Table::builder()
-        .metadata(bare)
+        .metadata(meta)
         .identifier(table.identifier().clone())
         .file_io(table.file_io().clone())
         .runtime(iceberg::Runtime::try_current()?);

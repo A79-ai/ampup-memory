@@ -517,6 +517,21 @@ pub static VIS_BUILDS: std::sync::LazyLock<prometheus::IntCounterVec> = std::syn
     },
 );
 
+/// Checks, before a forget or an org's delete, of whether the catalog can end a rewrite that stopped
+/// (`Store::check_rewrites`), by outcome: `ok`, `failed`, or `unknown` (the catalog was busy).
+pub static ENDING_CHECKS: std::sync::LazyLock<prometheus::IntCounterVec> = std::sync::LazyLock::new(
+    || {
+        prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "memstore_rewrite_ending_checks_total",
+                "Checks of whether the catalog takes a snapshot with nothing new in it and refuses a commit on the one before, by outcome",
+            ),
+            &["outcome"],
+        )
+        .unwrap()
+    },
+);
+
 /// Sweeps that ended rewrites which had stopped, before deleting their files (`Store::end_passes`), by outcome:
 /// `ended`, or `failed` (the snapshot that ends them didn't land, and their files were kept).
 pub static REWRITES_ENDED: std::sync::LazyLock<prometheus::IntCounterVec> =
