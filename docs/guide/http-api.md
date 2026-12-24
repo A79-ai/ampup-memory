@@ -372,6 +372,9 @@ as if it didn't exist.
   the same, and a purge erases it, but the same record (source and body) written again later is current again.
   `hold` defaults to `true`; only a `source_prefix` may set it to `false`. A delete of an exact source or episode
   stays for good.
+- `/admin` `purge_retracted`, `forget_source`, `forget_repo_seeds` and `forget_user`, and
+  `POST /tenants/{id}/users/{user}/forget`, answer 409 `{error, "code": "written_again", "finished": false, left_for_later}` where that many
+  records were still being written again as they ran: run it again to finish it. A 200 is a finished one.
 
 ## Admin and operations
 

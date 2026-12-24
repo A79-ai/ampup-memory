@@ -226,6 +226,12 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
 - **Delete** drops every table of the org's namespaces with purge, then its rows in the ledger, audit and key-usage
   tables.
 - Every step skips what is done, so a stopped forget or delete is finished by running it again.
+- A record written again while a forget, a purge or a delete by source runs goes too: the tables are rewritten again
+  for it, a few times at most (a purge keeps one deleted with `"hold": false`, which is current again). One still being
+  written then is left for the next run. The answer is a 409 with
+  `"finished": false` and how many are left (`left_for_later`), and the audit says unfinished: stop what sends them and
+  run it again. The nightly window goes over the tables once and leaves the rest to the next night, and says so in the
+  audit.
 - Before the first forget or delete, the server checks the catalog can rewrite and purge tables, and refuses with
   nothing changed if it can't (for example Apache Polaris without `ALLOW_TABLE_LOCATION_OVERLAP` and
   `DROP_WITH_PURGE_ENABLED`).

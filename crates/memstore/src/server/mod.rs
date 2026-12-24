@@ -9138,6 +9138,9 @@ async fn handle(
                             }
                             r
                         }
+                        None if let Some(w) = e.downcast_ref::<crate::offboard::WrittenAgain>() => {
+                            reply(StatusCode::CONFLICT, w.answer())
+                        }
                         None if memstore_core::is_transient(&e) => {
                             let message = match e.downcast_ref::<crate::people::directory::Busy>() {
                                 Some(b) => b.0.clone(),
@@ -16600,7 +16603,9 @@ async fn directory_change(
                     actor.user
                 ),
             }
-            let done = done?;
+            if done.as_ref().is_err_and(|e| !rewrote_tables(e)) {
+                return done;
+            }
             // This server's own caches of what was rewritten go with a fresh store, and the training log with it.
             // Only the scope the delete rewrote goes cold: the fresh store holds what this one held of every other
             // scope, whose tables the delete never touched. A cutoff run as a delete every few minutes otherwise made
@@ -16616,7 +16621,7 @@ async fn directory_change(
             }
             drop(store);
             sweep_train_log(&state, Some(&org)).await;
-            Ok(done)
+            done
         });
         return deleting
             .await
@@ -16659,13 +16664,16 @@ async fn directory_change(
             "repository seeding",
             dry_run,
         )
-        .await?;
+        .await;
+        if !dry_run && (done.is_ok() || done.as_ref().is_err_and(rewrote_tables)) {
+            renew_store_without(state, &scope);
+        }
+        let done = done?;
         if !dry_run {
             eprintln!(
                 "forget_repo_seeds in org {org} team {team:?} by {}: {found} {done}",
                 actor.user
             );
-            renew_store_without(state, &scope);
         }
         return Ok(
             json!({"scope": scope.to_string(), "dry_run": dry_run, "found": found, "done": done}),
@@ -17033,11 +17041,7 @@ async fn forget_user_for_good(
     whole(async move {
         let store = state.store.read().unwrap().clone();
         let done = crate::offboard::forget_user(&store, &actor, &user, org.as_deref()).await;
-        if done.is_ok()
-            || done
-                .as_ref()
-                .is_err_and(|e| e.is::<search::dropping::Unfinished>())
-        {
+        if done.is_ok() || done.as_ref().is_err_and(rewrote_tables) {
             state.live.drop_person(&user, org.as_deref());
             renew_store(&state);
             drop(store);
@@ -17046,6 +17050,11 @@ async fn forget_user_for_good(
         done
     })
     .await
+}
+
+/// Whether a delete that answers `e` rewrote its tables all the same: an index is left, or records written again.
+fn rewrote_tables(e: &anyhow::Error) -> bool {
+    e.is::<search::dropping::Unfinished>() || e.is::<crate::offboard::WrittenAgain>()
 }
 
 /// Runs a delete in a task of its own: a caller that hangs up first (a client's wait, a proxy's) never stops it
