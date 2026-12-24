@@ -707,6 +707,11 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
     if let Err(e) = &can_rewrite {
         eprintln!("this catalog can't rewrite tables: {e:#}");
     }
+    assert_ne!(
+        can_rewrite.as_ref().ok(),
+        Some(&false),
+        "this catalog can't end a rewrite that stopped, or that isn't known (see the log)"
+    );
 
     // Two orgs; acme with a team. Alice runs acme, Gary globex; Bob and Carol are acme's members.
     let (acme, globex) = (fresh("acme"), fresh("globex"));
