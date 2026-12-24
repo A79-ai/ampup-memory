@@ -106,7 +106,8 @@ class AmpUpMemory:
         timeout: float = 60,
     ) -> None:
         """A client for `server`. A platform key names a `tenant` (its own id for one of its customers) and,
-        optionally, the `user` acting in it; see `for_tenant` and `for_user`."""
+        optionally, the `user` acting in it; see `for_tenant` and `for_user`. On a local server (`serve --local`)
+        `user` alone, an email, is the person your app serves."""
         # The server's logs name the app a call came from by its User-Agent.
         headers = {"user-agent": f"ampup-memory-python/{_version()}"}
         if token:
@@ -138,14 +139,23 @@ class AmpUpMemory:
         return self._copy(_identity(None, None, tenant, name, None, None, None), tenant, name)
 
     def for_user(self, user: str, *, email: str | None = None, name: str | None = None) -> AmpUpMemory:
-        """A copy of this client for another user of the same tenant. `email` and `name` describe the user (they
-        are stored and kept up to date, never the user's identity). The copy shares this client's connections."""
+        """A copy of this client for one user. The copy shares this client's connections.
+
+        With a platform key: another user of the same tenant. `email` and `name` describe the user (they are stored
+        and kept up to date, never the user's identity).
+
+        On a local server (`serve --local`, no tenant): the person your app serves, named by email (an id of your
+        own works as one: `f"{user_id}@users.local"`). What they remember is theirs alone; they also read what was
+        kept for everyone. The server takes your app's word for who it is, so sign people in before you name them.
+        Any other server refuses it."""
         if self._tenant is None:
-            raise ValueError("for_user needs a client with a tenant")
+            if "x-memstore-org" in self._headers:
+                raise ValueError("for_user needs a tenant (a platform key), or a local server, which takes no org")
+            return self._copy(_identity(None, None, None, None, user, email, name), None, None)
         headers = _identity(None, None, self._tenant, self._tenant_name, user, email, name)
         return self._copy(headers, self._tenant, self._tenant_name)
 
-    def _copy(self, headers: dict[str, str], tenant: str, tenant_name: str | None) -> AmpUpMemory:
+    def _copy(self, headers: dict[str, str], tenant: str | None, tenant_name: str | None) -> AmpUpMemory:
         c = object.__new__(AmpUpMemory)
         c._http = self._http
         c._owns_http = False
@@ -356,8 +366,12 @@ def _identity(
         raise ValueError("team needs an org")
     if tenant is not None and org:
         raise ValueError("pass a tenant or an org, not both: a platform key reaches its tenants by their own ids")
-    if tenant is None and (tenant_name or user is not None):
-        raise ValueError("tenant_name and user need a tenant")
+    if tenant is None and (tenant_name or user_email or user_name):
+        raise ValueError("tenant_name, user_email and user_name need a tenant")
+    if tenant is None and user is not None and org:
+        raise ValueError("user needs a tenant (a platform key), or a local server, which takes no org")
+    if tenant is None and user is not None and "@" not in user:
+        raise ValueError(f"without a tenant, user is an email (say, {user + '@users.local'!r}), not {user!r}")
     if user is None and (user_email or user_name):
         raise ValueError("user_email and user_name need a user")
     # The wire names keep the engine's original prefix: headers are an interface, not what a person types.

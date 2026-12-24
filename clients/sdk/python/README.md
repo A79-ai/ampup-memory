@@ -1,12 +1,12 @@
 # ampup-memory
 
-A thin Python client for an [AmpUp Memory](https://github.com/A79-ai/ampup-memory) server: write what your team
-knows, search it, and get advice that improves as sessions are rewarded. One class, no codegen, and its only
-dependency is `httpx`. Or [run it in-process](#run-it-in-process), with no server to start.
+Memory for AI agents and apps, from [AmpUp Memory](https://github.com/A79-ai/ampup-memory): remember each user across
+sessions, search what your team knows, and get advice learned from how past runs went.
 
-```sh
-pip install ampup-memory
-```
+- **[In your app](#run-it-in-process), with no server to start:** `pip install "ampup-memory[local]"`, then `Memory()`.
+- **As a client** of a local or hosted server: `pip install ampup-memory`. Its only dependency is `httpx`.
+- **In an agent framework:** [adapters](#agent-frameworks) for LlamaIndex, LangGraph, OpenAI Agents SDK, Claude Agent
+  SDK and more.
 
 ## Run it in-process
 
@@ -23,6 +23,24 @@ m = Memory()  # data in ./.ampup-memory/ (or Memory("path/to/folder"), or AMPUP_
 m.add("The Acme renewal is owned by Priya.")
 print(m.search("Acme renewal"))  # [{"text": "The Acme renewal is owned by Priya.", "id": ..., "score": ..., ...}]
 ```
+
+### One memory per user
+
+```python
+alice = m.for_user("alice@example.com")  # or your own id: f"{user_id}@users.local"
+alice.add("Alice wants her reports in euros.")
+alice.search("reports")  # hers, and what m.add() kept for everyone
+m.for_user("bob@example.com").search("reports")  # []: never Alice's
+```
+
+What a user adds is found, read and forgotten by that user alone. Your app says who the user is, so sign them in before
+you name them: this keeps your users' memories apart, and doesn't guard against other programs on the machine. The same
+works on a client of a local server: `AmpUpMemory("http://127.0.0.1:8080", None).for_user("alice@example.com")`. For
+customers of a hosted platform, see [Serving many tenants](#serving-many-tenants-platforms).
+
+The calls block. In async code, run them in a thread: `await asyncio.to_thread(alice.search, message)`.
+
+### How it runs
 
 `Memory()` runs the engine for you, `ampup-memory serve --local <folder>`, as a child process on 127.0.0.1. The
 `[local]` extra brings the `ampup-memory-cli` package, which downloads the server for this machine once, the first
@@ -69,8 +87,9 @@ mem.ingest([{"source": "email:1", "body": "...", "occurred_at": micros(datetime.
 
 ## The learning loop
 
-A session per task: advice as it goes, and how it went at the end. Advice is learned from sessions that ended with
-a reward, and served to the next session of that kind of task.
+A session per task: advice as it goes, and how it went at the end. Advice is learned from how sessions went, and
+served to the next session of that kind of task. The reward is optional: end a session with its `transcript` and the
+server's model works out how it went. A reward you give counts for more.
 
 ```python
 run = mem.session("Handle a refund request for order 8841", harness="support-bot")
@@ -308,6 +327,33 @@ session on the user's first message, asks for advice on each new one, and hands 
 which the `Memory` puts in the system message. The transcript is what the `Memory` holds when the session ends. With
 a `Memory` of your own, add `memory.block` to its `memory_blocks` and end with
 `await memory.aend(history=await your_memory.aget_all())`.
+
+#### A custom Workflow
+
+A `Workflow` that calls the LLM itself has no agent to hand a `Memory` to. Search before the call and add after it:
+
+```python
+import asyncio
+from ampup_memory import Memory
+from llama_index.core.llms import ChatMessage
+from llama_index.core.workflow import StartEvent, StopEvent, Workflow, step
+
+memory = Memory()  # pip install "ampup-memory[local]"
+
+
+class ChatWorkflow(Workflow):
+    @step
+    async def answer(self, ev: StartEvent) -> StopEvent:
+        mine = memory.for_user(ev.user)  # an email, or f"{user_id}@users.local"
+        known = await asyncio.to_thread(mine.search, ev.message, 5)
+        system = "What you know about this user:\n" + "\n".join(hit["text"] for hit in known)
+        reply = await llm.achat([ChatMessage(role="system", content=system), ChatMessage(role="user", content=ev.message)])
+        await asyncio.to_thread(mine.add, ev.message)
+        return StopEvent(result=str(reply))
+
+
+await ChatWorkflow().run(user="alice@example.com", message="...")
+```
 
 ### Microsoft Agent Framework
 
@@ -666,7 +712,7 @@ those.
 | `AmpUpMemory.from_profile(context=None)` | | a client for a CLI context |
 | `AmpUpMemory.connect()` | | the memory this machine's agents use (see [Agent frameworks](#agent-frameworks)) |
 | `for_tenant(tenant, *, name=None)` | | a copy for another tenant, as the tenant itself |
-| `for_user(user, *, email=None, name=None)` | | a copy for another user of the same tenant |
+| `for_user(user, *, email=None, name=None)` | | a copy for another user of the same tenant; on a local server, for one of your app's users, by email |
 | `me()` | `GET /me` | who you are: user, groups, scope, memberships |
 | `ingest(episodes)` | `POST /ingest` | every episode id; sent in batches of 500; needs an ingest or admin key |
 | `remember(source, body, *, acl, document)` | `POST /remember` | `{episode_id, scope, readers}`, or `{queued, message}` |
