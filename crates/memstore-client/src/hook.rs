@@ -7237,7 +7237,7 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
             Step::Said(t) => {
                 answer = Some(t.clone());
                 last_said = Some(lines.len());
-                lines.push((format!("{label}: {}", plain(&clip(&t, 600))), false));
+                lines.push((format!("{label}: {}", plain(&clip(&t, REPLY_MOST))), false));
                 seg.said += 1;
                 seg.outcome = Some(t);
             }
@@ -7484,6 +7484,9 @@ fn fit(lines: &[(String, bool)], max: usize, head: usize) -> String {
 
 /// Least of a reply worth keeping, in characters: less says nothing of what the agent answered.
 const REPLY_LEAST: usize = 80;
+/// Most of a reply a session's record keeps, in characters: what the agent found and why is in its replies, past their
+/// first lines, and advice is learned from the record.
+const REPLY_MOST: usize = 3_000;
 
 /// [`fit`] for more requests than the room holds whole (a long day's session): the PR calls as they are, each request
 /// shortened, and each answer kept in what room those leave, as much of each as fits all of them. The requests come
@@ -7539,7 +7542,7 @@ fn fit_requests(lines: &[(String, bool)], max: usize, head: usize) -> String {
     for ask in [300, 150, 80] {
         if fits(&trace(ask, Some(REPLY_LEAST))) {
             // The most of each answer that fits: what fits at one length fits at any shorter.
-            let (mut least, mut most) = (REPLY_LEAST, 600);
+            let (mut least, mut most) = (REPLY_LEAST, REPLY_MOST);
             while least < most {
                 let n = (least + most).div_ceil(2);
                 match fits(&trace(ask, Some(n))) {
