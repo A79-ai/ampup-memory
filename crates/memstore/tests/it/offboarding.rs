@@ -6189,15 +6189,15 @@ async fn a_skills_revision_never_says_what_was_forgotten() {
         serde_json::from_str(&said).unwrap()
     };
     let ask = async |path: &str, body: Value| ask_of(s, path, body).await;
-    // A session that loaded the skill, then says `xback<name>`.
+    // A session opened with `task`, that loaded the skill, then says `xback<name>`.
     let begun = async |name: &str, task: &str| -> String {
         let v = ask("/sessions", json!({"task": task})).await;
         let id = v["session_id"].as_str().unwrap().to_string();
-        let skill = "User: go on\n\nClaude: on it\n  tool Skill {\"skill\":\"xrenew\"}";
+        let skill = format!("User: {task}\n\nClaude: on it\n  tool Skill {{\"skill\":\"xrenew\"}}");
         for (from, said) in [
             (0, skill),
-            (2, &format!("User: xback{name}")),
-            (4, "User: fine"),
+            (2, format!("User: xback{name}")),
+            (4, "User: fine".into()),
         ] {
             let part = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": from,
                               "conversation_to": from + 2, "conversation_so_far": said});
