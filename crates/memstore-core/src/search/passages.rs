@@ -2780,14 +2780,27 @@ async fn search_once(
     }
 
     mark!("tail ranked");
+    let mut chunks = keyword_chunks(hits.values());
     let mut out = fuse(hits.into_values().collect(), k, rank);
     mark!("fused");
+    // The chunks each hit may show ([`SHOWN_FROM`]), its own first; the one shown is chosen once their texts are read.
+    let mut rows: Vec<(usize, Passage)> = vec![];
+    for (i, h) in out.iter().enumerate() {
+        rows.push((i, h.passage.clone()));
+        let others = chunks.remove(&h.passage.episode_id).unwrap_or_default();
+        rows.extend(
+            others
+                .into_iter()
+                .filter(|p| p.chunk != h.passage.chunk)
+                .map(|p| (i, p)),
+        );
+    }
     if let Some(ds) = ds {
-        let (at, ids): (Vec<usize>, Vec<u64>) = out
+        let (at, ids): (Vec<usize>, Vec<u64>) = rows
             .iter()
             .enumerate()
-            .filter_map(|(i, h)| {
-                let place = (h.passage.episode_id.clone(), h.passage.chunk);
+            .filter_map(|(i, (_, p))| {
+                let place = (p.episode_id.clone(), p.chunk);
                 unread_texts.get(&place).map(|id| (i, *id))
             })
             .unzip();
@@ -2805,11 +2818,12 @@ async fn search_once(
                 .with_label_values(&["texts"])
                 .inc_by(n as u64);
             for (i, t) in at.into_iter().zip(texts) {
-                out[i].passage.text = t;
+                rows[i].1.text = t;
             }
             mark!(format!("{n} texts of {} hits", ids.len()));
         }
     }
+    show_most_asked(&mut out, rows, text);
     if t0.elapsed().as_millis() >= SLOW_SEARCH_MS {
         let phases: Vec<String> = took.iter().map(|(w, ms)| format!("{w} {ms:.0}")).collect();
         eprintln!(
@@ -3146,7 +3160,8 @@ async fn newest_occurrences(
 /// Reciprocal-rank fusion of the keyword and vector rankings, as for facts, over episodes: each
 /// ranks by its best chunk in each, so one long episode can't fill a ranking with its chunks.
 /// Each episode shows its best keyword chunk, else its nearest, and of chunks that score the same
-/// its first. Both rankings are of the scores scaled by the episode's recency (`rank.as_of`).
+/// its first; what a search then shows may be another of its best few ([`show_most_asked`]).
+/// Both rankings are of the scores scaled by the episode's recency (`rank.as_of`).
 /// Ties go to the stronger keyword match, then the nearer. With `rank.diverse`, the page is then
 /// picked greedily with each source kind already on it counting [`search::DIVERSITY_DECAY`] less
 /// per hit it has. At most `k`.
@@ -3224,6 +3239,54 @@ fn fuse(mut chunks: Vec<Ranked>, k: usize, rank: search::Rank) -> Vec<PassageHit
     out.into_iter()
         .map(|(passage, _, _, score)| PassageHit { passage, score })
         .collect()
+}
+
+/// Chunks of one episode a hit's shown text is chosen from ([`show_most_asked`]): its best few by keyword.
+const SHOWN_FROM: usize = 3;
+
+/// Each episode's best [`SHOWN_FROM`] chunks by keyword score.
+fn keyword_chunks<'a>(hits: impl Iterator<Item = &'a Ranked>) -> HashMap<String, Vec<Passage>> {
+    let mut by_episode: HashMap<String, Vec<(f32, &Passage)>> = HashMap::new();
+    for (p, bm25, _) in hits {
+        if let Some(b) = bm25 {
+            by_episode
+                .entry(p.episode_id.clone())
+                .or_default()
+                .push((*b, p));
+        }
+    }
+    by_episode
+        .into_iter()
+        .filter(|(_, l)| l.len() > 1)
+        .map(|(e, mut l)| {
+            l.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.chunk.cmp(&b.1.chunk)));
+            l.truncate(SHOWN_FROM);
+            (e, l.into_iter().map(|(_, p)| p.clone()).collect())
+        })
+        .collect()
+}
+
+/// Shows each hit by the chunk, of those in `rows` (a hit's place in `out`, a chunk of its episode), that holds the
+/// most of the query's informative terms, each counted once, and the earliest of those that hold as many. The keyword
+/// score that ranks the episode also counts how often a term comes, so alone it shows the part of a long answer that
+/// repeats the question's words rather than the sentence that says the fact once.
+fn show_most_asked(out: &mut [PassageHit], rows: Vec<(usize, Passage)>, query: &str) {
+    let mut terms = search::terms(query);
+    terms.retain(|t| search::informative(t));
+    let mut best: HashMap<usize, (usize, Passage)> = HashMap::new();
+    for (i, p) in rows {
+        let text = p.text.to_lowercase();
+        let held = terms.iter().filter(|t| text.contains(t.as_str())).count();
+        match best.get(&i) {
+            Some((most, b)) if (*most, -b.chunk) >= (held, -p.chunk) => {}
+            _ => {
+                best.insert(i, (held, p));
+            }
+        }
+    }
+    for (i, (_, p)) in best {
+        out[i].passage = p;
+    }
 }
 
 /// The first `k` of `ranked` (best first) picked greedily, each pick the hit with the highest
