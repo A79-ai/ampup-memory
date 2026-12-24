@@ -412,9 +412,9 @@ pub(crate) async fn replayed(backend: &str, model: &str, body: &str) -> Option<S
     let read = sink.op.read(&at);
     let b = tokio::time::timeout(std::time::Duration::from_secs(WRITE_SECS), read)
         .await
-        .ok()?
         .ok()?;
-    let v: Value = serde_json::from_slice(&b.to_vec()).ok()?;
+    crate::loads::read_as("training log replies", b.as_ref().map_or(0, |b| b.len()));
+    let v: Value = serde_json::from_slice(&b.ok()?.to_vec()).ok()?;
     let whole = matches!(
         v["finish"].as_str(),
         Some("stop" | "end_turn" | "stop_sequence")
@@ -660,7 +660,9 @@ impl Markers {
             let Some((role, call)) = p[6].split_once('.') else {
                 continue;
             };
-            let body: Value = match self.sink.op.read(path).await {
+            let read = self.sink.op.read(path).await;
+            crate::loads::read_as("training log markers", read.as_ref().map_or(0, |b| b.len()));
+            let body: Value = match read {
                 Ok(b) => serde_json::from_slice(&b.to_vec()).unwrap_or_default(),
                 Err(_) => continue,
             };
@@ -832,7 +834,9 @@ pub async fn calls(scope: &Scope) -> Result<Vec<Logged>> {
         if p.len() != 6 || p[2] == BY {
             continue;
         }
-        let Ok(b) = sink.op.read(&path).await else {
+        let read = sink.op.read(&path).await;
+        crate::loads::read_as("training log calls", read.as_ref().map_or(0, |b| b.len()));
+        let Ok(b) = read else {
             continue;
         };
         let Ok(v) = serde_json::from_slice::<Value>(&b.to_vec()) else {

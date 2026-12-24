@@ -517,7 +517,9 @@ impl Lease {
     /// never two writers on a guess.
     async fn lapsed(&self, op: &opendal::Operator, n: u64) -> Result<bool> {
         let read = |path: String| async move {
-            match op.read(&path).await {
+            let read = op.read(&path).await;
+            crate::loads::read_as("writer leases", read.as_ref().map_or(0, |b| b.len()));
+            match read {
                 Ok(b) => Ok(Some(b.to_vec())),
                 Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(anyhow::Error::from(e).context(format!("read {path}"))),

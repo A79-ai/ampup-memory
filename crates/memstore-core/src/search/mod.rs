@@ -1856,6 +1856,47 @@ pub(crate) fn session() -> Arc<lance::session::Session> {
     turns::own_session().unwrap_or_else(|| SESSION.read().unwrap().clone())
 }
 
+/// What an object store that index files were opened through has counted since last asked: read requests and their bytes.
+type Counter = Box<dyn Fn() -> (u64, u64) + Send>;
+
+/// The counters of the object stores index files were opened through ([`open_ds`]). A counter outlives its store: a
+/// worker closes its indexes after each round, before anyone asks what the round read.
+static STORES: std::sync::Mutex<Vec<(std::sync::Weak<lance::io::ObjectStore>, Counter)>> =
+    std::sync::Mutex::new(vec![]);
+
+/// Keeps the counter of the object store `ds` was opened through, for [`index_reads`].
+async fn count_reads(ds: &Dataset) {
+    let Ok(store) = ds.object_store(None).await else {
+        return;
+    };
+    let mut stores = STORES.lock().unwrap();
+    if stores
+        .iter()
+        .any(|(s, _)| s.as_ptr() == Arc::as_ptr(&store))
+    {
+        return;
+    }
+    let tracker = store.io_tracker().clone();
+    let counter = move || {
+        let s = tracker.incremental_stats();
+        (s.read_iops, s.read_bytes)
+    };
+    stores.push((Arc::downgrade(&store), Box::new(counter)));
+}
+
+/// The read requests of the search indexes' files since last asked, and their bytes, as Lance counts them (a listing
+/// is one).
+pub(crate) fn index_reads() -> (u64, u64) {
+    let mut stores = STORES.lock().unwrap();
+    // Asked before its counter is read: a store that closes in between is read once more next time.
+    let open: Vec<bool> = stores.iter().map(|(s, _)| s.strong_count() > 0).collect();
+    let read = stores.iter().map(|(_, count)| count());
+    let read = read.fold((0, 0), |(n, bytes), r| (n + r.0, bytes + r.1));
+    let mut open = open.into_iter();
+    stores.retain(|_| open.next().unwrap_or(true));
+    read
+}
+
 static SESSION: std::sync::LazyLock<std::sync::RwLock<Arc<lance::session::Session>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(new_session()));
 
@@ -2257,12 +2298,14 @@ pub(crate) async fn open_ds(uri: &str) -> lance::Result<Dataset> {
 async fn open_ds_at(uri: &str, version: Option<u64>) -> lance::Result<Dataset> {
     crate::cell::check_uri(uri).map_err(|e| lance::Error::invalid_input_source(Box::new(e)))?;
     let b = lance::dataset::builder::DatasetBuilder::from_uri(uri).with_session(session());
-    match version {
+    let ds = match version {
         Some(v) => b.with_version(v),
         None => b,
     }
     .load()
-    .await
+    .await?;
+    count_reads(&ds).await;
+    Ok(ds)
 }
 
 /// Whether an index write failed for a reason trying again can clear: a storage request that broke off or

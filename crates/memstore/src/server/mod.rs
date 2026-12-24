@@ -2503,6 +2503,9 @@ pub async fn serve_with(
             if let Some(r) = crate::loads::report() {
                 eprintln!("catalog in the last minute: {r}");
             }
+            if let Some(r) = crate::loads::report_reads() {
+                eprintln!("storage in the last minute: {r}");
+            }
             if let Some(r) = st.limiter.hooks_report() {
                 eprintln!("hooks in the last minute: {r}");
             }
