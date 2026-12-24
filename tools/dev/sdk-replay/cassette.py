@@ -92,22 +92,27 @@ def recording(path: Path, home: Path) -> Iterator[None]:
     finally:
         _subprocess.SubprocessCLITransport = original
         _oneshot.SubprocessCLITransport = original
-        transcripts = {}
-        for f in sorted((home / ".claude" / "projects").rglob("*.jsonl")):
-            transcripts[str(f.relative_to(home))] = "".join(_kept(line) + "\n" for line in f.read_text().splitlines())
-        text = json.dumps({"home": HOME, "cwd": CWD, "started": rec.wall, "events": rec.events,
-                           "transcripts": transcripts}, indent=1)
-        # Paths become placeholders, so a recording carries nothing of the machine it was made on; one that still
-        # names the user or their home isn't kept (a CLAUDE.md or skill above the run's folder was loaded, say).
-        for real, mark, dashed in ((str(home), HOME, HOME_DASHED), (os.getcwd(), CWD, CWD_DASHED)):
-            for form in sorted({real, os.path.realpath(real), real.removeprefix("/private")}, key=len, reverse=True):
-                text = text.replace(json.dumps(form)[1:-1], mark).replace(form.replace("/", "-"), dashed)
-        account = pwd.getpwuid(os.getuid())  # the real account: a run's HOME is its own folder
-        for leak in {account.pw_dir, account.pw_name, getpass.getuser()}:
-            if leak and len(leak) > 2 and leak in text:
-                raise RuntimeError(f"the recording names {leak!r}: run it from a folder outside the home folder")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        save(path, home, rec.wall, rec.events)
+
+
+def save(path: Path, home: Path, started: float, events: list[dict[str, Any]]) -> None:
+    """Write a recording to `path`: its messages, and the transcripts under `home`'s Claude config."""
+    transcripts = {}
+    for f in sorted((home / ".claude" / "projects").rglob("*.jsonl")):
+        transcripts[str(f.relative_to(home))] = "".join(_kept(line) + "\n" for line in f.read_text().splitlines())
+    text = json.dumps({"home": HOME, "cwd": CWD, "started": started, "events": events,
+                       "transcripts": transcripts}, indent=1)
+    # Paths become placeholders, so a recording carries nothing of the machine it was made on; one that still
+    # names the user or their home isn't kept (a CLAUDE.md or skill above the run's folder was loaded, say).
+    for real, mark, dashed in ((str(home), HOME, HOME_DASHED), (os.getcwd(), CWD, CWD_DASHED)):
+        for form in sorted({real, os.path.realpath(real), real.removeprefix("/private")}, key=len, reverse=True):
+            text = text.replace(json.dumps(form)[1:-1], mark).replace(form.replace("/", "-"), dashed)
+    account = pwd.getpwuid(os.getuid())  # the real account: a run's HOME is its own folder
+    for leak in {account.pw_dir, account.pw_name, getpass.getuser()}:
+        if leak and len(leak) > 2 and leak in text:
+            raise RuntimeError(f"the recording names {leak!r}: run it from a folder outside the home folder")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
 
 
 class ReplayTransport(Transport):
@@ -276,83 +281,103 @@ def _connections(events: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return out
 
 
+class Player:
+    """A recording being played back: its connections in order, and its transcripts restored under `home` as Claude
+    Code had written them by each message. `state` is where it has got to, for the next of several processes that
+    play one recording."""
+
+    def __init__(self, path: Path, home: Path, state: dict[str, Any] | None = None) -> None:
+        raw = path.read_text().replace(CWD, json.dumps(os.getcwd())[1:-1])
+        raw = raw.replace(CWD_DASHED, os.getcwd().replace("/", "-")).replace(HOME_DASHED, str(home).replace("/", "-"))
+        cassette = json.loads(raw)
+        state = state or {}
+        self.home, self.old = home, cassette["home"]
+        self.problems: list[str] = []
+        self.started = float(cassette.get("started") or time.time())
+        self.lines = {
+            rel: text.replace(self.old, str(home)).splitlines() for rel, text in cassette["transcripts"].items()
+        }
+        self.written: dict[str, int] = state.get("written") or dict.fromkeys(self.lines, 0)
+        # (recorded time, replay time) of each recorded message as it was replayed: a transcript entry is dated on
+        # the replay's clock at the replay time of the last message recorded before it, plus the gap between them. A
+        # replay runs faster than its recording, so one shift for all would date a resumed run's earlier entries
+        # after its start, and the second run would count them again.
+        self.marks: list[tuple[float, float]] = [(a, b) for a, b in state.get("marks", [])]
+        self.clock: float | None = state.get("clock")  # the replay's start, matched to the recorded one
+        self.conns = _connections(cassette["events"])
+        self.first_at = float(self.conns[0][0]["at"]) if self.conns else 0.0
+        self.opened = int(state.get("opened", 0))
+        self.next_open = float("inf")  # when the next connection opens: a connection's end writes up to it
+
+    def state(self) -> dict[str, Any]:
+        return {"written": self.written, "marks": self.marks, "clock": self.clock, "opened": self.opened}
+
+    def open(self) -> ReplayTransport:
+        """The next connection."""
+        if self.opened >= len(self.conns):
+            self.problems.append("the SDK started more connections than the recording holds")
+            return ReplayTransport([], self._remap, self.problems)
+        conn = self.conns[self.opened]
+        self.opened += 1
+        self.clock = self.clock or time.time()
+        at = self.started + float(conn[0]["at"])
+        self.marks.append((at, time.time()))
+        self._write(at)
+        later = self.conns[self.opened:]
+        self.next_open = self.started + float(later[0][0]["at"]) if later else float("inf")
+        return ReplayTransport(conn, self._remap, self.problems, self._mark, self._due)
+
+    def unopened(self) -> int:
+        return len(self.conns) - self.opened
+
+    def _mark(self, at: float | None) -> None:
+        """A recorded message replayed now (`at`, recorded seconds), or its connection done (None): the transcripts
+        then hold what Claude Code had written by then, as hooks and readers read them as the run goes."""
+        if at is None:
+            self._write(self.next_open)
+            return
+        self.marks.append((self.started + at, time.time()))
+        self._write(self.started + at)
+
+    def _due(self, at: float) -> float:
+        # FAST=1 replays as fast as the SDK takes it: a run that follows another closer than it did when recorded.
+        return self.clock + (at - self.first_at) if self.clock and not os.environ.get("FAST") else 0.0
+
+    def _write(self, until: float) -> None:
+        """Append to each transcript, in order, its lines dated up to `until` (recorded time) not yet written."""
+        for rel, all_lines in self.lines.items():
+            n = self.written[rel]
+            new = []
+            while n < len(all_lines) and _dated(all_lines[n]) <= until:
+                new.append(_shifted(all_lines[n], self.marks))
+                n += 1
+            if new:
+                f = self.home / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                with f.open("a") as fh:
+                    fh.write("\n".join(new) + "\n")
+                self.written[rel] = n
+
+    def _remap(self, msg: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(json.dumps(msg).replace(self.old, str(self.home)))
+
+
 @contextlib.contextmanager
 def replaying(path: Path, home: Path) -> Iterator[list[str]]:
     """Play `path` back to every SDK run inside the block; its transcripts are restored under `home`. Yields the
     problems found (writes the SDK never made, or made with no counterpart), filled in as the block runs."""
-    raw = path.read_text().replace(CWD, json.dumps(os.getcwd())[1:-1])
-    raw = raw.replace(CWD_DASHED, os.getcwd().replace("/", "-")).replace(HOME_DASHED, str(home).replace("/", "-"))
-    cassette = json.loads(raw)
-    old = cassette["home"]
-    started = float(cassette.get("started") or time.time())
-    texts = {rel: text.replace(old, str(home)) for rel, text in cassette["transcripts"].items()}
-    # (recorded time, replay time) of each recorded message as it was replayed: a transcript entry is dated on the
-    # replay's clock at the replay time of the last message recorded before it, plus the gap between them. A replay
-    # runs faster than its recording, so one shift for all would date a resumed run's earlier entries after its
-    # start, and the second run would count them again.
-    marks: list[tuple[float, float]] = []
-
-    def mark(at: float | None) -> None:
-        """A recorded message replayed now (`at`, recorded seconds), or its connection done (None): the transcripts
-        then hold what Claude Code had written by then, as hooks and readers read them as the run goes."""
-        if at is None:
-            write(next_open[0])
-            return
-        marks.append((started + at, time.time()))
-        write(started + at)
-
-    clock: list[float] = []  # the replay's start, matched to the first connection's recorded open
-
-    def due(at: float) -> float:
-        # FAST=1 replays as fast as the SDK takes it: a run that follows another closer than it did when recorded.
-        return clock[0] + (at - first_at) if clock and not os.environ.get("FAST") else 0.0
-
-    lines = {rel: text.splitlines() for rel, text in texts.items()}
-    written = dict.fromkeys(lines, 0)
-    next_open = [float("inf")]  # recorded time the next connection opens: a connection's end writes up to it
-
-    def write(until: float) -> None:
-        """Append to each transcript, in order, its lines dated up to `until` (recorded time) not yet written."""
-        for rel, all_lines in lines.items():
-            n = written[rel]
-            new = []
-            while n < len(all_lines) and _dated(all_lines[n]) <= until:
-                new.append(_shifted(all_lines[n], marks))
-                n += 1
-            if new:
-                f = home / rel
-                f.parent.mkdir(parents=True, exist_ok=True)
-                with f.open("a") as fh:
-                    fh.write("\n".join(new) + "\n")
-                written[rel] = n
-
-    def remap(msg: dict[str, Any]) -> dict[str, Any]:
-        return json.loads(json.dumps(msg).replace(old, str(home)))
-
-    problems: list[str] = []
-    conns = _connections(cassette["events"])
-    first_at = float(conns[0][0]["at"]) if conns else 0.0
+    player = Player(path, home)
     original = _subprocess.SubprocessCLITransport
 
     def factory(*_args: Any, **_kwargs: Any) -> ReplayTransport:
-        if not conns:
-            problems.append("the SDK started more connections than the recording holds")
-            return ReplayTransport([], remap, problems)
-        conn = conns.pop(0)
-        if not clock:
-            clock.append(time.time())
-        marks.append((started + float(conn[0]["at"]), time.time()))
-        write(started + float(conn[0]["at"]))
-        next_open[0] = started + float(conns[0][0]["at"]) if conns else float("inf")
-        return ReplayTransport(conn, remap, problems, mark, due)
+        return player.open()
 
     _subprocess.SubprocessCLITransport = factory  # type: ignore[assignment, misc]
     _oneshot.SubprocessCLITransport = factory  # type: ignore[assignment, misc]
     try:
-        yield problems
+        yield player.problems
     finally:
         _subprocess.SubprocessCLITransport = original
         _oneshot.SubprocessCLITransport = original
-        if conns:
-            problems.append(f"{len(conns)} recorded connection(s) were never opened")
-
+        if player.unopened():
+            player.problems.append(f"{player.unopened()} recorded connection(s) were never opened")

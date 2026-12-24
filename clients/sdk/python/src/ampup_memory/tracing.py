@@ -31,10 +31,10 @@ from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace import Event, ReadableSpan, Span, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
-from opentelemetry.trace import SpanContext, SpanKind
+from opentelemetry.trace import SpanContext, SpanKind, Status, StatusCode
 
 log = logging.getLogger(__name__)
 
@@ -92,7 +92,7 @@ class _WholeRuns(SpanProcessor):
                 return
         if not top:
             for s in [*(held or []), span]:
-                self._export.on_end(s)
+                self._emit(s)
             return
         done = self._ends.submit(self._send, held or [], span)
         with self._lock:
@@ -106,7 +106,11 @@ class _WholeRuns(SpanProcessor):
             log.warning("AmpUp Memory: trace sent as traced: %s", e)
             spans = [*held, top]
         for s in spans:
-            self._export.on_end(s)
+            self._emit(s)
+
+    def _emit(self, span: ReadableSpan) -> None:
+        """The one way out: every span, whatever held it or traced it, without what is hidden."""
+        self._export.on_end(_scrubbed(span))
 
     def _settled(self, done: Future[None]) -> None:
         with self._lock:
@@ -125,7 +129,7 @@ class _WholeRuns(SpanProcessor):
             held, self._held = self._held, {}
         for spans in held.values():
             for s in spans:
-                self._export.on_end(s)
+                self._emit(s)
         return self._export.force_flush(timeout_millis)
 
 
@@ -287,7 +291,7 @@ def _model_calls(
         if first is not None:
             attrs["llm.time_to_first_token_ms"] = max(0, round((first - min(times)) * 1000))
         for i, x in enumerate(came):
-            role, text = _said(x["message"])
+            role, text = _said_to(x)
             attrs[f"llm.input_messages.{i}.message.role"] = role
             attrs[f"llm.input_messages.{i}.message.content"] = text
         parts = [b for x in lines for b in (x["message"].get("content") or []) if isinstance(b, dict)]
@@ -296,9 +300,9 @@ def _model_calls(
         for j, b in enumerate(p for p in parts if p.get("type") == "tool_use"):
             attrs[f"llm.output_messages.0.message.tool_calls.{j}.tool_call.id"] = str(b.get("id"))
             attrs[f"llm.output_messages.0.message.tool_calls.{j}.tool_call.function.name"] = str(b.get("name"))
-            attrs[f"llm.output_messages.0.message.tool_calls.{j}.tool_call.function.arguments"] = json.dumps(
-                b.get("input"), default=str
-            )[:_TEXT]
+            attrs[f"llm.output_messages.0.message.tool_calls.{j}.tool_call.function.arguments"] = (
+                _REDACTED if _hidden("hide_inputs") else json.dumps(b.get("input"), default=str)[:_TEXT]
+            )
         u = m["usage"]
         write = int(u.get("cache_creation_input_tokens") or 0)
         creation = u.get("cache_creation")
@@ -430,9 +434,8 @@ def _hook_spans(hooks: list[dict[str, Any]], spans: list[ReadableSpan], top: Rea
             f"{h['event']} hook", tools.get(h.get("tool_use_id") or "", top.context), top, attrs, h["start"], h["end"]
         )
         if h.get("error"):
-            from opentelemetry.trace import Status, StatusCode
-
-            span = _copy(span, status=Status(StatusCode.ERROR, h["error"]))
+            kind = {"error.type": h["error"].split(":")[0]}  # said even where what it said is hidden
+            span = _copy(span, attrs={**attrs, **kind}, status=Status(StatusCode.ERROR, h["error"]))
         out.append(span)
     return out
 
@@ -476,14 +479,45 @@ def _masked(attrs: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _hidden_outputs() -> bool:
-    """Whether OpenInference's settings (`OPENINFERENCE_HIDE_OUTPUTS`) keep what was returned out of spans: then a
-    hook's failure says its exception's type, not its message."""
+_REDACTED = "__REDACTED__"  # as OpenInference writes it
+
+
+def _hidden(what: str) -> bool:
+    """Whether OpenInference's settings keep `what` out of spans: `hide_inputs` (`OPENINFERENCE_HIDE_INPUTS`) or
+    `hide_outputs`. They mask by an attribute's name; a tool's arguments, in the call that asked for it, are an input
+    all the same, and its result, in the call it went to, an output, as is a hook's failure."""
     try:
         from openinference.instrumentation import TraceConfig
     except ImportError:
         return False
-    return bool(TraceConfig().hide_outputs)
+    return bool(getattr(TraceConfig(), what))
+
+
+def _scrubbed(span: ReadableSpan) -> ReadableSpan:
+    """A span without what an instrumentor leaves in it where inputs or outputs are hidden: a tool's arguments (its
+    own span's `tool.parameters`, a message's tool calls), and what it failed with (its status and its events, of
+    which an exception's type stays)."""
+    attrs = dict(span.attributes or {})
+    arguments = [k for k in attrs if k == "tool.parameters" or k.endswith(".tool_call.function.arguments")]
+    if arguments and _hidden("hide_inputs"):
+        span = _copy(span, attrs={**attrs, **dict.fromkeys(arguments, _REDACTED)})
+    if (span.events or span.status.description) and _hidden("hide_outputs"):
+        kinds = [(e, (e.attributes or {}).get("exception.type")) for e in span.events]
+        events = [Event(e.name, {"exception.type": kind} if kind else {}, e.timestamp) for e, kind in kinds]
+        span = _copy(span, status=Status(span.status.status_code), events=events)
+    return span
+
+
+def _said_to(entry: dict[str, Any]) -> tuple[str, str]:
+    """What came to a model call (`_said`), without a tool's result or a sub-agent's report where outputs are
+    hidden."""
+    message = entry["message"]
+    role, text = _said(message)
+    content = message.get("content")
+    output = (entry.get("origin") or {}).get("kind") == "task-notification" or any(
+        isinstance(b, dict) and b.get("type") == "tool_result" for b in (content if isinstance(content, list) else [])
+    )
+    return role, _REDACTED if output and _hidden("hide_outputs") else text
 
 
 def _said(message: dict[str, Any]) -> tuple[str, str]:
@@ -556,15 +590,17 @@ def _with_usage(span: ReadableSpan, usage: dict[str, Any]) -> ReadableSpan:
 _KEEP: Any = object()
 
 
-def _copy(span: ReadableSpan, *, attrs: Any = _KEEP, parent: Any = _KEEP, status: Any = _KEEP) -> ReadableSpan:
-    """A copy of `span` with other attributes, parent or status."""
+def _copy(
+    span: ReadableSpan, *, attrs: Any = _KEEP, parent: Any = _KEEP, status: Any = _KEEP, events: Any = _KEEP
+) -> ReadableSpan:
+    """A copy of `span` with other attributes, parent, status or events."""
     return ReadableSpan(
         name=span.name,
         context=span.context,
         parent=span.parent if parent is _KEEP else parent,
         resource=span.resource,
         attributes=span.attributes if attrs is _KEEP else attrs,
-        events=span.events,
+        events=span.events if events is _KEEP else events,
         links=span.links,
         kind=span.kind,
         status=span.status if status is _KEEP else status,
@@ -645,6 +681,8 @@ def _noted_result(data: dict[str, Any]) -> None:
             _totals.pop(next(iter(_totals)))
     record = {k: data.get(k) for k in ("num_turns", "duration_ms", "stop_reason", "subtype", "is_error")}
     record.update(now)
+    if before and now["cost_usd"] < before["cost_usd"]:
+        before = None  # `/clear` sets a session's totals back
     record["since"] = "last" if before else "start"
     if before:
         record["cost_usd"] = round(now["cost_usd"] - before["cost_usd"], 9)
@@ -666,7 +704,7 @@ def _traced_hook(callback: Any) -> Any:
         try:
             return await callback(input, tool_use_id, context)
         except BaseException as e:
-            error = type(e).__name__ if _hidden_outputs() else f"{type(e).__name__}: {e}"[:300]
+            error = type(e).__name__ if _hidden("hide_outputs") else f"{type(e).__name__}: {e}"[:300]
             raise
         finally:
             said = input if isinstance(input, dict) else {}

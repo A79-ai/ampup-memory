@@ -14,6 +14,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./tracing": {
+      "types": "./dist/tracing.d.ts",
+      "default": "./dist/tracing.js"
+    },
     "./integrations/ai-sdk": {
       "types": "./dist/integrations/ai-sdk.d.ts",
       "default": "./dist/integrations/ai-sdk.js"

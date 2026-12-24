@@ -31,6 +31,11 @@ tools/dev/sdk-replay/drive.sh replay oneshot          # resume, resume_fork: dri
 and the trace to export, then runs `check.py`, which prints the counts on both sides and a `DIFF:` line for each that
 disagrees (exit 1). A dylib build also needs `DYLD_LIBRARY_PATH` (or `LD_LIBRARY_PATH`) set as for `cargo run`.
 
+`TS=clients/sdk/typescript tools/dev/sdk-replay/drive.sh replay oneshot` drives the same scenarios through the
+TypeScript SDK (built, with its packages installed: `npm ci` there): `ts/run.mjs` is the program, and `ts/claude.py`
+is what the SDK runs in place of Claude Code. It plays the same recordings, unless `cassettes/ts/` has one of its own.
+To record one, set `CLAUDE` to the real `claude`.
+
 Scenarios import the SDK before `tracing.instrument()`, as an app does; `INSTRUMENT_FIRST=1` imports them after it,
 to see the trace a `query()` run gets once it is traced at all.
 

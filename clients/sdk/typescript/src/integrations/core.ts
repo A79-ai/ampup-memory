@@ -90,7 +90,7 @@ export async function runStart(path?: string | null): Promise<RunStart> {
   return { ends, at };
 }
 
-async function subagentFiles(path: string): Promise<string[]> {
+export async function subagentFiles(path: string): Promise<string[]> {
   const subs = join(dirname(path), basename(path, extname(path)), "subagents");
   const names = (await readdir(subs).catch(() => [] as string[])).filter((n) => n.endsWith(".jsonl")).sort();
   return names.map((n) => join(subs, n));
@@ -112,7 +112,7 @@ async function readFrom(f: string, start?: RunStart | null): Promise<Json[]> {
 }
 
 /** A transcript's entries; a line that isn't one (the last, half written) left out. */
-function lines(text: string): Json[] {
+export function lines(text: string): Json[] {
   const out: Json[] = [];
   for (const line of text.split("\n")) {
     try {
