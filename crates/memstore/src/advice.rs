@@ -1486,6 +1486,31 @@ enum Source {
     Decided,
 }
 
+/// The answer run `id` is of: a graded request's run is named by its session's and where it starts (`<session>#<at>`,
+/// [`task_runs`]).
+fn answer_of(id: &str) -> &str {
+    id.split('#').next().unwrap_or(id)
+}
+
+/// The answers `runs` are of, each once: what a call that shows them is filed under in the training log, where a
+/// forget looks for a session's by the session's own id ([`crate::sessions::unlog`]).
+fn answers_of<'a>(runs: impl Iterator<Item = &'a Run>) -> Vec<&'a str> {
+    let mut of = vec![];
+    for r in runs {
+        if !of.contains(&r.answer()) {
+            of.push(r.answer());
+        }
+    }
+    of
+}
+
+impl Run {
+    /// The answer it is of ([`answer_of`]).
+    fn answer(&self) -> &str {
+        answer_of(&self.id)
+    }
+}
+
 /// One rewarded run, as the advisor sees it.
 struct Run {
     id: String,
@@ -2151,9 +2176,7 @@ async fn runs_and_overrides(
         })
         .collect();
     for r in &mut runs {
-        // A graded request's run is named by its session and where it starts.
-        let of = r.id.split('#').next().unwrap_or_default();
-        r.read = read.get(of).cloned().unwrap_or_default();
+        r.read = read.get(r.answer()).cloned().unwrap_or_default();
     }
     Ok((runs, overrides))
 }
@@ -3773,7 +3796,7 @@ async fn sort(
             // short (the model stopped before its JSON closed, or the body that came back isn't whole JSON) is the
             // batch's size, not its runs: the batch is sorted again as two halves, before what comes after it. A
             // batch the content filter stopped part way is halved too, which narrows it to the runs it objects to.
-            let ids: Vec<&str> = batch.iter().map(|r| r.id.as_str()).collect();
+            let ids = answers_of(batch.iter().copied());
             let log = train_log::Ctx::new("advice_sort", scope, json!({"run_ids": ids}));
             let (asked, short) = match log
                 .run(with_prompt(
@@ -3989,7 +4012,7 @@ async fn sort_decided<'a>(
         return (batch.to_vec(), 0);
     }
     let texts: Vec<String> = situations.iter().map(|(_, t)| t.clone()).collect();
-    let ids: Vec<&str> = batch.iter().map(|r| r.id.as_str()).collect();
+    let ids = answers_of(batch.iter().copied());
     let log = train_log::Ctx::new(
         "advice_sort_decide",
         scope,
@@ -4495,7 +4518,7 @@ async fn reflect(
         }
         // Marked as reading its run, by the answer id a graded request's run id starts with: the training log's
         // record of it goes when the run does ([`train_log`]).
-        let answer = id.split('#').next().unwrap_or(&id);
+        let answer = answer_of(&id);
         // Where the training log keeps this scope's calls, a reflection it kept is read back from it after a restart
         // instead of paid for again ([`train_log::Ctx::replays`]).
         let log =
@@ -4820,7 +4843,7 @@ async fn promote(
         "advice_promote",
         scope,
         json!({"situation": this, "people": shown.len(),
-               "run_ids": shown.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()}),
+               "run_ids": answers_of(shown.iter().copied())}),
     );
     let template = Prompt::of(
         "advice.promote",
@@ -4924,7 +4947,7 @@ async fn note(
     let log = train_log::Ctx::new(
         "advice_note",
         scope,
-        json!({"situation": this, "run_ids": shown.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        json!({"situation": this, "run_ids": answers_of(shown.iter().copied()),
                "runs_right": shown.iter().filter(|r| r.right).count(),
                "runs_wrong": shown.iter().filter(|r| !r.right).count()}),
     );
@@ -5379,7 +5402,7 @@ async fn edit(
     let log = train_log::Ctx::new(
         "advice_edit",
         scope,
-        json!({"situation": this, "run_ids": shown.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()}),
+        json!({"situation": this, "run_ids": answers_of(shown.iter().copied())}),
     );
     // Its template: the instructions and the parts of them this edit's asking used.
     let template = Prompt::of(
@@ -6976,7 +6999,10 @@ async fn learn_space_with(
         .map(|r| r.id.clone())
         .collect();
     runs.retain(|r| !apart.contains(&r.id));
-    read.extend(runs.iter().map(|r| (r.id.clone(), r.read.clone())));
+    read.extend(
+        runs.iter()
+            .map(|r| (r.answer().to_string(), r.read.clone())),
+    );
     // Main's state is pinned for each step that reads through it, never across a model call: a learn takes minutes,
     // and a state held that long keeps a replaced generation of main (a full build's) alive beside the new one. A step
     // may read a newer state than the one before it did; each reads only through its own pin, as the audience.

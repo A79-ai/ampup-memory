@@ -11,7 +11,7 @@
 use memstore::advice::{Format, Serving, Space};
 use memstore::extract;
 use memstore::people::directory::{self, Actor, Change, Settings};
-use memstore::{Principal, Scope};
+use memstore::{Principal, Scope, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A model API (OpenAI-compatible) that sorts every task into one situation, writes one note, and routes to it.
@@ -652,8 +652,12 @@ async fn a_promoted_team_note_holds_only_what_enough_peoples_notes_say() {
     unsafe { std::env::remove_var("AMPUP_MEMORY_ADVICE_TEAM") };
 }
 
+/// What [`quoting`] was asked.
+static PROMPTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+
 /// [`answer`], its note saying again what of the runs it was shown is planted there.
 fn quoting(prompt: &str) -> String {
+    PROMPTS.lock().unwrap().push(prompt.to_string());
     let note = answer(prompt);
     match prompt.starts_with("You write advice") && prompt.contains("xforgotten") {
         true => note.replace("check first", "check xforgotten first"),
@@ -662,7 +666,8 @@ fn quoting(prompt: &str) -> String {
 }
 
 /// A note written from a run its person forgets while the learn is under way isn't kept: the next learn writes it from
-/// what is left.
+/// what is left. Nor is a model asked for an account of that run's whole trace, longer than the note's writer is shown,
+/// nor shown one forgotten before, on a server whose tables are from before that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_note_written_from_what_was_forgotten_meanwhile_is_not_kept() {
     if !crate::own_process(
@@ -689,12 +694,16 @@ async fn a_note_written_from_what_was_forgotten_meanwhile_is_not_kept() {
     for (i, who) in ["alice", "bob", "carol"].into_iter().enumerate() {
         let runs: Vec<_> = (0..4)
             .map(|n| {
-                let tag = if (i, n) == (0, 1) {
-                    "xforgotten"
-                } else {
-                    "the table"
+                // Two are longer than the note's writer is shown: read whole on their own, from their start.
+                let long =
+                    |start: &str, end: &str| format!("{start} {} {end}", "read a row,".repeat(400));
+                let tag = match (i, n) {
+                    (0, 1) => long("xstartforgotten", "xforgotten"),
+                    (1, 1) => long("xstartstays", "the table"),
+                    _ => "the table".to_string(),
                 };
-                serde_json::json!({"task": format!("Rank accounts by churn for week {i}{n}"),
+                let of = if (i, n) == (2, 2) { "xbefore" } else { "week" };
+                serde_json::json!({"task": format!("Rank accounts by churn for {of} {i}{n}"),
                     "trace": format!("queried {tag}"), "outcome": "done",
                     "reward": if n == 0 { 1 } else { -1 }, "reason": "checked"})
             })
@@ -719,11 +728,19 @@ async fn a_note_written_from_what_was_forgotten_meanwhile_is_not_kept() {
     let run = traces.iter().find(|(_, t)| t.contains("xforgotten"));
     let run = &run.expect("the run's trace").0;
     let everyone = ["*".to_string()];
-    let learn = async || {
-        memstore::advice::learn(&store, &scope, &ex, &everyone, 3)
-            .await
-            .unwrap()
+    // Every read of the tables here takes the copy held, however old, unless what reads asks for them as they are.
+    let learn = async |by: &Store| {
+        let learns = memstore::advice::learn(by, &scope, &ex, &everyone, 3);
+        let hour = std::time::Duration::from_secs(3600);
+        Store::refreshing_after(hour, learns).await.unwrap()
     };
+    let behind = Store::new(store.catalog());
+    let logged = memstore::qa_log::list(&behind, &scope, None).await.unwrap();
+    behind.visibility(&scope, memstore::MAIN).await.unwrap();
+    let before = logged.iter().find(|l| l.question.contains("xbefore"));
+    let before = before.expect("a run").episodes.last().expect("its trace");
+    let forgot = store.forget(&scope, "carol", before, |_| true).await;
+    assert!(forgot.unwrap());
     // The first model call comes once the runs are read.
     let lands = async {
         let go = calls.recv().await.expect("a model is asked");
@@ -737,15 +754,20 @@ async fn a_note_written_from_what_was_forgotten_meanwhile_is_not_kept() {
             go.send(()).unwrap();
         }
     };
-    let done = tokio::select! { d = learn() => d, _ = lands => unreachable!() };
+    let done = tokio::select! { d = learn(&behind) => d, _ = lands => unreachable!() };
     assert_eq!((done.notes, done.dropped), (0, 1), "written, and not kept");
+    let asked = std::mem::take(&mut *PROMPTS.lock().unwrap());
+    let asked = |said: &str| asked.iter().any(|p| p.contains(said));
+    assert!(asked("xstartstays") && asked("for week 23"), "the control");
+    assert!(!asked("xbefore"), "a run forgotten before the learn");
+    assert!(!asked("xstartforgotten"), "the forgotten run's whole trace");
     assert!(texts("advice/work/do-it").await.is_empty());
     let go_on = async {
         while let Some(go) = calls.recv().await {
             go.send(()).unwrap();
         }
     };
-    tokio::select! { _ = learn() => {}, _ = go_on => {} }
+    tokio::select! { _ = learn(&store) => {}, _ = go_on => {} }
     let note = texts("advice/work/do-it").await;
     assert!(
         note.len() == 1 && note[0].1.contains("check first") && !note[0].1.contains("xforgotten"),
