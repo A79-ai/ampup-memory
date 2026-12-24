@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/logo.svg" alt="AmpUp Memory logo" width="96" height="96"></p>
 
-# AmpUp Memory
+# AmpUp Memory: long-term memory for AI agents
 
 [![CI](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml?query=branch%3Amain)
 [![License: Apache-2.0](https://img.shields.io/github/license/A79-ai/ampup-memory)](LICENSE)
@@ -8,9 +8,10 @@
 [![PyPI](https://img.shields.io/pypi/v/ampup-memory?label=PyPI%20ampup-memory&color=brightgreen)](https://pypi.org/project/ampup-memory/)
 [![npm](https://img.shields.io/npm/v/ampup-memory?label=npm%20ampup-memory&color=brightgreen)](https://www.npmjs.com/package/ampup-memory)
 
-Memory for AI agents: it remembers each user and what your team knows, and it learns from past runs what to do next
-time. Use it in the app you're building (Python or TypeScript) or with a coding agent such as Claude Code or Codex.
-It's open source, it runs on your laptop or in your cloud, and you don't have to grade runs to use it.
+AmpUp Memory is open-source long-term memory for AI agents and apps. It remembers each user across sessions, searches
+what your team knows, and learns from past runs what to do next time. Use it from Python, TypeScript, an HTTP API or
+MCP, or with a coding agent such as Claude Code or Codex. It runs on your laptop or in your cloud, and you don't have
+to grade runs to use it.
 
 - **In an app:** `pip install "ampup-memory[local]"`, then [save and recall per user](#add-memory-to-an-app), with no
   server to start, no account and no API key.

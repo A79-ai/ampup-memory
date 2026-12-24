@@ -1,13 +1,25 @@
 [project]
 name = "ampup-memory"
 version = "0.3.0"
-description = "A thin Python client for an AmpUp Memory server: team memory for coding agents"
+description = "AmpUp Memory: long-term memory for AI agents and apps. Remember each user across sessions, in-process or on a server"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
 dependencies = ["httpx>=0.27"]
-keywords = ["ampup", "memory", "agents", "llm", "mcp"]
+keywords = [
+  "ampup",
+  "ampup-memory",
+  "agent-memory",
+  "ai-memory",
+  "long-term-memory",
+  "llm-memory",
+  "ai-agents",
+  "llm",
+  "mcp",
+  "llamaindex",
+  "langgraph",
+]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -17,7 +29,7 @@ classifiers = [
 
 [project.optional-dependencies]
 # Memory(): the AmpUp Memory server, run in a folder of the project (its launcher downloads the server once).
-local = ["ampup-memory-cli>=0.2.0"]  # 0.2 on: the server's launcher (0.1.x is the client alone)
+local = ["ampup-memory-cli>=0.2.45"]  # the server's launcher; Memory.for_user needs a server from 0.2.45 on
 claude-agent-sdk = ["claude-agent-sdk>=0.2"]
 openai-agents = ["openai-agents>=0.26"]
 langchain = ["langchain-core>=1.0"]
@@ -45,6 +57,7 @@ tracing = [
 
 [project.urls]
 Homepage = "https://github.com/A79-ai/ampup-memory"
+Documentation = "https://docs.ampup.ai/ampup-memory/overview"
 Source = "https://github.com/A79-ai/ampup-memory/tree/main/clients/sdk/python"
 Issues = "https://github.com/A79-ai/ampup-memory/issues"
 

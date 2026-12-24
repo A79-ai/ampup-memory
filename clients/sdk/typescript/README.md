@@ -1,8 +1,8 @@
 # ampup-memory
 
-A thin TypeScript client for an [AmpUp Memory](https://github.com/A79-ai/ampup-memory) server: write what your
-team knows, search it, and get advice that improves as sessions are rewarded. One class, no codegen, and no runtime dependencies (global `fetch`,
-Node 20+).
+Long-term memory for AI agents and apps: the TypeScript client for an
+[AmpUp Memory](https://github.com/A79-ai/ampup-memory) server. Write what your team knows, search it, and get advice
+that improves as sessions are rewarded. One class, no codegen, and no runtime dependencies (global `fetch`, Node 20+).
 
 ```sh
 npm install ampup-memory
