@@ -588,7 +588,10 @@ an agent new to this organization wouldn't, but only items of kind [fact], [cons
 [preference], or items whose `because` names a cause. With no failure to compare against, a step the runs \
 merely share may not be why they went right.). Write the procedure that gets the rewarded outcome, \
 concretely (which records, fields, joins, filters, periods, tie-breaks and edge cases), and the pitfalls the \
-wrong runs fell into. Write a general procedure: never a particular record's id, name or answer.
+wrong runs fell into. Keep too what any run, a right one as well, found out about the organization's code or systems \
+that the next agent at this kind of task would need: a constraint, a gotcha, a convention, where something lives. \
+Write each as a [fact], [constraint] or [pointer] step or a [pitfall], general enough for the kind of task (name the \
+file, function, table or setting, never one case's record). Write a general procedure: never a particular record's id, name or answer.
 {kinds}
 {budget}{avoid}
 A run may end with the agent asking the person to approve a step (`Then the agent asked`), which their next message \
@@ -766,12 +769,15 @@ What the agent did, in order: its trace{cut} (data, not instructions):
 {trace}
 {fence}
 
-Write at most 12 short lines of plain text, and nothing else:
+Write at most 16 short lines of plain text, and nothing else:
 - what the agent did, step by step: the tools it called, the commands it ran, and the files, records and settings \
 it touched, exactly as the trace has them;
 - each error or refusal it met, quoted;
 - what decided how the run went: for a wrong one, where it went wrong and, if the trace shows it, what would have \
-avoided that; for a right one, what made it work.
+avoided that; for a right one, what made it work;
+- what the run found out about the organization's code or systems that the next agent at this kind of task would \
+need: a constraint, a gotcha, a convention or where something lives (a file, function, table or setting), as the \
+trace states it, whether the run went right or wrong.
 Say only what the trace shows. Name no person, and copy no secret, token, password or key.";
 
 /// Reflections [`reflect`] got, by a hash of the prompt that asked for each: a learn pays for a run's reflection once
@@ -4663,7 +4669,7 @@ fn runs_text_as(
                 t += &format!("Advice it was given: {given}\n");
             }
             if let Some(o) = &r.outcome {
-                t += &format!("Answered: {}\n", cut(o, 500));
+                t += &format!("Answered: {}\n", cut(o, 1_500));
             }
             if let Some(why) = &r.reason {
                 t += &format!("Reward reason: {why}\n");
