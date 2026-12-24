@@ -686,7 +686,7 @@ function modelCalls(entries: Entry[], parent: SpanDraft, seen: Set<string>) {
     const first = at(r.lines[0]);
     if (!Number.isNaN(first)) attrs["llm.time_to_first_token_ms"] = Math.max(0, Math.round(first - start));
     r.came.forEach((e, i) => {
-      const s = said(e.message);
+      const s = saidTo(e);
       attrs[`llm.input_messages.${i}.message.role`] = s.role;
       attrs[`llm.input_messages.${i}.message.content`] = s.text;
     });
@@ -698,7 +698,7 @@ function modelCalls(entries: Entry[], parent: SpanDraft, seen: Set<string>) {
       const key = `llm.output_messages.0.message.tool_calls.${j}.tool_call`;
       attrs[`${key}.id`] = String(b.id);
       attrs[`${key}.function.name`] = String(b.name);
-      attrs[`${key}.function.arguments`] = clip(json(b.input), TEXT);
+      attrs[`${key}.function.arguments`] = hide().inputs ? REDACTED : clip(json(b.input), TEXT);
     });
     seen.add(r.id);
     out.push({
@@ -836,10 +836,18 @@ function resultText(content: unknown): string {
   return content.map((b) => (typeof b?.text === "string" ? b.text : json(b))).join(" ");
 }
 
+/** What came to a model call. A tool's result, and a sub-agent's report, are outputs wherever they are quoted. */
+function saidTo(e: Entry): { role: string; text: string } {
+  const s = said(e.message);
+  const output = e.origin?.kind === "task-notification" || blocks(e.message).some((b) => b.type === "tool_result");
+  return output && hide().outputs ? { ...s, text: REDACTED } : s;
+}
+
 /** The first thing asked in `entries`: text from the user that is no tool's result. */
 function promptOf(entries: Entry[]): string {
   for (const e of entries) {
     if (e.type !== "user" || e.isMeta === true) continue;
+    if (e.origin?.kind === "task-notification" && hide().outputs) return REDACTED;
     const m = e.message;
     if (typeof m?.content === "string") return m.content;
     const text = blocks(m).filter((b) => b.type === "text").map((b) => b.text).join("\n");
@@ -936,17 +944,20 @@ class OtlpSink implements Sink {
   constructor(opts: TracingOptions) {
     const env = process.env;
     const base = env.OTEL_EXPORTER_OTLP_ENDPOINT;
-    this.url =
-      opts.endpoint ||
-      env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ||
-      `${(base || "http://localhost:4318").replace(/\/+$/, "")}/v1/traces`;
-    this.headers = {
-      ...headersOf(env.OTEL_EXPORTER_OTLP_HEADERS),
-      ...headersOf(env.OTEL_EXPORTER_OTLP_TRACES_HEADERS),
-      ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}),
+    const named =
+      env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT || (base ? `${base.replace(/\/+$/, "")}/v1/traces` : undefined);
+    // The environment's headers are its endpoint's (another backend's key, say): never another host's, given here.
+    const theirs = !opts.endpoint || !named || originOf(named) === originOf(opts.endpoint);
+    const to = withoutPassword(opts.endpoint || named || "http://localhost:4318/v1/traces");
+    this.url = to.url;
+    this.headers = sendable({
+      ...(to.basic ? { authorization: to.basic } : {}),
+      ...(theirs ? headersOf(env.OTEL_EXPORTER_OTLP_HEADERS) : {}),
+      ...(theirs ? headersOf(env.OTEL_EXPORTER_OTLP_TRACES_HEADERS) : {}),
+      ...(opts.token ? { authorization: `Bearer ${opts.token.trim()}` } : {}),
       ...(opts.readers ? { "x-memstore-readers": opts.readers } : {}),
       "content-type": "application/json",
-    };
+    });
     this.timeout = Number(env.OTEL_EXPORTER_OTLP_TRACES_TIMEOUT || env.OTEL_EXPORTER_OTLP_TIMEOUT) || 10_000;
     const attributes: Attributes = {
       "telemetry.sdk.name": SCOPE,
@@ -1017,7 +1028,9 @@ class OtlpSink implements Sink {
         if (after > 0) wait = after * 1000;
       } catch (e) {
         if ((e as Error).message?.startsWith("HTTP ")) throw e;
-        why = (e as Error).message;
+        // Its kind only: the message may quote what was sent, or where.
+        const { name, cause } = e as Error & { cause?: { code?: string } };
+        why = cause?.code ? `${name} (${cause.code})` : name;
       }
       if (Date.now() + wait >= deadline) throw new Error(why);
       await new Promise((done) => setTimeout(done, wait));
@@ -1027,6 +1040,42 @@ class OtlpSink implements Sink {
   async flush() {
     await Promise.all(this.sending);
   }
+}
+
+function originOf(url: string): string | undefined {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A URL's `user:password@` as the header it stands for: `fetch` takes no such URL, and says it whole in its error. */
+function withoutPassword(text: string): { url: string; basic?: string } {
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return { url: text };
+  }
+  if (!url.username && !url.password) return { url: text };
+  const who = `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`;
+  url.username = url.password = "";
+  return { url: url.href, basic: `Basic ${Buffer.from(who).toString("base64")}` };
+}
+
+/** `headers` without any `fetch` would refuse, named without its value. */
+function sendable(headers: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers).filter(([name, value]) => {
+      try {
+        return !!new Headers([[name, value]]);
+      } catch {
+        warn(`the header ${JSON.stringify(name)} has a value that can't be sent, and is left out`);
+        return false;
+      }
+    }),
+  );
 }
 
 /** `a=1,b=2` as the OpenTelemetry environment writes it (values percent-encoded). */
