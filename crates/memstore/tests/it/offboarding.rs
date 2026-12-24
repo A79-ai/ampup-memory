@@ -73,6 +73,7 @@ const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 /// does, the next look for that namespace that doesn't find it. And, once `after` holds one, runs what it holds right
 /// after the next drop of a table of that namespace.
 /// And, once `resends` is set, writes a record again as a purge comes to a table ([`Resend`]).
+/// And, once `waits` holds a table's name, says when it is next loaded, and loads it only when told to go on.
 struct DemoteMidForget {
     inner: Arc<dyn Catalog>,
     /// The demotion's writer, straight on `inner`.
@@ -92,6 +93,7 @@ struct DemoteMidForget {
     gone: std::sync::Mutex<Option<Held>>,
     absent: std::sync::Mutex<Option<Held>>,
     after: std::sync::Mutex<Option<(NamespaceIdent, After)>>,
+    waits: std::sync::Mutex<Option<(&'static str, Said, Told)>>,
 }
 
 type After = Box<dyn FnOnce() + Send>;
@@ -130,6 +132,9 @@ async fn with_fact_and_span(store: &Store, record: &Episode, tag: &str) {
     };
     store.write_otel_spans(&acme, &[span]).await.unwrap();
 }
+
+type Said = tokio::sync::oneshot::Sender<()>;
+type Told = tokio::sync::oneshot::Receiver<()>;
 
 impl std::fmt::Debug for DemoteMidForget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -222,6 +227,14 @@ impl Catalog for DemoteMidForget {
         };
         if let Some((record, n)) = again {
             with_fact_and_span(&self.store, &record, &format!("xqagain{n}x")).await;
+        }
+        let held = {
+            let mut waits = self.waits.lock().unwrap();
+            waits.take_if(|(name, ..)| *name == table.name())
+        };
+        if let Some((_, said, told)) = held {
+            let _ = said.send(());
+            let _ = told.await;
         }
         let loaded = self.inner.load_table(table).await?;
         let due = {
@@ -824,6 +837,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         gone: Default::default(),
         absent: Default::default(),
         after: Default::default(),
+        waits: Default::default(),
     });
     // The operator's admin key, and a plain file key the keys file gives alice's name.
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
@@ -5023,6 +5037,7 @@ async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
         gone: Default::default(),
         absent: Default::default(),
         after: Default::default(),
+        waits: Default::default(),
     });
     let store = Store::new(served.clone());
     let acme = Scope::org("acme").unwrap();
@@ -6112,7 +6127,7 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
 }
 
 /// The reviser's answer: a rule for each session it is shown whose conversation has a word starting `xback`, saying
-/// the rest of that word after `xlearned`; and one for the newest shown without its task, saying how many are.
+/// the rest of that word after `xlearned`.
 fn learned(prompt: &str) -> String {
     if !prompt.starts_with("You maintain the rule ledger") {
         return "noted".into();
@@ -6129,12 +6144,7 @@ fn learned(prompt: &str) -> String {
         )
     };
     // Each session is an object of its own in the evidence.
-    let mut ops: Vec<Value> = prompt.split("\n    {\n").filter_map(rule).collect();
-    let bare = |of: &&str| of.contains("\"session\": \"") && of.contains("\"task\": \"\"");
-    let shown: Vec<&str> = prompt.split("\n    {\n").filter(bare).collect();
-    if let Some(of) = shown.first() {
-        ops.extend(rule(&format!("{of} xbackbare{}", shown.len())));
-    }
+    let ops: Vec<Value> = prompt.split("\n    {\n").filter_map(rule).collect();
     json!({"summary": "rules", "ops": ops}).to_string()
 }
 
@@ -6166,18 +6176,19 @@ async fn a_skills_revision_never_says_what_was_forgotten() {
         std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600");
     }
     let dir = tempfile::tempdir().unwrap();
-    let (servers, store) = platform_servers(dir.path(), 1).await;
+    let (servers, store) = platform_servers(dir.path(), 2).await;
     let s = servers[0].as_str();
     let user = [
         ("x-memstore-tenant", "t_revised"),
         ("x-memstore-user", "u1"),
     ];
-    let ask = async |path: &str, body: Value| -> Value {
+    let ask_of = async |s: &str, path: &str, body: Value| -> Value {
         let (status, said) =
             platform_call(s, Method::POST, path, ACME_KEY, &user, Some(&body)).await;
         assert_eq!(status, 200, "{path}: {said}");
         serde_json::from_str(&said).unwrap()
     };
+    let ask = async |path: &str, body: Value| ask_of(s, path, body).await;
     // A session that loaded the skill, then says `xback<name>`.
     let begun = async |name: &str, task: &str| -> String {
         let v = ask("/sessions", json!({"task": task})).await;
@@ -6216,13 +6227,14 @@ async fn a_skills_revision_never_says_what_was_forgotten() {
     let doc = crate::advice_versions::doc(key, text);
     let skill = rs::Skill::of_document(key, doc.episode_id.clone(), 1, text.as_bytes()).unwrap();
     now().commit(&scope, "test", &[doc], &[]).await.unwrap();
-    let forget = async |id: &str, part: &str| {
+    let forget_on = async |s: &str, id: &str, part: &str| {
         let all = now().current_episodes(&scope).await.unwrap();
         let of = format!("sessions/{id}/conversation/{part}");
         let part = all.values().find(|e| e.document.as_deref() == Some(&of));
         let part = part.expect("a part").episode_id.clone();
-        ask("/forget", json!({"episode_id": part})).await;
+        ask_of(s, "/forget", json!({"episode_id": part})).await;
     };
+    let forget = async |id: &str, part: &str| forget_on(s, id, part).await;
     let revise = async || {
         let (store, who) = (now(), memstore::skill_dream::engine());
         memstore::skill_dream::revise(&store, &scope, &who, &reviser, &skill, true, false).await
@@ -6273,23 +6285,187 @@ async fn a_skills_revision_never_says_what_was_forgotten() {
         "{said}"
     );
 
-    // One whose record isn't kept, some of it forgotten as it ended: its revision rests on each part that is left.
-    let bare = begun("bare", "draft the renewal").await;
+    // One whose record isn't kept, some of it forgotten on another server as it ended here: its revision rests on each
+    // part that is left.
+    let bare = begun("bare", "xbackfour").await;
     ask(
         "/sessions/end",
         json!({"session_id": bare, "outcome": "sent"}),
     )
     .await;
-    forget(&bare, second).await;
+    forget_on(&servers[1], &bare, second).await;
     memstore::sessions::flush().await.unwrap();
     let all = memstore::sessions::list(&now(), &scope).await.unwrap();
     let row = all.iter().find(|l| l.answer_id == bare).expect("listed");
     assert!(row.episodes.is_empty(), "{:?}", row.episodes);
+    let part = row.session.as_ref().unwrap();
+    let used = part.ended_at.is_some() && !part.skills.is_empty();
+    assert!(used, "not of a use of the skill: {row:?}");
     revise().await.unwrap();
     let said = read().await.expect("a revision");
-    assert!(said.contains("xlearnedbare3"), "the control: {said}");
+    assert!(said.contains("xlearnedfour"), "the control: {said}");
     forget(&bare, first).await;
     assert_eq!(read().await, None, "an earlier part of it was forgotten");
+}
+
+/// What the reviser was asked since a test last cleared it ([`shown_and_learned`]).
+static SHOWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+
+/// [`learned`], each prompt kept in [`SHOWN`].
+fn shown_and_learned(prompt: &str) -> String {
+    SHOWN.lock().unwrap().push(prompt.into());
+    learned(prompt)
+}
+
+/// An admin's request for a skill's review, under way when another server takes a forget: the model is shown nothing of
+/// what was forgotten, though the request read the memory before it. The session beside it is shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_under_way_shows_no_model_what_was_forgotten() {
+    if !crate::own_process("offboarding::a_review_under_way_shows_no_model_what_was_forgotten") {
+        return;
+    }
+    let url = crate::isolation::chat_stand_in(shown_and_learned).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_ADVICE_ROUTE", "off"),
+            ("AMPUP_MEMORY_COMPILE", "off"),
+            ("AMPUP_MEMORY_DREAM", "off"),
+            ("AMPUP_MEMORY_DECIDE", "off"),
+            ("AMPUP_MEMORY_MODEL_CACHE", "off"),
+            ("AMPUP_MEMORY_SESSION_SWEEP_SECS", "36000"),
+            ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600"),
+            // No table is loaded again behind a read.
+            ("AMPUP_MEMORY_MAX_STALENESS_MS", "600000"),
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", &url),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let catalog = platform::local_dir(dir.path()).await.unwrap();
+    let held = Arc::new(DemoteMidForget {
+        inner: catalog.clone(),
+        store: Store::new(catalog.clone()),
+        armed: Default::default(),
+        rewrite: Default::default(),
+        leaves: Default::default(),
+        panics: Default::default(),
+        compacts: Default::default(),
+        refuses: Default::default(),
+        holds: Default::default(),
+        stalls: Default::default(),
+        dropped: Default::default(),
+        resends: Default::default(),
+        waits: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
+    });
+    let now = || Store::new(catalog.clone());
+    now().ensure_scope(&Scope::Org).await.unwrap();
+    let serve = async |catalog: Arc<dyn Catalog>, index: &str| -> String {
+        let oidc = OidcConfig::discover(&issuer, vec![CLIENT_ID.into()]).await;
+        let auth = TokenAuth::new(Some(&keys.to_string()), None)
+            .unwrap()
+            .allow_local_issuers()
+            .with_oidc(oidc.unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let options = Options {
+            listener: Some(listener),
+            catalog: Some(catalog),
+            index_base: Some(dir.path().join(index).display().to_string()),
+            token_auth: Some(auth),
+            ..Default::default()
+        };
+        tokio::spawn(serve_with(port, Scope::Org, vec![], options));
+        format!("http://127.0.0.1:{port}")
+    };
+    let one = serve(held.clone(), "one").await;
+    let create = json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"});
+    admin(&one, create).await;
+    let scope = Scope::org("acme").unwrap();
+    now().ensure_scope(&scope).await.unwrap();
+    let alice = id_token(&issuer, "alice@acme.com");
+    let ask = async |s: &str, path: &str, body: Value| -> Value {
+        let (status, said) = post(&format!("{s}{path}?org=acme"), &alice, &body).await;
+        assert_eq!(status, 200, "{path} {body}: {said}");
+        serde_json::from_str(&said).unwrap()
+    };
+    let key = "repo-skills/acme/api/skills/xrenew/SKILL.md";
+    let text = "---\nname: xrenew\ndescription: renewals\n---\nDraft it.\n";
+    let doc = crate::advice_versions::doc(key, text);
+    now().commit(&scope, "test", &[doc], &[]).await.unwrap();
+    let mut ids = vec![];
+    for name in ["one", "two"] {
+        let task = json!({"task": format!("draft the renewal xask{name}")});
+        let v = ask(&one, "/sessions", task).await;
+        let id = v["session_id"].as_str().unwrap().to_string();
+        let said = format!(
+            "User: draft the renewal xask{name}\n\nClaude: on it\n  tool Skill {{\"skill\":\"xrenew\"}}\n\nUser: no, xback{name}"
+        );
+        let part = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": 0,
+                          "conversation_to": 3, "conversation_so_far": said});
+        ask(&one, "/advice", part).await;
+        memstore::sessions::flush().await.unwrap();
+        let end = json!({"session_id": id, "outcome": "sent"});
+        ask(&one, "/sessions/end", end).await;
+        memstore::sessions::flush().await.unwrap();
+        ids.push(id);
+    }
+    // Read here as it stands before the forget: what a request made now begins with.
+    let page = ask(&one, "/skills/review", json!({"op": "get", "skill": key})).await;
+    assert!(ids.iter().all(|i| page.to_string().contains(i)), "{page}");
+    let two = serve(catalog.clone(), "two").await;
+    let up = std::time::Instant::now();
+    while reqwest::get(&two).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (said, reading) = tokio::sync::oneshot::channel();
+    let (go, told) = tokio::sync::oneshot::channel();
+    *held.waits.lock().unwrap() = Some((memstore::LEDGER, said, told));
+    let (at, body) = (
+        format!("{one}/skills/review?org=acme"),
+        json!({"op": "review", "skill": key}),
+    );
+    let review = post(&at, &alice, &body);
+    let lands = async {
+        // The request has read the memory, and reads the sessions for the model next.
+        reading.await.unwrap();
+        let all = now().current_episodes(&scope).await.unwrap();
+        let of = format!("sessions/{}/conversation/", ids[1]);
+        let of = |e: &&Episode| e.document.as_deref().is_some_and(|d| d.starts_with(&of));
+        let part = all.values().find(of).expect("a part").episode_id.clone();
+        ask(&two, "/forget", json!({"episode_id": part})).await;
+        SHOWN.lock().unwrap().clear();
+        go.send(()).unwrap();
+    };
+    let ((status, said), ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(review, lands)
+    })
+    .await
+    .expect("the review reads the sessions as they are now");
+    let shown = SHOWN.lock().unwrap().join("\n");
+    assert!(
+        shown.contains("xaskone") && shown.contains("xbackone"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("xasktwo") && !shown.contains("xbacktwo"),
+        "{shown}"
+    );
+    assert_eq!(status, 200, "{said}");
 }
 
 /// Forgetting a part of a session's conversation takes its author's own records of that session with it, every one
@@ -7504,6 +7680,7 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         gone: Default::default(),
         absent: Default::default(),
         after: Default::default(),
+        waits: Default::default(),
     });
     let store = Store::new(served.clone());
     let carol = "carol@acme.com";
@@ -7837,6 +8014,7 @@ async fn an_import_empties_a_purged_name_before_it_makes_the_team() {
         gone: Default::default(),
         absent: Default::default(),
         after: Default::default(),
+        waits: Default::default(),
     });
     let url = servers(&store, &issuer, vec![served.clone()])
         .await
@@ -8173,6 +8351,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
             gone: Default::default(),
             absent: Default::default(),
             after: Default::default(),
+            waits: Default::default(),
         })
     };
     let (served, other) = (through(), through());
@@ -8495,6 +8674,7 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
         absent: Default::default(),
         after: Default::default(),
         resends: Default::default(),
+        waits: Default::default(),
     });
     let url = servers(&plain, &issuer, vec![served.clone()])
         .await
@@ -8874,6 +9054,7 @@ async fn a_team_purge_ends_only_once_its_folder_is_empty() {
         gone: Default::default(),
         absent: Default::default(),
         after: Default::default(),
+        waits: Default::default(),
     });
     let urls = servers(&store, &issuer, vec![served.clone(), catalog.clone()]).await;
     let (a, b) = (urls[0].as_str(), urls[1].as_str());

@@ -2938,6 +2938,8 @@ pub async fn list_now(
         store.side_rows_now(&ns, crate::EPISODES),
         store.side_rows_now(&ns, crate::QA_LOG),
     )?;
+    // In a request, what it read before is not what the listing is served from.
+    crate::request_wrote_to(scope);
     list_where(store, scope, keep).await
 }
 
