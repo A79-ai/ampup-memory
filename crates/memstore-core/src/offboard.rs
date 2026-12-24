@@ -65,6 +65,12 @@ const ROWS_KEPT_SINCE_PROP: &str = "memstore.rows-kept-since";
 /// A rewrite pass names itself on its table with this property (`<prefix><id>` = when it started, ms) before it
 /// writes anything, and its commit takes it off: one left behind is a pass that never landed.
 const PENDING_PREFIX: &str = "memstore.rewrite-pending.";
+/// ...which a sweep changes to this one (`<prefix><id>` = when it ended the pass, ms) as it ends such a pass
+/// ([`Store::end_passes`]): nothing of the pass can land from then on. It stays until the pass's files are deleted, so
+/// a sweep stopped before that is finished by the next, whoever runs it.
+const ENDED_PREFIX: &str = "memstore.rewrite-ended.";
+/// The snapshot that ends passes, which holds nothing new, carries this summary property: how many it ended.
+const ENDED_PROP: &str = "memstore.passes-ended";
 /// A pass named for longer than this never landed and isn't running: a sweep deletes its files.
 const PENDING_STALE_MS: i64 = 60 * 60 * 1000;
 /// A table rewritten in place carries this property: when its last rewrite committed (ms since the epoch). Set by
@@ -168,9 +174,9 @@ pub struct LedgerStatus {
     pub compacted_at_ms: Option<i64>,
     /// A rewrite committed and its sweep didn't finish (killed after its swap).
     pub unswept: bool,
-    /// Rewrite passes named on the table that haven't landed: running, or killed before their swap...
+    /// Rewrite passes named on the table that haven't landed: running, killed before their swap, or ended by a sweep...
     pub pending: usize,
-    /// ...of which this many are over an hour old: a sweep deletes their files.
+    /// ...of which this many are over an hour old, or ended: a sweep deletes their files.
     pub stale_pending: usize,
 }
 
@@ -718,14 +724,15 @@ impl Store {
             unswept: props.contains_key(SWEEP_PROP),
             pending: props
                 .keys()
-                .filter(|k| k.starts_with(PENDING_PREFIX))
+                .filter(|k| k.starts_with(PENDING_PREFIX) || k.starts_with(ENDED_PREFIX))
                 .count(),
             stale_pending: props
                 .iter()
                 .filter(|(k, v)| {
-                    k.starts_with(PENDING_PREFIX)
-                        && v.parse::<i64>()
-                            .is_ok_and(|at| now_ms - at > PENDING_STALE_MS)
+                    k.starts_with(ENDED_PREFIX)
+                        || k.starts_with(PENDING_PREFIX)
+                            && v.parse::<i64>()
+                                .is_ok_and(|at| now_ms - at > PENDING_STALE_MS)
                 })
                 .count(),
             ..Default::default()
@@ -1207,10 +1214,12 @@ impl Store {
             Err(e) => return Err(abandon(e).await),
         };
         if !props.contains_key(&pending) {
-            anyhow::bail!(
+            // Nothing of it was sent yet, and what it wrote since the sweep's delete no other sweep looks for.
+            return Err(abandon(anyhow::anyhow!(
                 "{ident}: this rewrite was taken for one that died (not refreshed for an hour) and its files may be \
                  gone: nothing was committed"
-            );
+            ))
+            .await);
         }
         let mut now = table;
         // Whether a try's answer was lost (it may land later): then this pass's files are never deleted here.
@@ -1745,42 +1754,85 @@ impl Store {
         unreachable!()
     }
 
-    /// Remove each property of `pairs` whose value is still the one given; returns the keys removed.
-    async fn remove_if_unchanged(
+    /// End the passes `names` gives (each a pending name and the time it holds): each name that still holds that time
+    /// becomes an ended one ([`ENDED_PREFIX`]), and, in the same commit, a snapshot is made with nothing new in it. A
+    /// pass's commit is accepted only on the snapshot it was made on, so from then on none of theirs can land, however
+    /// late it is sent: a property alone would leave the snapshot as it was. An error unless they are known to be ended.
+    async fn end_passes(&self, ident: &TableIdent, names: &[(String, String)]) -> Result<()> {
+        let r = self.end_passes_once(ident, names).await;
+        let (outcome, said) = match &r {
+            Ok(0) => return Ok(()),
+            Ok(n) => ("ended", format!("{n} ended, by a snapshot of their own")),
+            Err(_) => (
+                "failed",
+                format!("{} not ended, their files kept", names.len()),
+            ),
+        };
+        crate::metrics::REWRITES_ENDED
+            .with_label_values(&[outcome])
+            .inc();
+        eprintln!("memstore: stopped rewrites of {}: {said}", ident.name());
+        r.map(|_| ())
+    }
+
+    /// How many it ended, a try whose answer was lost included.
+    async fn end_passes_once(
         &self,
         ident: &TableIdent,
-        pairs: &[(String, String)],
-    ) -> Result<Vec<String>> {
+        names: &[(String, String)],
+    ) -> Result<usize> {
+        let ended = |k: &str| format!("{ENDED_PREFIX}{}", &k[PENDING_PREFIX.len()..]);
         for attempt in 0u32.. {
             self.check_fence()?;
             let table = self.load_fresh(ident).await?;
             let props = table.metadata().properties();
-            let gone: Vec<String> = pairs
+            let stale: Vec<&String> = names
                 .iter()
                 .filter(|(k, v)| props.get(k) == Some(v))
-                .map(|(k, _)| k.clone())
+                .map(|(k, _)| k)
                 .collect();
-            if gone.is_empty() {
-                return Ok(gone);
+            if stale.is_empty() {
+                let there = |(k, _): &&(String, String)| props.contains_key(&ended(k));
+                return Ok(match attempt {
+                    0 => 0,
+                    _ => names.iter().filter(there).count(),
+                });
             }
+            let n = stale.len();
             let tx = Transaction::new(&table);
+            let tx = tx
+                .fast_append()
+                .with_check_duplicate(false)
+                .set_snapshot_properties(HashMap::from([(ENDED_PROP.to_string(), n.to_string())]))
+                .apply(tx)?;
+            let at = chrono::Utc::now().timestamp_millis().to_string();
             let mut action = tx.update_table_properties();
-            for k in &gone {
-                action = action.remove(k.clone());
+            for k in stale {
+                action = action.set(ended(k), at.clone()).remove(k.clone());
             }
-            match action.apply(tx)?.commit(&*self.catalog()).await {
-                Ok(_) => return Ok(gone),
-                Err(e)
-                    if attempt < 50
-                        && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
-                            || e.retryable()
-                            // Refused for the table's update rate: the next try waits the window out
-                            // (`loads::pace_update`), so a few of them span a minute.
-                            || (attempt < 6 && crate::loads::commit_throttled(&e))) => {}
+            let catalog = self.catalog();
+            let pinned = crate::PinnedCatalog {
+                inner: &*catalog,
+                pinned: table.clone(),
+            };
+            match action.apply(tx)?.commit(&pinned).await {
+                Ok(_) => return Ok(n),
                 Err(e) => {
-                    return Err(e).with_context(|| format!("update the properties of {ident}"));
+                    let e = anyhow::Error::from(e);
+                    let again = crate::is_commit_conflict(&e)
+                        || crate::is_transient(&e)
+                        || crate::commit_state_unknown(&e);
+                    if attempt >= 50 || !again {
+                        return Err(e).with_context(|| {
+                            format!("end {n} stopped rewrites of {ident}: their files were kept")
+                        });
+                    }
                 }
             }
+            tokio::time::sleep(std::time::Duration::from_millis(
+                50 + (uuid::Uuid::new_v4().as_u128() % 100) as u64,
+            ))
+            .await;
         }
         unreachable!()
     }
@@ -1796,11 +1848,9 @@ impl Store {
         }
         for t in self.catalog().list_tables(&nsi).await? {
             let marked = match self.catalog().load_table(&t).await {
-                Ok(table) => table
-                    .metadata()
-                    .properties()
-                    .keys()
-                    .any(|k| k == SWEEP_PROP || k.starts_with(PENDING_PREFIX)),
+                Ok(table) => table.metadata().properties().keys().any(|k| {
+                    k == SWEEP_PROP || k.starts_with(PENDING_PREFIX) || k.starts_with(ENDED_PREFIX)
+                }),
                 Err(_) if !self.catalog().table_exists(&t).await? => false,
                 Err(e) => return Err(e).with_context(|| format!("load {t}")),
             };
@@ -1884,16 +1934,43 @@ impl Store {
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        // The name goes first, then the files: a pass checks its name before each commit try (and never names
-        // itself again once it is gone), so one that was only slow stops instead of committing files deleted under
-        // it. Only a name still as stale as it was read goes, and only its files: one the pass refreshed meanwhile
-        // (or took off by landing) is left alone.
-        let stale = self.remove_if_unchanged(ident, &stale).await?;
-        for k in &stale {
-            let id = &k[PENDING_PREFIX.len()..];
-            io.delete_prefix(format!("{}/", rewrite_dir(&table, id)))
-                .await
-                .with_context(|| format!("delete the files of the rewrite {id} of {ident}"))?;
+        // Ended first, so none of them can commit any more ([`Store::end_passes`]). Only a name still as stale as it was
+        // read goes: a pass that refreshed it meanwhile is left alone.
+        let mut table = table;
+        if !stale.is_empty() {
+            self.end_passes(ident, &stale).await?;
+            table = self.load_fresh(ident).await?;
+        }
+        // Then the files of every ended pass, whichever sweep ended it, but of one the table names after all; and only
+        // then the ended names, so whatever stops this leaves them for the next sweep. Two may do this at once.
+        let ended: Vec<String> = table
+            .metadata()
+            .properties()
+            .keys()
+            .filter(|k| k.starts_with(ENDED_PREFIX))
+            .cloned()
+            .collect();
+        if !ended.is_empty() {
+            let lists = table
+                .metadata()
+                .snapshots()
+                .map(|s| s.manifest_list().to_string())
+                .collect();
+            let live = referenced(&io, lists, table.metadata().format_version(), false).await?;
+            for k in &ended {
+                let id = &k[ENDED_PREFIX.len()..];
+                let dir = format!("{}/", rewrite_dir(&table, id));
+                if live.data.iter().any(|f| f.starts_with(&dir)) {
+                    continue;
+                }
+                // Tried twice: on a local disk, a folder another sweep takes meanwhile is an error the first time.
+                if io.delete_prefix(&dir).await.is_err() {
+                    io.delete_prefix(&dir).await.with_context(|| {
+                        format!("delete the files of the rewrite {id} of {ident}")
+                    })?;
+                }
+            }
+            self.update_props(ident, &[], &ended).await?;
         }
         let Some(sweep) = table.metadata().properties().get(SWEEP_PROP).cloned() else {
             return Ok(0);
@@ -1975,6 +2052,22 @@ impl Store {
         let mut gone = referenced(&io, old.lists, old_fv, true).await?;
         gone.manifests.extend(old.manifests);
         gone.data.extend(old.data);
+        // What it wrote must be there before what it replaced goes: a file missing is an error, and all it replaced
+        // stays, to roll back to.
+        if let Some((id, _)) = sweep
+            .rsplit('/')
+            .next()
+            .and_then(|f| f.strip_prefix("sweep-")?.rsplit_once('-'))
+        {
+            let dir = format!("{}/", rewrite_dir(&table, id));
+            for f in live.data.iter().filter(|f| f.starts_with(&dir)) {
+                io.new_input(f)?.metadata().await.with_context(|| {
+                    format!(
+                        "{f}, which a rewrite of {ident} wrote: the files it replaced were kept"
+                    )
+                })?;
+            }
+        }
         let mut n = 0;
         for (was, is) in [
             (&gone.data, &live.data),

@@ -506,6 +506,20 @@ pub static VIS_BUILDS: std::sync::LazyLock<prometheus::IntCounterVec> = std::syn
     },
 );
 
+/// Sweeps that ended rewrites which had stopped, before deleting their files (`Store::end_passes`), by outcome:
+/// `ended`, or `failed` (the snapshot that ends them didn't land, and their files were kept).
+pub static REWRITES_ENDED: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "memstore_stopped_rewrites_ended_total",
+                "Sweeps that ended stopped rewrites of a table before deleting their files, by outcome",
+            ),
+            &["outcome"],
+        )
+        .unwrap()
+    });
+
 /// Plans of a scope's facts table (the data files a key lookup, a search's tail and a kept answer's mark read), by how
 /// each was made: `full` (every manifest the snapshot names), `incremental` (the last plan with the manifests appended
 /// since) or `moved` (an own write's: the last plan with what the write appended, from the table it committed, with
