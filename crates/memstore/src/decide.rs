@@ -15,6 +15,9 @@
 //! as a decisions model is OpenAI's or OpenRouter's alone, and callers match by word overlap instead (which of a
 //! session's facts are worth keeping is asked of the chosen chat model there: `crate::extract::worth`). A person's own
 //! notes go only to the one on the route every other model call takes ([`Decider::on_extraction_route`]).
+//!
+//! An org whose `judge_model` is `langchain/raven-1` has its sessions judged by that model, LangChain's, made to read
+//! an agent's whole run, at OpenRouter's `POST /api/v1/decisions` ([`Decider::of_runs`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -85,6 +88,12 @@ pub(crate) fn check() -> Result<()> {
 /// Questions per request: a request's state is read once for all of them.
 pub(crate) const QUESTIONS_PER_REQUEST: usize = 40;
 
+/// The model that reads an agent's run ([`Decider::of_runs`]), as an org's `judge_model` names it, where it is asked,
+/// and the most questions it takes in one request.
+pub(crate) const RUNS_MODEL: &str = "langchain/raven-1";
+const RUNS_URL: &str = "https://openrouter.ai/api/v1/decisions";
+const RUNS_QUESTIONS: usize = 10;
+
 /// One question about the state.
 pub enum Question {
     /// How likely it is that the instruction holds, in [0, 1].
@@ -136,6 +145,8 @@ pub struct Decider {
     url: String,
     key: Option<String>,
     model: String,
+    /// The most questions a request takes.
+    per_request: usize,
     /// Requests made and what they cost (USD, as the API reports it).
     spent: Arc<Mutex<(usize, f64)>>,
 }
@@ -239,8 +250,24 @@ impl Decider {
             url: api.url().into(),
             key,
             model: (settings::DECIDE_MODEL.given()).unwrap_or_else(|| api.model().into()),
+            per_request: QUESTIONS_PER_REQUEST,
             spent: Arc::default(),
         }
+    }
+
+    /// The model that reads an agent's run, for how a session's advice worked out ([`crate::sessions::judge`]). It
+    /// reads a person's transcript, so only where [`Decider::on_extraction_route`] has a decisions model at
+    /// OpenRouter's own address, with that one's key: none on any other route, or with `AMPUP_MEMORY_DECIDE=off`.
+    /// Its state is the run's messages, each `{role, content}`.
+    pub fn of_runs() -> Result<Option<Self>> {
+        Ok(Self::on_extraction_route()?
+            .filter(|d| d.on_openrouter() && d.url == Api::OpenRouter.url())
+            .map(|d| Self {
+                url: RUNS_URL.into(),
+                model: RUNS_MODEL.into(),
+                per_request: RUNS_QUESTIONS,
+                ..d
+            }))
     }
 
     /// The decisions model on the route every role's model takes ([`Route::of_roles`]), for what only that route may
@@ -342,7 +369,7 @@ impl Decider {
         let mut questions = questions.into_iter().peekable();
         while questions.peek().is_some() {
             let batch: Vec<(String, Question)> =
-                questions.by_ref().take(QUESTIONS_PER_REQUEST).collect();
+                questions.by_ref().take(self.per_request).collect();
             // What a span shows of it, read before the request takes the questions: what is asked, as a person reads it.
             let asked = memstore_core::genai_trace::enabled().then(|| asked(&batch));
             let prompt = memstore_core::genai_trace::enabled().then(|| template(&batch));
@@ -374,22 +401,21 @@ impl Decider {
                     return Err(e);
                 }
             };
+            // OpenRouter's v1 decisions say `input_tokens` and `output_tokens`, the others as a chat reply does.
+            let count = |a: &str, b: &str| {
+                let u = &v["usage"];
+                u[a].as_u64().or_else(|| u[b].as_u64()).unwrap_or_default()
+            };
+            let read = count("prompt_tokens", "input_tokens");
+            let wrote = count("completion_tokens", "output_tokens");
             if span.on() {
-                let (read, wrote) = (
-                    v["usage"]["prompt_tokens"].as_u64().unwrap_or_default(),
-                    v["usage"]["completion_tokens"].as_u64().unwrap_or_default(),
-                );
                 span.usage(read, wrote);
                 span.cost(v["usage"]["cost"].as_f64());
                 span.response_model(v["model"].as_str());
                 span.answer(&answered(&v["answers"]), Some("stop"));
                 span.ok();
             }
-            crate::limits::count(
-                &self.model,
-                v["usage"]["prompt_tokens"].as_u64().unwrap_or_default()
-                    + v["usage"]["completion_tokens"].as_u64().unwrap_or_default(),
-            );
+            crate::limits::count(&self.model, read + wrote);
             crate::limits::spent(&self.model, &v["usage"]);
             let latency_ms = started.elapsed().as_millis() as u64;
             // Routing's waits on this model follow how long it takes.
@@ -418,10 +444,7 @@ impl Decider {
                 usable: answered > 0,
                 cached: false,
                 batch: false,
-                tokens: (
-                    v["usage"]["prompt_tokens"].as_u64().unwrap_or_default(),
-                    v["usage"]["completion_tokens"].as_u64().unwrap_or_default(),
-                ),
+                tokens: (read, wrote),
                 latency_ms,
             })
             .await;

@@ -395,6 +395,32 @@ pub(crate) fn ids_shown(text: &str) -> (String, Vec<String>) {
     (out, ids)
 }
 
+/// Each item of `shown` (a note's text as [`ids_shown`] gives it), by its id: its own words, without its bullet and
+/// id, to the next item, heading or blank line.
+pub(crate) fn items_shown(shown: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    let mut open = false;
+    for line in shown.lines() {
+        let t = line.trim();
+        let marked = t.rfind("[item ").and_then(|i| {
+            let (id, after) = t[i + "[item ".len()..].split_once(']')?;
+            Some((id.to_string(), format!("{}{after}", &t[..i])))
+        });
+        if let Some((id, words)) = marked {
+            let words = words.trim();
+            let words = words.strip_prefix("- ").unwrap_or(words);
+            out.push((id, words.to_string()));
+            open = true;
+        } else if t.is_empty() || t.starts_with('#') || line.starts_with("- ") {
+            open = false;
+        } else if open && let Some((_, words)) = out.last_mut() {
+            words.push('\n');
+            words.push_str(t);
+        }
+    }
+    out
+}
+
 /// An id's part for a section: its heading, lowercase words joined by `-`.
 /// Whether two headings name the same section, as [`apply`] matches them.
 pub fn same_section(a: &str, b: &str) -> bool {

@@ -477,6 +477,8 @@ pub struct Extractor {
     url: String,
     auth: Auth,
     model: String,
+    /// Whether its scope's setting names the model that reads runs ([`Extractor::reads_runs`]).
+    reads_runs: bool,
     /// Through OpenRouter's Batch API ([`batch`]) rather than one call at a time.
     batch: bool,
     /// When it compiles: the model for AIP graphs, over `AMPUP_MEMORY_AIP_MODEL` (an org's setting).
@@ -612,6 +614,11 @@ impl Extractor {
         pick: impl Fn(&crate::people::directory::Settings) -> Option<&String>,
     ) -> Self {
         match dir.and_then(|d| d.model(scope, pick)) {
+            // It writes nothing, so what needs a reply in words stays with this model.
+            Some(m) if m == crate::decide::RUNS_MODEL => Extractor {
+                reads_runs: true,
+                ..self.clone()
+            },
             Some(m) => self.with_model(&m),
             None => self.clone(),
         }
@@ -692,6 +699,12 @@ impl Extractor {
     /// Whether it runs a CLI (`claude -p`, `codex exec`): one prompt a call, no conversation.
     pub(crate) fn is_cli(&self) -> bool {
         self.cli.is_some() || self.api == Api::Command
+    }
+
+    /// Whether the scope's sessions are judged by the model that reads runs ([`crate::decide::Decider::of_runs`]),
+    /// this one judging where that one can't: its `judge_model` names it ([`Extractor::scoped`]).
+    pub(crate) fn reads_runs(&self) -> bool {
+        self.reads_runs
     }
 
     /// The model that judges how runs and sessions went (`crate::sessions::judge`, `crate::advice_loop::judge`): every
@@ -909,6 +922,7 @@ impl Extractor {
             },
             auth,
             model,
+            reads_runs: false,
             batch,
             aip_model: None,
             context: Arc::from(""),

@@ -50,7 +50,13 @@ as a reward someone gave does, and the advice writer sees it as the judge's deci
 retiring a note. A PR result, rating or grade that comes later replaces it. The judge
 still gives credit only against an outcome people settled: where it decided the outcome itself, or none was
 decided, it says only what was applied and redundant. Each note keeps a tally (served, applied, helped, not helped),
-counting each person's latest judged session only.
+counting each person's latest judged session only. A session served no notes whose outcome is settled needs no judge,
+and no model is asked.
+
+With `judge_model` set to `langchain/raven-1` on an OpenRouter deployment, that model judges the org's sessions, and
+the server's judge model takes any it can't. Its verdicts count as any judge's do, and carry `judge`. It is faster and
+cheaper but less exact, and writes no reasons.
+Runs are still judged by the server's model.
 
 ### The person's rating
 
@@ -386,7 +392,7 @@ ampup-memory compile org --sources kb: --local ./store                    # a la
 | Compiling skills | Claude Opus 5.5 | `AMPUP_MEMORY_ADVICE_MODEL` |
 | AIP graphs | the compile model | `AMPUP_MEMORY_AIP_MODEL` |
 | Routing `get_advice` | Claude Haiku 5.5 | `advice_route_model`, per org |
-| Judging sessions and runs | Claude Haiku 5.5 | `judge_model`, per org |
+| Judging sessions and runs | Claude Haiku 5.5 | `judge_model`, per org; `langchain/raven-1` judges its sessions only |
 | Grading each request by the person's next message | Claude Haiku 5.5 | |
 
 `AMPUP_MEMORY_LLM_MODEL` puts them all on one model.
