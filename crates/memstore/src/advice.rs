@@ -6933,12 +6933,20 @@ async fn learn_space(
 ) -> Result<Learned> {
     // The scope's org and team context, first in each prompt that learns its advice ([`crate::context`]).
     let cx = &crate::context::onto(store, scope, cx).await;
-    let mut learned = learn_space_with(store, scope, cx, acl, min_wrong, space, pass).await?;
+    let mut read = vec![];
+    let learned = learn_space_with(store, scope, cx, acl, min_wrong, space, pass, &mut read).await;
+    // A call that outlived a forget of what it read is logged after the forget cleared the log.
+    if let Err(e) = crate::sessions::unlog_forgotten(store, scope, &read).await {
+        eprintln!("training log: {scope}: not checked after a learn: {e:#}");
+    }
+    let mut learned = learned?;
     learned.context = cx.context_said().to_string();
     Ok(learned)
 }
 
-/// [`learn_space`] with `cx` carrying the scope's context.
+/// [`learn_space`] with `cx` carrying the scope's context. Adds to `read` each run it goes over, with the episodes the
+/// run is read from.
+#[allow(clippy::too_many_arguments)]
 async fn learn_space_with(
     store: &Store,
     scope: &Scope,
@@ -6947,6 +6955,7 @@ async fn learn_space_with(
     min_wrong: usize,
     space: &Space,
     pass: &Pass,
+    read: &mut Vec<(String, Arc<Vec<String>>)>,
 ) -> Result<Learned> {
     if owner_gone(store, scope, space).await? {
         return Ok(Learned::default());
@@ -6967,6 +6976,7 @@ async fn learn_space_with(
         .map(|r| r.id.clone())
         .collect();
     runs.retain(|r| !apart.contains(&r.id));
+    read.extend(runs.iter().map(|r| (r.id.clone(), r.read.clone())));
     // Main's state is pinned for each step that reads through it, never across a model call: a learn takes minutes,
     // and a state held that long keeps a replaced generation of main (a full build's) alive beside the new one. A step
     // may read a newer state than the one before it did; each reads only through its own pin, as the audience.

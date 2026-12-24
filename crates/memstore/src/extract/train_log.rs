@@ -424,6 +424,20 @@ pub(crate) async fn replayed(backend: &str, model: &str, body: &str) -> Option<S
         .flatten()
 }
 
+/// Waits at `point` while a test holds it: while that file is in the directory `AMPUP_MEMORY_TEST` gives as
+/// `train_log_hold`. `<point>.at` there says that something waits. Debug builds only.
+#[cfg(debug_assertions)]
+async fn held(point: &str) {
+    let Some(dir) = crate::settings::test("train_log_hold") else {
+        return;
+    };
+    let at = std::path::Path::new(&dir).join(point);
+    while at.exists() {
+        std::fs::write(at.with_extension("at"), "").expect("the directory a test holds the log by");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 /// Logs one call made inside a [`Ctx`]; one made outside any isn't logged.
 pub(crate) async fn record(call: Call<'_>) {
     let Some(sink) = SINK.as_ref() else {
@@ -525,23 +539,34 @@ pub(crate) async fn record(call: Call<'_>) {
     }
     ctx.0.calls.lock().unwrap().push(id.clone());
     // The record only once every marker is there: a record that couldn't be found to be forgotten isn't kept.
+    #[cfg(debug_assertions)]
+    held("call").await;
+    let mut marked = vec![];
     for (kind, rid, body) in reads {
-        if !plain(&rid)
-            || !sink
-                .put(
-                    &marker(org, scope, kind, &rid, role, &id),
-                    body.to_string().into_bytes(),
-                )
-                .await
-        {
+        let at = marker(org, scope, kind, &rid, role, &id);
+        if !plain(&rid) || !sink.put(&at, body.to_string().into_bytes()).await {
             return;
         }
+        marked.push(at);
     }
+    #[cfg(debug_assertions)]
+    held("record").await;
     sink.put(
         &key(org, role, &id, "record.json"),
         record.to_string().into_bytes(),
     )
     .await;
+    // A purge that came between a marker and the record found the marker alone: it took that, and the record goes too
+    // ([`purge_call`] looks for the record again once the marker is gone, for one put after it first looked).
+    for at in &marked {
+        if matches!(sink.op.exists(at).await, Ok(false)) {
+            let dir = key(org, role, &id, "");
+            if let Err(e) = sink.op.delete_with(&dir).recursive(true).await {
+                eprintln!("training log: a call whose marker is gone was not removed: {e:#}");
+            }
+            return;
+        }
+    }
 }
 
 /// What a marker says: a call (`role`, `call`) of `org` read `kind` `id` in `scope`.
@@ -699,6 +724,8 @@ pub async fn purge_call(m: &Marker) -> Result<()> {
         m.call
     );
     sink.op.delete_with(&dir).recursive(true).await?;
+    #[cfg(debug_assertions)]
+    held("purge").await;
     sink.op
         .delete(&marker(
             &m.org,
@@ -709,6 +736,8 @@ pub async fn purge_call(m: &Marker) -> Result<()> {
             &m.call,
         ))
         .await?;
+    // Again, for a record put since: one put after this finds its marker gone ([`record`]).
+    sink.op.delete_with(&dir).recursive(true).await?;
     Ok(())
 }
 

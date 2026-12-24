@@ -578,7 +578,7 @@ async fn until(
 }
 
 /// Every file under `root` whose bytes hold `tag` (a data file's rows uncompressed: [`crate::stored_bytes`]).
-fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
+pub(crate) fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
     files_with_bytes(root, tag.as_bytes())
 }
 
@@ -6985,6 +6985,320 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
         let left = files_with(dir.path(), tag);
         assert!(left.is_empty(), "{tag} is in {left:?}");
     }
+}
+
+/// A request [`openrouter_stand_in`] was sent for the model that reads runs, answered once told to go on.
+type RunRead = (String, tokio::sync::oneshot::Sender<()>);
+
+/// A stand-in for OpenRouter behind a proxy of this test's: the proxy's address, and what the model that reads runs is
+/// sent. That model says every session went well; a chat model says nothing. Its certificate is written to `cert`.
+async fn openrouter_stand_in(
+    cert: &Path,
+) -> (String, tokio::sync::mpsc::UnboundedReceiver<RunRead>) {
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls;
+    // A request's head and body.
+    async fn request(conn: &mut (impl AsyncRead + Unpin)) -> Option<(String, String)> {
+        let (mut buf, mut chunk) = (vec![], [0u8; 8192]);
+        loop {
+            let n = conn.read(&mut chunk).await.ok().filter(|n| *n > 0)?;
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..i]).to_string();
+            let len = head.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().unwrap())
+            });
+            let end = i + 4 + len.unwrap_or(0);
+            if buf.len() >= end {
+                return Some((head, String::from_utf8_lossy(&buf[i + 4..end]).into()));
+            }
+        }
+    }
+    let own = rcgen::generate_simple_self_signed(vec!["openrouter.ai".to_string()]).unwrap();
+    std::fs::write(cert, own.cert.pem()).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(own.signing_key.serialize_der());
+    // What the engine itself uses (the front's listener says why).
+    #[allow(deprecated)]
+    let ring = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(ring)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![own.cert.der().clone()], key.into())
+        .unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = format!("http://{}", listener.local_addr().unwrap());
+    let (asked, reads) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let (tls, asked) = (tls.clone(), asked.clone());
+            tokio::spawn(async move {
+                // Nothing is sent on from here, whatever address is asked for.
+                request(&mut conn).await?;
+                conn.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.ok()?;
+                let mut conn = tls.accept(conn).await.ok()?;
+                let (head, body) = request(&mut conn).await?;
+                let said = if head.starts_with("POST /api/v1/decisions ") {
+                    let (go, told) = tokio::sync::oneshot::channel();
+                    asked.send((body, go)).ok()?;
+                    let _ = told.await;
+                    json!({"answers": {"outcome": {"type": "choice", "choice": "succeeded", "confidence": 0.9}}})
+                } else if head.contains("/decisions ") {
+                    json!({"answers": {}})
+                } else {
+                    json!({"choices": [{"message": {"role": "assistant", "content": "{}"}, "finish_reason": "stop"}]})
+                };
+                let said = said.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    said.len()
+                );
+                conn.write_all(format!("{head}{said}").as_bytes())
+                    .await
+                    .ok()?;
+                conn.shutdown().await.ok()
+            });
+        }
+    });
+    (here, reads)
+}
+
+/// An org whose sessions the model that reads runs judges: a server whose tables are from before a forget another
+/// server took shows it nothing of what was forgotten, and where the forget lands while it reads, its verdict isn't
+/// kept, nor what it was asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_that_reads_runs_is_shown_nothing_forgotten() {
+    use crate::isolation::{ACME_KEY, ADMIN_KEY, platform_call, platform_servers};
+    use memstore::extract::{Extractor, train_log};
+    use reqwest::Method;
+    if !crate::own_process("offboarding::the_model_that_reads_runs_is_shown_nothing_forgotten") {
+        return;
+    }
+    let (dir, log) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let cert = log.path().join("openrouter.pem");
+    let (proxy, mut reads) = openrouter_stand_in(&cert).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        for (k, v) in [
+            // The model is asked at OpenRouter's own address alone: here, by way of the stand-in.
+            ("HTTPS_PROXY", proxy.as_str()),
+            ("NO_PROXY", ""),
+            ("SSL_CERT_FILE", cert.to_str().unwrap()),
+            ("AMPUP_MEMORY_LLM", "openrouter"),
+            ("AMPUP_MEMORY_LLM_KEY", "stand-in"),
+            ("AMPUP_MEMORY_ADVICE_ROUTE", "off"),
+            ("AMPUP_MEMORY_COMPILE", "off"),
+            ("AMPUP_MEMORY_DREAM", "off"),
+            ("AMPUP_MEMORY_MODEL_CACHE", "off"),
+            ("AMPUP_MEMORY_TRAIN_LOG", log.path().to_str().unwrap()),
+            ("AMPUP_MEMORY_SESSION_SWEEP_SECS", "36000"),
+            ("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0"),
+            // What is held is written when this says so.
+            ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600"),
+        ] {
+            std::env::set_var(k, v);
+        }
+        for k in ["_LLM_URL", "_EXTRACT", "_DECIDE", "_DECIDE_URL"] {
+            std::env::remove_var(format!("AMPUP_MEMORY{k}"));
+        }
+    }
+    let (servers, store) = platform_servers(dir.path(), 2).await;
+    let user = [("x-memstore-tenant", "t_runs"), ("x-memstore-user", "u1")];
+    let ask = async |s: &str, path: &str, body: Value| -> Value {
+        let (status, said) =
+            platform_call(s, Method::POST, path, ACME_KEY, &user, Some(&body)).await;
+        assert_eq!(status, 200, "{path}: {said}");
+        serde_json::from_str(&said).unwrap()
+    };
+    let one = servers[0].as_str();
+    // A session whose opening ask is in the first part of its conversation. It says two things after that: one left
+    // with a single request waits for its person's next.
+    let opened = async |name: &str| -> String {
+        let task = format!("draft the renewal xrunback{name}");
+        let v = ask(one, "/sessions", json!({"task": task})).await;
+        let id = v["session_id"].as_str().unwrap().to_string();
+        for (from, said) in [
+            (0, task),
+            (2, format!("xrunstays{name}")),
+            (4, "thanks".into()),
+        ] {
+            let part = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": from,
+                              "conversation_to": from + 2, "conversation_so_far": format!("User: {said}\n\nClaude: done")});
+            ask(one, "/advice", part).await;
+            memstore::sessions::flush().await.unwrap();
+        }
+        id
+    };
+    let ended = async |name: &str| -> String {
+        let id = opened(name).await;
+        let end = json!({"session_id": id, "outcome": "sent"});
+        ask(one, "/sessions/end", end).await;
+        memstore::sessions::flush().await.unwrap();
+        id
+    };
+    ask(one, "/sessions", json!({"task": "hello"})).await;
+    let tenant = platform_call(one, Method::GET, "/tenants/t_runs", ACME_KEY, &[], None).await;
+    let org = serde_json::from_str::<Value>(&tenant.1).unwrap()["org"].clone();
+    let settings = json!({"judge_model": "langchain/raven-1", "train_log": true});
+    let change = json!({"op": "set_settings", "org": org, "settings": settings});
+    let (status, said) = post(&format!("{one}/admin"), ADMIN_KEY, &change).await;
+    assert_eq!(status, 200, "{said}");
+    let scope = Scope::org(org.as_str().unwrap()).unwrap();
+    // The tables as they are now, none held from before.
+    let now = || Store::new(store.catalog());
+    let set = memstore::people::directory::Directory::fresh(&store).await;
+    let set = set.unwrap();
+    let judge = Extractor::judge_from_env().unwrap().expect("a judge");
+    let judge = judge.scoped(Some(&set), &scope, |s| s.judge_model.as_ref());
+    train_log::follow(set);
+
+    let hour = Duration::from_secs(3600);
+    let sweep = async |by: &Store| {
+        let signed = |a: &str| format!("mcp:remember_memory:{a}:");
+        let swept = memstore::sessions::sweep(by, &scope, Some(&judge), true, hour, signed);
+        Store::refreshing_after(hour, swept).await.unwrap();
+        memstore::sessions::flush().await.unwrap();
+    };
+    let forget = async |id: &str| {
+        let all = now().current_episodes(&scope).await.unwrap();
+        let of = format!("sessions/{id}/conversation/0000000000-0000000002");
+        let part = all.values().find(|e| e.document.as_deref() == Some(&of));
+        let part = part.expect("a part").episode_id.clone();
+        // Waits until the other server's copy of the answer log has the session's last row: it lists what is left of
+        // the session by the row it holds. A forget by an older copy is a test of its own.
+        let page = json!({"op": "conversation", "org": org, "id": id, "full": true});
+        let up = std::time::Instant::now();
+        loop {
+            let (_, said) = post(&format!("{}/admin", servers[1]), ADMIN_KEY, &page).await;
+            if said.contains("thanks") {
+                break;
+            }
+            assert!(up.elapsed() < Duration::from_secs(30), "{said}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        ask(&servers[1], "/forget", json!({"episode_id": part})).await;
+    };
+    let verdicts = async |id: &str| -> Option<Value> {
+        let log = memstore::qa_log::list(&now(), &scope, None).await.unwrap();
+        let l = log.into_iter().find(|l| l.answer_id == id);
+        let l = l.expect("listed");
+        let v = l.session.as_ref().unwrap().verdicts.as_deref()?;
+        serde_json::from_str(v).ok()
+    };
+    let raven = |v: Option<Value>| v.is_some_and(|v| v["judge"] == "langchain/raven-1");
+    let logged = |tag: &str| !files_with(log.path(), tag).is_empty();
+
+    // Forgotten on the other server before this one judges it, by tables from before that.
+    let (stays, gone) = (ended("one").await, ended("two").await);
+    let stale = now();
+    let listed = async || {
+        let log = memstore::qa_log::list(&stale, &scope, None);
+        let log = Store::refreshing_after(hour, log).await.unwrap();
+        let l = log.into_iter().find(|l| l.answer_id == gone);
+        !l.expect("listed").episodes.is_empty()
+    };
+    assert!(listed().await);
+    stale.visibility(&scope, memstore::MAIN).await.unwrap();
+    forget(&gone).await;
+    assert!(listed().await, "the copy is from before the forget");
+    let mut shown = String::new();
+    let go_on = async {
+        while let Some((body, go)) = reads.recv().await {
+            shown.push_str(&body);
+            go.send(()).unwrap();
+        }
+    };
+    // The server with the old tables may leave it to a later sweep.
+    let sweeps = async {
+        sweep(&stale).await;
+        sweep(&now()).await;
+    };
+    tokio::select! { _ = sweeps => {}, _ = go_on => {} }
+    for tag in ["xrunbackone", "xrunstaysone", "xrunstaystwo"] {
+        assert!(shown.contains(tag), "the control, {tag}: {shown}");
+    }
+    assert!(!shown.contains("xrunbacktwo"), "{shown}");
+    assert!(raven(verdicts(&stays).await) && raven(verdicts(&gone).await));
+
+    // Forgotten there while the model reads it.
+    let late = ended("late").await;
+    let lands = async {
+        let (body, go) = reads.recv().await.expect("the model is asked");
+        assert!(body.contains("xrunbacklate"), "the control: {body}");
+        forget(&late).await;
+        go.send(()).unwrap();
+        std::future::pending::<()>().await
+    };
+    let before = now();
+    tokio::select! { _ = sweep(&before) => {}, _ = lands => {} }
+    let v = verdicts(&late).await;
+    assert!(v.is_none(), "{v:?}");
+    assert!(
+        logged("xrunbackone"),
+        "the control: {:?}",
+        files_with(log.path(), "session_judge")
+    );
+    let kept = files_with(log.path(), "xrunbacklate");
+    assert!(kept.is_empty(), "in the training log: {kept:?}");
+
+    // The opening of its person's next session is shown beside a session. A sweep, with a session forgotten as the
+    // model is asked about another (`at`: what that one says, and the session): what the model was shown.
+    let mut asked = async |at: Option<(&str, &str)>| -> Vec<String> {
+        let mut shown = vec![];
+        let answers = async {
+            while let Some((body, go)) = reads.recv().await {
+                if let Some((_, id)) = at.filter(|(says, _)| body.contains(says)) {
+                    forget(id).await;
+                }
+                shown.push(body);
+                go.send(()).unwrap();
+            }
+        };
+        let by = now();
+        tokio::select! { _ = sweep(&by) => {}, _ = answers => {} }
+        shown
+    };
+    let beside = |shown: &[String], says: &str, next: &str| {
+        let of: Vec<&String> = shown.iter().filter(|b| b.contains(says)).collect();
+        assert!(!of.is_empty(), "{says} is read: {shown:?}");
+        of.iter().any(|b| b.contains(next))
+    };
+    // Forgotten once the other was judged: the calls that showed it go.
+    let (prior, then) = (ended("prior").await, ended("then").await);
+    let shown = asked(None).await;
+    assert!(
+        beside(&shown, "xrunstaysprior", "xrunbackthen"),
+        "{shown:?}"
+    );
+    assert!(raven(verdicts(&prior).await) && logged("xrunbackthen"));
+    forget(&then).await;
+    let kept = files_with(log.path(), "xrunbackthen");
+    assert!(kept.is_empty(), "in the training log: {kept:?}");
+    // Forgotten while the model reads the other: its verdict isn't kept, nor the call.
+    let (before, upon) = (ended("before").await, ended("upon").await);
+    let shown = asked(Some(("xrunstaysbefore", &upon))).await;
+    assert!(
+        beside(&shown, "xrunstaysbefore", "xrunbackupon"),
+        "{shown:?}"
+    );
+    let v = verdicts(&before).await;
+    assert!(!raven(v.clone()), "{v:?}");
+    let kept = files_with(log.path(), "xrunbackupon");
+    assert!(kept.is_empty(), "in the training log: {kept:?}");
+    // Forgotten before, of a session still open: it isn't shown.
+    let (ahead, open) = (ended("ahead").await, opened("open").await);
+    forget(&open).await;
+    let shown = asked(None).await;
+    assert!(
+        !beside(&shown, "xrunstaysahead", "xrunbackopen"),
+        "{shown:?}"
+    );
+    assert!(raven(verdicts(&ahead).await) && !logged("xrunbackopen"));
 }
 
 /// A conversation still held for the next flush when its person is forgotten is never written; someone else's, held

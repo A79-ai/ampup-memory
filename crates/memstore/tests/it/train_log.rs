@@ -468,6 +468,102 @@ async fn advice_calls_are_logged_and_a_notes_outcome_is_joined() {
     assert!(calls.iter().any(|c| c.record["role"] == "advice_judge"));
 }
 
+/// A run forgotten as a call that read it is being logged leaves none of that call in the log: forgotten before the
+/// call is filed, between its markers and its record, and with the record written while the log is being cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_logged_as_its_run_is_forgotten_is_not_kept() {
+    if !crate::own_process("train_log::a_call_logged_as_its_run_is_forgotten_is_not_kept") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (log, hold) = (dir.path().join("log"), dir.path().join("hold"));
+    std::fs::create_dir(&hold).unwrap();
+    let url = model().await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", &log);
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+        let held = format!("train_log_hold={}", hold.display());
+        std::env::set_var("AMPUP_MEMORY_TEST", held);
+    }
+    let store = crate::local_store(&dir.path().join("store")).await;
+    let ex = extract::Extractor::from_env().unwrap().unwrap();
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    let holds = |point: &str| std::fs::write(hold.join(point), "").unwrap();
+    let lets_go = |point: &str| std::fs::remove_file(hold.join(point)).unwrap();
+    let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+        let up = std::time::Instant::now();
+        while !is() {
+            assert!(up.elapsed().as_secs() < 60, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let waits = |point: &str| hold.join(format!("{point}.at")).exists();
+
+    for case in ["call", "record", "purge"] {
+        let mut ids = vec![];
+        for who in ["alice", "bob", "carol"] {
+            let p = memstore::Principal::new(who, &[]);
+            let run = serde_json::json!({"task": format!("Rank the accounts by churn x{case}{who}"),
+                "trace": "queried the table", "outcome": "done", "reward": -1, "reason": "checked"});
+            let run = [run];
+            let loaded = memstore::runs::load(&store, &scope, Some(&p), &[], &run);
+            ids.extend(loaded.await.unwrap());
+        }
+        let runs = memstore::qa_log::list(&store, &scope, None).await.unwrap();
+        let run = runs.iter().find(|l| l.answer_id == ids[0]).expect("a run");
+        let read = run.episodes.last().expect("its trace").clone();
+        let says = |who: &str| crate::offboarding::files_with(&log, &format!("x{case}{who}"));
+
+        let point = if case == "call" { "call" } else { "record" };
+        holds(point);
+        let everyone = ["*".to_string()];
+        let learns = memstore::advice::learn(&store, &scope, &ex, &everyone, 3);
+        let forgets = async {
+            until("no call was logged", &|| waits(point)).await;
+            let forgot = store.forget(&scope, "alice", &read, |_| true).await;
+            assert!(forgot.unwrap());
+            let clears = train_log::purge_ref(&scope, "run", &ids[0]);
+            if case != "purge" {
+                clears.await.unwrap();
+                assert!(says("alice").is_empty(), "{case}: held");
+                return lets_go(point);
+            }
+            holds("purge");
+            let written = async {
+                until("nothing was cleared", &|| waits("purge")).await;
+                lets_go(point);
+                until("no record was written", &|| !says("alice").is_empty()).await;
+                lets_go("purge");
+            };
+            tokio::join!(async { clears.await.unwrap() }, written);
+        };
+        let (learned, ()) = tokio::join!(learns, forgets);
+        learned.unwrap();
+        let kept = says("alice");
+        assert!(kept.is_empty(), "{case}: {kept:?}");
+        for f in std::fs::read_dir(&hold).unwrap() {
+            std::fs::remove_file(f.unwrap().path()).unwrap();
+        }
+    }
+    // The control: with nothing forgotten, what the calls read is there.
+    let run = serde_json::json!({"task": "Rank the accounts by churn xstays", "trace": "queried the table",
+        "outcome": "done", "reward": -1, "reason": "checked"});
+    let p = memstore::Principal::new("bob", &[]);
+    let run = [run];
+    let loaded = memstore::runs::load(&store, &scope, Some(&p), &[], &run);
+    loaded.await.unwrap();
+    let everyone = ["*".to_string()];
+    let learned = memstore::advice::learn(&store, &scope, &ex, &everyone, 3).await;
+    learned.unwrap();
+    assert!(!crate::offboarding::files_with(&log, "xstays").is_empty());
+}
+
 /// A call that showed another episode's fact goes with that episode too, and the same words read in two scopes of one
 /// org are two records, each its scope's own.
 #[tokio::test]
