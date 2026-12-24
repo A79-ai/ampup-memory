@@ -199,6 +199,12 @@ It takes at most 20 teams a night, uses the same purge as `purge_team`, writes a
 counts failures in `memstore_team_purge_retry_failures_total`. A purge or a retry that stops partway, or whose end
 can't be recorded, is in the audit too, as unfinished.
 
+`finish_team_purge` is `purge_team` run again by a person after it stopped, on the retry's condition: the last thing
+that ended the name is a purge, by the directory its claim commits on. It deletes nothing where the team is there, or
+was made since and deleted keeping its memory: 409, `code: team_not_purged`. With `dry_run` it answers whether a purge
+of the name is still open (`purging`) and changes nothing. It is an op of its own, so a server that doesn't know the
+condition refuses the request.
+
 What this doesn't cover:
 
 - A request the storage or the catalog received before the lease was lost, and carries out after another purge took
