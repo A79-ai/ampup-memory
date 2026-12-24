@@ -2933,10 +2933,12 @@ pub async fn list_now(
     keep: impl Fn(&Logged) -> bool,
 ) -> Result<Vec<Arc<Logged>>> {
     let ns = scope.namespace();
-    store.side_rows_now(crate::SYSTEM_NS, crate::LEDGER).await?;
+    store
+        .side_rows_shared(crate::SYSTEM_NS, crate::LEDGER)
+        .await?;
     tokio::try_join!(
-        store.side_rows_now(&ns, crate::EPISODES),
-        store.side_rows_now(&ns, crate::QA_LOG),
+        store.side_rows_shared(&ns, crate::EPISODES),
+        store.side_rows_shared(&ns, crate::QA_LOG),
     )?;
     // In a request, what it read before is not what the listing is served from.
     crate::request_wrote_to(scope);
@@ -9102,6 +9104,10 @@ fn judge_again(v: &str) -> bool {
     }
 }
 
+/// How far apart a sweep's reads of a table as it is now are ([`Store::reads_apart`]): the sessions it checks share
+/// them, so they cost the catalog at most 12 a minute, however many there are.
+const READS_APART: Duration = Duration::from_secs(5);
+
 /// A first index's sessions graded and judged at once by a sweep, at most ([`grade_and_judge`]).
 const SETTLE_PARALLEL: usize = 8;
 
@@ -9209,6 +9215,7 @@ pub async fn sweep(
     idle: Duration,
     signed: impl Fn(&str) -> String,
 ) -> Result<Swept> {
+    let store = &store.reads_apart(READS_APART);
     let mut done = Swept::default();
     let decider = crate::decide::Decider::from_env().unwrap_or_else(|e| {
         eprintln!("sessions {scope}: no decisions model: {e:#}");
