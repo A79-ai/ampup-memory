@@ -1032,10 +1032,14 @@ pub async fn serve_with(
                             || dir.as_ref().is_some_and(|d| d.learns_advice(&scope)));
                     let signed = |asker: &str| format!("{REMEMBER_SOURCE}:{asker}:");
                     let mut settled = true;
+                    // The org's (or team's) judge model, where the operator chose one (`set_settings`).
+                    let sjudge = judge
+                        .as_ref()
+                        .map(|j| j.scoped(dir.as_ref(), &scope, |s| s.judge_model.as_ref()));
                     let swept = crate::sessions::sweep(
                         &store,
                         &scope,
-                        judge.as_ref(),
+                        sjudge.as_ref(),
                         learning,
                         crate::sessions::IDLE,
                         signed,

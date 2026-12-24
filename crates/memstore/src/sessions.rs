@@ -7388,6 +7388,121 @@ not one to measure advice against.
 - What came after the session (under \"After the session\"), and a transcript marked \"Partial record\" (only what \
 the session was opened with and the advice it was given), tell you what the agent did, nothing more.";
 
+/// How an advice item worked out, asked of the model that reads runs ([`judged_by_runs`]), and its answers. On 60
+/// real sessions (171 items, Dec 2026) it says what Claude Opus does of 80%, against 95% for [`JUDGE_PROMPT`] on Claude
+/// Haiku 5.5, at about a third of its price and a fifth of its time. Of 560 benchmark items, 30 of which helped, it
+/// finds 13 and calls 36 others helpful (Haiku 11 and 5). Wordings with stricter answers agree with Opus more (85%) but
+/// find 3 or fewer; looser ones find more only with many more wrong.
+const ITEM_ASK: &str = "The agent was served this advice item. How did it work out?\nItem: ";
+const ITEM_ANSWERS: [(&str, &str); 4] = [
+    (
+        "not_shown",
+        "Its step or pitfall does not show in what the agent did, or its situation never came up.",
+    ),
+    (
+        "redundant",
+        "The agent did it, and would have without the item, as most good practice is.",
+    ),
+    (
+        "helped",
+        "It supplied what the agent could not have known or would not have done by itself, the agent used exactly \
+         that, and the session went better.",
+    ),
+    (
+        "harmed",
+        "The agent followed it and the session went worse.",
+    ),
+];
+/// How a session nothing people did settled went, asked of the same model, and its answers.
+const OUTCOME_ASK: &str = "How did the session go for the person? Nothing they did settled it, so decide from the \
+transcript. A correction the agent then fixed is not a failure: judge by where the session ended.";
+const OUTCOME_ANSWERS: [(&str, &str); 3] = [
+    (
+        "succeeded",
+        "The agent did what the person asked, and the transcript shows it worked: tests or commands passing after \
+         the change, the result checked, the person building on it, or most requests accepted.",
+    ),
+    (
+        "failed",
+        "What the person last asked for was left undone or wrong; an error the agent caused was left unresolved; it \
+         reported a success the transcript contradicts; or the person corrected it and it was never fixed.",
+    ),
+    (
+        "unclear",
+        "Only when the transcript shows nothing either way: it stops mid-task or never shows the result.",
+    ),
+];
+/// The most of an item, or of a note that shows no items, one question holds.
+const ITEM_TEXT: usize = 900;
+
+/// [`judge`]'s reading by the model that reads runs, `d`, in the shape [`JUDGE_PROMPT`] asks for ([`verdicts`]): of
+/// each of `items` (a note, an item's id, none where the note shows no items, and its words) how it worked out, and,
+/// where the outcome isn't `settled`, how the session went. It writes no reasons. Nothing to ask, and it isn't asked.
+/// An error where it leaves a question unanswered.
+async fn judged_by_runs(
+    d: &crate::decide::Decider,
+    asked: &str,
+    transcript: &str,
+    items: &[(String, Option<String>, String)],
+    settled: bool,
+) -> Result<Value> {
+    use crate::decide::{Answer, Question, options};
+    let mut questions: Vec<(String, Question)> = items
+        .iter()
+        .enumerate()
+        .map(|(n, (_, _, words))| {
+            let ask = format!("{ITEM_ASK}{}", head(words, ITEM_TEXT));
+            (
+                format!("i{n}"),
+                Question::Choice(ask, options(&ITEM_ANSWERS)),
+            )
+        })
+        .collect();
+    if !settled {
+        let ask = Question::Choice(OUTCOME_ASK.into(), options(&OUTCOME_ANSWERS));
+        questions.push(("outcome".into(), ask));
+    }
+    let asked = match asked.trim() {
+        "" => "(none)",
+        a => a,
+    };
+    let state = json!([{"role": "human", "content": asked}, {"role": "ai", "content": transcript}]);
+    let answers = with_prompt(
+        Prompt::of("decide.sessions_judge", &[ITEM_ASK, OUTCOME_ASK]),
+        d.decide(&state, questions),
+    )
+    .await?;
+    let said = |q: &str| match answers.get(q) {
+        Some(Answer::Choice { choice, .. }) => Ok(choice.as_str()),
+        _ => Err(anyhow::anyhow!("{} left {q} unanswered", d.model())),
+    };
+    let mut out = json!({"notes": {}});
+    for (n, (note, id, _)) in items.iter().enumerate() {
+        let verdict = said(&format!("i{n}"))?;
+        if out["notes"][note].is_null() {
+            out["notes"][note] =
+                json!({"applied": false, "redundant": false, "helped": null, "items": {}});
+        }
+        let v = &mut out["notes"][note];
+        if verdict == "not_shown" {
+            continue;
+        }
+        v["applied"] = json!(true);
+        match id {
+            Some(id) => v["items"][id] = json!(verdict),
+            // A note that shows no items is judged whole.
+            None => {
+                v["redundant"] = json!(verdict == "redundant");
+                v["helped"] = json!(verdict == "helped");
+            }
+        }
+    }
+    if !settled {
+        out["outcome"] = json!(said("outcome")?);
+    }
+    Ok(out)
+}
+
 /// Judges ended session `l`, reading its notes as `who`, its transcript and what came after it among the scope's
 /// sessions `all` ([`after`]), and keeps the verdicts on it: credit for each note and item it was served, for how
 /// the session went as settled apart from the judge ([`settled`]), and where nothing has settled it, the judge's own
@@ -7395,6 +7510,9 @@ the session was opened with and the advice it was given), tell you what the agen
 /// the conversation it last kept, where its row lost the pointer to it (kept now as its transcript, signed
 /// `signed`), else on a partial record of what it left, and only when something after it shows how it went. A
 /// judge that fails leaves the session unscored, saying why, and a later sweep asks again ([`judge_failed`]).
+/// Served nothing and settled, it has nothing to judge, and no model is asked. Where the org's `judge_model` is the
+/// model that reads runs ([`Extractor::reads_runs`]), that one is asked ([`judged_by_runs`]), and `cx` only where there
+/// is none on its route ([`crate::decide::Decider::of_runs`]) or it fails; its verdicts say so (`judge`).
 pub async fn judge(
     store: &Store,
     scope: &Scope,
@@ -7408,6 +7526,8 @@ pub async fn judge(
     let mut notes = vec![];
     // Each note's items as the judge is shown them, and the version it read.
     let mut shown: BTreeMap<String, (Vec<String>, Option<String>)> = BTreeMap::new();
+    // What the model that reads runs is asked about ([`judged_by_runs`]).
+    let mut items = vec![];
     let pinned = store.pin(scope, MAIN).await?;
     for k in s.served.iter() {
         // The version the session was served, where it was recorded; else the note as it is now.
@@ -7437,6 +7557,13 @@ pub async fn judge(
                     .map_or_else(|| chrono::Utc::now().date_naive(), |d| d.date_naive());
                 let text = crate::advice::fresh(&String::from_utf8_lossy(&b), day);
                 let (text, ids) = crate::advice_curate::ids_shown(&text);
+                match ids.is_empty() {
+                    true => items.push((k.clone(), None, text.clone())),
+                    false => items.extend(
+                        (crate::advice_curate::items_shown(&text).into_iter())
+                            .map(|(id, words)| (k.clone(), Some(id), words)),
+                    ),
+                }
                 shown.insert(k.clone(), (ids, version));
                 head(&text, JUDGE_NOTE)
             }
@@ -7496,6 +7623,9 @@ pub async fn judge(
         Some((_, b)) if outcome.is_none() && cut_off_by_limit(b) => {
             json!({"unscored": CUT_OFF_BY_LIMIT})
         }
+        _ if s.served.is_empty() && outcome.is_some() => {
+            verdicts(&json!({}), &s.served, &shown, outcome)
+        }
         _ => {
             let notes = if notes.is_empty() {
                 "(no notes)".to_string()
@@ -7510,29 +7640,65 @@ pub async fn judge(
             if !after.is_empty() {
                 transcript.push_str(&format!("\n\nAfter the session:\n{after}"));
             }
-            let f = fence(&[&notes, &transcript]);
-            let prompt = JUDGE_PROMPT
-                .replace("{rules}", JUDGE_RULES)
-                .replace("{fence}", &f)
-                .replace("{notes}", &notes)
-                .replace("{transcript}", &transcript);
-            let log = crate::extract::train_log::Ctx::new(
-                "session_judge",
-                scope,
-                json!({"answer_id": l.answer_id}),
-            );
-            // The scope's org and team context first ([`crate::context`]).
-            let cx = crate::context::onto(store, scope, cx).await;
-            let template = Prompt::of("sessions.judge", &[JUDGE_PROMPT, JUDGE_RULES]);
-            match log
-                .run(with_prompt(template, cx.complete(&cx.in_context(&prompt))))
-                .await
-            {
-                Ok(reply) => match json_object(&reply) {
-                    Some(v) => verdicts(&v, &s.served, &shown, outcome),
-                    None => judge_failed(s, "the judge's reply has no JSON".into()),
-                },
-                Err(e) => judge_failed(s, head(&format!("{e:#}"), 300)),
+            let log = || {
+                crate::extract::train_log::Ctx::new(
+                    "session_judge",
+                    scope,
+                    json!({"answer_id": l.answer_id}),
+                )
+            };
+            let runs = match cx.reads_runs() {
+                false => None,
+                true => crate::decide::Decider::of_runs().unwrap_or_else(|e| {
+                    eprintln!("sessions {scope}: judged without the model that reads runs: {e:#}");
+                    None
+                }),
+            };
+            let read = match &runs {
+                Some(d) => {
+                    let reading = judged_by_runs(d, &asked, &transcript, &items, outcome.is_some());
+                    log()
+                        .run(reading)
+                        .await
+                        .inspect_err(|e| {
+                            eprintln!(
+                                "sessions {scope}: {} didn't judge {}, {} does: {e:#}",
+                                d.model(),
+                                l.answer_id,
+                                cx.model()
+                            )
+                        })
+                        .ok()
+                }
+                None => None,
+            };
+            match read {
+                Some(v) => {
+                    let mut v = verdicts(&v, &s.served, &shown, outcome);
+                    v["judge"] = json!(crate::decide::RUNS_MODEL);
+                    v
+                }
+                None => {
+                    let f = fence(&[&notes, &transcript]);
+                    let prompt = JUDGE_PROMPT
+                        .replace("{rules}", JUDGE_RULES)
+                        .replace("{fence}", &f)
+                        .replace("{notes}", &notes)
+                        .replace("{transcript}", &transcript);
+                    // The scope's org and team context first ([`crate::context`]).
+                    let cx = crate::context::onto(store, scope, cx).await;
+                    let template = Prompt::of("sessions.judge", &[JUDGE_PROMPT, JUDGE_RULES]);
+                    match log()
+                        .run(with_prompt(template, cx.complete(&cx.in_context(&prompt))))
+                        .await
+                    {
+                        Ok(reply) => match json_object(&reply) {
+                            Some(v) => verdicts(&v, &s.served, &shown, outcome),
+                            None => judge_failed(s, "the judge's reply has no JSON".into()),
+                        },
+                        Err(e) => judge_failed(s, head(&format!("{e:#}"), 300)),
+                    }
+                }
             }
         }
     };
