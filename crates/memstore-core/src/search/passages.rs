@@ -3266,27 +3266,32 @@ fn keyword_chunks<'a>(hits: impl Iterator<Item = &'a Ranked>) -> HashMap<String,
         .collect()
 }
 
-/// Shows each hit by the chunk, of those in `rows` (a hit's place in `out`, a chunk of its episode), that holds the
-/// most of the query's informative terms, each counted once, and the earliest of those that hold as many. The keyword
-/// score that ranks the episode also counts how often a term comes, so alone it shows the part of a long answer that
-/// repeats the question's words rather than the sentence that says the fact once.
+/// Shows each hit by the chunk, of those in `rows` (a hit's place in `out`, a chunk of its episode, its own first),
+/// that holds the most of the query's informative terms, each counted once. The keyword score that ranks the episode
+/// also counts how often a term comes, so alone it shows the part of a long answer that repeats the question's words
+/// rather than the sentence that says the fact once. Of chunks that hold as many, the earliest with a person's turn
+/// ([`person_speaks`]: what the reply repeats), else the hit's own: a document's first such chunk is often its contents.
 fn show_most_asked(out: &mut [PassageHit], rows: Vec<(usize, Passage)>, query: &str) {
     let mut terms = search::terms(query);
     terms.retain(|t| search::informative(t));
-    let mut best: HashMap<usize, (usize, Passage)> = HashMap::new();
+    let mut best: HashMap<usize, ((usize, Option<i32>), Passage)> = HashMap::new();
     for (i, p) in rows {
         let text = p.text.to_lowercase();
         let held = terms.iter().filter(|t| text.contains(t.as_str())).count();
-        match best.get(&i) {
-            Some((most, b)) if (*most, -b.chunk) >= (held, -p.chunk) => {}
-            _ => {
-                best.insert(i, (held, p));
-            }
+        let place = (held, person_speaks(&text).then_some(-p.chunk));
+        if best.get(&i).is_none_or(|(most, _)| place > *most) {
+            best.insert(i, (place, p));
         }
     }
     for (i, (_, p)) in best {
         out[i].passage = p;
     }
+}
+
+/// Whether `text` (in lower case) holds a person's turn of a conversation: a line that starts `user:`, as sessions and
+/// chats are kept.
+pub fn person_speaks(text: &str) -> bool {
+    text.lines().any(|l| l.trim_start().starts_with("user:"))
 }
 
 /// The first `k` of `ranked` (best first) picked greedily, each pick the hit with the highest

@@ -19239,9 +19239,9 @@ fn origin_json(v: &mut Value, origin: Option<crate::origin::Origin>, valid_from:
     }
 }
 
-/// The `n`-char window of `body` holding the most of the query's informative terms, each counted once: the earliest of
-/// those that hold as many (half-window steps). Not how often they come: a long reply repeats the question's words,
-/// and the sentence it replies to, which says them once, is what answers.
+/// The `n`-char window of `body` holding the most of the query's informative terms, each counted once (half-window
+/// steps). Of those that hold as many: in a conversation the earliest, since a long reply repeats the question's words
+/// and the sentence it replies to, which says them once, is what answers; else the one where they come most often.
 pub fn best_window(body: &str, query: &str, n: usize) -> String {
     let chars: Vec<char> = body.chars().collect();
     if chars.len() <= n {
@@ -19257,11 +19257,17 @@ pub(crate) fn best_window_at(chars: &[char], query: &str, n: usize) -> usize {
         .into_iter()
         .filter(|t| search::informative(t))
         .collect();
-    let hits = |w: &str| {
+    let spoken = search::passages::person_speaks(&chars.iter().collect::<String>().to_lowercase());
+    let hits = |w: &str| -> (usize, usize) {
         let w = w.to_lowercase();
-        terms.iter().filter(|t| w.contains(t.as_str())).count()
+        let held = terms.iter().filter(|t| w.contains(t.as_str())).count();
+        let times = match spoken {
+            true => 0,
+            false => terms.iter().map(|t| w.matches(t.as_str()).count()).sum(),
+        };
+        (held, times)
     };
-    let (mut best, mut at) = (0, 0);
+    let (mut best, mut at) = ((0, 0), 0);
     for start in (0..chars.len() - n + 1).step_by((n / 2).max(1)) {
         let h = hits(&chars[start..start + n].iter().collect::<String>());
         if h > best {
