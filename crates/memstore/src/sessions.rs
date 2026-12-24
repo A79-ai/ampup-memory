@@ -2946,12 +2946,28 @@ pub async fn list_now(
 /// A session as a model is shown it ([`as_kept`]).
 struct AsKept {
     l: Logged,
-    /// The scope's sessions, as the sweep read them for its models ([`list_now`]).
-    all: Arc<Vec<Arc<Logged>>>,
     /// What was forgotten of its conversation by then ([`forgotten`]).
     forgot: BTreeSet<String>,
-    /// What it is read from ([`read_from`]).
+    /// The person's next message after it ([`next_message`]) within [`next_within`], and within
+    /// [`NEXT_SESSION_WITHIN`] in the same client: the session it opened and how long after. None where that session's
+    /// opening ask was forgotten.
+    next: Option<(Arc<Logged>, i64)>,
+    next_same_client: Option<(Arc<Logged>, i64)>,
+    /// What it and those next messages are read from ([`read_from`]).
     read: Vec<String>,
+}
+
+impl AsKept {
+    /// What the training log says a call that is shown it read: its own id, and those of the sessions whose opening
+    /// is shown beside it, so a forget in any of them takes the call.
+    fn refs(&self) -> Value {
+        let beside: BTreeSet<&str> = [&self.next, &self.next_same_client]
+            .into_iter()
+            .flatten()
+            .map(|(n, _)| n.answer_id.as_str())
+            .collect();
+        json!({"answer_id": self.l.answer_id, "run_ids": beside})
+    }
 }
 
 /// The episodes that what is read of `l` comes from: its records, and every version of its conversation its person
@@ -2968,9 +2984,9 @@ pub(crate) fn read_from(vis: &crate::Vis, l: &Logged) -> Vec<String> {
         .collect()
 }
 
-/// Session `l` as it stands, to show a model, beside the scope's sessions `all`: read once the sweep has read the
-/// tables as they are now ([`list_now`]), so never from before a forget another server had taken by then. None where
-/// the session isn't listed, or its row names a record forgotten since: a later sweep reads the row that replaces it.
+/// Session `l` as it stands, to show a model, with its person's next message among the scope's sessions `all`: read
+/// once the sweep has read the tables as they are now ([`list_now`]), so never from before a forget another server had
+/// taken by then. None where the session isn't listed, or its row names a record forgotten since: a later sweep reads the row that replaces it.
 async fn as_kept(
     store: &Store,
     scope: &Scope,
@@ -2988,15 +3004,31 @@ async fn as_kept(
         return Ok(None);
     };
     // Against the newest forgets read here: the check before the last session's write read them again.
-    let read = read_from(&vis, &l);
+    let mut read = read_from(&vis, &l);
+    let mut shown = async |within, same_client| {
+        let (n, gap) = next_message(&l, all, within, same_client)?;
+        if n.episodes.iter().any(|e| vis.is_forgotten(e)) {
+            return None;
+        }
+        let forgot = forgotten(&vis, &n.answer_id, &n.asker);
+        let ask = ask_unforgotten(store, scope, &forgot, &n.question).await;
+        if ask.trim().is_empty() {
+            return None;
+        }
+        read.extend(read_from(&vis, n));
+        Some((n.clone(), gap))
+    };
+    let next = shown(next_within(), false).await;
+    let next_same_client = shown(NEXT_SESSION_WITHIN, true).await;
     if !store.forgotten_held(scope, &read).await?.is_empty() {
         return Ok(None);
     }
     Ok(Some(AsKept {
         forgot: forgotten(&vis, &l.answer_id, &l.asker),
+        next,
+        next_same_client,
         read,
         l: Arc::unwrap_or_clone(l),
-        all: all.clone(),
     }))
 }
 
@@ -3022,6 +3054,25 @@ pub async fn unlog(scope: &Scope, id: &str) {
     if let Err(e) = crate::extract::train_log::purge_ref(scope, "run", id).await {
         eprintln!("training log: not purged of session {id}: {e:#}");
     }
+}
+
+/// [`unlog`] for each of `read` (a session, and the episodes it was read from) some of which was forgotten since: for
+/// work whose calls may have ended after the forget. One catalog read ([`Store::forgotten_now`]), and none with no
+/// training log.
+pub(crate) async fn unlog_forgotten(
+    store: &Store,
+    scope: &Scope,
+    read: &[(String, Arc<Vec<String>>)],
+) -> Result<()> {
+    if !crate::extract::train_log::enabled() {
+        return Ok(());
+    }
+    let from: Vec<String> = read.iter().flat_map(|(_, r)| r.iter().cloned()).collect();
+    let gone = store.forgotten_now(scope, &from).await?;
+    for (id, _) in (read.iter()).filter(|(_, r)| r.iter().any(|e| gone.contains(e))) {
+        unlog(scope, id).await;
+    }
+    Ok(())
 }
 
 /// [`list_where`] of sessions `ids` only: the log's entries of those alone are read
@@ -7647,7 +7698,7 @@ async fn judge(
     kept: AsKept,
     signed: &str,
 ) -> Result<Logged> {
-    let AsKept { l, all, forgot, .. } = &kept;
+    let AsKept { l, forgot, .. } = &kept;
     let s = l.session.as_ref().expect("a session");
     let mut notes = vec![];
     // Each note's items as the judge is shown them, and the version it read.
@@ -7730,7 +7781,7 @@ async fn judge(
                 k
             }),
     };
-    let (after, shown_after) = after(l, all);
+    let (after, shown_after) = after(l, kept.next.as_ref());
     // How it went, settled before the judge reads it ([`settled`]): the judge gives credit for it, and decides it
     // only where it is unknown.
     let (outcome, by) = settled(l);
@@ -7761,13 +7812,7 @@ async fn judge(
             if !after.is_empty() {
                 transcript.push_str(&format!("\n\nAfter the session:\n{after}"));
             }
-            let log = || {
-                crate::extract::train_log::Ctx::new(
-                    "session_judge",
-                    scope,
-                    json!({"answer_id": l.answer_id}),
-                )
-            };
+            let log = || crate::extract::train_log::Ctx::new("session_judge", scope, kept.refs());
             let runs = match cx.reads_runs() {
                 false => None,
                 true => crate::decide::Decider::of_runs().unwrap_or_else(|e| {
@@ -8248,7 +8293,7 @@ fn next_message<'a>(
     all: &'a [Arc<Logged>],
     within: i64,
     same_client: bool,
-) -> Option<(&'a Logged, i64)> {
+) -> Option<(&'a Arc<Logged>, i64)> {
     const SLACK: i64 = 90_000_000;
     let last = last_step(l);
     let harness = |l: &Logged| l.session.as_ref().and_then(|s| s.harness.clone());
@@ -8267,7 +8312,7 @@ fn next_message<'a>(
                 && n.question.trim() != l.question.trim()
         })
         .min_by_key(|n| n.asked_at)
-        .map(|n| (&**n, (n.asked_at - last).max(0)))
+        .map(|n| (n, (n.asked_at - last).max(0)))
 }
 
 /// `us` microseconds, in words.
@@ -8280,9 +8325,9 @@ fn minutes(us: i64) -> String {
 }
 
 /// What was seen of session `l` after it ended, for the judge ([`JUDGE_RULES`]): what became of the PRs it opened
-/// or pushed to, the person's next message ([`next_message`]) and a rating or reward given to it (not the judge's
+/// or pushed to, the person's next message `next` ([`next_message`]) and a rating or reward given to it (not the judge's
 /// own); with the kinds shown. Empty when there is none of these.
-fn after(l: &Logged, all: &[Arc<Logged>]) -> (String, Vec<&'static str>) {
+fn after(l: &Logged, next: Option<&(Arc<Logged>, i64)>) -> (String, Vec<&'static str>) {
     let s = l.session.as_ref().expect("a session");
     let (mut out, mut kinds) = (vec![], vec![]);
     for p in s.prs.iter() {
@@ -8308,10 +8353,10 @@ fn after(l: &Logged, all: &[Arc<Logged>]) -> (String, Vec<&'static str>) {
     if !s.prs.is_empty() {
         kinds.push("pr");
     }
-    if let Some((n, gap)) = next_message(l, all, next_within(), false) {
+    if let Some((n, gap)) = next {
         out.push(format!(
             "- The user's next message, {} after this session's last step, opening their next session:\n{}",
-            minutes(gap),
+            minutes(*gap),
             head(n.question.trim(), JUDGE_NEXT)
         ));
         kinds.push("next");
@@ -8495,7 +8540,7 @@ const NEXT_TEXT: usize = 1_500;
 /// (they approved it or built on it), `corrected` (they said it was wrong, or stopped the agent to change course)
 /// or `neither`, kept in its verdicts as `tasks` (`of` the transcript's episode, each request's `at` and `to` in it),
 /// so advice learns from each request a person made, not only from a session as a whole. Its last request is graded
-/// by the person's next message in `all` ([`next_message`]: the opening of their next session), where there is one:
+/// by the person's next message ([`next_message`]: the opening of their next session), where there is one:
 /// a client without hooks sends a session's transcript once, at its end, and the person's next message reaches the
 /// server only as their next `start_session`. A session of one request waits for that message while it may still
 /// come (the idle time after its last step): without it there is nothing to grade. Whether it was graded (on the
@@ -8506,7 +8551,7 @@ async fn grade_tasks(
     g: Grader<'_>,
     kept: &AsKept,
 ) -> Result<Option<bool>> {
-    let AsKept { l, all, .. } = kept;
+    let l = &kept.l;
     let Some(e) = l.episodes.last() else {
         return Ok(Some(false));
     };
@@ -8519,11 +8564,11 @@ async fn grade_tasks(
     // Each request with the person's next message: the request after it, or for the last, their next session's. A
     // session of one request (a client without hooks keeps a conversation a session) waits up to a day for the
     // person's next one in the same client.
-    let (within, same_client) = match asks.len() {
-        1 => (NEXT_SESSION_WITHIN, true),
-        _ => (next_within(), false),
+    let (within, next) = match asks.len() {
+        1 => (NEXT_SESSION_WITHIN, &kept.next_same_client),
+        _ => (next_within(), &kept.next),
     };
-    let next = next_message(l, all, within, same_client);
+    let next = next.as_ref().map(|(n, gap)| (n, *gap));
     if asks.len() == 1 && next.is_none() && last_step(l) + within >= now_micros() {
         return Ok(None);
     }
@@ -8571,7 +8616,7 @@ async fn grade_tasks(
         let grades = match g {
             Grader::Chat(cx) => {
                 let cx = crate::context::onto(store, scope, cx).await;
-                grades_chat(&cx, scope, l, &requests).await?
+                grades_chat(&cx, scope, kept, &requests).await?
             }
             Grader::Decided(d) => grades_decided(d, &requests).await?,
         };
@@ -8656,7 +8701,7 @@ fn grade_prompt() -> String {
 async fn grades_chat(
     cx: &Extractor,
     scope: &Scope,
-    l: &Logged,
+    kept: &AsKept,
     requests: &[Value],
 ) -> Result<Vec<(&'static str, Option<String>)>> {
     let mut out = Vec::with_capacity(requests.len());
@@ -8665,11 +8710,7 @@ async fn grades_chat(
         let body = serde_json::to_string_pretty(&json!({ "requests": part }))?;
         let f = fence(&[&body]);
         let prompt = format!("{asked}\n{f}\n{body}\n{f}");
-        let log = crate::extract::train_log::Ctx::new(
-            "request_grader",
-            scope,
-            json!({"answer_id": l.answer_id}),
-        );
+        let log = crate::extract::train_log::Ctx::new("request_grader", scope, kept.refs());
         let template = Prompt::of("sessions.grade", &[&asked]);
         let reply = log
             .run(with_prompt(template, cx.complete(&cx.in_context(&prompt))))

@@ -113,6 +113,8 @@ opentelemetry-proto.workspace = true
 # Leak and deletion tests read the data files' rows (tests/it/main.rs `stored_bytes`).
 parquet.workspace = true
 rand.workspace = true
+rcgen.workspace = true
 rsa.workspace = true
 tempfile.workspace = true
+tokio-rustls.workspace = true
 
