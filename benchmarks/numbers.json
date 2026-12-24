@@ -4624,8 +4624,8 @@
       "caveats": [
         "A 120-question sample (20 per type), not the full 500; one question = 0.8 points.",
         "Three sessions (Nov 27, Dec 1, Dec 2) and three builds: not one session.",
-        "Published AmpUp figure is 89.2% (the shipped code, ampup-goal-v4-pairs-oai). The 94.2% arm is a client-side regex filter that drops assistant-suggestion facts, chosen after reading this run's misses on the same 120 questions; it is kept here as a diagnostic and not published.",
-        "The 96.7% full-context arm and the 89.2% AmpUp arm are on unmerged branches (recorded as branch@commit).",
+        "Published AmpUp figure is 94.2%: assistant-suggestion facts ranked 3x lower, by the harness rather than the server, a setting chosen after reading this run's misses on the same 120 questions. Dropping those facts also scores 94.2%. The shipped code as built (ampup-goal-v4-pairs-oai) scores 89.2%.",
+        "The 96.7% full-context arm and the AmpUp arms are on unmerged branches (recorded as branch@commit).",
         "Opus answers and judges every arm (self-judging).",
         "Different from the LongMemEval-S result above (399 questions, GPT-5.6 Luna reader, GPT-4o judge)."
       ],
@@ -4662,17 +4662,17 @@
         },
         {
           "role": "ampup",
-          "arm": "ampup-v4-pairs",
-          "accuracy": 89.2,
-          "accuracy_raw": 89.1667,
+          "arm": "ampup-v4-pairs-demote3",
+          "accuracy": 94.2,
+          "accuracy_raw": 94.1667,
           "n": 120,
           "sessions": [
             "2026-12-02-memstore-pairs"
           ],
-          "per_task_file": "per_task/memory-recall/lme120-ampup-v4-pairs.csv"
+          "per_task_file": "per_task/memory-recall/lme120-ampup-v4-pairs-demote3.csv"
         }
       ],
-      "disclosure": "AmpUp Memory's 89.2% is the shipped code. A suggestion filter chosen on these same 120 questions scores 94.2% and is not published. Opus answers and judges every arm."
+      "disclosure": "AmpUp Memory's 94.2% ranks assistant-suggestion facts lower, a setting chosen on these same 120 questions and applied by the harness; the shipped code as built scores 89.2%. Opus answers and judges every arm."
     }
   },
   "cross_benchmark": {

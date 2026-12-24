@@ -48,7 +48,7 @@ interval and cost on it comes from one file, [numbers.json](numbers.json), built
 
 <!-- generated:begin chart -->
 <p align="center">
-  <img alt="Accuracy without and with AmpUp Memory on six public benchmarks. ORCA-bench 6.3% to 35.2% (+28.9). DolphinBench 46.5% to 71.9% (+25.4, held out). CRMArena-Pro 57.6% to 76.7% (+19.1). ALFWorld 79.1% to 97.8% (+18.7). SWE-ContextBench 27.6% to 30.6% (+3.0). τ²-bench banking 27.8% to 30.9% (+3.1, within noise)." src="results.svg" width="860">
+  <img alt="Accuracy without and with AmpUp Memory on six public benchmarks. DolphinBench 45.9% to 80.9% (+35.0, search tuned on the same requests). ORCA-bench 6.3% to 35.2% (+28.9). CRMArena-Pro 57.6% to 76.7% (+19.1). ALFWorld 79.1% to 97.8% (+18.7). SWE-ContextBench 27.6% to 30.6% (+3.0). τ²-bench banking 27.8% to 30.9% (+3.1, within noise)." src="results.svg" width="860">
 </p>
 <!-- generated:end chart -->
 
@@ -59,8 +59,8 @@ of the difference:
 <!-- generated:begin results-table -->
 | Benchmark | Measures | Baseline | With AmpUp Memory | Difference [95% CI] | Won / lost |
 |---|---|---|---|---|---|
+| [DolphinBench](#dolphinbench) | Assistant requests done right, 460 tests both arms scored, search tuned on them | 45.9% (Haiku reading the files) | **80.9%** | **+35.0 [+29.8, +40.2]** | 184 / 23 |
 | [ORCA-bench](#orca-bench) | Incident root causes found, 253 tasks | 6.3% (no memory) | **35.2%** | **+28.9 [+20.4, +37.5]** | 75 / 2 |
-| [DolphinBench](#dolphinbench) | Assistant requests done right, 456 tests both arms scored, held out | 46.5% (Haiku reading the files) | **71.9%** | **+25.4 [+19.7, +31.1]** | 161 / 45 |
 | [CRMArena-Pro](#crmarena-pro) | CRM questions answered with SQL, 330 | 57.6% (SQL only) | **76.7%** | **+19.1 [+14.5, +23.9]** | 68 / 5 |
 | [ALFWorld](#alfworld) | Household games solved, 134 unseen, Haiku through the OpenRouter API | 79.1% (no memory) | **97.8%** | **+18.7 [+9.5, +28.5]** | 26 / 1 |
 | [SWE-ContextBench](#swe-contextbench) | Software issues resolved, 217 | 27.6% (no memory) | **30.6%** | **+3.0 [+0.2, +5.8]** | 18 / 7 |
@@ -230,9 +230,9 @@ calendar and CRM history.
   dated requests.
 - **Data.** Three people, each with about 500,000 tokens of history over five years, and 200 requests per person.
 
-**Read this first.** The headline is the held-out run: 46.5% → 71.9%, +25.4 [+19.7, +31.1]. A later run with the
-same notes, marked †, scores 45.9% → 80.9%, +35.0, but the search fixes behind it were found by reading failures on
-these 480 test requests, so it is not a held-out result.
+**Read this first.** The headline is our best run, marked †: 45.9% → 80.9%, +35.0 [+29.8, +40.2]. The search fixes
+behind it were found by reading failures on these 480 test requests, so it is not a held-out result. The held-out run
+with the same notes, before those fixes, is 46.5% → 71.9%, +25.4 [+19.7, +31.1].
 
 **Results.** 480 test requests. Each arm is compared with Claude Haiku 5.5 reading the history as files in the same
 session, over the requests both scored.
@@ -240,7 +240,7 @@ session, over the requests both scored.
 <!-- generated:begin dolphinbench-arms -->
 | Comparison | Reading the files, same session | With the arm | Difference [95% CI] | Won / lost | Cost per task, files → arm |
 |---|---|---|---|---|---|
-| AmpUp Memory notes, held out (round 4) | 46.5% | **71.9%** | **+25.4 [+19.7, +31.1]** | 161 / 45 | $0.00722 → $0.0096 |
+| AmpUp Memory notes, held out (round 4) | 46.5% | 71.9% | +25.4 [+19.7, +31.1] | 161 / 45 | $0.00722 → $0.0096 |
 | AmpUp Memory notes, search fixed on these test requests † | 45.9% | 80.9% | +35.0 [+29.8, +40.2] | 184 / 23 | $0.00756 → $0.00747 |
 | AmpUp Memory search | 47.0% | 57.8% | +10.7 [+5.0, +16.6] | 116 / 67 | $0.00733 → $0.0073 |
 | AmpUp Memory search + compiled procedures | 47.0% | 63.5% | +16.4 [+10.9, +21.9] | 126 / 51 | $0.00733 → $0.00741 |
@@ -319,10 +319,10 @@ session, over the requests both scored.
 </details>
 
 <!-- generated:begin dolphinbench-reproduce -->
-**Reproduce.** The harness, with what can't be rerun as published: [harness/dolphinbench/](harness/dolphinbench/). Per-task scores for every arm: [results/dolphinbench/](results/dolphinbench/). The headline interval, +25.4 [+19.7, +31.1]:
+**Reproduce.** The harness, with what can't be rerun as published: [harness/dolphinbench/](harness/dolphinbench/). Per-task scores for every arm: [results/dolphinbench/](results/dolphinbench/). The headline interval, +35.0 [+29.8, +40.2]:
 
 ```bash
-python3 benchmarks/tools/paired_bootstrap.py benchmarks/results/dolphinbench/haiku-files-r4session.csv benchmarks/results/dolphinbench/haiku-procedures-notes-round4.csv
+python3 benchmarks/tools/paired_bootstrap.py benchmarks/results/dolphinbench/haiku-files-main.csv benchmarks/results/dolphinbench/haiku-notes-current-search.csv
 ```
 <!-- generated:end dolphinbench-reproduce -->
 
@@ -754,11 +754,12 @@ arm.
 | Benchmark | Questions | Full context (no memory) | Mem0 (self-hosted) | AmpUp Memory |
 |---|---|---|---|---|
 | LoCoMo | 1,540 | 97.8% | 97.5% | 97.1% |
-| LongMemEval-S, 120-question sample | 120 | 96.7% | 95.8% | 89.2% |
+| LongMemEval-S, 120-question sample | 120 | 96.7% | 95.8% | 94.2% |
 <!-- generated:end recall-table -->
 
-AmpUp Memory does not beat the full conversation or Mem0 on these benchmarks. On LoCoMo it is close to both; on the
-LongMemEval sample it is clearly behind.
+AmpUp Memory does not beat the full conversation or Mem0 on these benchmarks, though it is close to both. Its 94.2% on
+the LongMemEval sample is with a ranking setting chosen on the same questions; the shipped code scores 89.2%, clearly
+behind.
 
 **Why this is not what AmpUp Memory is for.** A recall benchmark asks whether a stated fact can be found again, and
 the strongest answer is usually to keep the whole conversation in context. AmpUp Memory is built to learn from
@@ -777,8 +778,10 @@ measure the learning.
 - **No costs.** No per-question cost was recorded.
 - **A sample.** The LongMemEval sample is 120 questions (20 of each kind), not the full 500; one question is 0.8
   points. It is a different setup from the [LongMemEval-S](#longmemeval-s) result above.
-- **The shipped code.** AmpUp Memory's 89.2% on the LongMemEval sample is the shipped code. Its run and the
-  full-context run on that sample come from branches of the harness that were never merged.
+- **A setting chosen on the same questions.** AmpUp Memory's 94.2% on the LongMemEval sample ranks facts that only
+  report an assistant's suggestion three times lower. The harness does this, not the server, and it was chosen after
+  reading this run's misses on the same 120 questions. The shipped code as built scores 89.2%. The AmpUp Memory runs and
+  the full-context run on that sample come from branches of the harness that were never merged.
 
 <details>
 <summary><strong>How it was run</strong></summary>

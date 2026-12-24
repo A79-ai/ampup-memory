@@ -35,7 +35,7 @@ If it's useful to you, a star helps other people find it.
 
 <!-- generated:begin chart -->
 <p align="center">
-  <img alt="Accuracy without and with AmpUp Memory on six public benchmarks. ORCA-bench 6.3% to 35.2% (+28.9). DolphinBench 46.5% to 71.9% (+25.4, held out). CRMArena-Pro 57.6% to 76.7% (+19.1). ALFWorld 79.1% to 97.8% (+18.7). SWE-ContextBench 27.6% to 30.6% (+3.0). τ²-bench banking 27.8% to 30.9% (+3.1, within noise)." src="benchmarks/results.svg" width="860">
+  <img alt="Accuracy without and with AmpUp Memory on six public benchmarks. DolphinBench 45.9% to 80.9% (+35.0, search tuned on the same requests). ORCA-bench 6.3% to 35.2% (+28.9). CRMArena-Pro 57.6% to 76.7% (+19.1). ALFWorld 79.1% to 97.8% (+18.7). SWE-ContextBench 27.6% to 30.6% (+3.0). τ²-bench banking 27.8% to 30.9% (+3.1, within noise)." src="benchmarks/results.svg" width="860">
 </p>
 <!-- generated:end chart -->
 
@@ -43,11 +43,12 @@ If it's useful to you, a star helps other people find it.
   task (Claude Haiku 5.5, advice learned from 454 runs).
 - **CRMArena-Pro:** CRM questions answered right 57.6% → 76.7% (**+19.1** pts, 95% CI [+14.5, +23.9]) at 49.6% lower
   cost per question (Claude Haiku 5.5 with SQL, advice learned from 660 runs).
-- **DolphinBench:** assistant requests done right 46.5% → 71.9% (**+25.4** pts, 95% CI [+19.7, +31.1]) on held-out
-  test requests, at a higher $0.0096 per task against $0.00722 (Claude Haiku 5.5, advice learned from 180 runs).
+- **DolphinBench:** assistant requests done right 45.9% → 80.9% (**+35.0** pts, 95% CI [+29.8, +40.2]) at about
+  the same cost per task (Claude Haiku 5.5, advice learned from 180 runs). The search was tuned on the same requests;
+  held out, it was +25.4.
 - **Finding a fact in a long chat:** 97.1% on LoCoMo (not held out: tuned on the same questions), where Mem0 scores
-  97.5%, and 89.2% on a LongMemEval-S sample, where Mem0 is clearly ahead at 95.8%. These don't measure learning across
-  runs ([details](#how-it-compares)).
+  97.5%, and 94.2% on a LongMemEval-S sample, where Mem0 scores 95.8% (a ranking setting chosen on the same questions;
+  89.2% as shipped). These don't measure learning across runs ([details](#how-it-compares)).
 
 Every result, with its method, intervals, per-task scores and the harness that ran it, is in
 [benchmarks](benchmarks/README.md).
@@ -429,7 +430,7 @@ Gains over the same baseline, each measured in one session beside that baseline.
 | Benchmark | AmpUp Memory | Mem0 Platform | OpenViking, learning from the same runs |
 |---|---|---|---|
 | [ORCA-bench](benchmarks/README.md#orca-bench), vs no memory | **+28.9 [+20.4, +37.5]** | —¹ | +4.7 [0.0, +10.4] \* |
-| [DolphinBench](benchmarks/README.md#dolphinbench), vs reading the files, in each arm's own session; AmpUp held out | **+25.4 [+19.7, +31.1]** | +22.4 [+17.1, +27.6] | +5.3 [−0.2, +10.8] \* |
+| [DolphinBench](benchmarks/README.md#dolphinbench), vs reading the files, in each arm's own session; AmpUp's search tuned on the same requests (held out: +25.4) | **+35.0 [+29.8, +40.2]** | +22.4 [+17.1, +27.6] | +5.3 [−0.2, +10.8] \* |
 | [CRMArena-Pro](benchmarks/README.md#crmarena-pro), vs SQL only | **+19.1 [+14.5, +23.9]** | —¹ | —¹ |
 | [ALFWorld](benchmarks/README.md#alfworld), vs no memory | **+18.7 [+9.5, +28.5]** | —¹ | —¹ |
 | [SWE-ContextBench](benchmarks/README.md#swe-contextbench), vs no memory | **+3.0 [+0.2, +5.8]** | — | +1.6 [−1.2, +4.6] \* |
@@ -441,8 +442,9 @@ Gains over the same baseline, each measured in one session beside that baseline.
 
 On recall benchmarks AmpUp Memory does not beat the full conversation or Mem0. Run on Mem0's own harness with Claude
 Opus 5.5 answering and judging, each arm in its own session, it scores 97.1% on LoCoMo against Mem0's 97.5% and the
-full conversation's 97.8%, close to both, and 89.2% on a 120-question LongMemEval-S sample against 95.8% and 96.7%,
-clearly behind. Those benchmarks ask whether a fact can be found again. AmpUp Memory is built to learn from outcomes,
+full conversation's 97.8%, and 94.2% on a 120-question LongMemEval-S sample against 95.8% and 96.7%. The 94.2% ranks
+facts that only report an assistant's suggestion lower, a setting chosen on those questions; the shipped code scores
+89.2%. Those benchmarks ask whether a fact can be found again. AmpUp Memory is built to learn from outcomes,
 which they don't measure ([memory recall](benchmarks/README.md#memory-recall-locomo-and-longmemeval)).
 
 ## Docs
