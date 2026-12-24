@@ -139,6 +139,44 @@ once for many conversations takes the processors per call instead,
 `agent.generate(messages, { inputProcessors: [memory.processor], outputProcessors: [memory.processor] })`, which
 replace the agent's own for that call. Needs `zod`.
 
+## Tracing an agent
+
+Take `query` from here instead of the Claude Agent SDK, and every run of the agent is traced:
+
+```ts
+import { instrument } from "ampup-memory/tracing";
+
+const { query, flush } = instrument({ readers: "group:eng" });
+for await (const m of query({ prompt: "What does A-1 cost?" })) { /* as before */ }
+```
+
+Each run goes out over OTLP/HTTP as [OpenInference](https://github.com/Arize-ai/openinference) spans: the run with its
+`session.id`, prompt, answer, tokens, turns and cost; each model call with what came to it, what it said, its tokens
+and its time to first token; each tool call under the model call that asked for it; each sub-agent under the tool
+call that started it; and each hook callback the app gave. A streaming-input `query()` sends a trace per result. Any
+OTLP backend takes them. An AmpUp Memory server takes them at `<server>/v1/traces` with an ingest key, and groups each
+session's traces into one conversation its readers can search; `readers` names them (a server refuses a batch that
+names none, unless its ingest key does).
+
+Where the spans go is the standard environment, or `endpoint` and `token`:
+
+```sh
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://memory.example.com/v1/traces
+export OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Bearer msk_..."
+export OTEL_SERVICE_NAME=support-agent
+```
+
+- A program that ends by itself sends its last traces first. One that calls `process.exit()`, or a serverless handler
+  about to return, awaits `flush()`.
+- An app with its own OpenTelemetry passes `{ tracerProvider }`: spans go through it, under the span the run was
+  started in. Nothing else needs OpenTelemetry installed.
+- An app with its own `query` (one a library wrapped) traces that: `instrument().wrap(query)`.
+- Set `OPENINFERENCE_HIDE_INPUTS=true` and `OPENINFERENCE_HIDE_OUTPUTS=true` to keep message text out of the spans.
+
+Tokens and messages come from the transcripts Claude Code writes on the machine it runs on. A run that keeps none
+(`persistSession: false`) is traced from the messages it gave the app, with tokens it doesn't say call by call in one
+span of their own, so the run's totals are still right. Tracing never stops the agent: what goes wrong is a warning.
+
 ## Serving many tenants (platforms)
 
 A platform (an app that serves many customers of its own) uses one platform key for all of them. Each request names

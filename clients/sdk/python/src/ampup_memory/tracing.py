@@ -645,6 +645,8 @@ def _noted_result(data: dict[str, Any]) -> None:
             _totals.pop(next(iter(_totals)))
     record = {k: data.get(k) for k in ("num_turns", "duration_ms", "stop_reason", "subtype", "is_error")}
     record.update(now)
+    if before and now["cost_usd"] < before["cost_usd"]:
+        before = None  # `/clear` sets a session's totals back
     record["since"] = "last" if before else "start"
     if before:
         record["cost_usd"] = round(now["cost_usd"] - before["cost_usd"], 9)
