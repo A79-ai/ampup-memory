@@ -13213,7 +13213,7 @@ fn through_directory(state: &State, via: &SignIn, org: Option<&str>, team: Optio
 /// selection, the served scope, unless every caller must select one. A person signed in through the
 /// identity provider always goes through the directory: the provider vouches for who they are, not for
 /// what they may read. So does an org's service key: it reads its own scope, never the served one. A request that
-/// `ingest`s, or comes with a key that reads nothing, doesn't keep the scope warm ([`State::read_at`]).
+/// `ingest`s, or comes with an ingest key, doesn't keep the scope warm ([`State::read_at`]).
 async fn select_scope(
     state: &State,
     who: &Principal,
@@ -13276,7 +13276,9 @@ async fn select_scope(
     if cell::mine(&scope) {
         state.serve(&store, &scope).await?;
     }
-    match ingest || !via.may_read() {
+    // A recorder key reads nothing as itself, and reads as the member it acts for: it keeps the scope warm.
+    let ingest_key = |k: &auth::OrgKey| k.role == crate::people::directory::KeyRole::Ingest;
+    match ingest || via.key.as_ref().is_some_and(ingest_key) {
         true => state.wrote(),
         false => state.read(&scope),
     }
