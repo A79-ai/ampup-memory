@@ -205,6 +205,30 @@ was made since and deleted keeping its memory: 409, `code: team_not_purged`. Wit
 of the name is still open (`purging`) and changes nothing. It is an op of its own, so a server that doesn't know the
 condition refuses the request.
 
+A purge ends, and its claim with it, only once nothing of the team's is left in storage:
+
+1. While the catalog still lists a table, every file in its location is deleted but its metadata files
+   (`*.metadata.json`), and the location is listed again. Anything else left, or any failure, stops the purge with the
+   table still listed, where the next run finds it. Nothing is deleted at a store's root, at a location the ledger is
+   in, or at one that holds another table.
+2. The table is dropped, without purge: the engine has deleted its files. BigLake's drop leaves the files, and its
+   REST delete doesn't support purging data.
+3. The table's metadata files are deleted.
+4. The team's folder is listed until it is empty, and any file in it deleted: only under the lease, and while the
+   directory holds this purge's claim. The folder is read off where the ledger is (`offboard::namespace_folder`):
+   `<warehouse>/<ns>/<table>`, with or without one more part of the catalog's own after it, or
+   `<warehouse>/<prefix><ns>.db/<table>` on Glue.
+
+A catalog that puts tables elsewhere (Snowflake, Databricks), or lends credentials for one table at a time, has no
+folder the engine can look in, and a purge says so in the log. Step 4 is a team's purge only, under a lease: not an
+org's delete or clear, nor a catalog no lease can be kept on. Without it, step 3 failing can leave a dropped table's
+metadata files with nothing to find them by. They hold no row's values: the table's columns,
+its properties, and its snapshots' ids, times and counts. They do hold its location, which can name the org and the
+team. The failure is logged, and counted in `memstore_purged_table_metadata_left_total`.
+
+A read under way fails on a manifest or a data file that is gone: it isn't answered from part of a table. An episode
+whose body is gone reads as deleted.
+
 What this doesn't cover:
 
 - A request the storage or the catalog received before the lease was lost, and carries out after another purge took

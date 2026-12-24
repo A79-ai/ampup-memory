@@ -6,9 +6,9 @@
 //! engine uses (iceberg-rust 0.10) can append and expire snapshots, but has no row delete, overwrite or
 //! rewrite action, and no orphan-file removal. So:
 //!
-//! - An org's memory is dropped table by table with `purge_table` (its data files, manifests, manifest
-//!   lists and metadata), after its data and episode-body directories are deleted, and then everything
-//!   left under the table's location is deleted too (orphans of failed writes). Its search index goes
+//! - An org's or a team's memory goes table by table. While the catalog still lists the table, every file in its
+//!   location is deleted (orphans of failed writes too) but its metadata files, which hold no row's values; then the
+//!   table is dropped, and those go. So a delete that stops leaves a table the next run finds. Its search index goes
 //!   with it.
 //! - Forgetting a person rewrites each table that holds their rows ([`Store::rewrite_table`]) in place:
 //!   the rows to keep are written to new data files and one compare-and-set commit replaces every data
@@ -472,9 +472,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Delete a namespace and everything in it for good: each table's data and episode bodies, then the
-    /// table with purge (manifests, snapshots, metadata), then whatever is left under its location; then
-    /// the namespace and its search indexes. Missing pieces are skipped, so it can be run again.
+    /// Delete a namespace and everything in it for good: each table's files, then the table, then its metadata files;
+    /// then the namespace and its search indexes. Missing pieces are skipped, so it can be run again.
     pub async fn purge_namespace(&self, ns: &str) -> Result<usize> {
         let _losing = crate::Losing::of(ns);
         // Index updates of it stop and stay out until its indexes are gone.
@@ -495,43 +494,105 @@ impl Store {
     }
 
     /// [`Store::purge_namespace`], but for its search indexes.
-    /// Under `held`: checked before each table, and a delete under way dropped as it may no longer write.
+    /// Under `held`: checked before each step, and a delete under way dropped as it may no longer write.
+    ///
+    /// A table leaves the catalog only once a listing of its location holds nothing but its metadata files, which hold
+    /// no row's values ([`empty_table`]). Any failure before that leaves it listed, so the next run finds it.
     async fn purge_tables(&self, ns: &str, held: &Store) -> Result<usize> {
         let ident = NamespaceIdent::new(ns.into());
         let mut tables = 0;
-        if self.catalog().namespace_exists(&ident).await? {
-            for t in self.catalog().list_tables(&ident).await? {
-                let table = match self.catalog().load_table(&t).await {
-                    Ok(t) => t,
-                    Err(_) if !self.catalog().table_exists(&t).await? => continue,
-                    Err(e) => return Err(e).with_context(|| format!("load {ns}.{}", t.name())),
-                };
-                let io = table.file_io().clone();
-                let loc = table
-                    .metadata()
-                    .location()
-                    .trim_end_matches('/')
-                    .to_string();
-                // Data and bodies first: the manifests purge reads to find data files stay until it runs.
-                for dir in ["data", "bodies"] {
-                    while_held(held, io.delete_prefix(format!("{loc}/{dir}")))
-                        .await
-                        .with_context(|| format!("delete {loc}/{dir}"))?;
-                }
-                while_held(held, self.catalog().purge_table(&t))
-                    .await
-                    .with_context(|| format!("purge {ns}.{}", t.name()))?;
-                while_held(held, io.delete_prefix(&loc))
-                    .await
-                    .with_context(|| format!("delete {loc}"))?;
-                self.forget_cached(ns, t.name());
-                tables += 1;
-            }
-            while_held(held, self.catalog().drop_namespace(&ident))
-                .await
-                .with_context(|| format!("drop namespace {ns}"))?;
+        if !self.catalog().namespace_exists(&ident).await? {
+            return Ok(tables);
         }
+        let ledger = self.system_storage().await?.ledger;
+        let listed = self.catalog().list_tables(&ident).await?;
+        for (n, t) in listed.iter().enumerate() {
+            let table = match self.catalog().load_table(t).await {
+                Ok(t) => t,
+                Err(_) if !self.catalog().table_exists(t).await? => continue,
+                Err(e) => return Err(e).with_context(|| format!("load {ns}.{}", t.name())),
+            };
+            while_held(held, empty_table(&table, &ledger))
+                .await
+                .with_context(|| format!("delete the files of {ns}.{}", t.name()))?;
+            // Never with purge: a catalog's purge reads the manifests, which are gone.
+            if let Err(e) = while_held(held, self.catalog().drop_table(t)).await
+                && !matches!(self.catalog().table_exists(t).await, Ok(false))
+            {
+                return Err(e).with_context(|| format!("drop {ns}.{}", t.name()));
+            }
+            self.forget_cached(ns, t.name());
+            // One a rewrite left renamed aside shares its table's location: the last of them takes it.
+            let base = |t: &TableIdent| t.name().split(OLD_TAG).next().map(str::to_string);
+            if !listed[n + 1..].iter().any(|o| base(o) == base(t)) {
+                let loc = table.metadata().location().trim_end_matches('/');
+                if let Err(e) =
+                    while_held(held, table.file_io().delete_prefix(format!("{loc}/"))).await
+                {
+                    crate::metrics::PURGED_TABLE_METADATA_LEFT.inc();
+                    let org = crate::cell::org_of_namespace(ns).unwrap_or(DEFAULT_ORG);
+                    eprintln!(
+                        "a purge dropped 1 table of org {org} and didn't delete its last metadata files"
+                    );
+                    return Err(e).with_context(|| {
+                        format!("delete the metadata files of {ns}.{}, dropped", t.name())
+                    });
+                }
+            }
+            tables += 1;
+        }
+        while_held(held, self.catalog().drop_namespace(&ident))
+            .await
+            .with_context(|| format!("drop namespace {ns}"))?;
         Ok(tables)
+    }
+
+    /// Deletes the files in namespace `ns`'s folder, where this catalog keeps one ([`namespace_folder`]), and lists it
+    /// again: an error unless nothing is left. Only for a namespace the catalog doesn't have, by a caller that keeps
+    /// anyone from making it meanwhile. Where the folder isn't known, or the catalog's credentials don't reach it,
+    /// that is logged, and nothing is deleted.
+    pub(crate) async fn clear_folder(&self, ns: &str) -> Result<()> {
+        let system = self.system_storage().await?;
+        let unread = |why: &str| {
+            let org = crate::cell::org_of_namespace(ns).unwrap_or(DEFAULT_ORG);
+            eprintln!("a purge in org {org} didn't look in its namespace's folder: {why}");
+            Ok(())
+        };
+        let Some(folder) = namespace_folder(&system.ledger, ns) else {
+            return unread("this catalog's layout isn't known");
+        };
+        deletable(&folder, &system.ledger)?;
+        let left = match files_in(&folder, &system.props).await {
+            Ok(files) => files,
+            // Credentials lent for a table reach only that table.
+            Err(e)
+                if !folder.starts_with("file://")
+                    && e.downcast_ref::<opendal::Error>()
+                        .is_some_and(|e| e.kind() == opendal::ErrorKind::PermissionDenied) =>
+            {
+                return unread("the catalog's credentials don't reach it");
+            }
+            Err(e) => return Err(e),
+        };
+        if left.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self
+                .catalog()
+                .namespace_exists(&NamespaceIdent::new(ns.into()))
+                .await?,
+            "{ns} is in the catalog again"
+        );
+        self.table(SYSTEM_NS, LEDGER)
+            .await?
+            .file_io()
+            .delete_prefix(format!("{folder}/"))
+            .await
+            .with_context(|| format!("delete what is left in {folder}"))?;
+        let left = files_in(&folder, &system.props).await?.len();
+        anyhow::ensure!(left == 0, "{folder} still holds {left} files");
+        Ok(())
     }
 
     /// Remove every ledger row of `org`'s scopes from the system ledger (after its memory is purged): the
@@ -4161,6 +4222,112 @@ impl RowWriter {
     }
 }
 
+/// The folder of namespace `ns`, where this catalog keeps a folder a namespace: beside the system tables', read off where
+/// the ledger is. `<warehouse>/<ns>/<table>` (a local store), the same with one more part after it (a catalog may add
+/// one of its own), or `<warehouse>/<prefix><ns>.db/<table>` (Glue). None for any other layout.
+fn namespace_folder(ledger: &str, ns: &str) -> Option<String> {
+    let parts: Vec<&str> = ledger.trim_end_matches('/').split('/').collect();
+    let at = parts.iter().rposition(|p| *p == LEDGER)?;
+    let (before, after) = parts.get(at.checked_sub(1)?)?.split_once(SYSTEM_NS)?;
+    (at + 2 >= parts.len() && matches!(after, "" | ".db"))
+        .then(|| format!("{}/{before}{ns}{after}", parts[..at - 1].join("/")))
+}
+
+/// Refuses a location that no single table or namespace can have, before anything under it is deleted: a store's root
+/// or a bucket, one with a relative part, and one the ledger is in.
+fn deletable(location: &str, ledger: &str) -> Result<()> {
+    let at = location.trim_end_matches('/');
+    let path = at.split_once("://").map_or(at, |(_, path)| path);
+    let parts = path.split('/').filter(|p| !p.is_empty());
+    anyhow::ensure!(
+        parts.clone().count() >= 2
+            && !parts.clone().any(|p| matches!(p, "." | ".."))
+            && !format!("{}/", ledger.trim_end_matches('/')).starts_with(&format!("{at}/")),
+        "{location:?} isn't one table's own location: nothing there was deleted"
+    );
+    Ok(())
+}
+
+/// The files under `dir`, by their path in it.
+async fn files_in(dir: &str, props: &HashMap<String, String>) -> Result<Vec<String>> {
+    Ok(entries_in(dir, "/", true, props)
+        .await?
+        .into_iter()
+        .filter(|p| !p.ends_with('/'))
+        .collect())
+}
+
+/// What is in `path` of `dir`, by its path in `dir`; a folder's ends in `/`.
+async fn entries_in(
+    dir: &str,
+    path: &str,
+    recursive: bool,
+    props: &HashMap<String, String>,
+) -> Result<Vec<String>> {
+    // The operator makes a local directory that is missing.
+    if let Some(local) = dir.strip_prefix("file://")
+        && !std::path::Path::new(local).exists()
+    {
+        return Ok(vec![]);
+    }
+    let op = crate::writer::operator(dir, props)?.layer(opendal::layers::RetryLayer::new());
+    let listed = op.list_with(path).recursive(recursive).await;
+    Ok(listed
+        .with_context(|| format!("list {dir}"))?
+        .into_iter()
+        .map(|e| e.path().trim_start_matches('/').to_string())
+        .filter(|p| !p.is_empty() && p != path)
+        .collect())
+}
+
+/// Whether `path`, in a table's location, is one of its metadata files: its schema, properties and snapshots' counts,
+/// and no row's values (a manifest has those, as its columns' bounds).
+fn is_metadata(path: &str) -> bool {
+    path.strip_prefix("metadata/")
+        .is_some_and(|name| !name.contains('/') && name.contains(".metadata.json"))
+}
+
+/// Deletes every file in `table`'s location but its metadata files, which loading it again needs, and lists it again:
+/// an error unless nothing else is left. Refused, deleting nothing, where another table is in there.
+async fn empty_table(table: &iceberg::table::Table, ledger: &str) -> Result<()> {
+    let io = table.file_io();
+    let props = io.config().props();
+    let loc = table.metadata().location().trim_end_matches('/');
+    let at = crate::platform::located(loc, props);
+    deletable(&at, ledger)?;
+    let mut found = entries_in(&at, "/", false, props).await?;
+    for dir in found.iter().filter(|p| p.ends_with('/')) {
+        // The table's own, by the names the engine and Iceberg give them.
+        if ["data/", "bodies/", "metadata/", "readers/", "stats/"].contains(&dir.as_str()) {
+            continue;
+        }
+        let inside = entries_in(&at, dir, true, props).await?;
+        anyhow::ensure!(
+            !inside.iter().any(|p| p.contains(".metadata.json")),
+            "another table is in {loc}/{dir}: nothing there was deleted"
+        );
+    }
+    // What holds the most text first.
+    found.sort_by_key(|p| !matches!(p.as_str(), "data/" | "bodies/"));
+    for p in found.iter().filter(|p| *p != "metadata/") {
+        match p.ends_with('/') {
+            true => io.delete_prefix(format!("{loc}/{p}")).await?,
+            false => io.delete(format!("{loc}/{p}")).await?,
+        }
+    }
+    let rest = entries_in(&at, "metadata/", true, props).await?;
+    let paths: Vec<String> = rest
+        .iter()
+        .filter(|p| !p.ends_with('/') && !is_metadata(p))
+        .map(|p| format!("{loc}/{p}"))
+        .collect();
+    io.delete_stream(futures::stream::iter(paths)).await?;
+    let mut left = files_in(&at, props).await?;
+    left.retain(|p| !is_metadata(p));
+    anyhow::ensure!(left.is_empty(), "{loc} still holds {} files", left.len());
+    Ok(())
+}
+
 /// Delete every file `table`'s metadata references (its data files, manifests, manifest lists and metadata
 /// files), as a purge does, skipping what is already gone. A purge deletes data files before the manifests that
 /// list them, and manifests before the manifest lists, so a manifest list or manifest gone means what it listed
@@ -5676,5 +5843,39 @@ pub fn audience_tokens(audience: &str) -> Vec<String> {
     match audience.strip_prefix("for:") {
         Some(json) => serde_json::from_str(json).unwrap_or_default(),
         None => vec![audience.to_string()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deletable;
+
+    /// A purge deletes everything under the locations this allows, so another org's memory, or the ledger, must never
+    /// be under one.
+    #[test]
+    fn a_purge_deletes_under_one_tables_own_location_only() {
+        let ledger = "gs://bucket/memory_system/ledger";
+        for own in [
+            "gs://bucket/memory_org_acme/facts",
+            "gs://bucket/memory_org_acme/facts/",
+            "file:///data/warehouse/memory_org_acme",
+        ] {
+            assert!(deletable(own, ledger).is_ok(), "{own}");
+        }
+        for refused in [
+            "",
+            "/",
+            "gs://",
+            "gs://bucket",
+            "gs://bucket/",
+            "file:///",
+            "file:///data",
+            "gs://bucket/memory_org_acme/../memory_org_beta",
+            "gs://bucket/./memory_org_acme",
+            "gs://bucket/memory_system",
+            "gs://bucket/memory_system/ledger/",
+        ] {
+            assert!(deletable(refused, ledger).is_err(), "{refused}");
+        }
     }
 }

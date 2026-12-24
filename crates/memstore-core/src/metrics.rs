@@ -297,6 +297,17 @@ pub static TEAM_PURGE_RETRY_FAILURES: std::sync::LazyLock<IntCounter> =
         .unwrap()
     });
 
+/// Tables a purge dropped whose metadata files it then couldn't delete (`Store::purge_tables`).
+pub static PURGED_TABLE_METADATA_LEFT: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(
+    || {
+        IntCounter::new(
+            "memstore_purged_table_metadata_left_total",
+            "Tables a purge dropped whose last metadata files, which hold no row's values, it failed to delete",
+        )
+        .unwrap()
+    },
+);
+
 /// Store commits that failed to land (each caller's commit in a failed group commit counts once): the
 /// data or ledger append gave up. Served as `memstore_store_commit_failures_total`; the
 /// `store_commit_failures` alert reads it.
