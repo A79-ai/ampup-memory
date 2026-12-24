@@ -73,6 +73,8 @@ const ENDED_PREFIX: &str = "memstore.rewrite-ended.";
 const ENDED_PROP: &str = "memstore.passes-ended";
 /// A pass named for longer than this never landed and isn't running: a sweep deletes its files.
 const PENDING_STALE_MS: i64 = 60 * 60 * 1000;
+/// How often a pass tries its commit again before it gives up.
+const MAX_SWAP_RETRIES: u32 = 200;
 /// A table rewritten in place carries this property: when its last rewrite committed (ms since the epoch). Set by
 /// the commit that swaps the files, so `serve`'s ledger compaction knows how long ago the last one was.
 pub const COMPACTED_AT_PROP: &str = "memstore.compacted-at";
@@ -1367,7 +1369,7 @@ impl Store {
                     }
                 },
             };
-            if attempt >= 200 {
+            if attempt >= MAX_SWAP_RETRIES {
                 let why = anyhow::anyhow!(
                     "{ident} kept changing while it was rewritten: gave up after {attempt} tries, nothing was \
                      changed"
@@ -1588,7 +1590,7 @@ impl Store {
             .with_context(|| format!("write {sweep}"))?;
         let list = format!("{loc}/metadata/{}-replace.avro", uuid::Uuid::new_v4());
         let bare = with_manifests(table, &list, carried, totals).await?;
-        let commit_uuid = uuid::Uuid::now_v7();
+        let commit_uuid = swap_uuid(rewrite_id, attempt)?;
         let tx = Transaction::new(&bare);
         let tx = tx
             .fast_append()
@@ -1657,9 +1659,7 @@ impl Store {
         // Refused for sure (no retry inside the transaction: the copy turns them off): what this try wrote goes,
         // its manifest too (its column bounds hold the rows' values).
         let _ = io.delete(&sweep).await;
-        let _ = io
-            .delete(format!("{loc}/metadata/{commit_uuid}-m0.avro"))
-            .await;
+        let _ = io.delete(swap_manifest(&loc, commit_uuid)).await;
         Ok(Replaced::Refused(now))
     }
 
@@ -1957,10 +1957,21 @@ impl Store {
                 .map(|s| s.manifest_list().to_string())
                 .collect();
             let live = referenced(&io, lists, table.metadata().format_version(), false).await?;
+            let mark = table.metadata().properties().get(SWEEP_PROP);
+            let loc = table.metadata().location().trim_end_matches('/');
             for k in &ended {
                 let id = &k[ENDED_PREFIX.len()..];
                 let dir = format!("{}/", rewrite_dir(&table, id));
-                if live.data.iter().any(|f| f.starts_with(&dir)) {
+                // What its tries wrote beside the table's own metadata: a pass that stopped as it committed.
+                let (mut manifests, mut sweeps) = (vec![], vec![]);
+                for attempt in 0..=MAX_SWAP_RETRIES {
+                    manifests.push(swap_manifest(loc, swap_uuid(id, attempt)?));
+                    sweeps.push(format!("{loc}/metadata/sweep-{id}-{attempt}.json"));
+                }
+                if live.data.iter().any(|f| f.starts_with(&dir))
+                    || manifests.iter().any(|m| live.manifests.contains(m))
+                    || mark.is_some_and(|m| sweeps.contains(m))
+                {
                     continue;
                 }
                 // Tried twice: on a local disk, a folder another sweep takes meanwhile is an error the first time.
@@ -1969,6 +1980,11 @@ impl Store {
                         format!("delete the files of the rewrite {id} of {ident}")
                     })?;
                 }
+                delete_files(&io, manifests.iter().chain(&sweeps).map(String::as_str))
+                    .await
+                    .with_context(|| {
+                        format!("delete the manifests of the rewrite {id} of {ident}")
+                    })?;
             }
             self.update_props(ident, &[], &ended).await?;
         }
@@ -4382,6 +4398,19 @@ pub(crate) fn rows_kept_since(table: &iceberg::table::Table) -> Option<i64> {
         return None;
     }
     kept_since_of(r)
+}
+
+/// The commit id of try `attempt` of the rewrite `rewrite_id`: told from those two alone, so the sweep that ends a
+/// stopped pass finds what its tries wrote outside its folder ([`swap_manifest`]).
+fn swap_uuid(rewrite_id: &str, attempt: u32) -> Result<uuid::Uuid> {
+    let id = uuid::Uuid::parse_str(rewrite_id)
+        .with_context(|| format!("the rewrite id {rewrite_id}"))?;
+    Ok(uuid::Uuid::from_u128(id.as_u128() ^ u128::from(attempt)))
+}
+
+/// The manifest the commit `commit_uuid` of a rewrite writes: its column bounds hold the rows' values.
+fn swap_manifest(loc: &str, commit_uuid: uuid::Uuid) -> String {
+    format!("{loc}/metadata/{commit_uuid}-m0.avro")
 }
 
 /// Whether `table` has the snapshot of the rewrite `rewrite_id` ([`REWRITE_ID_PROP`]).
