@@ -1436,6 +1436,50 @@ async fn new_vector_segments(ds: &Dataset, before: Option<&Dataset>) -> Option<N
     Some(new)
 }
 
+/// One vector query for `q` on a part, for row ids only, so its vector index is in the index cache before a search needs
+/// it. A query reads every partition ([`NPROBES`]), so an index larger than the cache is left to its searches: it can't
+/// be held, and each warm-up read all of it from object storage to evict it again, and what other scopes' searches held
+/// with it (staging, Dec 2026: 3.7 GB through a 576 MB cache about every 5 minutes).
+pub(crate) async fn probe_to_warm(ds: &Dataset, q: &Float32Array) -> Result<()> {
+    if rows::nearest_flat(ds, "vec", q, 1, None).await?.is_some() {
+        return Ok(());
+    }
+    if vectors_fit(ds) {
+        let mut scan = ds.scan();
+        probe(scan.nearest("vec", q, 1)?);
+        rows::ids(scan).await?;
+    }
+    rerank::build_later(ds, "vec");
+    Ok(())
+}
+
+/// Whether the index cache could hold all of a part's vector index: its live rows' codes alone, as [`vec_kind`] makes
+/// them, against the cache's capacity. Says which part doesn't fit, once a process.
+fn vectors_fit(ds: &Dataset) -> bool {
+    static SAID: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let Some((_, capacity, _, _)) = index_cache_churn() else {
+        return true;
+    };
+    let bits = match vec_kind() {
+        VecKind::Sq => 8,
+        VecKind::Rq(bits) => u64::from(bits),
+    };
+    let rows: u64 = live_rows(ds).values().sum();
+    let bytes = rows * u64::from(dims().unsigned_abs()) * bits / 8;
+    let fits = bytes <= capacity as u64;
+    if !fits && SAID.lock().unwrap().insert(ds.uri().to_string()) {
+        eprintln!(
+            "memstore: vector index of {}: {rows} rows ({} MB) don't fit the index cache's {} MB: not loaded ahead of \
+             searches",
+            ds.uri(),
+            bytes >> 20,
+            capacity >> 20
+        );
+    }
+    fits
+}
+
 /// Whether a new version's vector segments over `rows` of its part's `of` live rows are loaded before reads use it
 /// ([`warm_vectors`]): while the index cache has room, and once it is full while they cover a quarter of the rows at
 /// most, as an update's delta does.
@@ -5657,8 +5701,8 @@ pub async fn warm_for_serving(store: &Store, scope: &Scope) -> Result<()> {
 }
 
 /// [`warm`] without the index probes and the passages' warm-up: main's state is pinned, newer index versions are
-/// opened (the passage index's with one probe, [`passages::keep_current`]) and the tail is embedded, but no other
-/// index file is read into the index cache. For a keep-warm round against a
+/// opened (the passage index's too, [`passages::keep_current`]) and the tail is embedded, but no index file beyond a new
+/// version's own is read into the index cache. For a keep-warm round against a
 /// full cache, where what the probes load evicts what searches hold.
 pub async fn warm_unprobed(store: &Store, scope: &Scope) -> Result<()> {
     warming(store, scope, Warm::Refresh).await
@@ -5773,7 +5817,7 @@ async fn warm_once(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
         // The passage index too is kept current, as `open_cached` keeps the facts' above.
         crate::priority::pause_for_reads().await;
         running.step(format!("warm {scope}: passage index"));
-        return passages::keep_current(store, scope, q.as_ref()).await;
+        return passages::keep_current(store, scope).await;
     }
     let keyword = keyword_query(&fact_terms(query), false, None)?;
     for ds in [&index.open, &index.closed].into_iter().flatten() {
@@ -5782,13 +5826,8 @@ async fn warm_once(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
             scan.full_text_search(fts(k).limit(Some(1)))?;
             rows::ids(scan).await?;
         }
-        if let Some(q) = &q
-            && rows::nearest_flat(ds, "vec", q, 1, None).await?.is_none()
-        {
-            let mut scan = ds.scan();
-            probe(scan.nearest("vec", q, 1)?);
-            rows::ids(scan).await?;
-            rerank::build_later(ds, "vec");
+        if let Some(q) = &q {
+            probe_to_warm(ds, q).await?;
         }
     }
     crate::priority::pause_for_reads().await;

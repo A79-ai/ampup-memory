@@ -1907,15 +1907,11 @@ async fn recheck(
 /// would but waited for here, for a keep-warm round that probes nothing else (`search::warm_unprobed`): left to
 /// searches, a scope read every few minutes went past the hard staleness between them, and its next search opened
 /// the index again while its caller waited, 0.7-1.1 s on a production deployment whose worker updated the index
-/// after each write. A version opened anew gets one vector query for `q`, for row ids only, as [`warm`] runs: its
-/// first search otherwise loaded the new segment's partitions, 0.5-1 s more; the segments it replaced were just
-/// dropped from the index cache, so they make the room. One this process replaced or dropped is opened again
-/// the same way; an index this process never opened is left to its first search.
-pub async fn keep_current(
-    store: &Store,
-    scope: &Scope,
-    q: Option<&arrow_array::Float32Array>,
-) -> Result<()> {
+/// after each write. The re-check loads what a new version adds, its keyword postings and vector segments
+/// (`search::warm_vectors`), and nothing else: a vector query here read every partition of the index, so after each
+/// index update all of an index the cache couldn't hold. One this process replaced or dropped is opened again the same
+/// way; an index this process never opened is left to its first search.
+pub async fn keep_current(store: &Store, scope: &Scope) -> Result<()> {
     let p_uri = uri(store, scope, "passages");
     let cached = OPEN.lock().unwrap().get(&p_uri).cloned();
     match &cached {
@@ -1926,19 +1922,9 @@ pub async fn keep_current(
     let reopening = Stage::IndexReopenBackground.start();
     let fresh = recheck(store, scope, cached.clone(), true).await?;
     drop(reopening);
-    if cached.is_some_and(|o| o.loaded == fresh.loaded) {
-        return Ok(());
-    }
-    let (Some(ds), Some(q)) = (&fresh.passages, q) else {
-        return Ok(());
-    };
-    if search::rows::nearest_flat(ds, "vec", q, 1, None)
-        .await?
-        .is_none()
+    if cached.is_none_or(|o| o.loaded != fresh.loaded)
+        && let Some(ds) = &fresh.passages
     {
-        let mut scan = ds.scan();
-        search::probe(scan.nearest("vec", q, 1)?);
-        search::rows::ids(scan).await?;
         search::rerank::build_later(ds, "vec");
     }
     Ok(())
@@ -2003,16 +1989,7 @@ pub(super) async fn warm_with(
     let Some(q) = q else {
         return Ok(());
     };
-    if search::rows::nearest_flat(ds, "vec", q, 1, None)
-        .await?
-        .is_none()
-    {
-        let mut scan = ds.scan();
-        search::probe(scan.nearest("vec", q, 1)?);
-        search::rows::ids(scan).await?;
-        search::rerank::build_later(ds, "vec");
-    }
-    Ok(())
+    search::probe_to_warm(ds, q).await
 }
 
 /// The dataset version of each part of the scope's passage index that reads use now; empty without one.
