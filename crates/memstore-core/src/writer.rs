@@ -901,7 +901,7 @@ async fn probe(op: &opendal::Operator) -> opendal::Result<()> {
 /// The object store at `dir` (`<location>/_writer`), reached with `props`, the catalog's file IO properties
 /// for the system tables (as iceberg reads them: `gcs.*`, `s3.*`, `client.*`, `adls.*`). Without
 /// credentials there, the environment's (application default credentials, the instance's role).
-fn operator(dir: &str, props: &HashMap<String, String>) -> Result<opendal::Operator> {
+pub(crate) fn operator(dir: &str, props: &HashMap<String, String>) -> Result<opendal::Operator> {
     crate::platform::cloud_build_needed(dir)?;
     opendal::init_default_registry();
     let prop = |k: &str| props.get(k).filter(|v| !v.is_empty()).cloned();

@@ -693,6 +693,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::extract::cache::CALLS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
     metrics.register(Box::new(crate::metrics::TEAM_PURGE_RETRY_FAILURES.clone()));
+    metrics.register(Box::new(crate::metrics::PURGED_TABLE_METADATA_LEFT.clone()));
     metrics.register(Box::new(crate::rounds::PANICS.clone()));
     metrics.register(Box::new(crate::metrics::EXPIRED_KEY_REFUSALS.clone()));
     // This server's own keys file, whichever other servers share the process (tests run many in one).

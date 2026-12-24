@@ -223,7 +223,7 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   is still running, only the index is left: the caller is told, the audit says unfinished, searches read the tables, and
   the server deletes the index at its next index round (every 5 minutes). A caller that hangs up doesn't stop any of
   them.
-- **Delete** drops every table of the org's namespaces with purge, then its rows in the ledger, audit and key-usage
+- **Delete** deletes the files of every table of the org's namespaces and drops the tables, then its rows in the ledger, audit and key-usage
   tables.
 - Every step skips what is done, so a stopped forget or delete is finished by running it again.
 - A record written again while a forget, a purge or a delete by source runs goes too: the tables are rewritten again

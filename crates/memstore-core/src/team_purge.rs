@@ -51,7 +51,7 @@ pub const RETRIES_PER_NIGHT: usize = 20;
 pub enum Step {
     /// The purge of this id begins.
     Claim(String),
-    /// It is over: nothing of the team's is left in the tables.
+    /// It is over: nothing of the team's is left in the tables, nor in its folder where the catalog keeps one.
     Done(String),
 }
 
@@ -315,20 +315,37 @@ impl TeamPurge {
 
     /// Delete the team's memory ([`crate::offboard::purge_team_memory`]). How many tables went, and the index left to
     /// the next index round, if one is: the tables are gone then, and the index's own mark finishes it.
+    ///
+    /// And the files in the team's folder ([`Store::clear_folder`]): only under the lease, and while the directory says
+    /// the claim on the name is this one's.
     pub async fn delete(&self) -> Result<(usize, Option<anyhow::Error>)> {
-        match crate::offboard::purge_team_memory(&self.store, &self.org, &self.team).await {
-            Ok(n) => Ok((n, None)),
-            Err(e) if e.is::<Unfinished>() => Ok((0, Some(e))),
-            Err(e) => Err(e),
+        let deleted =
+            match crate::offboard::purge_team_memory(&self.store, &self.org, &self.team).await {
+                Ok(n) => (n, None),
+                Err(e) if e.is::<Unfinished>() => (0, Some(e)),
+                Err(e) => return Err(e),
+            };
+        if self.turn.is_some() {
+            let dir = Directory::fresh(&self.store).await?;
+            self.is_ours(&dir)?;
+            let ns = Scope::team(&self.org, &self.team)?.namespace();
+            while_held(&self.store, self.store.clear_folder(&ns)).await?;
+        }
+        Ok(deleted)
+    }
+
+    /// An error unless `dir` holds this purge's claim open.
+    fn is_ours(&self, dir: &Directory) -> Result<()> {
+        let open = dir.orgs.get(&self.org).and_then(|o| o.purge_of(&self.team));
+        match open == Some(self.id.as_str()) {
+            true => Ok(()),
+            false => Err(still_purging(&self.org, &self.team)),
         }
     }
 
     /// The row that ends the claim, for a commit on `dir`: only while it is this one's.
     pub fn done(&self, dir: &Directory, by: &str) -> Result<Event> {
-        let open = dir.orgs.get(&self.org).and_then(|o| o.purge_of(&self.team));
-        if open != Some(self.id.as_str()) {
-            return Err(still_purging(&self.org, &self.team));
-        }
+        self.is_ours(dir)?;
         Step::Done(self.id.clone()).row(by, &self.org, &self.team)
     }
 

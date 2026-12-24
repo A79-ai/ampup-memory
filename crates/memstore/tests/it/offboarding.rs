@@ -68,8 +68,10 @@ const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 /// And, once `compacts` holds a table's name and a number, compacts the table right after that many loads of it, as
 /// another server would: the table handed out names files that are gone by then.
 /// And, once `holds` holds a namespace, its next listing of tables waits (a purge about to delete them); once
-/// `refuses` does, its next purge of a table fails. And, once `stalls` does, the first directory commit after that
-/// namespace is dropped waits.
+/// `refuses` does, its next drop of a table fails. And, once `stalls` does, the first directory commit after that
+/// namespace is dropped waits; once `gone` does, the drop of the namespace itself, before it answers; once `absent`
+/// does, the next look for that namespace that doesn't find it. And, once `after` holds one, runs what it holds right
+/// after the next drop of a table of that namespace.
 /// And, once `resends` is set, writes a record again as a purge comes to a table ([`Resend`]).
 struct DemoteMidForget {
     inner: Arc<dyn Catalog>,
@@ -87,7 +89,12 @@ struct DemoteMidForget {
     late: std::sync::Mutex<Option<(&'static str, usize, Held)>>,
     dropped: AtomicBool,
     resends: std::sync::Mutex<Option<Resend>>,
+    gone: std::sync::Mutex<Option<Held>>,
+    absent: std::sync::Mutex<Option<Held>>,
+    after: std::sync::Mutex<Option<(NamespaceIdent, After)>>,
 }
+
+type After = Box<dyn FnOnce() + Send>;
 
 /// What waits on namespace `ns`: `reached` as it starts to, until `go`.
 struct Held {
@@ -149,7 +156,17 @@ impl Catalog for DemoteMidForget {
         self.inner.get_namespace(ns).await
     }
     async fn namespace_exists(&self, ns: &NamespaceIdent) -> iceberg::Result<bool> {
-        self.inner.namespace_exists(ns).await
+        let there = self.inner.namespace_exists(ns).await?;
+        let held = self
+            .absent
+            .lock()
+            .unwrap()
+            .take_if(|h| !there && h.ns == *ns);
+        if let Some(h) = held {
+            let _ = h.reached.send(());
+            let _ = h.go.await;
+        }
+        Ok(there)
     }
     async fn update_namespace(
         &self,
@@ -160,9 +177,19 @@ impl Catalog for DemoteMidForget {
     }
     async fn drop_namespace(&self, ns: &NamespaceIdent) -> iceberg::Result<()> {
         self.inner.drop_namespace(ns).await?;
-        let stalls = self.stalls.lock().unwrap();
-        if stalls.as_ref().is_some_and(|h| h.ns == *ns) {
+        if self
+            .stalls
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|h| h.ns == *ns)
+        {
             self.dropped.store(true, Ordering::SeqCst);
+        }
+        let held = self.gone.lock().unwrap().take_if(|h| h.ns == *ns);
+        if let Some(h) = held {
+            let _ = h.reached.send(());
+            let _ = h.go.await;
         }
         Ok(())
     }
@@ -220,9 +247,6 @@ impl Catalog for DemoteMidForget {
         Ok(loaded)
     }
     async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
-        self.inner.drop_table(table).await
-    }
-    async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
         let refused = self
             .refuses
             .lock()
@@ -234,6 +258,14 @@ impl Catalog for DemoteMidForget {
                 "refused, once",
             ));
         }
+        self.inner.drop_table(table).await?;
+        let mut after = self.after.lock().unwrap();
+        if let Some((_, then)) = after.take_if(|(ns, _)| *ns == table.namespace) {
+            then();
+        }
+        Ok(())
+    }
+    async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
         self.inner.purge_table(table).await
     }
     async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
@@ -789,6 +821,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         late: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
     });
     // The operator's admin key, and a plain file key the keys file gives alice's name.
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
@@ -4965,6 +5000,9 @@ async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
         late: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
     });
     let store = Store::new(served.clone());
     let acme = Scope::org("acme").unwrap();
@@ -6911,6 +6949,9 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         late: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
     });
     let store = Store::new(served.clone());
     let carol = "carol@acme.com";
@@ -7241,6 +7282,9 @@ async fn an_import_empties_a_purged_name_before_it_makes_the_team() {
         late: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
     });
     let url = servers(&store, &issuer, vec![served.clone()])
         .await
@@ -7574,6 +7618,9 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
             late: Default::default(),
             dropped: Default::default(),
             resends: Default::default(),
+            gone: Default::default(),
+            absent: Default::default(),
+            after: Default::default(),
         })
     };
     let (served, other) = (through(), through());
@@ -7724,7 +7771,6 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
     let mut open = finish("t9");
     open["dry_run"] = json!(true);
     assert_eq!(admin(b, open.clone()).await["purging"], true);
-    assert!(!in_files("xqfinished").is_empty());
     admin(b, finish("t9")).await;
     assert_eq!(in_files("xqfinished"), Vec::<PathBuf>::new());
     assert_eq!(admin(b, open).await["purging"], false);
@@ -7893,6 +7939,9 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
         stalls: Default::default(),
         late: Default::default(),
         dropped: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
         resends: Default::default(),
     });
     let url = servers(&plain, &issuer, vec![served.clone()])
@@ -8143,6 +8192,9 @@ async fn a_purge_that_ends_a_stopped_rewrite_keeps_every_other_fact() {
         stalls: Default::default(),
         late: Default::default(),
         dropped: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
         resends: Default::default(),
     });
     let acme = Scope::org("acme").unwrap();
@@ -8232,4 +8284,233 @@ async fn a_purge_that_ends_a_stopped_rewrite_keeps_every_other_fact() {
         .collect();
     read.sort();
     assert_eq!(read, ["xqstays", "xqstaystoo"]);
+}
+
+/// A purge of a team ends only once nothing of the team's is left in storage, wherever it stopped before:
+/// - its files can't all be deleted, a table can't be dropped, or a dropped table's last files can't be deleted: the
+///   purge isn't done, and the next run, a person's or the night's, leaves no file of the team's;
+/// - a file in the team's folder that is no listed table's goes too;
+/// - nothing in the folder is deleted by a purge that lost its lease, or whose team was made since;
+/// - a table at a location that holds another team's, or the ledger's, is refused, and nothing there is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_team_purge_ends_only_once_its_folder_is_empty() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    let issuer = start_idp().await;
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let served = Arc::new(DemoteMidForget {
+        inner: catalog.clone(),
+        store: store.clone(),
+        armed: Default::default(),
+        rewrite: Default::default(),
+        leaves: Default::default(),
+        panics: Default::default(),
+        compacts: Default::default(),
+        holds: Default::default(),
+        refuses: Default::default(),
+        stalls: Default::default(),
+        late: Default::default(),
+        resends: Default::default(),
+        dropped: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
+    });
+    let urls = servers(&store, &issuer, vec![served.clone(), catalog.clone()]).await;
+    let (a, b) = (urls[0].as_str(), urls[1].as_str());
+    let org = json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"});
+    admin(b, org).await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let ns = |t: &str| NamespaceIdent::new(Scope::team("acme", t).unwrap().namespace());
+    let folder = |t: &str| warehouse.join(Scope::team("acme", t).unwrap().namespace());
+    let stored = |t: &str| {
+        let (mut files, mut dirs) = (vec![], vec![folder(t)]);
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).into_iter().flatten() {
+                let p = e.unwrap().path();
+                if p.is_dir() { &mut dirs } else { &mut files }.push(p);
+            }
+        }
+        files
+    };
+    let hold = |t: &str| {
+        let (reached, about_to) = tokio::sync::oneshot::channel();
+        let (go, held) = tokio::sync::oneshot::channel();
+        let ns = ns(t);
+        let held = Held {
+            ns,
+            reached,
+            go: held,
+        };
+        (held, about_to, go)
+    };
+    let ask = |req: Value| {
+        let a = a.to_string();
+        tokio::spawn(async move { admin_as(&a, ADMIN_KEY, req).await })
+    };
+    let team = async |t: &str| {
+        admin(b, json!({"op": "create_team", "org": "acme", "team": t})).await;
+        let c = json!({"op": "add_to_team", "org": "acme", "team": t, "users": ["alice@acme.com"]});
+        admin(b, c).await;
+        let note = format!("xqnote{t} the note");
+        remember(b, &format!("?org=acme&team={t}"), &alice, &note).await;
+    };
+    let purge = |t: &str| json!({"op": "purge_team", "org": "acme", "team": t, "confirm": t});
+    let finish =
+        |t: &str| json!({"op": "finish_team_purge", "org": "acme", "team": t, "confirm": t});
+    let open = async |t: &str| {
+        let mut dry = finish(t);
+        dry["dry_run"] = json!(true);
+        admin(b, dry).await["purging"] == true
+    };
+    let mode = |dir: PathBuf, mode: u32| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Another team whose name begins with this one's.
+    team("m1").await;
+
+    // A file that can't be deleted: its table stays in the catalog.
+    team("m").await;
+    let episodes = folder("m").join("episodes/metadata");
+    mode(episodes.clone(), 0o555);
+    let (status, said) = admin_as(a, ADMIN_KEY, purge("m")).await;
+    mode(episodes, 0o755);
+    assert_ne!(status, 200, "{said}");
+    let table = TableIdent::new(ns("m"), "episodes".into());
+    assert!(
+        catalog.table_exists(&table).await.unwrap(),
+        "a table was dropped with its files still there"
+    );
+    assert!(open("m").await);
+    admin(a, finish("m")).await;
+    assert_eq!(stored("m"), Vec::<PathBuf>::new());
+
+    // A table that can't be dropped.
+    team("n").await;
+    *served.refuses.lock().unwrap() = Some(ns("n"));
+    assert_ne!(admin_as(a, ADMIN_KEY, purge("n")).await.0, 200);
+    assert!(open("n").await);
+    admin(a, finish("n")).await;
+    assert_eq!(stored("n"), Vec::<PathBuf>::new());
+
+    // A dropped table's last files: no catalog lists it any more, and the night finds them.
+    team("o").await;
+    let tables = std::fs::read_dir(folder("o")).unwrap();
+    let dirs: Vec<PathBuf> = tables.map(|t| t.unwrap().path().join("metadata")).collect();
+    let lock = dirs.clone();
+    *served.after.lock().unwrap() = Some((
+        ns("o"),
+        Box::new(move || lock.into_iter().for_each(|d| mode(d, 0o555))),
+    ));
+    let (status, said) = admin_as(a, ADMIN_KEY, purge("o")).await;
+    dirs.into_iter().for_each(|d| mode(d, 0o755));
+    assert_ne!(status, 200, "{said}");
+    assert!(open("o").await && !stored("o").is_empty());
+    let until = chrono::Utc::now() + Duration::from_secs(600);
+    let r = memstore::team_purge::retry(&store, false, until)
+        .await
+        .unwrap();
+    assert_eq!(r.finished, [Scope::team("acme", "o").unwrap()], "{r:?}");
+    assert_eq!(stored("o"), Vec::<PathBuf>::new());
+
+    // A file under no table, with no purge open.
+    let no_table = |t: &str| {
+        let dir = folder(t).join("other/metadata");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m0.avro"), "a file under no table").unwrap();
+    };
+    no_table("o");
+    assert!(!open("o").await);
+    admin(a, purge("o")).await;
+    assert_eq!(stored("o"), Vec::<PathBuf>::new());
+
+    // Stalled about to empty the folder, past its lease; another request makes the team meanwhile.
+    team("p").await;
+    no_table("p");
+    let (held, about_to, go) = hold("p");
+    *served.absent.lock().unwrap() = Some(held);
+    let first = ask(purge("p"));
+    about_to.await.unwrap();
+    let key = format!("purge:{}", Scope::team("acme", "p").unwrap());
+    let task = auth::hex(&sha2::Sha256::digest(key.as_bytes()));
+    let lease = warehouse.join(format!("memory_system/_task-{task}"));
+    let epochs = std::fs::read_dir(&lease).unwrap().filter_map(|f| {
+        let name = f.unwrap().file_name().into_string().unwrap();
+        name.strip_prefix("epoch-")?.parse::<u64>().ok()
+    });
+    let next = epochs.max().unwrap() + 1;
+    let another = json!({"holder": "another", "at": 0, "released": true}).to_string();
+    for f in ["beat", "epoch"] {
+        std::fs::write(lease.join(format!("{f}-{next:020}")), &another).unwrap();
+    }
+    // Until the first has seen it.
+    tokio::time::sleep(memstore::writer::BEAT + Duration::from_secs(3)).await;
+    team("p").await;
+    // It may have stopped by itself.
+    let _ = go.send(());
+    let (status, said) = first.await.unwrap();
+    assert!(
+        !files_with(&folder("p"), "xqnotep").is_empty(),
+        "a purge without its lease emptied the new team's folder"
+    );
+    assert_ne!(status, 200, "{said}");
+
+    // A team that is there once the tables are gone, as a server from before claims makes one.
+    team("s").await;
+    let (held, about_to, go) = hold("s");
+    *served.gone.lock().unwrap() = Some(held);
+    let first = ask(purge("s"));
+    about_to.await.unwrap();
+    let mut made = Event::new("svc:platform", "team.create", "acme");
+    made.team = Some("s".into());
+    store.append_directory(&[made]).await.unwrap();
+    let s = Scope::team("acme", "s").unwrap();
+    let lagging = Store::new(catalog.clone());
+    lagging.ensure_scope(&s).await.unwrap();
+    let note = Episode::new("notes", b"xqmades the note", &["*"]);
+    lagging.commit(&s, "test", &[note], &[]).await.unwrap();
+    go.send(()).unwrap();
+    let (status, said) = first.await.unwrap();
+    assert!(
+        !files_with(&folder("s"), "xqmades").is_empty(),
+        "a purge without its claim emptied the new team's folder"
+    );
+    assert_ne!(status, 200, "{said}");
+
+    // Tables at locations that aren't theirs alone: one with m1's note in it, and the ledger's own.
+    let ledger = warehouse.join("memory_system/ledger");
+    let schema = catalog
+        .load_table(&TableIdent::new(ns("m1"), "episodes".into()))
+        .await
+        .unwrap()
+        .metadata()
+        .current_schema()
+        .as_ref()
+        .clone();
+    for (t, at) in [("q", folder("m1")), ("r", ledger.clone())] {
+        team(t).await;
+        let odd = TableCreation::builder()
+            .name("odd".into())
+            .schema(schema.clone())
+            .location(format!("file://{}", at.display()))
+            .build();
+        catalog.create_table(&ns(t), odd).await.unwrap();
+        let (status, said) = admin_as(a, ADMIN_KEY, purge(t)).await;
+        assert!(
+            !files_with(&folder("m1"), "xqnotem1").is_empty(),
+            "a purge of {t} deleted another team's note"
+        );
+        assert!(
+            ledger.join("data").exists(),
+            "a purge of {t} deleted the ledger's files"
+        );
+        assert_ne!(status, 200, "{said}");
+    }
 }
