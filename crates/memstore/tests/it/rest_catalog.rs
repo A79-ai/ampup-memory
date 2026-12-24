@@ -1246,6 +1246,17 @@ async fn isolation_holds_across_two_server_processes_on_a_rest_catalog() {
         (Scope::team(&o1, "a1").unwrap(), &ta1),
         (Scope::org(&o2).unwrap(), &t2),
     ] {
+        // `reads` asks for the named metrics too, which only a memory with a schema has (400 without one).
+        store
+            .set_schema(
+                &scope,
+                "main",
+                "test",
+                &crate::isolation::owners_schema(),
+                false,
+            )
+            .await
+            .unwrap();
         ids.push(seed(&store, &scope, tag).await);
     }
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
