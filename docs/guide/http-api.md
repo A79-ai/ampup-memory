@@ -115,7 +115,8 @@ answers with three lists, in this order:
   name. Each is its own row, first.
 - **The hybrid list** (`passages`). One search of the episodes' text, by keyword and by meaning together: the 50
   best episodes, each one row of its kind (`pr`, `ticket`, `thread`, `session`, `advice`, `skill`, or its source's
-  kind, `email`, …), shown by its best passage. Up to 5 advice notes and skills are searched for apart and added to
+  kind, `email`, …), shown by the part of it that holds the most
+  of the query's words, each counted once. Up to 5 advice notes and skills are searched for apart and added to
   the 50. An episode that matches only in meaning is a row like any other. Working files (an index, a skill's
   graph, a connector's state) are never rows.
 - **The graph list** (`hits`). Facts about, and one link from, the entities the query names, or, when it names none, the
