@@ -740,6 +740,9 @@ fn error_reply(e: anyhow::Error) -> Reply {
     if e.is::<crate::search::dropping::Unfinished>() {
         return super::index_left(&e);
     }
+    if let Some(w) = e.downcast_ref::<crate::offboard::WrittenAgain>() {
+        return json_reply(StatusCode::CONFLICT, w.answer());
+    }
     if memstore_core::is_transient(&e) {
         return json_reply(
             StatusCode::SERVICE_UNAVAILABLE,

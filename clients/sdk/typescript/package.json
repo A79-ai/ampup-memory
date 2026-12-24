@@ -1,7 +1,7 @@
 {
   "name": "ampup-memory",
   "version": "0.3.0",
-  "description": "A thin TypeScript client for an AmpUp Memory server: team memory for coding agents, and `npx ampup-memory <command>` to run its CLI",
+  "description": "AmpUp Memory: long-term memory for AI agents and apps. TypeScript client for a local or hosted server, and `npx ampup-memory <command>` to run its CLI",
   "license": "Apache-2.0",
   "type": "module",
   "main": "dist/index.js",
@@ -46,7 +46,7 @@
   },
   "homepage": "https://github.com/A79-ai/ampup-memory/tree/main/clients/sdk/typescript",
   "bugs": "https://github.com/A79-ai/ampup-memory/issues",
-  "keywords": ["ampup", "memory", "agents", "llm", "mcp"],
+  "keywords": ["ampup", "ampup-memory", "agent-memory", "ai-memory", "long-term-memory", "llm-memory", "ai-agents", "llm", "mcp", "vercel-ai-sdk", "mastra"],
   "publishConfig": {
     "access": "public"
   },

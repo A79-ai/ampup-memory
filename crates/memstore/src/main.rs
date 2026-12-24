@@ -2214,7 +2214,7 @@ async fn compact_ledger(store: &Store, dry_run: bool) -> Result<()> {
     let interrupted = if before.unswept {
         "an earlier compaction committed and wasn't swept: this run finishes it first"
     } else if before.pending > 0 {
-        "a pass of an earlier run never landed (or one is running now): its files go with a sweep once it is an \
+        "a pass of an earlier run never landed (or one is running now): its files go with a sweep, at the latest once it is an \
          hour old"
     } else {
         "none"

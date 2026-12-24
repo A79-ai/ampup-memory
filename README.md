@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/logo.svg" alt="AmpUp Memory logo" width="96" height="96"></p>
 
-# AmpUp Memory
+# AmpUp Memory: long-term memory for AI agents
 
 [![CI](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml?query=branch%3Amain)
 [![License: Apache-2.0](https://img.shields.io/github/license/A79-ai/ampup-memory)](LICENSE)
@@ -8,9 +8,10 @@
 [![PyPI](https://img.shields.io/pypi/v/ampup-memory?label=PyPI%20ampup-memory&color=brightgreen)](https://pypi.org/project/ampup-memory/)
 [![npm](https://img.shields.io/npm/v/ampup-memory?label=npm%20ampup-memory&color=brightgreen)](https://www.npmjs.com/package/ampup-memory)
 
-Memory for AI agents: it remembers each user and what your team knows, and it learns from past runs what to do next
-time. Use it in the app you're building (Python or TypeScript) or with a coding agent such as Claude Code or Codex.
-It's open source, it runs on your laptop or in your cloud, and you don't have to grade runs to use it.
+AmpUp Memory is open-source long-term memory for AI agents and apps. It remembers each user across sessions, searches
+what your team knows, and learns from past runs what to do next time. Use it from Python, TypeScript, an HTTP API or
+MCP, or with a coding agent such as Claude Code or Codex. It runs on your laptop or in your cloud, and you don't have
+to grade runs to use it.
 
 - **In an app:** `pip install "ampup-memory[local]"`, then [save and recall per user](#add-memory-to-an-app), with no
   server to start, no account and no API key.
@@ -128,8 +129,37 @@ print(memory.for_user("bob@example.com").search("reports"))  # []: Bob never see
 ```
 
 What a user adds is theirs alone; what you add with `memory.add(...)` is found for everyone. To use it in an agent,
-search before the model call and put what comes back in the prompt, then add what's worth keeping. In async code, wrap
-the calls: `await asyncio.to_thread(alice.search, message)`.
+search before the model call and put what comes back in the prompt, then add what's worth keeping.
+
+It needs no framework or adapter. In a custom LlamaIndex `Workflow`, for example, beside the `ChatMemoryBuffer` that
+holds the current chat:
+
+```python
+import asyncio
+from ampup_memory import Memory
+from llama_index.core.llms import ChatMessage
+from llama_index.core.memory import ChatMemoryBuffer
+from llama_index.core.workflow import StartEvent, StopEvent, Workflow, step
+
+memory = Memory()
+
+
+class ChatWorkflow(Workflow):
+    @step
+    async def answer(self, ev: StartEvent) -> StopEvent:
+        user = memory.for_user(ev.user)
+        known = await asyncio.to_thread(user.search, ev.message, 5)  # from this user's earlier chats
+        ev.chat.put(ChatMessage(role="user", content=ev.message))
+        system = "What you know about this user:\n" + "\n".join(hit["text"] for hit in known)
+        reply = await llm.achat([ChatMessage(role="system", content=system), *ev.chat.get()])
+        ev.chat.put(reply.message)
+        await asyncio.to_thread(user.add, ev.message)
+        return StopEvent(result=reply.message.content)
+
+
+chat = ChatMemoryBuffer.from_defaults(token_limit=8000)  # one per conversation
+await ChatWorkflow().run(user="alice@example.com", message="...", chat=chat)  # llm: any LlamaIndex LLM
+```
 
 **What it needs.** macOS, or Linux with glibc 2.39+. `Memory()` runs the engine for you as a child process; the first
 use downloads it once (70 to 90 MB), and after that nothing leaves the machine. With no model it ranks by keyword, so a

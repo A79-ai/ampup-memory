@@ -153,10 +153,14 @@ struct State {
     /// One check of a scope's tables at a time ([`State::serve`]): the requests that select a scope this server
     /// doesn't serve yet wait for the one check, not a dozen catalog loads each.
     serving: std::sync::Mutex<HashMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
-    /// When each scope was last selected by a request (or loaded by the start's warm-up), so [`keep_warm`] keeps
-    /// loaded only the scopes someone reads: a new server's first caller finds them as warm as the last one found
-    /// the old server's, and a scope nobody has read for [`KEEP_WARM_IDLE`] is left to its next reader.
+    /// When each scope was last selected by a request that may read (or loaded by the start's warm-up), so
+    /// [`keep_warm`] keeps loaded only the scopes someone reads: a new server's first caller finds them as warm as the
+    /// last one found the old server's, and a scope nobody has read for [`KEEP_WARM_IDLE`] is left to its next reader.
+    /// A request that only writes (an ingest, an ingest key's any request) doesn't count.
     read_at: std::sync::Mutex<HashMap<Scope, Instant>>,
+    /// When a request that only writes last came through the directory: it keeps the directory loaded
+    /// ([`keep_directory_fresh`]), and no scope warm.
+    wrote_at: std::sync::Mutex<Option<Instant>>,
     /// When `/installations` last gave a held list, so [`keep_warm`] keeps the cached installations from passing the
     /// hard staleness limit while such lists come now and then (a plan page opened every few minutes), and stops when
     /// they don't.
@@ -239,6 +243,11 @@ impl State {
             .lock()
             .unwrap()
             .insert(scope.clone(), Instant::now());
+    }
+
+    /// Note that a request that only writes came through the directory just now.
+    fn wrote(&self) {
+        *self.wrote_at.lock().unwrap() = Some(Instant::now());
     }
 
     /// Serve `scope` from now on: its tables checked (made where missing, [`Store::ensure_scope`]) once, by the
@@ -728,6 +737,7 @@ pub async fn serve_with(
         crate::metrics::MAIN_VISIBLE_ORACLE_DIVERGENCE.clone(),
     ));
     metrics.register(Box::new(crate::metrics::FACTS_PLANS.clone()));
+    metrics.register(Box::new(crate::metrics::REWRITES_ENDED.clone()));
     metrics.register(Box::new(crate::metrics::LEDGER_COMPACTION_FAILURES.clone()));
     metrics.register(Box::new(
         crate::metrics::LEDGER_COMPACTION_CLI_NEEDED.clone(),
@@ -773,6 +783,7 @@ pub async fn serve_with(
         served: Default::default(),
         serving: Default::default(),
         read_at: Default::default(),
+        wrote_at: Default::default(),
         installations_listed_at: Default::default(),
         shown_at: Default::default(),
         providers: Default::default(),
@@ -5957,12 +5968,13 @@ fn skipped(skip: &[String], org: &str) -> bool {
 /// s by default) a read waits for them: on a busy org that is a catalog walk and the unindexed files read from object
 /// storage, 30 s on one production deployment. A scope read now and then went past 60 s between reads, so its next
 /// reader paid for it; touched every 20 s it never does. The scopes touched are the served one, and those a request
-/// selected within [`KEEP_WARM_IDLE`] (or the start's warm-up loaded, within [`WARM_GRACE`]: a new server, ready when
-/// it has warmed, is as warm for its first caller as the old one was for its last), a few at a time. A touch reloads
-/// from the catalog only the tables at least half way to the hard limit ([`Store::refreshing_after`]), not every table
-/// past `AMPUP_MEMORY_MAX_STALENESS_MS`: touching every scope ever selected, every table each time, spent a catalog's
-/// read quota on orgs nobody read (staging, Nov 2026: 2,800 table loads a minute against a 3,000 limit, its test orgs
-/// among them).
+/// that may read selected within [`KEEP_WARM_IDLE`] (or the start's warm-up loaded, within [`WARM_GRACE`]: a new
+/// server, ready when it has warmed, is as warm for its first caller as the old one was for its last), a few at a
+/// time. A touch reloads from the catalog only the tables at least half way to the hard limit
+/// ([`Store::refreshing_after`]), not every table past `AMPUP_MEMORY_MAX_STALENESS_MS`: touching every scope ever
+/// selected, every table each time, spent a catalog's read quota on orgs nobody read (staging, Nov 2026: 2,800 table
+/// loads a minute against a 3,000 limit, its test orgs among them). An org only written to isn't touched either: the
+/// exporter filling staging's `ampup_traces` kept it warm around the clock (Dec 2026), and no one searched it.
 fn keep_warm_every() -> Option<Duration> {
     crate::settings::STUDIO_PRELOAD
         .get()
@@ -6197,11 +6209,14 @@ async fn keep_directory_fresh(st: Arc<State>) {
         tokio::time::sleep(every).await;
         let in_use = {
             let idle = KEEP_WARM_IDLE;
-            st.read_at
-                .lock()
-                .unwrap()
-                .values()
-                .any(|at| at.elapsed() < idle)
+            let wrote_at = *st.wrote_at.lock().unwrap();
+            wrote_at.is_some_and(|at| at.elapsed() < idle)
+                || st
+                    .read_at
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|at| at.elapsed() < idle)
         };
         if in_use && store.directory_age().is_some_and(|age| age >= every) {
             store.refresh_directory();
@@ -6968,7 +6983,7 @@ async fn operator_ingest_scope(
     }
     .map_err(|e| bad(format!("{e:#}")))?;
     state.serve(&store, &scope).await?;
-    state.read(&scope);
+    state.wrote();
     Ok(scope)
 }
 
@@ -9138,6 +9153,9 @@ async fn handle(
                             }
                             r
                         }
+                        None if let Some(w) = e.downcast_ref::<crate::offboard::WrittenAgain>() => {
+                            reply(StatusCode::CONFLICT, w.answer())
+                        }
                         None if memstore_core::is_transient(&e) => {
                             let message = match e.downcast_ref::<crate::people::directory::Busy>() {
                                 Some(b) => b.0.clone(),
@@ -9179,7 +9197,8 @@ async fn handle(
         (_, Some(named)) => any_scope(&state, &named).await,
         (None, None) => Ok(state.scope.clone()),
         (Some(w), None) => {
-            select_scope(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await
+            let (org, team) = (sel_org.as_deref(), sel_team.as_deref());
+            select_scope(&state, w, &via, org, team, ingest).await
         }
     };
     crate::phases::mark("scope");
@@ -13197,13 +13216,15 @@ fn through_directory(state: &State, via: &SignIn, org: Option<&str>, team: Optio
 /// The memory a caller gets: the org or team they selected, checked against the directory. With no
 /// selection, the served scope, unless every caller must select one. A person signed in through the
 /// identity provider always goes through the directory: the provider vouches for who they are, not for
-/// what they may read. So does an org's service key: it reads its own scope, never the served one.
+/// what they may read. So does an org's service key: it reads its own scope, never the served one. A request that
+/// `ingest`s, or comes with an ingest key, doesn't keep the scope warm ([`State::read_at`]).
 async fn select_scope(
     state: &State,
     who: &Principal,
     via: &SignIn,
     org: Option<&str>,
     team: Option<&str>,
+    ingest: bool,
 ) -> Result<Scope> {
     if !through_directory(state, via, org, team) {
         return Ok(state.scope.clone());
@@ -13259,7 +13280,12 @@ async fn select_scope(
     if cell::mine(&scope) {
         state.serve(&store, &scope).await?;
     }
-    state.read(&scope);
+    // A recorder key reads nothing as itself, and reads as the member it acts for: it keeps the scope warm.
+    let ingest_key = |k: &auth::OrgKey| k.role == crate::people::directory::KeyRole::Ingest;
+    match ingest || via.key.as_ref().is_some_and(ingest_key) {
+        true => state.wrote(),
+        false => state.read(&scope),
+    }
     Ok(scope)
 }
 
@@ -16600,7 +16626,9 @@ async fn directory_change(
                     actor.user
                 ),
             }
-            let done = done?;
+            if done.as_ref().is_err_and(|e| !rewrote_tables(e)) {
+                return done;
+            }
             // This server's own caches of what was rewritten go with a fresh store, and the training log with it.
             // Only the scope the delete rewrote goes cold: the fresh store holds what this one held of every other
             // scope, whose tables the delete never touched. A cutoff run as a delete every few minutes otherwise made
@@ -16616,7 +16644,7 @@ async fn directory_change(
             }
             drop(store);
             sweep_train_log(&state, Some(&org)).await;
-            Ok(done)
+            done
         });
         return deleting
             .await
@@ -16659,13 +16687,16 @@ async fn directory_change(
             "repository seeding",
             dry_run,
         )
-        .await?;
+        .await;
+        if !dry_run && (done.is_ok() || done.as_ref().is_err_and(rewrote_tables)) {
+            renew_store_without(state, &scope);
+        }
+        let done = done?;
         if !dry_run {
             eprintln!(
                 "forget_repo_seeds in org {org} team {team:?} by {}: {found} {done}",
                 actor.user
             );
-            renew_store_without(state, &scope);
         }
         return Ok(
             json!({"scope": scope.to_string(), "dry_run": dry_run, "found": found, "done": done}),
@@ -17033,11 +17064,7 @@ async fn forget_user_for_good(
     whole(async move {
         let store = state.store.read().unwrap().clone();
         let done = crate::offboard::forget_user(&store, &actor, &user, org.as_deref()).await;
-        if done.is_ok()
-            || done
-                .as_ref()
-                .is_err_and(|e| e.is::<search::dropping::Unfinished>())
-        {
+        if done.is_ok() || done.as_ref().is_err_and(rewrote_tables) {
             state.live.drop_person(&user, org.as_deref());
             renew_store(&state);
             drop(store);
@@ -17046,6 +17073,11 @@ async fn forget_user_for_good(
         done
     })
     .await
+}
+
+/// Whether a delete that answers `e` rewrote its tables all the same: an index is left, or records written again.
+fn rewrote_tables(e: &anyhow::Error) -> bool {
+    e.is::<search::dropping::Unfinished>() || e.is::<crate::offboard::WrittenAgain>()
 }
 
 /// Runs a delete in a task of its own: a caller that hangs up first (a client's wait, a proxy's) never stops it
