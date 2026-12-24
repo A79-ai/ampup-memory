@@ -1,8 +1,8 @@
 # ampup-memory
 
-A thin TypeScript client for an [AmpUp Memory](https://github.com/A79-ai/ampup-memory) server: write what your
-team knows, search it, and get advice that improves as sessions are rewarded. One class, no codegen, and no runtime dependencies (global `fetch`,
-Node 20+).
+Long-term memory for AI agents and apps: the TypeScript client for an
+[AmpUp Memory](https://github.com/A79-ai/ampup-memory) server. Write what your team knows, search it, and get advice
+that improves as sessions are rewarded. One class, no codegen, and no runtime dependencies (global `fetch`, Node 20+).
 
 ```sh
 npm install ampup-memory
@@ -263,3 +263,9 @@ installed, so importing the SDK fetches nothing), checked against the checksum p
 ## License
 
 Apache-2.0.
+
+## Versions
+
+Beta. Every merged change to the SDKs is released as a patch version, and a patch version doesn't break code that uses
+what this README documents. A breaking change raises the minor version (0.3 to 0.4), so `ampup-memory@^0.3.0` is safe to
+follow.

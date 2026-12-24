@@ -743,3 +743,9 @@ The TypeScript client with the same methods is [`ampup-memory`](https://github.c
 ## License
 
 Apache-2.0.
+
+## Versions
+
+Beta. Every merged change to the SDKs is released as a patch version, and a patch version doesn't break code that uses
+what this README documents. A breaking change raises the minor version (0.3 to 0.4), so `ampup-memory~=0.3.0` is safe to
+follow.
