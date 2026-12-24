@@ -16,6 +16,9 @@
 //! next update waits the window out ([`pace_update`]), so a forget or an org delete, which commits to one table several
 //! times in a row, is spaced out rather than refused.
 //!
+//! The requests that read object storage are counted too, by caller and kind of file, and said once a minute
+//! ([`report_reads`]): a bucket bills by the request.
+//!
 //! Loops' table reads can also be held to a rate, `AMPUP_MEMORY_BACKGROUND_CATALOG_READS_PER_MIN` a minute per
 //! process (default 0, no limit): where several servers share one quota, a rolling deploy's new servers warming
 //! every recent scope at once, beside the old ones, otherwise spend it before anything says 429. A loop takes its
@@ -249,6 +252,74 @@ pub fn report() -> Option<String> {
         top(&|k| k.0.to_string(), 12),
         top(&|k| k.1.clone(), 8),
         top(&|k| k.2.clone(), 8),
+    ))
+}
+
+/// Requests that read files since the last report ([`report_reads`]), and the bytes they answered: by caller, and
+/// by table and kind of file ([`file_kind`]).
+static READS: LazyLock<Mutex<Reads>> = LazyLock::new(Default::default);
+
+/// Requests and their bytes, by caller and kind of file.
+type Reads = HashMap<(&'static str, String), (u64, u64)>;
+
+/// Counts one request that read the file at `path`, for [`caller`]. An object store bills by the request, however few
+/// bytes it answers, and one that fails too.
+pub(crate) fn read(path: &str, bytes: usize) {
+    read_as(file_kind(path), bytes);
+}
+
+/// [`read`], of a file that is no table's, named by what it is (`training log`).
+pub fn read_as(what: impl Into<String>, bytes: usize) {
+    let mut reads = READS.lock().unwrap();
+    let n = reads.entry((caller(), what.into())).or_default();
+    n.0 += 1;
+    n.1 += bytes as u64;
+}
+
+/// The table a file belongs to and what kind of its files it is (`episodes bodies`, `ledger metadata`), by its path:
+/// `<namespace>/<table>/<kind>/..`, with an id of the catalog's own after the table on some.
+fn file_kind(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').collect();
+    let Some(at) = parts
+        .iter()
+        .rposition(|p| ["bodies", "data", "metadata"].contains(p))
+    else {
+        return "other".into();
+    };
+    let table = parts[..at]
+        .iter()
+        .position(|p| p.starts_with("memory_"))
+        .and_then(|ns| parts[..at].get(ns + 1))
+        .unwrap_or(&"other");
+    format!("{table} {}", parts[at])
+}
+
+/// The requests that read object storage since the last report, as one line (none when there were none): the tables'
+/// files and the engine's own, the most by caller and by kind of file, then the search indexes', which Lance counts
+/// without saying whose they are. Counting starts again.
+pub fn report_reads() -> Option<String> {
+    let reads = std::mem::take(&mut *READS.lock().unwrap());
+    let (index, index_bytes) = crate::search::index_reads();
+    let (total, bytes) = reads.values().fold((0, 0), |(n, b), r| (n + r.0, b + r.1));
+    if total + index == 0 {
+        return None;
+    }
+    let mut by: Vec<_> = reads.into_iter().collect();
+    by.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    let more = by.len().saturating_sub(12);
+    let mut top = by
+        .iter()
+        .take(12)
+        .map(|((who, what), (n, b))| format!("{who}: {what} {n}, {} KB", b >> 10))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if more > 0 {
+        top += &format!("; and {more} more");
+    }
+    Some(format!(
+        "{total} reads, {} MB ({top}); and {index} of search indexes, {} MB",
+        bytes >> 20,
+        index_bytes >> 20
     ))
 }
 

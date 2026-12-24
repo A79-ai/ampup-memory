@@ -650,12 +650,17 @@ impl Storage for BoundedStorage {
 
     async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
         let _turn = turn().await;
-        self.0.read(path).await
+        let read = self.0.read(path).await;
+        crate::loads::read(path, read.as_ref().map_or(0, |b| b.len()));
+        read
     }
 
     async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
         let _turn = turn().await;
-        Ok(Box::new(BoundedRead(self.0.reader(path).await?)))
+        Ok(Box::new(BoundedRead(
+            self.0.reader(path).await?,
+            path.to_string(),
+        )))
     }
 
     async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
@@ -692,14 +697,16 @@ impl Storage for BoundedStorage {
     }
 }
 
-/// One permit per range read (a Parquet scan reads a file in several).
-struct BoundedRead(Box<dyn FileRead>);
+/// One permit per range read (a Parquet scan reads a file in several), of the file at the path.
+struct BoundedRead(Box<dyn FileRead>, String);
 
 #[async_trait::async_trait]
 impl FileRead for BoundedRead {
     async fn read(&self, range: Range<u64>) -> iceberg::Result<Bytes> {
         let _turn = turn().await;
-        self.0.read(range).await
+        let read = self.0.read(range).await;
+        crate::loads::read(&self.1, read.as_ref().map_or(0, |b| b.len()));
+        read
     }
 }
 

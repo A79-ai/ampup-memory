@@ -416,7 +416,7 @@ ENGINE_ERROR = re.compile(r"panicked|\berror\b|\bfailed\b|\brefused\b|timed out|
 # resource lines are not failures.
 NOTHING = re.compile(r"\b0 (failed|refused)\b|refused for their form|the sort refused|the model refused|"
                      r"refused for now|\{.*\}", re.I)
-STATS = ("memory: ", "catalog in the last minute", "background rounds")
+STATS = ("memory: ", "catalog in the last minute", "storage in the last minute", "background rounds")
 
 
 ENDED = re.compile(r"session (\S+) has ended")
