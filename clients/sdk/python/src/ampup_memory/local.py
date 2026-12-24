@@ -60,7 +60,52 @@ _open: weakref.WeakSet[Memory] = weakref.WeakSet()
 _users: dict[str, int] = {}  # folder -> open Memory objects on it in this process
 
 
-class Memory:
+class _Notes:
+    """`add`, `search`, `get` and `forget`, over whichever client `_call` runs them with."""
+
+    def _call(self, fn: Any) -> Any:
+        raise NotImplementedError
+
+    def add(self, text: str, *, source: str = "memory", document: str | None = None) -> str | None:
+        """Keep `text`; its id (for `get` and `forget`), or None when the server queued it. `source` says where it
+        came from; `document` names a document it belongs to."""
+        out = self._call(lambda c: c.remember(source, text, document=document))
+        return cast("str | None", out.get("episode_id"))
+
+    def search(self, query: str, k: int = 10) -> list[dict[str, Any]]:
+        """Up to `k` matches for `query`, best first: the kept text that matches, then facts that no shown text
+        says (with no model, there are none). Each is a dict with `text`, `id` (what `get` and `forget` take),
+        `score` and `type` ("passage" or "fact"), and the server's own fields."""
+        res = self._call(lambda c: c.search(query, k))
+        rows: list[dict[str, Any]] = []
+        for p in [*(res.get("named") or []), *(res.get("passages") or [])]:
+            rows.append(
+                {**p, "type": "passage", "text": p.get("text") or p.get("title") or "", "id": p.get("episode_id")}
+            )
+        for h in res.get("hits") or []:
+            hit = cast(dict[str, Any], h)
+            value = hit.get("value")
+            if isinstance(value, str) and value:
+                text = value
+            else:
+                text = hit.get("quote") or " ".join(str(hit.get(f, "")) for f in ("entity", "predicate", "value"))
+            src = hit.get("source")
+            episode = (src.get("episode_id") if isinstance(src, dict) else None) or next(
+                iter(hit.get("source_episodes") or []), None
+            )
+            rows.append({**hit, "type": "fact", "text": text, "id": episode or hit.get("fact_id")})
+        return rows[:k]
+
+    def get(self, id: str) -> str | None:
+        """The text kept under `id`, or None if there is none."""
+        return cast("str | None", self._call(lambda c: c.episode(id)))
+
+    def forget(self, id: str) -> None:
+        """Forget what was kept under `id`: it is no longer found or served."""
+        self._call(lambda c: c.forget(id))
+
+
+class Memory(_Notes):
     """AmpUp Memory in a folder of this project, the engine run for you: `add`, `search`, `get`, `forget`.
 
     `path` is the folder (created if missing): default `AMPUP_MEMORY_DIR`, else `./.ampup-memory/` in the current
@@ -102,43 +147,12 @@ class Memory:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def add(self, text: str, *, source: str = "memory", document: str | None = None) -> str | None:
-        """Keep `text`; its id (for `get` and `forget`), or None when the server queued it. `source` says where it
-        came from; `document` names a document it belongs to."""
-        out = self._call(lambda c: c.remember(source, text, document=document))
-        return cast("str | None", out.get("episode_id"))
-
-    def search(self, query: str, k: int = 10) -> list[dict[str, Any]]:
-        """Up to `k` matches for `query`, best first: the kept text that matches, then facts that no shown text
-        says (with no model, there are none). Each is a dict with `text`, `id` (what `get` and `forget` take),
-        `score` and `type` ("passage" or "fact"), and the server's own fields."""
-        res = self._call(lambda c: c.search(query, k))
-        rows: list[dict[str, Any]] = []
-        for p in [*(res.get("named") or []), *(res.get("passages") or [])]:
-            rows.append(
-                {**p, "type": "passage", "text": p.get("text") or p.get("title") or "", "id": p.get("episode_id")}
-            )
-        for h in res.get("hits") or []:
-            hit = cast(dict[str, Any], h)
-            value = hit.get("value")
-            if isinstance(value, str) and value:
-                text = value
-            else:
-                text = hit.get("quote") or " ".join(str(hit.get(f, "")) for f in ("entity", "predicate", "value"))
-            src = hit.get("source")
-            episode = (src.get("episode_id") if isinstance(src, dict) else None) or next(
-                iter(hit.get("source_episodes") or []), None
-            )
-            rows.append({**hit, "type": "fact", "text": text, "id": episode or hit.get("fact_id")})
-        return rows[:k]
-
-    def get(self, id: str) -> str | None:
-        """The text kept under `id`, or None if there is none."""
-        return cast("str | None", self._call(lambda c: c.episode(id)))
-
-    def forget(self, id: str) -> None:
-        """Forget what was kept under `id`: it is no longer found or served."""
-        self._call(lambda c: c.forget(id))
+    def for_user(self, user: str) -> UserMemory:
+        """The memory of one of your app's users, named by email (an id of your own works as one:
+        `f"{user_id}@users.local"`): the same `add`, `search`, `get` and `forget`. What it adds is that user's alone; it
+        also finds what this `Memory` adds, which everyone's reads. Your app says who the user is: sign them in first.
+        It uses this `Memory`'s server, so there is nothing to close."""
+        return UserMemory(self, user)
 
     def close(self) -> None:
         """Let go of the server; the last `Memory` on this folder in any process stops it. Called at exit too."""
@@ -181,6 +195,29 @@ class Memory:
             base_url=self.url, headers=client._http.headers, timeout=self._timeout, trust_env=False
         )
         self.client = client
+
+
+class UserMemory(_Notes):
+    """One user's memory in a `Memory`: made by `Memory.for_user`."""
+
+    def __init__(self, memory: Memory, user: str) -> None:
+        self._memory = memory
+        self.user = user
+        if memory.client is not None:
+            memory.client.for_user(user)  # refuse a name that is no email now, not at the first call
+
+    def __repr__(self) -> str:
+        return f"{self._memory!r}.for_user({self.user!r})"
+
+    @property
+    def client(self) -> AmpUpMemory:
+        """The full client as this user: sessions, advice, `query`. Get it again after the server restarts."""
+        if self._memory._closed or self._memory.client is None:
+            raise AmpUpMemoryError(0, f"{self._memory!r} is closed")
+        return self._memory.client.for_user(self.user)
+
+    def _call(self, fn: Any) -> Any:
+        return self._memory._call(lambda c: fn(c.for_user(self.user)))
 
 
 def _close_all() -> None:

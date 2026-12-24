@@ -8,9 +8,13 @@
 [![PyPI](https://img.shields.io/pypi/v/ampup-memory?label=PyPI%20ampup-memory&color=brightgreen)](https://pypi.org/project/ampup-memory/)
 [![npm](https://img.shields.io/npm/v/ampup-memory?label=npm%20ampup-memory&color=brightgreen)](https://www.npmjs.com/package/ampup-memory)
 
-Your coding agent re-reads the same files and repeats the same mistakes, session after session. AmpUp Memory
-learns what worked in past runs and hands that advice to the next one. It runs on your laptop, it's written in
-Rust, and with Claude Code there's no API key to set.
+Memory for AI agents: it remembers each user and what your team knows, and it learns from past runs what to do next
+time. Use it in the app you're building (Python or TypeScript) or with a coding agent such as Claude Code or Codex.
+It's open source, it runs on your laptop or in your cloud, and you don't have to grade runs to use it.
+
+- **In an app:** `pip install "ampup-memory[local]"`, then [save and recall per user](#add-memory-to-an-app), with no
+  server to start, no account and no API key.
+- **With a coding agent:** the installer below. With Claude Code there's no API key to set.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
@@ -40,8 +44,9 @@ If it's useful to you, a star helps other people find it.
   cost per question (Claude Haiku 5.5 with SQL, advice learned from 660 runs).
 - **DolphinBench:** assistant requests done right 46.5% → 71.9% (**+25.4** pts, 95% CI [+19.7, +31.1]) on held-out
   test requests, at a higher $0.0096 per task against $0.00722 (Claude Haiku 5.5, advice learned from 180 runs).
-- **Not a recall engine:** built to improve across runs, not to recall one fact from a chat; Mem0 scores higher on
-  LoCoMo and LongMemEval ([why](#how-it-compares)).
+- **Finding a fact in a long chat:** 97.1% on LoCoMo (not held out: tuned on the same questions), where Mem0 scores
+  97.5%, and 89.2% on a LongMemEval-S sample, where Mem0 is clearly ahead at 95.8%. These don't measure learning across
+  runs ([details](#how-it-compares)).
 
 Every result, with its method, intervals, per-task scores and the harness that ran it, is in
 [benchmarks](benchmarks/README.md).
@@ -52,7 +57,7 @@ Every result, with its method, intervals, per-task scores and the harness that r
 flowchart LR
     task([Agent starts a task]) -->|get_advice| advice[Advice for this kind of task]
     advice --> work[Agent does the work]
-    work -->|"end_session: transcript, outcome"| judged{Judged or rewarded}
+    work -->|"end_session: transcript"| judged{Judged from the transcript,<br>or rewarded}
     judged -->|"successful runs"| learned[Learned advice]
     learned --> advice
     sources[(Docs, chats, PRs, issues)] -->|extracted| facts[Facts that cite their source]
@@ -62,6 +67,9 @@ flowchart LR
 - **Advice learned from outcomes.** Before each task, the agent asks for advice and gets one skill for that kind of
   task. Advice is learned from successful past runs. Before you have run history, it compiles a procedure from your
   docs.
+- **No grading needed.** Send the transcript when a session ends. With a model configured, the server works out how it
+  went from what the person said next (accepted or corrected), or a judge model reads the transcript. If you do have a
+  signal, such as a test result, a merged PR or a thumbs-up, send it as a reward and it counts for more.
 - **Facts with sources and permissions.** Notes, documents and conversations become searchable passages, and
   facts where you turn extraction on.
   Every fact cites its source and enforces source-level read permissions.
@@ -91,20 +99,57 @@ revision the memory proposes from the ones that failed.
 
 |  | `CLAUDE.md` and rules files | RAG over your docs | Fact memory (Mem0, Zep) | AmpUp Memory |
 |---|---|---|---|---|
-| Learns from prior outcomes | Only when you edit it | No | Not its focus | Learns advice from rewarded runs |
+| Learns from prior outcomes | Only when you edit it | No | Not its focus | Learns advice from how past runs went |
 | Answers cite their source | No | The passages found | Varies | Every fact quotes its source |
 | Who can read what | Anyone with the repo | Per index | Per user or app | Per fact: only people who can read all its sources |
 | Where it lives | Your repo | Your vector store | Their cloud, or self-hosted | Iceberg tables in your bucket, or your laptop |
 
-If you need to find a fact from a long chat again, fact memory does that better: see
+Choose it when you want agents to get better at repeated work, answers that cite their source, or memory that stays in
+your own storage. If finding one fact again in very long chats is all you need, Mem0 scores higher on LongMemEval: see
 [how it compares](#how-it-compares).
 
-## Quickstart
+## Add memory to an app
 
-In a Python app, with no server to run, model or account (macOS, and Linux with glibc 2.39+; keyword search, and
-nothing leaves the machine once the server is downloaded on first use): `pip install "ampup-memory[local]"`, then
-`from ampup_memory import Memory; m = Memory(); m.add("..."); m.search("...")`
-([more](clients/sdk/python/README.md#run-it-in-process)). For coding agents and the full engine:
+Memory for each user of a chat app or agent, saved across sessions:
+
+```bash
+pip install "ampup-memory[local]"
+```
+
+```python
+from ampup_memory import Memory
+
+memory = Memory()  # kept in ./.ampup-memory
+alice = memory.for_user("alice@example.com")  # or your own id: f"{user_id}@users.local"
+
+alice.add("Alice wants her reports in euros.")
+print([hit["text"] for hit in alice.search("reports")])  # ['Alice wants her reports in euros.']
+print(memory.for_user("bob@example.com").search("reports"))  # []: Bob never sees Alice's
+```
+
+What a user adds is theirs alone; what you add with `memory.add(...)` is found for everyone. To use it in an agent,
+search before the model call and put what comes back in the prompt, then add what's worth keeping. In async code, wrap
+the calls: `await asyncio.to_thread(alice.search, message)`.
+
+**What it needs.** macOS, or Linux with glibc 2.39+. `Memory()` runs the engine for you as a child process; the first
+use downloads it once (70 to 90 MB), and after that nothing leaves the machine. With no model it ranks by keyword, so a
+paraphrase that shares no words with the note isn't found, and it learns no advice. For search by meaning and advice,
+[connect to a server](#use-it-from-code), local or hosted
+([more on `Memory()`](clients/sdk/python/README.md#run-it-in-process)).
+
+**Agent frameworks.** An adapter recalls before the agent answers, gives it `search_memory` and `remember_memory`
+tools, and keeps the session, in async code too:
+
+- **Python:** [LlamaIndex](clients/sdk/python/README.md#llamaindex) (`llama-index-core` 0.12.35 or newer, and
+  [a custom `Workflow`](clients/sdk/python/README.md#a-custom-workflow)),
+  [LangGraph](clients/sdk/python/README.md#langgraph), [LangChain](clients/sdk/python/README.md#langchain-retriever-and-tools),
+  [OpenAI Agents SDK](clients/sdk/python/README.md#openai-agents-sdk),
+  [Claude Agent SDK](clients/sdk/python/README.md#claude-agent-sdk), [Google ADK](clients/sdk/python/README.md#google-adk),
+  [CrewAI](clients/sdk/python/README.md#crewai), [Pydantic AI](clients/sdk/python/README.md#pydantic-ai), and
+  [more](clients/sdk/python/README.md#agent-frameworks).
+- **TypeScript:** [Vercel AI SDK, Mastra, OpenAI Agents SDK and Claude Agent SDK](clients/sdk/typescript/README.md#agent-frameworks).
+
+## Quickstart for coding agents
 
 ### 1. Install
 

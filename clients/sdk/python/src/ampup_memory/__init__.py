@@ -13,7 +13,7 @@ from ampup_memory.client import (
     Tenants,
     micros,
 )
-from ampup_memory.local import Memory
+from ampup_memory.local import Memory, UserMemory
 
 __all__ = [
     "Advice",
@@ -26,5 +26,6 @@ __all__ = [
     "SearchResult",
     "Session",
     "Tenants",
+    "UserMemory",
     "micros",
 ]
