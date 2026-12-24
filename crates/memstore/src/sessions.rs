@@ -8933,6 +8933,8 @@ fn keep_rules_later(store: &Store, scope: &Scope, kept: &AsKept, signed: &str) {
         let Ok(_at_once) = KEEPING_AT_ONCE.acquire().await else {
             return;
         };
+        #[cfg(debug_assertions)]
+        crate::extract::train_log::held("rules").await;
         match store.forgotten_now(&scope, &read).await {
             Ok(gone) if gone.is_empty() => {}
             Ok(_) => return,
