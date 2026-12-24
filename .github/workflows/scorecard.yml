@@ -12,15 +12,25 @@ on:
     branches: [main]
   schedule:
     - cron: "41 9 * * 1"
-  branch_protection_rule:
+  # By hand, on main: Scorecard rates the default branch only. It publishes the score too. (There is no
+  # `branch_protection_rule` trigger: `main` is protected by a ruleset, and that event is for classic rules.)
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# The job can sign as this workflow, so it reads nothing another run left in the cache.
+cache-mode: none
+
+# Only the newest commit's score is published: an older run still going is stopped.
+concurrency:
+  group: scorecard-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   analysis:
     name: Scorecard
-    if: github.repository == 'A79-ai/ampup-memory'
+    if: github.repository == 'A79-ai/ampup-memory' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
