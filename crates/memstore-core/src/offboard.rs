@@ -1313,7 +1313,7 @@ impl Store {
                 if !refreshed || now.metadata().properties().get(&pending) != Some(&at) {
                     anyhow::bail!(
                         "{ident}: this rewrite was taken for one that died (not refreshed for an hour) and its \
-                         files may be gone: nothing was committed"
+                         files may be gone: this try wasn't sent"
                     );
                 }
                 let current = now
@@ -1358,7 +1358,9 @@ impl Store {
                         "{ident} was rewritten by something else meanwhile, and whether this rewrite's own commit \
                          landed is unknown: its new files were kept for a later sweep"
                     ),
-                    true => e,
+                    true => e.context(
+                        "whether an earlier try of this rewrite landed is unknown: its new files were kept",
+                    ),
                     false => abandon(e).await,
                 });
             }
@@ -1718,8 +1720,10 @@ impl Store {
         if has_rewrite(&now, rewrite_id) {
             return Ok(Replaced::Landed);
         }
-        // Refused with snapshots gone since: it may have landed, and another rewrite have replaced it.
-        if !refused || !crate::shows_all_since(&now, table) {
+        // The commit itself takes the pass's pending name off the table: a refused one may have landed (a request sent
+        // twice on its way is refused the second time) unless the name is still there.
+        let pending = format!("{PENDING_PREFIX}{rewrite_id}");
+        if !refused || !now.metadata().properties().contains_key(&pending) {
             return Ok(Replaced::Unsure(now));
         }
         // Refused for sure (no retry inside the transaction: the copy turns them off): what this try wrote goes,
