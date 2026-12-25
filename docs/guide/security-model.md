@@ -200,7 +200,8 @@ It records access changes, sign-ins (first per hour per org), every 401 and 403 
 reads and writes per hour. Only the org's admins (signed in as people) and the operator's admin key read it.
 Nothing a caller types is stored: routes are templates, reasons are codes, ids are cleaned, and tokens, keys,
 queries and memory are never written. Servers buffer events and append them every minute
-and on shutdown.
+and on shutdown. A server that didn't hear whether an append landed may append it again, so the same line can
+appear twice.
 
 ## Deletion
 

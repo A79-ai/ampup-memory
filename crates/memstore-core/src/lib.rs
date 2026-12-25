@@ -8981,7 +8981,7 @@ impl Store {
                 } else if e == DeletedSince.to_string() {
                     DeletedSince.into()
                 } else {
-                    anyhow::anyhow!(e)
+                    retry::heard(anyhow::anyhow!(e))
                 }
             });
         // A bulk commit (an ingest, a load) is not a copy anyone sends again: only a few episodes at a time are kept.
@@ -9491,8 +9491,9 @@ impl Store {
             took.say(&batch, waited, started.elapsed(), result.is_ok());
             took.observe(result.is_ok());
             // An owner's refusal is one commit's, not its batch's: the others (another org's write, say) are
-            // committed again one at a time, and only what the owner holds is refused. Each under a new id: the
-            // refused attempt's rows are in the tables under the old ones, which no ledger row names.
+            // committed again one at a time, and only what the owner holds is refused. The same for a save to send
+            // again. Each under a new id: the refused attempt's rows are in the tables under the old ones, which no
+            // ledger row names.
             let mut ids = ids;
             // One whose source was deleted since it arrived is left out of the ledger, and the others land.
             let hear = |id: &String, late: &HashSet<String>| match late.contains(id) {
@@ -9500,9 +9501,18 @@ impl Store {
                 false => Ok(()),
             };
             let results: Vec<std::result::Result<(), String>> = match &result {
-                Err(e) if batch.len() > 1 && governance::OwnerApprovalRequired::is_message(e) => {
+                Err(e)
+                    if batch.len() > 1
+                        && (governance::OwnerApprovalRequired::is_message(e)
+                            || retry::says_send_again(e).is_some()) =>
+                {
                     let mut each = Vec::with_capacity(batch.len());
                     for (p, id) in batch.iter().zip(ids.iter_mut()) {
+                        // Allowed in the memory that was deleted: only its sender can send it to the new one.
+                        if made_again_since(&p.scope.namespace(), started) {
+                            each.push(Err(retry::MADE_AGAIN.to_string()));
+                            continue;
+                        }
                         *id = uuid::Uuid::new_v4().to_string();
                         each.push(
                             crate::loads::committing(
@@ -10633,7 +10643,7 @@ impl Store {
     }
 
     /// Table metadata to append to: the cached copy when recent, else a fresh load. A stale
-    /// base is fine, since the commit re-applies onto the catalog's current metadata.
+    /// base is fine, since the commit loads the table again; not one of a table made again since.
     pub async fn write_target(&self, ns: &str, name: &str) -> Result<Table> {
         self.check_fence()?;
         let cached = self
@@ -10644,7 +10654,9 @@ impl Store {
             .get(&format!("{ns}.{name}"))
             .cloned();
         match cached {
-            Some(e) if e.snap_age() < self.hard_staleness => Ok(e.snap.table),
+            Some(e) if e.snap_age() < self.hard_staleness && !made_again_since(ns, e.loaded) => {
+                Ok(e.snap.table)
+            }
             _ => self.table(ns, name).await,
         }
     }
@@ -17233,23 +17245,143 @@ pub async fn appended(
         }
         false => table,
     };
-    let files = write_data_files(table, columns, None).await?;
-    commit_files(catalog, table, files, on_conflict).await
+    let written = Written::of(table, columns).await?;
+    commit_files(catalog, table, vec![written], on_conflict).await
 }
 
-/// Commit `files`, already written for `table`, as one append ([`appended`]'s commit and its retries).
+/// On a table whose files no snapshot names were deleted: the sequence number of the empty snapshot that delete made
+/// first. An append's files begun on an older snapshot may be among them ([`Written::may_be_gone`]).
+pub(crate) const FILES_CLEARED_PROP: &str = "memstore.files-cleared-at";
+
+/// How old an append's files may be when they are committed: far less than any age a file no snapshot names is deleted
+/// at. Older ones are written again.
+const FILES_FRESH: Duration = Duration::from_secs(60 * 60);
+
+/// Rows of an append and the data files they were written to, not committed yet.
+struct Written {
+    rows: Vec<(String, ArrayRef)>,
+    files: Vec<iceberg::spec::DataFile>,
+    /// The table's last sequence number, read before the files were begun.
+    seq: i64,
+    /// When they were begun.
+    at: std::time::SystemTime,
+}
+
+impl Written {
+    async fn of(table: &Table, rows: Vec<(&str, ArrayRef)>) -> Result<Written> {
+        let (seq, at) = (
+            table.metadata().last_sequence_number(),
+            std::time::SystemTime::now(),
+        );
+        let files = write_data_files(table, rows.clone(), None).await?;
+        let rows = rows.into_iter().map(|(n, c)| (n.to_string(), c)).collect();
+        Ok(Written {
+            rows,
+            files,
+            seq,
+            at,
+        })
+    }
+
+    /// The same rows in new files, as `table` is now; the old files go.
+    async fn again(&self, table: &Table) -> Result<Written> {
+        let rows = self.rows.iter().map(|(n, c)| (n.as_str(), c.clone()));
+        let new = Written::of(table, rows.collect()).await?;
+        self.delete(table).await;
+        Ok(new)
+    }
+
+    /// Whether the files may have been deleted as files `table` doesn't name, so mustn't be committed to it. By the
+    /// wall clock, which goes on while the machine sleeps; one set back since can't tell, so they may.
+    fn may_be_gone(&self, table: &Table) -> bool {
+        let cleared = table.metadata().properties().get(FILES_CLEARED_PROP);
+        cleared.is_some_and(|n| n.parse::<i64>().map_or(true, |n| n > self.seq))
+            || self.at.elapsed().map_or(true, |age| age >= FILES_FRESH)
+    }
+
+    /// Best effort: only for files no commit can name.
+    async fn delete(&self, table: &Table) {
+        for f in &self.files {
+            let _ = table.file_io().delete(f.file_path()).await;
+        }
+    }
+}
+
+/// Scopes (by namespace) an append found made again under the same name while it was under way, and when: a copy of
+/// one of their tables cached before then is no base to append to ([`Store::write_target`]).
+static MADE_AGAIN: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn made_again_since(ns: &str, at: Instant) -> bool {
+    MADE_AGAIN.lock().unwrap().get(ns).is_some_and(|m| *m >= at)
+}
+
+/// Commit `parts`, written for `table`, as one append ([`appended`]'s commit and its retries). One that fails with every
+/// try refused for sure deletes its files: nothing names them, and a forget or a purge can't reach them. They stay when
+/// a try may have landed: after a lost answer, or refused with snapshots gone since ([`shows_all_since`]).
 async fn commit_files(
     catalog: &dyn Catalog,
     table: &Table,
-    files: Vec<iceberg::spec::DataFile>,
+    mut parts: Vec<Written>,
     on_conflict: OnConflict,
+) -> Result<Table> {
+    let mut unsure = false;
+    let done = commit_tries(catalog, table, &mut parts, on_conflict, &mut unsure).await;
+    if done.is_err() && !unsure {
+        for p in &parts {
+            p.delete(table).await;
+        }
+    }
+    done.map_err(retry::heard)
+}
+
+/// [`commit_files`]' tries. `unsure`: whether one may have landed.
+async fn commit_tries(
+    catalog: &dyn Catalog,
+    table: &Table,
+    parts: &mut [Written],
+    on_conflict: OnConflict,
+    unsure: &mut bool,
 ) -> Result<Table> {
     // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
     // the table still has (not only the current one: a rewrite may have replaced it since).
     let append_id = uuid::Uuid::new_v4().to_string();
     let props = HashMap::from([(APPEND_ID_PROP.to_string(), append_id.clone())]);
-    let mut table = table.clone();
+    let uuid = table.metadata().uuid();
+    let load = || async { Ok(catalog.load_table(table.identifier()).await?) };
+    let mut table = match on_conflict {
+        // `table` may be a cached copy: as the catalog has it now.
+        OnConflict::Recommit => with_retries(load).await?,
+        OnConflict::Fail => table.clone(),
+    };
     for attempt in 0u32.. {
+        if on_conflict == OnConflict::Recommit {
+            // Deleted and made again under this name: the rows were the old one's. Its deletion took the files, and
+            // whoever sends them to the new one is checked against that.
+            if table.metadata().uuid() != uuid {
+                let ns = table.identifier().namespace().to_url_string();
+                MADE_AGAIN.lock().unwrap().insert(ns, Instant::now());
+                eprintln!(
+                    "an append to {} failed: the table was made again meanwhile",
+                    table.identifier()
+                );
+                anyhow::bail!(retry::MADE_AGAIN);
+            }
+            if parts.iter().any(|p| p.may_be_gone(&table)) {
+                // An earlier try may have landed: written again, the rows could be there twice.
+                if *unsure {
+                    eprintln!(
+                        "an append to {} failed: a try may have landed, and its files may be gone",
+                        table.identifier()
+                    );
+                    anyhow::bail!(retry::OUTCOME_UNKNOWN);
+                }
+                for p in parts.iter_mut().filter(|p| p.may_be_gone(&table)) {
+                    *p = p.again(&table).await?;
+                }
+            }
+        }
+        let files: Vec<_> = parts.iter().flat_map(|p| p.files.clone()).collect();
         // A manifest path of this try's own: refused for sure, it is deleted (its column bounds hold our values).
         let commit_uuid = uuid::Uuid::now_v7();
         let tx = Transaction::new(&table);
@@ -17259,19 +17391,14 @@ async fn commit_files(
             .with_check_duplicate(false)
             .set_commit_uuid(commit_uuid)
             .set_snapshot_properties(props.clone())
-            .add_data_files(files.clone())
+            .add_data_files(files)
             .apply(tx)?;
-        let result = match on_conflict {
-            OnConflict::Recommit => tx.commit(catalog).await,
-            OnConflict::Fail => {
-                let pinned = PinnedCatalog {
-                    inner: catalog,
-                    pinned: table.clone(),
-                };
-                tx.commit(&pinned).await
-            }
+        // On exactly this snapshot, once: the library's own retry would commit the files to a newer one unchecked.
+        let pinned = PinnedCatalog {
+            inner: catalog,
+            pinned: table.clone(),
         };
-        let e = match result {
+        let e = match tx.commit(&pinned).await {
             Ok(after) => {
                 trim_history(catalog, &table, &after).await;
                 return Ok(after);
@@ -17292,30 +17419,27 @@ async fn commit_files(
             false => e,
         };
         let conflict = is_commit_conflict(&e);
-        if attempt >= 100 || !(conflict || is_transient(&e) || commit_state_unknown(&e)) {
+        // Refused, but a request sent twice on its way is refused the second time, landed: only the table, below, can
+        // say that nothing names this try's files.
+        let refused = conflict || retry::is_throttled(&e);
+        let unsure_before = std::mem::replace(unsure, true);
+        if !(conflict || is_transient(&e) || commit_state_unknown(&e)) {
             return Err(e);
         }
         // The catalog may have applied a commit whose response was lost (a 5xx, or "commit
         // state unknown"). Resolve that before retrying, or a retry could commit twice.
-        let ms = 10 + (uuid::Uuid::new_v4().as_u128() % 40) as u64 * (attempt.min(8) as u64 + 1);
+        // A lost race waits as the library's own retries do: 100, 200, 400 and 800 ms, then a short wait and again.
+        let ms = match attempt % 5 {
+            n @ 0..=3 if conflict && on_conflict == OnConflict::Recommit => 100 << n,
+            _ => 10 + (uuid::Uuid::new_v4().as_u128() % 40) as u64 * (attempt.min(8) as u64 + 1),
+        };
         tokio::time::sleep(Duration::from_millis(ms)).await;
-        let fresh =
-            with_retries(|| async { Ok(catalog.load_table(table.identifier()).await?) }).await?;
+        let fresh = with_retries(load).await?;
         if tagged(&fresh, APPEND_ID_PROP, &append_id) {
             return Ok(fresh);
         }
-        // Refused for sure (a 409 with no retry inside the transaction: the table turns them off, and the table shows
-        // that it didn't land before), so nothing of this try is referenced: its manifest goes.
-        let refused = e.chain().any(|c| {
-            c.downcast_ref::<iceberg::Error>()
-                .is_some_and(|ie| ie.kind() == iceberg::ErrorKind::CatalogCommitConflicts)
-        }) && table
-            .metadata()
-            .properties()
-            .get(TableProperties::PROPERTY_COMMIT_NUM_RETRIES)
-            .is_some_and(|n| n == "0")
-            && shows_all_since(&fresh, &table);
-        if refused {
+        if refused && shows_all_since(&fresh, &table) {
+            *unsure = unsure_before;
             let _ = table
                 .file_io()
                 .delete(format!(
@@ -17324,18 +17448,12 @@ async fn commit_files(
                 ))
                 .await;
         }
+        if attempt >= 400 {
+            return Err(e);
+        }
         match (conflict, on_conflict) {
-            // The ledger's compare-and-set lost a race: the caller recomputes parents and writes new files. These
-            // go when no try of this append can still land (the first, refused for sure): a forget or an org
-            // delete can't reach a file no snapshot references.
-            (true, OnConflict::Fail) => {
-                if attempt == 0 && refused {
-                    for f in &files {
-                        let _ = table.file_io().delete(f.file_path()).await;
-                    }
-                }
-                return Err(e);
-            }
+            // The ledger's compare-and-set lost a race: the caller recomputes parents and writes new files.
+            (true, OnConflict::Fail) => return Err(e),
             // Data appends commute: re-commit the same files onto the newer snapshot.
             (_, OnConflict::Recommit) => table = fresh,
             // Not committed, and no one else moved the ledger: retry against our snapshot.
@@ -17356,16 +17474,13 @@ pub async fn append_together(
     columns: Vec<(&str, ArrayRef)>,
 ) -> Result<()> {
     type Waiting = (
-        Vec<iceberg::spec::DataFile>,
+        Written,
         tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
     );
     #[derive(Default)]
     struct Group {
         waiting: Mutex<Vec<Waiting>>,
         turn: Arc<tokio::sync::Mutex<()>>,
-        /// The table as the last commit of this group left it: the next commit starts there, not from a caller's
-        /// older copy that would lose the compare-and-set to it once.
-        last: Mutex<Option<Table>>,
     }
     static GROUPS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Group>>>> =
         std::sync::LazyLock::new(Default::default);
@@ -17385,7 +17500,7 @@ pub async fn append_together(
         }
         false => table,
     };
-    let files = write_data_files(table, columns, None).await?;
+    let written = Written::of(table, columns).await?;
     // Grouped only with appends to this very table (not another catalog's, or an earlier one of the same name) written
     // under the same schema.
     let key = format!(
@@ -17397,7 +17512,7 @@ pub async fn append_together(
     );
     let group = GROUPS.lock().unwrap().entry(key).or_default().clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    group.waiting.lock().unwrap().push((files, tx));
+    group.waiting.lock().unwrap().push((written, tx));
     let table = table.clone();
     // On a task of its own, which answers every caller it carries; this caller is answered by whichever turn takes
     // its files, possibly an earlier one than its own task's.
@@ -17408,28 +17523,16 @@ pub async fn append_together(
         if batch.is_empty() {
             return;
         }
-        let files = batch.iter().flat_map(|(f, _)| f.iter().cloned()).collect();
-        let table = match group.last.lock().unwrap().clone() {
-            Some(last)
-                if last.metadata().last_sequence_number()
-                    > table.metadata().last_sequence_number() =>
-            {
-                last
-            }
-            _ => table,
-        };
-        let done = commit_files(&*catalog, &table, files, OnConflict::Recommit).await;
-        if let Ok(after) = &done {
-            *group.last.lock().unwrap() = Some(after.clone());
-        }
+        let (parts, heard): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+        let done = commit_files(&*catalog, &table, parts, OnConflict::Recommit).await;
         let done = done.map(|_| ()).map_err(|e| format!("{e:#}"));
-        for (_, tx) in batch {
+        for tx in heard {
             let _ = tx.send(done.clone());
         }
     });
     rx.await
         .map_err(|_| anyhow::anyhow!("the commit carrying these rows stopped before it ended"))?
-        .map_err(anyhow::Error::msg)
+        .map_err(|e| retry::heard(anyhow::Error::msg(e)))
 }
 
 /// Where new data files go: the table's data location, or a directory of their own (a rewrite's).
@@ -18455,8 +18558,10 @@ impl Catalog for PinnedCatalog<'_> {
     async fn register_table(&self, table: &TableIdent, location: String) -> iceberg::Result<Table> {
         self.inner.register_table(table, location).await
     }
+    /// Refused, it isn't retried by the library, which would send the same again: the caller loads the table and plans.
     async fn update_table(&self, commit: iceberg::TableCommit) -> iceberg::Result<Table> {
-        self.inner.update_table(commit).await
+        let done = self.inner.update_table(commit).await;
+        done.map_err(|e| e.with_retryable(false))
     }
 }
 

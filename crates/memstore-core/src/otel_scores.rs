@@ -146,7 +146,7 @@ impl Store {
             Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
         };
         let episodes: Vec<String> = rows.iter().map(|r| r.episodes.join(",")).collect();
-        crate::append(
+        let done = crate::append(
             &*self.catalog(),
             &table,
             vec![
@@ -166,10 +166,11 @@ impl Store {
             ],
             crate::OnConflict::Recommit,
         )
-        .await
-        .with_context(|| format!("record the scores on the traces of {scope}"))?;
+        .await;
+        // Failed too: it may have landed, and what is sent again is checked against the rows.
         self.forget_missing(&ns, OTEL_SCORES);
         self.invalidate(&ns, OTEL_SCORES);
+        done.with_context(|| format!("record the scores on the traces of {scope}"))?;
         Ok(())
     }
 
@@ -213,7 +214,7 @@ impl Store {
         let text = |f: &dyn Fn(&MonitorRow) -> &str| -> ArrayRef {
             Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
         };
-        crate::append(
+        let done = crate::append(
             &*self.catalog(),
             &table,
             vec![
@@ -231,10 +232,11 @@ impl Store {
             ],
             crate::OnConflict::Recommit,
         )
-        .await
-        .with_context(|| format!("record the trace monitors of {scope}"))?;
+        .await;
+        // Failed too: it may have landed, and what is sent again is checked against the rows.
         self.forget_missing(&ns, OTEL_MONITORS);
         self.invalidate(&ns, OTEL_MONITORS);
+        done.with_context(|| format!("record the trace monitors of {scope}"))?;
         Ok(now)
     }
 }

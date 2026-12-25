@@ -4489,7 +4489,7 @@ pub(crate) async fn landed<T: Send + 'static>(
     if let Some(l) = limit {
         crate::limits::raise(l);
     }
-    out
+    out.map_err(crate::retry::heard)
 }
 
 /// One write of episode `id` in `scope` at a time, in this process, held until the write is done: the same record

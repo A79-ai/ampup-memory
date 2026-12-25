@@ -427,4 +427,6 @@ operator's and dream ops are refused. See [security-model.md](security-model.md#
 - 429 with `Retry-After` past the caller's rate limit (a batch costs a token per item) or past its requests in
   flight at once (64).
 - 503 for advice with no routing model, from `/ready` during warm-up, and with `Retry-After: 1` when the server is
-  at its connection or in-flight cap.
+  at its connection or in-flight cap. Also, with `Retry-After`, for a save to send again: the memory was deleted and
+  made again while it was being saved, or the server can't tell whether it landed. Sent again, it is a new save. An MCP
+  tool says it as an error with `retry_after_secs` in `_meta`.

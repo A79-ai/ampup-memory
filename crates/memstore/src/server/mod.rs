@@ -2992,7 +2992,7 @@ async fn listen(
                                             format!("{} {}", req.method(), req.uri().path());
                                         // Its reads of a scope wait for one state of it at most
                                         // (`one_state_per_request`).
-                                        let (r, limit) = crate::limits::watching(crate::loads::by(
+                                        let ((r, limit), again) = crate::retry::watching(crate::limits::watching(crate::loads::by(
                                             "request",
                                             // Its model calls one trace ([`crate::genai_trace`]), of a request:
                                             // its root says which route was asked.
@@ -3018,7 +3018,7 @@ async fn listen(
                                                     .await
                                                 },
                                             ),
-                                        ))
+                                        )))
                                         .await;
                                         // A write or a model call an org's limits refused, which the handler
                                         // answered as a failure: answered as the refusal it is.
@@ -3031,6 +3031,10 @@ async fn listen(
                                                         l.body().to_string(),
                                                     )))
                                                     .unwrap())
+                                            }
+                                            // So is a save that only sending it again settles.
+                                            (Ok(r), None) if r.status().is_server_error() => {
+                                                Ok(again.map_or(r, send_again_reply))
                                             }
                                             (r, _) => r,
                                         }
@@ -3208,6 +3212,20 @@ async fn begin(
         .with_label_values(&[class.as_str()])
         .inc();
     Err(Box::new(busy(StatusCode::TOO_MANY_REQUESTS)))
+}
+
+/// The answer to a request whose save failed so that it should be sent again ([`crate::retry::send_again`]): 503 with
+/// when, which the hook client's outbox, connectors and OTLP exporters all send again after.
+fn send_again_reply(why: &str) -> Response<Full<Bytes>> {
+    let secs = crate::retry::SEND_AGAIN_SECS;
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("content-type", "application/json")
+        .header(hyper::header::RETRY_AFTER, secs)
+        .body(Full::new(Bytes::from(
+            json!({"error": why, "retry_after_secs": secs}).to_string(),
+        )))
+        .unwrap()
 }
 
 /// The answer to a hook request that found no turn among the hooks' ([`ratelimit::Limiter::hook`]): 503 with when to
@@ -10746,6 +10764,12 @@ async fn handle(
             return Ok(r);
         }
         return Ok(match answer {
+            // The hook client is told by the status: its outbox drops a tool's error that says when to send again in
+            // clients before 0.1.31, and keeps a 503 in every one that has an outbox.
+            Some(v) if hook_traffic && v["result"]["_meta"]["send_again"] == true => {
+                let why = v["result"]["content"][0]["text"].as_str();
+                send_again_reply(why.unwrap_or_default())
+            }
             Some(v) => reply(StatusCode::OK, v),
             None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
         });
@@ -20512,6 +20536,12 @@ async fn mcp(
                     let busy = e.downcast_ref::<crate::sessions::EndBusy>().expect("busy");
                     let mut answer = text(busy.why.clone(), true);
                     answer["_meta"] = json!({"retry_after_secs": busy.retry_after_secs});
+                    ok(answer)
+                }
+                Err(e) if let Some(why) = crate::retry::send_again(&e) => {
+                    eprintln!("mcp tool failed: {e:#}");
+                    let mut answer = text(why.into(), true);
+                    answer["_meta"] = json!({"retry_after_secs": crate::retry::SEND_AGAIN_SECS, "send_again": true});
                     ok(answer)
                 }
                 Err(e) => {

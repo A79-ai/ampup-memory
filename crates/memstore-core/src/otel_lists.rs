@@ -142,7 +142,7 @@ impl Store {
             Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
         };
         let episodes: Vec<String> = rows.iter().map(|r| r.episodes.join(",")).collect();
-        crate::append(
+        let done = crate::append(
             &*self.catalog(),
             &table,
             vec![
@@ -163,10 +163,11 @@ impl Store {
             ],
             crate::OnConflict::Recommit,
         )
-        .await
-        .with_context(|| format!("record the lists of the traces of {scope}"))?;
+        .await;
+        // Failed too: it may have landed, and what is sent again is checked against the rows.
         self.forget_missing(&ns, OTEL_LISTS);
         self.invalidate(&ns, OTEL_LISTS);
+        done.with_context(|| format!("record the lists of the traces of {scope}"))?;
         Ok(now)
     }
 }

@@ -54,6 +54,52 @@ pub fn is_transient(e: &anyhow::Error) -> bool {
         .any(|m| text.contains(m))
 }
 
+/// An append that failed because its table was deleted and made again meanwhile ([`send_again`]).
+pub(crate) const MADE_AGAIN: &str = "nothing was saved: this memory was deleted and made again while it was being saved. Send it again";
+
+/// An append that may have landed, on a table whose unnamed files were deleted since ([`send_again`]).
+pub(crate) const OUTCOME_UNKNOWN: &str = "it isn't known whether this was saved. Send it again";
+
+/// The seconds a sender is told to wait before it sends again ([`send_again`]).
+pub const SEND_AGAIN_SECS: u64 = 5;
+
+/// What to tell a sender whose save failed in a way only sending it again settles, or None. Sent again it is a new save,
+/// checked again. Told by its text, as a group commit hands its callers errors as text.
+pub fn send_again(e: &anyhow::Error) -> Option<&'static str> {
+    says_send_again(&format!("{e:#}"))
+}
+
+/// [`send_again`] of an error's text.
+pub(crate) fn says_send_again(text: &str) -> Option<&'static str> {
+    [MADE_AGAIN, OUTCOME_UNKNOWN]
+        .into_iter()
+        .find(|m| text.contains(m))
+}
+
+tokio::task_local! {
+    /// What [`send_again`] says of an error a request's work ran into ([`watching`]).
+    static HEARD: std::cell::Cell<Option<&'static str>>;
+}
+
+/// `e`, noted for the request it failed ([`watching`]) when only sending again settles it.
+pub fn heard(e: anyhow::Error) -> anyhow::Error {
+    if let Some(m) = send_again(&e) {
+        let _ = HEARD.try_with(|h| h.set(Some(m)));
+    }
+    e
+}
+
+/// `fut` (a request's work), and what to tell its sender if a save of its failed so that it should be sent again
+/// ([`send_again`]): a handler that answers it as a failure (500) is answered that instead.
+pub async fn watching<F: std::future::Future>(fut: F) -> (F::Output, Option<&'static str>) {
+    HEARD
+        .scope(Default::default(), async {
+            let out = fut.await;
+            (out, HEARD.with(|h| h.take()))
+        })
+        .await
+}
+
 /// A file of a table that is no longer there because a compaction deleted it: a rewrite's sweep deletes the files
 /// of the snapshots it replaced as soon as its swap lands, so a table loaded just before then (by another server)
 /// names manifest lists, manifests and data files that are gone. Loaded again, the table names the compacted ones.
