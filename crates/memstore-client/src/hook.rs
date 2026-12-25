@@ -543,7 +543,15 @@ impl Client {
     }
 
     /// Whether any server is named: `AMPUP_MEMORY_URL`, a sign-in, the plugin's own or personal mode's.
-    fn has_server(&self) -> bool {
+    /// Who is signed in, where a sign-in (not a token given) signs its requests.
+    pub(crate) async fn signed_in_user(&self) -> Option<String> {
+        match &self.auth {
+            Auth::SignedIn(c) => Some(c.lock().await.user.clone()),
+            Auth::Fixed(_) => None,
+        }
+    }
+
+    pub(crate) fn has_server(&self) -> bool {
         !self.url.is_empty()
     }
 
@@ -3558,6 +3566,13 @@ pub async fn status_report() -> Result<()> {
             (true, Some(n)) => format!("advice: {n} notes (yours and the team's)"),
         };
         row("Learning", &format!("{facts} · {advice}"));
+        if crate::usage::sending(&client).await {
+            row(
+                "Usage",
+                "your org takes daily totals of what your agents used, worked out on this machine \
+                 (AMPUP_MEMORY_USAGE=off stops it)",
+            );
+        }
     }
     let capture = crate::settings::CAPTURE.get();
     row(
@@ -6666,21 +6681,31 @@ fn usage_of(entries: &[Value], subs: &[Value]) -> Option<Value> {
         {
             continue;
         }
-        let model = clip(model, 100);
-        if !models.contains_key(&model) && models.len() >= USAGE_MODELS_MAX {
-            continue;
+        // The reply's own use, then each call it made of another model on the way (Claude Code's advisor), which the
+        // reply's totals leave out.
+        let advised = u["iterations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["type"] == "advisor_message")
+            .filter_map(|i| Some((i["model"].as_str()?, i)));
+        for (model, u) in std::iter::once((model, u)).chain(advised) {
+            let model = clip(model, 100);
+            if !models.contains_key(&model) && models.len() >= USAGE_MODELS_MAX {
+                continue;
+            }
+            let n = |k: &str| u[k].as_u64().unwrap_or(0);
+            let e = models.entry(model).or_default();
+            e[0] += n("input_tokens");
+            e[1] += n("cache_creation_input_tokens");
+            e[2] += n("cache_read_input_tokens");
+            e[3] += n("output_tokens");
+            e[4] += 1;
+            e[5] += u["cache_creation"]["ephemeral_1h_input_tokens"]
+                .as_u64()
+                .unwrap_or(0)
+                .min(n("cache_creation_input_tokens"));
         }
-        let n = |k: &str| u[k].as_u64().unwrap_or(0);
-        let e = models.entry(model).or_default();
-        e[0] += n("input_tokens");
-        e[1] += n("cache_creation_input_tokens");
-        e[2] += n("cache_read_input_tokens");
-        e[3] += n("output_tokens");
-        e[4] += 1;
-        e[5] += u["cache_creation"]["ephemeral_1h_input_tokens"]
-            .as_u64()
-            .unwrap_or(0)
-            .min(n("cache_creation_input_tokens"));
     }
     if models.is_empty() {
         return None;

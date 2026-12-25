@@ -8236,6 +8236,13 @@ async fn handle(
             json!({"error": "POST {harness, repo, session_id, from, text} (or {check: true}) to /transcripts"}),
         ));
     }
+    let local_usage_route = !internal && path == "/usage/local";
+    if local_usage_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {machine, days: [{day, use, work, skills}], plans?} (or {check: true}) to /usage/local"}),
+        ));
+    }
     let sessions_route = !internal
         && matches!(
             path.as_str(),
@@ -8375,6 +8382,7 @@ async fn handle(
         && !runs_route
         && !traces_route
         && !transcripts_route
+        && !local_usage_route
         && !turns_route
         && !seed_route
         && !sessions_route
@@ -11021,6 +11029,71 @@ async fn handle(
             json!({"advises": false, "why": "this memory no longer writes anything from a repository's docs and pull requests: connect the repository as a knowledge source instead"}),
         ));
     }
+    if local_usage_route {
+        let who = who.expect("public port");
+        let store = state.store.read().unwrap().clone();
+        let refused = |e: &str| reply(StatusCode::FORBIDDEN, json!({"error": e}));
+        // A person's usage is their org's, whichever of its teams their client reads.
+        let scope = match &scope {
+            Scope::Org | Scope::NamedOrg(_) => scope.clone(),
+            Scope::Team(_) => match scope.org_name().map(Scope::org) {
+                Some(Ok(org)) => org,
+                _ => Scope::Org,
+            },
+            Scope::User(_) => return Ok(refused("usage is an org's, not a memory of one's own")),
+        };
+        if !view.is_main() {
+            return Ok(refused("usage is kept on main"));
+        }
+        let org = scope.org_name().unwrap_or(crate::DEFAULT_ORG);
+        // Off, it says so to whoever asks, before anything else, so a client stops asking for a while.
+        match store.directory().await {
+            Ok(d) if d.dir.takes_local_usage(org) => {}
+            Ok(_) => return Ok(reply(StatusCode::OK, json!({"local_usage": false}))),
+            Err(e) => {
+                eprintln!("usage/local failed: {e:#}");
+                crate::report::failure("usage_local", &e);
+                return Ok(reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "usage couldn't be kept"}),
+                ));
+            }
+        }
+        // A person's own machine, about them alone: signed in, or with their personal writer key. Never a service or
+        // recorder key, nor anyone acting for another; a viewer sends none.
+        let theirs = state.fixed()
+            || (via.is_person()
+                && !via.recorded
+                && via.platform.is_none()
+                && via.provisioner.is_none()
+                && !via.operator);
+        if !theirs || !via.may_write() {
+            return Ok(refused("usage is a person's own machine's to send"));
+        }
+        if let Some(l) = crate::limits::write_gate(scope.org_name()) {
+            return Ok(reply(limit_status(&l), l.body()));
+        }
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if args["check"] == json!(true) {
+            return Ok(reply(StatusCode::OK, json!({"local_usage": true})));
+        }
+        return Ok(
+            match crate::local_usage::keep(&store, &scope, &who, &args).await {
+                Ok(days) => reply(StatusCode::OK, json!({"local_usage": true, "days": days})),
+                Err(e) => match e.downcast_ref::<crate::local_usage::Refused>() {
+                    Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.0})),
+                    None => {
+                        eprintln!("usage/local failed: {e:#}");
+                        crate::report::failure("usage_local", &e);
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "usage couldn't be kept"}),
+                        )
+                    }
+                },
+            },
+        );
+    }
     if transcripts_route {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
@@ -12642,6 +12715,7 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/sessions",
     "/sessions/end",
     "/sessions/live",
+    "/usage/local",
     "/turns/search",
     "/turns/read",
     "/advice",

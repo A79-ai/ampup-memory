@@ -1,0 +1,194 @@
+// What a person's coding agents used, by day, as `POST /usage/local` takes it (crates/memstore/src/local_usage.rs).
+// CodeBurn's parser (https://github.com/getagentseal/codeburn, MIT) reads each agent's own logs on this machine; this
+// adds its calls up into totals and prints them. No prompt, path, project or session is printed.
+//
+// The client runs it (crates/memstore-client/src/usage.rs) under Node's permission model with no `--allow-net`, no
+// child processes and one folder it may write: it can't send anything itself.
+//
+//   collector.mjs <first day, YYYY-MM-DD (UTC)>
+import "./sandbox.js";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { billableOutputTokens } from "codeburn/src/models.js";
+import { parseAllSessions } from "codeburn/src/parser.js";
+
+type Use = {
+  agent: string;
+  model: string;
+  input: number;
+  cache_write: number;
+  cache_write_1h: number;
+  cache_read: number;
+  output: number;
+  calls: number;
+};
+type Day = { use: Map<string, Use>; work: Map<string, { turns: number; tokens: number }>; skills: Map<string, number> };
+
+/** The agents the client's hooks name otherwise (`Harness::session_name`, crates/memstore-client/src/hook.rs). */
+const AGENTS: Record<string, string> = { claude: "claude-code", "kilo-code": "kilo", "cursor-agent": "cursor" };
+
+const count = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.round(n) : 0);
+
+function work(d: Day, kind: string) {
+  let w = d.work.get(kind);
+  if (!w) d.work.set(kind, (w = { turns: 0, tokens: 0 }));
+  return w;
+}
+
+async function days(first: string) {
+  const start = new Date(`${first}T00:00:00Z`);
+  // Read from the day before, which isn't printed: the parser cuts a turn at the start it is given, so one that went
+  // on past midnight would otherwise count again as a turn of its first printed day.
+  const from = new Date(start.getTime() - 86_400_000);
+  const out = new Map<string, Day>();
+  const day = (at: string): Day | undefined => {
+    const t = new Date(at);
+    if (Number.isNaN(t.getTime()) || t < start) return undefined;
+    const key = t.toISOString().slice(0, 10);
+    let d = out.get(key);
+    if (!d) out.set(key, (d = { use: new Map(), work: new Map(), skills: new Map() }));
+    return d;
+  };
+  for (const project of await parseAllSessions({ start: from, end: new Date() })) {
+    for (const session of project.sessions) {
+      for (const turn of session.turns) {
+        const skills = new Set<string>();
+        for (const c of turn.assistantCalls) {
+          const d = day(c.timestamp);
+          // Claude Code's own stand-ins for a reply name no model.
+          if (!d || c.model === "<synthetic>") continue;
+          const agent = AGENTS[c.provider] ?? c.provider;
+          const key = `${agent}\n${c.model}`;
+          let u = d.use.get(key);
+          if (!u) {
+            u = { agent, model: c.model, input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 0, calls: 0 };
+            d.use.set(key, u);
+          }
+          const one = {
+            input: count(c.usage.inputTokens),
+            cache_write: count(c.usage.cacheCreationInputTokens),
+            cache_write_1h: count(c.cacheCreationOneHourTokens),
+            cache_read: count(c.usage.cacheReadInputTokens),
+            output: count(billableOutputTokens(c.provider, c.usage.outputTokens, c.usage.reasoningTokens)),
+          };
+          u.input += one.input;
+          u.cache_write += one.cache_write;
+          u.cache_write_1h += one.cache_write_1h;
+          u.cache_read += one.cache_read;
+          u.output += one.output;
+          // A record of tokens beside a call already counted is no call of its own.
+          u.calls += c.supplementaryAccounting ? 0 : (c.requestCount ?? 1);
+          // Its tokens on its own day, as `use` has them; the turn itself on the day it began.
+          work(d, turn.category).tokens += one.input + one.cache_write + one.cache_read + one.output;
+          for (const s of c.skills) skills.add(s);
+        }
+        const d = turn.assistantCalls.length ? day(turn.timestamp) : undefined;
+        if (!d) continue;
+        // The part of a turn that went on in another project is not a turn of its own.
+        work(d, turn.category).turns += turn.projectContinuation ? 0 : 1;
+        for (const s of skills) d.skills.set(s, (d.skills.get(s) ?? 0) + 1);
+      }
+    }
+  }
+  return [...out]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, d]) => ({
+      day: key,
+      use: [...d.use.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.model.localeCompare(b.model)),
+      work: [...d.work].map(([kind, w]) => ({ kind, ...w })).sort((a, b) => a.kind.localeCompare(b.kind)),
+      skills: [...d.skills].map(([name, turns]) => ({ name, turns })).sort((a, b) => a.name.localeCompare(b.name)),
+    }));
+}
+
+/* ---------- Plans: what each agent wrote down of its own limits ---------- */
+
+type Plan = {
+  agent: string;
+  plan?: string;
+  windows: { minutes: number; used_percent: number; resets_at?: number }[];
+  at: number;
+};
+
+const read = (path: string) => {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+};
+
+/** Codex writes its limits beside each reply in its session files: the newest one says where the plan stands. */
+function codex(): Plan | undefined {
+  const root = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "sessions");
+  const files: { path: string; at: number }[] = [];
+  const list = (dir: string, depth: number) => {
+    let names: string[] = [];
+    try {
+      names = readdirSync(dir).sort().reverse();
+    } catch {
+      return;
+    }
+    // sessions/<year>/<month>/<day>/: the newest days alone.
+    for (const n of depth < 3 ? names.slice(0, 2) : names) {
+      const path = join(dir, n);
+      if (depth < 3) list(path, depth + 1);
+      else if (n.endsWith(".jsonl")) files.push({ path, at: statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0 });
+    }
+  };
+  list(root, 0);
+  for (const f of files.sort((a, b) => b.at - a.at).slice(0, 20)) {
+    const lines = (read(f.path) ?? "").split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (!lines[i]!.includes('"rate_limits"')) continue;
+      let v: any;
+      try {
+        v = JSON.parse(lines[i]!);
+      } catch {
+        continue;
+      }
+      const r = v?.payload?.rate_limits;
+      const windows = [r?.primary, r?.secondary].flatMap((w: any) =>
+        typeof w?.used_percent === "number" && typeof w?.window_minutes === "number"
+          ? [{
+              minutes: count(w.window_minutes),
+              used_percent: Math.max(0, w.used_percent),
+              ...(typeof w.resets_at === "number" ? { resets_at: Math.round(w.resets_at * 1e6) } : {}),
+            }]
+          : [],
+      );
+      const at = Date.parse(v?.timestamp) * 1000;
+      if (!windows.length || !Number.isFinite(at)) continue;
+      const plan = typeof r.plan_type === "string" ? r.plan_type.replace(/^./, (c: string) => c.toUpperCase()) : undefined;
+      return { agent: "codex", ...(plan ? { plan } : {}), windows, at };
+    }
+  }
+  return undefined;
+}
+
+/** Claude Code keeps the plan's name but not how much of it is used. The one field read here says nothing of whose
+ * account it is; a name not known is left out. */
+function claude(): Plan | undefined {
+  const dir = process.env.CLAUDE_CONFIG_DIR;
+  let account: any;
+  try {
+    account = JSON.parse(read(join(dir || homedir(), ".claude.json")) ?? "{}").oauthAccount;
+  } catch {
+    return undefined;
+  }
+  const tier = String(account?.userRateLimitTier ?? account?.organizationRateLimitTier ?? "");
+  const plan = [
+    [/max_20x/, "Max 20x"],
+    [/max_5x/, "Max 5x"],
+    [/_pro$/, "Pro"],
+  ].find(([re]) => (re as RegExp).test(tier))?.[1] as string | undefined;
+  return plan ? { agent: "claude-code", plan, windows: [], at: Date.now() * 1000 } : undefined;
+}
+
+const first = process.argv[2] ?? "";
+if (!/^\d{4}-\d{2}-\d{2}$/.test(first)) {
+  console.error("usage: collector.mjs <first day, YYYY-MM-DD>");
+  process.exit(2);
+}
+const plans = [codex(), claude()].filter((p) => p != null);
+process.stdout.write(JSON.stringify({ days: await days(first), plans }));

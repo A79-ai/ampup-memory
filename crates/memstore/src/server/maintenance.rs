@@ -471,6 +471,21 @@ async fn turn(
             );
         }
     }
+    // What machines sent of their agents' use, once enough of it was replaced or is too old to be read.
+    if let Some(scope) = scope
+        && !left().is_zero()
+    {
+        match crate::local_usage::prune(store, scope).await {
+            Ok(0) => {}
+            Ok(n) => {
+                o.insert("usage_days_pruned".into(), json!(n));
+            }
+            Err(e) => {
+                let v = failed(&mut ended, &e);
+                o.insert("usage_days_pruned".into(), v);
+            }
+        }
+    }
     // 2. The rewrites, each table past its threshold, each only with budget left. The age triggers are read as of
     // the window's close: a table compacted at this hour last night is due again tonight.
     let as_of = night.closes.timestamp_millis();

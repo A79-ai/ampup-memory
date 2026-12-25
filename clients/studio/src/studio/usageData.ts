@@ -45,7 +45,18 @@ export type Answer = {
     tools: { name: string; calls: number; errors: number }[];
     kinds: (Named & { sessions: number })[];
     prs: PrCell[];
+    /** What the person's own machine sent, where the org takes it (crates/memstore/src/local_usage.rs):
+     * `[day, kind of work, turns, tokens]`, `[day, skill, turns]`, and each agent's plan. */
+    work?: [number, string, number, number][];
+    skills?: [number, string, number][];
+    plans?: PlanSent[];
   }[];
+};
+type PlanSent = {
+  agent: string;
+  plan?: string;
+  windows: { minutes: number; used_percent: number; resets_at?: number }[];
+  at: number;
 };
 
 /** What use is split by. */
@@ -80,7 +91,13 @@ export type Person = {
   prs: PrCell[];
   tools: { name: string; calls: number; errors: number }[];
   kinds: (Named & { sessions: number })[];
+  /** By type of work: turns, and the tokens in them. */
+  work: { name: string; turns: number; tokens: number }[];
+  skills: { name: string; turns: number }[];
+  plans: Plan[];
 };
+/** An agent's plan: how much of its longest limit (a week's, for most) is used, where the agent says. */
+export type Plan = { agent: string; plan?: string; used: number | null; per?: string; resets?: number; at: number };
 /** An answer as the pages read it: each dimension's names, most tokens first, and the cells pointing at them. */
 export type Book = {
   of: "everyone" | "you";
@@ -112,6 +129,49 @@ function ranked(raw: string[], tokens: number[], say: (n: string) => string): { 
   return { names, to: said.map((n) => names.indexOf(n)) };
 }
 
+/** What each kind of work is called (CodeBurn's names for them). */
+const WORK: Record<string, string> = {
+  coding: "Coding",
+  debugging: "Debugging",
+  feature: "Building features",
+  refactoring: "Refactoring",
+  testing: "Testing",
+  exploration: "Exploring the code",
+  planning: "Planning",
+  delegation: "Running subagents",
+  git: "Git and review",
+  "build/deploy": "Building and deploying",
+  conversation: "Asking questions",
+  brainstorming: "Brainstorming",
+  general: "Other work",
+  background: "Claude Code's own calls",
+};
+
+function planOf(p: PlanSent): Plan {
+  const w = [...p.windows].sort((x, y) => y.minutes - x.minutes)[0];
+  // Past its reset, what was used of it says nothing of the limit running now.
+  const over = w?.resets_at != null && w.resets_at < Date.now() * 1000;
+  return {
+    agent: harnessName(p.agent),
+    plan: p.plan,
+    used: w && !over ? Math.round(w.used_percent) : null,
+    per: !w ? undefined : w.minutes === 10_080 ? "weekly" : w.minutes % 1440 ? `${Math.round(w.minutes / 60)}-hour` : `${w.minutes / 1440}-day`,
+    resets: over ? undefined : w?.resets_at,
+    at: p.at,
+  };
+}
+
+/** Rows of one name made one. */
+function byName<T extends { name: string }>(rows: T[], add: (to: T, r: T) => void): T[] {
+  const out = new Map<string, T>();
+  for (const r of rows) {
+    const e = out.get(r.name);
+    if (e) add(e, r);
+    else out.set(r.name, { ...r });
+  }
+  return [...out.values()];
+}
+
 export function bookOf(a: Answer): Book {
   const tokens = (at: 1 | 2 | 3, n: number) => {
     const t = new Array<number>(n).fill(0);
@@ -138,7 +198,8 @@ export function bookOf(a: Answer): Book {
       i,
       sessions: p.sessions,
       withUsage: p.with_usage,
-      lastAt: p.last_at,
+      // Use their machine alone knows of is dated by its day.
+      lastAt: Math.max(p.last_at, ...p.use.map((c) => (Date.parse(`${a.first_day}T00:00:00Z`) + c[0] * 86_400_000) * 1000)),
       use: p.use.map(([day, m, r, h, t, cost]) => ({
         day,
         model: model.to[m]!,
@@ -164,6 +225,18 @@ export function bookOf(a: Answer): Book {
       prs: p.prs.map((x) => ({ ...x, repo: repo.to[x.repo]!, harness: harness.to[x.harness]! })),
       tools: p.tools,
       kinds: p.kinds,
+      work: byName(
+        (p.work ?? []).map(([, k, turns, tokens]) => ({ name: WORK[k] ?? k, turns, tokens })),
+        (to, r) => {
+          to.turns += r.turns;
+          to.tokens += r.tokens;
+        },
+      ),
+      skills: byName(
+        (p.skills ?? []).map(([, name, turns]) => ({ name, turns })),
+        (to, r) => (to.turns += r.turns),
+      ),
+      plans: (p.plans ?? []).map(planOf),
     })),
   };
 }
@@ -204,7 +277,7 @@ export function splitBy(ps: Person[], d: Dim, f: Filter, unit: Unit, b: Book): n
 /** The names of a dimension a person's sessions ran in, most used first. Sessions that say no repository aren't in
  * one together, so that isn't a name here. */
 export const namesOf = (p: Person, d: "repo" | "harness", b: Book) =>
-  [...new Set(p.runs.map((r) => r[d]))].sort((x, y) => x - y).map((i) => b.names[d][i]!).filter((n) => n !== NO_REPO);
+  [...new Set([...p.runs, ...p.use].map((r) => r[d]))].sort((x, y) => x - y).map((i) => b.names[d][i]!).filter((n) => n !== NO_REPO);
 
 /* ---------- Figures ---------- */
 

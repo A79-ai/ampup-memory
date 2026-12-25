@@ -84,7 +84,7 @@ pub const MAINTAINED_AT_PROP: &str = "memstore.maintained-at";
 /// Every table of a scope, in the order `serve`'s nightly window rewrites them: what cites an episode (facts and
 /// what hangs off them, summaries, logged answers, feedback) before the episodes themselves, so a pass that stops
 /// halfway finds the same episodes again the next night, as an erasure does ([`Store::erase_in`]).
-pub const SCOPE_TABLES: [&str; 22] = [
+pub const SCOPE_TABLES: [&str; 23] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -106,6 +106,7 @@ pub const SCOPE_TABLES: [&str; 22] = [
     crate::workspace::SNAPSHOTS,
     crate::pins::PINS,
     crate::governance::TABLE,
+    crate::usage_days::USAGE_DAYS,
     EPISODES,
 ];
 /// The system ledger's table name, in `memory_system`.
@@ -2325,6 +2326,8 @@ impl Store {
     ) -> Result<Forgotten> {
         let _losing = crate::Losing::of(ns);
         self.sweep_rewrites(ns).await?;
+        // What their own machine sent of what their agents used: kept whether or not the scope has an episode.
+        self.forget_usage_days(ns, user).await?;
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
         if !self.catalog().table_exists(&ident).await? {
             return Ok(Forgotten::default());
@@ -5225,6 +5228,9 @@ pub async fn forget_user(
         // after it writes, which covers a write after this).
         for ns in store.org_namespaces(o).await? {
             store.forget_recent_reader(&ns, &user).await?;
+            // And usage a machine of theirs was sending while its rows were being deleted (a send after this finds
+            // them gone: `local_usage` checks the directory again once it has written).
+            store.forget_usage_days(&ns, &user).await?;
         }
         let detail = serde_json::to_string(&total)?;
         let tomb = store

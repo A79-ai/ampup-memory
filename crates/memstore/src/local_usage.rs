@@ -1,0 +1,467 @@
+//! What a person's coding agents used, worked out on their own machine and sent as totals by day
+//! (`POST /usage/local`): the agents their hooks don't record, the type of work, the skills loaded, and what each
+//! agent's plan says is left. Taken only while the org's `local_usage` setting is on, from a member as themselves,
+//! about themselves; kept in a table of its own ([`memstore_core::usage_days`]) and read only by `/browse
+//! {op: "team_usage"}` ([`add_to`]).
+//!
+//! What may be sent is what [`Sent`] names, and a request saying anything else is refused whole: no prompt, path,
+//! repository, session or account has a field, and names are held to the characters a model, an agent or a skill has.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::auth::acl::norm_id;
+use crate::session_usage::ModelUsage;
+use crate::usage_days::UsageDay;
+use crate::{Principal, Scope, Store};
+
+/// The kinds of work a turn may be, as the client's parser sorts them (CodeBurn's).
+const WORK: [&str; 14] = [
+    "coding",
+    "debugging",
+    "feature",
+    "refactoring",
+    "testing",
+    "exploration",
+    "planning",
+    "delegation",
+    "git",
+    "build/deploy",
+    "conversation",
+    "brainstorming",
+    "general",
+    "background",
+];
+
+/// The most days, and rows of a day, one request may hold.
+const DAYS_MAX: usize = 62;
+const ROWS_MAX: usize = 100;
+/// The most machines one person sends from.
+const MACHINES_MAX: usize = 20;
+/// How long a machine's word on its plans stands (µs): one not used for this long says nothing of them now.
+const PLANS_STAND: i64 = 14 * 86_400 * 1_000_000;
+/// The most plans, and windows of one.
+const PLANS_MAX: usize = 8;
+const WINDOWS_MAX: usize = 4;
+const COUNT_MAX: u64 = 1 << 40;
+/// The days kept: a year, which is the longest `team_usage` reads, and the days either side of it.
+pub const KEPT_DAYS: i64 = 370;
+/// The name a machine's plans are kept under, where a day's date is.
+const PLANS: &str = "plans";
+
+/// A request refused, and why. Its message is the caller's.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn refuse(why: impl Into<String>) -> anyhow::Error {
+    anyhow!(Refused(why.into()))
+}
+
+/// A `POST /usage/local`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sent {
+    machine: String,
+    #[serde(default)]
+    days: Vec<Day>,
+    #[serde(default)]
+    plans: Option<Vec<Plan>>,
+}
+
+/// One day (UTC) of a machine, whole: it replaces what was sent for that day before.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Day {
+    #[serde(skip_serializing)]
+    day: String,
+    #[serde(default)]
+    r#use: Vec<Use>,
+    #[serde(default)]
+    work: Vec<Work>,
+    #[serde(default)]
+    skills: Vec<Skill>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Use {
+    /// As the hooks name a session's (`claude-code`, `codex`).
+    agent: String,
+    model: String,
+    /// The tokens as [`ModelUsage`] counts them: `input` leaves out what was read from or written to a cache.
+    #[serde(default)]
+    input: u64,
+    #[serde(default)]
+    cache_write: u64,
+    #[serde(default)]
+    cache_write_1h: u64,
+    #[serde(default)]
+    cache_read: u64,
+    #[serde(default)]
+    output: u64,
+    #[serde(default)]
+    calls: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Work {
+    kind: String,
+    turns: u64,
+    tokens: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Skill {
+    name: String,
+    turns: u64,
+}
+
+/// An agent's plan, as the agent itself last wrote it down on that machine.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub agent: String,
+    /// The plan's name (`Pro`, `Max 5x`), where the machine has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Its limits, where the agent writes them down.
+    #[serde(default)]
+    pub windows: Vec<Window>,
+    /// When the agent wrote it (µs).
+    pub at: i64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Window {
+    /// How long the limit runs: 300 is five hours, 10080 a week.
+    pub minutes: u64,
+    pub used_percent: f64,
+    /// When it starts over (µs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+}
+
+fn named(what: &str, v: &str, max: usize, more: &str) -> Result<()> {
+    let ok = !v.is_empty()
+        && v.len() <= max
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || more.contains(c));
+    match ok {
+        true => Ok(()),
+        false => Err(refuse(format!("{what} isn't one"))),
+    }
+}
+
+fn agent(v: &str) -> Result<()> {
+    named("agent", v, 40, "-_")
+}
+
+fn counts(ns: &[u64]) -> Result<()> {
+    match ns.iter().all(|n| *n <= COUNT_MAX) {
+        true => Ok(()),
+        false => Err(refuse("a count is out of range")),
+    }
+}
+
+impl Day {
+    fn check(&self, today: chrono::NaiveDate) -> Result<()> {
+        let day = chrono::NaiveDate::parse_from_str(&self.day, "%Y-%m-%d")
+            .ok()
+            .filter(|d| d.format("%Y-%m-%d").to_string() == self.day)
+            .ok_or_else(|| refuse("day is a date, YYYY-MM-DD"))?;
+        // A machine's clock may be ahead of the server's by a time zone.
+        let age = (today - day).num_days();
+        if !(-1..=KEPT_DAYS).contains(&age) {
+            return Err(refuse("day is one of the last year's"));
+        }
+        if self.r#use.len().max(self.skills.len()) > ROWS_MAX || self.work.len() > WORK.len() {
+            return Err(refuse(format!("at most {ROWS_MAX} rows of a kind a day")));
+        }
+        for u in &self.r#use {
+            agent(&u.agent)?;
+            // No path and no account: an id's last part names the model, and twelve digits together are an account's.
+            named("model", &u.model, 100, "-_.:@[]")?;
+            let digits = u.model.split(|c: char| !c.is_ascii_digit());
+            if digits.map(str::len).max() >= Some(12) {
+                return Err(refuse("model isn't one"));
+            }
+            counts(&[
+                u.input,
+                u.cache_write,
+                u.cache_write_1h,
+                u.cache_read,
+                u.output,
+                u.calls,
+            ])?;
+        }
+        for w in &self.work {
+            if !WORK.contains(&w.kind.as_str()) {
+                return Err(refuse(format!("work's kind is one of {}", WORK.join(", "))));
+            }
+            counts(&[w.turns, w.tokens])?;
+        }
+        for s in &self.skills {
+            named("skill", &s.name, 80, "-_.:")?;
+            counts(&[s.turns])?;
+        }
+        Ok(())
+    }
+}
+
+impl Plan {
+    fn check(&self) -> Result<()> {
+        agent(&self.agent)?;
+        if let Some(p) = &self.plan {
+            named("plan", p, 40, " -_.")?;
+        }
+        if self.windows.len() > WINDOWS_MAX {
+            return Err(refuse(format!("at most {WINDOWS_MAX} windows a plan")));
+        }
+        for w in &self.windows {
+            if w.minutes > 100_000 || !(0.0..=1000.0).contains(&w.used_percent) {
+                return Err(refuse("a plan's window is out of range"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Keeps what `who`'s machine sent (`args`) in `scope`; how many days. Refused ([`Refused`]) where it says anything
+/// a [`Sent`] doesn't hold.
+pub async fn keep(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Result<usize> {
+    let sent: Sent =
+        serde_json::from_value(args.clone()).map_err(|e| refuse(format!("usage: {e}")))?;
+    named("machine", &sent.machine, 64, "-")?;
+    if sent.days.len() > DAYS_MAX {
+        return Err(refuse(format!("at most {DAYS_MAX} days at once")));
+    }
+    let today = chrono::Utc::now().date_naive();
+    let mut rows = vec![];
+    let mut seen = BTreeSet::new();
+    for d in &sent.days {
+        d.check(today)?;
+        if !seen.insert(d.day.as_str()) {
+            return Err(refuse("each day once"));
+        }
+        rows.push((d.day.clone(), serde_json::to_string(d)?));
+    }
+    let days = rows.len();
+    if let Some(plans) = &sent.plans {
+        if plans.len() > PLANS_MAX {
+            return Err(refuse(format!("at most {PLANS_MAX} plans")));
+        }
+        for p in plans {
+            p.check()?;
+        }
+        rows.push((PLANS.into(), serde_json::to_string(plans)?));
+    }
+    let me = norm_id(who.user().trim());
+    let held = store.usage_days(scope).await?;
+    let machines: BTreeSet<&str> = held
+        .iter()
+        .filter(|r| r.person == me)
+        .map(|r| r.machine.as_str())
+        .collect();
+    if machines.len() >= MACHINES_MAX && !machines.contains(sent.machine.as_str()) {
+        return Err(refuse(format!("at most {MACHINES_MAX} machines a person")));
+    }
+    store
+        .put_usage_days(scope, who.user(), &sent.machine, &rows)
+        .await?;
+    // Forgotten while it was being written: the forget's last sweep may have run before the write landed. A forget
+    // takes the person out of the org before it deletes anything, so that is what is looked for; someone forgotten
+    // once and a member again keeps theirs.
+    let dir = crate::people::directory::Directory::fresh(store).await?;
+    if let Some(org) = scope.org_name()
+        && dir.orgs.get(org).is_none_or(|o| o.removed(&me))
+    {
+        store.forget_usage_days(&scope.namespace(), &me).await?;
+    }
+    Ok(days)
+}
+
+/// Drops what is no longer read: days past [`KEPT_DAYS`] and those a later send replaced. For the nightly window.
+pub async fn prune(store: &Store, scope: &Scope) -> Result<usize> {
+    let oldest = chrono::Utc::now().date_naive() - chrono::Days::new(KEPT_DAYS as u64);
+    store
+        .prune_usage_days(
+            &scope.namespace(),
+            &oldest.to_string(),
+            crate::now_micros() - KEPT_DAYS * 86_400 * 1_000_000,
+            500,
+        )
+        .await
+}
+
+/// One person's, over the window.
+#[derive(Default)]
+struct Person {
+    /// By day, agent and model: over their machines.
+    used: BTreeMap<(u32, String, String), ModelUsage>,
+    work: BTreeMap<(u32, String), (u64, u64)>,
+    skills: BTreeMap<(u32, String), u64>,
+    plans: BTreeMap<String, Plan>,
+    sent: i64,
+}
+
+fn read(rows: Vec<UsageDay>, first: chrono::NaiveDate, days: u32) -> HashMap<String, Person> {
+    let mut out: HashMap<String, Person> = HashMap::new();
+    let now = crate::now_micros();
+    for r in rows {
+        if r.day == PLANS {
+            if now - r.at > PLANS_STAND {
+                continue;
+            }
+            let p = out.entry(r.person).or_default();
+            for plan in serde_json::from_str::<Vec<Plan>>(&r.body).unwrap_or_default() {
+                // One plan on two machines is one plan: as the machine that saw it last says.
+                match p.plans.get(&plan.agent) {
+                    Some(seen) if seen.at > plan.at => {}
+                    _ => {
+                        p.plans.insert(plan.agent.clone(), plan);
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(day) = chrono::NaiveDate::parse_from_str(&r.day, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| u32::try_from((d - first).num_days()).ok())
+            .filter(|d| *d < days)
+        else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&r.body) else {
+            continue;
+        };
+        let p = out.entry(r.person).or_default();
+        p.sent = p.sent.max(r.at);
+        let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+        for u in list("use") {
+            if let Ok(u) = serde_json::from_value::<Use>(u) {
+                let e = p.used.entry((day, u.agent, u.model)).or_default();
+                e.input = e.input.saturating_add(u.input);
+                e.cache_write = e.cache_write.saturating_add(u.cache_write);
+                e.cache_write_1h = e.cache_write_1h.saturating_add(u.cache_write_1h);
+                e.cache_read = e.cache_read.saturating_add(u.cache_read);
+                e.output = e.output.saturating_add(u.output);
+                e.calls = e.calls.saturating_add(u.calls);
+            }
+        }
+        for w in list("work") {
+            if let Ok(w) = serde_json::from_value::<Work>(w) {
+                let e = p.work.entry((day, w.kind)).or_default();
+                e.0 = e.0.saturating_add(w.turns);
+                e.1 = e.1.saturating_add(w.tokens);
+            }
+        }
+        for s in list("skills") {
+            if let Ok(s) = serde_json::from_value::<Skill>(s) {
+                let e = p.skills.entry((day, s.name)).or_default();
+                *e = e.saturating_add(s.turns);
+            }
+        }
+    }
+    out
+}
+
+/// The position of `name` in `usage[list]`, added at its end where it isn't there.
+fn place(usage: &mut Value, list: &str, name: &str) -> usize {
+    let Some(names) = usage[list].as_array_mut() else {
+        return 0;
+    };
+    if let Some(i) = names.iter().position(|n| n == name) {
+        return i;
+    }
+    names.push(json!(name));
+    names.len() - 1
+}
+
+/// Adds what machines sent to a `team_usage` answer ([`crate::team_usage`]): everyone's where the answer is
+/// everyone's (`everyone`), else `me`'s alone.
+///
+/// - Use (`use` cells) only of the agents the person's sessions say nothing of in the window: where the hooks
+///   recorded an agent's use, theirs stands, so nothing is counted twice. Such a cell names no repository.
+/// - `work`: `[day, kind, turns, tokens]`; `skills`: `[day, name, turns]`; `plans`; `local_at`, when their machine
+///   last sent. Someone with no session in the window is added with none.
+pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, everyone: bool, me: &str) {
+    let Some(first) = usage["first_day"]
+        .as_str()
+        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+    else {
+        return;
+    };
+    let days = usage["days"].as_u64().unwrap_or_default() as u32;
+    let me = norm_id(me);
+    let rows = rows
+        .into_iter()
+        .filter(|r| everyone || r.person == me)
+        .collect();
+    let mut people: Vec<(String, Person)> = read(rows, first, days).into_iter().collect();
+    people.sort_by(|a, b| a.0.cmp(&b.0));
+    for (user, p) in people {
+        let known = usage["people"]
+            .as_array()
+            .and_then(|all| all.iter().position(|x| x["user"] == json!(user)));
+        // Which agents the sessions already count, by name.
+        let counted: BTreeSet<String> = known
+            .and_then(|i| usage["people"][i]["use"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c[3].as_u64())
+            .filter_map(|h| usage["harnesses"][h as usize].as_str())
+            .map(String::from)
+            .collect();
+        let mut cells = vec![];
+        for ((day, agent, model), n) in p.used.iter().filter(|((_, a, _), _)| !counted.contains(a))
+        {
+            let m = place(usage, "models", model);
+            let repo = place(usage, "repos", "");
+            let h = place(usage, "harnesses", agent);
+            let cost = crate::pricing::model_cost(model, n).map(|c| (c * 1e6).round() / 1e6);
+            cells.push(json!([day, m, repo, h, n.tokens(), cost, n.calls]));
+        }
+        let sent = !(p.work.is_empty() && p.skills.is_empty() && p.plans.is_empty());
+        if known.is_none() && cells.is_empty() && !sent {
+            continue;
+        }
+        let i = known.unwrap_or_else(|| {
+            let all = usage["people"].as_array_mut().expect("people is a list");
+            all.push(
+                json!({"user": user, "sessions": 0, "with_usage": 0, "last_at": 0,
+                            "use": [], "runs": [], "tools": [], "kinds": [], "prs": []}),
+            );
+            all.len() - 1
+        });
+        let row = &mut usage["people"][i];
+        if let Some(all) = row["use"].as_array_mut() {
+            all.extend(cells);
+        }
+        row["work"] = p
+            .work
+            .iter()
+            .map(|((d, k), (turns, tokens))| json!([d, k, turns, tokens]))
+            .collect();
+        row["skills"] = p
+            .skills
+            .iter()
+            .map(|((d, s), turns)| json!([d, s, turns]))
+            .collect();
+        row["plans"] = p.plans.values().map(|p| json!(p)).collect();
+        row["local_at"] = json!(p.sent);
+    }
+}

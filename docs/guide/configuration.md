@@ -350,6 +350,7 @@ switch that limits something is taken as `off`.
 |---|---|
 | `AMPUP_MEMORY_URL`, `AMPUP_MEMORY_ORG`, `AMPUP_MEMORY_TEAM`, `AMPUP_MEMORY_TOKEN`, `AMPUP_MEMORY_SCOPE` | Where the hooks and `ampup-memory mcp` send, and as whom. |
 | `AMPUP_MEMORY_CAPTURE=off` | Sessions aren't remembered: no trace, no transcript, no rules files. Advice and recall still work. |
+| `AMPUP_MEMORY_USAGE=off` | This machine sends no totals of what its coding agents used, even where the org takes them (its `local_usage` setting). `AMPUP_MEMORY_CAPTURE=off` stops them too. |
 | `AMPUP_MEMORY_STARTER=off` | `CLAUDE.md`, `AGENTS.md` and rules files aren't imported. |
 | `AMPUP_MEMORY_TASK_CUTS=off` | A conversation stays one session, and its earlier messages aren't sent with each new one to see whether it starts a new task. |
 | `AMPUP_MEMORY_RECALL=every` | Recall facts on every prompt, not only a session's first (`first`, the default). |

@@ -93,6 +93,13 @@ model=$(sed -nE 's/^pub const DEFAULT_LOCAL_MODEL: &str = "(.*)";/\1/p' crates/m
   exit 1
 }
 
+# The CodeBurn the usage collector is built from, whose licence tools/packaging/licenses/usage-collector holds.
+burn=$(sed -nE 's/^const COMMIT = "(.*)";/\1/p' clients/usage-collector/build.mjs)
+grep -q "$burn" tools/packaging/licenses/usage-collector/NOTICES.txt || {
+  echo "the usage collector is built from CodeBurn $burn, not the one tools/packaging/licenses/usage-collector describes" >&2
+  exit 1
+}
+
 about=$(cargo_about)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -161,6 +168,7 @@ text += section(
     f"{'-' * 80}\nONNX Runtime ThirdPartyNotices.txt\n{'-' * 80}\n\n{read('tools/packaging/licenses/onnxruntime/ThirdPartyNotices.txt').rstrip()}",
 )
 text += section("6. EMBEDDING MODEL", read("tools/packaging/licenses/models/README.txt").rstrip() + "\n\n" + read("tools/packaging/licenses/models/LICENSE").rstrip())
+text += section("7. USAGE COLLECTOR", read("tools/packaging/licenses/usage-collector/NOTICES.txt"))
 
 open(out, "w", encoding="utf-8").write(text)
 EOF

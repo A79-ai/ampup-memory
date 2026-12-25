@@ -68,6 +68,7 @@ pub mod shared;
 pub mod stage_timing;
 pub mod team_purge;
 pub mod usage;
+pub mod usage_days;
 pub mod workspace;
 pub mod writer;
 
@@ -10850,6 +10851,7 @@ impl Store {
             otel_scores::OTEL_SCORES,
             otel_scores::OTEL_MONITORS,
             governance::TABLE,
+            usage_days::USAGE_DAYS,
         ]
         .map(|name| (ns.as_str(), name));
         out.extend(self.maintain_tables(&tables, keep, over).await?);

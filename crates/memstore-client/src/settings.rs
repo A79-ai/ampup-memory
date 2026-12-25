@@ -710,6 +710,7 @@ client_settings! {
     INSTALL_DIR = "AMPUP_MEMORY_INSTALL_DIR": String, TEXT, None, plain, unreadable None, "unset", "Where the installers put the binaries; unset, ~/.local/bin.";
     HOOKS = "AMPUP_MEMORY_HOOKS": bool, HOOKS_SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether the hooks do anything at all.";
     CAPTURE = "AMPUP_MEMORY_CAPTURE": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether sessions are remembered.";
+    USAGE = "AMPUP_MEMORY_USAGE": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether totals of what the coding agents here used are sent, where the org takes them.";
     STARTER = "AMPUP_MEMORY_STARTER": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether CLAUDE.md, AGENTS.md and rules files are imported.";
     TASK_CUTS = "AMPUP_MEMORY_TASK_CUTS": bool, SWITCH, Some(true), plain, unreadable Some(false), "off", "Whether a conversation is cut into one session per task, which sends its earlier messages with each new one.";
     SPLIT = "AMPUP_MEMORY_SPLIT": &'static str, SPLITS, None, plain, unreadable Some("test"), "test", "For an eval harness: test sessions read advice and teach nothing; train ones teach.";
