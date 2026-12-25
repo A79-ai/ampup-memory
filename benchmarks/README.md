@@ -758,8 +758,8 @@ arm.
 <!-- generated:end recall-table -->
 
 AmpUp Memory does not beat the full conversation or Mem0 on these benchmarks, though it is close to both. Its 94.2% on
-the LongMemEval sample is with a ranking setting chosen on the same questions; the shipped code scores 89.2%, clearly
-behind.
+the LongMemEval sample is with a ranking setting chosen on the same questions; without it, the score is 89.2%,
+clearly behind.
 
 **Why this is not what AmpUp Memory is for.** A recall benchmark asks whether a stated fact can be found again, and
 the strongest answer is usually to keep the whole conversation in context. AmpUp Memory is built to learn from
@@ -778,9 +778,11 @@ measure the learning.
 - **No costs.** No per-question cost was recorded.
 - **A sample.** The LongMemEval sample is 120 questions (20 of each kind), not the full 500; one question is 0.8
   points. It is a different setup from the [LongMemEval-S](#longmemeval-s) result above.
+- **An earlier build.** AmpUp Memory's runs here are from early December 2026 and searched extracted facts. Since
+  December 22, search reads source text, and these two benchmarks haven't been run again on it.
 - **A setting chosen on the same questions.** AmpUp Memory's 94.2% on the LongMemEval sample ranks facts that only
   report an assistant's suggestion three times lower. The harness does this, not the server, and it was chosen after
-  reading this run's misses on the same 120 questions. The shipped code as built scores 89.2%. The AmpUp Memory runs and
+  reading this run's misses on the same 120 questions. Without it, the same build scores 89.2%. The AmpUp Memory runs and
   the full-context run on that sample come from branches of the harness that were never merged.
 
 <details>
