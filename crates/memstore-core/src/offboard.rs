@@ -3115,14 +3115,18 @@ impl Store {
                     .await?;
             }
             counts.add(&erasure.counts);
-            let kept = std::mem::take(&mut erasure.kept);
             let mut again = self.written_since(ns, &erasure).await?;
-            again.extend(kept.iter().cloned());
+            // And whatever has a row now, read from the catalog once every body this pass deletes is gone. One of a pair
+            // with the look a commit takes at its bodies ([`Store::check_bodies`]): a commit writes its row and then
+            // looks for the body, a pass deletes the body and then looks for rows, so one of the two sees the other.
+            // Nothing may delete a body between this look and the answer.
+            let rows = self.rows_taken(ns, &erasure).await?.by_id;
+            again.extend(rows.keys().cloned());
             episodes -= self.leave_current(ns, &erasure, &mut again).await?;
             if again.is_empty() {
                 break;
             }
-            let rows_stay = !again.is_disjoint(&kept);
+            let rows_stay = again.iter().any(|id| rows.contains_key(id));
             progress(&format!(
                 "{ns}: pass {pass}: {} record(s) were written again meanwhile",
                 again.len()

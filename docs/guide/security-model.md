@@ -239,7 +239,8 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   written then is left for the next run. The answer is a 409 with
   `"finished": false` and how many are left (`left_for_later`), and the audit says unfinished: stop what sends them and
   run it again. The nightly window goes over the tables once and leaves the rest to the next night, and says so in the
-  audit.
+  audit. What is sent as one ends can land after it: a record deleted for good stays hidden, and the next purge deletes
+  its text; one deleted by source is a new record again.
 - Before the first forget or delete, the server checks the catalog can rewrite and purge tables, and refuses with
   nothing changed if it can't (for example Apache Polaris without `ALLOW_TABLE_LOCATION_OVERLAP` and
   `DROP_WITH_PURGE_ENABLED`).
