@@ -425,7 +425,8 @@ pub(crate) async fn replayed(backend: &str, model: &str, body: &str) -> Option<S
 }
 
 /// Waits at `point` while a test holds it: while that file is in the directory `AMPUP_MEMORY_TEST` gives as
-/// `train_log_hold`. `<point>.at` there says that something waits. Debug builds only.
+/// `train_log_hold`. `<point>.at` there says that something waits. Where the file says `stop`, what waits ends there, as
+/// a server's stop ends it. Debug builds only.
 #[cfg(debug_assertions)]
 pub(crate) async fn held(point: &str) {
     let Some(dir) = crate::settings::test("train_log_hold") else {
@@ -434,6 +435,8 @@ pub(crate) async fn held(point: &str) {
     let at = std::path::Path::new(&dir).join(point);
     while at.exists() {
         std::fs::write(at.with_extension("at"), "").expect("the directory a test holds the log by");
+        let stop = std::fs::read(&at).is_ok_and(|b| b == b"stop");
+        assert!(!stop, "stopped at {point}, as the test asks");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }

@@ -563,7 +563,7 @@ pub(crate) fn entry(l: &Logged) -> Value {
         v["session"] = json!({"harness": s.harness, "arm": s.arm, "served": s.served,
                               "served_versions": s.served_versions, "withheld": s.withheld, "ended_at": s.ended_at, "ended_by": s.ended_by,
                               "fires": s.fires, "lookups": s.lookups, "prs": s.prs, "verdicts": s.verdicts.as_deref()
-                                  .and_then(|v| serde_json::from_str::<Value>(v).ok())});
+                                  .and_then(crate::sessions::verdicts_shown)});
         if let Some(n) = &s.name {
             v["session"]["name"] = json!(n);
         }
