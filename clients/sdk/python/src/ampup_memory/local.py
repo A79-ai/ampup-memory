@@ -122,10 +122,7 @@ class Memory(_Notes):
         port: int | None = None,
         timeout: float = 60,
     ) -> None:
-        if sys.platform == "win32":
-            raise AmpUpMemoryError(0, "Memory() runs on macOS and Linux; on Windows, connect AmpUpMemory to a server")
-        folder = path if path is not None else os.environ.get("AMPUP_MEMORY_DIR") or ".ampup-memory"
-        self.path = os.path.realpath(os.path.expanduser(os.fspath(folder)))
+        self.path = _folder(path)
         self._env = dict(env or {})
         self._port = port
         self._timeout = timeout
@@ -218,6 +215,14 @@ class UserMemory(_Notes):
 
     def _call(self, fn: Any) -> Any:
         return self._memory._call(lambda c: fn(c.for_user(self.user)))
+
+
+def _folder(path: str | os.PathLike[str] | None) -> str:
+    """The folder `Memory(path)` keeps its data in."""
+    if sys.platform == "win32":
+        raise AmpUpMemoryError(0, "Memory() runs on macOS and Linux; on Windows, connect AmpUpMemory to a server")
+    folder = path if path is not None else os.environ.get("AMPUP_MEMORY_DIR") or ".ampup-memory"
+    return os.path.realpath(os.path.expanduser(os.fspath(folder)))
 
 
 def _close_all() -> None:
