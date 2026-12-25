@@ -137,25 +137,24 @@ It needs no framework or adapter. In a custom LlamaIndex `Workflow`, for example
 holds the current chat:
 
 ```python
-import asyncio
-from ampup_memory import Memory
+from ampup_memory import AsyncMemory
 from llama_index.core.llms import ChatMessage
 from llama_index.core.memory import ChatMemoryBuffer
 from llama_index.core.workflow import StartEvent, StopEvent, Workflow, step
 
-memory = Memory()
+memory = AsyncMemory()  # Memory with every call awaited
 
 
 class ChatWorkflow(Workflow):
     @step
     async def answer(self, ev: StartEvent) -> StopEvent:
         user = memory.for_user(ev.user)
-        known = await asyncio.to_thread(user.search, ev.message, 5)  # from this user's earlier chats
+        known = await user.search(ev.message, 5)  # from this user's earlier chats
         ev.chat.put(ChatMessage(role="user", content=ev.message))
         system = "What you know about this user:\n" + "\n".join(hit["text"] for hit in known)
         reply = await llm.achat([ChatMessage(role="system", content=system), *ev.chat.get()])
         ev.chat.put(reply.message)
-        await asyncio.to_thread(user.add, ev.message)
+        await user.add(ev.message)
         return StopEvent(result=reply.message.content)
 
 
