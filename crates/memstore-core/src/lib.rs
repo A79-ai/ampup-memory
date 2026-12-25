@@ -7964,7 +7964,11 @@ impl Store {
                 .format_version(FormatVersion::V2)
                 .build();
             match self.catalog().create_table(&ns_ident, creation).await {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    // One of this name that was deleted before may still be cached: a save would go to it, and be refused.
+                    self.forget_cached(ns, name);
+                    return Ok(());
+                }
                 // created concurrently: fall through to the schema check on what is there
                 Err(_) if self.catalog().table_exists(&ident).await? => {}
                 Err(e) => return Err(e).with_context(|| format!("create table {ns}.{name}")),

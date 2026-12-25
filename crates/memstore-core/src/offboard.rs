@@ -844,7 +844,7 @@ impl Store {
     /// visibility states when the table is one they are built from ([`crate::VIS_TABLES`]). Any other table's
     /// rewrite (facts, summaries) leaves them: none of their rows is in a state, and dropping them made the next
     /// read build every state of the namespace again in full.
-    fn forget_cached(&self, ns: &str, name: &str) {
+    pub(crate) fn forget_cached(&self, ns: &str, name: &str) {
         self.invalidate(ns, name);
         self.cache
             .entries
