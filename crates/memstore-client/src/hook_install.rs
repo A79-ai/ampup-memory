@@ -1215,7 +1215,10 @@ pub fn apply_with(
                     t["args"] = toml_edit::value(args);
                 } else {
                     t["url"] = toml_edit::value(hooked_mcp_url(url, org)?);
-                    t["bearer_token_env_var"] = toml_edit::value(token_var().as_ref());
+                    // Codex won't connect where the variable it names isn't set.
+                    if token.is_some() || !takes_no_sign_in(url, org)? {
+                        t["bearer_token_env_var"] = toml_edit::value(token_var().as_ref());
+                    }
                 }
                 servers.insert(MCP_SERVER, toml_edit::Item::Table(t));
             }
@@ -1772,6 +1775,23 @@ fn on_this_machine(url: &str) -> bool {
             Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
         )
     })
+}
+
+/// Whether the server an MCP entry reaches ([`mcp_url`]) is a local one its one caller uses without signing in: on
+/// this machine, with no org, team or scope named and no sign-in saved for it (a team's server reached through a
+/// tunnel has one or the other).
+fn takes_no_sign_in(url: Option<&str>, org: Option<&str>) -> Result<bool> {
+    let mcp = mcp_url(url, org)?;
+    let Some(base) = mcp.strip_suffix("/mcp").filter(|_| on_this_machine(&mcp)) else {
+        return Ok(false);
+    };
+    let Ok(saved) = crate::client::Config::load() else {
+        return Ok(false);
+    };
+    Ok(!saved.contexts.values().any(|c| {
+        c.get("server")
+            .is_some_and(|s| s.trim_end_matches('/') == base)
+    }))
 }
 
 /// Continue's global directory: `CONTINUE_GLOBAL_DIR`, else `~/.continue`.
