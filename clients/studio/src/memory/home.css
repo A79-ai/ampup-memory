@@ -15,6 +15,37 @@
     gap: var(--s3);
     margin-bottom: var(--s5);
   }
+  /* Home's tabs (Overview, Usage), above it and above the usage pages. */
+  .hm-tabs {
+    display: flex;
+    flex: 0 0 100%;
+    gap: 4px;
+    margin: 0 0 20px;
+    border-bottom: 1px solid var(--line);
+  }
+  .hm-head > .hm-tabs {
+    margin-bottom: var(--s2);
+  }
+  .hm-tabs a {
+    padding: 8px 12px;
+    margin-bottom: -1px;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    font-size: 14px;
+    font-weight: 500;
+    text-decoration: none;
+  }
+  .hm-tabs a:hover {
+    color: var(--ink);
+  }
+  .hm-tabs a[aria-current] {
+    color: var(--ink);
+    border-bottom-color: var(--ink);
+  }
+  .hm-tabs a:focus-visible {
+    outline: none;
+    box-shadow: var(--focus);
+  }
   /* The memory read and the window, before the actions. */
   .hm-scope {
     display: flex;

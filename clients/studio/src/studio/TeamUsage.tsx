@@ -99,7 +99,8 @@ const narrowedBy = (on: Narrowed) => Object.keys(on).length > 0;
 
 /* ---------- The header the pages share ---------- */
 
-function Top({ b, v, unit, children }: { b?: Book; v: View; unit: Unit; children: React.ReactNode }) {
+/** `whose`: whose usage it is, for an admin to switch between their own and everyone's. */
+function Top({ b, v, unit, whose, children }: { b?: Book; v: View; unit: Unit; whose?: "you" | "everyone"; children: React.ReactNode }) {
   const agents = b?.names.harness ?? [];
   const chips = (["model", "repo"] as const).flatMap((d) => (v.on[d] ? [[d, v.on[d]] as const] : []));
   return (
@@ -139,6 +140,17 @@ function Top({ b, v, unit, children }: { b?: Book; v: View; unit: Unit; children
               </>
             )}
           </Menu>
+        )}
+        {whose && (
+          <Seg
+            label="Whose"
+            items={[
+              ["you", "You"],
+              ["everyone", "Everyone"],
+            ]}
+            on={whose}
+            set={(w) => w !== whose && goTo(usageLink(undefined, undefined, false, w === "you"))}
+          />
         )}
         <Seg
           label="Period"
@@ -816,8 +828,8 @@ export function TeamUsage({ sel }: { sel: Selection }) {
   const mineOnly = b?.of === "you";
   return (
     <div className="studio tu">
-      <Top b={mineOnly ? undefined : b} v={v} unit={unit}>
-        <h1>Team usage</h1>
+      <Top b={mineOnly ? undefined : b} v={v} unit={unit} whose={mineOnly ? undefined : "everyone"}>
+        <h1>Usage</h1>
         <p>{b && !mineOnly ? `${n0(sum(b.people, (p) => p.sessions))} agent sessions by ${b.people.length} ${b.people.length === 1 ? "person" : "people"}` : "What your team's agents use, and how it goes"}</p>
       </Top>
       <Waiting got={got}>
@@ -1180,11 +1192,11 @@ export function PersonUsage({ sel, person, me }: { sel: Selection; person?: stri
     <div className="studio tu" ref={top}>
       {!own && (
         <nav className="tu-crumb">
-          <a href={usageLink()}>← Team usage</a>
+          <a href={usageLink()}>← Everyone</a>
           <a href={`#/sessions?${new URLSearchParams({ show: "all", user: person })}`}>Sessions →</a>
         </nav>
       )}
-      <Top b={b} v={v} unit={unit}>
+      <Top b={b} v={v} unit={unit} whose={own && b?.of === "everyone" ? "you" : undefined}>
         {b && p ? (
           <div className="tu-heads">
             <PersonHead b={b} p={p} title={own ? "Your usage" : p.name} side="a" />

@@ -26,6 +26,8 @@ const FACT_SAMPLE = 200;
 export type HrefOf = (f: Focus, options?: Record<string, string>) => string;
 
 export interface HomeProps {
+  /** Its tabs (Overview, Usage), above the rest. */
+  tabs?: React.ReactNode;
   sel: Selection;
   /** What the memory read is called: the org's name, or its team's. */
   scope: string;
@@ -374,6 +376,7 @@ export function Home({
   connect,
   onSummary,
   waiting,
+  tabs,
 }: HomeProps) {
   const key = JSON.stringify([sel.org, sel.team, sel.branch]);
 
@@ -684,6 +687,7 @@ export function Home({
 
   const header = (
     <header className="hm-head">
+      {tabs}
       <p className="hm-scope">
         <span className="hm-scope-name">{scope}</span>
         {updating && (
