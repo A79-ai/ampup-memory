@@ -40,6 +40,7 @@ import {
   beforeOf,
   filterOf,
   comparable,
+  FOLDERS,
   counting,
   medianOf,
   short,
@@ -69,7 +70,7 @@ import "./usage.css";
 
 const TIPS = {
   spend: "What the tokens would cost at list price. It isn't your bill: most seats are on a plan. A model with no list price is left out.",
-  tools: "How often agents called each tool, from each person's 12 most called.",
+  tools: "How often agents called each tool, from each person's 12 most called. What an app calls to run itself, such as its task list, is left out.",
   work: "Worked out on each person's machine from what each turn did. Every agent, whatever the page is narrowed to.",
   skills: "How many turns loaded each skill. Every agent, whatever the page is narrowed to.",
   plan: "How much of each plan's longest limit is used (a week's, for most), as the agent last wrote it down. Codex does; Claude Code doesn't tell other programs, so its plans show a dash.",
@@ -86,10 +87,13 @@ const listed = (xs: string[], most = 3) => {
   const head = xs.length > most ? [...xs.slice(0, most - 1), `${xs.length - most + 1} more`] : xs;
   return head.length < 2 ? (head[0] ?? "") : `${head.slice(0, -1).join(", ")} and ${head[head.length - 1]}`;
 };
-/** A connector's tool as it reads: `mcp__tracker__get_issue` is "tracker: get_issue". */
+/** A connector's tool as it reads: `mcp__tracker__get_issue` is "tracker: get_issue". A plugin's server is named once
+ * (`plugin_tracker_tracker`), and one known only by an id is "A connector". */
 const toolName = (t: string) => {
   const m = /^mcp__(.+?)__(.+)$/.exec(t);
-  return m ? `${m[1]}: ${m[2]}` : t;
+  if (!m) return t;
+  const server = m[1]!.replace(/^plugin_(.+)_\1$/, "$1").replace(/^plugin_/, "").replace(/^claude_ai_/, "").replace(/_/g, " ");
+  return `${/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(server) ? "A connector" : server}: ${m[2]}`;
 };
 const narrowedBy = (on: Narrowed) => Object.keys(on).length > 0;
 
@@ -216,6 +220,7 @@ function LeftOut({ b, ps, f, unit, error }: { error?: Error; b: Book; ps: Person
     (old || error) && `These figures are from ${ago(b.at)}${error ? ", and couldn't be read again" : ""}.`,
     share > 0 && `Spend leaves out ${listed(models)}, ${pc(share)} of the tokens: no list price is known for ${models.length === 1 ? "it" : "them"}.`,
     told < all && `Tokens are known for ${n0(told)} of ${n0(all)} sessions, so totals are at least this: the rest ran before the plugin counted them, or haven't ended.`,
+    b.scripts > 0 && ps.length === b.people.length && `${n0(b.scripts)} ${b.scripts === 1 ? "session" : "sessions"} opened by scripts and test runs ${b.scripts === 1 ? "isn't" : "aren't"} counted.`,
   ].filter((x): x is string => typeof x === "string");
   return says.length ? <p className="tu-note">{says.join(" ")}</p> : null;
 }
@@ -224,19 +229,28 @@ function LeftOut({ b, ps, f, unit, error }: { error?: Error; b: Book; ps: Person
 function rowsOf(d: Dim, ps: Person[], f: Filter, unit: Unit, b: Book, vs?: Person): Row[] {
   const v = splitBy(ps, d, f, unit, b);
   const w = vs && splitBy([vs], d, f, unit, b);
-  return b.names[d].map((name, i) => ({ name, v: v[i]!, w: w?.[i], colour: d === "model" ? colour(i) : undefined }));
+  return b.names[d].map((name, i) => ({ name, title: d === "repo" && name === FOLDERS ? b.folders.join(", ") : undefined, v: v[i]!, w: w?.[i], colour: d === "model" ? colour(i) : undefined }));
 }
 /** The most called tools. A person's list holds 12: one of theirs missing from a full list isn't known to be none. */
 function toolRows(ps: Person[], vs?: Person): Row[] {
-  const by = new Map<string, number>();
-  for (const p of ps) for (const t of p.tools) by.set(t.name, (by.get(t.name) ?? 0) + t.calls);
-  const names = [...new Set([...by.keys(), ...(vs?.tools ?? []).map((t) => t.name)])];
-  const unsaid = (p: Person | undefined) => (p && p.tools.length >= 12 ? null : 0);
-  return names.map((name) => ({
-    name: toolName(name),
-    title: name,
-    v: by.get(name) ?? (ps.length === 1 ? unsaid(ps[0]) : 0),
-    w: vs && (vs.tools.find((t) => t.name === name)?.calls ?? unsaid(vs)),
+  const calls = (xs: Person[]) => {
+    const by = new Map<string, { v: number; ids: Set<string> }>();
+    for (const p of xs)
+      for (const t of p.tools) {
+        const e = by.get(toolName(t.name)) ?? { v: 0, ids: new Set<string>() };
+        e.v += t.calls;
+        e.ids.add(t.name);
+        by.set(toolName(t.name), e);
+      }
+    return by;
+  };
+  const [mine, theirs] = [calls(ps), calls(vs ? [vs] : [])];
+  const unsaid = (p: Person | undefined) => (p && p.allTools >= 12 ? null : 0);
+  return [...new Set([...mine.keys(), ...theirs.keys()])].map((name) => ({
+    name,
+    title: [...new Set([...(mine.get(name)?.ids ?? []), ...(theirs.get(name)?.ids ?? [])])].join(", "),
+    v: mine.get(name)?.v ?? (ps.length === 1 ? unsaid(ps[0]) : 0),
+    w: vs && (theirs.get(name)?.v ?? unsaid(vs)),
   }));
 }
 function kindRows(ps: Person[]): Row[] {
@@ -260,8 +274,9 @@ function sentRows(ps: Person[], k: "work" | "skills", vs?: Person): Row[] {
   const [mine, theirs] = [add(ps), add(vs ? [vs] : [])];
   return [...new Set([...mine.keys(), ...theirs.keys()])].map((name) => ({
     name,
-    v: mine.get(name) ?? 0,
-    w: vs && (theirs.get(name) ?? 0),
+    v: mine.get(name) ?? (mine.size ? 0 : null),
+    // Nothing sent at all isn't none.
+    w: vs && (theirs.get(name) ?? (theirs.size ? 0 : null)),
   }));
 }
 /** The plan a person's week is read from: the one with most of it used, of those that say. */
@@ -301,7 +316,7 @@ function Plans({ b, agent }: { b: Book; agent?: string }) {
             <span>
               <i style={{ height: `${Math.min(100, s.used ?? 0)}%` }} />
             </span>
-            {p.name.slice(0, 2).toUpperCase()}
+            {p.initials}
           </a>
         ))}
       </div>

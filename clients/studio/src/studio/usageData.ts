@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, browse, keptBrowse } from "../memory/api";
 import { optionsOf, setOptions, useChoice, useOption } from "../memory/hashOptions";
 import type { Selection } from "../memory/types";
-import { harnessName } from "./harness";
+import { harnessName, NAMES } from "./harness";
 import { versionOf } from "./modelMark";
 import { personLabel } from "./sessionTable";
 import type { Named } from "./traceStats";
@@ -83,6 +83,8 @@ type Run = {
 export type Person = {
   user: string;
   name: string;
+  /** Two letters for their picture, no one else's here. */
+  initials: string;
   /** Their place in the answer: their colour, whatever the page is narrowed to. */
   i: number;
   sessions: number;
@@ -92,6 +94,8 @@ export type Person = {
   runs: Run[];
   prs: PrCell[];
   tools: { name: string; calls: number; errors: number }[];
+  /** How many the answer listed, those left out here too. */
+  allTools: number;
   kinds: (Named & { sessions: number })[];
   /** By type of work: turns, and the tokens in them. */
   work: { name: string; turns: number; tokens: number }[];
@@ -108,18 +112,63 @@ export type Book = {
   first: number;
   names: Record<Dim, string[]>;
   people: Person[];
+  /** Sessions opened by scripts and test runs, which nothing here counts. */
+  scripts: number;
+  /** The folders "Other folders" stands for. */
+  folders: string[];
 };
 
 export const sum = <T>(xs: T[], f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0);
 
 /** A repository as the pages call it: its own name, without whose it is. */
 const NO_REPO = "Repo not known";
+/** Work outside a git checkout is named by its folder. One seen in passing is no repository to read figures by: those
+ * are one row. */
+export const FOLDERS = "Other folders";
+/** The fewest sessions, for each 30 days, that make a name a place someone works; with a pull request, a third. */
+const PLACE_MIN = 10;
 const repoName = (r: string) => (r ? (r.split("/").pop() ?? r) : NO_REPO);
 
 /** People's first names; two people of one first name are told apart by the rest of their id. */
 function peopleNames(ids: string[]): string[] {
   const first = ids.map(personLabel);
   return ids.map((id, i) => (first.filter((n) => n === first[i]).length > 1 ? (id.split("@")[0] ?? id) : first[i]!));
+}
+
+/** Two letters for each person: the first two of their name, or where others share those, the first and the one that
+ * tells them apart. */
+export function initialsOf(names: string[]): string[] {
+  const two = (n: string) => n.slice(0, 2).toUpperCase();
+  const out: string[] = [];
+  names.forEach((n, i) => {
+    const alike = names.filter((x, j) => j !== i && two(x) === two(n));
+    const taken = (s: string) => out.includes(s);
+    const own = [...n.slice(1)].map((c, at) => ({ c, at: at + 1 })).filter(({ c, at }) => /\p{L}|\d/u.test(c) && alike.every((x) => x[at]?.toLowerCase() !== c.toLowerCase()));
+    const pick = alike.length ? own.map(({ c }) => (n[0]! + c).toUpperCase()).find((s) => !taken(s) && !names.some((x) => two(x) === s)) : undefined;
+    out.push(pick ?? two(n));
+  });
+  return out;
+}
+
+/** What the clients that open sessions under another name than their agent's are. */
+const CLIENTS: Record<string, string> = {
+  "claude-code-desktop": "Claude Code",
+  "codex desktop": "Codex",
+  "codex-mcp-client": "Codex",
+  grokbot: "Grok Bot",
+  "openai-mcp": "ChatGPT",
+  chatgpt: "ChatGPT",
+  "claude-ai": "Claude app",
+  "claude-user": "Claude app",
+  "claude-cowork": "Claude Cowork",
+  cowork: "Claude Cowork",
+};
+const agentName = (h: string) => CLIENTS[h.toLowerCase()] ?? (harnessName(h) || "Unknown agent");
+/** The clients that are no agent anyone works in: an HTTP library, a test run, the plugin's own calls. Known by what
+ * they lack: a name we know, and any use of a model. */
+function scriptsOf(a: Answer): Set<number> {
+  const used = new Set(a.people.flatMap((p) => p.use.map((c) => c[3])));
+  return new Set(a.harnesses.flatMap((h, i) => (h && !NAMES[h] && !CLIENTS[h.toLowerCase()] && !used.has(i) ? [i] : [])));
 }
 
 /** Names as they are shown, those shown alike made one, in order of the tokens behind them; and where each went. */
@@ -130,6 +179,9 @@ function ranked(raw: string[], tokens: number[], say: (n: string) => string): { 
   const names = [...by].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([n]) => n);
   return { names, to: said.map((n) => names.indexOf(n)) };
 }
+
+/** Tools an agent's app calls to run itself (its task list, loading tools, waiting), not to do the work. */
+const HOUSEKEEPING = /^(mcp__ccd_.*|ToolSearch|TodoWrite|Task(Create|Update|List|Get|Stop|Output)|ScheduleWakeup|Monitor|update_plan|wait_agent)$/;
 
 /** What each kind of work is called (CodeBurn's names for them). */
 const WORK: Record<string, string> = {
@@ -174,7 +226,22 @@ function byName<T extends { name: string }>(rows: T[], add: (to: T, r: T) => voi
   return [...out.values()];
 }
 
-export function bookOf(a: Answer): Book {
+export function bookOf(all: Answer): Book {
+  const scripts = scriptsOf(all);
+  const a: Answer = {
+    ...all,
+    people: all.people
+      .map((p) => {
+        const runs = p.runs.filter((r) => !scripts.has(r[2]));
+        const gone = p.sessions - sum(runs, (r) => r[3]);
+        return gone > 0 ? { ...p, runs, sessions: p.sessions - gone, prs: p.prs.filter((x) => !scripts.has(x.harness)) } : p;
+      })
+      .filter((p) => p.sessions || p.use.length || p.plans?.length || p.work?.length),
+  };
+  const ran = a.repos.map((_, i) => sum(a.people, (p) => sum(p.runs.filter((r) => r[1] === i), (r) => r[3])));
+  const landed = new Set(a.people.flatMap((p) => p.prs.map((x) => x.repo)));
+  const enough = Math.max(3, (PLACE_MIN * Math.min(a.days, 30)) / 30);
+  const passing = new Set(a.repos.filter((r, i) => r && ran[i]! < (landed.has(i) ? Math.min(3, enough) : enough)));
   const tokens = (at: 1 | 2 | 3, n: number) => {
     const t = new Array<number>(n).fill(0);
     for (const p of a.people) for (const c of p.use) t[c[at]] = (t[c[at]] ?? 0) + c[4];
@@ -182,21 +249,26 @@ export function bookOf(a: Answer): Book {
   };
   const model = ranked(a.models, tokens(1, a.models.length), versionOf);
   // Two owners' repositories of one name keep their whole names.
-  const short = a.repos.map(repoName);
+  const placed = a.repos.filter((r) => !passing.has(r));
+  const short = placed.map(repoName);
   const repo = ranked(a.repos, tokens(2, a.repos.length), (r) =>
-    short.filter((s) => s === repoName(r)).length > 1 ? r : repoName(r),
+    passing.has(r) ? FOLDERS : short.filter((s) => s === repoName(r)).length > 1 ? r : repoName(r),
   );
-  const harness = ranked(a.harnesses, tokens(3, a.harnesses.length), (h) => harnessName(h) || "Unknown agent");
+  const harness = ranked(a.harnesses, tokens(3, a.harnesses.length), agentName);
   const names = peopleNames(a.people.map((p) => p.user));
+  const initials = initialsOf(names);
   return {
     of: a.of,
     days: a.days,
     at: a.at,
     first: Date.parse(`${a.first_day}T00:00:00Z`),
-    names: { model: model.names, repo: repo.names, harness: harness.names },
+    names: { model: model.names, repo: repo.names, harness: harness.names.filter((n) => all.harnesses.some((h, i) => !scripts.has(i) && agentName(h) === n)) },
+    scripts: sum(all.people, (p) => p.sessions) - sum(a.people, (p) => p.sessions),
+    folders: [...passing],
     people: a.people.map((p, i) => ({
       user: p.user,
       name: names[i]!,
+      initials: initials[i]!,
       i,
       sessions: p.sessions,
       withUsage: p.with_usage,
@@ -226,7 +298,8 @@ export function bookOf(a: Answer): Book {
         known: known ?? null,
       })),
       prs: p.prs.map((x) => ({ ...x, repo: repo.to[x.repo]!, harness: harness.to[x.harness]! })),
-      tools: p.tools,
+      tools: p.tools.filter((t) => !HOUSEKEEPING.test(t.name)),
+      allTools: p.tools.length,
       kinds: p.kinds,
       work: byName(
         (p.work ?? []).map(([, k, turns, tokens]) => ({ name: WORK[k] ?? k, turns, tokens })),
@@ -280,7 +353,7 @@ export function splitBy(ps: Person[], d: Dim, f: Filter, unit: Unit, b: Book): n
 /** The names of a dimension a person's sessions ran in, most used first. Sessions that say no repository aren't in
  * one together, so that isn't a name here. */
 export const namesOf = (p: Person, d: "repo" | "harness", b: Book) =>
-  [...new Set([...p.runs, ...p.use].map((r) => r[d]))].sort((x, y) => x - y).map((i) => b.names[d][i]!).filter((n) => n !== NO_REPO);
+  [...new Set([...p.runs, ...p.use].map((r) => r[d]))].sort((x, y) => x - y).map((i) => b.names[d][i]!).filter((n) => n !== NO_REPO && n !== FOLDERS);
 
 /* ---------- Figures ---------- */
 

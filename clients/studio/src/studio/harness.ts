@@ -4,7 +4,7 @@
 import { plain } from "../memory/held";
 
 /** Each agent's name as people say it, as the client's `Harness::label` gives it. */
-const NAMES: Record<string, string> = {
+export const NAMES: Record<string, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   gemini: "Gemini CLI",
