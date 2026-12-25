@@ -742,6 +742,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::ENDING_CHECKS.clone()));
     metrics.register(Box::new(crate::metrics::UNNAMED_FILES.clone()));
     metrics.register(Box::new(crate::metrics::UNNAMED_TABLES.clone()));
+    metrics.register(Box::new(crate::metrics::UNNAMED_DELETED.clone()));
     metrics.register(Box::new(crate::metrics::LEDGER_COMPACTION_FAILURES.clone()));
     metrics.register(Box::new(
         crate::metrics::LEDGER_COMPACTION_CLI_NEEDED.clone(),
