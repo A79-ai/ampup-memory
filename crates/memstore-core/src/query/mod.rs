@@ -2214,6 +2214,9 @@ impl Exec<'_> {
                     "source": r.source, "occurred_at": schema::format_instant(r.occurred_at),
                     "about": r.about, "text": r.text,
                 });
+                if let Some(s) = crate::source_sent(&r.source) {
+                    v["source_sent"] = json!(s);
+                }
                 if r.shown != (0, r.chunks - 1) {
                     v["chunks"] = json!(r.chunks);
                     v["shown"] = json!(format!(
@@ -3099,6 +3102,9 @@ fn hit_json(
         "source": p.source, "occurred_at": schema::format_instant(p.occurred_at),
         "about": p.about,
     });
+    if let Some(s) = crate::source_sent(&p.source) {
+        v["source_sent"] = json!(s);
+    }
     if let Some(t) = titles.get(&p.episode_id).filter(|t| !t.is_empty()) {
         v["title"] = json!(t);
     }

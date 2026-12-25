@@ -35,6 +35,15 @@ use crate::{Principal, Store, search};
 /// `fact`, which no option asks for: asking for none of these kinds is what brings the graph rows.
 pub(super) const KINDS: [&str; 6] = ["pr", "ticket", "thread", "session", "advice", "skill"];
 
+/// The episode a fact is from, as a search's fact row names it (`source`), with the name its caller gave it.
+pub(super) fn cited(episode_id: &str, source: &str, occurred_at: i64) -> Value {
+    let mut v = json!({"episode_id": episode_id, "source": source, "occurred_at": occurred_at});
+    if let Some(s) = crate::source_sent(source) {
+        v["source_sent"] = json!(s);
+    }
+    v
+}
+
 /// An item: one episode the search found by its source text or by name, as one row of its kind.
 #[derive(Clone, Debug)]
 pub(super) struct Item {
@@ -72,6 +81,9 @@ impl Item {
             "occurred_at": self.occurred_at, "title": self.title, "text": self.text,
             "score": self.score,
         });
+        if let Some(s) = crate::source_sent(&self.source) {
+            v["source_sent"] = json!(s);
+        }
         if self.named {
             v["named"] = json!(true);
         }

@@ -139,10 +139,20 @@ With `options` or without, `/search` answers:
 ```json
 {"named": [{"kind": "pr", "title": "…", "episode_id": "…", "source": "github:acme/app#413", "named": true, …}],
  "hits": [{"kind": "fact", "source_kind": "github", …}],
- "passages": [{"kind": "advice", "title": "…", "text": "…", "score": 0.0328, …}],
+ "passages": [{"kind": "advice", "title": "…", "text": "…", "score": 0.0328, …},
+              {"kind": "note", "source": "mcp:remember_memory:service caller:policy:refunds", "source_sent": "policy:refunds", …}],
  "groups": ["advice", "pr", "fact"], "counts": {"fact": 12, "advice": 1, "pr": 2},
  "cursor": "…"}
 ```
+
+A note's `source` is the stored one, which records its author
+(`mcp:remember_memory:service caller:policy:refunds`). `source_sent`, beside it, is the source its caller gave
+`/remember` (`policy:refunds`): read that instead of cutting the prefix off. It comes on the `named` and `passages` rows,
+in a fact row's `source` object, and on `/query`'s passages. It is absent on what no caller named: a connector's or an
+ingested record, and what the memory files under someone's name itself (anything under `memstore:`, and sources that
+start `keep`, `run:`, `advice-trace:` or `close:`). It is cut from `source` at the first `:` after the author, so where a
+keys file or a JWT names a caller by an id with a `:` in it, `source_sent` starts with the rest of that id. Emails and
+service keys' names have none.
 
 `groups` names the kinds, those named first, then the hybrid list's in order of their first row, then `fact`, for a
 page to show a group per kind; `counts` how many rows of each this page answers with. `named`, `passages`, `groups`

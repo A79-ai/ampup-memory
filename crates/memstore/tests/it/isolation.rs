@@ -12027,7 +12027,7 @@ async fn a_note_remembered_over_http_for_me_reaches_no_one_else() {
     };
     let (status, mine) = remember(
         &carol,
-        json!({"source": "notes", "body": "xhttpmine carol keeps her deploy checklist", "for": "me"}),
+        json!({"source": "xhttpmine:diary", "body": "xhttpmine carol keeps her deploy checklist", "for": "me"}),
     )
     .await;
     assert_eq!(status, 200, "{mine}");
@@ -12082,6 +12082,14 @@ async fn a_note_remembered_over_http_for_me_reaches_no_one_else() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    // The name she gave it comes back to her as she gave it, and to nobody who can't read the note (below).
+    let (_, raw) = post(
+        &format!("{url}/search?org=acme"),
+        &carol,
+        &json!({"data": [[0, "xhttpmine deploy checklist", 10]]}),
+    )
+    .await;
+    assert!(raw.contains(r#""source_sent":"xhttpmine:diary""#), "{raw}");
     let text = read(&dave, &mine["episode_id"]).await;
     assert!(
         !text.contains("xhttpmine"),
@@ -12102,10 +12110,10 @@ async fn a_note_remembered_over_http_for_me_reaches_no_one_else() {
     assert_eq!(mine["readers"], "user:carol@acme.com", "{mine}");
     // What was stored, beside what was sent.
     assert_eq!(
-        mine["source"], "mcp:remember_memory:carol@acme.com:notes",
+        mine["source"], "mcp:remember_memory:carol@acme.com:xhttpmine:diary",
         "{mine}"
     );
-    assert_eq!(mine["source_sent"], "notes", "{mine}");
+    assert_eq!(mine["source_sent"], "xhttpmine:diary", "{mine}");
     let (status, v) = remember(
         &carol,
         json!({"source": "notes", "body": "xhttpodd", "for": "everyone"}),
