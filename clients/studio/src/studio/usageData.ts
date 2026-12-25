@@ -12,8 +12,8 @@ import type { Named } from "./traceStats";
 /** `[day, model, repo, harness, tokens, cost_usd, calls]`. */
 type UseCell = [number, number, number, number, number, number | null, number];
 /** `[day, repo, harness, sessions, with_outcome, went_well, graded, stepped_in, lookups, lookups_again, tool_calls,
- * tool_calls_checked, tool_errors]`. */
-type RunCell = [number, number, number, number, number, number, number, number, number, number, number, number, number];
+ * tool_calls_checked, tool_errors, with_usage]`; a server from before doesn't send the last. */
+type RunCell = [...[number, number, number, number, number, number, number, number, number, number, number, number, number], number?];
 type PrCell = {
   /** The same for everyone in the answer who touched it. */
   id: number;
@@ -77,6 +77,8 @@ type Run = {
   again: number;
   checked: number;
   errors: number;
+  /** The sessions whose use is known; null from a server that doesn't say. */
+  known: number | null;
 };
 export type Person = {
   user: string;
@@ -111,7 +113,7 @@ export type Book = {
 export const sum = <T>(xs: T[], f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0);
 
 /** A repository as the pages call it: its own name, without whose it is. */
-const NO_REPO = "No repo";
+const NO_REPO = "Repo not known";
 const repoName = (r: string) => (r ? (r.split("/").pop() ?? r) : NO_REPO);
 
 /** People's first names; two people of one first name are told apart by the rest of their id. */
@@ -208,7 +210,7 @@ export function bookOf(a: Answer): Book {
         tokens: t,
         cost,
       })),
-      runs: p.runs.map(([day, r, h, sessions, withOutcome, wentWell, graded, steppedIn, lookups, again, , checked, errors]) => ({
+      runs: p.runs.map(([day, r, h, sessions, withOutcome, wentWell, graded, steppedIn, lookups, again, , checked, errors, known]) => ({
         day,
         repo: repo.to[r]!,
         harness: harness.to[h]!,
@@ -221,6 +223,7 @@ export function bookOf(a: Answer): Book {
         again,
         checked,
         errors,
+        known: known ?? null,
       })),
       prs: p.prs.map((x) => ({ ...x, repo: repo.to[x.repo]!, harness: harness.to[x.harness]! })),
       tools: p.tools,
@@ -288,6 +291,37 @@ export const CALLS_MIN = 50;
 const UNPRICED_MAX = 0.05;
 /** The least of someone's sessions whose use is known, for the same. */
 const KNOWN_MIN = 0.9;
+/** The least of the merged pull requests whose CI or reviews are known, for a rate to speak for the rest. */
+const HEARD_MIN = 0.2;
+/** The least of a period's sessions whose use is known for it to be compared with another, and how far apart the two
+ * periods' shares may be: past that, a change in the count is mostly a change in the counting. */
+const COMPARE_MIN = 0.5;
+const COMPARE_APART = 0.15;
+
+/** The sessions whose agent can say what it used, and how many of them did; null where the server doesn't say. An
+ * agent none of whose sessions ever did (a chat app reading the memory) can't. */
+export function counting(b: Book, ps: Person[], f: Filter): { sessions: number; known: number } | null {
+  const can = new Set(b.people.flatMap((p) => p.runs.filter((r) => r.known).map((r) => r.harness)));
+  const { model: _, ...all } = f;
+  const runs = ps.flatMap((p) => p.runs.filter((r) => kept(r, all)));
+  if (runs.some((r) => r.known == null)) return null;
+  const able = runs.filter((r) => can.has(r.harness));
+  return { sessions: sum(able, (r) => r.sessions), known: sum(able, (r) => r.known!) };
+}
+/** Whether someone's use is counted short: too many of their sessions haven't said what they used, and their own
+ * machine hasn't sent its count. What is shown of it is the least it was. */
+export function short(b: Book, ps: Person[], f: Filter): boolean {
+  return ps.some((p) => {
+    const c = counting(b, [p], f);
+    return !!c && c.known < c.sessions * KNOWN_MIN;
+  });
+}
+/** Whether two periods were counted alike, so that a change between them is one in what was used. */
+export function comparable(now: ReturnType<typeof counting>, was: ReturnType<typeof counting>): boolean {
+  if (!now?.sessions || !was?.sessions) return false;
+  const [a, z] = [now.known / now.sessions, was.known / was.sessions];
+  return Math.min(a, z) >= COMPARE_MIN && Math.abs(a - z) <= COMPARE_APART;
+}
 
 /** How some people's sessions went. A figure with too little behind it is null. */
 export type Side = {
@@ -302,10 +336,14 @@ export type Side = {
   perPr: number | null;
   again: number | null;
   errors: number | null;
+  /** How many people `perPr` is over: those whose cost is known. */
+  costed: number;
+  /** The sessions `stepped` is over. */
+  graded: number;
   /** Enough merged, but too much of the use has no price, or was never counted, for a cost each. */
   noPrice?: boolean;
 };
-export function sideOf(name: string, ps: Person[], f: Filter): Side {
+export function sideOf(name: string, ps: Person[], f: Filter, b: Book): Side {
   // A session can use several models, so how it went is never split by one.
   const { model: _, ...all } = f;
   const runs = ps.flatMap((p) => p.runs.filter((r) => kept(r, all)));
@@ -321,8 +359,13 @@ export function sideOf(name: string, ps: Person[], f: Filter): Side {
   const reviewed = prs.filter((p) => p.rounds != null);
   // What a merged PR cost is over the people whose use is known and has a price: their PRs, and their spend.
   const priced = ps.filter(
-    (p) => p.withUsage >= p.sessions * KNOWN_MIN && unpriced([p], all) <= UNPRICED_MAX && total([p], all, "spend") > 0,
+    (p) => {
+      const c = counting(b, [p], all) ?? { sessions: p.sessions, known: p.withUsage };
+      return c.known >= c.sessions * KNOWN_MIN && unpriced([p], all) <= UNPRICED_MAX && total([p], all, "spend") > 0;
+    },
   );
+  const heard = (n: number) => n >= merged * HEARD_MIN;
+  const graded = sum(runs, (r) => r.graded);
   const pricedMerged = prsOf(priced).filter((r) => r.merged).length;
   return {
     name,
@@ -330,9 +373,11 @@ export function sideOf(name: string, ps: Person[], f: Filter): Side {
     merged,
     well: rate(sum(runs, (r) => r.wentWell), sum(runs, (r) => r.withOutcome)),
     kept: rate(settled.filter((p) => p.state === "merged").length, settled.length),
-    green: rate(ci.filter((p) => p.ci_green).length, ci.length),
-    rounds: rate(sum(reviewed, (p) => p.rounds!), reviewed.length),
-    stepped: rate(sum(runs, (r) => r.steppedIn), sum(runs, (r) => r.graded)),
+    green: heard(ci.length) ? rate(ci.filter((p) => p.ci_green).length, ci.length) : null,
+    rounds: heard(reviewed.length) ? rate(sum(reviewed, (p) => p.rounds!), reviewed.length) : null,
+    stepped: rate(sum(runs, (r) => r.steppedIn), graded),
+    graded,
+    costed: priced.length,
     perPr: rate(total(priced, all, "spend"), pricedMerged),
     noPrice: pricedMerged < RATE_MIN && merged >= RATE_MIN,
     again: rate(sum(runs, (r) => r.again), sum(runs, (r) => r.lookups), CALLS_MIN),
@@ -344,7 +389,8 @@ const FIGURES = ["well", "kept", "green", "rounds", "stepped", "perPr", "again",
 /** The team's middle person on each figure: none where fewer than three have it, so a "median" is never one
  * teammate's own. */
 export function medianOf(sides: Side[]): Side {
-  const out = { name: "Team median", sessions: 0, merged: 0 } as Side;
+  // Its sessions are everyone's: it stands on all of them.
+  const out = { name: "Team median", sessions: sum(sides, (s) => s.sessions), merged: 0, graded: 0, costed: 0 } as Side;
   for (const k of FIGURES) {
     const v = sides.map((s) => s[k]).filter((x) => x != null).sort((a, b) => a - b);
     const m = v.length >> 1;
