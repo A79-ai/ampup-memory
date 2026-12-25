@@ -9918,3 +9918,105 @@ async fn a_local_file_left_half_replaced_goes_with_a_forget() {
     store.purge_retracted_in(&acme.namespace()).await.unwrap();
     assert_eq!(text(), Vec::<PathBuf>::new(), "after a forget");
 }
+
+/// A save held up as its commit is sent, for longer than any grace, while another store trims the same table and
+/// sweeps what no snapshot names: the table is read whole afterwards, with the save's row in it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_held_while_a_local_table_is_swept_leaves_it_readable() {
+    let acme = Scope::org("acme").unwrap();
+    // A note and a fact of it, each under a source of its own.
+    let save = async |store: &Store, scope: &Scope, tag: &str| {
+        let note = Episode::new(&format!("note:{tag}"), tag.as_bytes(), &["*"]);
+        let fact = Fact::new(&format!("deal:{tag}"), "owner", tag).from_episodes(&[&note]);
+        store.commit(scope, "test", &[note], &[fact]).await.unwrap();
+    };
+    for table in [memstore::EPISODES, memstore::FACTS] {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = platform::local_dir(dir.path()).await.unwrap();
+        let plain = Store::new(catalog.clone());
+        let served = Arc::new(DemoteMidForget {
+            inner: catalog.clone(),
+            store: plain.clone(),
+            armed: Default::default(),
+            rewrite: Default::default(),
+            leaves: Default::default(),
+            panics: Default::default(),
+            compacts: Default::default(),
+            holds: Default::default(),
+            refuses: Default::default(),
+            stalls: Default::default(),
+            late: Default::default(),
+            made: Default::default(),
+            dropped: Default::default(),
+            gone: Default::default(),
+            absent: Default::default(),
+            after: Default::default(),
+            resends: Default::default(),
+            waits: Default::default(),
+        });
+        plain.ensure_scope(&acme).await.unwrap();
+        for tag in ["one", "two"] {
+            save(&plain, &acme, tag).await;
+        }
+
+        let ident = TableIdent::new(NamespaceIdent::new(acme.namespace()), table.into());
+        let (reached, held) = tokio::sync::oneshot::channel();
+        let (go, told) = tokio::sync::oneshot::channel();
+        let ns = ident.namespace().clone();
+        let hold = Held {
+            ns,
+            reached,
+            go: told,
+        };
+        *served.late.lock().unwrap() = Some((table, 1, hold));
+        let (store, scope) = (Store::new(served.clone()), acme.clone());
+        let late = tokio::spawn(async move { save(&store, &scope, "late").await });
+        held.await.unwrap();
+
+        // The manifest lists in the table's folder, and which of them its snapshots name.
+        let lists = async || {
+            let t = catalog.load_table(&ident).await.unwrap();
+            let at = t.metadata().location().trim_start_matches("file://");
+            let there: HashSet<PathBuf> = std::fs::read_dir(format!("{at}/metadata"))
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("snap-")
+                })
+                .collect();
+            let named: HashSet<PathBuf> = (t.metadata().snapshots())
+                .map(|s| PathBuf::from(s.manifest_list().trim_start_matches("file://")))
+                .collect();
+            (there, named)
+        };
+        let (there, named) = lists().await;
+        let its: Vec<PathBuf> = there.difference(&named).cloned().collect();
+        assert_eq!(its.len(), 1, "the held save's list");
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 86400);
+        for p in &there {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(long_ago).unwrap();
+        }
+        let other = Store::new(catalog.clone());
+        other.trim_listed(Some(&acme), &[table], 10).await.unwrap();
+        assert!(!its[0].exists(), "{table}: nothing was swept");
+        go.send(()).unwrap();
+        late.await.unwrap();
+
+        let (there, named) = lists().await;
+        let missing: Vec<_> = named.difference(&there).collect();
+        assert!(
+            missing.is_empty(),
+            "{table} names what was swept: {missing:?}"
+        );
+        let after = Store::new(catalog.clone());
+        let notes = after.current_episodes(&acme).await.unwrap();
+        assert_eq!(notes.len(), 3, "{table}");
+        let me = memstore::Principal::new("alice@acme.com", &[]);
+        let facts = after.read(&acme, &me, None).await.unwrap();
+        assert_eq!(facts.len(), 3, "{table}");
+    }
+}
