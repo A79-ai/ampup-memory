@@ -228,7 +228,11 @@ pub(crate) fn write_private(name: &str, text: &str) -> Result<()> {
 
 /// Held while a sign-in is renewed: the hooks and `memstore mcp` are separate processes that renew the same
 /// sign-in, and a refresh token used twice (where the provider rotates them) can sign the person out everywhere.
-fn renewal_lock() -> Result<std::fs::File> {
+///
+/// Waited for without holding up the thread: two sends of one process may renew at once, and the one that has the lock
+/// needs the thread to finish. Not longer than [`RENEWAL_WAIT`]: past it the send is tried again later, as when the
+/// provider can't be reached.
+async fn renewal_lock() -> Result<std::fs::File> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir)?;
     let mut opts = std::fs::OpenOptions::new();
@@ -236,9 +240,24 @@ fn renewal_lock() -> Result<std::fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let f = opts.open(dir.join("credentials.lock"))?;
-    f.lock()?;
-    Ok(f)
+    let began = std::time::Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            Err(std::fs::TryLockError::WouldBlock) if began.elapsed() >= RENEWAL_WAIT => {
+                let why = "another process is still renewing the sign-in".to_string();
+                return Err(Unreached(why, None, Gone::Other).into());
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
 }
+
+/// How long a send waits for another's renewal of the sign-in ([`renewal_lock`]).
+const RENEWAL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One server's sign-in, in `credentials.json`: a person's tokens from the identity provider, or an
 /// API key.
@@ -741,7 +760,7 @@ impl Credentials {
         if self.expires_at > now() + 60 {
             return Ok(self.current());
         }
-        let _held = renewal_lock()?;
+        let _held = renewal_lock().await?;
         // Another process may have renewed while this one waited, or since this one read the file (a
         // long-lived `memstore mcp`): take its sign-in, renewed or not, so its refresh token is the newest.
         if let Some(mut disk) = credential_file()?.remove(&self.server) {
