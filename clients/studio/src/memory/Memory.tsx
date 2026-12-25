@@ -364,6 +364,8 @@ type Section =
   | "tools"
   | "goals"
   | "context";
+/** The pages under Home's Usage tab. */
+const USAGE: Section[] = ["usage", "team-usage", "person-usage"];
 /** The sections only the org's admins see. Advice is everyone's: a member sees the counts and their own sessions. */
 const ADMIN: Section[] = ["gaps", "branches", "owners", "team-usage", "person-usage"];
 /**
@@ -505,13 +507,14 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         to: { kind: "about" },
         reads: true,
       },
-      // What the reader's own agents used, and how it went.
+      // What the reader's own agents used, and how it went: Home's Usage tab, lit as Home.
       {
         id: "usage",
         label: "Your usage",
         icon: "pulse",
         to: { kind: "usage" },
         reads: true,
+        hide: true,
       },
       // What paired apps asked to remember, waiting for the person's approval: a local memory's.
       {
@@ -635,13 +638,15 @@ const SECTIONS: { group: string; items: Item[] }[] = [
   {
     group: "Impact",
     items: [
-      // What everyone's agents use and how it goes, person by person; one person's page is lit as it.
+      // What everyone's agents use and how it goes, person by person, and one person's page: an admin's Usage tab on
+      // Home, lit as Home.
       {
         id: "team-usage",
         label: "Team usage",
         icon: "pulse",
         to: { kind: "team-usage" },
         reads: true,
+        hide: true,
       },
       {
         id: "person-usage",
@@ -945,8 +950,8 @@ export function MemoryStudio({
       ? "explorer"
       : section === "learned"
           ? "advice"
-          : section === "person-usage"
-            ? "team-usage"
+          : USAGE.includes(section)
+            ? "home"
           : section === "repo-skills" || section === "skill-proposals"
             ? "skills"
             : section;
@@ -1131,6 +1136,7 @@ export function MemoryStudio({
   const navigationKey = JSON.stringify([
     listed.map((g) => [g.group, g.items.map((i) => [i.id, toHash(i.to)])]),
     lit,
+    section,
     typeCount,
     waiting,
   ]);
@@ -1152,10 +1158,27 @@ export function MemoryStudio({
                 : undefined,
         })),
       })),
-      open: lit,
+      open: USAGE.includes(section) ? section : lit,
     });
     // `visible` is rebuilt every render: its key says when it changed.
   }, [navigationKey, onNavigation]);
+
+  // Home's two tabs. Usage is the reader's own; an admin's opens on everyone's, which is the whole org's alone.
+  const has = (id: Section) => visible.some((g) => g.items.some((i) => i.id === id));
+  const homeTabs = has("home") && has("usage") && (
+    <nav className="hm-tabs" aria-label="Overview">
+      {(
+        [
+          ["Overview", { kind: "home" }, section === "home"],
+          ["Usage", { kind: has("team-usage") && !sel.team ? "team-usage" : "usage" }, USAGE.includes(section)],
+        ] as [string, Focus, boolean][]
+      ).map(([label, to, on]) => (
+        <a key={label} href={toHash(to)} aria-current={on ? "page" : undefined}>
+          {label}
+        </a>
+      ))}
+    </nav>
+  );
 
   const nav = hostNav ? (
     pickersIn ? (
@@ -1666,14 +1689,20 @@ export function MemoryStudio({
             ) : section === "about" ? (
               <AboutYouPage key={selKey} sel={sel} />
             ) : section === "team-usage" ? (
-              <TeamUsage key={selKey} sel={sel} />
+              <>
+                {homeTabs}
+                <TeamUsage key={selKey} sel={sel} />
+              </>
             ) : section === "usage" || section === "person-usage" ? (
-              <PersonUsage
-                key={selKey}
-                sel={sel}
-                person={focus?.kind === "usage" ? focus.person : undefined}
-                me={me?.user}
-              />
+              <>
+                {homeTabs}
+                <PersonUsage
+                  key={selKey}
+                  sel={sel}
+                  person={focus?.kind === "usage" ? focus.person : undefined}
+                  me={me?.user}
+                />
+              </>
             ) : section === "import" ? (
               <div className="import-page">
                 <h2>Import</h2>
@@ -1696,6 +1725,7 @@ export function MemoryStudio({
             ) : section === "home" ? (
               <Home
                 key={selKey}
+                tabs={homeTabs}
                 sel={sel}
                 scope={sel.team ? `Team ${sel.team}` : orgLabel || org}
                 me={me?.user}

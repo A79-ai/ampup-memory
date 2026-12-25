@@ -506,14 +506,14 @@ export type View = ReturnType<typeof useView>;
 
 /** The options a move between these pages keeps. */
 const KEEP = ["days", "unit", "model", "repo", "agent"];
-/** A person's page, or two people's beside each other; with no person, the team's. What the page is narrowed to
- * goes with it, unless `plain`. */
-export function usageLink(user?: string, vs?: string, plain?: boolean): string {
+/** A person's page, or two people's beside each other; with no person, the team's, or for `own` the reader's. What the
+ * page is narrowed to goes with it, unless `plain`. */
+export function usageLink(user?: string, vs?: string, plain?: boolean, own?: boolean): string {
   const now = optionsOf(location.hash);
   const o = new URLSearchParams(plain ? [] : [...now].filter(([k]) => KEEP.includes(k)));
   if (vs) o.set("vs", vs);
   o.sort();
-  return `#/${user ? `usage/${encodeURIComponent(user)}` : "team-usage"}${o.size ? `?${o}` : ""}`;
+  return `#/${user ? `usage/${encodeURIComponent(user)}` : own ? "usage" : "team-usage"}${o.size ? `?${o}` : ""}`;
 }
 
 export type Loaded = {
