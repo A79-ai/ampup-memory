@@ -17301,8 +17301,8 @@ async fn commit_files(
         if tagged(&fresh, APPEND_ID_PROP, &append_id) {
             return Ok(fresh);
         }
-        // Refused for sure (a 409 with no retry inside the transaction: the table turns them off), so nothing of
-        // this try is referenced: its manifest goes.
+        // Refused for sure (a 409 with no retry inside the transaction: the table turns them off, and the table shows
+        // that it didn't land before), so nothing of this try is referenced: its manifest goes.
         let refused = e.chain().any(|c| {
             c.downcast_ref::<iceberg::Error>()
                 .is_some_and(|ie| ie.kind() == iceberg::ErrorKind::CatalogCommitConflicts)
@@ -17310,7 +17310,8 @@ async fn commit_files(
             .metadata()
             .properties()
             .get(TableProperties::PROPERTY_COMMIT_NUM_RETRIES)
-            .is_some_and(|n| n == "0");
+            .is_some_and(|n| n == "0")
+            && shows_all_since(&fresh, &table);
         if refused {
             let _ = table
                 .file_io()
@@ -17459,6 +17460,22 @@ pub(crate) fn tagged(table: &Table, key: &str, id: &str) -> bool {
             .get(key)
             .is_some_and(|v| v == id)
     })
+}
+
+/// Whether `now` still has every snapshot made since `then`, so that a commit made on `then` that isn't among them
+/// ([`tagged`]) never landed, and nothing names its files. If not, or if the table was made again, it may have landed
+/// and its snapshot been expired since: a request sent twice on its way is refused the second time. Each snapshot takes
+/// the table's next sequence number, so one gone is a number missing.
+fn shows_all_since(now: &Table, then: &Table) -> bool {
+    let (now, then) = (now.metadata(), then.metadata());
+    let made = now.last_sequence_number() - then.last_sequence_number();
+    let kept = now
+        .snapshots()
+        .filter(|s| s.sequence_number() > then.last_sequence_number())
+        .count();
+    now.uuid() == then.uuid()
+        && now.format_version() != FormatVersion::V1 // numbers none of them
+        && i64::try_from(kept) == Ok(made)
 }
 
 /// Rows per Parquet row group of a data file we write.

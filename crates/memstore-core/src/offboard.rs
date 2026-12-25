@@ -1718,7 +1718,8 @@ impl Store {
         if has_rewrite(&now, rewrite_id) {
             return Ok(Replaced::Landed);
         }
-        if !refused {
+        // Refused with snapshots gone since: it may have landed, and another rewrite have replaced it.
+        if !refused || !crate::shows_all_since(&now, table) {
             return Ok(Replaced::Unsure(now));
         }
         // Refused for sure (no retry inside the transaction: the copy turns them off): what this try wrote goes,
