@@ -493,7 +493,7 @@ async fn a_call_logged_as_its_run_is_forgotten_is_not_kept() {
         std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
         std::env::set_var("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0");
-        let held = format!("train_log_hold={}", hold.display());
+        let held = format!("train_log_hold={};reads_apart_ms=50", hold.display());
         std::env::set_var("AMPUP_MEMORY_TEST", held);
     }
     let store = crate::local_store(&dir.path().join("store")).await;

@@ -9108,6 +9108,15 @@ fn judge_again(v: &str) -> bool {
 /// them, so they cost the catalog at most 12 a minute, however many there are.
 const READS_APART: Duration = Duration::from_secs(5);
 
+/// [`READS_APART`], or what a test sets as `reads_apart_ms` (debug builds only).
+fn reads_apart() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = crate::settings::test("reads_apart_ms") {
+        return Duration::from_millis(ms.parse().expect("reads_apart_ms: a number"));
+    }
+    READS_APART
+}
+
 /// A first index's sessions graded and judged at once by a sweep, at most ([`grade_and_judge`]).
 const SETTLE_PARALLEL: usize = 8;
 
@@ -9215,7 +9224,7 @@ pub async fn sweep(
     idle: Duration,
     signed: impl Fn(&str) -> String,
 ) -> Result<Swept> {
-    let store = &store.reads_apart(READS_APART);
+    let store = &store.reads_apart(reads_apart());
     let mut done = Swept::default();
     let decider = crate::decide::Decider::from_env().unwrap_or_else(|e| {
         eprintln!("sessions {scope}: no decisions model: {e:#}");
