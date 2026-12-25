@@ -17,6 +17,7 @@
 //!
 //! The same hourly check keeps the Claude Code plugin current ([`crate::plugin_update`]).
 
+use std::collections::BTreeMap;
 #[cfg(not(windows))]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -117,17 +118,87 @@ fn stamp() -> PathBuf {
     cache_dir().join("update-checked")
 }
 
-/// The newest client release: its tag (`client-v0.1.7`) and version, from GitHub's list of the repository's releases
-/// (its newest 100 releases, server and client together).
-async fn latest() -> Option<(String, (u64, u64, u64))> {
+/// The newest client release after `mine` with a build for this machine: its tag (`client-v0.1.7`).
+///
+/// From the releases page's feed, as install.sh and the npm launcher read it: a page, with no hourly limit, where
+/// GitHub's API allows an address 60 unauthenticated lookups an hour, which an office shares. The API is asked only
+/// where the feed can't be read or names no client release.
+async fn latest(mine: Option<(u64, u64, u64)>) -> Option<String> {
     // A network that drops traffic to GitHub (an engine in a closed network) would hold a sign-in the whole 10 s;
     // a reachable GitHub connects in well under 2 s, so a sign-in there waits at most that long.
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(10))
         .user_agent(crate::naming::CLIENT_BIN)
+        // A release's file is a redirect to it, which is all `has_build` asks.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
+    let Some(tags) = from_feed(&http).await else {
+        let (tag, v) = from_api(&http).await?;
+        return (Some(v) > mine).then_some(tag);
+    };
+    for (v, tag) in tags.into_iter().rev() {
+        if Some(v) <= mine {
+            return None;
+        }
+        // The feed names a tag before its release is built, and one whose build failed.
+        if has_build(&http, &tag).await {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+/// The client releases on the newest page of the feed that has any, lowest first; None where it can't be read or
+/// names none. A page is ten releases, the server's among them.
+async fn from_feed(http: &reqwest::Client) -> Option<BTreeMap<(u64, u64, u64), String>> {
+    const PAGES: usize = 5;
+    let base = format!("https://github.com/{}/releases.atom", repo());
+    let mut url = base.clone();
+    for _ in 0..PAGES {
+        let page = http.get(&url).send().await.ok()?;
+        let page = page.error_for_status().ok()?.text().await.ok()?;
+        let tags: Vec<&str> = page
+            .split("/releases/tag/")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        let clients: BTreeMap<_, _> = tags
+            .iter()
+            .filter_map(|t| Some((version(t.strip_prefix(CLIENT_TAG)?)?, t.to_string())))
+            .collect();
+        if !clients.is_empty() {
+            return Some(clients);
+        }
+        url = format!("{base}?after={}", tags.last()?);
+    }
+    None
+}
+
+/// Whether release `tag` has this machine's build.
+async fn has_build(http: &reqwest::Client, tag: &str) -> bool {
+    let os = match std::env::consts::OS {
+        "macos" => "apple-darwin",
+        "windows" => "pc-windows-msvc",
+        _ => "unknown-linux-gnu",
+    };
+    // Windows on Arm runs the x86_64 build.
+    let arch = match std::env::consts::OS {
+        "windows" => "x86_64",
+        _ => std::env::consts::ARCH,
+    };
+    let url = format!(
+        "https://github.com/{}/releases/download/{tag}/{}-{arch}-{os}.tar.gz",
+        repo(),
+        crate::naming::CLIENT_BIN
+    );
+    let answer = http.head(url).send().await;
+    answer.is_ok_and(|r| r.status().is_success() || r.status().is_redirection())
+}
+
+/// The newest client release by GitHub's API (the repository's newest 100 releases, server and client together).
+async fn from_api(http: &reqwest::Client) -> Option<(String, (u64, u64, u64))> {
     let releases: serde_json::Value = http
         .get(format!(
             "https://api.github.com/repos/{}/releases?per_page=100",
@@ -205,15 +276,12 @@ pub async fn now(current: &str) -> Option<PathBuf> {
         let _ = std::fs::create_dir_all(d);
     }
     let _ = std::fs::write(&stamp, b"");
-    let (tag, newest) = latest().await?;
     // A server release's client (`v0.2.41`) is the client release it was built beside ([`crate::naming::CLIENT_BASE`]).
     let mine = match crate::naming::CLIENT_BASE {
         "" => version(current),
         base => version(base),
     };
-    if Some(newest) <= mine {
-        return None;
-    }
+    let tag = latest(mine).await?;
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     #[cfg(windows)]
