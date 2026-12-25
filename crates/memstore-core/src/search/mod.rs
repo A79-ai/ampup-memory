@@ -838,6 +838,7 @@ pub async fn record_coverage(
     if heads.is_empty() && versions.is_empty() {
         return Ok(());
     }
+    tidy_manifest(&format!("{dir}/manifest.lance")).await;
     if coverage(dir)
         .await?
         .last()
@@ -872,6 +873,79 @@ pub async fn record_coverage(
         Err(e) => return Err(e).context("open index manifest"),
     }
     Ok(())
+}
+
+/// Files of an index manifest past which they are written again as one ([`tidy_manifest`]).
+const MANIFEST_FILES: usize = 32;
+
+/// Joins the files of the index manifest at `uri` once there are more than [`MANIFEST_FILES`], every record kept.
+/// Each update appends its record as a file of its own, and every round reads them all ([`coverage`]): an org's three
+/// indexes had come to 11,856 files, each a request to object storage, every five minutes with nothing to index.
+/// A server that sees the manifest's version move looks at the parts' own before it opens anything ([`recheck`]). A
+/// failure is logged and left for the next update: the records can still be read.
+async fn tidy_manifest(uri: &str) {
+    let tidied = async {
+        let mut ds = match open_ds(uri).await {
+            Ok(d) => d,
+            Err(lance::Error::DatasetNotFound { .. }) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        drop_log_versions(&ds).await;
+        let files = ds.fragments().len();
+        if files <= MANIFEST_FILES {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let options = lance::dataset::optimize::CompactionOptions {
+            num_threads: Some(1),
+            ..Default::default()
+        };
+        lance::dataset::optimize::compact_files(&mut ds, options, None).await?;
+        eprintln!(
+            "memstore: joined the {files} files of {uri} into {} in {} ms",
+            ds.fragments().len(),
+            started.elapsed().as_millis()
+        );
+        anyhow::Ok(())
+    };
+    if let Err(e) = tidied.await {
+        eprintln!("memstore: the files of {uri} not joined: {e:#}");
+    }
+}
+
+/// Deletes the versions of an index's manifest or progress record (`staged.lance`) made more than
+/// [`keep_versions_secs`] ago, and the files only they used, at most once in that time per dataset. Every update leaves
+/// one or two behind, which nothing reads again. Called before the write that replaces the newest version, which is
+/// always kept: a reader part way through it still finds its files.
+async fn drop_log_versions(ds: &Dataset) {
+    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::LazyLock::new(Default::default);
+    let keep = keep_versions_secs();
+    {
+        let mut last = LAST.lock().unwrap();
+        if last
+            .get(ds.uri())
+            .is_some_and(|t| t.elapsed().as_secs() < keep)
+        {
+            return;
+        }
+        last.insert(ds.uri().to_string(), std::time::Instant::now());
+    }
+    let policy = lance::dataset::cleanup::CleanupPolicy {
+        before_timestamp: Some(chrono::Utc::now() - chrono::Duration::seconds(keep as i64)),
+        error_if_tagged_old_versions: false,
+        ..Default::default()
+    };
+    match ds.cleanup_with_policy(policy).await {
+        Ok(s) if s.old_versions > 0 => eprintln!(
+            "memstore: dropped {} old versions of {} ({} MB)",
+            s.old_versions,
+            ds.uri(),
+            s.bytes_removed >> 20
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("memstore: old versions of {} not dropped: {e:#}", ds.uri()),
+    }
 }
 
 /// The newest update in `records` that covers nothing a snapshot doesn't reach: every head it records is in
@@ -3421,6 +3495,7 @@ impl Progress {
     /// names only marked files, which the next update ignores.
     pub(crate) async fn clear(&self) -> Result<()> {
         if let Ok(d) = crate::search::open_ds(&self.uri).await {
+            drop_log_versions(&d).await;
             retrying(&format!("clear {}", self.uri), || {
                 let d = d.clone();
                 async move { Ok(at_newest(d).await?.delete("true").await?) }
