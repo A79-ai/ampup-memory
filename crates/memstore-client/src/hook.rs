@@ -1036,7 +1036,7 @@ fn said_wait(e: &anyhow::Error) -> Option<u64> {
         .find_map(|c| c.downcast_ref::<Unreached>().and_then(|u| u.1))
 }
 
-fn worth_retrying(e: &anyhow::Error) -> bool {
+pub(crate) fn worth_retrying(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<Unreached>().is_some())
         // The server's session buffer full for now.
         || format!("{e:#}").contains("can't be kept right now")
@@ -1044,7 +1044,7 @@ fn worth_retrying(e: &anyhow::Error) -> bool {
 
 /// Whether `e` is a sign-in its provider won't renew ([`SignedOut`]): nothing gets through until the person signs in
 /// again, and then it does.
-fn signed_out(e: &anyhow::Error) -> bool {
+pub(crate) fn signed_out(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<SignedOut>().is_some())
 }
 

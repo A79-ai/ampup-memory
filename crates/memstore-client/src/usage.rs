@@ -142,10 +142,12 @@ pub async fn run() -> Result<()> {
     }
     let mut state = State::of(&client).await;
     // Asked first: where the org doesn't take it (or its server is from before this), nothing is fetched or read.
-    let takes = client
-        .post("/usage/local", &json!({"check": true}))
-        .await
-        .is_ok_and(|v| v["local_usage"] == true);
+    let takes = match client.post("/usage/local", &json!({"check": true})).await {
+        Ok(v) => v["local_usage"] == true,
+        // Not reached, or signed out: that says nothing of what the org takes.
+        Err(e) if crate::hook::worth_retrying(&e) || crate::hook::signed_out(&e) => return Err(e),
+        Err(_) => false,
+    };
     if state.v["on"] != takes {
         state.v["on"] = json!(takes);
         state.save()?;
