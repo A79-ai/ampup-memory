@@ -24,6 +24,8 @@ use sha2::Digest;
 
 use crate::settings;
 
+mod gateway;
+
 /// The settings of a context.
 pub const KEYS: [&str; 4] = ["server", "org", "team", "user"];
 
@@ -204,22 +206,39 @@ impl Config {
     }
 }
 
-/// Written readable by the owner only: credentials sit beside the config. Written whole to a file of its own and
-/// renamed into place, so a reader (a hook starting while another renews) never sees half a file, and the file
-/// ends up owner-only even if it was looser before.
+/// Replace the whole file so a reader never sees a partial write. Mode 0600 on Unix.
+/// On Windows the new file inherits the directory's ACL.
 pub(crate) fn write_private(name: &str, text: &str) -> Result<()> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir)?;
+    write_private_in(&dir, name, text)
+}
+
+fn write_private_in(dir: &std::path::Path, name: &str, text: &str) -> Result<()> {
     let path = dir.join(name);
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // Unlink a previous writer's leftover without following a link or reusing its permissions.
+    let _ = std::fs::remove_file(&tmp);
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let written = opts
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
-        .and_then(|()| std::fs::rename(&tmp, &path));
+    let mut f = opts.open(&tmp)?;
+    let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    let written = written.and_then(|()| {
+        // A Windows reader can briefly deny replacement. Never delete the destination first.
+        #[cfg(windows)]
+        for _ in 0..5 {
+            match std::fs::rename(&tmp, &path) {
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                result => return result,
+            }
+        }
+        std::fs::rename(&tmp, &path)
+    });
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -240,6 +259,10 @@ async fn renewal_lock() -> Result<std::fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let f = opts.open(dir.join("credentials.lock"))?;
+    lock_file(f).await
+}
+
+async fn lock_file(f: std::fs::File) -> Result<std::fs::File> {
     let began = std::time::Instant::now();
     loop {
         match f.try_lock() {
@@ -284,6 +307,9 @@ pub struct Credentials {
     /// A service caller's key (`msk_...`): sent as it is, never renewed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// The Gateway identity this sign-in made on this machine: it ends when this one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gateway: Option<String>,
     /// Which server these are for: the key in `credentials.json`, `<server>` or, for a sign-in through
     /// an org's own provider (good in that org only), `<server>#<org>`.
     #[serde(skip)]
@@ -291,6 +317,9 @@ pub struct Credentials {
     /// The org these were loaded for ([`Credentials::load_for`]), named in how to sign in again.
     #[serde(skip)]
     for_org: Option<String>,
+    // From this browser sign-in's discovery only. Never pair stored credentials with new metadata.
+    #[serde(skip)]
+    signup: Option<reqwest::Url>,
 }
 
 fn org_key(server: &str, org: &str) -> String {
@@ -342,15 +371,48 @@ impl Credentials {
         write_private("credentials.json", &serde_json::to_string_pretty(&all)?)
     }
 
-    /// Forget every sign-in to `server` (its own and its orgs'); whether there was one.
-    pub fn remove(server: &str) -> Result<bool> {
+    /// Save a new sign-in. One of another person's that it replaces ends, and their Gateway one with it.
+    async fn replace(&mut self) -> Result<()> {
+        let old = {
+            let _held = renewal_lock().await?;
+            let old = credential_file()?.remove(&self.server);
+            if let Some(o) = old.as_ref().filter(|o| o.user == self.user) {
+                self.gateway = o.gateway.clone();
+            }
+            self.save()?;
+            old.filter(|o| o.user != self.user)
+        };
+        if let Some(o) = old
+            && gateway::logout(&self.server, &[o]).await.is_err()
+        {
+            eprintln!("{}", gateway::STUCK);
+        }
+        Ok(())
+    }
+
+    /// Forget every sign-in to `server` (its own and its orgs'), and the Gateway one that came with it; whether
+    /// there was one.
+    pub async fn remove(server: &str) -> Result<bool> {
         let server = server.trim_end_matches('/');
-        let mut all = credential_file()?;
-        let before = all.len();
-        all.retain(|k, _| k != server && !k.starts_with(&format!("{server}#")));
-        let had = all.len() < before;
-        write_private("credentials.json", &serde_json::to_string_pretty(&all)?)?;
-        Ok(had)
+        let mut gone = vec![];
+        {
+            let _held = renewal_lock().await?;
+            let mut all = credential_file()?;
+            all.retain(|k, c| {
+                let end = k == server || k.starts_with(&format!("{server}#"));
+                if end {
+                    gone.push(c.clone());
+                }
+                !end
+            });
+            write_private("credentials.json", &serde_json::to_string_pretty(&all)?)?;
+        }
+        match gateway::logout(server, &gone).await {
+            Ok(false) => {}
+            Ok(true) => println!("Signed out of AmpUp Gateway too."),
+            Err(_) => eprintln!("{}", gateway::STUCK),
+        }
+        Ok(!gone.is_empty())
     }
 
     /// Sign in to `server` with an API key; the server tells who it belongs to.
@@ -372,13 +434,13 @@ impl Credentials {
             r.status()
         );
         let me: Value = r.json().await?;
-        let c = Credentials {
+        let mut c = Credentials {
             user: me["user"].as_str().unwrap_or_default().to_string(),
             api_key: Some(key.to_string()),
             server,
             ..Default::default()
         };
-        c.save()?;
+        c.replace().await?;
         Ok(c)
     }
 }
@@ -412,6 +474,10 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+fn challenge(verifier: &str) -> String {
+    b64(&sha2::Sha256::digest(verifier.as_bytes()))
+}
+
 fn random() -> String {
     format!(
         "{}{}",
@@ -431,7 +497,16 @@ fn http_for(wait: Duration) -> reqwest::Client {
         .expect("http client")
 }
 
-async fn get_json(url: &str) -> Result<Value> {
+// Only for sending an ID token to the console or redeeming a single-use Gateway code.
+fn sign_in_http(wait: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(wait)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+}
+
+async fn get_json(url: &str) -> Result<(reqwest::Url, Value)> {
     let r = http()
         .get(url)
         .send()
@@ -439,7 +514,7 @@ async fn get_json(url: &str) -> Result<Value> {
         .with_context(|| format!("GET {url}"))?;
     let status = r.status();
     anyhow::ensure!(status.is_success(), "GET {url}: HTTP {status}");
-    Ok(r.json().await?)
+    Ok((r.url().clone(), r.json().await?))
 }
 
 /// The claims of a JWT, unverified: only for showing who signed in and when the token expires. The
@@ -529,6 +604,7 @@ pub async fn served_by(server: &str, org: Option<&str>) -> String {
 
 /// Sign in to `server`'s identity provider. Returns who signed in.
 pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credentials> {
+    let mut signup = None;
     let (mut issuer, mut client_id, mut client_secret) = (
         opts.issuer.clone(),
         opts.client_id.clone(),
@@ -568,7 +644,7 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
                 ),
             });
         }
-        let meta = get_json(&url).await.with_context(|| {
+        let (source, meta) = get_json(&url).await.with_context(|| {
             let plugin = crate::local::default_server()
                 .filter(|d| d.trim_end_matches('/') != server.trim_end_matches('/'))
                 .map(|d| format!(" (the plugin's own is {d}: `join --org <org>` signs in to it)"))
@@ -578,6 +654,14 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
                  the memory's server instead{plugin}"
             )
         })?;
+        if opts.issuer.is_none()
+            && opts.client_id.is_none()
+            && opts.client_secret.is_none()
+            && (meta["memstore_org"].is_null() || meta["memstore_auth0_organization"].is_string())
+            && secure_url(server).is_some_and(|s| s.origin() == source.origin())
+        {
+            signup = meta["memstore_signup_url"].as_str().and_then(secure_url);
+        }
         org_provider = meta["memstore_org"].as_str().map(String::from);
         // Only for `--sso`: a sign-in bound to the Organization reaches only people it holds, and an
         // Organization's enterprise connection holds whom the customer says. Everyone else signs in as
@@ -604,7 +688,7 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
         .trim_end_matches('/')
         .to_string();
     let client_id = client_id.context("no client id (--client-id)")?;
-    let oidc = get_json(&format!("{issuer}/.well-known/openid-configuration")).await?;
+    let (_, oidc) = get_json(&format!("{issuer}/.well-known/openid-configuration")).await?;
     let auth_endpoint = oidc["authorization_endpoint"]
         .as_str()
         .context("provider has no authorization_endpoint")?;
@@ -627,7 +711,7 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
         listener.local_addr()?.port()
     );
     let verifier = random();
-    let challenge = b64(&sha2::Sha256::digest(verifier.as_bytes()));
+    let challenge = challenge(&verifier);
     let state = random();
     let google = issuer == "https://accounts.google.com";
     let mut url = reqwest::Url::parse(auth_endpoint)?;
@@ -700,6 +784,8 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
         }
     })?;
     let mut creds = Credentials {
+        for_org: opts.org.clone(),
+        signup,
         issuer: issuer.clone(),
         token_endpoint,
         client_id,
@@ -714,7 +800,7 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
         ..Default::default()
     };
     creds.take(&tokens)?;
-    creds.save()?;
+    creds.replace().await?;
     Ok(creds)
 }
 
@@ -764,9 +850,22 @@ impl Credentials {
         // Another process may have renewed while this one waited, or since this one read the file (a
         // long-lived `memstore mcp`): take its sign-in, renewed or not, so its refresh token is the newest.
         if let Some(mut disk) = credential_file()?.remove(&self.server) {
+            // Only an in-progress browser sign-in is bound to a particular ID token and console.
+            if self.signup.is_some() {
+                anyhow::ensure!(
+                    self.id_token == disk.id_token && disk.api_key.is_none(),
+                    "another sign-in replaced this one"
+                );
+                disk.signup = self.signup.take();
+            }
             disk.server = std::mem::take(&mut self.server);
             disk.for_org = self.for_org.take();
             *self = disk;
+        } else {
+            return Err(SignedOut(format!("not signed in: run {}", self.sign_in_again())).into());
+        }
+        if let Some(k) = &self.api_key {
+            return Ok(k.clone());
         }
         if self.expires_at <= now() + 60 {
             let refresh = self.refresh_token.clone().ok_or_else(|| {
@@ -1017,7 +1116,7 @@ pub async fn call_waiting(
         "no server: `ampup-memory join <url>`, or `ampup-memory config set server <url>`",
     )?;
     let org = ctx.get("org");
-    call_as(server, org, org, ctx.get("team"), method, path, body, wait).await
+    call_as(server, None, org, ctx.get("team"), method, path, body, wait).await
 }
 
 /// A request to `server` as the user signed in to it, selecting `org` and `team`.
@@ -1031,7 +1130,7 @@ pub async fn call_on(
 ) -> Result<Value> {
     call_as(
         server,
-        org,
+        None,
         org,
         team,
         method,
@@ -1042,12 +1141,11 @@ pub async fn call_on(
     .await
 }
 
-/// A request to `server` with the sign-in kept for `signed_in` (an org's own, else the server's), selecting
-/// `org` and `team`: `join` asks who it signed in as before any org is selected, with the sign-in it just made.
+/// During sign-in use the credentials just issued, even if another process signs in meanwhile.
 #[allow(clippy::too_many_arguments)]
 async fn call_as(
     server: &str,
-    signed_in: Option<&str>,
+    login: Option<&Credentials>,
     org: Option<&str>,
     team: Option<&str>,
     method: &str,
@@ -1055,13 +1153,20 @@ async fn call_as(
     body: Option<Value>,
     wait: Duration,
 ) -> Result<Value> {
-    let mut creds = Credentials::load_for(server, signed_in)?.with_context(|| {
-        format!(
-            "not signed in to {server}: run {}",
-            sign_in_hint_for(Some(server), org)
-        )
-    })?;
-    let bearer = creds.bearer().await?;
+    let bearer = match login {
+        Some(c) => c.api_key.clone().unwrap_or_else(|| c.current()),
+        None => {
+            Credentials::load_for(server, org)?
+                .with_context(|| {
+                    format!(
+                        "not signed in to {server}: run {}",
+                        sign_in_hint_for(Some(server), org)
+                    )
+                })?
+                .bearer()
+                .await?
+        }
+    };
     let url = format!("{server}{path}");
     let mut req = match method {
         "GET" => http_for(wait).get(&url),
@@ -1103,20 +1208,18 @@ pub async fn join(
     create_org: bool,
 ) -> Result<()> {
     let server = server.trim_end_matches('/');
-    let chosen = org.is_some() || create_org;
+    let mut chosen = org.is_some() || create_org;
     let opts = LoginOptions {
         no_browser,
         org: org.map(String::from),
         sso,
         ..Default::default()
     };
-    let creds = login(Some(server), &opts).await?;
+    let mut creds = login(Some(server), &opts).await?;
     println!("Signed in as {}", creds.user);
-    // Through an org's own provider the sign-in is kept under that org (`<server>#<org>`), not the server.
-    let signed_in = creds.org();
     let me = match call_as(
         server,
-        signed_in,
+        Some(&creds),
         None,
         None,
         "GET",
@@ -1141,7 +1244,7 @@ pub async fn join(
     let own = org.and_then(|o| member_org(&me, o));
     // Signed in through an org's own provider (a self-hosted engine's people): that provider vouches for them in
     // that org alone, so they can't ask to join it or another; its admins let them in.
-    if let Some(through) = signed_in
+    if let Some(through) = creds.org()
         && member_org(&me, through).is_none()
     {
         anyhow::bail!(
@@ -1155,7 +1258,7 @@ pub async fn join(
     }
     let org = match (org, own) {
         (_, Some(own)) => own,
-        (Some(o), None) => return request_join(server, signed_in, o, &creds.user, &me).await,
+        (Some(o), None) => return request_join(server, &creds, o, &me).await,
         (None, None) => {
             let orgs: Vec<String> = me["memberships"]
                 .as_object()
@@ -1163,11 +1266,10 @@ pub async fn join(
                 .unwrap_or_default();
             match orgs.as_slice() {
                 [one] => one.clone(),
-                [] => {
+                [] => 'new: {
                     // Nobody's yet. Where the server names a sign-up service, the person can make an org of
                     // their own: asked at a terminal, or straight away with --create-org.
-                    let signup = signup_url(server).await;
-                    if let Some(url) = &signup {
+                    if let Some(url) = creds.signup.clone() {
                         let make = create_org
                             || confirm(&format!(
                                 "{} isn't a member of any org on {server} yet. Make your own memory org now? [Y/n] ",
@@ -1175,8 +1277,9 @@ pub async fn join(
                             ))?
                             .unwrap_or(false);
                         if make {
-                            let org = make_own_org(server, url, &creds, no_browser).await?;
-                            return use_context(server, &org, team, true);
+                            chosen = true;
+                            break 'new make_own_org(server, url.as_str(), &mut creds, no_browser)
+                                .await?;
                         }
                     } else if create_org {
                         anyhow::bail!(
@@ -1189,7 +1292,7 @@ pub async fn join(
                         creds.user
                     ))?
                     else {
-                        let own = if signup.is_some() {
+                        let own = if creds.signup.is_some() {
                             " Or make your own memory org: --create-org (the plugin: /ampup-memory:login --create-org)."
                         } else {
                             ""
@@ -1199,7 +1302,7 @@ pub async fn join(
                             creds.user
                         )
                     };
-                    return request_join(server, signed_in, &o, &creds.user, &me).await;
+                    return request_join(server, &creds, &o, &me).await;
                 }
                 many => {
                     let list = many.join(", ");
@@ -1217,13 +1320,28 @@ pub async fn join(
             }
         }
     };
-    if create_org {
+    if create_org && me["memberships"].get(&org).is_some() {
         println!(
             "{} is in {org} on {server} already: no new org made",
             creds.user
         );
     }
-    use_context(server, &org, team, chosen)
+    // An earlier sign-in through this org would take precedence over the server
+    // sign-in we just checked. Supersede only that org, without copying a refresh token.
+    if creds.org().is_none() {
+        let _held = renewal_lock().await?;
+        let mut all = credential_file()?;
+        if all
+            .get(server)
+            .is_some_and(|c| c.id_token == creds.id_token && c.api_key.is_none())
+            && all.remove(&org_key(server, &org)).is_some()
+        {
+            write_private("credentials.json", &serde_json::to_string_pretty(&all)?)?;
+        }
+    }
+    use_context(server, &org, team, chosen)?;
+    creds.login_gateway(Some(&org)).await;
+    Ok(())
 }
 
 /// `ampup-memory-client join <server> --org <org> --api-key <key>`: signs in to `server` with a personal API key,
@@ -1245,7 +1363,7 @@ pub async fn join_with_key(
         None => {
             let me = call_as(
                 server,
-                None,
+                Some(&c),
                 None,
                 None,
                 "GET",
@@ -1330,16 +1448,14 @@ fn use_context(server: &str, org: &str, team: Option<&str>, chosen: bool) -> Res
     Ok(())
 }
 
-/// The sign-up service `server` names (`memstore_signup_url` in its protected-resource metadata): where a
-/// person it signed in, in no org yet, makes their own. Only an https URL, or http on this machine: it is sent
-/// the sign-in's ID token.
-async fn signup_url(server: &str) -> Option<String> {
-    let meta = get_json(&format!("{server}/.well-known/oauth-protected-resource"))
-        .await
-        .ok()?;
-    let url = reqwest::Url::parse(meta["memstore_signup_url"].as_str()?).ok()?;
+/// A destination for credentials must use HTTPS, except on this machine.
+fn secure_url(raw: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).ok()?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    (url.scheme() == "https" || (url.scheme() == "http" && local)).then(|| url.to_string())
+    (url.username().is_empty()
+        && url.password().is_none()
+        && (url.scheme() == "https" || (url.scheme() == "http" && local)))
+        .then_some(url)
 }
 
 /// Make the signed-in person's own org at the sign-up service `url` (`POST` with their ID token), and leave
@@ -1351,12 +1467,11 @@ async fn signup_url(server: &str) -> Option<String> {
 async fn make_own_org(
     server: &str,
     url: &str,
-    creds: &Credentials,
+    creds: &mut Credentials,
     no_browser: bool,
 ) -> Result<String> {
-    let mut held = creds.clone();
-    held.bearer().await?;
-    let token = held
+    creds.bearer().await?;
+    let token = creds
         .id_token
         .clone()
         .context("the sign-in gave no ID token, which making an org needs")?;
@@ -1364,7 +1479,7 @@ async fn make_own_org(
     let mut tries = 0;
     let made = loop {
         tries += 1;
-        let r = http()
+        let r = sign_in_http(Duration::from_secs(30))?
             .post(url)
             .bearer_auth(&token)
             .json(&json!({}))
@@ -1411,7 +1526,7 @@ async fn make_own_org(
     for _ in 0..10 {
         if let Ok(me) = call_as(
             server,
-            None,
+            Some(creds),
             None,
             None,
             "GET",
@@ -1433,10 +1548,10 @@ async fn make_own_org(
         sso: true,
         ..Default::default()
     };
-    let again = login(Some(server), &opts).await?;
+    *creds = login(Some(server), &opts).await?;
     let me = call_as(
         server,
-        again.org(),
+        Some(creds),
         Some(&org),
         None,
         "GET",
@@ -1448,7 +1563,7 @@ async fn make_own_org(
     anyhow::ensure!(
         me["memberships"].get(&org).is_some(),
         "{org} was made, but {server} doesn't count {} in it yet: run this again in a minute",
-        again.user
+        creds.user
     );
     Ok(org)
 }
@@ -1511,13 +1626,8 @@ fn choose(prompt: &str, options: &[String]) -> Result<Option<String>> {
 
 /// Ask to join `org` on `server` as the signed-in person (the directory doesn't hold them there): the org's
 /// admins are emailed to approve. Asked already: says so. Once approved, the next `join` gets in.
-async fn request_join(
-    server: &str,
-    signed_in: Option<&str>,
-    org: &str,
-    user: &str,
-    me: &Value,
-) -> Result<()> {
+async fn request_join(server: &str, creds: &Credentials, org: &str, me: &Value) -> Result<()> {
+    let user = &creds.user;
     let waiting = me["pending"]
         .as_array()
         .is_some_and(|p| p.iter().any(|o| o == org));
@@ -1530,7 +1640,7 @@ async fn request_join(
     let body = json!({"op": "request_join", "org": org});
     match call_as(
         server,
-        signed_in,
+        Some(creds),
         None,
         None,
         "POST",
