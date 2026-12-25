@@ -1311,3 +1311,9 @@
 .tu-column .tu-fill {
   flex: 1;
 }
+/* An amount that is the least it was. */
+.tu-least {
+  margin-left: 1px;
+  color: var(--muted);
+  font-weight: 400;
+}

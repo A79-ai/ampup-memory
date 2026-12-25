@@ -316,6 +316,9 @@ struct Person {
     skills: BTreeMap<(u32, String), u64>,
     plans: BTreeMap<String, Plan>,
     sent: i64,
+    /// The days their machines' totals cover, as positions in the window: from the first one sent (0 where that is
+    /// before the window) to the last send's.
+    covers: Option<(u32, u32)>,
 }
 
 fn read(rows: Vec<UsageDay>, first: chrono::NaiveDate, days: u32) -> HashMap<String, Person> {
@@ -338,11 +341,22 @@ fn read(rows: Vec<UsageDay>, first: chrono::NaiveDate, days: u32) -> HashMap<Str
             }
             continue;
         }
-        let Some(day) = chrono::NaiveDate::parse_from_str(&r.day, "%Y-%m-%d")
-            .ok()
-            .and_then(|d| u32::try_from((d - first).num_days()).ok())
-            .filter(|d| *d < days)
-        else {
+        let Ok(date) = chrono::NaiveDate::parse_from_str(&r.day, "%Y-%m-%d") else {
+            continue;
+        };
+        let at = |d: chrono::NaiveDate| (d - first).num_days();
+        // A send says what each day before it held, those with nothing among them.
+        if let Some(sent) = chrono::DateTime::from_timestamp_micros(r.at)
+            && at(sent.date_naive()) >= 0
+        {
+            let (from, to) = (at(date).max(0) as u32, at(sent.date_naive()) as u32);
+            let p = out.entry(r.person.clone()).or_default();
+            p.covers = Some(match p.covers {
+                Some((a, b)) => (a.min(from), b.max(to)),
+                None => (from, to),
+            });
+        }
+        let Some(day) = u32::try_from(at(date)).ok().filter(|d| *d < days) else {
             continue;
         };
         let Ok(v) = serde_json::from_str::<Value>(&r.body) else {
@@ -391,11 +405,57 @@ fn place(usage: &mut Value, list: &str, name: &str) -> usize {
     names.len() - 1
 }
 
+/// The `use` cells of one agent's use as a person's machines counted it (`used`: by day and model), in place of what
+/// their sessions said of the same days (`said`: tokens by model and repository, as positions).
+///
+/// A machine counts every call its agents logged, but says no repository; a session says one, but is counted whole on
+/// the day it began, once it ends. So the days and the totals are the machine's, and of each model's use the tokens
+/// sessions tied to a repository stay with it, spread over the days as the model's use is. The rest names none.
+fn counted_cells(
+    usage: &mut Value,
+    agent: &str,
+    used: &[(u32, &String, &ModelUsage)],
+    said: &BTreeMap<(u64, u64), u64>,
+) -> Vec<Value> {
+    let h = place(usage, "harnesses", agent);
+    let none = place(usage, "repos", "") as u64;
+    let mut whole: BTreeMap<&String, u64> = BTreeMap::new();
+    for (_, model, n) in used {
+        *whole.entry(model).or_default() += n.tokens();
+    }
+    let mut cells = vec![];
+    for (day, model, n) in used {
+        let m = place(usage, "models", model) as u64;
+        let cost = crate::pricing::model_cost(model, n);
+        let tied: Vec<(u64, u64)> = said
+            .iter()
+            .filter(|((x, repo), _)| *x == m && *repo != none)
+            .map(|((_, repo), t)| (*repo, *t))
+            .collect();
+        let of = whole[model].max(tied.iter().map(|(_, t)| t).sum()).max(1) as f64;
+        let mut parts: Vec<(u64, f64)> = tied.iter().map(|(r, t)| (*r, *t as f64 / of)).collect();
+        parts.push((
+            none,
+            1.0 - parts.iter().map(|(_, share)| share).sum::<f64>(),
+        ));
+        for (repo, share) in parts {
+            let tokens = (n.tokens() as f64 * share).round() as u64;
+            if tokens > 0 {
+                let cost = cost.map(|c| (c * share * 1e6).round() / 1e6);
+                let calls = (n.calls as f64 * share).round() as u64;
+                cells.push(json!([day, m, repo, h, tokens, cost, calls]));
+            }
+        }
+    }
+    cells
+}
+
 /// Adds what machines sent to a `team_usage` answer ([`crate::team_usage`]): everyone's where the answer is
 /// everyone's (`everyone`), else `me`'s alone.
 ///
-/// - Use (`use` cells) only of the agents the person's sessions say nothing of in the window: where the hooks
-///   recorded an agent's use, theirs stands, so nothing is counted twice. Such a cell names no repository.
+/// - Use (`use` cells) in place of what the person's sessions said of the same agent over the days a send covers
+///   ([`counted_cells`]), so nothing is counted twice; the sessions of those days count as ones whose use is known
+///   (`with_usage`). Where the sessions said more than the machine did (they ran on another, too), theirs stands.
 /// - `work`: `[day, kind, turns, tokens]`; `skills`: `[day, name, turns]`; `plans`; `local_at`, when their machine
 ///   last sent. Someone with no session in the window is added with none.
 pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, everyone: bool, me: &str) {
@@ -417,23 +477,29 @@ pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, everyone: bool, me: &str) 
         let known = usage["people"]
             .as_array()
             .and_then(|all| all.iter().position(|x| x["user"] == json!(user)));
-        // Which agents the sessions already count, by name.
-        let counted: BTreeSet<String> = known
-            .and_then(|i| usage["people"][i]["use"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c[3].as_u64())
-            .filter_map(|h| usage["harnesses"][h as usize].as_str())
-            .map(String::from)
-            .collect();
+        let (from, to) = p.covers.map_or((1, 0), |(a, b)| (a as u64, b as u64));
+        let mut by_agent: BTreeMap<&String, Vec<(u32, &String, &ModelUsage)>> = BTreeMap::new();
+        for ((day, agent, model), n) in &p.used {
+            by_agent.entry(agent).or_default().push((*day, model, n));
+        }
         let mut cells = vec![];
-        for ((day, agent, model), n) in p.used.iter().filter(|((_, a, _), _)| !counted.contains(a))
-        {
-            let m = place(usage, "models", model);
-            let repo = place(usage, "repos", "");
-            let h = place(usage, "harnesses", agent);
-            let cost = crate::pricing::model_cost(model, n).map(|c| (c * 1e6).round() / 1e6);
-            cells.push(json!([day, m, repo, h, n.tokens(), cost, n.calls]));
+        // The agents whose sessions' cells of the days covered give way, as positions.
+        let mut replaced: BTreeSet<u64> = BTreeSet::new();
+        for (agent, used) in by_agent {
+            let h = place(usage, "harnesses", agent) as u64;
+            let mut said: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+            let theirs = known.and_then(|i| usage["people"][i]["use"].as_array());
+            for c in theirs.into_iter().flatten() {
+                let n = |i: usize| c[i].as_u64().unwrap_or_default();
+                if n(3) == h && (from..=to).contains(&n(0)) {
+                    *said.entry((n(1), n(2))).or_default() += n(4);
+                }
+            }
+            let counted: u64 = used.iter().map(|(_, _, n)| n.tokens()).sum();
+            if counted >= said.values().sum() {
+                cells.extend(counted_cells(usage, agent, &used, &said));
+                replaced.insert(h);
+            }
         }
         let sent = !(p.work.is_empty() && p.skills.is_empty() && p.plans.is_empty());
         if known.is_none() && cells.is_empty() && !sent {
@@ -448,9 +514,22 @@ pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, everyone: bool, me: &str) 
             all.len() - 1
         });
         let row = &mut usage["people"][i];
+        let covered = |c: &Value, h: usize| {
+            c[0].as_u64().is_some_and(|d| (from..=to).contains(&d))
+                && c[h].as_u64().is_some_and(|h| replaced.contains(&h))
+        };
         if let Some(all) = row["use"].as_array_mut() {
+            all.retain(|c| !covered(c, 3));
             all.extend(cells);
         }
+        let mut with_usage = 0;
+        for r in row["runs"].as_array_mut().into_iter().flatten() {
+            if covered(r, 2) {
+                r[13] = r[3].clone();
+            }
+            with_usage += r[13].as_u64().unwrap_or_default();
+        }
+        row["with_usage"] = json!(with_usage);
         row["work"] = p
             .work
             .iter()

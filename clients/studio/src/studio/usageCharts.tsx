@@ -1,9 +1,9 @@
 // What the usage pages draw with (TeamUsage.tsx): a panel, a menu, the days, ranked bars, the spider chart and the
 // flow from people through models to repositories.
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { InfoTip } from "../memory/InfoTip";
 import { count, money } from "./traceStats";
-import { amount, sum, useOf, type Book, type Filter, type Person, type Side, type Unit } from "./usageData";
+import { amount, RATE_MIN, sideOf, sum, useOf, type Book, type Filter, type Person, type Side, type Unit } from "./usageData";
 
 export const usd = (v: number) => (v === 0 ? "$0" : money(v));
 export const show = (u: Unit) => (u === "spend" ? usd : count);
@@ -288,7 +288,7 @@ export function Ranked({ rows, say, two, most = 6 }: { rows: Bar[]; say: (v: num
 /* ---------- The spider chart ---------- */
 
 export type Axis = {
-  id: "kept" | "green" | "rounds" | "perPr" | "errors" | "stepped";
+  id: "well" | "kept" | "green" | "rounds" | "perPr" | "errors" | "stepped" | "again";
   name: string;
   tip: string;
   say: (v: number) => string;
@@ -297,14 +297,35 @@ export type Axis = {
   hi: number;
 };
 /** Every axis reads outward as better, on fixed scales, so a shape never moves because a teammate did. */
-export const AXES: Axis[] = [
+export const ALL_AXES: Axis[] = [
+  { id: "well", name: "Goes well", tip: "Sessions whose work went well, of those with an outcome", say: pc, lo: 0.4, hi: 1 },
   { id: "kept", name: "Work that lands", tip: "PRs merged and not undone later, of those merged or closed", say: pc, lo: 0.3, hi: 1 },
   { id: "green", name: "Right first time", tip: "Merged PRs whose CI passed on the first push", say: pc, lo: 0.2, hi: 1 },
   { id: "rounds", name: "Easy to review", tip: "Reviews asking for changes, for each merged PR", say: (v) => `${v.toFixed(1)} rounds`, lo: 3.2, hi: 0 },
   { id: "perPr", name: "Good value", tip: "Spend for each merged PR, at list price", say: (v) => `${usd(v)} a PR`, lo: 230, hi: 10 },
   { id: "errors", name: "Clean runs", tip: "Tool calls that failed", say: (v) => `${pc1(v)} fail`, lo: 0.115, hi: 0 },
-  { id: "stepped", name: "Runs unaided", tip: "Corrections and interruptions for each session", say: (v) => `${v.toFixed(2)} fixes`, lo: 1.4, hi: 0 },
+  { id: "stepped", name: "Runs unaided", tip: "Corrections and interruptions for each session", say: (v) => `${v.toFixed(2)} fixes`, lo: 4, hi: 0 },
+  { id: "again", name: "Remembers", tip: "Lookups an agent made again, of all it made", say: (v) => `${pc(v)} repeated`, lo: 0.25, hi: 0 },
 ];
+/** The fewest sessions behind a shape. */
+const SHAPE_MIN = 10;
+/** The most corners a shape has. */
+const CORNERS = 6;
+/** The axes a team can be read on: those at least half its people with enough sessions have a figure for, and that
+ * tell two of them apart. One left out says nothing of anyone: a figure most people lack makes theirs look empty,
+ * and one everyone has alike makes everyone look good. One person alone is read on what they have. */
+export function cornersOf(b: Book): Corners {
+  const sides = b.people.map((p) => sideOf(p.name, [p], {}, b)).filter((s) => s.sessions >= RATE_MIN);
+  const of = (x: Axis) => sides.flatMap((s) => s[x.id] ?? []);
+  const telling = ALL_AXES.filter((x) => of(x).length > 0 && (of(x).length === 1 || of(x).some((n) => n !== of(x)[0])));
+  const told = telling.filter((x) => of(x).length >= sides.length / 2);
+  // Too many: how a session went is said beside the shape anyway, then what it looked up again.
+  const axes = (["well", "again"] as const).reduce((xs, id) => (xs.length > CORNERS ? xs.filter((x) => x.id !== id) : xs), told);
+  return { axes, telling };
+}
+/** The shape's axes, and every figure that tells anyone apart. */
+export type Corners = { axes: Axis[]; telling: Axis[] };
+export const CornersOf = createContext<Corners>({ axes: [], telling: [] });
 /** Where a side is on an axis, from the centre (a sliver out, so it is seen) to the rim. */
 export const along = (a: Axis, s: Side) => {
   const v = s[a.id];
@@ -312,29 +333,34 @@ export const along = (a: Axis, s: Side) => {
 };
 /** Why a side has no figure on an axis. */
 const missing = (a: Axis, s: Side) => (a.id === "perPr" && s.noPrice ? "Cost not known" : "Too few yet");
-const point = (i: number, r: number, R: number, cx: number, cy: number) => {
-  const t = (Math.PI * 2 * i) / AXES.length - Math.PI / 2;
+const point = (of: number, i: number, r: number, R: number, cx: number, cy: number) => {
+  const t = (Math.PI * 2 * i) / of - Math.PI / 2;
   return [cx + Math.cos(t) * r * R, cy + Math.sin(t) * r * R] as const;
 };
 /** A side has a shape once most of its axes have a figure: under that, an outline would say more than is known. */
-export const shaped = (s: Side) => AXES.filter((x) => s[x.id] != null).length >= 4;
+export const shaped = (s: Side, axes: Axis[]) =>
+  axes.length >= 3 && s.sessions >= SHAPE_MIN && axes.filter((x) => s[x.id] != null).length >= Math.max(3, Math.ceil((axes.length * 2) / 3));
 /** The outline through the axes a side has a figure for. One it lacks is left out, never drawn at the centre as a
  * weakness. */
-const outline = (s: Side, R: number, cx: number, cy: number) =>
-  AXES.map((a, i) => ({ v: along(a, s), i }))
+const outline = (axes: Axis[], s: Side, R: number, cx: number, cy: number) =>
+  axes.map((a, i) => ({ v: along(a, s), i }))
     .filter((x) => x.v != null)
-    .map((x) => point(x.i, x.v!, R, cx, cy).map((v) => v.toFixed(1)).join(","))
+    .map((x) => point(axes.length, x.i, x.v!, R, cx, cy).map((v) => v.toFixed(1)).join(","))
     .join(" ");
-const ring = (r: number, R: number, cx: number, cy: number) =>
-  AXES.map((_, i) => point(i, r, R, cx, cy).join(",")).join(" ");
+const ring = (axes: Axis[], r: number, R: number, cx: number, cy: number) =>
+  axes.map((_, i) => point(axes.length, i, r, R, cx, cy).join(",")).join(" ");
 
 /** A side's shape alone, in a row. */
-export const Mini = ({ s }: { s: Side }) => (
+export const Mini = ({ s }: { s: Side }) => {
+  const { axes } = useContext(CornersOf);
+  if (!shaped(s, axes)) return null;
+  return (
   <svg className="tu-mini" width="38" height="38" viewBox="0 0 38 38" aria-hidden>
-    <polygon points={ring(1, 17, 19, 19)} className="tu-ring" />
-    {shaped(s) && <polygon points={outline(s, 17, 19, 19)} className="tu-mini-s" />}
+    <polygon points={ring(axes, 1, 17, 19, 19)} className="tu-ring" />
+    <polygon points={outline(axes, s, 17, 19, 19)} className="tu-mini-s" />
   </svg>
-);
+  );
+};
 
 export function Spider({
   a,
@@ -351,6 +377,7 @@ export function Spider({
   on: string | null;
   setOn: (id: string | null) => void;
 }) {
+  const { axes } = useContext(CornersOf);
   const ref = useRef<SVGSVGElement>(null);
   const [slim, setSlim] = useState(false);
   useLayoutEffect(() => {
@@ -364,34 +391,34 @@ export function Spider({
   const [W, H, R, cx, cy] = slim ? [400, 322, 78, 200, 158] : [520, 372, 132, 260, 186];
   const sides = [a, b ?? ghost].filter((s) => !!s);
   const told = (x: Axis, s: Side) => (s[x.id] == null ? missing(x, s) : x.say(s[x.id]!));
-  const label = AXES.map((x) => `${x.name}: ${sides.map((s) => `${s.name} ${told(x, s)}`).join(", ")}`).join(". ");
+  const label = axes.map((x) => `${x.name}: ${sides.map((s) => `${s.name} ${told(x, s)}`).join(", ")}`).join(". ");
   return (
     <svg ref={ref} className={`tu-spider${slim ? " tu-slim" : ""}`} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={label}>
       {[0.25, 0.5, 0.75, 1].map((r) => (
-        <polygon key={r} points={ring(r, R, cx, cy)} className="tu-ring" />
+        <polygon key={r} points={ring(axes, r, R, cx, cy)} className="tu-ring" />
       ))}
-      {AXES.map((x, i) => {
-        const [px, py] = point(i, 1, R, cx, cy);
+      {axes.map((x, i) => {
+        const [px, py] = point(axes.length, i, 1, R, cx, cy);
         return <line key={x.id} x1={cx} y1={cy} x2={px} y2={py} className={`tu-ring${on === x.id ? " tu-on" : ""}`} />;
       })}
-      {ghost && shaped(ghost) && <polygon points={outline(ghost, R, cx, cy)} className="tu-shape-ghost" />}
-      {b && shaped(b) && <polygon points={outline(b, R, cx, cy)} className="tu-shape-b" />}
-      {shaped(a) && <polygon points={outline(a, R, cx, cy)} className="tu-shape-a" />}
+      {ghost && shaped(ghost, axes) && <polygon points={outline(axes, ghost, R, cx, cy)} className="tu-shape-ghost" />}
+      {b && shaped(b, axes) && <polygon points={outline(axes, b, R, cx, cy)} className="tu-shape-b" />}
+      {shaped(a, axes) && <polygon points={outline(axes, a, R, cx, cy)} className="tu-shape-a" />}
       {([[b, "b"], [a, "a"]] as const).map(
         ([s, k]) =>
           s &&
-          shaped(s) &&
-          AXES.map((x, i) => {
+          shaped(s, axes) &&
+          axes.map((x, i) => {
             const v = along(x, s);
             if (v == null) return null;
-            const [px, py] = point(i, v, R, cx, cy);
+            const [px, py] = point(axes.length, i, v, R, cx, cy);
             return <circle key={k + x.id} cx={px} cy={py} r={on === x.id ? 6 : 4} className={`tu-dot-${k}`} />;
           }),
       )}
-      {AXES.map((x, i) => {
-        const [px, py] = point(i, slim ? 1.16 : 1.13, R, cx, cy);
+      {axes.map((x, i) => {
+        const [px, py] = point(axes.length, i, slim ? 1.16 : 1.13, R, cx, cy);
         const anchor = Math.abs(px - cx) < 8 ? "middle" : px > cx ? "start" : "end";
-        const up = i === 0 ? -14 : i === 3 ? 10 : -3;
+        const up = i === 0 ? -14 : py > cy + R * 0.6 ? 10 : -3;
         const [v, w] = [a[x.id], b?.[x.id]];
         const short = (n: number) => x.say(n).split(" ")[0];
         return (

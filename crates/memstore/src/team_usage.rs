@@ -15,9 +15,9 @@
 //! - `use`: `[day, model, repo, harness, tokens, cost_usd, calls]`, a day being its position in the window (0 the
 //!   first). `cost_usd` is at list price, null for a model the price table doesn't name.
 //! - `runs`: `[day, repo, harness, sessions, with_outcome, went_well, graded, stepped_in, lookups, lookups_again,
-//!   tool_calls, tool_calls_checked, tool_errors]`. `stepped_in` (corrected requests, interrupts and mid-turn
+//!   tool_calls, tool_calls_checked, tool_errors, with_usage]`. `stepped_in` (corrected requests, interrupts and mid-turn
 //!   messages) is over the `graded` sessions alone, and `tool_errors` over the `tool_calls_checked` (the calls of
-//!   the sessions whose client counted failures).
+//!   the sessions whose client counted failures). `with_usage` is how many of the sessions their use is known for.
 //! - `prs`: each pull request their sessions opened or pushed to, once: `id`, the same number for everyone in the
 //!   answer who touched it (count each once where people are summed), `{day, repo, harness}` of the first session
 //!   that touched it, `state` (`open`, `merged`, `closed`, `reverted`, `regression`), `merged`, `hours` from that
@@ -81,6 +81,7 @@ struct Runs {
     tool_calls: u64,
     checked: u64,
     tool_errors: u64,
+    with_usage: u64,
 }
 
 /// A pull request as one person's sessions touched it.
@@ -167,6 +168,7 @@ impl Tally {
         }
         if let Some(u) = s.usage {
             p.with_usage += 1;
+            r.with_usage += 1;
             r.tool_calls = r.tool_calls.saturating_add(u.tool_calls);
             if let Some(e) = u.tool_errors {
                 r.checked = r.checked.saturating_add(u.tool_calls);
@@ -252,7 +254,7 @@ impl Tally {
                     .iter()
                     .map(|((day, repo, harness), r)| {
                         json!([day, repo, harness, r.sessions, r.with_outcome, r.went_well, r.graded,
-                               r.stepped_in, r.lookups, r.lookups_again, r.tool_calls, r.checked, r.tool_errors])
+                               r.stepped_in, r.lookups, r.lookups_again, r.tool_calls, r.checked, r.tool_errors, r.with_usage])
                     })
                     .collect();
                 let mut tools: Vec<(&String, &ToolUse)> = p.tools.iter().collect();

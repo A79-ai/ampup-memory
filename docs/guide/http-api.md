@@ -191,7 +191,8 @@ they went: tokens and list-price cost by day, model, repository and agent (`use`
 tool calls by day, repository and agent (`runs`), pull requests, most-called tools and kinds of task, never a prompt or
 code. It is everyone's (`"of": "everyone"`) for the org's admins while the org shows its people's activity, and the
 caller's own alone (`"of": "you"`) for anyone else, whatever the request says. Where the org takes `POST /usage/local`,
-a person also has `work`, `skills` and `plans`, and use of the agents their sessions say nothing of. A person's sessions alone, unless
+a person also has `work`, `skills` and `plans`, and their machine's count of what their agents used stands in place of their
+sessions' over the days it covers, unless the sessions counted more. A person's sessions alone, unless
 `"automated": true` asks for a program's. A path is a JSON array of segments:
 
 ```bash

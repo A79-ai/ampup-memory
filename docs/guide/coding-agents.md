@@ -210,7 +210,8 @@ settings (`enabledPlugins`, `env`).
 ### Usage totals
 
 Studio's Team usage and Your usage are drawn from the sessions the hooks record. An org can also take what the hooks
-don't see: agents with no hooks here, the type of work, the skills used, and how much of a plan is left. It is off until
+don't see: agents with no hooks here, sessions that haven't ended, the type of work, the skills used, and how much of a
+plan is left. It is off until
 an admin turns it on (`ampup-memory org settings acme --local-usage true`).
 
 While it is on, a session's start has each member's client work out the totals on their own machine, in the background,

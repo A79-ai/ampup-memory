@@ -2,7 +2,7 @@
 // people compared (`#/usage/<person>?vs=<person>`), and Your usage (`#/usage`, anyone's own). All three are read from
 // `/browse {op: "team_usage"}` (usageData.ts), which answers everyone's to an org's admin while the org shows its
 // people's activity, and the reader's own alone to anyone else.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { ago } from "../memory/format";
 import { useOption } from "../memory/hashOptions";
 import { InfoTip } from "../memory/InfoTip";
@@ -10,7 +10,9 @@ import type { Selection } from "../memory/types";
 import { EmptyState, ErrorState, Skeleton } from "../memory/ui";
 import { Seg } from "./listKit";
 import {
-  AXES,
+  ALL_AXES,
+  cornersOf,
+  CornersOf,
   Choice,
   DayChart,
   Face,
@@ -37,7 +39,10 @@ import {
   RATE_MIN,
   beforeOf,
   filterOf,
+  comparable,
+  counting,
   medianOf,
+  short,
   namesOf,
   sideOf,
   splitBy,
@@ -70,6 +75,7 @@ const TIPS = {
   plan: "How much of each plan's longest limit is used (a week's, for most), as the agent last wrote it down. Codex does; Claude Code doesn't tell other programs, so its plans show a dash.",
   kinds: "What the sessions were about, from each person's 5 most frequent kinds of task.",
 };
+const LEAST = "At least this: some of their sessions haven't said what they used, and their machine hasn't sent its own count yet";
 const n0 = (v: number) => Math.round(v).toLocaleString();
 const same = (a: string | undefined, b: string | undefined) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 const goTo = (link: string) => {
@@ -198,8 +204,8 @@ function Waiting({ got, children }: { got: Loaded; children?: React.ReactNode })
 
 /** What the figures leave out, where they leave something out. */
 function LeftOut({ b, ps, f, unit, error }: { error?: Error; b: Book; ps: Person[]; f: Filter; unit: Unit }) {
-  const all = sum(ps, (p) => p.sessions);
-  const told = sum(ps, (p) => p.withUsage);
+  const at = counting(b, ps, {}) ?? { sessions: sum(ps, (p) => p.sessions), known: sum(ps, (p) => p.withUsage) };
+  const [all, told] = [at.sessions, at.known];
   const share = unit === "spend" ? unpriced(ps, f) : 0;
   const models = share
     ? b.names.model.filter((_, i) => ps.some((p) => useOf(p, { ...f, model: f.model ?? i }).some((u) => u.model === i && u.cost == null)))
@@ -209,7 +215,7 @@ function LeftOut({ b, ps, f, unit, error }: { error?: Error; b: Book; ps: Person
   const says = [
     (old || error) && `These figures are from ${ago(b.at)}${error ? ", and couldn't be read again" : ""}.`,
     share > 0 && `Spend leaves out ${listed(models)}, ${pc(share)} of the tokens: no list price is known for ${models.length === 1 ? "it" : "them"}.`,
-    told < all && `Tokens are known for ${n0(told)} of ${n0(all)} sessions: the rest ran before the plugin counted them, or haven't ended.`,
+    told < all && `Tokens are known for ${n0(told)} of ${n0(all)} sessions, so totals are at least this: the rest ran before the plugin counted them, or haven't ended.`,
   ].filter((x): x is string => typeof x === "string");
   return says.length ? <p className="tu-note">{says.join(" ")}</p> : null;
 }
@@ -280,7 +286,7 @@ function Plans({ b, agent }: { b: Book; agent?: string }) {
         <div>
           <b className="tu-big">{told.length ? `${Math.round(sum(told, (x) => x.s.used!) / told.length)}%` : "—"}</b>
           <span>
-            {told.length ? `average of the ${told.length === 1 ? "plan that says" : `${told.length} plans that say`}` : "No plan here says how much is used"}
+            {told.length ? `${told.length === 1 ? "the one plan that says" : `average of the ${told.length} plans that say`}, from ${new Set(told.map((x) => x.p)).size} of ${b.people.length} people` : "No plan here says how much is used"}
           </span>
         </div>
       </div>
@@ -335,6 +341,9 @@ const Whole = ({ v }: { v: View }) => (narrowedBy(v.on) ? <span className="tu-as
 /** Type of work and skills, where a machine sent them. */
 function Sent({ ps, vs }: { ps: Person[]; vs?: Person }) {
   const all = vs ? [...ps, vs] : ps;
+  // Said beside the title where it isn't everyone's: these come from people's machines, a few at first.
+  const from = all.filter((p) => p.work.length || p.skills.length);
+  const some = from.length < all.length ? `From ${all.length > 2 ? `${from.length} of ${all.length} people` : `${from[0]?.name} alone`}` : "";
   const has = (["work", "skills"] as const).filter((k) => all.some((p) => p[k].length));
   return (
     <>
@@ -344,7 +353,7 @@ function Sent({ ps, vs }: { ps: Person[]; vs?: Person }) {
           title={k === "work" ? "Type of work" : "Skills"}
           tip={TIPS[k]}
           cls={has.length > 1 ? "tu-w6" : "tu-w12"}
-          end={k === "work" ? <span className="tu-aside">In tokens</span> : undefined}
+          end={<span className="tu-aside">{[some, k === "work" && "In tokens"].filter(Boolean).join(" · ")}</span>}
         >
           <Ranked
             rows={sentRows(ps, k, vs)}
@@ -357,6 +366,9 @@ function Sent({ ps, vs }: { ps: Person[]; vs?: Person }) {
     </>
   );
 }
+
+/** The figures the whole team can be read on, whatever the page is narrowed to. */
+const useCorners = (b?: Book) => useMemo(() => (b ? cornersOf(b) : { axes: [], telling: [] }), [b]);
 
 /* ---------- Team usage ---------- */
 
@@ -389,6 +401,11 @@ type Look = { tone: "bad" | "warn"; big: string; title: string; text: string; ac
 const DAY = 86_400_000_000;
 /** The fewest pull requests before someone's are worth calling out by name: more than a rate needs to show. */
 const LOOK_PRS = 10;
+/** The fewest sessions before how often someone steps in is worth saying, and how far past the team's middle. */
+const LOOK_SESSIONS = 20;
+const LOOK_STEPPED = 2;
+const stepsInMore = (s: Side, mid: Side) =>
+  s.stepped != null && mid.stepped != null && s.graded >= LOOK_SESSIONS && s.stepped > 1 && s.stepped > mid.stepped * LOOK_STEPPED;
 /** What stands out over the whole period, at most three, each about someone else. */
 function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): Look[] {
   const open = (p: Person, vs?: Person) => () => goTo(usageLink(p.user, vs?.user, true));
@@ -448,12 +465,13 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
       go: open(p),
       who: [p],
     });
-  for (const { p, s } of worst("stepped", 1, false).slice(0, 2))
+  const mid = medianOf(sides.map((x) => x.s));
+  for (const { p, s } of worst("stepped", 1, false).filter((x) => stepsInMore(x.s, mid)).slice(0, 2))
     add({
       tone: "warn",
       big: s.stepped!.toFixed(1),
-      title: `${p.name} steps in more than once a session`,
-      text: "Corrections and interruptions. A clearer first request, or a plan agreed first, usually brings it down.",
+      title: `${p.name} steps in more than most`,
+      text: `Corrections and interruptions a session, where the team's middle is ${mid.stepped!.toFixed(1)}. A clearer first request, or a plan agreed first, usually brings it down.`,
       act: `Open ${p.name}`,
       go: open(p),
       who: [p],
@@ -474,17 +492,21 @@ const COLS: { id: string; name: string; tip?: string; num?: boolean }[] = [
 ];
 
 function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: View }) {
+  const mid = useMemo(() => medianOf(b.people.map((p) => sideOf(p.name, [p], f, b))), [b, f]);
   // `-spend` sorts down, `spend` up.
   const [sort, setSort] = useOption("sort", "-spend");
   // A column of dashes says nothing: plans show once someone's machine sent one.
-  const cols = COLS.filter((c) => c.id !== "plan" || b.people.some((p) => p.plans.length));
+  const { axes } = useContext(CornersOf);
+  const cols = COLS.filter(
+    (c) => (c.id !== "plan" || b.people.some((p) => p.plans.length)) && (c.id !== "green" || axes.some((x) => x.id === "green")),
+  );
   const by = cols.find((c) => c.id === sort.replace(/^-/, ""))?.id ?? "spend";
   const down = sort.startsWith("-");
   const rows = b.people.map((p) => {
     const mine = useOf(p, f);
     return {
       p,
-      s: sideOf(p.name, [p], f),
+      s: sideOf(p.name, [p], f, b),
       v: total([p], f, unit),
       tokens: sum(mine, (c) => c.tokens),
       days: seriesOf([p], "person", f, unit, b)[0]?.days ?? [],
@@ -506,7 +528,7 @@ function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: Vi
       id="tu-roster"
       title="The team"
       cls="tu-w12 tu-roster"
-      tip={`Everyone with a session in the period. A rate shows once there are at least ${RATE_MIN} sessions or PRs behind it. The shape is each person's spider chart: bigger is better.`}
+      tip={`Everyone with a session in the period. A rate shows once there are at least ${RATE_MIN} sessions or PRs behind it. The shape is each person's spider chart: bigger is better. A + is at least that much: not all their sessions are counted yet.`}
       end={<span className="tu-aside">Select someone to open their profile</span>}
     >
       <div className="tu-scroll">
@@ -559,7 +581,10 @@ function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: Vi
                   <td className="tu-c-shape">
                     <Mini s={s} />
                   </td>
-                  <td className="tu-n tu-strong">{amt || !tokens ? show(unit)(amt) : <i className="tu-few">no price</i>}</td>
+                  <td className="tu-n tu-strong" title={short(b, [p], f) ? LEAST : undefined}>
+                    {amt || !tokens ? show(unit)(amt) : <i className="tu-few">no price</i>}
+                    {short(b, [p], f) && amt > 0 && <span className="tu-least">+</span>}
+                  </td>
                   <td className="tu-n tu-c-spark">
                     <span className="tu-spark" aria-hidden>
                       {max > 0 && days.map((d, i) => <i key={i} style={{ height: `${Math.max(4, (100 * d) / max)}%` }} />)}
@@ -568,8 +593,8 @@ function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: Vi
                   <td className="tu-n">{n0(s.sessions)}</td>
                   <td className="tu-n">{n0(s.merged)}</td>
                   {rate(s.kept, pc, (s.kept ?? 1) < 0.6)}
-                  {rate(s.green, pc, (s.green ?? 1) < 0.5)}
-                  {rate(s.stepped, (x) => x.toFixed(2), (s.stepped ?? 0) > 1)}
+                  {cols.some((c) => c.id === "green") && rate(s.green, pc, (s.green ?? 1) < 0.5)}
+                  {rate(s.stepped, (x) => x.toFixed(2), stepsInMore(s, mid))}
                   {cols.some((c) => c.id === "plan") && (
                     <td className={`tu-n${(planOf(p, view.on.harness)?.used ?? 0) >= HOT ? " tu-weak" : ""}`}>
                       {planOf(p, view.on.harness) ? `${planOf(p, view.on.harness)!.used}%` : "—"}
@@ -593,26 +618,28 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
   const f = useMemo(() => filterOf(b, v.on), [b, v.on]);
   const say = show(unit);
   const T = total(b.people, f, unit);
-  const t = sideOf("Team", b.people, f);
+  const t = sideOf("Team", b.people, f, b);
   const perDay = useMemo(() => {
     const d = new Array<number>(b.days).fill(0);
     for (const s of seriesOf(b.people, "model", f, unit, b)) s.days.forEach((x, k) => (d[k]! += x));
     return d;
   }, [b, f, unit]);
   const peak = perDay.indexOf(Math.max(...perDay));
-  const active = b.people.filter((p) => (useOf(p, f).length || (f.model == null && sideOf("", [p], f).sessions))).length;
+  const active = b.people.filter((p) => (useOf(p, f).length || (f.model == null && sideOf("", [p], f, b).sessions))).length;
   // The period before, read by the same names in its own answer.
   // From about the same time, or its "before" would overlap the page's window or miss some of it.
   const window = before && Math.abs(before.at - b.at) < DAY / 2 ? beforeOf(before, v.days) : undefined;
   const was = before && window ? { ...filterOf(before, v.on), ...window } : undefined;
   const T0 = was ? total(before!.people, was, unit) : 0;
-  const t0 = was && sideOf("Before", before!.people, was);
-  const change = T0 > 0 ? T / T0 - 1 : null;
+  const t0 = was && sideOf("Before", before!.people, was, before!);
+  // A change is said only where both periods were counted alike: else it is mostly in the counting.
+  const alike = !!was && comparable(counting(b, b.people, f), counting(before!, before!.people, was));
+  const change = T0 > 0 && alike ? T / T0 - 1 : null;
   const roster = () => {
     setSort("last");
     document.getElementById("tu-roster")?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
-  const looks = useMemo(() => looksOf(b, b.people.map((p) => ({ p, s: sideOf(p.name, [p], {}) })), roster), [b]);
+  const looks = useMemo(() => looksOf(b, b.people.map((p) => ({ p, s: sideOf(p.name, [p], {}, b) })), roster), [b]);
   const kinds = kindRows(b.people);
   return (
     <div className="tu-grid">
@@ -668,12 +695,12 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
             </div>
             <div>
               <b className="tu-big">{t.perPr == null ? "—" : usd(t.perPr)}</b>
-              <span>{t.noPrice ? "cost not fully known" : "spend each"}</span>
+              <span>{t.noPrice ? "cost not fully known" : t.costed < active ? `each, for the ${t.costed} people fully counted` : "spend each"}</span>
             </div>
           </div>
           <Meter label="Went well" v={t.well} was={t0?.well} say={pc} />
           <Meter label="Kept, not undone" v={t.kept} was={t0?.kept} say={pc} />
-          <Meter label="CI green first time" v={t.green} was={t0?.green} say={pc} />
+          {t.green != null && <Meter label="CI green first time" v={t.green} was={t0?.green} say={pc} />}
         </div>
         {b.people.some((p) => p.plans.length) ? (
           <Plans b={b} agent={v.on.harness} />
@@ -767,6 +794,7 @@ export function TeamUsage({ sel }: { sel: Selection }) {
   const got = useUsage(sel, v.days);
   const b = got.book;
   // The period before, in an answer twice as long, read once the page's own is in: it adds the changes alone.
+  const corners = useCorners(b);
   const { book: before } = useUsage(sel, v.days * 2, b?.of === "everyone");
   const unit = unitOf(v, b);
   const f = useMemo(() => (b ? filterOf(b, v.on) : {}), [b, v.on]);
@@ -792,7 +820,9 @@ export function TeamUsage({ sel }: { sel: Selection }) {
         ) : (
           <>
             <LeftOut b={b} ps={b.people} f={f} unit={unit} error={got.error} />
-            <Team b={b} before={before} v={v} unit={unit} />
+            <CornersOf.Provider value={corners}>
+              <Team b={b} before={before} v={v} unit={unit} />
+            </CornersOf.Provider>
           </>
         )}
       </Waiting>
@@ -802,29 +832,32 @@ export function TeamUsage({ sel }: { sel: Selection }) {
 
 /* ---------- A person ---------- */
 
-type Figure = { id: keyof Side; name: string; say: (v: number) => string; up: boolean; axis?: Axis };
+type Figure = { id: keyof Side; name: string; say: (v: number) => string; up: boolean; axis: Axis };
 const FIGURE_NAMES: Record<Axis["id"], [string, (v: number) => string]> = {
+  well: ["Went well", pc],
   kept: ["Kept, not undone", pc],
   green: ["CI green first time", pc],
   rounds: ["Review rounds per PR", (v) => v.toFixed(1)],
   perPr: ["Spend per merged PR", usd],
   errors: ["Failed tool calls", pc1],
   stepped: ["Stepped in per session", (v) => v.toFixed(2)],
+  again: ["Repeated lookups", pc],
 };
-const FIGURES: Figure[] = [
-  { id: "well", name: "Went well", say: pc, up: true },
-  ...AXES.map((x) => ({ id: x.id, name: FIGURE_NAMES[x.id][0], say: FIGURE_NAMES[x.id][1], up: x.hi > x.lo, axis: x })),
-  { id: "again", name: "Repeated lookups", say: pc, up: false },
-];
-/** How long a figure's bar is: longer is better, on the spider chart's scale where it has one. */
-const barOf = (m: Figure, s: Side) => {
-  const v = s[m.id] as number | null;
-  if (v == null) return 0;
-  return m.axis ? (along(m.axis, s) ?? 0) : m.up ? v : Math.max(0.05, 1 - v * 2);
-};
+const FIGURES: Figure[] = ALL_AXES.map((x) => ({
+  id: x.id,
+  name: FIGURE_NAMES[x.id][0],
+  say: FIGURE_NAMES[x.id][1],
+  up: x.hi > x.lo,
+  axis: x,
+}));
+/** How long a figure's bar is: longer is better, on the spider chart's scale. */
+const barOf = (m: Figure, s: Side) => along(m.axis, s) ?? 0;
 
 /** A person's figures beside another's, or the team's middle; alone where there is neither. */
 function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you: string; vs: boolean; on: string | null; setOn: (id: string | null) => void }) {
+  // One nobody here has, or that everyone has alike, says nothing.
+  const { telling } = useContext(CornersOf);
+  const rows = FIGURES.filter((m) => telling.includes(m.axis) && (a[m.id] != null || other?.[m.id] != null));
   return (
     <div className={`tu-hh${other ? "" : " tu-hh-solo"}`} role="table" aria-label={vs ? "Head to head" : other ? "Against the team median" : "Your figures"}>
       <div className="tu-hh-h" role="row">
@@ -834,7 +867,7 @@ function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you:
         </span>
         {other && <span role="columnheader">{other.name}</span>}
       </div>
-      {FIGURES.map((m) => {
+      {rows.map((m) => {
         const x = a[m.id] as number | null;
         const y = (other?.[m.id] ?? null) as number | null;
         const win = x == null || y == null || m.say(x) === m.say(y) ? 0 : x > y === m.up ? 1 : 2;
@@ -869,7 +902,8 @@ function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you:
 }
 
 function Summary({ a, mid, own, v }: { a: Side; mid?: Side; own?: boolean; v: View }) {
-  if (!shaped(a))
+  const { axes } = useContext(CornersOf);
+  if (!shaped(a, axes))
     return (
       <p className="tu-sum">
         {v.days === 7 || narrowedBy(v.on) ? (
@@ -884,7 +918,7 @@ function Summary({ a, mid, own, v }: { a: Side; mid?: Side; own?: boolean; v: Vi
       </p>
     );
   if (!mid) return <p className="tu-sum">Each corner reads outward as better.</p>;
-  const gaps = AXES.flatMap((x) => {
+  const gaps = axes.flatMap((x) => {
     const [mine, theirs] = [along(x, a), along(x, mid)];
     return mine == null || theirs == null ? [] : [{ x, gap: mine - theirs }];
   }).sort((p, q) => q.gap - p.gap);
@@ -970,14 +1004,15 @@ function Compare({ b, p, vs }: { b: Book; p: Person; vs?: Person }) {
 
 function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; own?: boolean; v: View; unit: Unit }) {
   const [on, setOn] = useState<string | null>(null);
+  const { axes } = useContext(CornersOf);
   const [byRaw, setBy] = useOption("by", "model");
   const by = byOf(byRaw, true);
   const f = useMemo(() => filterOf(b, v.on), [b, v.on]);
   const say = show(unit);
-  const a = sideOf(own ? "You" : p.name, [p], f);
-  const other = vs && sideOf(vs.name, [vs], f);
+  const a = sideOf(own ? "You" : p.name, [p], f, b);
+  const other = vs && sideOf(vs.name, [vs], f, b);
   // Only the team's admins are answered with a team to be measured against.
-  const mid = useMemo(() => (b.of === "everyone" ? medianOf(b.people.map((x) => sideOf(x.name, [x], f))) : undefined), [b, f]);
+  const mid = useMemo(() => (b.of === "everyone" ? medianOf(b.people.map((x) => sideOf(x.name, [x], f, b))) : undefined), [b, f]);
   const known = mid && FIGURES.some((m) => mid[m.id] != null) ? mid : undefined;
   const whole = (x: Person): number[] => {
     const d = new Array<number>(b.days).fill(0);
@@ -1005,7 +1040,7 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
               </span>
             ) : (
               known &&
-              shaped(known) && (
+              shaped(known, axes) && (
                 <span>
                   <i className="tu-dash" />
                   Team median
@@ -1015,7 +1050,7 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
           </div>
           {other &&
             [a, other]
-              .filter((x) => !shaped(x))
+              .filter((x) => !shaped(x, axes))
               .map((x) => (
                 <p key={x.name} className="tu-small tu-mid">
                   {x.name} has too little finished work in this view for a shape.
@@ -1114,6 +1149,7 @@ export function PersonUsage({ sel, person, me }: { sel: Selection; person?: stri
   const b = got.book;
   const [vsId] = useOption("vs");
   const own = !person;
+  const corners = useCorners(b);
   // A member is answered with themselves alone, however their id is spelled.
   const p = b?.people.find((x) => same(x.user, person ?? me)) ?? (own && b?.of === "you" ? b.people[0] : undefined);
   const vs = own ? undefined : b?.people.find((x) => x !== p && same(x.user, vsId));
@@ -1163,7 +1199,9 @@ export function PersonUsage({ sel, person, me }: { sel: Selection; person?: stri
         ) : (
           <>
             <LeftOut b={b} ps={vs ? [p, vs] : [p]} f={f} unit={unit} error={got.error} />
-            <Profile b={b} p={p} vs={vs} own={own} v={v} unit={unit} />
+            <CornersOf.Provider value={corners}>
+              <Profile b={b} p={p} vs={vs} own={own} v={v} unit={unit} />
+            </CornersOf.Provider>
           </>
         )}
       </Waiting>
