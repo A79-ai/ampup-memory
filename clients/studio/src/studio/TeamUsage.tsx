@@ -5,6 +5,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ago } from "../memory/format";
 import { useOption } from "../memory/hashOptions";
+import { InfoTip } from "../memory/InfoTip";
 import type { Selection } from "../memory/types";
 import { EmptyState, ErrorState, Skeleton } from "../memory/ui";
 import { Seg } from "./listKit";
@@ -64,6 +65,9 @@ import "./usage.css";
 const TIPS = {
   spend: "What the tokens would cost at list price. It isn't your bill: most seats are on a plan. A model with no list price is left out.",
   tools: "How often agents called each tool, from each person's 12 most called.",
+  work: "Worked out on each person's machine from what each turn did. Every agent, whatever the page is narrowed to.",
+  skills: "How many turns loaded each skill. Every agent, whatever the page is narrowed to.",
+  plan: "How much of each plan's longest limit is used (a week's, for most), as the agent last wrote it down. Codex does; Claude Code doesn't tell other programs, so its plans show a dash.",
   kinds: "What the sessions were about, from each person's 5 most frequent kinds of task.",
 };
 const n0 = (v: number) => Math.round(v).toLocaleString();
@@ -239,8 +243,120 @@ function kindRows(ps: Person[]): Row[] {
     }
   return [...by.values()];
 }
+/** What people's machines sent, by type of work or skill. */
+function sentRows(ps: Person[], k: "work" | "skills", vs?: Person): Row[] {
+  const add = (xs: Person[]) => {
+    const by = new Map<string, number>();
+    for (const p of xs)
+      for (const r of p[k]) by.set(r.name, (by.get(r.name) ?? 0) + ("tokens" in r ? (r.tokens as number) : r.turns));
+    return by;
+  };
+  const [mine, theirs] = [add(ps), add(vs ? [vs] : [])];
+  return [...new Set([...mine.keys(), ...theirs.keys()])].map((name) => ({
+    name,
+    v: mine.get(name) ?? 0,
+    w: vs && (theirs.get(name) ?? 0),
+  }));
+}
+/** The plan a person's week is read from: the one with most of it used, of those that say. */
+const planOf = (p: Person, agent?: string) =>
+  p.plans.filter((x) => x.used != null && (!agent || x.agent === agent)).sort((x, y) => y.used! - x.used!)[0];
+const HOT = 90;
+
+/** Everyone's plans as columns, most used first. */
+function Plans({ b, agent }: { b: Book; agent?: string }) {
+  const all = b.people
+    .flatMap((p) => p.plans.map((s) => ({ p, s })))
+    .filter((x) => !agent || x.s.agent === agent)
+    .sort((x, y) => (y.s.used ?? -1) - (x.s.used ?? -1));
+  const told = all.filter((x) => x.s.used != null);
+  return (
+    <div className="tu-cell">
+      <h2>
+        Plan used
+        <InfoTip label="About plans">{TIPS.plan}</InfoTip>
+      </h2>
+      <div className="tu-two">
+        <div>
+          <b className="tu-big">{told.length ? `${Math.round(sum(told, (x) => x.s.used!) / told.length)}%` : "—"}</b>
+          <span>
+            {told.length ? `average of the ${told.length === 1 ? "plan that says" : `${told.length} plans that say`}` : "No plan here says how much is used"}
+          </span>
+        </div>
+      </div>
+      <div className="tu-seats">
+        {all.slice(0, 14).map(({ p, s }) => (
+          <a
+            key={p.user + s.agent}
+            href={usageLink(p.user)}
+            title={`${p.name}, ${s.agent}${s.plan ? ` ${s.plan}` : ""}: ${s.used == null ? "not reported" : `${s.used}%`}`}
+            className={s.used == null ? "tu-unsaid" : s.used >= HOT ? "tu-hot" : ""}
+          >
+            <span>
+              <i style={{ height: `${Math.min(100, s.used ?? 0)}%` }} />
+            </span>
+            {p.name.slice(0, 2).toUpperCase()}
+          </a>
+        ))}
+      </div>
+      {all.length > 14 && <p className="tu-small">and {all.length - 14} more, in the team below</p>}
+    </div>
+  );
+}
+
+/** A person's plans, each as a bar. */
+const PlanRows = ({ p, named }: { p: Person; named?: boolean }) => (
+  <>
+    {p.plans.map((s) => (
+      <div key={s.agent} className="tu-plan">
+        <span>
+          <b>{s.agent}</b> {s.plan}
+          {named && `, ${p.name}`}
+        </span>
+        <span>{s.used == null ? "Not reported" : `${s.used}%${s.per ? ` of the ${s.per} limit` : ""}`}</span>
+        <span className={`tu-plan-bar${(s.used ?? 0) >= HOT ? " tu-hot" : ""}`}>
+          <i style={{ width: `${Math.min(100, s.used ?? 0)}%` }} />
+        </span>
+        <small>
+          {s.used == null
+            ? "This agent doesn't say how much of the plan is used."
+            : s.resets
+              ? `Starts over ${new Date(s.resets / 1000).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" })}.`
+              : `As of ${ago(s.at)}.`}
+        </small>
+      </div>
+    ))}
+  </>
+);
+
 /** Tools and kinds of task are counted over all of a person's sessions, whatever the page is narrowed to. */
 const Whole = ({ v }: { v: View }) => (narrowedBy(v.on) ? <span className="tu-aside">All sessions, {v.days} days</span> : null);
+
+/** Type of work and skills, where a machine sent them. */
+function Sent({ ps, vs }: { ps: Person[]; vs?: Person }) {
+  const all = vs ? [...ps, vs] : ps;
+  const has = (["work", "skills"] as const).filter((k) => all.some((p) => p[k].length));
+  return (
+    <>
+      {has.map((k) => (
+        <Panel
+          key={k}
+          title={k === "work" ? "Type of work" : "Skills"}
+          tip={TIPS[k]}
+          cls={has.length > 1 ? "tu-w6" : "tu-w12"}
+          end={k === "work" ? <span className="tu-aside">In tokens</span> : undefined}
+        >
+          <Ranked
+            rows={sentRows(ps, k, vs)}
+            two={!!vs}
+            most={8}
+            say={(x) => (k === "work" || vs ? count(x) : `${n0(x)} ${x === 1 ? "turn" : "turns"}`)}
+          />
+        </Panel>
+      ))}
+    </>
+  );
+}
 
 /* ---------- Team usage ---------- */
 
@@ -353,13 +469,16 @@ const COLS: { id: string; name: string; tip?: string; num?: boolean }[] = [
   { id: "kept", name: "Kept", num: true, tip: "Merged and not undone later, of the PRs merged or closed" },
   { id: "green", name: "CI first time", num: true, tip: "Merged PRs whose CI passed on the first push" },
   { id: "stepped", name: "Stepped in", num: true, tip: "Corrections and interruptions for each session" },
+  { id: "plan", name: "Plan used", num: true, tip: "How much of the plan's longest limit is used; of two plans, the one used most" },
   { id: "last", name: "Last used", num: true },
 ];
 
-function Roster({ b, f, unit, v }: { b: Book; f: Filter; unit: Unit; v: View }) {
+function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: View }) {
   // `-spend` sorts down, `spend` up.
   const [sort, setSort] = useOption("sort", "-spend");
-  const by = COLS.find((c) => c.id === sort.replace(/^-/, ""))?.id ?? "spend";
+  // A column of dashes says nothing: plans show once someone's machine sent one.
+  const cols = COLS.filter((c) => c.id !== "plan" || b.people.some((p) => p.plans.length));
+  const by = cols.find((c) => c.id === sort.replace(/^-/, ""))?.id ?? "spend";
   const down = sort.startsWith("-");
   const rows = b.people.map((p) => {
     const mine = useOf(p, f);
@@ -372,7 +491,7 @@ function Roster({ b, f, unit, v }: { b: Book; f: Filter; unit: Unit; v: View }) 
     };
   });
   const key = ({ p, s, v }: (typeof rows)[number]): number | string | null =>
-    by === "name" ? p.name : by === "spend" ? v : by === "last" ? p.lastAt : s[by as "sessions" | "merged" | "kept" | "green" | "stepped"];
+    by === "name" ? p.name : by === "spend" ? v : by === "plan" ? (planOf(p, view.on.harness)?.used ?? null) : by === "last" ? p.lastAt : s[by as "sessions" | "merged" | "kept" | "green" | "stepped"];
   // Someone with no figure comes last, whichever way it is sorted.
   const sorted = [...rows].sort((x, y) => {
     const [a, z] = [key(x), key(y)];
@@ -394,7 +513,7 @@ function Roster({ b, f, unit, v }: { b: Book; f: Filter; unit: Unit; v: View }) 
         <table>
           <thead>
             <tr>
-              {COLS.flatMap((c) => {
+              {cols.flatMap((c) => {
                 const on = by === c.id;
                 const th = (
                   <th key={c.id} className={c.num ? "tu-n" : undefined} title={c.tip} aria-sort={on ? (down ? "descending" : "ascending") : undefined}>
@@ -409,7 +528,7 @@ function Roster({ b, f, unit, v }: { b: Book; f: Filter; unit: Unit; v: View }) 
                   return [
                     th,
                     <th key="spark" className="tu-n tu-c-spark">
-                      Last {v.days} days
+                      Last {view.days} days
                     </th>,
                   ];
                 return [th];
@@ -423,7 +542,7 @@ function Roster({ b, f, unit, v }: { b: Book; f: Filter; unit: Unit; v: View }) 
               return (
                 <tr
                   key={p.user}
-                  className={s.sessions ? undefined : "tu-idle"}
+                  className={s.sessions || tokens ? undefined : "tu-idle"}
                   onClick={(e) => {
                     if (!(e.target as Element).closest("a")) goTo(link);
                   }}
@@ -451,6 +570,11 @@ function Roster({ b, f, unit, v }: { b: Book; f: Filter; unit: Unit; v: View }) 
                   {rate(s.kept, pc, (s.kept ?? 1) < 0.6)}
                   {rate(s.green, pc, (s.green ?? 1) < 0.5)}
                   {rate(s.stepped, (x) => x.toFixed(2), (s.stepped ?? 0) > 1)}
+                  {cols.some((c) => c.id === "plan") && (
+                    <td className={`tu-n${(planOf(p, view.on.harness)?.used ?? 0) >= HOT ? " tu-weak" : ""}`}>
+                      {planOf(p, view.on.harness) ? `${planOf(p, view.on.harness)!.used}%` : "—"}
+                    </td>
+                  )}
                   <td className="tu-n">{ago(p.lastAt)}</td>
                 </tr>
               );
@@ -476,7 +600,7 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
     return d;
   }, [b, f, unit]);
   const peak = perDay.indexOf(Math.max(...perDay));
-  const active = b.people.filter((p) => (f.model == null ? sideOf("", [p], f).sessions : useOf(p, f).length)).length;
+  const active = b.people.filter((p) => (useOf(p, f).length || (f.model == null && sideOf("", [p], f).sessions))).length;
   // The period before, read by the same names in its own answer.
   // From about the same time, or its "before" would overlap the page's window or miss some of it.
   const window = before && Math.abs(before.at - b.at) < DAY / 2 ? beforeOf(before, v.days) : undefined;
@@ -551,6 +675,9 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
           <Meter label="Kept, not undone" v={t.kept} was={t0?.kept} say={pc} />
           <Meter label="CI green first time" v={t.green} was={t0?.green} say={pc} />
         </div>
+        {b.people.some((p) => p.plans.length) ? (
+          <Plans b={b} agent={v.on.harness} />
+        ) : (
         <div className="tu-cell">
           <h2>How it ran</h2>
           <div className="tu-two">
@@ -567,6 +694,7 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
           <Meter label="Repeated lookups" v={t.again} was={t0?.again} say={pc} up={false} />
           {f.model != null && <p className="tu-small">A session can use several models, so how it went isn&apos;t split by one.</p>}
         </div>
+        )}
       </Panel>
       <Panel
         title={unit === "spend" ? "Spend by day" : "Tokens by day"}
@@ -628,6 +756,7 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
           <Ranked rows={kinds} say={(x) => `${n0(x)} ${x === 1 ? "session" : "sessions"}`} />
         </Panel>
       )}
+      <Sent ps={b.people} />
     </div>
   );
 }
@@ -922,10 +1051,25 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
           >
             <DayChart b={b} series={seriesOf([p], by, f, unit, b)} unit={unit} />
           </Panel>
-          <Panel title="Models" cls="tu-w4">
-            {Models}
-          </Panel>
+          <div className="tu-w4 tu-column">
+            {p.plans.length > 0 && (
+              <Panel title="Plan limits" tip={TIPS.plan}>
+                <PlanRows p={p} />
+              </Panel>
+            )}
+            <Panel title="Models" cls="tu-fill">
+              {Models}
+            </Panel>
+          </div>
         </>
+      )}
+      {vs && p.plans.length + vs.plans.length > 0 && (
+        <Panel title="Plan limits" tip={TIPS.plan} cls="tu-w12">
+          <div className="tu-plans">
+            <PlanRows p={p} named />
+            <PlanRows p={vs} named />
+          </div>
+        </Panel>
       )}
       <Panel title="Tools" tip={TIPS.tools} cls="tu-w4" end={<Whole v={v} />}>
         <Ranked rows={toolRows([p], vs)} two={!!vs} say={(x) => (vs ? count(x) : `${count(x)} calls`)} />
@@ -945,6 +1089,7 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
           <Ranked rows={kinds} say={(x) => `${n0(x)} ${x === 1 ? "session" : "sessions"}`} />
         </Panel>
       )}
+      <Sent ps={[p]} vs={vs} />
     </div>
   );
 }

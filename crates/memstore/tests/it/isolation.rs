@@ -1403,6 +1403,119 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         (400..500).contains(&status) && !raw.contains("carol@acme.com"),
         "erin read acme's usage: {status} {raw}"
     );
+    // What a person's own machine says their agents used (`/usage/local`): kept only while their org takes it, about
+    // whoever sent it, and read as the rest of their usage is.
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let sent = |skill: &str| {
+        json!({"machine": "m-1", "days": [{"day": today,
+            "use": [{"agent": "antigravity", "model": "gemini-3.1-pro", "input": 9, "output": 1, "calls": 1}],
+            "work": [{"kind": "coding", "turns": 1, "tokens": 10}], "skills": [{"name": skill, "turns": 1}]}],
+            "plans": [{"agent": "codex", "plan": "Pro", "at": 1,
+                       "windows": [{"minutes": 10080, "used_percent": 20.0}]}]})
+    };
+    let local = |bearer: String, org: &str, body: Value| {
+        let url = format!("{s}/usage/local?org={org}");
+        async move { post(&url, &bearer, &body).await }
+    };
+    let (status, raw) = local(person("carol@acme.com"), "acme", sent("xqcarolskill")).await;
+    assert_eq!(
+        (status, raw.as_str()),
+        (200, r#"{"local_usage":false}"#),
+        "taken with the org's setting off"
+    );
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "settings": {"local_usage": true}}),
+    )
+    .await;
+    let (status, raw) = usage(person("carol@acme.com"), Value::Null).await;
+    assert!(
+        status == 200 && !raw.contains("xqcarolskill"),
+        "kept while the setting was off: {status} {raw}"
+    );
+    for who in ["carol", "bob"] {
+        let (status, raw) = local(
+            person(&format!("{who}@acme.com")),
+            "acme",
+            sent(&format!("xq{who}skill")),
+        )
+        .await;
+        assert!(
+            status == 200 && raw.contains(r#""local_usage":true"#),
+            "{who} sends theirs: {status} {raw}"
+        );
+    }
+    // Not for another, whoever it names; nor from a key, or another org's member; nor a word beyond the totals.
+    let mut named = sent("xqforged");
+    named["person"] = json!("carol@acme.com");
+    let mut told = sent("xqforged");
+    told["days"][0]["prompt"] = json!("xqforged");
+    let mut path = sent("xqforged");
+    path["days"][0]["use"][0]["model"] = json!("/Users/bob/models/xqforged.gguf");
+    let mut account = sent("xqforged");
+    account["days"][0]["use"][0]["model"] =
+        json!("arn:aws:bedrock:us-east-1:123456789012:xqforged");
+    for (what, bearer, body) in [
+        ("naming carol", person("bob@acme.com"), named),
+        ("with a prompt", person("bob@acme.com"), told),
+        ("with a path", person("bob@acme.com"), path),
+        ("with an account", person("bob@acme.com"), account),
+        ("by an ingest key", a_ingest.clone(), sent("xqforged")),
+        ("by a reader key", a_reader.clone(), sent("xqforged")),
+        ("by another org's key", b_writer.clone(), sent("xqforged")),
+        (
+            "by another org's member",
+            person("erin@globex.com"),
+            sent("xqforged"),
+        ),
+    ] {
+        let (status, raw) = local(bearer, "acme", body).await;
+        assert!(
+            (400..500).contains(&status),
+            "usage taken {what}: {status} {raw}"
+        );
+    }
+    let (_, raw) = usage(person("carol@acme.com"), Value::Null).await;
+    assert!(
+        raw.contains("xqcarolskill") && !raw.contains("xqbobskill") && !raw.contains("xqforged"),
+        "carol reads hers alone: {raw}"
+    );
+    let (_, raw) = usage(person("bob@acme.com"), json!({"user": "carol@acme.com"})).await;
+    assert!(
+        raw.contains("xqbobskill") && !raw.contains("xqcarolskill"),
+        "bob reads his alone: {raw}"
+    );
+    // The org's admin reads everyone's while it shows its people's activity (it does here), and no one's while not.
+    for activity in [false, true] {
+        admin(
+            s,
+            json!({"op": "set_settings", "org": "acme", "settings": {"activity": activity}}),
+        )
+        .await;
+        let (_, raw) = usage(person("alice@acme.com"), Value::Null).await;
+        assert!(
+            raw.contains("xqcarolskill") == activity
+                && raw.contains("xqbobskill") == activity
+                && !raw.contains("xqforged"),
+            "acme's admin with activity {activity}: {raw}"
+        );
+    }
+    // Turned off, what was sent is shown to no one.
+    for on in [false, true] {
+        admin(
+            s,
+            json!({"op": "set_settings", "org": "acme", "settings": {"local_usage": on}}),
+        )
+        .await;
+        for who in ["alice", "carol"] {
+            let (_, raw) = usage(person(&format!("{who}@acme.com")), Value::Null).await;
+            assert_eq!(
+                raw.contains("xqcarolskill"),
+                on,
+                "{who} with local_usage {on}: {raw}"
+            );
+        }
+    }
     for who in ["bob@acme.com", "erin@globex.com"] {
         let (status, raw) = contributors(person(who)).await;
         assert!(

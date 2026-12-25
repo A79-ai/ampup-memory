@@ -15,6 +15,7 @@ pub mod plugin_update;
 pub mod settings;
 pub mod skills;
 pub mod update;
+pub mod usage;
 
 /// API keys start with this, so a bearer is told from a JWT without trying both.
 pub const KEY_PREFIX: &str = "msk_";

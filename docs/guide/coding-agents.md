@@ -174,6 +174,7 @@ The prompt hook records a rating command before it expands, so none of them cost
 | `AMPUP_MEMORY_TOKEN` | the CLI's sign-in | A bearer to send instead (an API key, for CI). |
 | `AMPUP_MEMORY_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory. |
 | `AMPUP_MEMORY_CAPTURE` | on | `off`: no notes, no session trace, no transcript. Advice and recall still work (the session is still opened, and advised). |
+| `AMPUP_MEMORY_USAGE` | on | `off`: this machine sends no totals of what its agents used ([Usage totals](#usage-totals)). |
 | `AMPUP_MEMORY_HOOKS` | on | `off`: the hooks do nothing: no session, no advice, no call to any server. For `claude -p` run as a tool, where managed settings turn the plugin on. |
 | `AMPUP_MEMORY_RECALL` | first prompt | `every` recalls facts on every prompt. |
 | `AMPUP_MEMORY_QUICK_RATE` | on | `quiet`: `+` and `-` still rate the session, but Stop never says so. `off`: neither; a bare `+` or `-` goes to Claude. |
@@ -184,6 +185,33 @@ The prompt hook records a rating command before it expands, so none of them cost
 
 An organization can set the plugin, `AMPUP_MEMORY_URL` and `AMPUP_MEMORY_ORG` for everyone in Claude Code's managed
 settings (`enabledPlugins`, `env`).
+
+### Usage totals
+
+Studio's Team usage and Your usage are drawn from the sessions the hooks record. An org can also take what the hooks
+don't see: agents with no hooks here, the type of work, the skills used, and how much of a plan is left. It is off until
+an admin turns it on (`ampup-memory org settings acme --local-usage true`).
+
+While it is on, a session's start has each member's client work out the totals on their own machine, in the background,
+at most every 6 hours and at the lowest priority. The logs are read by the parser of
+[CodeBurn](https://github.com/getagentseal/codeburn), which the client carries, run by a copy of Node the client
+fetches once from nodejs.org (a 50 to 90 MB download, checked against a pinned checksum) and keeps in `~/.ampup-memory/usage`. It
+runs with no network access and can write only to its own cache.
+
+The first send covers the last 60 days, some of which may be from before the org turned it on; later ones cover what is
+new. It counts every session of those agents on the machine, whichever project or org it was for, since the totals name
+none.
+
+What is sent, for each day: tokens and calls by agent and model, turns and tokens by type of work, turns by skill (its
+name), and for each agent its plan's name and the share used that the agent itself wrote down (Codex does; Claude Code
+doesn't). A model is sent by the last part of its
+id, and as `other` where that isn't a plain name. Never a prompt, a file's path, a project, a session or an account. It goes to your org's memory server and
+nowhere else.
+
+A member sees their own; the org's admins see everyone's while the org shows its people's activity. Turned off, nothing
+more is taken and what was sent is no longer shown; it is kept up to a year, and goes when the person is forgotten.
+`AMPUP_MEMORY_USAGE=off`
+stops it on a machine, and `/ampup-memory:status` says when it is on.
 
 ### Claude Code's own telemetry, as well
 

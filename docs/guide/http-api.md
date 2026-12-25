@@ -19,6 +19,7 @@ Examples below run against `ampup-memory serve --local` on `localhost:8080`.
 | `POST /runs` | `{task, trace, used?, outcome?, advice?}` or `{runs: [...]}`; an org admin's `{import: <label>, runs: [...], acl?}` | `{run_id}` or `{run_ids}` (an import: `{run_ids, recorded, already, import}`) |
 | `POST /runs/reward` | `{run_id, reward, reason?}` or `{rewards: [...]}` | `{run_id}` or `{run_ids}` |
 | `POST /sessions/prs` | `{repo, number, branch?, event, at?, by?}` | how many sessions it reached |
+| `POST /usage/local` | `{machine, days: [{day, use, work, skills}], plans?}` or `{check: true}` | `{local_usage, days}`: what the caller's own machine worked out their agents used, by day, each day in place of what that machine sent for it before. Taken only while the org's `local_usage` setting is on (`{"local_usage": false}` while it is off), from a member as themselves; any other field is refused. Read back by `team_usage` below |
 | `POST /sessions/live` | `{session_id, tool, target?, agent_id?}` | `{live_feed}`: whether the org's live feed is on (nothing is kept while it is off) |
 | `POST /advice/seed` | any | `{advises: false, why}`: removed; kept so older clients stop sending a repository's material |
 
@@ -178,7 +179,8 @@ lists nothing for a note the caller may not read; with `"person": "*"`, each per
 they went: tokens and list-price cost by day, model, repository and agent (`use`), sessions, outcomes, corrections and
 tool calls by day, repository and agent (`runs`), pull requests, most-called tools and kinds of task, never a prompt or
 code. It is everyone's (`"of": "everyone"`) for the org's admins while the org shows its people's activity, and the
-caller's own alone (`"of": "you"`) for anyone else, whatever the request says. A person's sessions alone, unless
+caller's own alone (`"of": "you"`) for anyone else, whatever the request says. Where the org takes `POST /usage/local`,
+a person also has `work`, `skills` and `plans`, and use of the agents their sessions say nothing of. A person's sessions alone, unless
 `"automated": true` asks for a program's. A path is a JSON array of segments:
 
 ```bash

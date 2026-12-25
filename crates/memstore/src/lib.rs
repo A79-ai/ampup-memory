@@ -101,6 +101,7 @@ pub mod agent_sessions;
 pub mod connector_answers;
 pub mod contributors;
 pub mod fact_reuse;
+pub mod local_usage;
 pub mod otel;
 pub mod otel_logs;
 pub mod otlp;

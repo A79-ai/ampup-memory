@@ -1,0 +1,17 @@
+{
+  "name": "ampup-memory-usage-collector",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Works out what a person's coding agents used, on their own machine: CodeBurn's log parser, bundled for the ampup-memory client",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node build.mjs --check"
+  },
+  "devDependencies": {
+    "chalk": "5.6.2",
+    "esbuild": "0.28.2",
+    "strip-ansi": "7.2.0"
+  }
+}

@@ -462,6 +462,10 @@ pub enum OrgCmd {
         /// same work (default false)
         #[arg(long)]
         live_feed: Option<bool>,
+        /// Whether members' clients send what their coding agents used, worked out on their own machine: totals by
+        /// day, never a prompt, a path or a repository (default false)
+        #[arg(long)]
+        local_usage: Option<bool>,
         /// Whether every member reads every member's session transcripts, read only and unnamed: for an org people
         /// join to publish their traces. Only the operator turns it on (default false)
         #[arg(long)]
@@ -1382,6 +1386,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             purge,
             activity,
             live_feed,
+            local_usage,
             open_traces,
             session_branches,
             auto_review,
@@ -1459,6 +1464,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 purge: *purge,
                 activity: *activity,
                 live_feed: *live_feed,
+                local_usage: *local_usage,
                 open_traces: *open_traces,
                 session_branches: *session_branches,
                 auto_review: *auto_review,

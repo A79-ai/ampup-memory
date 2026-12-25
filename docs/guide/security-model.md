@@ -215,6 +215,7 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   citing one, and their quotes and closures, by rewriting each table so nothing is left in any snapshot, or in any file
   a snapshot named.
   The search indexes are dropped and rebuilt. A tombstone records who forgot whom and how much went, never what.
+  What their machines sent of their agents' usage goes too.
 - **What forget can't find:** memory that doesn't name its author (episodes ingested from Slack, calls, email or
   a CRM). Those go with the source's own deletion (`POST /retract`) and a purge.
 - **Purge** deletes from storage what `POST /retract` hid and what aged out under retention.

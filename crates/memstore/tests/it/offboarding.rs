@@ -3216,11 +3216,29 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let usage = json!({"op": "advice_usage", "days": 30});
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &usage).await;
     assert_eq!(status, 200, "{text}");
+    // What her machine said her agents used is kept beside her sessions, and bob's beside his.
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "settings": {"local_usage": true}}),
+    )
+    .await;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let skill = |name: &str| json!([{"name": name, "turns": 1}]);
+    let sent = json!({"machine": "m-1", "days": [{"day": today, "skills": skill("xqbobskill")}]});
+    let (status, text) = post(&format!("{s}/usage/local?org=acme"), &bob, &sent).await;
+    assert_eq!(status, 200, "{text}");
+    // Carol's was kept while she was still a member, which the forget above cut short took her out as.
+    let body = json!({"skills": skill("xqcarolskill")}).to_string();
+    store
+        .put_usage_days(&acme, "carol@acme.com", "m-1", &[(today, body)])
+        .await
+        .unwrap();
+    assert!(!in_files("xqcarolskill").is_empty(), "never stored");
     // Usage by person is kept for alice too, with what carol's sessions used.
     let by_person = json!({"op": "team_usage", "days": 30});
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &by_person).await;
     assert!(
-        status == 200 && text.contains("carol@acme.com"),
+        status == 200 && text.contains("carol@acme.com") && text.contains("xqcarolskill"),
         "carol's usage before the forget: {status} {text}"
     );
     // A server that read the directory before her removal writes her into a1's readers again after the forget swept
@@ -3627,7 +3645,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &by_person).await;
     assert_eq!(status, 200, "{text}");
     assert!(
-        !text.to_lowercase().contains("carol@acme.com"),
+        !text.to_lowercase().contains("carol@acme.com")
+            && !text.contains("xqcarolskill")
+            && text.contains("xqbobskill"),
         "her usage by person right after the forget: {text}"
     );
     // Nor is the list of traces kept for alice: Carol's trace went with her, Bob's stays.

@@ -1221,3 +1221,93 @@
 .memory .pane-inner:has(> .studio.tu) {
   max-width: 1624px;
 }
+/* Plans: each person's as a column (the team's), or as a bar (one's own page). */
+.tu-seats {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  margin-top: 4px;
+}
+.tu .tu-seats a {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+  color: var(--muted);
+  font-size: 11px;
+  text-decoration: none;
+}
+.tu .tu-seats a:hover {
+  color: var(--ink);
+}
+.tu-seats a > span {
+  position: relative;
+  width: 100%;
+  max-width: 30px;
+  height: 84px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+.tu-seats i {
+  position: absolute;
+  inset: auto 0 0;
+  border-radius: 4px;
+  background: var(--ink-2);
+}
+.tu-seats .tu-hot i,
+.tu-plan-bar.tu-hot i {
+  background: var(--error);
+}
+.tu-seats .tu-unsaid > span {
+  box-sizing: border-box;
+  border: 1px dashed var(--line-strong);
+  background: none;
+}
+.tu-plan {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 12px;
+  font-size: 14px;
+}
+.tu-plan + .tu-plan {
+  margin-top: 18px;
+}
+.tu-plans {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 18px 36px;
+}
+.tu-plans .tu-plan + .tu-plan {
+  margin-top: 0;
+}
+.tu-plan > span:first-child {
+  color: var(--muted);
+}
+.tu-plan b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.tu-plan-bar {
+  grid-column: 1 / -1;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+.tu-plan-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--ink-2);
+}
+.tu-plan small {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.tu-column .tu-fill {
+  flex: 1;
+}

@@ -153,6 +153,12 @@ jobs:
           test -s clients/studio/dist/index.html && test -s clients/studio/dist/saved.html
           du -sh clients/studio/dist
           find clients/studio/dist -type f | sort
+      # crates/memstore-client/assets/usage-collector.mjs is committed and reaches every machine whose org takes usage
+      # totals: it must be what its source builds.
+      - name: The usage collector is the build of its source
+        run: |
+          npm --prefix clients/usage-collector ci --ignore-scripts
+          npm --prefix clients/usage-collector run check
 
   test:
     name: Test

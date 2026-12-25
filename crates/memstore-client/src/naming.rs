@@ -247,6 +247,40 @@ pub fn migrate_state_dir(home: &Path) -> Migrated {
     }
 }
 
+/// Marks every handle this process was given as not to be passed on. A Windows process gets each inheritable handle of
+/// the one starting it, whatever its own stdio is set to: a child left running in the background would hold a hook's
+/// output open, and a harness that reads it to its end would wait for as long as the child runs. The harness's pipes
+/// come here more than once (as this process's stdio, and as the copies the launcher or a shell was given), so all
+/// open handles are gone over, not the three alone. A child told to share this one's stdio still does:
+/// `Stdio::inherit` hands it copies. Called before any thread starts, so no other start of a process is under way.
+#[cfg(windows)]
+fn keep_handles() {
+    type Handle = *mut std::ffi::c_void;
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    /// Values are multiples of 4, given out from the lowest: past this one, none is looked for.
+    const LAST: usize = 1 << 16;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> Handle;
+        fn GetProcessHandleCount(process: Handle, count: *mut u32) -> i32;
+        fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+    }
+    let mut open = 0u32;
+    // SAFETY: the pseudo-handle of this process and a count to write to.
+    if unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut open) } == 0 {
+        return;
+    }
+    for value in (4..=LAST).step_by(4) {
+        if open == 0 {
+            break;
+        }
+        // SAFETY: only changes a flag of a handle this process holds; a value that is none is refused.
+        if unsafe { SetHandleInformation(value as Handle, HANDLE_FLAG_INHERIT, 0) } != 0 {
+            open -= 1;
+        }
+    }
+}
+
 /// First thing in each binary's `main`: the old settings read as the new ones ([`adopt_old_env`]), those
 /// taken away found ([`crate::settings`]) and the old state directory moved ([`migrate_state_dir`]), each saying so once
 /// on stderr.
@@ -255,6 +289,8 @@ pub fn migrate_state_dir(home: &Path) -> Migrated {
 ///
 /// As [`adopt_old_env`]: before any other thread starts.
 pub unsafe fn startup() {
+    #[cfg(windows)]
+    keep_handles();
     // SAFETY: the caller's.
     let found = unsafe { adopt_old_env() };
     if let Some(n) = found.notice() {

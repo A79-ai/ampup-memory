@@ -1,0 +1,558 @@
+//! What the person's coding agents used, worked out on this machine and sent to their org's memory as totals by day
+//! (`POST /usage/local`), while the org's `local_usage` setting is on: the agents the hooks don't record, the type of
+//! work, the skills loaded, and what each agent's plan says is left.
+//!
+//! The agents' logs are read by [`COLLECTOR`] (clients/usage-collector: CodeBurn's parser and a page of adding up),
+//! which this binary carries and Node runs. A session's start sets it off at most every [`EVERY`], in a detached copy
+//! of this process, at the machine's lowest priority; no hook waits for it. First it asks the memory whether the org
+//! takes it at all, so nothing is fetched or read where it doesn't. Then:
+//!
+//! - **Node** is this client's own copy, fetched once from nodejs.org and refused unless its sha256 is the one pinned
+//!   here ([`dist`]). The person's own, if they have one, is neither used nor changed.
+//! - **It can't send anything.** It runs under Node's permission model: no network, no child processes, no workers,
+//!   and one folder it may write (its cache). Its environment holds where the agents keep their logs and nothing else:
+//!   no key or token.
+//! - **What it prints is not passed on as it is.** [`day`] and [`plan`] rebuild it from the fields the server takes, so
+//!   nothing else leaves the machine whatever it prints: no prompt, path, project, session or account.
+//!
+//! A day already sent as it is isn't sent again. `AMPUP_MEMORY_USAGE=off` turns it off here, whatever the org says, as
+//! do `AMPUP_MEMORY_CAPTURE=off` and personal mode.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+use sha2::Digest;
+
+use crate::hook::Client;
+
+/// The build of clients/usage-collector.
+const COLLECTOR: &str = include_str!("../assets/usage-collector.mjs");
+
+const NODE: &str = "26.15.1";
+/// How often at most a session's start asks and collects.
+const EVERY: Duration = Duration::from_secs(6 * 3600);
+/// How long it is left alone after it failed here (no Node for this machine, logs too large to read): a scan that
+/// can't finish isn't worth starting at every session.
+const AFTER_FAILURE: u64 = 3 * 86_400;
+/// How long a first scan may take: it reads every log of the window; later ones read what is new.
+const SCAN_MAX: Duration = Duration::from_secs(20 * 60);
+/// How far back the first send goes: the pages show 30 days beside the 30 before.
+const FIRST_DAYS: i64 = 60;
+/// The days sent in one request.
+const BATCH: usize = 10;
+
+/// Whether this machine may send any.
+fn on() -> bool {
+    !crate::hook::hooks_off()
+        && crate::settings::USAGE.get()
+        && crate::settings::CAPTURE.get()
+        && !crate::local::personal()
+}
+
+fn dir() -> PathBuf {
+    crate::client::config_dir().join("usage")
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// At a session's start: a detached copy of this binary collects and sends (`usage`), and the hook goes on at once.
+pub fn in_background() {
+    if !on() {
+        return;
+    }
+    let tried = dir().join("tried");
+    let fresh = std::fs::metadata(&tried)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() < EVERY);
+    if fresh || std::fs::create_dir_all(dir()).is_err() || std::fs::write(&tried, b"").is_err() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = crate::hook::spawn_detached(
+            Command::new(exe)
+                .arg("usage")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        );
+    }
+}
+
+/// What is known of one org's memory: whether it takes usage, and each day as it was last sent (its hash).
+struct State {
+    file: PathBuf,
+    v: Value,
+}
+
+impl State {
+    async fn of(client: &Client) -> Self {
+        let (server, org) = client.place();
+        // Two people of one org may share a machine: what one sent says nothing of the other's.
+        let who = client.signed_in_user().await.unwrap_or_default();
+        let key = hex(&sha2::Sha256::digest(
+            format!("{server}\n{}\n{who}", org.unwrap_or_default()).as_bytes(),
+        ));
+        let file = dir().join(format!("sent-{}.json", &key[..16]));
+        let v = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        Self { file, v }
+    }
+
+    fn save(&self) -> Result<()> {
+        let tmp = self.file.with_extension("tmp");
+        std::fs::write(&tmp, self.v.to_string())?;
+        std::fs::rename(&tmp, &self.file)?;
+        Ok(())
+    }
+}
+
+/// Whether this org's memory takes this machine's usage, as it last said: for `status`.
+pub(crate) async fn sending(client: &Client) -> bool {
+    on() && State::of(client).await.v["on"] == true
+}
+
+/// One collection: `ampup-memory-client usage`, which a session's start runs in the background.
+pub async fn run() -> Result<()> {
+    if !on() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir())?;
+    // One at a time on this machine, whatever started it.
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir().join("lock"))?;
+    if lock.try_lock().is_err() {
+        return Ok(());
+    }
+    let client = Client::from_env(Duration::from_secs(60));
+    if !client.has_server() {
+        return Ok(());
+    }
+    let mut state = State::of(&client).await;
+    // Asked first: where the org doesn't take it (or its server is from before this), nothing is fetched or read.
+    let takes = match client.post("/usage/local", &json!({"check": true})).await {
+        Ok(v) => v["local_usage"] == true,
+        // Not reached, or signed out: that says nothing of what the org takes.
+        Err(e) if crate::hook::worth_retrying(&e) || crate::hook::signed_out(&e) => return Err(e),
+        Err(_) => false,
+    };
+    if state.v["on"] != takes {
+        state.v["on"] = json!(takes);
+        state.save()?;
+    }
+    if !takes || state.v["not_before"].as_u64().is_some_and(|t| t > now()) {
+        return Ok(());
+    }
+    let found = match collect(&state).await {
+        Ok(v) => v,
+        Err(e) => {
+            // A network that dropped is tried again at the next turn.
+            if !e.chain().any(|c| c.is::<reqwest::Error>()) {
+                state.v["not_before"] = json!(now() + AFTER_FAILURE);
+                state.save()?;
+            }
+            return Err(e);
+        }
+    };
+    send(&client, &mut state, &found).await
+}
+
+/// Runs the collector over the days not sent yet, and the two before the last send, which may have gone on since.
+async fn collect(state: &State) -> Result<Value> {
+    let today = (now() / 86_400) as i64;
+    let first = state.v["last_day"]
+        .as_i64()
+        .map_or(today - FIRST_DAYS + 1, |d| {
+            (d - 2).max(today - FIRST_DAYS + 1)
+        });
+    let node = node().await?;
+    let dir = dir();
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache)?;
+    let script = dir.join("collector.mjs");
+    if std::fs::read(&script).ok().as_deref() != Some(COLLECTOR.as_bytes()) {
+        std::fs::write(&script, COLLECTOR)?;
+    }
+    let out = dir.join("found.json");
+    let mut cmd = lowest_priority(&node);
+    cmd.args(["--no-warnings", "--max-old-space-size=1536", "--permission"])
+        .arg("--allow-fs-read=*")
+        .arg(format!("--allow-fs-write={}", cache.display()))
+        .arg(&script)
+        .arg(date(first))
+        .env_clear()
+        .env("CODEBURN_CACHE_DIR", &cache)
+        .env("CODEBURN_PRICING_SNAPSHOT_ONLY", "1")
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&out)?)
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.env("PATH", "/usr/bin:/bin");
+    // Where a home and the agents' own folders are, and what a program needs to start on Windows.
+    for k in [
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "HERMES_HOME",
+    ] {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    let mut child = cmd.spawn().context("start the usage collector")?;
+    let began = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if began.elapsed() > SCAN_MAX {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "the usage collector took over {} minutes",
+                SCAN_MAX.as_secs() / 60
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let text = std::fs::read(&out);
+    let _ = std::fs::remove_file(&out);
+    if !status.success() {
+        bail!("the usage collector failed ({status})");
+    }
+    serde_json::from_slice(&text?).context("read what the usage collector found")
+}
+
+/// Node at the machine's lowest priority: a scan never slows the person's own work.
+fn lowest_priority(node: &Path) -> Command {
+    #[cfg(unix)]
+    {
+        let mut c = Command::new("nice");
+        c.args(["-n", "19"]).arg(node);
+        c
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = Command::new(node);
+        c.creation_flags(IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW);
+        c
+    }
+    #[cfg(not(any(unix, windows)))]
+    Command::new(node)
+}
+
+async fn send(client: &Client, state: &mut State, found: &Value) -> Result<()> {
+    let id = machine()?;
+    let mut days: Vec<(String, Value, String)> = vec![];
+    for v in found["days"].as_array().into_iter().flatten() {
+        let Some((name, body)) = day(v) else { continue };
+        let hash = hex(&sha2::Sha256::digest(body.to_string().as_bytes()))[..16].to_string();
+        if state.v["days"][&name] != hash {
+            days.push((name, body, hash));
+        }
+    }
+    let plans: Vec<Value> = found["plans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(plan)
+        .take(8)
+        .collect();
+    if days.is_empty() && plans.is_empty() {
+        return Ok(());
+    }
+    let mut batches: Vec<&[(String, Value, String)]> = days.chunks(BATCH).collect();
+    if batches.is_empty() {
+        batches.push(&[]);
+    }
+    for (i, batch) in batches.iter().enumerate() {
+        let mut body =
+            json!({"machine": id, "days": batch.iter().map(|d| &d.1).collect::<Vec<_>>()});
+        if i == 0 {
+            body["plans"] = json!(plans);
+        }
+        let v = client.post("/usage/local", &body).await?;
+        if v["local_usage"] != true {
+            state.v["on"] = json!(false);
+            return state.save();
+        }
+        if !state.v["days"].is_object() {
+            state.v["days"] = json!({});
+        }
+        for (name, _, hash) in batch.iter() {
+            state.v["days"][name] = json!(hash);
+        }
+        state.save()?;
+    }
+    let today = (now() / 86_400) as i64;
+    // A day no longer collected needs no hash.
+    let oldest = date(today - FIRST_DAYS);
+    if let Some(d) = state.v["days"].as_object_mut() {
+        d.retain(|k, _| *k >= oldest);
+    }
+    state.v["last_day"] = json!(today);
+    state.save()
+}
+
+/* ---------- What may leave the machine ---------- */
+
+fn name(v: &Value, max: usize, more: &str) -> Option<String> {
+    v.as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= max
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+        })
+        .map(String::from)
+}
+
+/// A model's name: the last part of its id, as an id may start with a path on this machine (a local model's file) or
+/// an account's name. One that still holds what no model's name does, an account's twelve digits among it, is `other`.
+fn model(v: &Value) -> String {
+    let id = v.as_str().unwrap_or_default();
+    let last = id.rsplit(['/', '\\']).next().unwrap_or_default();
+    let digits = last
+        .split(|c: char| !c.is_ascii_digit())
+        .map(str::len)
+        .max();
+    name(&json!(last), 100, "-_.:@[]")
+        .filter(|_| digits < Some(12))
+        .unwrap_or_else(|| "other".into())
+}
+
+fn count(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0).min(1 << 40)
+}
+
+fn rows(v: &Value, row: impl Fn(&Value) -> Option<Value>) -> Vec<Value> {
+    let all = v.as_array().into_iter().flatten();
+    all.filter_map(row).take(100).collect()
+}
+
+/// One day as the server takes it, built from the fields it names: its date, and the body to send.
+fn day(v: &Value) -> Option<(String, Value)> {
+    let date = name(&v["day"], 10, "-").filter(|d| d.len() == 10)?;
+    let used = rows(&v["use"], |u| {
+        let mut o = Map::new();
+        o.insert("agent".into(), json!(name(&u["agent"], 40, "-_")?));
+        o.insert("model".into(), json!(model(&u["model"])));
+        for k in [
+            "input",
+            "cache_write",
+            "cache_write_1h",
+            "cache_read",
+            "output",
+            "calls",
+        ] {
+            o.insert(k.into(), json!(count(&u[k])));
+        }
+        Some(Value::Object(o))
+    });
+    // A kind of work is a lower-case word or two; the server knows which there are.
+    let work = rows(&v["work"], |w| {
+        Some(
+            json!({"kind": name(&w["kind"], 20, "/")?, "turns": count(&w["turns"]),
+                    "tokens": count(&w["tokens"])}),
+        )
+    });
+    let skills = rows(&v["skills"], |s| {
+        Some(json!({"name": name(&s["name"], 80, "-_.:")?, "turns": count(&s["turns"])}))
+    });
+    let body = json!({"day": date, "use": used, "work": work, "skills": skills});
+    Some((date, body))
+}
+
+/// An agent's plan as the server takes it.
+fn plan(v: &Value) -> Option<Value> {
+    let windows: Vec<Value> = v["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            let mut o = json!({"minutes": count(&w["minutes"]).min(100_000),
+                               "used_percent": w["used_percent"].as_f64()?.clamp(0.0, 1000.0)});
+            if let Some(t) = w["resets_at"].as_i64() {
+                o["resets_at"] = json!(t);
+            }
+            Some(o)
+        })
+        .take(4)
+        .collect();
+    let mut o =
+        json!({"agent": name(&v["agent"], 40, "-_")?, "windows": windows, "at": v["at"].as_i64()?});
+    if let Some(p) = name(&v["plan"], 40, " -_.") {
+        o["plan"] = json!(p);
+    }
+    Some(o)
+}
+
+/// This machine, as the memory tells it from the person's others: a random id that says nothing of it.
+fn machine() -> Result<String> {
+    let file = dir().join("machine");
+    if let Ok(id) = std::fs::read_to_string(&file)
+        && uuid::Uuid::parse_str(id.trim()).is_ok()
+    {
+        return Ok(id.trim().to_string());
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    std::fs::write(&file, &id)?;
+    Ok(id)
+}
+
+/* ---------- Node ---------- */
+
+/// A platform's Node: its file under `https://nodejs.org/dist/v<NODE>/`, and that file's sha256 as nodejs.org's own
+/// SHASUMS256.txt lists it.
+struct Dist {
+    file: &'static str,
+    sha256: &'static str,
+}
+
+/// This machine's; none where nodejs.org builds none.
+fn dist() -> Option<Dist> {
+    let (file, sha256) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => (
+            "node-v26.15.1-darwin-arm64.tar.gz",
+            "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515",
+        ),
+        ("macos", "x86_64") => (
+            "node-v26.15.1-darwin-x64.tar.gz",
+            "e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32",
+        ),
+        ("linux", "aarch64") => (
+            "node-v26.15.1-linux-arm64.tar.gz",
+            "445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5",
+        ),
+        ("linux", "x86_64") => (
+            "node-v26.15.1-linux-x64.tar.gz",
+            "1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd",
+        ),
+        // The x64 build of this client runs emulated on Windows on Arm, and so does this.
+        ("windows", _) => (
+            "win-x64/node.exe",
+            "b1ace379282a421fdd144e7b4b6870bec23daba268f8919e3405b307d7c5500e",
+        ),
+        _ => return None,
+    };
+    Some(Dist { file, sha256 })
+}
+
+/// This client's own Node, fetched first if it isn't here.
+async fn node() -> Result<PathBuf> {
+    let home = dir().join(format!("node-{NODE}"));
+    let bin = home.join(format!("node{}", std::env::consts::EXE_SUFFIX));
+    if bin.is_file() {
+        return Ok(bin);
+    }
+    let d = dist().context("nodejs.org has no Node for this machine")?;
+    let url = format!("https://nodejs.org/dist/v{NODE}/{}", d.file);
+    let bytes = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(900))
+        .user_agent(crate::naming::CLIENT_BIN)
+        .build()?
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await
+        .with_context(|| format!("download {url}"))?;
+    let got = hex(&sha2::Sha256::digest(&bytes));
+    if got != d.sha256 {
+        bail!("{url} has sha256 {got}, not {}: refused", d.sha256);
+    }
+    let staging = dir().join(format!("node-{NODE}.{}", std::process::id()));
+    let placed = unpack(&bytes, &d, &staging, &bin);
+    let _ = std::fs::remove_dir_all(&staging);
+    placed?;
+    // The Node of an older client, which nothing uses now.
+    for e in std::fs::read_dir(dir())?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("node-") && n != format!("node-{NODE}") {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    Ok(bin)
+}
+
+/// The program alone, out of the archive (nothing else in it is used), moved into place whole.
+fn unpack(bytes: &[u8], d: &Dist, staging: &Path, bin: &Path) -> Result<()> {
+    std::fs::create_dir_all(staging)?;
+    let program = match d.file.strip_suffix(".tar.gz") {
+        None => {
+            let p = staging.join("node.exe");
+            std::fs::write(&p, bytes)?;
+            p
+        }
+        Some(top) => {
+            let packed = staging.join("node.tar.gz");
+            std::fs::write(&packed, bytes)?;
+            let member = format!("{top}/bin/node");
+            let done = Command::new("tar")
+                .arg("-xzf")
+                .arg(&packed)
+                .arg("-C")
+                .arg(staging)
+                .arg(&member)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            anyhow::ensure!(done.success(), "unpack {}", d.file);
+            staging.join(member)
+        }
+    };
+    std::fs::create_dir_all(bin.parent().context("no folder for Node")?)?;
+    std::fs::rename(program, bin)?;
+    Ok(())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A day of the epoch as `YYYY-MM-DD` (the proleptic Gregorian calendar, by Howard Hinnant's `civil_from_days`).
+fn date(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (
+        doy - (153 * mp + 2) / 5 + 1,
+        if mp < 10 { mp + 3 } else { mp - 9 },
+    );
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}

@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use memstore_client::{admin, client, hook, hook_install, local, naming, skills, update};
+use memstore_client::{admin, client, hook, hook_install, local, naming, skills, update, usage};
 
 /// The release this was built as (`v0.1.35`, from the release workflow), else where a checkout's release build is
 /// since the client's last one (`v0.1.35-2-g1a2b3c4`), else the crate's version: the plugin compares it with the
@@ -310,6 +310,10 @@ enum Cmd {
     /// Install the newest release over this binary, if it is newer (a session's start runs this in the background)
     #[command(hide = true)]
     Update,
+    /// Work out what the coding agents on this machine used, by day, and send the totals where your org takes them
+    /// (a session's start runs this in the background, at most every 6 hours)
+    #[command(hide = true)]
+    Usage,
 }
 
 #[derive(Subcommand)]
@@ -435,6 +439,7 @@ async fn run() -> Result<()> {
             if event == "session-start" && std::env::var_os("AMPUP_MEMORY_HOOK_DETACHED").is_none()
             {
                 update::in_background(VERSION);
+                usage::in_background();
                 // Another agent's hooks run where Codex's may not (Windows).
                 #[cfg(windows)]
                 let _ = hook_install::repair_codex_hooks();
@@ -467,6 +472,7 @@ async fn run() -> Result<()> {
             // Codex starts this at its own start, which runs where its hooks don't: the update they'd start, and
             // (Windows) hooks an older install wrote that its shell won't run.
             update::in_background(VERSION);
+            usage::in_background();
             #[cfg(windows)]
             let _ = hook_install::repair_codex_hooks();
             hook::bridge(hooks.as_deref()).await
@@ -556,5 +562,6 @@ async fn run() -> Result<()> {
             memstore_client::plugin_update::check().await;
             Ok(())
         }
+        Cmd::Usage => usage::run().await,
     }
 }
