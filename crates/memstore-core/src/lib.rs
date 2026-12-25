@@ -10369,6 +10369,9 @@ impl Store {
     /// is still there, and so is every body when they were `put` longer than [`BODIES_FRESH`] ago: whoever judges a
     /// body by its age finds one a commit counts on fresh. Fails, so nothing is answered as saved without its body,
     /// when a row was erased meanwhile or a body can't be kept.
+    ///
+    /// One of a pair with the look an erasure takes at the rows after its last delete ([`Store::erase_in`]): this asks the
+    /// store itself, and only once the rows are written.
     async fn check_bodies(
         &self,
         ns: &str,

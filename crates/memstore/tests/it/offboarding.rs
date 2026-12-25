@@ -47,7 +47,7 @@ use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableCommit, TableCreation, TableIdent};
 use memstore::audit::{Entry, Kind};
 use memstore::auth::{self, OidcConfig, TokenAuth};
-use memstore::people::directory::{Directory, Event};
+use memstore::people::directory::{Actor, Directory, Event};
 use memstore::server::{Options, serve_with};
 use memstore::{AclTarget, Episode, Fact, Scope, Store, platform};
 use serde_json::{Value, json};
@@ -88,6 +88,8 @@ struct DemoteMidForget {
     stalls: std::sync::Mutex<Option<Held>>,
     /// The table whose update waits, and how many of its updates from now that is.
     late: std::sync::Mutex<Option<(&'static str, usize, Held)>>,
+    /// The table whose next rewrite waits once its files are swapped, before the update that did it answers.
+    made: std::sync::Mutex<Option<(&'static str, Held)>>,
     dropped: AtomicBool,
     resends: std::sync::Mutex<Option<Resend>>,
     gone: std::sync::Mutex<Option<Held>>,
@@ -324,7 +326,29 @@ impl Catalog for DemoteMidForget {
         {
             r.rewritten = true;
         }
+        // The swap is the update that names the files it replaces, for the sweep that follows.
+        let sweeps = |t: &Table| {
+            t.metadata()
+                .properties()
+                .get("memstore.sweep-from")
+                .cloned()
+        };
+        let id = commit.identifier().clone();
+        let waits = {
+            let made = self.made.lock().unwrap();
+            (made.as_ref()).is_some_and(|(name, h)| *name == id.name() && h.ns == *id.namespace())
+        };
+        let before = match waits {
+            true => sweeps(&self.inner.load_table(&id).await?),
+            false => None,
+        };
         let table = self.inner.update_table(commit).await?;
+        let swapped = waits && sweeps(&table).is_some_and(|now| Some(now) != before);
+        let made = swapped.then(|| self.made.lock().unwrap().take()).flatten();
+        if let Some((_, held)) = made {
+            let _ = held.reached.send(());
+            let _ = held.go.await;
+        }
         if let Some(ns) = rows {
             let removal = self
                 .leaves
@@ -832,6 +856,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         refuses: Default::default(),
         stalls: Default::default(),
         late: Default::default(),
+        made: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
         gone: Default::default(),
@@ -5032,6 +5057,7 @@ async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
         refuses: Default::default(),
         stalls: Default::default(),
         late: Default::default(),
+        made: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
         gone: Default::default(),
@@ -6379,6 +6405,7 @@ async fn a_review_under_way_shows_no_model_what_was_forgotten() {
         stalls: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
+        made: Default::default(),
         late: Default::default(),
         waits: Default::default(),
         gone: Default::default(),
@@ -8054,6 +8081,7 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         refuses: Default::default(),
         stalls: Default::default(),
         late: Default::default(),
+        made: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
         gone: Default::default(),
@@ -8388,6 +8416,7 @@ async fn an_import_empties_a_purged_name_before_it_makes_the_team() {
         refuses: Default::default(),
         stalls: Default::default(),
         late: Default::default(),
+        made: Default::default(),
         dropped: Default::default(),
         resends: Default::default(),
         gone: Default::default(),
@@ -8725,6 +8754,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
             refuses: Default::default(),
             stalls: Default::default(),
             late: Default::default(),
+            made: Default::default(),
             dropped: Default::default(),
             resends: Default::default(),
             gone: Default::default(),
@@ -9015,6 +9045,171 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
     );
 }
 
+/// A delete by source of a record another server is sending again: its row is written once the delete has rewritten the
+/// episodes, its text looked at before the delete takes it, and its ledger row comes `landed` before the delete's
+/// last look or after the answer. The record goes, row and text. Where one is sent so in every pass, the answer counts it
+/// and the next run takes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_by_source_leaves_no_record_without_its_text() {
+    let limit = async |what: &str, r: tokio::sync::oneshot::Receiver<()>| {
+        let r = tokio::time::timeout(Duration::from_secs(20), r).await;
+        r.unwrap_or_else(|_| panic!("never came to {what}"))
+            .unwrap()
+    };
+    let operator = Actor {
+        user: "svc:platform".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    let acme = Scope::org("acme").unwrap();
+    let (mut seen, mut expected) = (vec![], vec![]);
+    for (landed, with_fact, sends) in [
+        (false, false, 1),
+        (false, true, 1),
+        (true, false, 1),
+        (true, true, 1),
+        (false, false, 3),
+    ] {
+        let what = format!("landed {landed}, with a fact {with_fact}, sent {sends} times");
+        let dir = tempfile::tempdir().unwrap();
+        let plain = crate::local_store(dir.path()).await;
+        for scope in [&Scope::Org, &acme] {
+            plain.ensure_scope(scope).await.unwrap();
+        }
+        let org = Event::new("test", "org.create", "acme");
+        plain.append_directory(&[org]).await.unwrap();
+        let wrapped = || {
+            Arc::new(DemoteMidForget {
+                inner: plain.catalog(),
+                store: plain.clone(),
+                armed: Default::default(),
+                rewrite: Default::default(),
+                leaves: Default::default(),
+                panics: Default::default(),
+                compacts: Default::default(),
+                holds: Default::default(),
+                refuses: Default::default(),
+                stalls: Default::default(),
+                late: Default::default(),
+                made: Default::default(),
+                dropped: Default::default(),
+                gone: Default::default(),
+                absent: Default::default(),
+                after: Default::default(),
+                resends: Default::default(),
+                waits: Default::default(),
+            })
+        };
+        let held = |ns: &str| {
+            let (reached, came) = tokio::sync::oneshot::channel();
+            let (go, wait) = tokio::sync::oneshot::channel();
+            let ns = NamespaceIdent::new(ns.into());
+            let held = Held {
+                ns,
+                reached,
+                go: wait,
+            };
+            (held, came, go)
+        };
+        // The delete's next rewrite of the episodes, its files swapped and the text not deleted again yet.
+        let rewrite = |purges: &DemoteMidForget| {
+            let (held, came, go) = held(&acme.namespace());
+            *purges.made.lock().unwrap() = Some((memstore::EPISODES, held));
+            (came, go)
+        };
+        let record = Episode::new("feed:1", b"xqtextless", &["*"]);
+        let fact = Fact::new("deal:x", "says", "again").from_episodes(&[&record]);
+        let facts = if with_fact { vec![fact] } else { vec![] };
+        let one = std::slice::from_ref(&record);
+        plain.commit(&acme, "test", one, &facts).await.unwrap();
+        let named = [AclTarget::SourcePrefix("feed:".into())];
+        let purges = wrapped();
+        let deletes = Store::new(purges.clone());
+        let (mut rewrites, mut on) = rewrite(&purges);
+        let delete = tokio::spawn({
+            let (operator, named) = (operator.clone(), named.clone());
+            async move {
+                memstore::offboard::forget_sources(
+                    &deletes, &operator, "acme", None, &named, "feed:", false,
+                )
+                .await
+            }
+        });
+        let mut sent = vec![];
+        for n in 1..=sends {
+            // One that answers first has seen nothing of the sends: the assertion at the end says what is left.
+            let answered = async {
+                while !delete.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = limit("the rewrite of the episodes", rewrites) => {}
+                () = answered => break,
+            }
+            let server = wrapped();
+            let (ledger, written, land) = held("memory_system");
+            *server.late.lock().unwrap() = Some((memstore::LEDGER, 1, ledger));
+            let (server, scope) = (Store::new(server), acme.clone());
+            let (record, facts) = (record.clone(), facts.clone());
+            let send =
+                tokio::spawn(
+                    async move { server.commit(&scope, "sender", &[record], &facts).await },
+                );
+            limit("the ledger", written).await;
+            let go = on;
+            (rewrites, on) = rewrite(&purges);
+            match landed {
+                true => {
+                    land.send(()).unwrap();
+                    send.await.unwrap().unwrap();
+                }
+                false => sent.push((land, send)),
+            }
+            if n == sends {
+                purges.made.lock().unwrap().take();
+            }
+            go.send(()).unwrap();
+        }
+        let answer = tokio::time::timeout(Duration::from_secs(60), delete).await;
+        let answer = answer.expect("the delete never ended").unwrap();
+        for (land, send) in sent {
+            land.send(()).unwrap();
+            // Whether it is answered as saved or refused, nothing of it is there without its text.
+            let _ = send.await.unwrap();
+        }
+        let left = async || {
+            let fresh = Store::new(plain.catalog());
+            let current = fresh.current_episodes(&acme).await.unwrap();
+            let there = current.contains_key(&record.episode_id);
+            (there, files_with(dir.path(), "xqtextless").len())
+        };
+        // One left by a pass in which it was sent again is counted, and the next run takes it.
+        let left_for_later = match answer {
+            Ok(_) => 0,
+            Err(e) => match e.downcast_ref::<memstore::offboard::WrittenAgain>() {
+                Some(again) => again.0,
+                None => panic!("{what}: {e:#}"),
+            },
+        };
+        if sends > 1 {
+            let run = memstore::offboard::forget_sources(
+                &plain, &operator, "acme", None, &named, "feed:", false,
+            );
+            run.await.unwrap();
+        }
+        seen.push((what, left_for_later, left().await));
+        expected.push((
+            seen.last().unwrap().0.clone(),
+            usize::from(sends > 1),
+            (false, 0),
+        ));
+    }
+    // Per case: how many the answer counted, whether the record is current, the files with its text.
+    assert_eq!(seen, expected);
+}
+
 /// A record deleted for good and written again while its delete runs, before the last table is rewritten or between the
 /// facts and the spans, leaves nothing in any file: for a delete by id, by source, a person forgotten, a record past
 /// its retention and the nightly window's purge. One written again for as long as a delete runs stops it at its last
@@ -9048,6 +9243,7 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
         refuses: Default::default(),
         stalls: Default::default(),
         late: Default::default(),
+        made: Default::default(),
         dropped: Default::default(),
         gone: Default::default(),
         absent: Default::default(),
@@ -9302,6 +9498,7 @@ async fn a_purge_that_ends_a_stopped_rewrite_keeps_every_other_fact() {
         refuses: Default::default(),
         stalls: Default::default(),
         late: Default::default(),
+        made: Default::default(),
         dropped: Default::default(),
         gone: Default::default(),
         absent: Default::default(),
@@ -9429,6 +9626,7 @@ async fn a_team_purge_ends_only_once_its_folder_is_empty() {
         refuses: Default::default(),
         stalls: Default::default(),
         late: Default::default(),
+        made: Default::default(),
         resends: Default::default(),
         dropped: Default::default(),
         gone: Default::default(),
