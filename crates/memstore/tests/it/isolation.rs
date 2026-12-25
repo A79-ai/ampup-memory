@@ -1294,12 +1294,44 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             .await
         }
     };
+    // Usage by person (`team_usage`), summed from the same sessions: everyone's for acme's admin while the org shows
+    // its people's activity, and the reader's own alone for anyone else, whatever the request says.
+    let usage = |bearer: String, more: Value| {
+        let s = s.to_string();
+        async move {
+            let mut req = json!({"op": "team_usage", "days": 7});
+            for (k, v) in more.as_object().into_iter().flatten() {
+                req[k] = v.clone();
+            }
+            post(&format!("{s}/browse?org=acme"), &bearer, &req).await
+        }
+    };
+    let usage_of = |raw: &str, user: &str| {
+        let v: Value = serde_json::from_str(raw).unwrap_or_default();
+        v["people"].as_array().is_some_and(|p| {
+            p.iter()
+                .any(|p| p["user"] == user && p["sessions"].as_u64() > Some(0))
+        })
+    };
     for activity in [false, true] {
         admin(
             s,
             json!({"op": "set_settings", "org": "acme", "settings": {"activity": activity}}),
         )
         .await;
+        let (status, raw) = usage(person("alice@acme.com"), Value::Null).await;
+        match activity {
+            true => assert!(
+                status == 200
+                    && raw.contains("\"of\":\"everyone\"")
+                    && usage_of(&raw, "carol@acme.com"),
+                "acme's admin reads everyone's usage: {status} {raw}"
+            ),
+            false => assert!(
+                status == 200 && raw.contains("\"of\":\"you\"") && !raw.contains("carol@acme.com"),
+                "acme's admin read carol's usage with activity off: {status} {raw}"
+            ),
+        }
         let (status, raw) = contributors(person("alice@acme.com")).await;
         match activity {
             true => assert!(
@@ -1347,6 +1379,30 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             "{who} read everyone's agent sessions: {status} {raw}"
         );
     }
+    // A member's usage is their own alone: carol reads hers, and bob none of hers, though he asks for everyone's and
+    // names her. Another org's member reads none of acme's.
+    let (status, raw) = usage(person("carol@acme.com"), Value::Null).await;
+    assert!(
+        status == 200 && raw.contains("\"of\":\"you\"") && usage_of(&raw, "carol@acme.com"),
+        "carol reads her own usage: {status} {raw}"
+    );
+    for more in [
+        Value::Null,
+        json!({"whose": "all"}),
+        json!({"whose": "all", "user": "carol@acme.com"}),
+        json!({"of": "everyone", "everyone": true}),
+    ] {
+        let (status, raw) = usage(person("bob@acme.com"), more.clone()).await;
+        assert!(
+            status == 200 && raw.contains("\"of\":\"you\"") && !raw.contains("carol@acme.com"),
+            "bob read carol's usage asking {more}: {status} {raw}"
+        );
+    }
+    let (status, raw) = usage(person("erin@globex.com"), Value::Null).await;
+    assert!(
+        (400..500).contains(&status) && !raw.contains("carol@acme.com"),
+        "erin read acme's usage: {status} {raw}"
+    );
     for who in ["bob@acme.com", "erin@globex.com"] {
         let (status, raw) = contributors(person(who)).await;
         assert!(

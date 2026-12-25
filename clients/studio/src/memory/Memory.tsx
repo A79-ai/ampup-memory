@@ -42,6 +42,7 @@ import { Traces, type Whose } from "../studio/Traces";
 import { Telemetry } from "../studio/Telemetry";
 import { OpenTraces } from "../studio/OpenTraces";
 import { Feed } from "../studio/Feed";
+import { PersonUsage, TeamUsage } from "../studio/TeamUsage";
 import {
   NAVIGATE,
   optionsOf,
@@ -65,6 +66,9 @@ import "../theme.css";
 // glance and survives a reload:
 //   #/home                      Home (what changed, what it answered, what needs you)
 //   #/about                     About you (what the reader's agents should know of them, handed first)
+//   #/usage?days=&unit=         Your usage (what the reader's agents used, and how it went)
+//   #/team-usage                Team usage (everyone's)  #/usage/<person>?vs=<person>  a person's, beside another's
+//                               (both the org's admins'). Narrowed on the link: `model`, `repo`, `agent`
 //   #/import                    Import (add files or text to the memory: Add to memory as a page)
 //   #/repo-skills[/<key>]       Repo skills (a connected repository's SKILL.md files, graded; one, and its proposal)
 //   #/explorer/sources/slack/C09  a folder    #/entity/entities/deal/42  an entity
@@ -141,6 +145,10 @@ function toHash(f: Focus | null): string {
       return at("import");
     case "about":
       return at("about");
+    case "team-usage":
+      return at("team-usage");
+    case "usage":
+      return at("usage", encodeURIComponent(f.person ?? ""));
     case "repo-skills":
     case "skill-proposals":
       return at(f.kind, f.skill ? encodeURIComponent(f.skill) : "");
@@ -219,6 +227,10 @@ function fromHash(hash: string): Focus | null {
       return { kind: "home" };
     case "about":
       return { kind: "about" };
+    case "team-usage":
+      return { kind: "team-usage" };
+    case "usage":
+      return { kind: "usage", person: decodeURIComponent(rest) || undefined };
     case "explorer":
       return { kind: "folder", path: segs };
     case "sessions":
@@ -323,6 +335,9 @@ function navigate(url: string) {
 type Section =
   | "home"
   | "about"
+  | "usage"
+  | "team-usage"
+  | "person-usage"
   | "held"
   | "feed"
   | "import"
@@ -350,7 +365,7 @@ type Section =
   | "goals"
   | "context";
 /** The sections only the org's admins see. Advice is everyone's: a member sees the counts and their own sessions. */
-const ADMIN: Section[] = ["gaps", "branches", "owners"];
+const ADMIN: Section[] = ["gaps", "branches", "owners", "team-usage", "person-usage"];
 /**
  * The sections that show the org's schema (its types, on an entity or a proposal), so open only there: anywhere else it
  * is read only for the Studio's own sidebar's count beside Schema, which a host drawing the sections doesn't show.
@@ -371,6 +386,8 @@ const NEEDS: Partial<Record<Section, keyof Resolved>> = {
   gaps: "admin",
   branches: "admin",
   owners: "admin",
+  "team-usage": "admin",
+  "person-usage": "admin",
   review: "review",
   graph: "review",
   ask: "agent",
@@ -397,6 +414,10 @@ function sectionOf(f: Focus | null, start: Section): Section {
       return "import";
     case "about":
       return "about";
+    case "team-usage":
+      return "team-usage";
+    case "usage":
+      return f.person ? "person-usage" : "usage";
     case "repo-skills":
     case "skill-proposals":
       return f.kind;
@@ -482,6 +503,14 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         label: "About you",
         icon: "user",
         to: { kind: "about" },
+        reads: true,
+      },
+      // What the reader's own agents used, and how it went.
+      {
+        id: "usage",
+        label: "Your usage",
+        icon: "pulse",
+        to: { kind: "usage" },
         reads: true,
       },
       // What paired apps asked to remember, waiting for the person's approval: a local memory's.
@@ -606,6 +635,22 @@ const SECTIONS: { group: string; items: Item[] }[] = [
   {
     group: "Impact",
     items: [
+      // What everyone's agents use and how it goes, person by person; one person's page is lit as it.
+      {
+        id: "team-usage",
+        label: "Team usage",
+        icon: "pulse",
+        to: { kind: "team-usage" },
+        reads: true,
+      },
+      {
+        id: "person-usage",
+        label: "Usage",
+        icon: "pulse",
+        to: { kind: "usage" },
+        reads: true,
+        hide: true,
+      },
       // Advice: every note as a list (`#/advice`, studio/Learned.tsx).
       {
         id: "advice",
@@ -900,6 +945,8 @@ export function MemoryStudio({
       ? "explorer"
       : section === "learned"
           ? "advice"
+          : section === "person-usage"
+            ? "team-usage"
           : section === "repo-skills" || section === "skill-proposals"
             ? "skills"
             : section;
@@ -1618,6 +1665,15 @@ export function MemoryStudio({
               </>
             ) : section === "about" ? (
               <AboutYouPage key={selKey} sel={sel} />
+            ) : section === "team-usage" ? (
+              <TeamUsage key={selKey} sel={sel} />
+            ) : section === "usage" || section === "person-usage" ? (
+              <PersonUsage
+                key={selKey}
+                sel={sel}
+                person={focus?.kind === "usage" ? focus.person : undefined}
+                me={me?.user}
+              />
             ) : section === "import" ? (
               <div className="import-page">
                 <h2>Import</h2>

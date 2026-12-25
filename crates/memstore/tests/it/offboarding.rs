@@ -1764,7 +1764,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     .await;
     assert_eq!(status, 200, "{body}");
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "start_session", "arguments": {"context": "xqcarolsession plan the launch"}}});
+        "params": {"name": "start_session", "arguments": {"harness": "claude-code", "context": "xqcarolsession plan the launch"}}});
     let (_, raw) = post(&format!("{s}/mcp?org=acme"), &carol, &call).await;
     assert!(raw.contains("session_id"), "{raw}");
     let text: Value = serde_json::from_str(&raw).unwrap();
@@ -3169,6 +3169,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let usage = json!({"op": "advice_usage", "days": 30});
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &usage).await;
     assert_eq!(status, 200, "{text}");
+    // Usage by person is kept for alice too, with what carol's sessions used.
+    let by_person = json!({"op": "team_usage", "days": 30});
+    let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &by_person).await;
+    assert!(
+        status == 200 && text.contains("carol@acme.com"),
+        "carol's usage before the forget: {status} {text}"
+    );
     // A server that read the directory before her removal writes her into a1's readers again after the forget swept
     // a1 (the first commit after it): the forget's last sweep takes her out again.
     let hers = store
@@ -3569,6 +3576,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert!(
         !text.contains("xqcarolasked") && !text.to_lowercase().contains("carol@acme.com"),
         "her sessions on the advice page right after the forget: {text}"
+    );
+    let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &by_person).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(
+        !text.to_lowercase().contains("carol@acme.com"),
+        "her usage by person right after the forget: {text}"
     );
     // Nor is the list of traces kept for alice: Carol's trace went with her, Bob's stays.
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &otel).await;

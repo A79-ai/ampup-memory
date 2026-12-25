@@ -111,7 +111,7 @@ pub struct Reader<'a> {
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home`, `scopes`, `context`, `context_history`, `live`, `open_traces` and
 /// `open_trace` the server answers itself; the rest [`run`] does.
-const OPS: [&str; 35] = [
+const OPS: [&str; 36] = [
     "home",
     "live",
     "open_traces",
@@ -135,6 +135,7 @@ const OPS: [&str; 35] = [
     "landing",
     "connector_answers",
     "agent_sessions",
+    "team_usage",
     "otel_traces",
     "otel_trace",
     "otel_feedback",
@@ -274,6 +275,9 @@ pub async fn run(
         // One agent's sessions, a row per conversation with what it cost and how it went (`crate::agent_sessions`):
         // the reader's own alone.
         "agent_sessions" => crate::agent_sessions::run(store, session, reader, req).await,
+        // What each person's sessions used and how they went (`crate::team_usage`): everyone's for a memory's
+        // admin, the reader's own alone for anyone else.
+        "team_usage" => crate::agent_sessions::team_usage(store, session, reader, req).await,
         // What it learned, lesson by lesson, with where each came from and where it was served (`/lessons`).
         "lessons" => crate::lessons::run(store, session, reader, req).await,
         // The traces an application sent over OTLP: only those the reader may read.

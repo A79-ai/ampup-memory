@@ -169,7 +169,13 @@ carries each note's counts and `sessions_count`, not its sessions. `"person": "*
 beside the team's, each with its `owner`, and answers `"everyone": true`: only for a caller who reads all of the org's
 memory (the platform's operator, or a super admin, signed in as themselves), refused with a 400 to anyone else. `"note":
 "<key>"` reads that one note with its `sessions` (the caller's own, or everyone's for those who read everyone's), and
-lists nothing for a note the caller may not read; with `"person": "*"`, each person's own note by that key. A path is a JSON array of segments:
+lists nothing for a note the caller may not read; with `"person": "*"`, each person's own note by that key.
+`team_usage` (Studio's Team usage and Your usage) answers what each person's agent sessions of the last `days` (30, at most 365) used and how
+they went: tokens and list-price cost by day, model, repository and agent (`use`), sessions, outcomes, corrections and
+tool calls by day, repository and agent (`runs`), pull requests, most-called tools and kinds of task, never a prompt or
+code. It is everyone's (`"of": "everyone"`) for the org's admins while the org shows its people's activity, and the
+caller's own alone (`"of": "you"`) for anyone else, whatever the request says. A person's sessions alone, unless
+`"automated": true` asks for a program's. A path is a JSON array of segments:
 
 ```bash
 curl -s localhost:8080/browse -d '{"op": "ls", "path": ["sources"]}'

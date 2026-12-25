@@ -8114,7 +8114,7 @@ const SETTLING_FOR: Duration = Duration::from_secs(86_400);
 
 /// When session `l` last had a step, as near as its row tells: its end, or for one the server ended idle, the idle
 /// time before it ([`idle`]; the sweep ends it within a sweep of that).
-fn last_step(l: &Logged) -> i64 {
+pub(crate) fn last_step(l: &Logged) -> i64 {
     let s = l.session.as_ref().expect("a session");
     let end = s.ended_at.unwrap_or(l.updated_at);
     match s.ended() {

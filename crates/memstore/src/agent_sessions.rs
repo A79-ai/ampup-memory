@@ -369,7 +369,7 @@ fn shown(l: &Logged, harness: Option<&str>) -> bool {
 const REVERTS_SHOWN: usize = 10;
 
 /// A PR's name across sessions: `repo#number`, else `repo@branch` while its number isn't known.
-fn pr_id(p: &crate::session_prs::Pr) -> String {
+pub(crate) fn pr_id(p: &crate::session_prs::Pr) -> String {
     let repo = p.repo.to_ascii_lowercase();
     match (p.number, &p.branch) {
         (Some(n), _) => format!("{repo}#{n}"),
@@ -908,12 +908,15 @@ struct Listed {
 struct Whole {
     head: Value,
     rows: Vec<Listed>,
+    /// The same rows summed by person ([`crate::team_usage`]), as [`team_usage`] answers them.
+    usage: Value,
 }
 
 impl Whole {
     /// Roughly the heap bytes it holds.
     fn bytes(&self) -> usize {
         crate::kept_answers::value_bytes(&self.head)
+            + crate::kept_answers::value_bytes(&self.usage)
             + self
                 .rows
                 .iter()
@@ -934,6 +937,61 @@ static WHOLE: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
             .however_old()
             .sized("agent_sessions", Whole::bytes)
     });
+
+/// A reader's own sessions of every agent, as [`team_usage`] asks for them, kept apart from [`WHOLE`]: each member
+/// who opens their own usage keeps one, and they must not push out the admins' answers, which take far longer to
+/// work out again.
+static OWN: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::new(32)
+            .however_old()
+            .sized("team_usage_own", Whole::bytes)
+    });
+
+/// The answer to `/browse {op: "team_usage", days?, automated?}` ([`crate::team_usage`]): what each person's sessions
+/// used and how they went, over the last `days` (30). Everyone's for a memory's admin (`of: "everyone"`), exactly
+/// where `agent_sessions` lists everyone's ([`Reader::every_session`]); the reader's own alone for anyone else
+/// (`of: "you"`), whatever the request says: it names no person and no `whose`, so there is nothing to refuse and
+/// nothing to widen. A person's sessions alone unless `automated` is true (a program's alone).
+///
+/// It is the [`Whole`] a page of everyone's sessions is read from, so an admin's read shares that kept answer and
+/// makes no second pass over the log.
+pub async fn team_usage(
+    store: &Store,
+    session: &Session,
+    reader: Reader<'_>,
+    req: &Value,
+) -> Result<Value> {
+    let days = match &req["days"] {
+        Value::Null => 30,
+        v => v
+            .as_u64()
+            .filter(|d| (1..=MAX_DAYS).contains(d))
+            .ok_or_else(|| bad("days is a whole number of days, 1 to 365"))?,
+    };
+    let automated = match &req["automated"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => {
+            return Err(bad(
+                "automated is true (a program's sessions alone) or false (a person's alone)",
+            ));
+        }
+    };
+    let asked = Asked {
+        // Never the request's to say.
+        everyone: reader.every_session,
+        harness: None,
+        user: None,
+        days,
+        automated: Some(automated),
+        narrow: Narrow::of(&Value::Null)?,
+    };
+    Ok(whole_kept(store, session, reader, asked)
+        .await?
+        .usage
+        .clone())
+}
 
 /// [`whole`], kept by memory state ([`crate::kept_answers`]) for main as it is now. Working it out reads the scope's
 /// whole answer log, then names, counts and sums every row of the window: 12-27 s on staging ampup for everyone's 30
@@ -983,21 +1041,25 @@ async fn whole_kept(
         reader.every_session,
     );
     let lag = asked.everyone;
+    // A reader's own of every agent is only [`team_usage`]'s to ask: `agent_sessions` names an agent for those.
+    let kept: &crate::kept_answers::Kept<Whole> = match asked.everyone || asked.harness.is_some() {
+        true => &WHOLE,
+        false => &OWN,
+    };
     let (store2, session2, who, every) = (
         store.clone(),
         session.clone(),
         reader.who.clone(),
         reader.every_session,
     );
-    WHOLE
-        .get(&session.scope().namespace(), &key, at, lag, || async move {
-            let reader = Reader {
-                who: &who,
-                every_session: every,
-            };
-            whole(&store2, &session2, reader, &asked).await
-        })
-        .await
+    kept.get(&session.scope().namespace(), &key, at, lag, || async move {
+        let reader = Reader {
+            who: &who,
+            every_session: every,
+        };
+        whole(&store2, &session2, reader, &asked).await
+    })
+    .await
 }
 
 /// When each backfilled session of `logged` ran, by its id: a past session `ampup-memory-client index` sent long after
@@ -1197,6 +1259,8 @@ async fn whole(
     let mut people_sums: BTreeMap<String, PersonSum> = BTreeMap::new();
     let mut team_prs = PrTally::default();
     let mut merged_days = vec![0u64; n_days];
+    // The same rows by person, in cells ([`crate::team_usage`]): the reader's own where not everyone's.
+    let mut tally = crate::team_usage::Tally::default();
     for r in &rows {
         let i = ((r.at - first_day).div_euclid(DAY_MICROS)).clamp(0, n_days as i64 - 1) as usize;
         let ok = r.outcome().0;
@@ -1233,10 +1297,36 @@ async fn whole(
             tokens = tokens.saturating_add(u.tokens());
             turns = turns.saturating_add(u.calls());
         }
+        let prs = r.prs();
+        {
+            let f = r.first();
+            let s = f.session.as_ref();
+            tally.add(crate::team_usage::Session {
+                user: &crate::auth::acl::norm_id(&f.asker),
+                day: i as u32,
+                at: r.at,
+                // A backfilled one's steps are dated when it was sent: it was last used when it ran.
+                last: match ran.contains_key(f.answer_id.as_str()) {
+                    true => r.at,
+                    false => r
+                        .parts
+                        .iter()
+                        .filter(|p| p.session.is_some())
+                        .map(|p| crate::sessions::last_step(p))
+                        .fold(r.at, i64::max),
+                },
+                repo: s.and_then(|s| s.repo.as_deref()),
+                harness: s.and_then(|s| s.harness.as_deref()),
+                usage: usage.as_ref(),
+                went_well: ok,
+                stepped: st.as_ref(),
+                kind: r.kind(&topics).filter(|k| !k.is_empty()),
+                prs: &prs,
+            });
+        }
         if everyone {
             let f = r.first();
             let user = crate::auth::acl::norm_id(&f.asker);
-            let prs = r.prs();
             team_prs.add(&prs, r.at, &f.answer_id, &user);
             let p = people_sums.entry(user.clone()).or_default();
             p.sessions += 1;
@@ -1395,7 +1485,17 @@ async fn whole(
             }
         })
         .collect();
+    let mut usage = tally.json(now, first_day, n_days, &named);
+    usage["of"] = json!(if everyone { "everyone" } else { "you" });
+    usage["days"] = json!(days);
+    usage["at"] = json!(now);
+    usage["first_day"] = json!(
+        chrono::DateTime::from_timestamp_micros(first_day)
+            .map(|t| t.format("%Y-%m-%d").to_string())
+    );
+    usage["priced_as"] = json!(crate::pricing::PRICED_AS);
     Ok(Whole {
+        usage,
         head: json!({
         "harness": harness,
         "days": days,

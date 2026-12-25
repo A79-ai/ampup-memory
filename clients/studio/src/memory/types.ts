@@ -202,6 +202,10 @@ export type Focus =
   | { kind: "import" }
   /** About you: what the reader's agents should know of them (about.tsx). */
   | { kind: "about" }
+  /** Team usage: what everyone's agents use and how it goes, for the org's admins (studio/TeamUsage.tsx). */
+  | { kind: "team-usage" }
+  /** Your usage: the reader's own, or, for an admin, one person's (`person`, their id). */
+  | { kind: "usage"; person?: string }
   /** Repo skills: a connected repository's own skills, how they did, and the revisions proposed for them. */
   | { kind: "repo-skills"; skill?: string }
   /** Revisions proposed: every skill whose newest review proposes a change. */
