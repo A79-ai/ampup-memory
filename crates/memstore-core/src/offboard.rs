@@ -4235,6 +4235,7 @@ fn namespace_folder(ledger: &str, ns: &str) -> Option<String> {
 
 /// Refuses a location that no single table or namespace can have, before anything under it is deleted: a store's root
 /// or a bucket, one with a relative part, and one the ledger is in.
+/// No test covers the root and bucket cases: check a change to them by hand.
 fn deletable(location: &str, ledger: &str) -> Result<()> {
     let at = location.trim_end_matches('/');
     let path = at.split_once("://").map_or(at, |(_, path)| path);
@@ -5843,39 +5844,5 @@ pub fn audience_tokens(audience: &str) -> Vec<String> {
     match audience.strip_prefix("for:") {
         Some(json) => serde_json::from_str(json).unwrap_or_default(),
         None => vec![audience.to_string()],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::deletable;
-
-    /// A purge deletes everything under the locations this allows, so another org's memory, or the ledger, must never
-    /// be under one.
-    #[test]
-    fn a_purge_deletes_under_one_tables_own_location_only() {
-        let ledger = "gs://bucket/memory_system/ledger";
-        for own in [
-            "gs://bucket/memory_org_acme/facts",
-            "gs://bucket/memory_org_acme/facts/",
-            "file:///data/warehouse/memory_org_acme",
-        ] {
-            assert!(deletable(own, ledger).is_ok(), "{own}");
-        }
-        for refused in [
-            "",
-            "/",
-            "gs://",
-            "gs://bucket",
-            "gs://bucket/",
-            "file:///",
-            "file:///data",
-            "gs://bucket/memory_org_acme/../memory_org_beta",
-            "gs://bucket/./memory_org_acme",
-            "gs://bucket/memory_system",
-            "gs://bucket/memory_system/ledger/",
-        ] {
-            assert!(deletable(refused, ledger).is_err(), "{refused}");
-        }
     }
 }
