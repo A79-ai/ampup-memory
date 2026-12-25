@@ -569,7 +569,7 @@
   font-size: 12px;
   color: var(--muted);
   text-align: left;
-  padding: 0 12px 8px;
+  padding: 0 10px 8px;
   white-space: nowrap;
 }
 .tu-roster th button {
@@ -584,7 +584,7 @@
   color: var(--ink);
 }
 .tu-roster td {
-  padding: 9px 12px;
+  padding: 9px 10px;
   border-top: 1px solid var(--line);
   white-space: nowrap;
   vertical-align: middle;
@@ -634,6 +634,13 @@
   color: var(--muted);
   font-size: 12px;
 }
+/* The figures are what the row is for: where someone works gives way to them. */
+.tu-roster .tu-who small {
+  display: block;
+  max-width: clamp(110px, 21cqw, 280px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .tu-face {
   display: inline-grid;
   place-items: center;
@@ -656,7 +663,7 @@
   display: inline-flex;
   align-items: flex-end;
   gap: 1px;
-  width: 104px;
+  width: 92px;
   height: 26px;
   vertical-align: middle;
 }
@@ -951,6 +958,24 @@
 }
 .tu-hh-b > span:last-child i.tu-grey {
   background: var(--faint);
+}
+@container (max-width:1060px) {
+  .tu-roster .tu-c-spark {
+    display: none;
+  }
+}
+@container (max-width:800px) {
+  .tu-roster .tu-c-shape {
+    display: none;
+  }
+  .tu-roster th,
+  .tu-roster td {
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+  .tu-roster .tu-who small {
+    max-width: 126px;
+  }
 }
 @container (max-width:980px) {
   .tu-w8,

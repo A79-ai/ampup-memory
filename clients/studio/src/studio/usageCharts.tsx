@@ -50,7 +50,7 @@ export function Panel({
 
 export const Face = ({ p, side }: { p: Person; side?: "a" | "b" }) => (
   <span className={`tu-face${side ? ` tu-face-${side}` : ""}`} aria-hidden>
-    {p.name.slice(0, 2).toUpperCase()}
+    {p.initials}
   </span>
 );
 
@@ -517,9 +517,16 @@ export function Flow({
     return { stops, at, height: y - GAP };
   };
   const slim = W < 620;
-  const L = slim ? 64 : 128;
-  const X = [L, (W - 10) / 2, W - L - 10];
   const cols = T ? [column(0, "p"), column(1, "m"), column(2, "r")] : [];
+  // Each side is as wide as its longest label, up to a third of the chart; a name past that is cut, its amount never.
+  const LETTER = 7.9;
+  const DIGIT = 8.6;
+  const amountOf = (s: Stop) => (slim ? 0 : 7 + say(s.v).length * DIGIT);
+  const side = (c: 0 | 2) =>
+    slim ? 78 : Math.min(W / 3, Math.max(90, ...(cols[c]?.stops ?? []).map((s) => 20 + s.name.length * LETTER + amountOf(s))));
+  const [L, R] = [side(0), side(2)];
+  const fits = (s: Stop) => (slim ? 8 : s.col === 1 ? 18 : Math.max(4, Math.floor(((s.col === 0 ? L : R) - 20 - amountOf(s)) / LETTER + 0.5)));
+  const X = [L, L + (W - L - R - 10) / 2, W - R - 10];
   const H = Math.max(0, ...cols.map((c) => c.height));
   for (const c of cols) for (const s of c.stops) s.y += (H - c.height) / 2;
 
@@ -603,14 +610,14 @@ export function Flow({
               }}
             >
               <rect x={X[s.col]} y={s.y} width={10} height={s.h} rx={2} fill={s.colour} />
-              <rect x={s.col === 0 ? 0 : X[s.col]! - 4} y={s.y - 4} width={L + 12} height={Math.max(s.h + 8, 18)} fill="transparent" />
+              <rect x={s.col === 0 ? 0 : X[s.col]! - 4} y={s.y - 4} width={(s.col === 0 ? L : s.col === 2 ? R : 128) + 12} height={Math.max(s.h + 8, 18)} fill="transparent" />
               <text
                 x={s.col === 0 ? L - 10 : X[s.col]! + 18}
                 y={s.y + s.h / 2}
                 dominantBaseline="central"
                 textAnchor={s.col === 0 ? "end" : "start"}
               >
-                <tspan className="tu-stop-n">{cut(s.name, slim ? 8 : 18)}</tspan>
+                <tspan className="tu-stop-n">{cut(s.name, fits(s))}</tspan>
                 {!slim && (
                   <tspan className="tu-stop-v" dx="7">
                     {say(s.v)}
