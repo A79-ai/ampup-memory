@@ -3397,18 +3397,10 @@ impl Store {
 
     /// The ids of the episodes of `ns` with a row of a commit that isn't in `landed`: written since those were listed.
     async fn rows_since(&self, ns: &str, landed: &HashSet<String>) -> Result<HashSet<String>> {
-        Ok(self
+        let rows = self
             .rows_now(ns, EPISODES, Some(&["commit_id", "episode_id"]))
-            .await?
-            .iter()
-            .flat_map(|b| {
-                strings(b, "commit_id")
-                    .into_iter()
-                    .zip(strings(b, "episode_id"))
-            })
-            .filter(|(commit, _)| !landed.contains(commit))
-            .map(|(_, id)| id)
-            .collect())
+            .await?;
+        Ok(not_of(&rows, landed))
     }
 
     /// [`Store::delete_bodies`] of released records, which may be written again meanwhile and then share their body:
@@ -3426,20 +3418,37 @@ impl Store {
     ) -> Result<HashSet<String>> {
         use futures::{StreamExt, TryStreamExt};
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
-        let (mut left, mut now) = (HashSet::new(), None);
+        let mut left = HashSet::new();
         // The snapshot the rows were last read at, and what they said.
         let mut read: Option<(Option<i64>, HashSet<String>)> = None;
         let ids: Vec<String> = ids.iter().cloned().collect();
-        for some in ids.chunks(BODY_IO) {
-            let bodies = StoredBodies::of(&self.load_fresh(&ident).await?).await?;
-            if now.is_none() {
-                now = Some(bodies.now().await?);
-            }
-            let seen = bodies.look_at(some).await?;
-            let table = self.load_fresh(&ident).await?;
+        let mut table = self.load_fresh(&ident).await?;
+        let mut stored = StoredBodies::of(&table).await?;
+        let now = stored.now().await?;
+        // Each batch loads the table once, after its look at the bodies and before the one at the rows.
+        //
+        // Where the storage refuses to delete a body put since the look, a batch may be large, as no row lands without
+        // its body: every write of one puts the body first, and again before its commit where that was half an hour
+        // ago ([`Store::check_bodies`], since #743). So the body of a row that lands after the look at the rows was put
+        // within the hour, and stays, or is put again: before its delete, which is refused, or after it.
+        let batch = match stored.refuses() {
+            true => 1000,
+            false => BODY_IO,
+        };
+        for some in ids.chunks(batch) {
+            let seen = stored.look_at(some).await?;
+            table = self.load_fresh(&ident).await?;
+            stored = StoredBodies::of(&table).await?;
             let at = table.metadata().current_snapshot_id();
             if read.as_ref().is_none_or(|(of, _)| *of != at) {
-                read = Some((at, self.rows_since(ns, landed).await?));
+                let rows = match crate::scan_rows(&table, Some(&["commit_id", "episode_id"]), None)
+                    .await
+                {
+                    Ok(rows) => not_of(&rows, landed),
+                    // Its files may have been compacted away since it was loaded.
+                    Err(_) => self.rows_since(ns, landed).await?,
+                };
+                read = Some((at, rows));
             }
             let since = &read.as_ref().unwrap().1;
             let some: Vec<String> = some
@@ -3447,14 +3456,14 @@ impl Store {
                 .filter(|id| !since.contains(*id))
                 .cloned()
                 .collect();
-            let bodies = &StoredBodies::of(&table).await?;
+            let stored = &stored;
             let went: Vec<Option<String>> = futures::stream::iter(some.into_iter().map(|id| {
                 let (body, path) = (seen.get(&id).cloned(), body_path(&table, &id));
                 async move {
                     let Some(body) = body else {
                         return anyhow::Ok(None);
                     };
-                    let stays = body.young(now.unwrap()) || !bodies.delete_seen(&id, &body).await?;
+                    let stays = body.young(now) || !stored.delete_seen(&id, &body).await?;
                     if !stays {
                         crate::bodies::forget(&path);
                     }
@@ -4416,6 +4425,19 @@ fn profile_cites(body: &[u8]) -> Vec<String> {
 
 /// Episode bodies an erasure reads or deletes at once.
 const BODY_IO: usize = 32;
+
+/// The episodes `rows` name in a commit that isn't among `landed`.
+fn not_of(rows: &[RecordBatch], landed: &HashSet<String>) -> HashSet<String> {
+    rows.iter()
+        .flat_map(|b| {
+            strings(b, "commit_id")
+                .into_iter()
+                .zip(strings(b, "episode_id"))
+        })
+        .filter(|(commit, _)| !landed.contains(commit))
+        .map(|(_, id)| id)
+        .collect()
+}
 
 /// Which rows of a batch of the data file at a path stay in a rewrite.
 type Keep<'a> = dyn FnMut(&RecordBatch, &str) -> Result<BooleanArray> + Send + 'a;
