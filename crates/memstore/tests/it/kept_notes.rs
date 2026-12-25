@@ -322,6 +322,44 @@ struct Rig {
     writer: String,
 }
 
+/// A server on `store`'s catalog, signing people in with `issuer`: its url.
+async fn serve(store: &Store, issuer: &str) -> String {
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(store.catalog()),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let up = Instant::now();
+    while reqwest::get(&s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    s
+}
+
 impl Rig {
     async fn start(models: &str) -> Rig {
         // SAFETY: each test here runs alone in its process (`own_process`).
@@ -353,41 +391,9 @@ impl Rig {
         let catalog = platform::local(&format!("file://{}", dir.path().display()))
             .await
             .unwrap();
-        let store = Store::new(catalog.clone())
-            .with_index_base(dir.path().join("index").display().to_string());
-        let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
-                           "user": "svc:platform", "admin": true}]);
-        let auth = TokenAuth::new(Some(&keys.to_string()), None)
-            .unwrap()
-            .allow_local_issuers()
-            .with_oidc(
-                OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
-                    .await
-                    .unwrap(),
-            );
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve_with(
-            port,
-            Scope::Org,
-            vec![],
-            Options {
-                listener: Some(listener),
-                catalog: Some(catalog),
-                index_base: Some(store.index_base().to_string()),
-                token_auth: Some(auth),
-                ..Default::default()
-            },
-        ));
-        let s = format!("http://127.0.0.1:{port}");
-        let up = Instant::now();
-        while reqwest::get(&s).await.is_err() {
-            assert!(
-                up.elapsed() < Duration::from_secs(30),
-                "server never came up"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let store =
+            Store::new(catalog).with_index_base(dir.path().join("index").display().to_string());
+        let s = serve(&store, &issuer).await;
         let mut rig = Rig {
             _dir: dir,
             store,
@@ -1412,4 +1418,124 @@ async fn nothing_is_kept_for_someone_forgotten_while_the_model_ran() {
         left.is_empty(),
         "written for carol after she was forgotten: {left:?}"
     );
+}
+
+/// Messages a stopped server left unread are read once their session has ended, from the conversation it kept: none of
+/// a session some of which its person forgot, before it is read or while a model reads it, nor of one a call of which
+/// asked that nothing they said be kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_left_unread_is_never_read_once_forgotten() {
+    if !crate::own_process("kept_notes::what_was_left_unread_is_never_read_once_forgotten") {
+        return;
+    }
+    let hold = tempfile::tempdir().unwrap();
+    let held = format!("train_log_hold={};read_again_ms=0", hold.path().display());
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", &held) };
+    let at = |p: &str| hold.path().join(p);
+    // Every reading ends as a server's stop ends it, and the sweep's own waits.
+    std::fs::write(at("reading"), "stop").unwrap();
+    std::fs::write(at("unread"), "").unwrap();
+    let seen = Seen::default();
+    let mut rig = Rig::start(&models(seen.clone(), None).await).await;
+    let carol = rig.token("carol@acme.com");
+    let other = serve(&rig.store, &rig.issuer).await;
+    let ended = async |rig: &Rig, said: &str| -> String {
+        let t = format!("User: {said}\nClaude: done\nUser: thanks\nClaude: ok\n");
+        rig.hooked(&carol, &t, &[]).await
+    };
+    let forget = async |rig: &Rig, id: &str| {
+        let part = until("its conversation is kept", async || {
+            let mut all = rig.episodes().await.into_iter();
+            all.find(|(_, e)| e.source.contains(id))
+                .map(|(part, _)| part)
+        })
+        .await;
+        let (status, said) = post(
+            &format!("{}/forget", rig.s),
+            &carol,
+            &[("x-memstore-org", "acme")],
+            &json!({"episode_id": part}),
+        )
+        .await;
+        assert_eq!(status, 200, "{said}");
+    };
+    let during = ended(&rig, "I always want tabs in every repo").await;
+    until("it is read again", async || {
+        at("unread.at").exists().then_some(())
+    })
+    .await;
+    // It has the scope's turn: this one waits for its own.
+    let before = ended(&rig, "Always use pnpm for every script").await;
+    forget(&rig, &during).await;
+    forget(&rig, &before).await;
+    ended(&rig, "Always pin exact versions").await;
+    // Marked and its conversation kept, before its end says nothing of it is to be. The newest, so a sweep comes to
+    // it before the one it keeps.
+    let (text, _) = rig
+        .hook(&carol, "start_session", json!({"harness": "claude-code"}))
+        .await;
+    let (off, said) = (session_id(&text), "Always use bun for every script");
+    let talk = format!("User: {said}\nClaude: done\n");
+    let asked = json!({"session_id": off, "harness": "claude-code", "question": said,
+                       "max_chars": 4000, "remembered": true});
+    rig.hook(&carol, "get_advice", asked).await;
+    let stop = json!({"session_id": off, "harness": "claude-code", "question": "-",
+                      "event": {"kind": "stop"}, "conversation_so_far": talk});
+    rig.hook(&carol, "get_advice", stop).await;
+    let end = json!({"session_id": off, "keep": false, "outcome": "done", "transcript": talk});
+    rig.hook(&carol, "end_session", end).await;
+    // Said to one server, the session's row then written by another, which read it before.
+    let (text, _) = rig
+        .hook(&carol, "start_session", json!({"harness": "claude-code"}))
+        .await;
+    let (id, said) = (session_id(&text), "Always use yarn for every script");
+    let talk = format!("User: {said}\nClaude: done\n");
+    let stop = |talk: &str, keep: bool| {
+        json!({"session_id": id, "harness": "claude-code", "question": "-", "keep": keep,
+               "event": {"kind": "stop"}, "conversation_so_far": talk})
+    };
+    rig.hook(&carol, "get_advice", stop(&talk, true)).await;
+    // Whether session `id`'s row, as committed, says it is unread.
+    let unread = async |rig: &Rig, id: &str| {
+        let all = memstore::sessions::list(&rig.store, &acme()).await.unwrap();
+        let row = all.into_iter().find(|l| l.answer_id == id)?;
+        let verdicts = row.session.as_ref()?.verdicts.as_deref();
+        Some(verdicts.is_some_and(|v| v.contains("unread")))
+    };
+    until("its row says it is unread", async || {
+        unread(&rig, &id).await.filter(|u| *u)
+    })
+    .await;
+    let first = std::mem::replace(&mut rig.s, other.clone());
+    rig.hook(&carol, "get_advice", stop(&talk, true)).await;
+    rig.s = first;
+    let more = format!("{talk}User: thanks\nClaude: ok\n");
+    rig.hook(&carol, "get_advice", stop(&more, false)).await;
+    let first = std::mem::replace(&mut rig.s, other);
+    let end = json!({"session_id": id, "outcome": "done"});
+    rig.hook(&carol, "end_session", end).await;
+    rig.s = first;
+    assert_eq!(rig.kept().await, vec![], "none is read yet");
+    std::fs::remove_file(at("unread")).unwrap();
+    until("the last is kept", async || {
+        let kept = rig.kept().await;
+        kept.iter()
+            .any(|(_, _, t)| t.contains("Pin exact"))
+            .then_some(())
+    })
+    .await;
+    for id in [&off, &id] {
+        until("a sweep came to it", async || {
+            unread(&rig, id).await.filter(|u| !*u)
+        })
+        .await;
+    }
+    let kept = rig.kept().await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let typed = seen.typed();
+    let shown = |w: &str| typed.iter().any(|(_, s)| s.contains(w));
+    for w in ["pnpm", "bun", "yarn"] {
+        assert!(!shown(w), "{w}: {typed:?}");
+    }
 }

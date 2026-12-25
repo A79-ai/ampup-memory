@@ -546,6 +546,8 @@ pub async fn renote(
                 &t.l.asker,
                 &signed,
                 typed,
+                &t.eps,
+                None,
                 theirs,
                 &going,
                 Some(&would),
@@ -610,7 +612,8 @@ pub async fn renote(
                                 crate::sessions::still_theirs(dir, scope, &t.l)
                             };
                             crate::keep::from_user_but(
-                                store, scope, &t.l.asker, &signed, typed, theirs, going, None,
+                                store, scope, &t.l.asker, &signed, typed, &t.eps, None, theirs,
+                                going, None,
                             )
                             .await
                         };

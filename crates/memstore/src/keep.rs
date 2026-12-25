@@ -526,12 +526,15 @@ fn parse(reply: &str) -> Vec<Kept> {
 /// written where `still_theirs` no longer holds once the model answered (the person forgotten, offboarded or
 /// disabled meanwhile, or their org deleted). Answers how many were kept; none where keeping is off, there is no
 /// routing model, or the asker can't be named in an ACL.
+#[allow(clippy::too_many_arguments)]
 pub async fn from_user(
     store: &crate::Store,
     scope: &crate::Scope,
     asker: &str,
     signed: &str,
     typed: Vec<Typed>,
+    read: &[String],
+    said: Option<i64>,
     still_theirs: impl Fn(&crate::people::directory::Directory) -> bool,
 ) -> Result<usize> {
     let none = HashSet::new();
@@ -541,6 +544,8 @@ pub async fn from_user(
         asker,
         signed,
         typed,
+        read,
+        said,
         still_theirs,
         &none,
         None,
@@ -560,6 +565,8 @@ pub async fn from_user_but(
     asker: &str,
     signed: &str,
     typed: Vec<Typed>,
+    read: &[String],
+    said: Option<i64>,
     still_theirs: impl Fn(&crate::people::directory::Directory) -> bool,
     going: &HashSet<String>,
     preview: Option<&Mutex<Vec<String>>>,
@@ -571,12 +578,18 @@ pub async fn from_user_but(
         return Ok(vec![]);
     };
     let mut so_far = SoFar::read(store, scope, asker, signed, going, !going.is_empty()).await?;
+    so_far.said = said;
     let mut eps = vec![];
     // A whole conversation (a transcript sent at a session's end) in calls of at most SAID_MAX messages, oldest
     // first, each told what the ones before kept.
     for said in typed.chunks(SAID_MAX) {
         let found = find(&model, said, &so_far.map, &so_far.already).await?;
         let found_n = found.len();
+        // Read at once: another server may have taken a forget since the call.
+        let now = store.reads_apart(std::time::Duration::ZERO);
+        if !found.is_empty() && !now.forgotten_now(scope, read).await?.is_empty() {
+            return Ok(eps);
+        }
         let kept = write(
             store,
             scope,
@@ -608,6 +621,8 @@ struct SoFar {
     map: Vec<(String, String)>,
     already: Vec<String>,
     forgotten: Vec<String>,
+    /// When what is read was said (micros), where that isn't now: the notes written of it are dated then ([`write`]).
+    said: Option<i64>,
 }
 
 impl SoFar {
@@ -663,6 +678,7 @@ impl SoFar {
             map: map.into_iter().collect(),
             already: texts(ids).await?,
             forgotten: texts(forgotten_ids).await?,
+            said: None,
         })
     }
 }
@@ -670,8 +686,10 @@ impl SoFar {
 /// Writes for `asker` each of `found` that their notes so far ([`SoFar`]) don't already say ([`same`]), as a note of
 /// theirs alone filed under its category and topic (`<signed>keep:<category>:<topic>`), with its fact. Nothing is
 /// written where `still_theirs` no longer holds, read now (the person forgotten, offboarded or disabled meanwhile, or
-/// their org deleted); with `preview`, nothing is written either, and what would be is added there. Answers the ids
-/// of the notes written (or that would be).
+/// their org deleted); with `preview`, nothing is written either, and what would be is added there. A note read after
+/// it was said is dated when it was ([`SoFar::said`]), as is its fact, each a microsecond after the one before: a
+/// person's notes are handed newest first with their days, so one read late never stands before one said since.
+/// Answers the ids of the notes written (or that would be).
 #[allow(clippy::too_many_arguments)]
 async fn write(
     store: &crate::Store,
@@ -696,15 +714,16 @@ async fn write(
     };
     let mut eps = vec![];
     for k in found {
+        // As it would be kept too: a note of theirs holds its text redacted.
+        let body = redact(&k.text);
         if so_far
             .already
             .iter()
             .chain(&so_far.forgotten)
-            .any(|a| same(&k.text, a))
+            .any(|a| same(&k.text, a) || same(&body, a))
         {
             continue;
         }
-        let body = redact(&k.text);
         // The folder names too: a model may name a topic after a person.
         let named = |s: &str| slug(&redact(&s.replace('-', " ")));
         let (Some(category), Some(topic)) = (named(&k.category), named(&k.topic)) else {
@@ -719,11 +738,12 @@ async fn write(
         {
             so_far.map.push((category.clone(), topic.clone()));
         }
-        eps.push(crate::Episode::sourced(
-            &source,
-            body.as_bytes(),
-            &[own.as_str()],
-        ));
+        let mut e = crate::Episode::sourced(&source, body.as_bytes(), &[own.as_str()]);
+        if let Some(at) = so_far.said.as_mut() {
+            e.occurred_at = e.occurred_at.min(*at);
+            *at += 1;
+        }
+        eps.push(e);
     }
     if let Some(p) = preview {
         let mut p = p.lock().unwrap();
@@ -796,12 +816,14 @@ pub async fn from_rules(
     asker: &str,
     signed: &str,
     rules: Vec<String>,
+    said: Option<i64>,
     still_theirs: impl Fn(&crate::people::directory::Directory) -> bool,
 ) -> Result<Vec<String>> {
     if !on() || rules.is_empty() || !crate::auth::is_user_id(asker) {
         return Ok(vec![]);
     }
     let mut so_far = SoFar::read(store, scope, asker, signed, &HashSet::new(), true).await?;
+    so_far.said = said;
     let mut found: Vec<Kept> = vec![];
     for rule in rules {
         let text = rule.split_whitespace().collect::<Vec<_>>().join(" ");

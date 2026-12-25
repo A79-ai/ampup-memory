@@ -297,6 +297,27 @@ pub static TEAM_PURGE_RETRY_FAILURES: std::sync::LazyLock<IntCounter> =
         .unwrap()
     });
 
+/// Ended sessions whose messages a sweep read for preferences, as they weren't when they came.
+pub static SESSIONS_READ_LATER: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(|| {
+    IntCounter::new(
+        "memstore_sessions_read_later_total",
+        "Ended sessions a sweep read for preferences because their messages weren't read as they came",
+    )
+    .unwrap()
+});
+
+/// What people typed or set as a rule that wasn't read into notes of theirs and won't be, by kind.
+pub static NOTES_LEFT_OUT: std::sync::LazyLock<IntCounterVec> = std::sync::LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "memstore_notes_left_out_total",
+            "Sessions whose standing rules or preferences weren't kept as notes and won't be, by kind",
+        ),
+        &["kind"],
+    )
+    .unwrap()
+});
+
 /// Tables a purge dropped whose metadata files it then couldn't delete (`Store::purge_tables`).
 pub static PURGED_TABLE_METADATA_LEFT: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(
     || {
