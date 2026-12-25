@@ -164,6 +164,26 @@ pub fn own_source(source: &str) -> Option<(&str, &str)> {
     own_record(source, &[""])
 }
 
+/// The source a note's caller gave (`policy:refunds` of `mcp:remember_memory:amy@example.com:policy:refunds`), which
+/// answers carry as `source_sent` beside the stored one: a slice of `source`, so it says nothing `source` doesn't.
+/// None for a source no caller's note has, and for what the server files under someone's name itself: anything under
+/// `memstore:`, what it keeps of what they typed (`keep`), runs, advice traces and the reasons facts were ended.
+/// The author ends at the first `:`, as everywhere a source is read ([`own_source`]), so where a keys file or a JWT
+/// names a caller by an id holding one, the rest of their id leads the name.
+pub fn source_sent(source: &str) -> Option<&str> {
+    let (author, sent) = own_source(source)?;
+    // A platform's own key is a caller too: `platform:<name>`.
+    let sent = match author {
+        "platform" => sent.split_once(':')?.1,
+        _ => sent,
+    };
+    let first = sent.split(':').next().unwrap_or_default();
+    let servers = matches!(author, "memstore" | "import")
+        || matches!(first, "keep" | "run" | "advice-trace" | "close")
+        || sent.split(':').any(|p| p == "memstore");
+    (!servers && !sent.is_empty()).then_some(sent)
+}
+
 /// A session transcript's part's author and what follows them (`memstore:transcript:…`), from its source. None for
 /// any other source.
 pub fn transcript_source(source: &str) -> Option<(&str, &str)> {

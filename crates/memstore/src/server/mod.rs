@@ -18553,7 +18553,7 @@ async fn search_with_source_text(
         };
         if let Some((source, at)) = sources.get(&e) {
             h["source_kind"] = json!(search::passages::source_kind(source));
-            h["source"] = json!({"episode_id": e, "source": source, "occurred_at": at});
+            h["source"] = universal::cited(&e, source, *at);
         }
     }
     let first = page.is_null() || page.as_u64() == Some(0);
@@ -19059,7 +19059,7 @@ async fn facts(
         f.source_episodes.first().and_then(|e| {
             sources
                 .get(e.as_str())
-                .map(|(source, at)| json!({"episode_id": e, "source": source, "occurred_at": at}))
+                .map(|(source, at)| universal::cited(e, source, *at))
         })
     };
     for h in &found {
@@ -19175,8 +19175,10 @@ async fn facts(
             let mut out = missed_json(&reads, store, who, missed, terms, valid_at).await?;
             for v in out.iter_mut() {
                 let first = v["source_episodes"][0].as_str().map(String::from);
-                if let Some((source, at)) = first.as_ref().and_then(|e| sources.get(e)) {
-                    v["source"] = json!({"episode_id": first, "source": source, "occurred_at": at});
+                if let Some((e, (source, at))) =
+                    first.as_ref().and_then(|e| Some((e, sources.get(e)?)))
+                {
+                    v["source"] = universal::cited(e, source, *at);
                 }
             }
             out
