@@ -1348,7 +1348,9 @@ fn fold(
         b.question = c.question.clone();
     }
     union(&mut b.episodes, &c.episodes);
-    hold(buffer, store, scope, actor, b);
+    let unread = unread_joined(buffer, store, scope, &b, &c);
+    set_unread(b.session.as_mut().expect("a session"), unread);
+    hold_marked(buffer, store, scope, actor, b);
     hold(buffer, store, scope, actor, c);
     true
 }
@@ -1404,7 +1406,9 @@ fn fold_into_copy(
     bs.end_as(Ended::Empty);
     bs.ended_at.get_or_insert_with(now_micros);
     union(&mut c.episodes, &b.episodes);
-    hold(buffer, store, scope, actor, c);
+    let unread = unread_joined(buffer, store, scope, &c, &b);
+    set_unread(c.session.as_mut().expect("a session"), unread);
+    hold_marked(buffer, store, scope, actor, c);
     hold(buffer, store, scope, actor, b);
     true
 }
@@ -1753,7 +1757,27 @@ static FLUSH_NOW: std::sync::LazyLock<tokio::sync::Notify> =
 static FLUSHING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Holds session row `l` in `buffer`. Of its messages still unread it says what the row held before it says: `l` may
+/// have been read before they were marked, or before they were read. Where they all were since ([`Marked::Read`]), it
+/// says none are.
 fn hold(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: Logged) {
+    let one = key(store, scope, &l.answer_id);
+    let was = buffer.get(&one);
+    if let Some(unread) = was.map(|h| unread_of(&h.l)).filter(|u| *u != unread_of(&l))
+        && let Some(s) = l.session.as_mut()
+    {
+        set_unread(s, unread);
+    }
+    if was_read(&one)
+        && let Some(s) = l.session.as_mut()
+    {
+        set_unread(s, None);
+    }
+    hold_marked(buffer, store, scope, actor, l);
+}
+
+/// [`hold`], its messages still unread as `l` says ([`mark_unread`]).
+fn hold_marked(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: Logged) {
     l.updated_at = now_micros();
     let version = VERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     buffer.insert(
@@ -2742,6 +2766,12 @@ static KEEPING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<S
 type KeepTurn = (Arc<tokio::sync::Semaphore>, Arc<AtomicUsize>);
 /// Most readings waiting for one scope's turn: past it, a session's messages stay unread, for a later call to read.
 const KEEP_WAITING: usize = 64;
+/// Sessions a sweep reads again at most ([`read_again`]): a burst's are worked through a sweep at a time, beside what
+/// people type meanwhile.
+const MAX_READ_AGAIN: usize = 16;
+/// How long after a session's messages were left unread a sweep reads them ([`read_again`]): by then, whichever
+/// server they reached has read them if it is going to.
+const READ_AGAIN_AFTER: Duration = Duration::from_secs(1_800);
 /// Readings at once across every scope in this process, however many scopes have one: each holds its scope's kept
 /// notes.
 static KEEPING_AT_ONCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -2750,6 +2780,38 @@ static KEEP_WAITING_NOW: AtomicUsize = AtomicUsize::new(0);
 const KEEP_WAITING_ALL: usize = 256;
 /// Longest one reading holds its scope's turn (it asks a model).
 const KEEP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// A reading's place in its scope's queue ([`KEEPING`]), given up however it ends.
+struct Waiting(Arc<tokio::sync::Semaphore>, Arc<AtomicUsize>);
+
+impl Waiting {
+    /// None where [`KEEP_WAITING`] wait in `scope` already, or [`KEEP_WAITING_ALL`] in this process.
+    fn new(scope: &Scope) -> Option<Self> {
+        let (turn, waiting) = keep_turn(scope);
+        let all = KEEP_WAITING_NOW.fetch_add(1, Ordering::SeqCst);
+        let here = waiting.fetch_add(1, Ordering::SeqCst);
+        let w = Waiting(turn, waiting);
+        (here < KEEP_WAITING && all < KEEP_WAITING_ALL).then_some(w)
+    }
+
+    /// The scope's turn first (one org's burst waits on itself), then one of the process's few.
+    async fn turn(
+        self,
+    ) -> Option<(
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::SemaphorePermit<'static>,
+    )> {
+        let turn = Arc::clone(&self.0).acquire_owned().await.ok()?;
+        Some((turn, KEEPING_AT_ONCE.acquire().await.ok()?))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.1.fetch_sub(1, Ordering::SeqCst);
+        KEEP_WAITING_NOW.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// `scope`'s turn and its count of waiters, made when first asked; scopes nobody waits on are dropped past 1,000.
 fn keep_turn(scope: &Scope) -> KeepTurn {
@@ -2768,18 +2830,176 @@ fn keep_turn(scope: &Scope) -> KeepTurn {
     (sem.clone(), waiting.clone())
 }
 
+/// Where a session's verdicts say that messages of its person's aren't read for preferences yet ([`keep_later`]): `at`
+/// (micros), when they came, `left` once a reading didn't happen or failed, and `tries` and `tried_at` of the sweeps'
+/// own ([`read_again`]).
+const UNREAD: &str = "unread";
+
+/// How many readings of each session's messages wait or run in this process ([`keep_later`]).
+static READING: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<Key, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// What this process knows of a session it marked [`UNREAD`].
+#[derive(Clone, Copy, PartialEq)]
+enum Marked {
+    /// Its messages are being read here.
+    Reading,
+    /// Some were left for a sweep.
+    Left,
+    /// All are read, and the row in the log still says otherwise: the mark comes off when that row is next written
+    /// ([`hold`]), not by a commit of its own.
+    Read,
+}
+
+/// Each session marked here ([`Marked`]). One this forgets, or that a restart lost, stays marked, which costs a reading
+/// that keeps nothing twice.
+static MARKED: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<Key, Marked>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether all of session `one`'s messages were read here since its row was marked. Asked as that row is written, so
+/// no longer known after.
+fn was_read(one: &Key) -> bool {
+    let mut all = MARKED.lock();
+    let read = all.get(one) == Some(&Marked::Read);
+    if read {
+        all.remove(one);
+    }
+    read
+}
+
+/// Notes what session `one`'s row now says of its messages (`to`, [`UNREAD`]).
+fn note_marked(one: Key, to: Option<&Value>) {
+    let mut all = MARKED.lock();
+    if all.len() >= 10 * KEEP_SESSIONS {
+        all.clear();
+    }
+    match to {
+        Some(v) if v["left"] == true => _ = all.insert(one, Marked::Left),
+        Some(_) => _ = all.insert(one, Marked::Reading),
+        None => _ = all.remove(&one),
+    }
+}
+
+/// One reading in [`READING`], given up however it ends.
+struct Reading(Key);
+
+impl Reading {
+    fn new(key: Key) -> Self {
+        *READING.lock().entry(key.clone()).or_default() += 1;
+        Reading(key)
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut all = READING.lock();
+        if let Some(n) = all.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Session `l`'s [`UNREAD`], where it has one.
+fn unread_of(l: &Logged) -> Option<Value> {
+    let v = l.session.as_ref()?.verdicts.as_deref()?;
+    // Asked of every session at every sweep: most have none.
+    if !v.contains(UNREAD) {
+        return None;
+    }
+    serde_json::from_str::<Value>(v).ok()?.get(UNREAD).cloned()
+}
+
+/// Session part `s` with `to` for its [`UNREAD`], or without one.
+fn set_unread(s: &mut SessionPart, to: Option<Value>) {
+    let mut v = match s.verdicts.as_deref().map(serde_json::from_str::<Value>) {
+        None => json!({}),
+        Some(Ok(v)) if v.is_object() => v,
+        Some(_) => return,
+    };
+    match to {
+        Some(to) => v[UNREAD] = to,
+        None => _ = v.as_object_mut().expect("an object").remove(UNREAD),
+    }
+    let empty = v.as_object().is_some_and(|v| v.is_empty());
+    s.verdicts = (!empty).then(|| v.to_string().into());
+}
+
+/// What [`UNREAD`] says of session `to` once `from`, its copy or the session it is a copy of, joins it ([`fold`]):
+/// messages left in either are, since the earlier of the two times. A reading of `from`'s under way takes only
+/// `from`'s mark off, so those are left for a sweep.
+fn unread_joined(
+    buffer: &Buffer,
+    store: &Store,
+    scope: &Scope,
+    to: &Logged,
+    from: &Logged,
+) -> Option<Value> {
+    let now = |l: &Logged| {
+        let one = key(store, scope, &l.answer_id);
+        let read = was_read(&one);
+        unread_of(buffer.get(&one).map_or(l, |h| &h.l)).filter(|_| !read)
+    };
+    let was = now(to);
+    let Some(mut joins) = now(from) else {
+        return was;
+    };
+    joins["left"] = json!(true);
+    if let Some(at) = was.and_then(|w| w["at"].as_i64())
+        && joins["at"].as_i64().is_none_or(|j| at < j)
+    {
+        joins["at"] = json!(at);
+    }
+    note_marked(key(store, scope, &to.answer_id), Some(&joins));
+    Some(joins)
+}
+
+/// Changes [`UNREAD`] on session `l`'s row, as this server holds it now, else as `l` is, by `f`: what it is, to what it
+/// becomes.
+fn mark_unread(
+    store: &Store,
+    scope: &Scope,
+    l: &Logged,
+    f: impl FnOnce(Option<Value>) -> Option<Value>,
+) {
+    let mut buffer = BUFFER.lock();
+    let one = key(store, scope, &l.answer_id);
+    let mut fresh = buffer.get(&one).map_or_else(|| l.clone(), |h| h.l.clone());
+    let was = unread_of(&fresh);
+    // What it marks was read here, and this is the next write of its row.
+    let read = was_read(&one);
+    let to = f(was.clone().filter(|_| !read));
+    note_marked(one, to.as_ref());
+    if to == was {
+        return;
+    }
+    set_unread(fresh.session.as_mut().expect("a session"), to);
+    hold_marked(&mut buffer, store, scope, &fresh.asker.clone(), fresh);
+}
+
 /// Keeps, in the background, the preferences the person shows in what they typed into session `l` (`text`, read as
 /// [`typed_in`] reads it), signed `signed` ([`crate::keep::from_user`]): each message once ([`KEEP_READ`]). Never
 /// from a recorder key's session (the key's account of their work isn't their words) or a program's, and never
 /// where the call that carried it is waiting: it answers first.
+///
+/// Until they are read the session's row says so ([`UNREAD`]): those of a session that ended before a later call could
+/// bring them again (too many waited, the server stopped, the reading failed) are read from the conversation it kept
+/// ([`read_again`]).
 pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: &str, turns: bool) {
     if !crate::keep::on() || recorded(l) || automated(l) || text.trim().is_empty() {
         return;
     }
-    // Not for an org past its limits (`crate::limits`): its messages stay unread, and are read by a later call once
-    // the allowance resets or is raised.
+    let left = |was: Option<Value>| {
+        let mut v = was.unwrap_or_else(|| json!({"at": now_micros()}));
+        v["left"] = json!(true);
+        Some(v)
+    };
+    // Not for an org past its limits (`crate::limits`): its messages stay unread, and are read once the allowance
+    // resets or is raised.
     if crate::limits::paused(scope.org_name()) {
-        return;
+        return mark_unread(store, scope, l, left);
     }
     let typed: Vec<crate::keep::Typed> = {
         let mut read = KEEP_READ.lock();
@@ -2811,38 +3031,39 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     };
     // Staging's backfill of thousands of sessions started a reading per session at once, each holding the scope's
     // kept notes (~0.4 GB more every 10 minutes): they take turns per scope, and past a queue they wait for later.
-    let (turn, waiting) = keep_turn(scope);
-    let all = KEEP_WAITING_NOW.fetch_add(1, Ordering::SeqCst);
-    if waiting.fetch_add(1, Ordering::SeqCst) >= KEEP_WAITING || all >= KEEP_WAITING_ALL {
-        waiting.fetch_sub(1, Ordering::SeqCst);
-        KEEP_WAITING_NOW.fetch_sub(1, Ordering::SeqCst);
+    let Some(waiting) = Waiting::new(scope) else {
         unread(&l.answer_id);
-        return;
-    }
+        return mark_unread(store, scope, l, left);
+    };
+    let one = key(store, scope, &l.answer_id);
+    let others = READING.lock().contains_key(&one);
+    let one = Reading::new(one);
+    // One marked already with no reading of it here was marked by a server that stopped first.
+    mark_unread(store, scope, l, |was| match was {
+        None => Some(json!({"at": now_micros()})),
+        Some(v) if others => Some(v),
+        was => left(was),
+    });
     let (store, scope, l, signed) = (store.clone(), scope.clone(), l.clone(), signed.to_string());
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
-        // The scope's turn first (one org's burst waits on itself), then one of the process's few.
-        let held = turn.acquire_owned().await;
-        let at_once = match &held {
-            Ok(_) => KEEPING_AT_ONCE.acquire().await.ok(),
-            Err(_) => None,
-        };
-        waiting.fetch_sub(1, Ordering::SeqCst);
-        KEEP_WAITING_NOW.fetch_sub(1, Ordering::SeqCst);
-        let (Ok(_turn), Some(_at_once)) = (held, at_once) else {
+        let Some(_turn) = waiting.turn().await else {
             return;
         };
+        #[cfg(debug_assertions)]
+        crate::extract::train_log::held("reading").await;
         let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
-        let reading = crate::keep::from_user(&store, &scope, &l.asker, &signed, typed, theirs);
-        match tokio::time::timeout(KEEP_TIMEOUT, reading).await {
-            Ok(Ok(_)) => {}
+        let reading =
+            crate::keep::from_user(&store, &scope, &l.asker, &signed, typed, &[], None, theirs);
+        let read = match tokio::time::timeout(KEEP_TIMEOUT, reading).await {
+            Ok(Ok(_)) => true,
             Ok(Err(e)) => {
                 eprintln!("keep: {scope}: {e:#}");
                 // Refused by the org's limits: unread still, so a later call reads them.
                 if crate::limits::LimitReached::of(&e).is_some() {
                     unread(&l.answer_id);
                 }
+                false
             }
             Err(_) => {
                 eprintln!(
@@ -2850,9 +3071,228 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
                     KEEP_TIMEOUT.as_secs()
                 );
                 unread(&l.answer_id);
+                false
             }
+        };
+        let key = one.0.clone();
+        drop(one);
+        if !read {
+            // The session as it is now, its row no longer held maybe.
+            let who = Principal::from_parts(l.asker.clone(), vec![]);
+            if let Ok(l) = Box::pin(find(&store, &scope, &who, &l.answer_id)).await {
+                mark_unread(&store, &scope, &l, |was| was.and_then(|v| left(Some(v))));
+            }
+            return;
+        }
+        // Every message of it that came is read, unless one was left or another reading is under way: noted, and the
+        // mark taken off here only where its row waits to be written anyway. The buffer is held throughout, as it is
+        // where a message that comes meanwhile marks the row.
+        let mut buffer = BUFFER.lock();
+        if READING.lock().contains_key(&key) {
+            return;
+        }
+        match MARKED.lock().get_mut(&key) {
+            Some(m) if *m == Marked::Reading => *m = Marked::Read,
+            _ => return,
+        }
+        if let Some(h) = buffer.get(&key) {
+            let (l, actor) = (h.l.clone(), h.actor.clone());
+            hold(&mut buffer, &store, &scope, &actor, l);
         }
     }));
+}
+
+/// The id of the record that nothing is to be kept of what session `id`'s person said ([`keep_none`]).
+fn none_kept_id(id: &str) -> String {
+    format!("{id}:none-kept")
+}
+
+/// The records of [`keep_none`] this process wrote, each once.
+static NONE_KEPT: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<Key>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Says that a call of session `l` asked that nothing be kept of what its person said (`keep: false`): no sweep reads
+/// its conversation for that ([`read_again`]), whatever else was said in it. A record of its own, a session that ended
+/// empty (so listed, counted and judged nowhere), and not a mark on the session's row: that row is written whole, by
+/// any server, from a copy that may have been read before this.
+pub fn keep_none(store: &Store, scope: &Scope, l: &Logged) {
+    let Some(s) = l.session.as_ref().filter(|_| !recorded(l) && !automated(l)) else {
+        return;
+    };
+    let id = none_kept_id(&l.answer_id);
+    let one = key(store, scope, &id);
+    {
+        let mut all = NONE_KEPT.lock();
+        // Written again, at worst.
+        if all.len() >= KEEP_SESSIONS {
+            all.clear();
+        }
+        if !all.insert(one.clone()) {
+            return;
+        }
+    }
+    let mut part = SessionPart {
+        harness: s.harness.clone(),
+        arm: s.arm.clone(),
+        acl: s.acl.clone(),
+        ended_at: Some(now_micros()),
+        ..Default::default()
+    };
+    part.end_as(Ended::Empty);
+    let row = Logged {
+        answer_id: id,
+        asker: l.asker.clone(),
+        asked_at: l.asked_at,
+        kind: Some(KIND.into()),
+        session: Some(part),
+        ..Default::default()
+    };
+    hold(&mut BUFFER.lock(), store, scope, &l.asker, row);
+    commit_soon(one);
+}
+
+/// Whether a call of session `l`, or of the session or copy it was joined with ([`fold`]), asked that nothing be kept
+/// of what its person said ([`keep_none`]), as the log says now and this server holds.
+async fn none_kept(store: &Store, scope: &Scope, l: &Logged) -> Result<bool> {
+    let base = base_of(&l.answer_id, &l.asker);
+    let ids = [
+        none_kept_id(base),
+        none_kept_id(&named_copy(base, &l.asker)),
+    ];
+    store
+        .side_rows_now(&scope.namespace(), crate::QA_LOG)
+        .await?;
+    let theirs = |n: &Logged| n.asker == l.asker && ids.contains(&n.answer_id);
+    let found = list_ids_where(store, scope, &[&ids[0], &ids[1]], theirs).await?;
+    Ok(!found.is_empty())
+}
+
+/// Reads, in the background, what the person typed into ended session `l` again, from the conversation it kept, where
+/// some of it was left unread ([`UNREAD`]): as [`keep_later`] reads it, [`JUDGE_TRIES`] times at most, then counted as
+/// left out. Not one some of whose conversation they forgot, as no session's words are read again then
+/// ([`crate::note_facts::renote`]), nor what they forget before its notes are written; nor one its messages came to
+/// longer ago than [`REGRADE_WITHIN`]. Whether it was started, or is under way.
+fn read_again(store: &Store, scope: &Scope, l: &Logged, signed: &str, was: Value) -> bool {
+    if !crate::keep::on() || recorded(l) || automated(l) {
+        return false;
+    }
+    let one = key(store, scope, &l.answer_id);
+    if READING.lock().contains_key(&one) {
+        return true;
+    }
+    let Some(waiting) = Waiting::new(scope) else {
+        return true;
+    };
+    let one = Reading::new(one);
+    let (store, scope, l, signed) = (store.clone(), scope.clone(), l.clone(), signed.to_string());
+    let org = scope.org_name().map(str::to_string);
+    tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+        let _one = one;
+        let Some(_turn) = waiting.turn().await else {
+            return;
+        };
+        crate::metrics::SESSIONS_READ_LATER.inc();
+        let reading = async {
+            let vis = store.visibility(&scope, MAIN).await?;
+            let came = was["at"].as_i64().unwrap_or(0);
+            let Some(e) = l.episodes.last().cloned() else {
+                return Ok(false);
+            };
+            if now_micros() - came > REGRADE_WITHIN {
+                return Ok(false);
+            }
+            if l.episodes.iter().any(|e| vis.is_forgotten(e))
+                || !forgotten(&vis, &l.answer_id, &l.asker).is_empty()
+            {
+                return Ok(true);
+            }
+            let read = read_from(&vis, &l);
+            let Some(body) = bodies(&store, &scope, vec![e.clone()]).await?.remove(&e) else {
+                return Ok(false);
+            };
+            let typed = typed_in(&String::from_utf8_lossy(&body), true);
+            #[cfg(debug_assertions)]
+            crate::extract::train_log::held("unread").await;
+            if none_kept(&store, &scope, &l).await? {
+                return Ok(true);
+            }
+            let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
+            crate::keep::from_user(
+                &store,
+                &scope,
+                &l.asker,
+                &signed,
+                typed,
+                &read,
+                Some(came),
+                theirs,
+            )
+            .await?;
+            anyhow::Ok(true)
+        };
+        let went = match tokio::time::timeout(KEEP_TIMEOUT, reading).await {
+            Ok(went) => went,
+            Err(_) => Err(anyhow::anyhow!("no answer in {} s", KEEP_TIMEOUT.as_secs())),
+        };
+        let left_out = || {
+            crate::metrics::NOTES_LEFT_OUT
+                .with_label_values(&["preferences"])
+                .inc()
+        };
+        let to = match went {
+            Ok(true) => None,
+            Ok(false) => {
+                eprintln!(
+                    "keep: {scope}: a session's unread messages left out: too old, or it kept no conversation"
+                );
+                left_out();
+                None
+            }
+            // Read once its org may ask a model again.
+            Err(e) if crate::limits::LimitReached::of(&e).is_some() => return,
+            Err(e) => {
+                let tries = was["tries"].as_u64().unwrap_or(0) + 1;
+                let gone = tries >= JUDGE_TRIES;
+                eprintln!(
+                    "keep: {scope}: a session's unread messages ({tries} of {JUDGE_TRIES} tries{}): {e:#}",
+                    if gone {
+                        ", left out"
+                    } else {
+                        ", read again later"
+                    }
+                );
+                if gone {
+                    left_out();
+                }
+                let mut was = was;
+                (was["tries"], was["tried_at"]) = (json!(tries), json!(now_micros()));
+                (!gone).then_some(was)
+            }
+        };
+        let who = Principal::from_parts(l.asker.clone(), vec![]);
+        match Box::pin(find(&store, &scope, &who, &l.answer_id)).await {
+            Ok(l) => mark_unread(&store, &scope, &l, |_| to),
+            // Forgotten meanwhile, or read again by a later sweep.
+            Err(e) => eprintln!("keep: {scope}: a session read again, its row not marked: {e:#}"),
+        }
+    }));
+    true
+}
+
+/// When (micros) messages left unread as `unread` says are read again: [`READ_AGAIN_AFTER`] they came, or once that
+/// failed, as [`tried_next`] says.
+fn unread_due(unread: &Value) -> i64 {
+    let after = read_again_after().as_micros() as i64;
+    (unread["at"].as_i64().unwrap_or(0) + after).max(tried_next(unread))
+}
+
+/// [`READ_AGAIN_AFTER`], or what a test sets as `read_again_ms` (debug builds only).
+fn read_again_after() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = crate::settings::test("read_again_ms") {
+        return Duration::from_millis(ms.parse().expect("read_again_ms: a number"));
+    }
+    READ_AGAIN_AFTER
 }
 
 /// Flushes the held session rows every [`flush_interval`], or sooner when many are held.
@@ -5294,9 +5734,12 @@ fn reopen_idle(l: &mut Logged) -> bool {
     if s.ended_at.is_none() || s.ended() != Some(Ended::Idle) {
         return false;
     }
+    let unread = unread_of(l);
+    let s = l.session.as_mut().expect("a session");
     s.ended_at = None;
     s.ended_by = None;
     s.verdicts = None;
+    set_unread(s, unread);
     l.episodes = Default::default();
     l.answer = None;
     // The server's reward went with its verdicts: the fuller end is graded and judged afresh.
@@ -7885,7 +8328,9 @@ async fn judge(
         return Ok(kept.l);
     };
     let fs = fresh.session.as_mut().expect("a session");
-    if fs.ended_at.is_none() || fs.verdicts != s.verdicts || fresh.episodes != l.episodes {
+    // Its rules kept, or its messages read, meanwhile change nothing it was judged on.
+    let as_read = |s: &SessionPart| s.verdicts.as_deref().and_then(verdicts_shown);
+    if fs.ended_at.is_none() || as_read(fs) != as_read(s) || fresh.episodes != l.episodes {
         return Ok(fresh);
     }
     if let Some((ep, task, c)) = recovered {
@@ -7922,7 +8367,10 @@ async fn judge(
     {
         verdicts["turns"] = t;
     }
+    let unread = unread_of(&fresh);
+    let fs = fresh.session.as_mut().expect("a session");
     fs.verdicts = Some(verdicts.to_string().into());
+    set_unread(fs, unread);
     // Its reward follows the settled outcome, as every sweep keeps it ([`sync_outcome`]).
     sync_outcome(&mut fresh);
     put(store, scope, &fresh.asker.clone(), fresh.clone());
@@ -8656,6 +9104,10 @@ async fn grade_tasks(
         return Ok(Some(false));
     }
     v["tasks"] = json!({"of": e, "graded": graded, "v": GRADER});
+    // The rules among them are kept after ([`keep_rules_later`]): until they are, the row says so.
+    if graded.iter().any(|g| g.get("rule").is_some()) && crate::keep::on() && !recorded(l) {
+        v["tasks"][TO_KEEP] = json!({"read": kept.read});
+    }
     fs.verdicts = Some(v.to_string().into());
     put(store, scope, &fresh.asker.clone(), fresh);
     Ok(Some(true))
@@ -8904,6 +9356,88 @@ pub(crate) fn moves(l: &Logged) -> Option<(String, BTreeMap<usize, Move>)> {
     Some((t["of"].as_str()?.to_string(), moves))
 }
 
+/// Where a session's `tasks` say its requests set standing rules that aren't notes of the person's yet
+/// ([`keep_rules_later`]): `read`, the episodes the grader was shown ([`AsKept::read`]), and, once keeping them has
+/// failed, `tries` and `tried_at`. Written with the grades and taken off once they are kept, so rules a server stopped
+/// before keeping are kept by a later sweep.
+const TO_KEEP: &str = "to_keep";
+
+/// The sessions whose rules are being kept, or wait their turn, in this process ([`keep_rules_later`]).
+static KEEPING_RULES: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<Key>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One session's place in [`KEEPING_RULES`], given up however its work ends.
+struct KeepingRules(Key);
+
+impl Drop for KeepingRules {
+    fn drop(&mut self) {
+        KEEPING_RULES.lock().remove(&self.0);
+    }
+}
+
+/// Verdicts `v` without what only the server reads of them ([`TO_KEEP`], [`UNREAD`]): none where that is all.
+pub(crate) fn verdicts_shown(v: &str) -> Option<Value> {
+    let mut v = serde_json::from_str::<Value>(v).ok()?;
+    if let Some(t) = v.get_mut("tasks").and_then(Value::as_object_mut) {
+        t.remove(TO_KEEP);
+    }
+    if let Some(v) = v.as_object_mut() {
+        v.remove(UNREAD);
+    }
+    (v != json!({})).then_some(v)
+}
+
+/// Session `l`'s [`TO_KEEP`], where it has one.
+fn rules_to_keep(l: &Logged) -> Option<Value> {
+    let v = l.session.as_ref()?.verdicts.as_deref()?;
+    // Asked of every session at every sweep: most have none.
+    if !v.contains(TO_KEEP) {
+        return None;
+    }
+    serde_json::from_str::<Value>(v)
+        .ok()?
+        .get("tasks")?
+        .get(TO_KEEP)
+        .cloned()
+}
+
+/// When (micros) what `mark` ([`TO_KEEP`], [`UNREAD`]) says waits is tried next: at once unless a try failed, then as a
+/// judge that failed is asked again ([`judge_retry`]).
+fn tried_next(mark: &Value) -> i64 {
+    match mark["tries"].as_u64() {
+        Some(n) => mark["tried_at"].as_i64().unwrap_or(0) + judge_retry(n).as_micros() as i64,
+        None => 0,
+    }
+}
+
+/// Puts `to` for session `l`'s [`TO_KEEP`], or takes it off where None, on its row as it stands now, so long as that
+/// still has the grades `l` has.
+async fn mark_rules(store: &Store, scope: &Scope, l: &Logged, to: Option<Value>) -> Result<()> {
+    let who = Principal::from_parts(l.asker.clone(), vec![]);
+    let found = Box::pin(find(store, scope, &who, &l.answer_id)).await?;
+    let mut buffer = BUFFER.lock();
+    // One held since it was read (the judge's) keeps what it holds.
+    let held = buffer.get(&key(store, scope, &l.answer_id));
+    let mut fresh = held.map_or(found, |h| h.l.clone());
+    let graded = |l: &Logged| {
+        let v = verdicts_shown(l.session.as_ref()?.verdicts.as_deref()?)?;
+        v.get("tasks").cloned()
+    };
+    if rules_to_keep(&fresh).is_none() || graded(&fresh) != graded(l) {
+        return Ok(());
+    }
+    let fs = fresh.session.as_mut().expect("a session");
+    let mut v: Value = serde_json::from_str(fs.verdicts.as_deref().unwrap_or_default())?;
+    match (to, v["tasks"].as_object_mut()) {
+        (Some(to), Some(t)) => _ = t.insert(TO_KEEP.into(), to),
+        (None, Some(t)) => _ = t.remove(TO_KEEP),
+        (_, None) => return Ok(()),
+    }
+    fs.verdicts = Some(v.to_string().into());
+    hold(&mut buffer, store, scope, &fresh.asker.clone(), fresh);
+    Ok(())
+}
+
 /// Keeps, in the background, the standing rules graded session `l`'s requests set (each request's `rule`, [`moves`])
 /// as notes of the person's, signed `signed` ([`crate::keep::from_rules`]), so the share pass counts them with what
 /// they typed. No model is asked. Never from a recorder key's session or a program's (whose requests aren't a
@@ -8911,24 +9445,29 @@ pub(crate) fn moves(l: &Logged) -> Option<(String, BTreeMap<usize, Move>)> {
 /// keeping as [`keep_later`]'s readings do, since each reads the scope's kept notes whole. A rule a session graded
 /// again sets again is a note the person has already, and isn't kept twice. Nothing is kept once some of what
 /// the session was read from is forgotten.
-fn keep_rules_later(store: &Store, scope: &Scope, kept: &AsKept, signed: &str) {
-    let l = &kept.l;
+///
+/// Its row says they wait ([`TO_KEEP`]) until that is done, so a sweep starts those a stopped server or an error left,
+/// [`JUDGE_TRIES`] times at most. Whether they were started, or are under way.
+fn keep_rules_later(store: &Store, scope: &Scope, l: &Logged, signed: &str) -> bool {
     if !crate::keep::on() || recorded(l) || automated(l) || crate::limits::paused(scope.org_name())
     {
-        return;
+        return false;
     }
-    let Some((_, moves)) = moves(l) else {
-        return;
+    let (Some(waits), Some((_, moves))) = (rules_to_keep(l), moves(l)) else {
+        return false;
     };
-    let rules: Vec<String> = moves.into_values().filter_map(|m| m.rule).collect();
-    if rules.is_empty() {
-        return;
+    let one = key(store, scope, &l.answer_id);
+    if !KEEPING_RULES.lock().insert(one.clone()) {
+        return true;
     }
+    let one = KeepingRules(one);
+    let rules: Vec<String> = moves.into_values().filter_map(|m| m.rule).collect();
+    let read: Vec<String> = serde_json::from_value(waits["read"].clone()).unwrap_or_default();
     let (turn, _) = keep_turn(scope);
     let (store, scope, l, signed) = (store.clone(), scope.clone(), l.clone(), signed.to_string());
-    let read = kept.read.clone();
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+        let _one = one;
         let Ok(_turn) = turn.acquire_owned().await else {
             return;
         };
@@ -8937,25 +9476,46 @@ fn keep_rules_later(store: &Store, scope: &Scope, kept: &AsKept, signed: &str) {
         };
         #[cfg(debug_assertions)]
         crate::extract::train_log::held("rules").await;
-        // Read at once, not with the sweep's shared reads: a rule waiting here holds up the scope's other notes, and is
-        // lost if the server stops.
-        let now = store.reads_apart(Duration::ZERO);
-        match now.forgotten_now(&scope, &read).await {
-            Ok(gone) if gone.is_empty() => {}
-            Ok(_) => return,
-            Err(e) => return eprintln!("keep: {scope}: standing rules: {e:#}"),
-        }
-        let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
-        let keeping = crate::keep::from_rules(&store, &scope, &l.asker, &signed, rules, theirs);
-        match tokio::time::timeout(KEEP_TIMEOUT, keeping).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => eprintln!("keep: {scope}: standing rules: {e:#}"),
-            Err(_) => eprintln!(
-                "keep: {scope}: standing rules not kept in {} s",
-                KEEP_TIMEOUT.as_secs()
-            ),
+        let keeping = async {
+            // Read at once, not with the sweep's shared reads: a rule waiting here holds up the scope's other notes.
+            let now = store.reads_apart(Duration::ZERO);
+            if now.forgotten_now(&scope, &read).await?.is_empty() {
+                let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
+                // Dated by the session, however long after it was graded they are kept.
+                let said = l.session.as_ref().and_then(|s| s.ended_at);
+                crate::keep::from_rules(&store, &scope, &l.asker, &signed, rules, said, theirs)
+                    .await?;
+            }
+            Ok(())
+        };
+        let went = match tokio::time::timeout(KEEP_TIMEOUT, keeping).await {
+            Ok(went) => went,
+            Err(_) => Err(anyhow::anyhow!("not kept in {} s", KEEP_TIMEOUT.as_secs())),
+        };
+        let left = went.err().and_then(|e| {
+            let tries = waits["tries"].as_u64().unwrap_or(0) + 1;
+            let gone = tries >= JUDGE_TRIES;
+            eprintln!(
+                "keep: {scope}: standing rules ({tries} of {JUDGE_TRIES} tries{}): {e:#}",
+                if gone {
+                    ", left out"
+                } else {
+                    ", tried again later"
+                }
+            );
+            if gone {
+                crate::metrics::NOTES_LEFT_OUT
+                    .with_label_values(&["rules"])
+                    .inc();
+                return None;
+            }
+            Some(json!({"read": read, "tries": tries, "tried_at": now_micros()}))
+        });
+        if let Err(e) = mark_rules(&store, &scope, &l, left).await {
+            eprintln!("keep: {scope}: a session's standing rules, still marked to keep: {e:#}");
         }
     }));
+    true
 }
 
 /// A fence none of `texts` holds, made from them ([`crate::extract::fence`]).
@@ -8984,10 +9544,14 @@ pub struct Swept {
     /// to settle.
     pub facts_checked: usize,
     pub facts_waiting: usize,
+    /// Graded sessions whose standing rules are still to be kept ([`keep_rules_later`]).
+    pub rules_waiting: usize,
+    /// Ended sessions some of whose messages are still to be read for preferences ([`read_again`]).
+    pub unread: usize,
     /// Sessions given a topic ([`crate::session_topics`]).
     pub topics: usize,
-    /// When the soonest session waiting to join the copy its harness ended may (µs since the epoch): the scope is gone
-    /// over again then.
+    /// When the soonest session waiting to join the copy its harness ended may, or rules to be kept or
+    /// messages to be read are tried again (µs since the epoch): the scope is gone over again then.
     pub due: Option<i64>,
 }
 
@@ -9168,7 +9732,7 @@ async fn grade_and_judge(
                     Err(_) => return (graded, false),
                 }
                 // The standing rules its requests set, notes of the person's from now on.
-                keep_rules_later(store, scope, &kept, &signed);
+                keep_rules_later(store, scope, &kept.l, &signed);
             }
             Ok(Some(false)) => {}
             // Waiting for the person's next message, nothing asked: its judge waits too.
@@ -9424,6 +9988,28 @@ pub async fn sweep(
                 ),
             }
         }
+        // Messages of its person's left unread: read from the conversation it kept, where nothing brings them again.
+        // Only where advice learns, as of any transcript.
+        if learning
+            && s.ended_at.is_some()
+            && !discarded(&l)
+            && let Some(was) = unread_of(&l)
+        {
+            let at = unread_due(&was);
+            if at > now_micros() {
+                done.due = Some(done.due.map_or(at, |d| d.min(at)));
+            } else if MARKED.lock().get(&key(store, scope, &l.answer_id)) == Some(&Marked::Read) {
+                // Read here, and its row not written since: this takes the mark off.
+                let who = Principal::from_parts(l.asker.clone(), vec![]);
+                if let Ok(f) = Box::pin(find(store, scope, &who, &l.answer_id)).await {
+                    put(store, scope, &l.asker, f);
+                }
+            } else if done.unread >= MAX_READ_AGAIN
+                || read_again(store, scope, &l, &signed(&l.asker), was)
+            {
+                done.unread += 1;
+            }
+        }
         // Where advice learns, every ended session is judged: how it turned out is what advice learns from. Where
         // an admin turned learning off, only the sessions that were routed advice are (the evidence for that
         // advice), so a transcript goes to no model for a team that opted out.
@@ -9505,6 +10091,20 @@ pub async fn sweep(
             && !waits(&l, settled)
             && !(again && rejudged >= MAX_REJUDGED);
         rejudged += usize::from(judging && again);
+        // Standing rules an earlier sweep's grades set, not kept yet: a server stopped first, or it failed.
+        if learning
+            && !grade
+            && let Some(waits) = rules_to_keep(&l)
+        {
+            let at = tried_next(&waits);
+            if at > now_micros() {
+                done.due = Some(done.due.map_or(at, |d| d.min(at)));
+            } else if done.rules_waiting >= MAX_GRADED
+                || keep_rules_later(store, scope, &l, &signed(&l.asker))
+            {
+                done.rules_waiting += 1;
+            }
+        }
         if !grade && !judging {
             continue;
         }

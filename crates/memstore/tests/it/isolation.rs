@@ -11007,6 +11007,7 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
             user,
             &format!("mcp:remember_memory:{user}:"),
             vec![rule.to_string()],
+            None,
             |_| theirs,
         )
         .await

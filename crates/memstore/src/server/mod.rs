@@ -693,6 +693,8 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::extract::cache::CALLS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
     metrics.register(Box::new(crate::metrics::TEAM_PURGE_RETRY_FAILURES.clone()));
+    metrics.register(Box::new(crate::metrics::NOTES_LEFT_OUT.clone()));
+    metrics.register(Box::new(crate::metrics::SESSIONS_READ_LATER.clone()));
     metrics.register(Box::new(crate::metrics::PURGED_TABLE_METADATA_LEFT.clone()));
     metrics.register(Box::new(crate::rounds::PANICS.clone()));
     metrics.register(Box::new(crate::metrics::EXPIRED_KEY_REFUSALS.clone()));
@@ -1064,8 +1066,9 @@ pub async fn serve_with(
                     // A session waiting to join the copy its harness ended: gone over again when it may.
                     let due = swept.as_ref().ok().and_then(|d| d.due);
                     match swept {
-                        // Served facts waiting to be checked keep the scope gone over.
-                        Ok(d) if d.facts_waiting + d.facts_checked > 0
+                        // Served facts waiting to be checked, rules to be kept, and messages to be read keep the scope
+                        // gone over.
+                        Ok(d) if d.facts_waiting + d.facts_checked + d.rules_waiting + d.unread > 0
                             && d.ended + d.folded + d.judged + d.graded + d.unrewarded + d.topics == 0 =>
                         {
                             settled = false
@@ -20362,9 +20365,9 @@ async fn mcp(
                         .map(|((l, served), (remembered, later, ids, runs))| {
                             // What the person opened with, in their words: the preferences in it are kept.
                             let said = args["context"].as_str().unwrap_or_default();
-                            if args["keep"].as_bool() != Some(false)
-                                && !crate::sessions::harness_own_request(said)
-                            {
+                            if args["keep"].as_bool() == Some(false) {
+                                crate::sessions::keep_none(&store, scope, &l);
+                            } else if !crate::sessions::harness_own_request(said) {
                                 crate::sessions::keep_later(
                                     &store,
                                     scope,
@@ -22504,7 +22507,9 @@ async fn session_advice(
     // preferences in them are kept ([`crate::keep`]). An agent's question and account are its own words, and a
     // hook's step (`decide`) asks about the agent's work.
     // Not a request the harness made for itself (`crate::sessions::harness_own_request`): nobody said it.
-    if keep && !agent && !decide && !crate::sessions::harness_own_request(question) {
+    if !keep {
+        crate::sessions::keep_none(store, session.scope(), &l);
+    } else if !agent && !decide && !crate::sessions::harness_own_request(question) {
         crate::sessions::keep_later(store, session.scope(), &l, &signed, question, false);
         if let Some(c) = conversation {
             crate::sessions::keep_later(store, session.scope(), &l, &signed, c, true);
@@ -24077,6 +24082,8 @@ async fn session_fire(
         if keep {
             let said = took.said.as_deref().unwrap_or(c);
             crate::sessions::keep_later(store, session.scope(), &l, &signed, said, true);
+        } else {
+            crate::sessions::keep_none(store, session.scope(), &l);
         }
     }
     if event.kind == "stop" {
@@ -24170,7 +24177,9 @@ async fn end_session(
     state.live.end(scope, who, &resolved);
     state.live.end(scope, who, id);
     // The person's messages in its transcript the session hasn't read yet: the preferences in them are kept.
-    if args["keep"].as_bool() != Some(false) && !unkept {
+    if args["keep"].as_bool() == Some(false) {
+        crate::sessions::keep_none(store, scope, &l);
+    } else if !unkept {
         let t = args["transcript"].as_str().unwrap_or_default();
         crate::sessions::keep_later(store, scope, &l, &signed, t, true);
     }
