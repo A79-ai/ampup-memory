@@ -8484,7 +8484,8 @@ async fn a_team_purge_ends_only_once_its_folder_is_empty() {
     );
     assert_ne!(status, 200, "{said}");
 
-    // Tables at locations that aren't theirs alone: one with m1's note in it, and the ledger's own.
+    // Tables at locations that aren't theirs alone, all in this test's warehouse: the folder the ledger is in, the
+    // ledger's own, one that reaches a file of m1's by `..`, and one with m1's note in it.
     let ledger = warehouse.join("memory_system/ledger");
     let schema = catalog
         .load_table(&TableIdent::new(ns("m1"), "episodes".into()))
@@ -8494,7 +8495,18 @@ async fn a_team_purge_ends_only_once_its_folder_is_empty() {
         .current_schema()
         .as_ref()
         .clone();
-    for (t, at) in [("q", folder("m1")), ("r", ledger.clone())] {
+    let kept = folder("m1").join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("file"), "a file of m1's").unwrap();
+    let relative = folder("v")
+        .join("..")
+        .join(kept.strip_prefix(&warehouse).unwrap());
+    for (t, at) in [
+        ("u", warehouse.join("memory_system")),
+        ("r", ledger.clone()),
+        ("v", relative),
+        ("q", folder("m1")),
+    ] {
         team(t).await;
         let odd = TableCreation::builder()
             .name("odd".into())
@@ -8506,6 +8518,10 @@ async fn a_team_purge_ends_only_once_its_folder_is_empty() {
         assert!(
             !files_with(&folder("m1"), "xqnotem1").is_empty(),
             "a purge of {t} deleted another team's note"
+        );
+        assert!(
+            kept.join("file").exists(),
+            "a purge of {t} deleted another team's file"
         );
         assert!(
             ledger.join("data").exists(),
