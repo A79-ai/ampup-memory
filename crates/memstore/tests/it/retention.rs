@@ -1226,6 +1226,36 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         .await
         .to_string();
     assert!(!v.contains("xqappgone"), "{v}");
+    // While its block reads short (a folder's file being written over), nothing is kept: the server can't know then what
+    // was forgotten.
+    let newest = block("helpdesk", "s-xqapp").await.remove(0);
+    let file = files_with(dir.path(), "xqappkept")
+        .into_iter()
+        .find(|f| f.ends_with(&newest))
+        .expect("the newest version's body");
+    let whole = std::fs::read(&file).unwrap();
+    for left in [0, whole.len() / 2, whole.len() - 1] {
+        std::fs::write(&file, &whole[..left]).unwrap();
+        let mut again = of("helpdesk", "s-xqapp");
+        again["messages"] = json!([{"id": "m2", "role": "user", "content": "xqappgone secret"}]);
+        let (status, body) = post(&format!("{s}/turns?org=acme"), &carol, &again).await;
+        assert_eq!(status, 503, "{left} bytes of its block left: {body}");
+    }
+    std::fs::write(&file, &whole).unwrap();
+    for how in ["missing", "unreadable"] {
+        std::fs::remove_file(&file).unwrap();
+        if how == "unreadable" {
+            std::fs::create_dir(&file).unwrap();
+        }
+        let mut again = of("helpdesk", "s-xqapp");
+        again["messages"] = json!([{"id": "m2", "role": "user", "content": "xqappgone secret"}]);
+        let (status, body) = post(&format!("{s}/turns?org=acme"), &carol, &again).await;
+        assert_eq!(status, 503, "its block {how}: {body}");
+        if how == "unreadable" {
+            std::fs::remove_dir(&file).unwrap();
+        }
+        std::fs::write(&file, &whole).unwrap();
+    }
     for start in [0, 200] {
         let more: Vec<(String, String)> = (start..start + 200)
             .map(|i| (format!("n{i}"), format!("filler {i}")))
