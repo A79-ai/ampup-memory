@@ -178,8 +178,8 @@ Queries are JSON, the same over `POST /query`, MCP `query_memory` and `ampup-mem
  "evidence": {"source": ["email", "call"], "occurred": {"gte": "2026-09-01"}}, "limit": 10}
 ```
 
-- With `AMPUP_MEMORY_CHUNKING=off` each episode is one passage: its whole text is scored by keyword once and
-  embedded as one vector. Otherwise (deprecated) bodies are cut into chunks of about 1,500 bytes,
+- Each episode is one passage: its whole text is scored by keyword once and embedded as one vector. With
+  `AMPUP_MEMORY_CHUNKING=on` (deprecated) bodies are cut into chunks of about 1,500 bytes,
   150 of them shared with the next, at paragraph or sentence boundaries, and each episode
   ranks by its best chunk, so one long transcript can't fill the page. A page spreads over kinds of
   source (`"diverse": false` turns that off). Newer sources win near-ties (`"recency": false` turns that off).
