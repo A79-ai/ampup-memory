@@ -38,7 +38,7 @@ use crate::dream::{
 };
 use crate::{AclTarget, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact, FactId};
 
-/// Decision records one list reads at most, the newest first.
+/// Decision records one list reads at most, the newest first, beside every one still waiting for review.
 const MAX_READ: usize = 2_000;
 /// What the CLI's report reads at most: a one-off read, not held by a server.
 const MAX_REPORT_READ: usize = 200_000;
@@ -449,6 +449,11 @@ fn is_share(source: &str) -> bool {
         || crate::facts_share::is_source(source)
 }
 
+/// Whether a decision's record waits for a person: the dream was unsure, and no one has applied or dismissed it.
+fn is_waiting(e: &Episode) -> bool {
+    e.acl.iter().any(|a| a == WAITING_ACL)
+}
+
 /// Whether an episode is a dream's record of a decision: an ending, a link, a name, a merge or a prune.
 fn decided(e: &Episode) -> bool {
     e.document.as_deref().is_some_and(|d| {
@@ -461,10 +466,10 @@ fn decided(e: &Episode) -> bool {
         && e.source != REVIEW_SOURCE
 }
 
-/// Of a scope's current episodes, the decisions' records (the newest `cap`, each document's newest
-/// version), the newest review of each decision (by what it reviewed: when, and its episode), and the episodes
-/// whose bodies a list reads ([`record_bodies`]: every record's but a share's, and every review's), and whether
-/// older records were left out by the cap. Whoever reads.
+/// Of a scope's current episodes, the decisions' records (the newest `cap` and every one still waiting, each
+/// document's newest version), the newest review of each decision (by what it reviewed: when, and its episode), and
+/// the episodes whose bodies a list reads ([`record_bodies`]: every record's but a share's, and every review's), and
+/// whether older records were left out by the cap. Whoever reads.
 #[allow(clippy::type_complexity)]
 fn records_of(
     eps: &HashMap<String, Episode>,
@@ -480,11 +485,21 @@ fn records_of(
         .filter(|e| decided(e) || is_share(&e.source))
         .collect();
     records.sort_by_key(|e| std::cmp::Reverse(e.recorded_at.unwrap_or_default()));
-    let capped = records.len() > cap;
-    records.truncate(cap);
-    // Each document's newest version: an older one was released (what it rested on went) before this was decided.
+    // The newest `cap`, and past it only the records still waiting: each is one a person may still apply or dismiss,
+    // and that applies on its own once it has waited long enough ([`apply_waited`]), so none is hidden from either
+    // however many decisions came after it. Of each document, its newest version only, whether the cap keeps it or
+    // not: an older one was released (what it rested on went) before this was decided.
+    let (mut n, mut capped) = (0, false);
     let mut seen: HashSet<&str> = HashSet::new();
-    records.retain(|e| e.document.as_deref().is_none_or(|d| seen.insert(d)));
+    records.retain(|e| {
+        n += 1;
+        let newest = e.document.as_deref().is_none_or(|d| seen.insert(d));
+        if n > cap && !is_waiting(e) {
+            capped = true;
+            return false;
+        }
+        newest
+    });
     let mut reviews: HashMap<String, (i64, String)> = HashMap::new();
     for e in eps.values().filter(|e| e.source == REVIEW_SOURCE) {
         if let Some(k) = e.document.as_deref().and_then(|d| d.strip_prefix(REVIEWED)) {
@@ -551,9 +566,9 @@ fn dream_episode(source: &str, document: Option<&str>) -> bool {
 /// page's list, main's last visibility state while the next is built ([`Store::lagging_visibility`]: never one
 /// holding what was taken away since) and the tables as this server holds them: the list never waits for another
 /// server's write, nor makes every reader here read the tables again. A share's words aren't read here
-/// ([`share_texts`]). At most the newest `cap` records ([`MAX_READ`] for the page and its reviews). The facts table's
-/// rows of snapshot `facts_at_least` or a later one when given ([`crate::Store::rows_at_least`]: a list kept as of a
-/// state, [`Listed::caught_up`]).
+/// ([`share_texts`]). At most the newest `cap` records ([`MAX_READ`] for the page and its reviews), and every one
+/// still waiting however old. The facts table's rows of snapshot `facts_at_least` or a later one when given
+/// ([`crate::Store::rows_at_least`]: a list kept as of a state, [`Listed::caught_up`]).
 async fn decisions(
     store: &Store,
     scope: &Scope,
@@ -645,7 +660,7 @@ async fn decisions(
         let b = json_of(&e.episode_id);
         let acl = &e.acl;
         let gone = !acl.is_empty() && acl.iter().all(|a| a == FORGOTTEN);
-        let waiting = acl.iter().any(|a| a == WAITING_ACL);
+        let waiting = is_waiting(e);
         let (kind, key, mut parts): (&str, String, Vec<(&'static str, &str)>) =
             if is_share(&e.source) {
                 (
@@ -1166,7 +1181,7 @@ const MAX_PASSES: usize = 100;
 /// many still wait, and how many the dream released itself (what they rested on went: not a person's verdict). The
 /// rejected rate is undone and dismissed over all the pass decided, beside how many were reviewed at all: one no
 /// one reviewed isn't known to be right. Decisions recorded before passes were named go together in a last row
-/// (`pass` null). `capped`: the read left older records out ([`MAX_READ`]), so the oldest pass read may be partial.
+/// (`pass` null). `capped`: the read left older records out ([`MAX_READ`]), so the oldest passes read may be partial.
 fn pass_outcomes(all: &[&Decision], n: usize, capped: bool) -> Value {
     const KINDS: [&str; 4] = ["end", "link", "name", "merge"];
     let dreamt: Vec<&Decision> = all
@@ -1178,7 +1193,13 @@ fn pass_outcomes(all: &[&Decision], n: usize, capped: bool) -> Value {
     for d in &dreamt {
         by_pass.entry(d.pass).or_default().push(d);
     }
-    let oldest = by_pass.keys().flatten().min().copied();
+    // Past the cap a read keeps only the records still waiting ([`records_of`]): the oldest pass with any other
+    // decision is the one the cap cut through, and each pass before it shows only its waiting ones.
+    let cut = dreamt
+        .iter()
+        .filter(|d| d.status != Status::Waiting)
+        .filter_map(|d| d.pass)
+        .min();
     let mut rows: Vec<(Option<i64>, &Vec<&Decision>)> = by_pass
         .iter()
         .filter(|(p, _)| p.is_some())
@@ -1200,7 +1221,7 @@ fn pass_outcomes(all: &[&Decision], n: usize, capped: bool) -> Value {
         json!({
             "pass": pass,
             "at": pass.unwrap_or_else(|| ds.iter().map(|d| d.at).min().unwrap_or_default()),
-            "partial": capped && (pass.is_none() || pass == oldest),
+            "partial": capped && pass.is_none_or(|p| cut.is_none_or(|c| p <= c)),
             "kinds": kinds,
             "all": outcome(ds),
         })

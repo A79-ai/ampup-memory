@@ -1525,18 +1525,24 @@ pub async fn serve_with(
         // Dream decisions left waiting (`crate::dream`: the model was unsure) apply on their own once they have waited
         // `AMPUP_MEMORY_DREAM_WAIT_DAYS` (default 7) with no one applying or dismissing them, recorded as reviewed by
         // `dream_review::AUTO_BY` so Review shows it and anyone may undo it. Looked for every few hours on the scopes
-        // dreaming is on for, whoever schedules the passes (this server or a Kubernetes job): no model call.
+        // dreaming is on for, whoever schedules the passes (this server or a Kubernetes job): no model call. The first
+        // look comes soon after start, not a whole interval later: a server restarted more often than that (a
+        // deployment rolled every hour) would otherwise never look.
         if let (Some(on), Some(days)) = (crate::dream::On::from_env(), dream_review::waited_days())
         {
             eprintln!("dream decisions waiting {days} days with no review apply on their own");
             let wst = state.clone();
             state.background("dream_waited", async move {
                 let mut walk = ScopeWalk::default();
+                let mut wait = DREAM_WAITED_FIRST;
                 loop {
-                    tokio::time::sleep(DREAM_WAITED_LOOK).await;
+                    tokio::time::sleep(wait).await;
+                    // Without the writer lease, looked at again soon: this server may take it.
                     if !wst.writer.holds() {
+                        wait = DREAM_WAITED_FIRST;
                         continue;
                     }
+                    wait = DREAM_WAITED_LOOK;
                     let store = wst.writing_store();
                     let scopes: Vec<Scope> = walk
                         .next(&wst, &store)
@@ -5601,6 +5607,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(300);
 const ADDED_POLL: Duration = Duration::from_secs(3);
 /// How often the server looks for dream decisions that waited too long for review ([`dream_review::apply_waited`]).
 const DREAM_WAITED_LOOK: Duration = Duration::from_secs(6 * 3600);
+/// How soon after start the server first looks for them, and how often while it doesn't hold the writer lease.
+const DREAM_WAITED_FIRST: Duration = Duration::from_secs(600);
 
 /// What this server does (`AMPUP_MEMORY_ROLE`), so index builds and the rest of the background writing can run
 /// apart from the servers answering reads: their memory spikes then never land beside a query.

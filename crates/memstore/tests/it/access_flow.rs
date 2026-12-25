@@ -2530,6 +2530,129 @@ async fn a_dream_decision_left_waiting_applies_on_its_own() {
     assert!(body.contains("\"undone\""), "{body}");
 }
 
+/// A decision still waiting behind more newer decisions than a list reads stays on Review, and applies once it has
+/// waited: neither the page nor the wait reads only the newest records.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dream_decision_waiting_behind_many_newer_ones_still_applies() {
+    if !crate::own_process(
+        "access_flow::a_dream_decision_waiting_behind_many_newer_ones_still_applies",
+    ) {
+        return;
+    }
+    let (url, _asked) = stand_in_model(|prompt| {
+        if prompt.contains("Find two things") {
+            let f: Vec<String> = prompt.lines().filter_map(|l| handle(l, 'F')).collect();
+            let ends: Vec<Value> = f
+                .windows(2)
+                .map(|w| json!({"old": w[0], "by": w[1], "why": "maybe", "unsure": true}))
+                .collect();
+            json!({"ends": ends, "same": []}).to_string()
+        } else {
+            json!({"aliases": []}).to_string()
+        }
+    })
+    .await;
+    // SAFETY: alone in its process.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
+    }
+    let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    let acme = Scope::org("acme").unwrap();
+    let everyone = format!("group:{}", auth::acl::org_wide("acme"));
+    for (day, value) in [("2026-03-02", "gke-a"), ("2026-06-10", "gke-b")] {
+        let at = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let text = format!("billing export deploys to {value}");
+        let mut ep = Episode::new(&format!("note:{day}"), text.as_bytes(), &[&everyone]);
+        ep.occurred_at = at;
+        let mut f = Fact::new("billing export", "deploy_target", value).from_episodes(&[&ep]);
+        f.valid_from = at;
+        store
+            .commit(&acme, "writer", std::slice::from_ref(&ep), &[f])
+            .await
+            .unwrap();
+    }
+    let ex = memstore::extract::Extractor::dream_from_env()
+        .unwrap()
+        .unwrap();
+    let r = memstore::dream::pass(
+        &store,
+        &acme,
+        &ex,
+        &memstore::dream::Budget::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(r.waiting >= 1, "{r:?}");
+
+    // More decisions after it than a list reads (2,000), already applied: it is the oldest record by far.
+    let newer: Vec<Episode> = (0..2_001)
+        .map(|i| {
+            let body = json!({"old": format!("f-old-{i}"), "by": format!("f-by-{i}"), "audience": everyone});
+            let mut ep = Episode::new(
+                "dream:stand-in@s2",
+                body.to_string().as_bytes(),
+                &[&everyone],
+            );
+            ep.document = Some(format!("{}newer/{i}", memstore::dream::ENDS));
+            ep
+        })
+        .collect();
+    store.commit(&acme, "writer", &newer, &[]).await.unwrap();
+
+    // Review still shows it waiting, once its list reads the newer ones (the cap left some out).
+    let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
+    let up = Instant::now();
+    let l: Value = loop {
+        let (status, body) = crate::isolation::post(
+            &format!("{s}/admin"),
+            &alice,
+            &json!({"op": "dream_decisions", "org": "acme", "view": "org", "status": "waiting", "passes": 1}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let l: Value = serde_json::from_str(&body).unwrap();
+        if l["result"]["passes"]["capped"] == true {
+            break l;
+        }
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "the list never read the newer ones: {l}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        l["result"]["decisions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|d| d["kind"] == "end" && d["status"] == "waiting"),
+        "the waiting decision is not on Review: {l}"
+    );
+
+    // And the wait reaches it.
+    use memstore::server::dream_review::apply_waited;
+    let n = apply_waited(&store, &acme, 0).await.unwrap();
+    assert!(
+        n >= 1,
+        "the waiting decision behind the newer ones was not applied"
+    );
+    assert_eq!(
+        apply_waited(&store, &acme, 0).await.unwrap(),
+        0,
+        "applied twice"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_org_admin_reviews_the_whole_orgs_dream_and_a_member_none() {
     if !crate::own_process(
