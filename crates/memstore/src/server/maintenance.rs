@@ -46,12 +46,16 @@
 //!    leaves alone (merging it every few updates rewrote one org's whole vector index, 1.2 GB, for a dozen rows),
 //!    their files compacted once there are too many, and rows written twice dropped;
 //! 3. the sweep: every table's snapshots past the newest [`crate::MAINTAIN_KEEP`] expired, and the manifest lists
-//!    and metadata files only they named deleted.
+//!    and metadata files only they named deleted;
+//! 4. the count of the files nothing names ([`crate::offboard::unnamed`]), those older than 7 days by kind. It
+//!    deletes nothing, and a table it can't read whole isn't counted. It starts from the tables as the sweep loaded
+//!    them, and asks the catalog again only for one that seems to have such files, 2 s apart.
 //!
 //! Each scope's turn logs one line, counts only: `maintenance: {"night":...,"scope":...,"result":"done",
 //! "dream":{...},"rewrites":{"facts":{"result":"ok","data_files_before":...,"data_files_after":...,"rows":...},
 //! "episodes":{"result":"not_due","data_files":12},...},"reindex":{...},"index_tidy":{...},"sweep":{"tables":13,
-//! "snapshots_before":...,"snapshots_after":...},"duration_ms":...}`, a scope the night didn't reach
+//! "snapshots_before":...,"snapshots_after":...},"unnamed":{"tables":13,"files":{"manifest":2},"bytes":...,
+//! "younger":0,"over_a_quarter":0,...},"duration_ms":...}`, a scope the night didn't reach
 //! `{"result":"skipped_for_budget"}`, and the night one more (`maintenance night: {...}`). The day's maintenance round
 //! (`AMPUP_MEMORY_MAINTAIN_SECS`) still expires snapshots of busy tables, which every write needs, and keeps the
 //! ledger's metrics; it rewrites nothing.
@@ -246,6 +250,9 @@ fn local(zone: &Tz, day: NaiveDate, time: NaiveTime) -> Option<DateTime<Utc>> {
 
 /// The most the dream step may take in one scope.
 const DREAM_BUDGET: Duration = Duration::from_secs(600);
+
+/// The most counting the files nothing names may take in one scope.
+const UNNAMED_BUDGET: Duration = Duration::from_secs(300);
 
 /// The window and what it does.
 #[derive(Clone, Debug)]
@@ -615,24 +622,56 @@ async fn turn(
         let trimmed = store
             .trim_listed(scope, &tables, crate::MAINTAIN_KEEP)
             .await?;
-        let (before, after) = trimmed
-            .iter()
-            .fold((0, 0), |(b, a), (_, x, y)| (b + x, a + y));
-        anyhow::Ok(
-            json!({"tables": trimmed.len(), "snapshots_before": before, "snapshots_after": after}),
-        )
+        let (before, after) = trimmed.iter().fold((0, 0), |(b, a), (x, t)| {
+            (b + x, a + t.metadata().snapshots().count())
+        });
+        let line =
+            json!({"tables": trimmed.len(), "snapshots_before": before, "snapshots_after": after});
+        anyhow::Ok((line, trimmed))
     };
+    let mut swept = vec![];
     let v = match sweep.await {
-        Ok(v) => v,
+        Ok((line, trimmed)) => {
+            swept.extend(trimmed.into_iter().map(|(_, t)| t));
+            line
+        }
         Err(e) => failed(&mut ended, &e),
     };
     o.insert("sweep".into(), v);
+    // 4. The files nothing names, counted: never in the way of the turn, nor added to a refusal for load.
+    if ended == Ended::Done && !left().is_zero() {
+        o.insert(
+            "unnamed".into(),
+            count_unnamed(store, &swept, UNNAMED_BUDGET.min(left())).await,
+        );
+    }
     o.insert(
         "duration_ms".into(),
         json!(started.elapsed().as_millis() as u64),
     );
     o.insert("result".into(), json!(ended.name()));
     (ended, line)
+}
+
+/// Counts the files of `tables`, as the sweep left them, that nothing names ([`crate::offboard::unnamed`]), for the
+/// night's line and the metrics.
+async fn count_unnamed(store: &Store, tables: &[iceberg::table::Table], budget: Duration) -> Value {
+    let started = Instant::now();
+    let r = store.count_unnamed(tables, started + budget).await;
+    for (kind, n) in &r.files {
+        crate::metrics::UNNAMED_FILES
+            .with_label_values(&[*kind])
+            .inc_by(*n as u64);
+    }
+    let not_counted: usize = r.not_counted.values().sum();
+    for (outcome, n) in [("counted", r.tables), ("not_counted", not_counted)] {
+        crate::metrics::UNNAMED_TABLES
+            .with_label_values(&[outcome])
+            .inc_by(n as u64);
+    }
+    let mut v = json!(r);
+    v["duration_ms"] = json!(started.elapsed().as_millis() as u64);
+    v
 }
 
 /// The scheduled purge's row in the org's audit (`memstore audit`), through the fenced store: as `org purge`'s,

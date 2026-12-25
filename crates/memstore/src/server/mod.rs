@@ -740,6 +740,8 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::FACTS_PLANS.clone()));
     metrics.register(Box::new(crate::metrics::REWRITES_ENDED.clone()));
     metrics.register(Box::new(crate::metrics::ENDING_CHECKS.clone()));
+    metrics.register(Box::new(crate::metrics::UNNAMED_FILES.clone()));
+    metrics.register(Box::new(crate::metrics::UNNAMED_TABLES.clone()));
     metrics.register(Box::new(crate::metrics::LEDGER_COMPACTION_FAILURES.clone()));
     metrics.register(Box::new(
         crate::metrics::LEDGER_COMPACTION_CLI_NEEDED.clone(),
@@ -14448,10 +14450,12 @@ async fn forget_everywhere(
             );
         }
     };
+    let began = chrono::Utc::now();
     let (mut changes, mut forgotten, mut failed) = (vec![], serde_json::Map::new(), vec![]);
     for org in dir.orgs.keys() {
         let mut one = req.clone();
         one["org"] = json!(org);
+        one["leftover_files"] = json!(false);
         let body = Bytes::from(one.to_string());
         let done: Result<Value, String> = match cell::elsewhere(org) {
             true => {
@@ -14488,10 +14492,12 @@ async fn forget_everywhere(
         }
     }
     match failed.is_empty() {
-        true => json_reply(
-            StatusCode::OK,
-            json!({"changes": changes, "forgotten": forgotten}),
-        ),
+        true => {
+            // Another cell's orgs aren't this one's to count: they go without.
+            let mut v = Ok(json!({"changes": changes, "forgotten": forgotten}));
+            add_leftovers(state, &mut v, began).await;
+            json_reply(StatusCode::OK, v.unwrap_or_default())
+        }
         false => json_reply(
             StatusCode::BAD_GATEWAY,
             json!({"error": "not forgotten in every org: run it again", "failed": failed,
@@ -16683,8 +16689,8 @@ async fn directory_change(
         // as a clear does, so a caller that stops waiting never leaves it without this server's caches renewed. Its
         // outcome is logged here, as the caller may be gone by then.
         let deleting = tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            let done = crate::offboard::forget_sources(
+            let (started, began) = (std::time::Instant::now(), chrono::Utc::now());
+            let mut done = crate::offboard::forget_sources(
                 &store,
                 &actor,
                 &org,
@@ -16726,6 +16732,7 @@ async fn directory_change(
             }
             drop(store);
             sweep_train_log(&state, Some(&org)).await;
+            add_leftovers(&state, &mut done, began).await;
             done
         });
         return deleting
@@ -16760,7 +16767,8 @@ async fn directory_change(
         if targets.is_empty() {
             return Ok(json!({"scope": scope.to_string(), "dry_run": dry_run, "found": found}));
         }
-        let done = crate::offboard::forget_sources(
+        let began = chrono::Utc::now();
+        let mut done = crate::offboard::forget_sources(
             &store,
             &actor,
             &org,
@@ -16772,6 +16780,7 @@ async fn directory_change(
         .await;
         if !dry_run && (done.is_ok() || done.as_ref().is_err_and(rewrote_tables)) {
             renew_store_without(state, &scope);
+            add_leftovers(state, &mut done, began).await;
         }
         let done = done?;
         if !dry_run {
@@ -16837,17 +16846,21 @@ async fn directory_change(
             let user = req["user"].as_str().unwrap_or_default();
             // Not held through the forget: it replaces the store, and this one's caches go with it.
             drop(store);
-            return forget_user_for_good(state, &actor, user, org).await;
+            // Not in each org of a forget everywhere: `forget_everywhere` counts once all are done.
+            let count = req["leftover_files"] != false;
+            return forget_user_for_good(state, &actor, user, org, count).await;
         }
         let org = org.ok_or_else(|| Invalid("which org?".into()))?;
         let (state, org) = (Arc::clone(state), org.to_string());
         return whole(async move {
-            let done = crate::offboard::purge_retracted(&store, &actor, &org).await;
+            let began = chrono::Utc::now();
+            let mut done = crate::offboard::purge_retracted(&store, &actor, &org).await;
             // This server's own caches of what was rewritten go with a fresh store, which the sweep reads through:
             // also where the purge stopped partway.
             renew_store(&state);
             drop(store);
             sweep_train_log(&state, Some(&org)).await;
+            add_leftovers(&state, &mut done, began).await;
             done
         })
         .await;
@@ -17134,27 +17147,45 @@ async fn delete_org_for_good(
 
 /// Forgets `user` in `org` (every org with `None`, the operator's) as `actor` may ([`crate::offboard::forget_user`]),
 /// then drops this server's caches of what was rewritten and sweeps the training log of it: the operator's and
-/// an org admin's `forget_user`, and a platform's `POST /tenants/{id}/users/{user}/forget`.
+/// an org admin's `forget_user`, and a platform's `POST /tenants/{id}/users/{user}/forget`. With `count`, the answer
+/// says how many files no table names are left ([`add_leftovers`]).
 async fn forget_user_for_good(
     state: &Arc<State>,
     actor: &crate::people::directory::Actor,
     user: &str,
     org: Option<&str>,
+    count: bool,
 ) -> Result<Value> {
     let (state, actor) = (Arc::clone(state), actor.clone());
     let (user, org) = (user.to_string(), org.map(String::from));
     whole(async move {
         let store = state.store.read().unwrap().clone();
-        let done = crate::offboard::forget_user(&store, &actor, &user, org.as_deref()).await;
+        let began = chrono::Utc::now();
+        let mut done = crate::offboard::forget_user(&store, &actor, &user, org.as_deref()).await;
         if done.is_ok() || done.as_ref().is_err_and(rewrote_tables) {
             state.live.drop_person(&user, org.as_deref());
             renew_store(&state);
             drop(store);
             sweep_train_log(&state, org.as_deref()).await;
         }
+        if count {
+            add_leftovers(&state, &mut done, began).await;
+        }
         done
     })
     .await
+}
+
+/// [`crate::offboard::unnamed::add_leftovers`] to what a delete answered, last of all it does.
+async fn add_leftovers(
+    state: &State,
+    done: &mut Result<Value>,
+    began: chrono::DateTime<chrono::Utc>,
+) {
+    if let Ok(answer) = done {
+        let store = state.store.read().unwrap().clone();
+        crate::offboard::unnamed::add_leftovers(&store, answer, began).await;
+    }
 }
 
 /// Whether a delete that answers `e` rewrote its tables all the same: an index is left, or records written again.
