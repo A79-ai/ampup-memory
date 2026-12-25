@@ -17882,8 +17882,7 @@ pub(crate) async fn trim_to(
         return expire_past(catalog, table, history).await;
     }
     delete_retired().await;
-    sweep_local(catalog, table, history).await;
-    Ok((n, table.clone()))
+    Ok((n, sweep_local(catalog, table, history).await))
 }
 
 /// Expire the snapshots of `table` past what `history` keeps, then delete their manifest lists and the
@@ -17994,24 +17993,33 @@ async fn expire_past(
         }
     }
     delete_retired().await;
-    sweep_local(catalog, &table, history).await;
-    Ok((before, table))
+    Ok((before, sweep_local(catalog, &table, history).await))
 }
+
+/// How old a manifest list no snapshot names is before [`sweep_local`] deletes it. A writer held up before its commit
+/// is refused by then whatever its list's age ([`close_table`]); this is only so that few lists need that commit.
+const UNNAMED_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// On a snapshot with nothing new in it: how many manifest lists were deleted after it ([`close_table`]).
+const LISTS_SWEPT_PROP: &str = "memstore.lists-swept";
 
 /// A table on the local filesystem may hold metadata from before its history was trimmed (every metadata file
 /// and manifest list since it was created): delete the metadata files numbered below the oldest one its log
-/// names, and the manifest lists no snapshot names, unless they wait out their grace in [`RETIRED`]; either only
-/// once older than the grace (a newer one may be a commit in flight). An object store has no listing here, so
-/// its leftovers stay. Never while an older version's rename-based rewrite has the table aside: the old table keeps
-/// its files in the same directory until it is purged. (A rewrite in place writes its data files under `data/`,
-/// which this leaves alone.)
-async fn sweep_local(catalog: &dyn Catalog, table: &Table, history: History) {
+/// names, once older than the grace, and the manifest lists no snapshot names, once older than [`UNNAMED_GRACE`],
+/// unless they wait out their grace in [`RETIRED`]. Such a list may be a commit's that was held up before it was sent
+/// (the machine slept), so the table is closed to those first ([`close_table`]). A metadata file can't be: one a
+/// commit under way wrote is numbered above the current one. An object store has no listing here, so its leftovers
+/// stay. Never while an older version's rename-based rewrite has the table aside: the old table keeps its files in the
+/// same directory until it is purged. (A rewrite in place writes its data files under `data/`, which this leaves
+/// alone.) Best effort: what is left over is swept by a later trim. Returns the table as it is after.
+async fn sweep_local(catalog: &dyn Catalog, table: &Table, history: History) -> Table {
     let meta = table.metadata();
     // Where the table is now: the directory it was written in may since have moved, and the old one, if it is still
     // there, is another store's.
-    let location = platform::located(meta.location(), table.file_io().config().props());
+    let at = |t: &Table| platform::located(t.metadata().location(), t.file_io().config().props());
+    let location = at(table);
     let Some(dir) = location.strip_prefix("file://") else {
-        return;
+        return table.clone();
     };
     let ident = table.identifier();
     let aside = format!("{}{}", ident.name(), offboard::OLD_TAG);
@@ -18021,7 +18029,7 @@ async fn sweep_local(catalog: &dyn Catalog, table: &Table, history: History) {
             .await
             .is_ok_and(|ts| ts.iter().all(|t| !t.name().starts_with(&aside)))
     {
-        return;
+        return table.clone();
     }
     let dir = std::path::PathBuf::from(dir).join("metadata");
     let version = |path: &str| -> Option<u64> {
@@ -18040,48 +18048,100 @@ async fn sweep_local(catalog: &dyn Catalog, table: &Table, history: History) {
         .filter_map(version)
         .min()
     else {
-        return;
+        return table.clone();
     };
-    let file = |p: &str| p.rsplit('/').next().map(str::to_string);
-    let mut lists: HashSet<String> = meta
-        .snapshots()
-        .filter_map(|s| file(s.manifest_list()))
-        .collect();
-    lists.extend(
-        RETIRED
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(_, p, _)| file(p)),
-    );
+    // The lists `t`'s snapshots name, and those that wait in RETIRED.
+    let named = |t: &Table| -> HashSet<String> {
+        let file = |p: &str| p.rsplit('/').next().map(str::to_string);
+        let snapshots = t.metadata().snapshots();
+        let mut lists: HashSet<_> = snapshots.filter_map(|s| file(s.manifest_list())).collect();
+        let retired = RETIRED.lock().unwrap();
+        lists.extend(retired.iter().filter_map(|(_, p, _)| file(p)));
+        lists
+    };
+    let lists = named(table);
     let grace = history.grace;
-    let swept = tokio::task::spawn_blocking(move || {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
+    let found = tokio::task::spawn_blocking(move || {
+        let (mut old_metadata, mut unnamed) = (vec![], vec![]);
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            // A file younger than the grace may be another table's: a rewrite renames this one aside and
-            // creates its successor, numbered from 0, in this directory, after the check above.
-            let old = || {
+            let older = |than: Duration| {
                 entry
                     .metadata()
                     .and_then(|m| m.modified())
-                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > grace))
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > than))
             };
-            let stale = if name.ends_with(".metadata.json") {
-                version(&name).is_some_and(|v| v < oldest) && old()
-            } else if name.starts_with("snap-") && name.ends_with(".avro") {
-                !lists.contains(&name) && old()
-            } else {
-                false
-            };
-            if stale {
-                let _ = std::fs::remove_file(entry.path());
+            if name.ends_with(".metadata.json") {
+                if version(&name).is_some_and(|v| v < oldest) && older(grace) {
+                    old_metadata.push(entry.path());
+                }
+            } else if name.starts_with("snap-")
+                && name.ends_with(".avro")
+                && !lists.contains(&name)
+                && older(UNNAMED_GRACE)
+            {
+                unnamed.push((name, entry.path()));
             }
         }
+        (old_metadata, unnamed)
     });
-    let _ = swept.await;
+    let Ok((mut stale, unnamed)) = found.await else {
+        return table.clone();
+    };
+    if stale.is_empty() && unnamed.is_empty() {
+        return table.clone();
+    }
+    // Both were listed before this load, so while it is still this very table none of them is another's, made since
+    // under its name in this directory.
+    let closed = match unnamed.len() {
+        0 => Ok(()),
+        n => close_table(catalog, table, n).await,
+    };
+    let now = match catalog.load_table(ident).await {
+        Ok(t) if t.metadata().uuid() == meta.uuid() && at(&t) == location => t,
+        _ => return table.clone(),
+    };
+    match closed {
+        Ok(()) => {
+            let lists = named(&now);
+            let gone = unnamed.into_iter().filter(|(n, _)| !lists.contains(n));
+            stale.extend(gone.map(|(_, p)| p));
+        }
+        // Another writer's commit came first: a later trim sweeps them.
+        Err(e) if is_commit_conflict(&e) => {}
+        Err(e) => eprintln!(
+            "memstore: manifest lists nothing names were left on {ident} (for a later trim): {e:#}"
+        ),
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for path in stale {
+            let _ = std::fs::remove_file(path);
+        }
+    })
+    .await;
+    now
+}
+
+/// Commit a snapshot with nothing new in it on exactly `table`'s, before `lists` manifest lists it doesn't name are
+/// deleted. Whatever was prepared on an earlier snapshot is refused from then on, by the catalog (every snapshot's
+/// commit says which one it follows), and its next try writes a new list. One that landed before is named by the table
+/// as loaded after this. Not [`commit_files`]: its trim would come back here.
+async fn close_table(catalog: &dyn Catalog, table: &Table, lists: usize) -> Result<()> {
+    let tx = Transaction::new(table);
+    let tx = tx
+        .fast_append()
+        .with_check_duplicate(false)
+        .set_snapshot_properties(HashMap::from([(
+            LISTS_SWEPT_PROP.to_string(),
+            lists.to_string(),
+        )]))
+        .apply(tx)?;
+    let pinned = PinnedCatalog {
+        inner: catalog,
+        pinned: table.clone(),
+    };
+    tx.commit(&pinned).await?;
+    Ok(())
 }
 
 /// How long a reader or writer waits for a table a rewrite (`offboard`) has renamed aside or not yet filled.
