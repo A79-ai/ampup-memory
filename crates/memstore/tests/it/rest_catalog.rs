@@ -1246,6 +1246,17 @@ async fn isolation_holds_across_two_server_processes_on_a_rest_catalog() {
         (Scope::team(&o1, "a1").unwrap(), &ta1),
         (Scope::org(&o2).unwrap(), &t2),
     ] {
+        // `reads` asks for the named metrics too, which only a memory with a schema has (400 without one).
+        store
+            .set_schema(
+                &scope,
+                "main",
+                "test",
+                &crate::isolation::owners_schema(),
+                false,
+            )
+            .await
+            .unwrap();
         ids.push(seed(&store, &scope, tag).await);
     }
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -1318,18 +1329,26 @@ async fn isolation_holds_across_two_server_processes_on_a_rest_catalog() {
     // a1's lens writes into o1, beside o1's own, and a1 reads o1: a1's readers (carol, a1's key) read the lens's fact
     // through a1; o1's own readers (bob, alice, o1's key) never do, through either process.
     let lens = format!("xi{o1}lens");
-    // An org episode of a source of its own: a search across scopes leaves out a fact citing a source a kept fact of
-    // the caller's own scope cites, and every scope's seed is `note:owner`.
-    let org_ep = Episode::new(
-        "note:lensed",
-        format!("{lens} owner note").as_bytes(),
-        &["*"],
-    );
-    let mut f = Fact::new(&format!("deal:{lens}"), "owner", &lens).from_episodes(&[&org_ep]);
+    // A search answers with the notes facts cite, and with facts only by the walk from what a note is about, where
+    // the episode they cite is no row of its own: so the lens's fact cites a record whose text isn't indexed, and a
+    // thread is about their deal. o1's own fact of the same record (`plain`) reaches everyone by that walk. The lens's
+    // value is in its fact alone, so an answer that holds it anywhere read that fact.
+    let plain = format!("xi{o1}plain");
+    let deal = format!("deal:xi{o1}walked");
+    let mut record = Episode::new("note:lensed", b"a record of the deal", &["*"]);
+    record.index_text = false;
+    let mut thread = Episode::sourced("slack:CLENS:1.0", b"owner note deal thread", &["*"]);
+    thread.about = vec![deal.clone()];
+    let own = Fact::new(&deal, "stage", &plain).from_episodes(&[&record]);
+    let mut f = Fact::new(&deal, "owner", &lens).from_episodes(&[&record]);
     f.tags = ["lens-a1".into()].into();
     let o1_scope = Scope::org(&o1).unwrap();
     store
-        .commit_lens(&o1_scope, "a1@v1", &[org_ep], &[f])
+        .commit(&o1_scope, "test", &[record.clone(), thread], &[own])
+        .await
+        .unwrap();
+    store
+        .commit_lens(&o1_scope, "a1@v1", &[record], &[f])
         .await
         .unwrap();
     // Searched through the index, as a team's reads of its org are.
@@ -1364,16 +1383,23 @@ async fn isolation_holds_across_two_server_processes_on_a_rest_catalog() {
             ("alice in o1", &alice, sel1.as_str()),
             ("o1's key", &o1_key, ""),
         ] {
+            // In `search_memory`'s text (`stage: ...`), so by the walk the lens's fact comes back by.
+            let walked = format!("stage: {plain}");
+            until(
+                s,
+                sel,
+                bearer,
+                &ids,
+                &format!("{who} reads o1's own fact of the record"),
+                |got| got.as_deref().is_some_and(|r| r.contains(&walked)),
+            )
+            .await;
             let got = reads(s, sel, bearer, &ids).await.unwrap_or_default();
             assert!(
-                got.contains(t1.as_str()),
+                got.contains(t1.as_str()) && got.contains(&walked),
                 "{who} on {s} lost o1's own: {got}"
             );
-            assert!(
-                !got.contains(&format!("\"value\":\"{lens}\""))
-                    && !got.contains(&format!("owner: {lens}")),
-                "{who} on {s} read a1's lens: {got}"
-            );
+            assert!(!got.contains(&lens), "{who} on {s} read a1's lens: {got}");
         }
     }
 }
