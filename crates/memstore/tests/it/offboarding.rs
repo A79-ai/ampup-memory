@@ -8272,9 +8272,10 @@ async fn a_commit_puts_its_bodies_again_once_they_are_old() {
     if !crate::own_process("offboarding::a_commit_puts_its_bodies_again_once_they_are_old") {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let rows = dir.path().join("rows");
     for (tag, fresh, put_again) in [("xqfresh", 3600, false), ("xqold", 0, true)] {
+        // One each: a task of the first store may still hold its directory's lock when the second opens.
+        let dir = tempfile::tempdir().unwrap();
+        let rows = dir.path().join("rows");
         // SAFETY: this test runs in a process of its own (`own_process`), and no commit is under way here.
         unsafe {
             let set = format!(
