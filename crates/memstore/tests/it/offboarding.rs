@@ -2985,6 +2985,18 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             !body.contains(&recap[..16]),
             "{who} is served Carol's recap once the note it was forgotten from went: {body}"
         );
+        // Nor does the search that finds the thread answer with the facts drawn from the note any more.
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "search_memory", "arguments": {"query": "xqthreadvault where does it run"}}});
+        let (_, said) = post(&format!("{s}/mcp?org=acme"), who, &call).await;
+        let search = json!({"data": [[0, "xqthreadvault where does it run", 50]]});
+        let (_, found) = post(&format!("{s}/search?org=acme"), who, &search).await;
+        for body in [said, found] {
+            assert!(
+                body.contains("xqthreadvault") && !body.contains("xqgreen3"),
+                "{who}'s search by the thread shows a fact of the note Carol forgot: {body}"
+            );
+        }
     }
     let forgot = dir.path().join("export-forgot");
     let (ok, out, err) = memstore(
