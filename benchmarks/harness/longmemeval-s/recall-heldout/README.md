@@ -36,6 +36,19 @@ query. Which episodes come back, and their order, is the same in all 120. Per qu
 
 All the evidence was in the first 10 rows for 66.7% of questions and in the first 50 for 85.8%, before and after.
 
+**Second look at these 120.** The rows above were measured on the first version of the change. On long documents it did
+worse than before (below), so its rule for ties was changed, using `dev.txt` and documents only, and the evidence was
+scored once more here, with no model calls: 72.2% before, 80.3% after, +8.0 [+2.7, +13.6], 22 won, 6 lost. The answers
+were not asked again; 119 of the 120 questions show the same share of the evidence as in the version that was answered.
+
+**Long documents.** This repository's docs and the READMEs and other Markdown of open-source packages, each question a
+section's heading and the evidence its first paragraph. Share of that paragraph shown:
+
+| Documents | Before | First version | Now | Better / worse now |
+|---|---|---|---|---|
+| 60 questions, used to choose the rule | 50.6% | 27.7% | 57.7% | 5 / 0 |
+| 90 questions, other packages only, scored once | 53.5% | not run | 54.0% | 2 / 1 |
+
 **The 14.** The dataset dates some evidence after the question that asks for it, and `end_date` hid it from both sides.
 Found after the planned run; those 14 were searched and answered again on both sides with no `end_date`.
 
