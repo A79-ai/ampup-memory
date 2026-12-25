@@ -123,13 +123,13 @@ pub fn describe() -> String {
 /// Unit-length embeddings of `texts` for an index update: from the cache when it holds them, the rest from the
 /// model (and then into the cache). Searches embed with [`super::embed`] instead: a query is one short text
 /// (and the last 1024 are kept in memory already), and a lookup in a shard not yet read would add object-store
-/// round trips to a search's latency.
+/// round trips to a search's latency. The model's rate limits are waited out ([`super::embed::patient`]).
 pub async fn embed_cached(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
     let Some(cache) = CACHE.as_ref().filter(|_| !texts.is_empty()) else {
         LOOKUPS
             .with_label_values(&["miss"])
             .inc_by(texts.len() as u64);
-        return super::embed(texts).await;
+        return super::embed::patient(super::embed(texts)).await;
     };
     let keys: Vec<Hash> = texts
         .iter()
@@ -141,7 +141,10 @@ pub async fn embed_cached(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         .with_label_values(&["hit"])
         .inc_by((texts.len() - missing.len()) as u64);
     if !missing.is_empty() {
-        let fresh = super::embed(missing.iter().map(|&i| texts[i].clone()).collect()).await?;
+        let fresh = super::embed::patient(super::embed(
+            missing.iter().map(|&i| texts[i].clone()).collect(),
+        ))
+        .await?;
         LOOKUPS
             .with_label_values(&["miss"])
             .inc_by(missing.len() as u64);

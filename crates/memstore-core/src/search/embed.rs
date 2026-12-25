@@ -59,6 +59,16 @@ pub const MAX_CHARS: usize = 300_000;
 /// Requests in flight at once during an index build.
 const API_CONCURRENCY: usize = 4;
 const API_ATTEMPTS: u32 = 5;
+/// Inside [`patient`] (an index update), how long one request keeps waiting out rate limits (HTTP 429) in all before
+/// it gives up. A tokens-per-minute limit refuses requests for as long as the work in flight goes over it, far longer
+/// than [`API_ATTEMPTS`] backoffs (15 s), and a request that gives up fails its scope's whole update.
+const RATE_LIMIT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// The longest one of those waits lasts, unless the API's `Retry-After` asks for longer (up to a minute).
+const RATE_LIMIT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+/// Characters in one request to Qwen3 Embedding, rather than [`MAX_CHARS`]. Its hosts on OpenRouter limit tokens per
+/// minute (Nebius refused the first Qwen index rebuild's four full requests in flight): a request takes all its tokens
+/// from the minute's allowance at once, so a smaller one waits less for room and is less to send again.
+const QWEN3_REQUEST_CHARS: usize = 100_000;
 /// One input is split into pieces of at most this many bytes when the model's own limit isn't known (about 6k
 /// tokens, under the 8,191-token limit of the OpenAI models), and the pieces' vectors are averaged, each weighted by
 /// its length. A model the engine knows takes pieces sized to its limit ([`Provider::input_bytes`]).
@@ -233,6 +243,19 @@ impl Provider {
             Provider::OpenAI { model, .. } | Provider::OpenRouter { model, .. } => {
                 known_input_tokens(model).map_or(MAX_INPUT_BYTES, |t| t * BYTES_PER_TOKEN)
             }
+        }
+    }
+
+    /// The most characters one request to the API holds: [`QWEN3_REQUEST_CHARS`] for Qwen3 Embedding, else
+    /// [`MAX_CHARS`]. Never less than one input ([`Self::input_bytes`]), which is sent alone when it is bigger.
+    pub fn request_chars(&self) -> usize {
+        match self {
+            Provider::OpenAI { model, .. } | Provider::OpenRouter { model, .. }
+                if base_model(model).starts_with("qwen3-embedding") =>
+            {
+                QWEN3_REQUEST_CHARS
+            }
+            _ => MAX_CHARS,
         }
     }
 
@@ -719,6 +742,17 @@ fn budget_batches(inputs: Vec<String>, max_items: usize, max_chars: usize) -> Ve
 tokio::task_local! {
     /// Set while a search waits on its own embedding ([`quick`]): how long one try may take.
     static QUICK: std::time::Duration;
+    /// Set while an index update embeds ([`patient`]).
+    static PATIENT: ();
+}
+
+/// `f`, with each embedding request it makes to an API waiting out rate limits (HTTP 429) for up to
+/// [`RATE_LIMIT_PATIENCE`] without using up its [`API_ATTEMPTS`] tries: what an index update takes
+/// ([`super::embed_cache::embed_cached`]), which no one waits on and which fails a scope's whole update when one
+/// request gives up. Searches, advice and other requests someone waits on keep the quick retries; inside [`quick`]
+/// this does nothing.
+pub async fn patient<F: std::future::Future>(f: F) -> F::Output {
+    PATIENT.scope((), f).await
 }
 
 /// Tries an API embedding gets inside [`quick`]: one, and one quick retry.
@@ -758,11 +792,18 @@ async fn post_json(
     openrouter: bool,
 ) -> Result<serde_json::Value> {
     let quick = QUICK.try_with(|d| *d).ok();
+    let patient = quick.is_none() && PATIENT.try_with(|_| ()).is_ok();
+    let tries = quick.map_or(API_ATTEMPTS, |_| QUICK_ATTEMPTS);
     let mut last = None;
-    for attempt in 0..quick.map_or(API_ATTEMPTS, |_| QUICK_ATTEMPTS) {
-        if attempt > 0 && quick.is_none() {
+    let mut attempt = 0;
+    // Inside [`patient`]: the time spent waiting out rate limits, the waits so far, and whether the last try was
+    // one (it doesn't use up a try, nor get the backoff below).
+    let (mut limited, mut waits, mut waited) = (std::time::Duration::ZERO, 0u32, false);
+    while attempt < tries {
+        if !std::mem::take(&mut waited) && attempt > 0 && quick.is_none() {
             tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)).await;
         }
+        attempt += 1;
         let mut req = HTTP.post(url).bearer_auth(bearer).json(body);
         if openrouter {
             req = crate::genai_trace::to_openrouter(req);
@@ -814,6 +855,22 @@ async fn post_json(
         let out = parsed.unwrap_or_default();
         let msg = format!("{label}: HTTP {status} {}", out["error"]["message"]);
         anyhow::ensure!(status.as_u16() == 429 || status.is_server_error(), msg);
+        if status.as_u16() == 429 && patient && limited < RATE_LIMIT_PATIENCE {
+            let wait = rate_limit_wait(waits, retry_after);
+            if waits == 0 || wait >= RATE_LIMIT_WAIT_MAX {
+                eprintln!(
+                    "embeddings: rate limited, waiting {} s ({} s waited, {} s at most): {msg}",
+                    wait.as_secs(),
+                    limited.as_secs(),
+                    RATE_LIMIT_PATIENCE.as_secs()
+                );
+            }
+            tokio::time::sleep(wait).await;
+            (limited, waits, waited) = (limited + wait, waits + 1, true);
+            attempt -= 1;
+            last = Some(anyhow::anyhow!(msg));
+            continue;
+        }
         if let Some(s) = retry_after.filter(|_| quick.is_none()) {
             tokio::time::sleep(std::time::Duration::from_secs(s.min(60))).await;
         }
@@ -824,6 +881,16 @@ async fn post_json(
         Some(_) => Unavailable(format!("{e:#}")).into(),
         None => e,
     })
+}
+
+/// How long the `waits`-th wait for a rate limit inside [`patient`] lasts: 2 s, doubling to [`RATE_LIMIT_WAIT_MAX`],
+/// or the API's `Retry-After` when longer (up to a minute), and up to a quarter more at random, so requests refused
+/// together don't all come back together.
+fn rate_limit_wait(waits: u32, retry_after: Option<u64>) -> std::time::Duration {
+    let backoff = std::time::Duration::from_secs(2 << waits.min(4)).min(RATE_LIMIT_WAIT_MAX);
+    let asked = std::time::Duration::from_secs(retry_after.unwrap_or(0).min(60));
+    let base = backoff.max(asked);
+    base + base.mul_f64(rand::random::<f64>() / 4.0)
 }
 
 fn floats(v: &serde_json::Value) -> Vec<f32> {
@@ -847,7 +914,7 @@ pub async fn embed_api(
 ) -> Result<Vec<Vec<f32>>> {
     let api = Api::of(provider, key)?;
     let (counts, inputs) = split_into_pieces(&texts, provider.input_bytes());
-    let batches = budget_batches(inputs, MAX_INPUTS, MAX_CHARS);
+    let batches = budget_batches(inputs, MAX_INPUTS, provider.request_chars());
     let out: Vec<Vec<Vec<f32>>> = futures::stream::iter(batches)
         .map(|batch| embed_batch(&api, batch))
         .buffered(API_CONCURRENCY)
