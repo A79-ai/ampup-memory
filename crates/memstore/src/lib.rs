@@ -132,6 +132,7 @@ pub mod skill_review;
 pub mod sources;
 pub mod support_bundle;
 pub mod task_turns;
+pub mod team_usage;
 pub mod telemetry;
 pub mod trace_alerts;
 pub mod trace_feedback;

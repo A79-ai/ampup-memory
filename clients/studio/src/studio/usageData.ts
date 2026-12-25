@@ -1,0 +1,387 @@
+// Usage by person, as `/browse {op: "team_usage"}` answers it (crates/memstore/src/team_usage.rs): the cells it
+// sends, read into people whose use and runs a page narrows, groups and compares itself.
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ApiError, browse, keptBrowse } from "../memory/api";
+import { optionsOf, setOptions, useChoice, useOption } from "../memory/hashOptions";
+import type { Selection } from "../memory/types";
+import { harnessName } from "./harness";
+import { versionOf } from "./modelMark";
+import { personLabel } from "./sessionTable";
+import type { Named } from "./traceStats";
+
+/** `[day, model, repo, harness, tokens, cost_usd, calls]`. */
+type UseCell = [number, number, number, number, number, number | null, number];
+/** `[day, repo, harness, sessions, with_outcome, went_well, graded, stepped_in, lookups, lookups_again, tool_calls,
+ * tool_calls_checked, tool_errors]`. */
+type RunCell = [number, number, number, number, number, number, number, number, number, number, number, number, number];
+type PrCell = {
+  /** The same for everyone in the answer who touched it. */
+  id: number;
+  day: number;
+  repo: number;
+  harness: number;
+  state: "open" | "merged" | "closed" | "reverted" | "regression";
+  merged: boolean;
+  rounds: number | null;
+  ci_green: boolean | null;
+};
+export type Answer = {
+  of: "everyone" | "you";
+  days: number;
+  /** When it was worked out (µs), which is where its window ends. */
+  at: number;
+  /** The window's first day, `YYYY-MM-DD` (UTC). */
+  first_day: string;
+  models: string[];
+  repos: string[];
+  harnesses: string[];
+  people: {
+    user: string;
+    sessions: number;
+    with_usage: number;
+    last_at: number;
+    use: UseCell[];
+    runs: RunCell[];
+    tools: { name: string; calls: number; errors: number }[];
+    kinds: (Named & { sessions: number })[];
+    prs: PrCell[];
+  }[];
+};
+
+/** What use is split by. */
+export type Dim = "model" | "repo" | "harness";
+export type Unit = "spend" | "tokens";
+
+type Use = { day: number; model: number; repo: number; harness: number; tokens: number; cost: number | null };
+type Run = {
+  day: number;
+  repo: number;
+  harness: number;
+  sessions: number;
+  withOutcome: number;
+  wentWell: number;
+  graded: number;
+  steppedIn: number;
+  lookups: number;
+  again: number;
+  checked: number;
+  errors: number;
+};
+export type Person = {
+  user: string;
+  name: string;
+  /** Their place in the answer: their colour, whatever the page is narrowed to. */
+  i: number;
+  sessions: number;
+  withUsage: number;
+  lastAt: number;
+  use: Use[];
+  runs: Run[];
+  prs: PrCell[];
+  tools: { name: string; calls: number; errors: number }[];
+  kinds: (Named & { sessions: number })[];
+};
+/** An answer as the pages read it: each dimension's names, most tokens first, and the cells pointing at them. */
+export type Book = {
+  of: "everyone" | "you";
+  days: number;
+  at: number;
+  first: number;
+  names: Record<Dim, string[]>;
+  people: Person[];
+};
+
+export const sum = <T>(xs: T[], f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0);
+
+/** A repository as the pages call it: its own name, without whose it is. */
+const NO_REPO = "No repo";
+const repoName = (r: string) => (r ? (r.split("/").pop() ?? r) : NO_REPO);
+
+/** People's first names; two people of one first name are told apart by the rest of their id. */
+function peopleNames(ids: string[]): string[] {
+  const first = ids.map(personLabel);
+  return ids.map((id, i) => (first.filter((n) => n === first[i]).length > 1 ? (id.split("@")[0] ?? id) : first[i]!));
+}
+
+/** Names as they are shown, those shown alike made one, in order of the tokens behind them; and where each went. */
+function ranked(raw: string[], tokens: number[], say: (n: string) => string): { names: string[]; to: number[] } {
+  const by = new Map<string, number>();
+  const said = raw.map(say);
+  said.forEach((n, i) => by.set(n, (by.get(n) ?? 0) + (tokens[i] ?? 0)));
+  const names = [...by].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([n]) => n);
+  return { names, to: said.map((n) => names.indexOf(n)) };
+}
+
+export function bookOf(a: Answer): Book {
+  const tokens = (at: 1 | 2 | 3, n: number) => {
+    const t = new Array<number>(n).fill(0);
+    for (const p of a.people) for (const c of p.use) t[c[at]] = (t[c[at]] ?? 0) + c[4];
+    return t;
+  };
+  const model = ranked(a.models, tokens(1, a.models.length), versionOf);
+  // Two owners' repositories of one name keep their whole names.
+  const short = a.repos.map(repoName);
+  const repo = ranked(a.repos, tokens(2, a.repos.length), (r) =>
+    short.filter((s) => s === repoName(r)).length > 1 ? r : repoName(r),
+  );
+  const harness = ranked(a.harnesses, tokens(3, a.harnesses.length), (h) => harnessName(h) || "Unknown agent");
+  const names = peopleNames(a.people.map((p) => p.user));
+  return {
+    of: a.of,
+    days: a.days,
+    at: a.at,
+    first: Date.parse(`${a.first_day}T00:00:00Z`),
+    names: { model: model.names, repo: repo.names, harness: harness.names },
+    people: a.people.map((p, i) => ({
+      user: p.user,
+      name: names[i]!,
+      i,
+      sessions: p.sessions,
+      withUsage: p.with_usage,
+      lastAt: p.last_at,
+      use: p.use.map(([day, m, r, h, t, cost]) => ({
+        day,
+        model: model.to[m]!,
+        repo: repo.to[r]!,
+        harness: harness.to[h]!,
+        tokens: t,
+        cost,
+      })),
+      runs: p.runs.map(([day, r, h, sessions, withOutcome, wentWell, graded, steppedIn, lookups, again, , checked, errors]) => ({
+        day,
+        repo: repo.to[r]!,
+        harness: harness.to[h]!,
+        sessions,
+        withOutcome,
+        wentWell,
+        graded,
+        steppedIn,
+        lookups,
+        again,
+        checked,
+        errors,
+      })),
+      prs: p.prs.map((x) => ({ ...x, repo: repo.to[x.repo]!, harness: harness.to[x.harness]! })),
+      tools: p.tools,
+      kinds: p.kinds,
+    })),
+  };
+}
+
+/* ---------- What the page is narrowed to ---------- */
+
+/** A name of each dimension the page is narrowed to, as the link holds it. */
+export type Narrowed = Partial<Record<Dim, string>>;
+/** The same as places in a book's names: -1 for a name it doesn't hold, which nothing matches. */
+export type Filter = Partial<Record<Dim, number>> & { from?: number; to?: number };
+export const filterOf = (b: Book, n: Narrowed): Filter =>
+  Object.fromEntries((Object.entries(n) as [Dim, string][]).map(([d, name]) => [d, b.names[d].indexOf(name)]));
+
+type Cell = { day: number; repo: number; harness: number; model?: number };
+/** Whether a cell is in the view. Only use says its model: a session's outcome is all its models' together. */
+const kept = (c: Cell, f: Filter) =>
+  (f.repo == null || c.repo === f.repo) &&
+  (f.harness == null || c.harness === f.harness) &&
+  (f.model == null || c.model == null || c.model === f.model) &&
+  (f.from == null || c.day >= f.from) &&
+  (f.to == null || c.day < f.to);
+
+export const amount = (u: Use, unit: Unit) => (unit === "spend" ? (u.cost ?? 0) : u.tokens);
+export const useOf = (p: Person, f: Filter) => p.use.filter((c) => kept(c, f));
+export const total = (ps: Person[], f: Filter, unit: Unit) => sum(ps, (p) => sum(useOf(p, f), (c) => amount(c, unit)));
+/** The share of the tokens whose model has no list price: spend leaves it out. */
+export function unpriced(ps: Person[], f: Filter): number {
+  const all = ps.flatMap((p) => useOf(p, f));
+  const t = sum(all, (c) => c.tokens);
+  return t ? sum(all, (c) => (c.cost == null ? c.tokens : 0)) / t : 0;
+}
+/** One dimension's names with the use behind each. */
+export function splitBy(ps: Person[], d: Dim, f: Filter, unit: Unit, b: Book): number[] {
+  const out = new Array<number>(b.names[d].length).fill(0);
+  for (const p of ps) for (const c of useOf(p, f)) out[c[d]]! += amount(c, unit);
+  return out;
+}
+/** The names of a dimension a person's sessions ran in, most used first. Sessions that say no repository aren't in
+ * one together, so that isn't a name here. */
+export const namesOf = (p: Person, d: "repo" | "harness", b: Book) =>
+  [...new Set(p.runs.map((r) => r[d]))].sort((x, y) => x - y).map((i) => b.names[d][i]!).filter((n) => n !== NO_REPO);
+
+/* ---------- Figures ---------- */
+
+/** The fewest sessions or pull requests behind a rate, and the fewest tool calls behind one of theirs. */
+export const RATE_MIN = 5;
+export const CALLS_MIN = 50;
+/** The most of the tokens that may have no price before a cost for each pull request says too little. */
+const UNPRICED_MAX = 0.05;
+/** The least of someone's sessions whose use is known, for the same. */
+const KNOWN_MIN = 0.9;
+
+/** How some people's sessions went. A figure with too little behind it is null. */
+export type Side = {
+  name: string;
+  sessions: number;
+  merged: number;
+  well: number | null;
+  kept: number | null;
+  green: number | null;
+  rounds: number | null;
+  stepped: number | null;
+  perPr: number | null;
+  again: number | null;
+  errors: number | null;
+  /** Enough merged, but too much of the use has no price, or was never counted, for a cost each. */
+  noPrice?: boolean;
+};
+export function sideOf(name: string, ps: Person[], f: Filter): Side {
+  // A session can use several models, so how it went is never split by one.
+  const { model: _, ...all } = f;
+  const runs = ps.flatMap((p) => p.runs.filter((r) => kept(r, all)));
+  // A pull request two of them touched is one.
+  const prsOf = (xs: Person[]) => [
+    ...new Map(xs.flatMap((p) => p.prs.filter((r) => kept(r, all)).map((r) => [r.id, r] as const))).values(),
+  ];
+  const prs = prsOf(ps);
+  const rate = (a: number, of: number, min = RATE_MIN) => (of >= min ? a / of : null);
+  const merged = prs.filter((p) => p.merged).length;
+  const settled = prs.filter((p) => p.state !== "open");
+  const ci = prs.filter((p) => p.ci_green != null);
+  const reviewed = prs.filter((p) => p.rounds != null);
+  // What a merged PR cost is over the people whose use is known and has a price: their PRs, and their spend.
+  const priced = ps.filter(
+    (p) => p.withUsage >= p.sessions * KNOWN_MIN && unpriced([p], all) <= UNPRICED_MAX && total([p], all, "spend") > 0,
+  );
+  const pricedMerged = prsOf(priced).filter((r) => r.merged).length;
+  return {
+    name,
+    sessions: sum(runs, (r) => r.sessions),
+    merged,
+    well: rate(sum(runs, (r) => r.wentWell), sum(runs, (r) => r.withOutcome)),
+    kept: rate(settled.filter((p) => p.state === "merged").length, settled.length),
+    green: rate(ci.filter((p) => p.ci_green).length, ci.length),
+    rounds: rate(sum(reviewed, (p) => p.rounds!), reviewed.length),
+    stepped: rate(sum(runs, (r) => r.steppedIn), sum(runs, (r) => r.graded)),
+    perPr: rate(total(priced, all, "spend"), pricedMerged),
+    noPrice: pricedMerged < RATE_MIN && merged >= RATE_MIN,
+    again: rate(sum(runs, (r) => r.again), sum(runs, (r) => r.lookups), CALLS_MIN),
+    errors: rate(sum(runs, (r) => r.errors), sum(runs, (r) => r.checked), CALLS_MIN),
+  };
+}
+const FIGURES = ["well", "kept", "green", "rounds", "stepped", "perPr", "again", "errors"] as const;
+
+/** The team's middle person on each figure: none where fewer than three have it, so a "median" is never one
+ * teammate's own. */
+export function medianOf(sides: Side[]): Side {
+  const out = { name: "Team median", sessions: 0, merged: 0 } as Side;
+  for (const k of FIGURES) {
+    const v = sides.map((s) => s[k]).filter((x) => x != null).sort((a, b) => a - b);
+    const m = v.length >> 1;
+    out[k] = v.length < 3 ? null : v.length % 2 ? v[m]! : (v[m - 1]! + v[m]!) / 2;
+  }
+  return out;
+}
+
+/* ---------- Reading it, and what the link holds ---------- */
+
+const PERIODS = [7, 30] as const;
+export type Period = (typeof PERIODS)[number];
+
+/** The page's options, on the link: its window, unit, and what it is narrowed to. */
+export function useView() {
+  const [days, setDays] = useChoice<Period>("days", PERIODS, 30);
+  const [unit, setUnit] = useOption("unit");
+  const [model] = useOption("model");
+  const [repo] = useOption("repo");
+  const [harness] = useOption("agent");
+  const on = useMemo<Narrowed>(
+    () => ({ ...(model && { model }), ...(repo && { repo }), ...(harness && { harness }) }),
+    [model, repo, harness],
+  );
+  return {
+    days,
+    setDays,
+    /** As picked; none picked is the page's to say. */
+    unit: (unit === "spend" || unit === "tokens" ? unit : undefined) as Unit | undefined,
+    setUnit: (u: Unit) => setUnit(u),
+    on,
+    /** Everything, over the longest period. */
+    widen: () => setOptions({ days: null, model: null, repo: null, agent: null }),
+    /** Narrows to a name, or with none (or the one already on) widens again. */
+    narrow: (d: Dim, name?: string) =>
+      setOptions({ [d === "harness" ? "agent" : d]: !name || on[d] === name ? null : name }),
+  };
+}
+export type View = ReturnType<typeof useView>;
+
+/** The options a move between these pages keeps. */
+const KEEP = ["days", "unit", "model", "repo", "agent"];
+/** A person's page, or two people's beside each other; with no person, the team's. What the page is narrowed to
+ * goes with it, unless `plain`. */
+export function usageLink(user?: string, vs?: string, plain?: boolean): string {
+  const now = optionsOf(location.hash);
+  const o = new URLSearchParams(plain ? [] : [...now].filter(([k]) => KEEP.includes(k)));
+  if (vs) o.set("vs", vs);
+  o.sort();
+  return `#/${user ? `usage/${encodeURIComponent(user)}` : "team-usage"}${o.size ? `?${o}` : ""}`;
+}
+
+export type Loaded = {
+  book?: Book;
+  /** Why there is none; beside a book, why it couldn't be read again. */
+  error?: Error;
+  retry: () => void;
+};
+/** An answer older than this is one kept from before, given while the server works out a newer one. */
+const OLD_MS = 5 * 60_000;
+/** How long after it is asked for again, and how many times. */
+const AGAIN_MS = 15_000;
+const AGAIN = 4;
+/** Usage over the last `days`, its last answer shown while a fresh one is read. Not read while `on` is false. */
+export function useUsage(sel: Selection, days: number, on = true): Loaded {
+  const [turn, setTurn] = useState(0);
+  const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${days}`;
+  const [got, setGot] = useState<{ key: string; a?: Answer; error?: Error } | null>(null);
+  const again = useRef({ key: "", n: 0 });
+  useEffect(() => {
+    if (!on) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (again.current.key !== key) again.current = { key, n: 0 };
+    browse<Answer>({ op: "team_usage", days }, sel).then(
+      (a) => {
+        if (!live) return;
+        setGot({ key, a });
+        if (Date.now() - a.at / 1000 > OLD_MS && again.current.n++ < AGAIN)
+          timer = setTimeout(() => setTurn((n) => n + 1), AGAIN_MS);
+      },
+      (error: Error) => live && setGot({ key, error }),
+    );
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [key, on, turn]);
+  const mine = got?.key === key ? got : null;
+  // Someone no longer let to read it isn't left with what they read before.
+  const refused = mine?.error instanceof ApiError && [401, 403].includes(mine.error.status);
+  const a = on && !refused ? (mine?.a ?? keptBrowse<Answer>({ op: "team_usage", days }, sel)) : undefined;
+  const book = useMemo(() => (a ? bookOf(a) : undefined), [a]);
+  return {
+    book,
+    error: mine?.error,
+    retry: () => {
+      again.current.n = 0;
+      setGot(null);
+      setTurn((n) => n + 1);
+    },
+  };
+}
+
+/**
+ * The period before the one shown, from an answer twice as long: where to read it. None where its sessions don't reach
+ * back to near its start (a team that began partway through it), since a rise over that would only say when they began.
+ */
+export function beforeOf(b: Book | undefined, days: number): Filter | undefined {
+  if (!b) return undefined;
+  const first = Math.min(...b.people.flatMap((p) => p.runs.map((r) => r.day)));
+  return first <= days / 5 ? { from: 0, to: days } : undefined;
+}
