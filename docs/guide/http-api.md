@@ -14,7 +14,7 @@ Examples below run against `ampup-memory serve --local` on `localhost:8080`.
 |---|---|---|
 | `POST /remember` | `{source, body, for?, acl?, mine?, document?}` | `{episode_id, scope, readers, source, source_sent, redacted}` |
 | `POST /sessions` | `{context?, harness?, max_chars?}` | `{session_id, situation, advice, evidence, skills}` |
-| `POST /advice` | `{question, session_id?, moment?, conversation_so_far?, format?, max_chars?, procedures?, notes?}` | `{situation, advice, skills}`; 503 with no routing model |
+| `POST /advice` | `{question, session_id?, moment?, conversation_so_far?, format?, max_chars?, procedures?, notes?}` | `{situation, advice, skills}`; 503 with no model set up, its `error` saying how to set one |
 | `POST /sessions/end` | `{session_id, transcript?, outcome?, reward?, reason?}` | `{ended, served, session_id}` |
 | `POST /runs` | `{task, trace, used?, outcome?, advice?}` or `{runs: [...]}`; an org admin's `{import: <label>, runs: [...], acl?}` | `{run_id}` or `{run_ids}` (an import: `{run_ids, recorded, already, import}`) |
 | `POST /runs/reward` | `{run_id, reward, reason?}` or `{rewards: [...]}` | `{run_id}` or `{run_ids}` |
@@ -29,6 +29,7 @@ curl -s localhost:8080/remember -d '{"source": "note:deploy", "body": "Deploy bi
 
 curl -s localhost:8080/sessions -d '{"context": "deploy the billing service", "harness": "curl"}'
 # {"advice":null,"session_id":"6512edd0-…","situation":null}
+# with no model set up, "advice_off" says so and what command turns advice on; the session is recorded all the same
 
 curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcript": "Deployed billing with ./deploy.sh.", "outcome": "deployed", "reward": 1}'
 # {"ended":true,"served":[],"session_id":"6512edd0-…"}

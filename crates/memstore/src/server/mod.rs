@@ -11305,6 +11305,9 @@ async fn handle(
                 Ok((l, served)) => {
                     let mut v = served_json(&served);
                     v["session_id"] = json!(l.answer_id);
+                    if matches!(crate::extract::Extractor::route_from_env(), Ok(None)) {
+                        v["advice_off"] = json!(NO_ROUTER);
+                    }
                     let recent =
                         crate::sessions::hand_over(&store, &scope, &who, &l.answer_id).await;
                     if !recent.is_empty() {
@@ -21693,9 +21696,7 @@ async fn advice_files(
         },
     };
     let Some(cx) = crate::extract::Extractor::route_from_env()? else {
-        return Err(
-            ToolError("advice is condensed by a model: this server has none".into()).into(),
-        );
+        return Err(ToolError(NO_ROUTER.into()).into());
     };
     let asked = crate::advice_files::Asked {
         files: &files,
@@ -23413,7 +23414,9 @@ async fn advise_tool(
     // With no model to route advice with, a first ask still gets the notes that bear on its task (an agent's
     // advice step, routed on its own task, comes back as the error's text).
     let text = match text {
-        Err(e) if remembered && format!("{e:#}").ends_with(NO_ROUTER) => NO_ROUTER.to_string(),
+        Err(e) if remembered && format!("{e:#}").ends_with(NO_ROUTER) => {
+            "advice is routed by a model: this server has none".to_string()
+        }
         t => t?,
     };
     // A hook's call with nothing to say hands on what an earlier one of the session's found after it went on.
@@ -24252,8 +24255,12 @@ fn with_own_skills(
 const ADVICE_PENDING: &str = "The advice for this task is still being looked up. Carry on; call get_advice with \
     this session_id again in a little while (any question) and it hands the advice on.";
 
-/// Why a server with no model to route advice with has none.
-const NO_ROUTER: &str = "advice is routed by a model: this server has none";
+/// Why a server with no model gives no advice, and what turns it on: whoever reads this may have nothing else to go by.
+const NO_ROUTER: &str = "No model is set up on this server, and advice needs one. Sessions are still recorded. To \
+    turn advice on, stop the server and start it again with a model: `AMPUP_MEMORY_LLM=claude ampup-memory serve \
+    --local` (add the directory and port you started it with, if you gave any) uses the Claude Code you are signed in \
+    to, on its plan. AMPUP_MEMORY_LLM also takes codex, ollama or a provider whose key you set: \
+    https://docs.ampup.ai/ampup-memory/models";
 
 /// The argument a get_advice call carries, set here alone, naming the conversation it was made in ([`codex_thread`]).
 const CODEX_THREAD: &str = "_codex_thread";
