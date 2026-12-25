@@ -230,8 +230,13 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   can hold text from the save that stopped. No read reaches it, and a forget or a purge doesn't open or delete it. Both
   answer with `leftover_files`, how many such files their tables held when they began, saves under way included; it is
   absent where they couldn't all be counted within 10 seconds, and the audit doesn't carry it. The nightly window counts
-  those older than 7 days (`memstore_unnamed_files_counted_total`). `org delete` and a team's purge delete them with the
-  tables.
+  those older than 7 days (`memstore_unnamed_files_counted_total`), and with `AMPUP_MEMORY_DELETE_UNNAMED_FILES=on`
+  deletes the data files and manifests among them. A forget or a purge then also answers `leftover_by`, the day the
+  window should have deleted them by: those tables go first, and the audit says when that is done. A table that can't be
+  read whole, or where over a quarter and more than 20 of the data files are unnamed, is left as it is, and no day is
+  given for it. The count and the deletion look at a table's data and metadata files. The stored text of a note whose
+  save was cut short before its record was written isn't among them. `org delete` and a team's purge delete both with
+  the tables.
 - A forget, a purge or a delete waits up to 75 seconds for an index update of that memory to stop, rewrites the tables,
   waits as long again if it has to, then deletes its search indexes until none of their files are left. Where the update
   is still running, only the index is left: the caller is told, the audit says unfinished, searches read the tables, and

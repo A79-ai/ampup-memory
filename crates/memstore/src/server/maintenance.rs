@@ -47,9 +47,11 @@
 //!    their files compacted once there are too many, and rows written twice dropped;
 //! 3. the sweep: every table's snapshots past the newest [`crate::MAINTAIN_KEEP`] expired, and the manifest lists
 //!    and metadata files only they named deleted;
-//! 4. the count of the files nothing names ([`crate::offboard::unnamed`]), those older than 7 days by kind. It
-//!    deletes nothing, and a table it can't read whole isn't counted. It starts from the tables as the sweep loaded
-//!    them, and asks the catalog again only for one that seems to have such files, 2 s apart.
+//! 4. the count of the files nothing names ([`crate::offboard::unnamed`]), those older than 7 days by kind. A table
+//!    it can't read whole isn't counted. It starts from the tables as the sweep loaded them, and asks the catalog
+//!    again only for one that seems to have such files, 2 s apart. With `AMPUP_MEMORY_DELETE_UNNAMED_FILES` on, what it
+//!    counted is then deleted (`"unnamed_deleted"`), unless the catalog fails [`Store::check_rewrites`], tried once a
+//!    night and only if there is something to delete.
 //!
 //! Each scope's turn logs one line, counts only: `maintenance: {"night":...,"scope":...,"result":"done",
 //! "dream":{...},"rewrites":{"facts":{"result":"ok","data_files_before":...,"data_files_after":...,"rows":...},
@@ -71,9 +73,11 @@ use anyhow::Result;
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use futures::FutureExt;
+use iceberg::table::Table;
 use serde_json::{Value, json};
 
 use super::{ScopeWalk, State, cell, compaction};
+use crate::offboard::unnamed::Leftover;
 use crate::{Scope, Store};
 
 /// The window when `AMPUP_MEMORY_MAINTAIN_WINDOW` is not set.
@@ -251,7 +255,7 @@ fn local(zone: &Tz, day: NaiveDate, time: NaiveTime) -> Option<DateTime<Utc>> {
 /// The most the dream step may take in one scope.
 const DREAM_BUDGET: Duration = Duration::from_secs(600);
 
-/// The most counting the files nothing names may take in one scope.
+/// The most counting the files nothing names may take in one scope, and deleting them as much again.
 const UNNAMED_BUDGET: Duration = Duration::from_secs(300);
 
 /// The window and what it does.
@@ -439,8 +443,18 @@ struct Purges {
     incarnation: i64,
 }
 
+/// What deleting the files nothing names needs, where it is on.
+#[derive(Clone, Copy)]
+struct Clears<'a> {
+    /// Whether the catalog can be trusted with it ([`Store::check_rewrites`]), once it was asked tonight.
+    checked: &'a tokio::sync::OnceCell<bool>,
+    /// Of the scope's org, for its audit rows.
+    incarnation: Option<i64>,
+}
+
 /// A scope's (or, for `None`, the system tables') turn in the night: the dream step, the rewrites due (with the
 /// scheduled purge's rows left out where the org asked for it), the sweep.
+#[allow(clippy::too_many_arguments)]
 async fn turn(
     store: &Store,
     scope: Option<&Scope>,
@@ -449,6 +463,7 @@ async fn turn(
     deadline: DateTime<Utc>,
     purges: Option<Purges>,
     skills: Option<SkillStep>,
+    clears: Option<Clears<'_>>,
 ) -> (Ended, Value) {
     let started = Instant::now();
     let mut ended = Ended::Done;
@@ -650,10 +665,14 @@ async fn turn(
     o.insert("sweep".into(), v);
     // 4. The files nothing names, counted: never in the way of the turn, nor added to a refusal for load.
     if ended == Ended::Done && !left().is_zero() {
-        o.insert(
-            "unnamed".into(),
-            count_unnamed(store, &swept, UNNAMED_BUDGET.min(left())).await,
-        );
+        let (counted, found) = count_unnamed(store, &swept, UNNAMED_BUDGET.min(left())).await;
+        o.insert("unnamed".into(), counted);
+        if let Some(clears) = clears {
+            let budget = UNNAMED_BUDGET.min(left());
+            if let Some(v) = delete_unnamed(store, scope, &swept, found, clears, budget).await {
+                o.insert("unnamed_deleted".into(), v);
+            }
+        }
     }
     o.insert(
         "duration_ms".into(),
@@ -665,9 +684,13 @@ async fn turn(
 
 /// Counts the files of `tables`, as the sweep left them, that nothing names ([`crate::offboard::unnamed`]), for the
 /// night's line and the metrics.
-async fn count_unnamed(store: &Store, tables: &[iceberg::table::Table], budget: Duration) -> Value {
+async fn count_unnamed(
+    store: &Store,
+    tables: &[Table],
+    budget: Duration,
+) -> (Value, Vec<Leftover>) {
     let started = Instant::now();
-    let r = store.count_unnamed(tables, started + budget).await;
+    let (r, found) = store.count_unnamed(tables, started + budget).await;
     for (kind, n) in &r.files {
         crate::metrics::UNNAMED_FILES
             .with_label_values(&[*kind])
@@ -681,19 +704,81 @@ async fn count_unnamed(store: &Store, tables: &[iceberg::table::Table], budget: 
     }
     let mut v = json!(r);
     v["duration_ms"] = json!(started.elapsed().as_millis() as u64);
-    v
+    (v, found)
+}
+
+/// Deletes the files the count `found` ([`Store::delete_unnamed`]), and says in the org's audit where that finished what a
+/// forget or a purge left. None if there was nothing to do.
+async fn delete_unnamed(
+    store: &Store,
+    scope: Option<&Scope>,
+    tables: &[Table],
+    found: Vec<Leftover>,
+    clears: Clears<'_>,
+    budget: Duration,
+) -> Option<Value> {
+    if !found.iter().any(Leftover::to_do) {
+        return None;
+    }
+    let started = Instant::now();
+    // Failed, or the catalog was busy: not tried again tonight.
+    let ask = || async { store.check_rewrites().await.unwrap_or(false) };
+    if !*clears.checked.get_or_init(ask).await {
+        return Some(json!({"result": "the catalog didn't pass its check"}));
+    }
+    let done = store.delete_unnamed(tables, found, started + budget).await;
+    let mut v = json!(done);
+    // The audit first: a server that stops between the two says it again the next night, never not at all.
+    if let Some(scope) = scope
+        && !done.due_done.is_empty()
+    {
+        let names: Vec<&str> = done.due_done.iter().map(|t| t.name()).collect();
+        let detail = format!(
+            "clean-up after a forget or a purge finished: no data file or manifest from before it is left that {} doesn't name",
+            names.join(", ")
+        );
+        if let Err(e) = audit_server(store, scope, clears.incarnation, detail).await {
+            v["audit_error"] = json!(super::writer::redacted(&e));
+            return Some(v);
+        }
+    }
+    for ident in &done.due_done {
+        if let Err(e) = store.cleared_due(ident).await {
+            v["mark_error"] = json!(super::writer::redacted(&e));
+        }
+    }
+    v["duration_ms"] = json!(started.elapsed().as_millis() as u64);
+    Some(v)
+}
+
+/// Whether a scope that nothing changed in should still have its turn the next night: files that nothing names are
+/// left in it, or some were too young to be counted.
+fn files_wait(line: &Value) -> bool {
+    line["unnamed"]["younger"].as_u64().unwrap_or(0) > 0
+        || line["unnamed"].get("not_counted").is_some()
+        || line["unnamed_deleted"].get("not_deleted").is_some()
+        || line["unnamed_deleted"].get("result").is_some()
 }
 
 /// The scheduled purge's row in the org's audit (`memstore audit`), through the fenced store: as `org purge`'s,
 /// with the server as its actor.
 async fn audit_purge(store: &Store, scope: &Scope, p: Purges, detail: String) -> Result<()> {
+    audit_server(store, scope, Some(p.incarnation), detail).await
+}
+
+async fn audit_server(
+    store: &Store,
+    scope: &Scope,
+    incarnation: Option<i64>,
+    detail: String,
+) -> Result<()> {
     store.check_fence()?;
     store
         .append_audit(&[crate::audit::Entry {
             at: Utc::now().timestamp_micros(),
             kind: crate::audit::Kind::Change,
             org: scope.org_name().map(str::to_string),
-            incarnation: Some(p.incarnation),
+            incarnation,
             actor: "server".into(),
             scope: Some(scope.to_string()),
             path: None,
@@ -896,8 +981,15 @@ async fn pass(
     };
     // The system tables first, once a night, by the default cell.
     let mut first = true;
+    let checked = tokio::sync::OnceCell::new();
+    let clears = |incarnation| {
+        crate::offboard::unnamed::deletes().then_some(Clears {
+            checked: &checked,
+            incarnation,
+        })
+    };
     if cell::is_default() {
-        let system = turn(&store, None, c, night, deadline, None, None);
+        let system = turn(&store, None, c, night, deadline, None, None, clears(None));
         let system = crate::rounds::caught("maintenance_window", "system tables", system).await;
         let (ended, l) = system.unwrap_or_else(|_| panicked(night, None));
         line(ended, &l);
@@ -924,12 +1016,10 @@ async fn pass(
             None
         }
     };
+    let incarnation = |scope: &Scope| Some(dir.as_ref()?.orgs.get(scope.org_name()?)?.created_at);
     let purges = |scope: &Scope| -> Option<Purges> {
-        let dir = dir.as_ref()?;
-        let org = dir.orgs.get(scope.org_name()?)?;
-        dir.purges(scope).then_some(Purges {
-            incarnation: org.created_at,
-        })
+        let incarnation = incarnation(scope)?;
+        (dir.as_ref()?.purges(scope)).then_some(Purges { incarnation })
     };
     // Where the skills' dream runs: every org that doesn't turn `skill_review` off (none tonight if the directory
     // can't be read), and a fixed scope's own server.
@@ -1003,6 +1093,7 @@ async fn pass(
             deadline,
             purges(&scope),
             skills(&scope),
+            clears(incarnation(&scope)),
         );
         let ran = crate::rounds::caught("maintenance_window", &scope, ran);
         let ran = crate::log_org::with(scope.org_name(), ran).await;
@@ -1014,7 +1105,9 @@ async fn pass(
                     l["mark_error"] = json!(super::writer::redacted(&e));
                 }
                 maintained.insert(scope.clone(), at);
-                walk.settled(&scope);
+                if !(crate::offboard::unnamed::deletes() && files_wait(&l)) {
+                    walk.settled(&scope);
+                }
                 pause = c.pace;
             }
             // Backed off: the pause doubles, and the scope goes to the back of the queue.

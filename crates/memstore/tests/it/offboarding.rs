@@ -10423,3 +10423,246 @@ async fn a_released_record_put_lately_waits_whole_for_a_later_purge_but_not_for_
         .unwrap();
     assert_eq!(left("xqimport"), [false, false]);
 }
+
+/// Files older than the limit that no table names are deleted, those that hold a note included, and nothing else is:
+/// - a save under way since before the limit isn't left naming one: it writes its rows again;
+/// - one that lands between the count and the delete keeps its files;
+/// - a rewrite under way keeps its files, and lands;
+/// - a table is left as it is where names can't be told from strays, however few files it has: another table is at its
+///   location, a file it names is written another way than it is listed or isn't listed, or a manifest list of any of
+///   its snapshots can't be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_no_table_names_is_deleted_and_nothing_a_save_or_a_table_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let plain = Store::new(catalog.clone());
+    let served = Arc::new(DemoteMidForget {
+        inner: catalog.clone(),
+        store: plain.clone(),
+        armed: Default::default(),
+        rewrite: Default::default(),
+        leaves: Default::default(),
+        panics: Default::default(),
+        compacts: Default::default(),
+        holds: Default::default(),
+        refuses: Default::default(),
+        stalls: Default::default(),
+        late: Default::default(),
+        made: Default::default(),
+        dropped: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
+        resends: Default::default(),
+        waits: Default::default(),
+    });
+    let acme = Scope::org("acme").unwrap();
+    let mut said: Vec<String> = (0..16).map(|n| format!("xqkept{n}")).collect();
+    for tag in &said {
+        seed(&plain, &acme, tag).await;
+    }
+    let ident = |scope: &Scope, table: &str| {
+        TableIdent::new(NamespaceIdent::new(scope.namespace()), table.into())
+    };
+    // Whatever `run` does, held at its `nth` update of `table`, and what lets it go on.
+    let held = async |scope: &Scope, table: &'static str, nth: usize| {
+        let (reached, waits) = tokio::sync::oneshot::channel();
+        let (go, held) = tokio::sync::oneshot::channel();
+        let ns = ident(scope, table).namespace().clone();
+        let hold = Held {
+            ns,
+            reached,
+            go: held,
+        };
+        *served.late.lock().unwrap() = Some((table, nth, hold));
+        (waits, go)
+    };
+    // A save of a note, held as it commits its record: its files are written, and nothing names them.
+    let save = async |scope: &Scope, tag: &'static str| {
+        let (waits, go) = held(scope, memstore::EPISODES, 1).await;
+        let (store, scope) = (Store::new(served.clone()), scope.clone());
+        let run = tokio::spawn(async move {
+            let mut note = Episode::new(&format!("notes:{tag}"), tag.as_bytes(), &["*"]);
+            // In its row too, which is what the table's files hold.
+            note.about = vec![format!("person:{tag}")];
+            let fact = Fact::new("deal:slow", "says", tag).from_episodes(&[&note]);
+            store.commit(&scope, "test", &[note], &[fact]).await
+        });
+        waits.await.unwrap();
+        (run, go)
+    };
+    let warehouse = |scope: &Scope| dir.path().join(scope.namespace());
+    let rows_with = |scope: &Scope, tag: &str| {
+        let mut files = files_with(&warehouse(scope), tag);
+        let table = warehouse(scope).join(memstore::EPISODES);
+        files.retain(|f| {
+            ["data", "metadata"]
+                .iter()
+                .any(|d| f.starts_with(table.join(d)))
+        });
+        files
+    };
+    let (dead, _never) = save(&acme, "xqdead").await;
+    dead.abort();
+    let (slow, go_slow) = save(&acme, "xqslow").await;
+    let (lands, go_lands) = save(&acme, "xqlands").await;
+    let (waits, go_rewrite) = held(&acme, memstore::FACTS, 3).await;
+    let rewrite = tokio::spawn({
+        let (store, scope) = (Store::new(served.clone()), acme.clone());
+        async move {
+            let quiet = &memstore::offboard::quiet;
+            let facts = memstore::FACTS;
+            store
+                .rewrite_in(Some(&scope), facts, true, None, quiet)
+                .await
+        }
+    });
+    waits.await.unwrap();
+    // Teams with two notes each and a stray beside them, and something wrong with their episodes' table: before the
+    // count, or between it and the delete.
+    let team = |name: &str| Scope::team("acme", name).unwrap();
+    let mut never = vec![];
+    let mixed = [
+        "both1",
+        "spelled1",
+        "unlisted1",
+        "unread1",
+        "both2",
+        "spelled2",
+        "unlisted2",
+        "unread2",
+    ];
+    for name in mixed {
+        let scope = team(name);
+        seed(&plain, &scope, &format!("xqone{name}")).await;
+        seed(&plain, &scope, &format!("xqtwo{name}")).await;
+        let (stopped, go) = save(&scope, "xqstray").await;
+        stopped.abort();
+        never.push(go);
+        assert!(!rows_with(&scope, "xqstray").is_empty(), "{name}: no stray");
+    }
+    // Their episodes' data files: the stray, or one of the two that are named.
+    let rows = |name: &str, strays: bool| {
+        let scope = team(name);
+        let stray = rows_with(&scope, "xqstray");
+        let mut files = files_with(&warehouse(&scope).join(memstore::EPISODES), "PAR1");
+        files.retain(|f| stray.contains(f) == strays);
+        files.into_iter().next().unwrap()
+    };
+    let mix_up = async |name: &str| {
+        use iceberg::spec::{DataContentType, DataFileBuilder, DataFileFormat, Struct};
+        use iceberg::transaction::{ApplyTransactionAction, Transaction};
+        let t = ident(&team(name), memstore::EPISODES);
+        let t = catalog.load_table(&t).await.unwrap();
+        match name.trim_end_matches(['1', '2']) {
+            // Another table is there: the stray may be its.
+            "both" => {
+                let odd = TableCreation::builder()
+                    .name("odd".into())
+                    .schema(t.metadata().current_schema().as_ref().clone())
+                    .location(t.metadata().location().to_string())
+                    .build();
+                let ns = t.identifier().namespace();
+                catalog.create_table(ns, odd).await.unwrap();
+            }
+            // The table names the stray, by another path to it.
+            "spelled" => {
+                let stray = rows(name, true);
+                let file = stray.file_name().unwrap().to_str().unwrap();
+                let file = DataFileBuilder::default()
+                    .content(DataContentType::Data)
+                    .file_path(format!("{}/data/../data/{file}", t.metadata().location()))
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(Struct::empty())
+                    .partition_spec_id(0)
+                    .record_count(1)
+                    .file_size_in_bytes(std::fs::metadata(&stray).unwrap().len())
+                    .build()
+                    .unwrap();
+                let tx = Transaction::new(&t);
+                let tx = tx.fast_append().add_data_files([file]).apply(tx).unwrap();
+                tx.commit(&*catalog).await.unwrap();
+            }
+            // A file it names isn't there to be listed.
+            "unlisted" => std::fs::remove_file(rows(name, false)).unwrap(),
+            // The list of its first snapshot, which isn't its current one, is cut off.
+            _ => {
+                let first = t.metadata().snapshots().min_by_key(|s| s.sequence_number());
+                let first = first.unwrap();
+                let current = t.metadata().current_snapshot_id().unwrap();
+                assert_ne!(first.snapshot_id(), current);
+                let list = first.manifest_list().trim_start_matches("file://");
+                let bytes = std::fs::read(list).unwrap();
+                std::fs::write(list, &bytes[..bytes.len() / 2]).unwrap();
+            }
+        }
+    };
+    for name in &mixed[..4] {
+        mix_up(name).await;
+    }
+    for tag in ["xqdead", "xqslow", "xqlands"] {
+        assert!(
+            !rows_with(&acme, tag).is_empty(),
+            "{tag}: its save wrote nothing"
+        );
+    }
+
+    // Eight days on.
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+    let mut stack = vec![dir.path().to_path_buf()];
+    while let Some(at) = stack.pop() {
+        match std::fs::read_dir(&at) {
+            Ok(entries) => stack.extend(entries.map(|e| e.unwrap().path())),
+            Err(_) => {
+                let file = std::fs::File::options().write(true).open(at).unwrap();
+                file.set_modified(then).unwrap();
+            }
+        }
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut deleted = vec![];
+    let mut landing = Some((lands, go_lands));
+    let teams = mixed.map(team);
+    for scope in std::iter::once(&acme).chain(&teams) {
+        let mut tables = vec![];
+        for t in [memstore::EPISODES, memstore::FACTS] {
+            tables.push(catalog.load_table(&ident(scope, t)).await.unwrap());
+        }
+        let (_, found) = plain.count_unnamed(&tables, until).await;
+        if let Some((lands, go)) = landing.take() {
+            go.send(()).unwrap();
+            lands.await.unwrap().unwrap();
+        }
+        if let Some(name) = mixed[4..].iter().find(|n| team(n) == *scope) {
+            mix_up(name).await;
+        }
+        deleted.push(plain.delete_unnamed(&tables, found, until).await);
+    }
+    let left = rows_with(&acme, "xqdead");
+    assert!(left.is_empty(), "{left:?} {deleted:?}");
+    for (name, deleted) in mixed.iter().zip(&deleted[1..]) {
+        let left = rows_with(&team(name), "xqstray");
+        assert!(!left.is_empty(), "{name}: {deleted:?}");
+    }
+    go_slow.send(()).unwrap();
+    slow.await.unwrap().unwrap();
+    go_rewrite.send(()).unwrap();
+    rewrite.await.unwrap().unwrap();
+
+    let store = Store::new(catalog);
+    let who = memstore::Principal::new("alice@acme.com", &[]);
+    let read = store.read(&acme, &who, None).await;
+    let mut read: Vec<String> = (read.expect("a table names a file that was deleted"))
+        .into_iter()
+        .map(|f| f.value)
+        .collect();
+    read.sort();
+    said.extend(["xqslow".to_string(), "xqlands".into()]);
+    said.sort();
+    assert_eq!(read, said);
+    let notes = store.current_episodes(&acme).await;
+    let notes = notes.expect("the records' table names a file that was deleted");
+    assert_eq!(notes.len(), said.len());
+}
