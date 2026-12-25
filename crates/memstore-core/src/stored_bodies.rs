@@ -18,6 +18,10 @@ pub(crate) const YOUNG: Duration = Duration::from_secs(60 * 60);
 /// How many bodies are looked at at once.
 const AT_ONCE: usize = 32;
 
+/// What the names of the objects put to read the storage's clock start with. An episode's id is a hash.
+#[cfg(feature = "cloud")]
+const CLOCK: &str = "clock-";
+
 /// A body as a look found it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Body {
@@ -71,19 +75,50 @@ impl StoredBodies {
         }
     }
 
-    /// The time now by the clock that dates the bodies: the storage's own, read off an object put for it.
+    /// Whether the storage itself refuses to delete a body put again since it was looked at.
+    pub(crate) fn refuses(&self) -> bool {
+        match self {
+            StoredBodies::Local(_) => false,
+            #[cfg(feature = "cloud")]
+            StoredBodies::Cloud { service, .. } => *service != "s3",
+        }
+    }
+
+    /// The time now by the clock that dates the bodies: the storage's own, read off an object put for it. Its name is
+    /// its own, as two purges may ask at once. What a server killed in between left goes here, once it is no other
+    /// purge's any more.
     pub(crate) async fn now(&self) -> Result<SystemTime> {
         match self {
             StoredBodies::Local(_) => Ok(SystemTime::now()),
             #[cfg(feature = "cloud")]
             StoredBodies::Cloud { op, .. } => {
-                let name = format!("clock-{}", uuid::Uuid::new_v4().simple());
+                let name = format!("{CLOCK}{}", uuid::Uuid::new_v4().simple());
                 op.write(&name, "now").await?;
                 let now = self.look(&name).await;
                 op.delete(&name).await?;
-                Ok(now?.context("the object just put isn't there")?.put)
+                let now = now?.context("the object just put isn't there")?.put;
+                if let Err(e) = self.clear_clocks(now).await {
+                    eprintln!("the objects a purge stopped in between left stay: {e:#}");
+                }
+                Ok(now)
             }
         }
+    }
+
+    /// Lists by the start of the name alone, never the bodies.
+    #[cfg(feature = "cloud")]
+    async fn clear_clocks(&self, now: SystemTime) -> Result<()> {
+        let StoredBodies::Cloud { op, .. } = self else {
+            return Ok(());
+        };
+        for e in op.list(CLOCK).await? {
+            if e.name().starts_with(CLOCK)
+                && self.look(e.name()).await?.is_some_and(|c| !c.young(now))
+            {
+                op.delete(e.name()).await?;
+            }
+        }
+        Ok(())
     }
 
     /// The body `id`; None if there is none.
