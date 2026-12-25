@@ -19300,7 +19300,7 @@ pub(crate) mod bodies {
 
 /// Tests: waits here while the file that `AMPUP_MEMORY_TEST` gives `key` is there, having said so in one beside it.
 #[cfg(debug_assertions)]
-async fn pause_here(key: &str) -> Result<()> {
+pub(crate) async fn pause_here(key: &str) -> Result<()> {
     if let Some(f) = settings::test(key).map(std::path::PathBuf::from)
         && f.exists()
     {

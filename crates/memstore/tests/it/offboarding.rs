@@ -9844,3 +9844,77 @@ async fn a_team_purge_ends_only_once_its_folder_is_empty() {
         assert_ne!(status, 200, "{said}");
     }
 }
+
+/// A local store's file is written under another name first ([`memstore::platform`]). Killed before it takes its own, or
+/// left there while the store is open, its text goes with a forget of the record, and with the store's next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_file_left_half_replaced_goes_with_a_forget() {
+    const NAME: &str = "offboarding::a_local_file_left_half_replaced_goes_with_a_forget";
+    const SAVES: &str = "AMPUP_MEMORY_TEST_SAVES_IN";
+    let acme = Scope::org("acme").unwrap();
+    let record = Episode::new("note:xqhalf", b"xqhalf text", &["*"]);
+    // The process that is killed: it saves the record.
+    if let Some(dir) = std::env::var_os(SAVES) {
+        let hold = Path::new(&dir).join("hold");
+        // SAFETY: a process of its own, before any store.
+        unsafe {
+            std::env::set_var(
+                "AMPUP_MEMORY_TEST",
+                format!("pause_before_rename={}", hold.display()),
+            );
+        }
+        let store = crate::local_store(Path::new(&dir)).await;
+        for scope in [&Scope::Org, &acme] {
+            store.ensure_scope(scope).await.unwrap();
+        }
+        std::fs::write(Path::new(&dir).join("ready"), "").unwrap();
+        while !Path::new(&dir).join("go").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let one = std::slice::from_ref(&record);
+        store.commit(&acme, "test", one, &[]).await.unwrap();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let writing = dir.path().join("warehouse/.writing");
+    let held = || files_with(&writing, "xqhalf text");
+    let hold = dir.path().join("hold");
+    let mut saves = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([NAME, "--exact", "--nocapture"])
+        .env(SAVES, dir.path())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let began = Instant::now();
+    let mut wait = async |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            let ended = saves.try_wait().unwrap();
+            assert!(
+                ended.is_none() && began.elapsed() < Duration::from_secs(60),
+                "never {what}; it ended: {ended:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    wait("ready", &|| dir.path().join("ready").exists()).await;
+    std::fs::write(&hold, "").unwrap();
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    wait("wrote the text", &|| !held().is_empty()).await;
+    saves.kill().await.unwrap();
+    assert!(!held().is_empty(), "killed before its rename");
+
+    let store = crate::local_store(dir.path()).await;
+    let text = || files_with(dir.path(), "xqhalf text");
+    assert_eq!(text(), Vec::<PathBuf>::new(), "after a start");
+    let one = std::slice::from_ref(&record);
+    store.commit(&acme, "test", one, &[]).await.unwrap();
+    std::fs::create_dir_all(&writing).unwrap();
+    std::fs::write(writing.join("left"), "xqhalf text").unwrap();
+    let target = AclTarget::Episode(record.episode_id.clone());
+    store
+        .retract_episodes(&acme, "test", &target)
+        .await
+        .unwrap();
+    store.purge_retracted_in(&acme.namespace()).await.unwrap();
+    assert_eq!(text(), Vec::<PathBuf>::new(), "after a forget");
+}
