@@ -923,14 +923,17 @@ pub async fn embed_api(
     Ok(fold_pieces(&counts, out.concat()))
 }
 
-/// Whether the API refused an input as longer than the model takes: OpenRouter's `maximum input length`, OpenAI's
-/// `maximum context length`, or `Invalid embedding request (input)`, all that the provider serving Qwen3's embeddings
-/// on OpenRouter (Nebius) says of an input past the model's 32,768 tokens (60 KB of hex refused so, 30 KB taken).
+/// Whether the API refused an input as longer than the model takes. OpenRouter routes Qwen3's embeddings to whichever
+/// host it picks, and each says it its own way: `maximum input length` (OpenRouter itself, and DeepInfra past 40,960
+/// tokens), `Invalid embedding request (input)` (Nebius and PrimeIntellect), and `The parameter is invalid`
+/// (SiliconFlow): 20 KB of hex taken by all three, 40 KB refused by SiliconFlow and PrimeIntellect, 90 KB by every
+/// host. OpenAI says `maximum context length`.
 fn too_long(e: &anyhow::Error) -> bool {
     let m = format!("{e:#}");
     m.contains("maximum input length")
         || m.contains("maximum context length")
         || m.contains("Invalid embedding request (input)")
+        || m.contains("The parameter is invalid")
 }
 
 /// The embeddings endpoint and model [`embed_api`] sends to.
