@@ -5970,7 +5970,7 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
     let url = crate::isolation::chat_stand_in(rule_said).await;
     let (url, mut calls) = gate(&url).await;
     let hold = tempfile::tempdir().unwrap();
-    let held = format!("train_log_hold={}", hold.path().display());
+    let held = format!("train_log_hold={};reads_apart_ms=50", hold.path().display());
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
         for (k, v) in [
@@ -7326,8 +7326,17 @@ async fn the_model_that_reads_runs_is_shown_nothing_forgotten() {
         .unwrap();
     memstore::sessions::flush().await.unwrap();
     forget(&again).await;
+    // No model routes advice here: refused, once the session is named by what was asked.
     let same = json!({"session_id": again, "question": "draft the renewal xrunbackagain"});
-    ask(&servers[1], "/advice", same).await;
+    platform_call(
+        &servers[1],
+        Method::POST,
+        "/advice",
+        ACME_KEY,
+        &user,
+        Some(&same),
+    )
+    .await;
     let end = json!({"session_id": again, "outcome": "sent"});
     ask(&servers[1], "/sessions/end", end).await;
     memstore::sessions::flush().await.unwrap();

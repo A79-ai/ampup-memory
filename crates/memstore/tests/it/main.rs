@@ -57,7 +57,8 @@ mod train_log;
 /// removed, and every provider's key (`*_API_KEY`: OpenAI, OpenRouter, Anthropic and the rest). With a key there the
 /// server picks that provider's API over the stand-ins the tests set up (an `OPENAI_API_KEY` turns on OpenAI's
 /// decisions model, say), calls it with the caller's key and answers differently from CI. Embeddings stay on the local
-/// model (`AMPUP_MEMORY_EMBED=local`, as `.cargo/config.toml` sets it). Kept: what a test reads as its own fixture
+/// model (`AMPUP_MEMORY_EMBED=local`, as `.cargo/config.toml` sets it), and the reads a sweep's checks share come 50 ms
+/// apart, not seconds (`AMPUP_MEMORY_TEST`). Kept: what a test reads as its own fixture
 /// (`AMPUP_MEMORY_TEST_*`, `AMPUP_MEMORY_E2E_*`) and where the local embedding model is cached
 /// (`AMPUP_MEMORY_MODEL_DIR`). A test that wants a setting sets it itself (after [`own_process`]).
 extern "C" fn clean_environment() {
@@ -80,6 +81,7 @@ extern "C" fn clean_environment() {
             std::env::remove_var(k);
         }
         std::env::set_var("AMPUP_MEMORY_EMBED", "local");
+        std::env::set_var("AMPUP_MEMORY_TEST", "reads_apart_ms=50");
     }
 }
 
