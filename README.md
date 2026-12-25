@@ -48,7 +48,8 @@ If it's useful to you, a star helps other people find it.
   held out, it was +25.4.
 - **Finding a fact in a long chat:** 97.1% on LoCoMo (not held out: tuned on the same questions), where Mem0 scores
   97.5%, and 94.2% on a LongMemEval-S sample, where Mem0 scores 95.8% (a ranking setting chosen on the same questions;
-  89.2% as shipped). These don't measure learning across runs ([details](#how-it-compares)).
+  89.2% without it). Both ran on a build from early December 2026. These don't measure learning across runs
+  ([details](#how-it-compares)).
 
 Every result, with its method, intervals, per-task scores and the harness that ran it, is in
 [benchmarks](benchmarks/README.md).
@@ -443,8 +444,9 @@ Gains over the same baseline, each measured in one session beside that baseline.
 On recall benchmarks AmpUp Memory does not beat the full conversation or Mem0. Run on Mem0's own harness with Claude
 Opus 5.5 answering and judging, each arm in its own session, it scores 97.1% on LoCoMo against Mem0's 97.5% and the
 full conversation's 97.8%, and 94.2% on a 120-question LongMemEval-S sample against 95.8% and 96.7%. The 94.2% ranks
-facts that only report an assistant's suggestion lower, a setting chosen on those questions; the shipped code scores
-89.2%. Those benchmarks ask whether a fact can be found again. AmpUp Memory is built to learn from outcomes,
+facts that only report an assistant's suggestion lower, a setting chosen on those questions; without it, the
+score is 89.2%. Both ran on a build from early December 2026 that searched extracted facts; since December 22, search
+reads source text, and these two haven't been run again. Those benchmarks ask whether a fact can be found again. AmpUp Memory is built to learn from outcomes,
 which they don't measure ([memory recall](benchmarks/README.md#memory-recall-locomo-and-longmemeval)).
 
 ## Docs
