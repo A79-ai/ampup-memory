@@ -57,7 +57,8 @@ pub fn is_transient(e: &anyhow::Error) -> bool {
 /// An append that failed because its table was deleted and made again meanwhile ([`send_again`]).
 pub(crate) const MADE_AGAIN: &str = "nothing was saved: this memory was deleted and made again while it was being saved. Send it again";
 
-/// An append that may have landed, on a table whose unnamed files were deleted since ([`send_again`]).
+/// An append that may have landed, on a table that can no longer tell: its unnamed files were deleted since, or it was
+/// rewritten ([`send_again`]).
 pub(crate) const OUTCOME_UNKNOWN: &str = "it isn't known whether this was saved. Send it again";
 
 /// The seconds a sender is told to wait before it sends again ([`send_again`]).

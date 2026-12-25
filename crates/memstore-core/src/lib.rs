@@ -9493,7 +9493,8 @@ impl Store {
             // An owner's refusal is one commit's, not its batch's: the others (another org's write, say) are
             // committed again one at a time, and only what the owner holds is refused. The same for a save to send
             // again. Each under a new id: the refused attempt's rows are in the tables under the old ones, which no
-            // ledger row names.
+            // ledger row names. So one that may have landed is made again too, though alone in its batch: whatever
+            // landed of it is read by no one.
             let mut ids = ids;
             // One whose source was deleted since it arrived is left out of the ledger, and the others land.
             let hear = |id: &String, late: &HashSet<String>| match late.contains(id) {
@@ -9502,9 +9503,10 @@ impl Store {
             };
             let results: Vec<std::result::Result<(), String>> = match &result {
                 Err(e)
-                    if batch.len() > 1
-                        && (governance::OwnerApprovalRequired::is_message(e)
-                            || retry::says_send_again(e).is_some()) =>
+                    if e.contains(retry::OUTCOME_UNKNOWN)
+                        || batch.len() > 1
+                            && (governance::OwnerApprovalRequired::is_message(e)
+                                || retry::says_send_again(e).is_some()) =>
                 {
                     let mut each = Vec::with_capacity(batch.len());
                     for (p, id) in batch.iter().zip(ids.iter_mut()) {
@@ -17318,7 +17320,7 @@ fn made_again_since(ns: &str, at: Instant) -> bool {
 
 /// Commit `parts`, written for `table`, as one append ([`appended`]'s commit and its retries). One that fails with every
 /// try refused for sure deletes its files: nothing names them, and a forget or a purge can't reach them. They stay when
-/// a try may have landed: after a lost answer, or refused with snapshots gone since ([`shows_all_since`]).
+/// a try may have landed: after a lost answer, or refused when the table can't tell ([`shows_all_since`], [`named_since`]).
 async fn commit_files(
     catalog: &dyn Catalog,
     table: &Table,
@@ -17348,6 +17350,10 @@ async fn commit_tries(
     let append_id = uuid::Uuid::new_v4().to_string();
     let props = HashMap::from([(APPEND_ID_PROP.to_string(), append_id.clone())]);
     let uuid = table.metadata().uuid();
+    // The manifest each try wrote: one the table names shows that the append landed.
+    let mut manifests: Vec<String> = vec![];
+    // Whether a try that was sent may have landed, or land yet.
+    let mut open = false;
     let load = || async { Ok(catalog.load_table(table.identifier()).await?) };
     let mut table = match on_conflict {
         // `table` may be a cached copy: as the catalog has it now.
@@ -17384,6 +17390,10 @@ async fn commit_tries(
         let files: Vec<_> = parts.iter().flat_map(|p| p.files.clone()).collect();
         // A manifest path of this try's own: refused for sure, it is deleted (its column bounds hold our values).
         let commit_uuid = uuid::Uuid::now_v7();
+        manifests.push(format!(
+            "{}/metadata/{commit_uuid}-m0.avro",
+            table.metadata().location().trim_end_matches('/')
+        ));
         let tx = Transaction::new(&table);
         // No duplicate scan: it reads every manifest of the table on every append, and our files are fresh UUIDs.
         let tx = tx
@@ -17409,7 +17419,8 @@ async fn commit_tries(
         // deletes them at once): the new snapshot's manifest list is built from the parent's, which is gone, so the
         // try failed before anything was sent to the catalog. That is a lost race like any other writer's commit:
         // said as a refused commit, so the table is read again and a compare-and-set caller re-plans.
-        let e = match retry::is_swept(&e) {
+        let unsent = retry::is_swept(&e);
+        let e = match unsent {
             true => anyhow::Error::from(iceberg::Error::new(
                 iceberg::ErrorKind::CatalogCommitConflicts,
                 format!(
@@ -17438,15 +17449,32 @@ async fn commit_tries(
         if tagged(&fresh, APPEND_ID_PROP, &append_id) {
             return Ok(fresh);
         }
-        if refused && shows_all_since(&fresh, &table) {
+        let landed = match shows_all_since(&fresh, &table) {
+            true => Some(false),
+            false => named_since(&fresh, &table, &manifests).await,
+        };
+        if landed == Some(true) {
+            return Ok(fresh);
+        }
+        if refused && landed == Some(false) {
             *unsure = unsure_before;
             let _ = table
                 .file_io()
-                .delete(format!(
-                    "{}/metadata/{commit_uuid}-m0.avro",
-                    table.metadata().location().trim_end_matches('/')
-                ))
+                .delete(manifests.last().expect("this try's"))
                 .await;
+        }
+        open |= !(unsent || refused && landed == Some(false));
+        // Committed again, the rows could be there twice. (Made again: said above, with the table loaded.)
+        if landed.is_none()
+            && open
+            && on_conflict == OnConflict::Recommit
+            && fresh.metadata().uuid() == uuid
+        {
+            eprintln!(
+                "an append to {} failed: a try may have landed, and a rewrite since hides whether it did",
+                table.identifier()
+            );
+            anyhow::bail!(retry::OUTCOME_UNKNOWN);
         }
         if attempt >= 400 {
             return Err(e);
@@ -17582,6 +17610,25 @@ fn shows_all_since(now: &Table, then: &Table) -> bool {
     now.uuid() == then.uuid()
         && now.format_version() != FormatVersion::V1 // numbers none of them
         && i64::try_from(kept) == Ok(made)
+}
+
+/// Whether an append that wrote `manifests`, the last on `then`, is in `now`, when snapshots made since are gone
+/// ([`shows_all_since`]): appends keep the manifests there are, so the table's own list tells. None if it can't: a
+/// rewrite since, which puts new manifests in place of those there, the table made again, or its list not read.
+async fn named_since(now: &Table, then: &Table, manifests: &[String]) -> Option<bool> {
+    let (at, before) = (now.metadata(), then.metadata());
+    if at.uuid() != before.uuid() {
+        return None;
+    }
+    let list = manifest_list(now, at.current_snapshot()?).await.ok()??;
+    let named = |m: &iceberg::spec::ManifestFile| manifests.contains(&m.manifest_path);
+    if list.entries().iter().any(named) {
+        return Some(true);
+    }
+    // The newest rewrite's snapshot is always kept ([`History`]).
+    let rewritten = offboard::newest_rewrite(now)
+        .is_some_and(|s| before.snapshot_by_id(s.snapshot_id()).is_none());
+    (!rewritten).then_some(false)
 }
 
 /// Rows per Parquet row group of a data file we write.
