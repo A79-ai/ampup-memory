@@ -8937,7 +8937,10 @@ fn keep_rules_later(store: &Store, scope: &Scope, kept: &AsKept, signed: &str) {
         };
         #[cfg(debug_assertions)]
         crate::extract::train_log::held("rules").await;
-        match store.forgotten_now(&scope, &read).await {
+        // Read at once, not with the sweep's shared reads: a rule waiting here holds up the scope's other notes, and is
+        // lost if the server stops.
+        let now = store.reads_apart(Duration::ZERO);
+        match now.forgotten_now(&scope, &read).await {
             Ok(gone) if gone.is_empty() => {}
             Ok(_) => return,
             Err(e) => return eprintln!("keep: {scope}: standing rules: {e:#}"),
