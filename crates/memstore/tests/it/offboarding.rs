@@ -5125,7 +5125,8 @@ async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
 
     for nth in 1.. {
         let tag = format!("xqcleared{nth}x");
-        seed(&plain, &initech, &tag).await;
+        // With no copy of the tables cleared before: a save on one is refused, to be sent again.
+        seed(&Store::new(served.inner.clone()), &initech, &tag).await;
         arm(memstore::offboard::LEDGER_TABLE, nth);
         memstore::offboard::purge_memory(&store, "initech")
             .await
@@ -8938,6 +8939,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
     assert_eq!(in_files("xqleftover"), Vec::<PathBuf>::new());
 
     // The import makes t2 again, with nothing of what was written under its name after the purge.
+    let lagging = Store::new(catalog.clone()); // with no copy of the tables purged
     lagging.ensure_scope(&t2).await.unwrap();
     let left = Episode::new("notes", b"xqimported the old t2 note", &["*"]);
     lagging.commit(&t2, "test", &[left], &[]).await.unwrap();

@@ -107,7 +107,7 @@ impl Store {
             Arc::new(StringArray::from_iter_values(days.iter().map(f)))
         };
         let now = now_micros();
-        crate::append(
+        let kept = crate::append(
             &*self.catalog(),
             &table,
             vec![
@@ -119,10 +119,11 @@ impl Store {
             ],
             crate::OnConflict::Recommit,
         )
-        .await
-        .context("keep usage by day")?;
+        .await;
+        // Failed too: its answer may have been lost, so the next read looks again.
         self.forget_missing(&ns, USAGE_DAYS);
         self.invalidate(&ns, USAGE_DAYS);
+        kept.context("keep usage by day")?;
         Ok(())
     }
 
