@@ -541,26 +541,43 @@ impl Record {
     }
 
     /// The block `first` at its newest version. One whose author reads it no more (forgotten by its episode's id, or
-    /// aged out) says which messages it held, each forgotten; one whose text is gone from storage isn't known.
+    /// aged out) says which messages it held, each forgotten; None where its text is gone from storage with it. One that
+    /// can't be read, or not whole (a folder's file while it is written over), is [`Busy`]: taken for gone, the next
+    /// message would start a block that knows of none forgotten before it.
     async fn block(&self, store: &Store, scope: &Scope, first: u64) -> Result<Option<Block>> {
         let Some(id) = self.versions(first).first() else {
             return Ok(None);
         };
-        let body = store
-            .episode_bodies(scope, vec![id.clone()])
-            .await?
-            .remove(id);
         let hidden = self.pinned.vis().is_gone(id);
-        if body.is_none() && !hidden {
-            anyhow::bail!("a block of a session can't be read now");
-        }
-        let mut b = body.as_deref().and_then(Block::parse);
-        if let Some(b) = b.as_mut().filter(|_| hidden) {
-            for seq in b.head.first..b.next() {
-                b.forget(seq);
+        for attempt in 0..3 {
+            if attempt > 0 {
+                wait(0).await;
             }
+            let body = match store.stored_body(scope, id).await {
+                Ok(Some(body)) => body,
+                Ok(None) if hidden => return Ok(None),
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("turns: a block of a session can't be read: {e:#}");
+                    continue;
+                }
+            };
+            // An episode's id says its source and its body.
+            let whole = |e: &Episode| Episode::sourced(&e.source, &body, &[]).episode_id == *id;
+            if !self.rows.get(id).is_none_or(whole) {
+                continue;
+            }
+            let Some(mut b) = Block::parse(&body) else {
+                continue;
+            };
+            if hidden {
+                for seq in b.head.first..b.next() {
+                    b.forget(seq);
+                }
+            }
+            return Ok(Some(b));
         }
-        Ok(b)
+        Err(Busy.into())
     }
 
     /// `b` as the next version of its document, dated `at` but past the version it replaces, which readers would go on

@@ -14584,6 +14584,19 @@ impl Store {
             .await)
     }
 
+    /// The body of episode `id` as storage holds it. None only where there is none: one that can't be read now is an error.
+    pub async fn stored_body(&self, scope: &Scope, id: &str) -> Result<Option<Vec<u8>>> {
+        let table = self.rows(&scope.namespace(), EPISODES).await?.table;
+        let (io, path) = (table.file_io(), body_path(&table, id));
+        with_retries(|| async {
+            if !io.exists(&path).await? {
+                return Ok(None);
+            }
+            Ok(Some(io.new_input(path.clone())?.read().await?.to_vec()))
+        })
+        .await
+    }
+
     /// [`Store::episode_bodies`] as a stream, in the order of `ids`, at most `at_once` read at a time: for a caller
     /// that keeps only part of each body and stops when it has enough (dropping the stream stops the reads under
     /// way), so what it holds is bounded by what it keeps, not by how many it asked for. An unreadable body is None.
