@@ -212,12 +212,16 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
 ```
 
 - **Forget** removes the person from the org and its teams, then deletes every episode they authored, every fact
-  citing one, and their quotes and closures, by rewriting each table so nothing is left in any snapshot or file.
+  citing one, and their quotes and closures, by rewriting each table so nothing is left in any snapshot, or in any file
+  a snapshot named.
   The search indexes are dropped and rebuilt. A tombstone records who forgot whom and how much went, never what.
 - **What forget can't find:** memory that doesn't name its author (episodes ingested from Slack, calls, email or
   a CRM). Those go with the source's own deletion (`POST /retract`) and a purge.
 - **Purge** deletes from storage what `POST /retract` hid and what aged out under retention.
   `set_settings {purge: true}` has the nightly window do it once hidden for `AMPUP_MEMORY_PURGE_GRACE` (7 days).
+- **Files no table names:** a save that is interrupted can leave a file that never became part of a table, and that file
+  can hold text from the save that stopped. No read reaches it, and a forget or a purge doesn't open or delete it.
+  `org delete` and a team's purge delete it with the tables.
 - A forget, a purge or a delete waits up to 75 seconds for an index update of that memory to stop, rewrites the tables,
   waits as long again if it has to, then deletes its search indexes until none of their files are left. Where the update
   is still running, only the index is left: the caller is told, the audit says unfinished, searches read the tables, and
