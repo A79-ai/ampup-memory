@@ -450,15 +450,15 @@ fn counted_cells(
     cells
 }
 
-/// Adds what machines sent to a `team_usage` answer ([`crate::team_usage`]): everyone's where the answer is
-/// everyone's (`everyone`), else `me`'s alone.
+/// Adds what machines sent to a `team_usage` answer ([`crate::team_usage`]): that of the
+/// people the answer is of (`of`, by their id).
 ///
 /// - Use (`use` cells) in place of what the person's sessions said of the same agent over the days a send covers
 ///   ([`counted_cells`]), so nothing is counted twice; the sessions of those days count as ones whose use is known
 ///   (`with_usage`). Where the sessions said more than the machine did (they ran on another, too), theirs stands.
 /// - `work`: `[day, kind, turns, tokens]`; `skills`: `[day, name, turns]`; `plans`; `local_at`, when their machine
 ///   last sent. Someone with no session in the window is added with none.
-pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, everyone: bool, me: &str) {
+pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, of: impl Fn(&str) -> bool) {
     let Some(first) = usage["first_day"]
         .as_str()
         .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
@@ -466,11 +466,7 @@ pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, everyone: bool, me: &str) 
         return;
     };
     let days = usage["days"].as_u64().unwrap_or_default() as u32;
-    let me = norm_id(me);
-    let rows = rows
-        .into_iter()
-        .filter(|r| everyone || r.person == me)
-        .collect();
+    let rows = rows.into_iter().filter(|r| of(&r.person)).collect();
     let mut people: Vec<(String, Person)> = read(rows, first, days).into_iter().collect();
     people.sort_by(|a, b| a.0.cmp(&b.0));
     for (user, p) in people {

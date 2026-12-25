@@ -1,7 +1,7 @@
 // Usage by person, as `/browse {op: "team_usage"}` answers it (crates/memstore/src/team_usage.rs): the cells it
 // sends, read into people whose use and runs a page narrows, groups and compares itself.
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, browse, keptBrowse } from "../memory/api";
+import { ApiError, browse, dropBrowse, keptBrowse } from "../memory/api";
 import { optionsOf, setOptions, useChoice, useOption } from "../memory/hashOptions";
 import type { Selection } from "../memory/types";
 import { harnessName, NAMES } from "./harness";
@@ -26,7 +26,11 @@ type PrCell = {
   ci_green: boolean | null;
 };
 export type Answer = {
-  of: "everyone" | "you";
+  of: "everyone" | "team" | "you";
+  /** `of: "team"`: whose people these are. */
+  team?: string;
+  /** What else the reader may ask for: everyone's, and which teams' people's. A server from before doesn't say. */
+  may?: { everyone: boolean; teams: string[] };
   days: number;
   /** When it was worked out (µs), which is where its window ends. */
   at: number;
@@ -106,7 +110,9 @@ export type Person = {
 export type Plan = { agent: string; plan?: string; used: number | null; per?: string; resets?: number; at: number };
 /** An answer as the pages read it: each dimension's names, most tokens first, and the cells pointing at them. */
 export type Book = {
-  of: "everyone" | "you";
+  of: Answer["of"];
+  team?: string;
+  may: NonNullable<Answer["may"]>;
   days: number;
   at: number;
   first: number;
@@ -259,6 +265,8 @@ export function bookOf(all: Answer): Book {
   const initials = initialsOf(names);
   return {
     of: a.of,
+    team: a.team,
+    may: { everyone: a.may?.everyone ?? a.of === "everyone", teams: a.may?.teams ?? [] },
     days: a.days,
     at: a.at,
     first: Date.parse(`${a.first_day}T00:00:00Z`),
@@ -484,11 +492,14 @@ export function useView() {
   const [model] = useOption("model");
   const [repo] = useOption("repo");
   const [harness] = useOption("agent");
+  const [of] = useOption("of");
   const on = useMemo<Narrowed>(
     () => ({ ...(model && { model }), ...(repo && { repo }), ...(harness && { harness }) }),
     [model, repo, harness],
   );
   return {
+    /** The team whose people the page is of; none, everyone's or the reader's own. */
+    of: of || undefined,
     days,
     setDays,
     /** As picked; none picked is the page's to say. */
@@ -506,14 +517,22 @@ export type View = ReturnType<typeof useView>;
 
 /** The options a move between these pages keeps. */
 const KEEP = ["days", "unit", "model", "repo", "agent"];
-/** A person's page, or two people's beside each other; with no person, the team's, or for `own` the reader's. What the
- * page is narrowed to goes with it, unless `plain`. */
-export function usageLink(user?: string, vs?: string, plain?: boolean, own?: boolean): string {
-  const now = optionsOf(location.hash);
-  const o = new URLSearchParams(plain ? [] : [...now].filter(([k]) => KEEP.includes(k)));
-  if (vs) o.set("vs", vs);
+const linkTo = (page: string, options: [string, string][]) => {
+  const o = new URLSearchParams(options);
   o.sort();
-  return `#/${user ? `usage/${encodeURIComponent(user)}` : own ? "usage" : "team-usage"}${o.size ? `?${o}` : ""}`;
+  return `#/${page}${o.size ? `?${o}` : ""}`;
+};
+/** A person's page, or two people's beside each other; with no person, everyone's. What the page is narrowed to goes
+ * with it, unless `plain`; the team it is of always does. */
+export function usageLink(user?: string, vs?: string, plain?: boolean): string {
+  const now = [...optionsOf(location.hash)].filter(([k]) => k === "of" || (!plain && KEEP.includes(k)));
+  return linkTo(user ? `usage/${encodeURIComponent(user)}` : "team-usage", vs ? [...now, ["vs", vs]] : now);
+}
+/** Whose usage to show: the reader's own, everyone's, or a team's people's. */
+export type Whose = "you" | "everyone" | { team: string };
+export function whoseLink(w: Whose): string {
+  const now = [...optionsOf(location.hash)].filter(([k]) => KEEP.includes(k));
+  return linkTo(w === "you" ? "usage" : "team-usage", typeof w === "object" ? [...now, ["of", w.team]] : now);
 }
 
 export type Loaded = {
@@ -527,10 +546,14 @@ const OLD_MS = 5 * 60_000;
 /** How long after it is asked for again, and how many times. */
 const AGAIN_MS = 15_000;
 const AGAIN = 4;
-/** Usage over the last `days`, its last answer shown while a fresh one is read. Not read while `on` is false. */
-export function useUsage(sel: Selection, days: number, on = true): Loaded {
+/** Whether an error says the reader may not read it: a team that isn't theirs is a 400. */
+const refusedBy = (e: Error | undefined, team?: string) =>
+  e instanceof ApiError && (team ? [400, 401, 403] : [401, 403]).includes(e.status);
+/** Usage over the last `days` (of `team`'s people, where one is given), its last answer shown while a fresh one is read. Not read while `on` is false. */
+export function useUsage(sel: Selection, days: number, team?: string, on = true): Loaded {
   const [turn, setTurn] = useState(0);
-  const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${days}`;
+  const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${days}:${team ?? ""}`;
+  const ask = { op: "team_usage", days, ...(team && { members_of: team }) };
   const [got, setGot] = useState<{ key: string; a?: Answer; error?: Error } | null>(null);
   const again = useRef({ key: "", n: 0 });
   useEffect(() => {
@@ -538,14 +561,22 @@ export function useUsage(sel: Selection, days: number, on = true): Loaded {
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (again.current.key !== key) again.current = { key, n: 0 };
-    browse<Answer>({ op: "team_usage", days }, sel).then(
+    browse<Answer>(ask, sel).then(
       (a) => {
         if (!live) return;
+        // A server from before teams answers what it was not asked for: that isn't the team's.
+        if (team && a.team !== team) {
+          dropBrowse(ask, sel);
+          return setGot({ key, error: new ApiError(400, "This server doesn't count usage by team yet.") });
+        }
         setGot({ key, a });
         if (Date.now() - a.at / 1000 > OLD_MS && again.current.n++ < AGAIN)
           timer = setTimeout(() => setTurn((n) => n + 1), AGAIN_MS);
       },
-      (error: Error) => live && setGot({ key, error }),
+      (error: Error) => {
+        if (refusedBy(error, team)) dropBrowse(ask, sel);
+        if (live) setGot({ key, error });
+      },
     );
     return () => {
       live = false;
@@ -554,8 +585,8 @@ export function useUsage(sel: Selection, days: number, on = true): Loaded {
   }, [key, on, turn]);
   const mine = got?.key === key ? got : null;
   // Someone no longer let to read it isn't left with what they read before.
-  const refused = mine?.error instanceof ApiError && [401, 403].includes(mine.error.status);
-  const a = on && !refused ? (mine?.a ?? keptBrowse<Answer>({ op: "team_usage", days }, sel)) : undefined;
+  const refused = refusedBy(mine?.error, team);
+  const a = on && !refused ? (mine?.a ?? keptBrowse<Answer>(ask, sel)) : undefined;
   const book = useMemo(() => (a ? bookOf(a) : undefined), [a]);
   return {
     book,

@@ -367,7 +367,7 @@ type Section =
 /** The pages under Home's Usage tab. */
 const USAGE: Section[] = ["usage", "team-usage", "person-usage"];
 /** The sections only the org's admins see. Advice is everyone's: a member sees the counts and their own sessions. */
-const ADMIN: Section[] = ["gaps", "branches", "owners", "team-usage", "person-usage"];
+const ADMIN: Section[] = ["gaps", "branches", "owners"];
 /**
  * The sections that show the org's schema (its types, on an entity or a proposal), so open only there: anywhere else it
  * is read only for the Studio's own sidebar's count beside Schema, which a host drawing the sections doesn't show.
@@ -388,8 +388,6 @@ const NEEDS: Partial<Record<Section, keyof Resolved>> = {
   gaps: "admin",
   branches: "admin",
   owners: "admin",
-  "team-usage": "admin",
-  "person-usage": "admin",
   review: "review",
   graph: "review",
   ask: "agent",
@@ -638,8 +636,8 @@ const SECTIONS: { group: string; items: Item[] }[] = [
   {
     group: "Impact",
     items: [
-      // What everyone's agents use and how it goes, person by person, and one person's page: an admin's Usage tab on
-      // Home, lit as Home.
+      // What everyone's agents use and how it goes, person by person, and one person's page: an org or team admin's
+      // Usage tab on Home, lit as Home.
       {
         id: "team-usage",
         label: "Team usage",
@@ -1163,17 +1161,20 @@ export function MemoryStudio({
     // `visible` is rebuilt every render: its key says when it changed.
   }, [navigationKey, onNavigation]);
 
-  // Home's two tabs. Usage is the reader's own; an admin's opens on everyone's, which is the whole org's alone.
+  // Home's two tabs. Usage opens on the reader's own; an org admin's on everyone's, or on the team picked. It is the
+  // whole org's to answer, whichever team is picked (`usageSel`).
+  const usageSel = useMemo<Selection>(() => ({ org: sel.org }), [sel.org]);
+  const usageAt: Focus = { kind: admin ? "team-usage" : "usage" };
   const has = (id: Section) => visible.some((g) => g.items.some((i) => i.id === id));
   const homeTabs = has("home") && has("usage") && (
     <nav className="hm-tabs" aria-label="Overview">
       {(
         [
           ["Overview", { kind: "home" }, section === "home"],
-          ["Usage", { kind: has("team-usage") && !sel.team ? "team-usage" : "usage" }, USAGE.includes(section)],
+          ["Usage", usageAt, USAGE.includes(section)],
         ] as [string, Focus, boolean][]
       ).map(([label, to, on]) => (
-        <a key={label} href={toHash(to)} aria-current={on ? "page" : undefined}>
+        <a key={label} href={`${toHash(to)}${to.kind === "team-usage" && sel.team ? `?of=${encodeURIComponent(sel.team)}` : ""}`} aria-current={on ? "page" : undefined}>
           {label}
         </a>
       ))}
@@ -1691,14 +1692,14 @@ export function MemoryStudio({
             ) : section === "team-usage" ? (
               <>
                 {homeTabs}
-                <TeamUsage key={selKey} sel={sel} />
+                <TeamUsage key={selKey} sel={usageSel} />
               </>
             ) : section === "usage" || section === "person-usage" ? (
               <>
                 {homeTabs}
                 <PersonUsage
                   key={selKey}
-                  sel={sel}
+                  sel={usageSel}
                   person={focus?.kind === "usage" ? focus.person : undefined}
                   me={me?.user}
                 />

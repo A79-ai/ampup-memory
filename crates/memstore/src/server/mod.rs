@@ -10547,7 +10547,11 @@ async fn handle(
         && let Some(who) = &who
     {
         let every_session = every_session(&store, &scope, who, &via, superuser).await;
-        let reader = crate::browse::Reader { who, every_session };
+        let reader = crate::browse::Reader {
+            who,
+            every_session,
+            teams: &[],
+        };
         let req: Value = serde_json::from_slice(&body).unwrap_or_default();
         if let Some(v) = Box::pin(home::at_once(
             &state, &store, &scope, reader, &via, superuser, &req,
@@ -12100,9 +12104,15 @@ async fn handle(
             });
         }
         let every_session = every_session(&store, &scope, &who, &via, superuser).await;
+        // A team's people's usage: only for the op that reads it, so no other op is handed a team.
+        let teams = match req["op"] == "team_usage" {
+            true => usage_teams(&store, &scope, &who, &via, every_session).await,
+            false => vec![],
+        };
         let reader = crate::browse::Reader {
             who: &who,
             every_session,
+            teams: &teams,
         };
         // Studio's Home: its numbers in one request (`home`).
         if req["op"] == "home" {
@@ -13183,6 +13193,52 @@ async fn every_session(
                 }),
             None => false,
         }
+}
+
+/// The teams whose people's usage (`team_usage`'s totals, never a session or its text) this caller may read: every
+/// team of the org for whoever reads everyone's sessions (`every_session`), else those they are an admin of
+/// (`set_team_admin`), signed in as themselves. On the org's own memory, and only while the org shows its people's
+/// activity. A team's people are those the directory itself holds in it: one a domain or a provider's group alone
+/// admits isn't known here (the admin reading is). The directory is read as it is now: someone who left the team, or
+/// is no longer its admin, is out at once. None where it can't be read.
+async fn usage_teams(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    every_session: bool,
+) -> Vec<crate::browse::UsageTeam> {
+    use crate::people::directory::{Directory, user_id};
+    let (true, Scope::Org | Scope::NamedOrg(_), Some(org)) =
+        (via.key.is_none(), scope, scope.org_name())
+    else {
+        return vec![];
+    };
+    let Ok(dir) = Box::pin(Directory::load(store)).await else {
+        return vec![];
+    };
+    if !dir.shows_activity(org) {
+        return vec![];
+    }
+    let Some(o) = dir.orgs.get(org) else {
+        return vec![];
+    };
+    o.teams
+        .iter()
+        .filter_map(|(name, members)| {
+            let leads = dir.is_team_admin(who.user(), via, org, name);
+            (every_session || leads).then(|| crate::browse::UsageTeam {
+                name: name.clone(),
+                people: members
+                    .iter()
+                    .filter(|m| dir.holds_member(m, org, Some(name)))
+                    .cloned()
+                    .chain(leads.then(|| who.user().to_string()))
+                    .map(|m| user_id(&m))
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 /// Whether `who` reads every member's traces in `scope`: a member of its org signed in as themselves

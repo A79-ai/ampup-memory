@@ -745,6 +745,7 @@ async fn week_kept(
             let reader = crate::browse::Reader {
                 who: &who,
                 every_session,
+                teams: &[],
             };
             week(&store, &session, reader, since).await
         }
@@ -1347,6 +1348,7 @@ async fn work_on(
             let reader = crate::browse::Reader {
                 who: &w.who,
                 every_session: w.every_session,
+                teams: &[],
             };
             let until = tokio::time::Instant::now() + wait;
             let parts = answer(

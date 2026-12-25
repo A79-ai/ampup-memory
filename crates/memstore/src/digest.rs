@@ -373,6 +373,7 @@ async fn lessons(
     let reader = crate::browse::Reader {
         who,
         every_session: false,
+        teams: &[],
     };
     let v = Box::pin(crate::lessons::run(store, &loaded.session, reader, &req)).await?;
     Ok(v["lessons"].as_array().cloned().unwrap_or_default())
