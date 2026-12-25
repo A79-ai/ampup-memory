@@ -11474,6 +11474,10 @@ async fn a_team_admin_changes_only_its_own_teams_context() {
 /// the facts alone) Dave gets #275's facts first; through `search_memory` (an agent's: what the query names, then
 /// the source text that matches, then the facts linked to it) he gets #275's own row first. Carol gets nothing of
 /// it by either, not a fact, a row or a line of its text, and is told memory mentions it nowhere she may read.
+///
+/// The same for a person a query calls by name (`Jane Roe` is `contact:jane_roe`), who has no record of her own to find:
+/// each reader gets her facts from the episodes they may read, and one whose every fact is Dave's is not there for
+/// Carol.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pull_requests_url_finds_it_only_for_its_readers() {
     let dir = tempfile::tempdir().unwrap();
@@ -11538,6 +11542,29 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         .from_episodes(&[&e]);
         f.quote = Some(if quotes_url { byline } else { heading }.as_str().into());
         facts.push(f);
+        episodes.push(e);
+    }
+    // Records whose text isn't indexed (as a CRM row's isn't), so only the names lead to their facts.
+    for (body, acl, said) in [
+        (
+            "xroeshared record",
+            "group:acme.all",
+            &[("contact:jane_roe", "xroetitle")][..],
+        ),
+        (
+            "xroeprivate record",
+            "user:dave@acme.com",
+            &[
+                ("contact:jane_roe", "xroeleaving"),
+                ("contact:ann_poe", "xpoetitle"),
+            ],
+        ),
+    ] {
+        let mut e = Episode::new(&format!("note:{body}"), body.as_bytes(), &[acl]);
+        e.index_text = false;
+        for (entity, value) in said {
+            facts.push(Fact::new(entity, "title", value).from_episodes(&[&e]));
+        }
         episodes.push(e);
     }
     store
@@ -11665,6 +11692,59 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         note.contains("Nothing in memory mentions"),
         "carol is told memory mentions {asked} nowhere she may read: {note:?}"
     );
+    // By name: each reader's own of what is said about the person, by both routes and both formats.
+    for (user, query, sees, not) in [
+        (
+            "dave@acme.com",
+            "What is Jane Roe's title?",
+            &["xroetitle", "xroeleaving"][..],
+            &[][..],
+        ),
+        (
+            "dave@acme.com",
+            "What is Ann Poe's title?",
+            &["xpoetitle"],
+            &[],
+        ),
+        (
+            "carol@acme.com",
+            "What is Jane Roe's title?",
+            &["xroetitle"],
+            &["xroeleaving", "xroeprivate"],
+        ),
+        (
+            "carol@acme.com",
+            "What is Ann Poe's title?",
+            &[],
+            &["xpoetitle", "ann_poe", "xroeprivate"],
+        ),
+    ] {
+        let token = id_token(&issuer, user);
+        let (_, studio) = post(
+            &format!("{url}/search?org=acme"),
+            &token,
+            &json!({"data": [[0, query, 10]]}),
+        )
+        .await;
+        let mut answers = vec![studio];
+        for format in ["text", "json"] {
+            let args = json!({"query": query, "format": format});
+            let (_, raw) = mcp_call(&url, "?org=acme", &token, "search_memory", args).await;
+            let (text, err) = tool_text(&raw);
+            assert!(!err, "{user} asking {query:?}: {text}");
+            answers.push(text);
+        }
+        for a in &answers {
+            assert!(
+                sees.iter().all(|x| a.contains(x)),
+                "{user} asking {query:?} should read {sees:?}: {a}"
+            );
+            assert!(
+                !not.iter().any(|x| a.contains(x)),
+                "{user} asking {query:?} read what they may not ({not:?}): {a}"
+            );
+        }
+    }
 }
 
 /// The reply [`replay_model`] gives every call.

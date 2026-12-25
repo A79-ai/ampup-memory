@@ -18492,8 +18492,8 @@ fn search_options(v: &Value) -> std::result::Result<SearchOptions, String> {
 /// `/search` (`universal`), with its options or without: what the query names (`named`, each its own row, first);
 /// on the first page the items of the hybrid list (`passages`: a pull request, a ticket, a thread, a session, an advice note, a skill,
 /// found by its text's words or meaning), each with its `kind` and `title`; and the facts of the graph list (`hits`:
-/// those of, and one link from, what the query names, else what the first items are about, that no item's episode
-/// already says), each naming its first episode's source and the kind of source that is (`source_kind`: `slack`,
+/// those of, and one link from, what the query names, else what the first items are about, that no item's excerpt
+/// already states), each naming its first episode's source and the kind of source that is (`source_kind`: `slack`,
 /// `github`, `advice`, …). The items are cut at the step in their hybrid scores (`universal::cut`) and shown first;
 /// `groups` names what the query names, then the items' kinds in order of their first row, then `fact`, and `counts`
 /// how many rows of each the answer has. `kinds` narrows the rows to those kinds, and
@@ -19000,10 +19000,11 @@ async fn facts(
             }),
             Err(hybrid) => hybrid(about),
         };
-        let (found, mut items) =
+        let (mut found, mut items) =
             universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
         crate::phases::mark("hybrid and graph lists");
-        universal::cut(&reads, &found, &mut items);
+        let rows = items.len();
+        universal::cut(&reads, query, &named.items, rows, &mut found, &mut items);
         if !first {
             items.clear();
         }
@@ -19015,6 +19016,7 @@ async fn facts(
             from,
         },
         mut missed,
+        ..
     } = gathered;
     // In a session of the holdout arm, nothing that rests on the team's shared notes alone ([`TeamNotes`]).
     if let Some(t) = team {
@@ -21022,7 +21024,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     nothing can check goes stale within a day. The source text that matches the query, by its words \
                     or its meaning, comes first, an episode a line with its best line; the results after it hold \
                     the facts about, and one link from, what the query names, else what the best matches are about, \
-                    that no episode shown already says. Then the full ids of the episodes cited (get_episode \
+                    that no line of source text shown already states. Then the full ids of the episodes cited (get_episode \
                     reads one), and a cursor when there are more results. When the query names something (a product, a code like AI-VeriSim \
                     or 5G) that nothing in memory mentions, the answer says so: memory holds no answer about \
                     it. format \"json\" returns the facts one by one instead, with fact ids, scores and \

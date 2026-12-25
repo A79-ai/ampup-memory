@@ -9,10 +9,11 @@
 //!    passage: a pull request, a ticket, a thread, a session, an advice note, a skill. A match on meaning alone
 //!    counts. Advice and skills are kept as documents whose text is indexed, so source text finds them, and up to
 //!    [`NOTES`] more of them are searched for apart; their working files (indexes, graphs, candidates) are left out.
-//! 3. The graph list ([`lists`], `fact_search::walk`): the facts of, and one link from, the entities the query names, else
-//!    from the entities the first [`WALK_FROM`] hybrid rows are about, at most [`GRAPH_ROWS`], less any fact whose
-//!    source episode is already a hybrid row. This is where a general search's facts come from: a fact that only
-//!    matches the query's words or meaning is not a row of its own, its episode is.
+//! 3. The graph list ([`lists`], `fact_search::walk`): the facts of, and one link from, the entities the query names by
+//!    number or id, else those it calls by name ([`called`]: `Jane Roe` is `contact:jane_roe`) and those the first
+//!    [`WALK_FROM`] hybrid rows are about, at most [`GRAPH_ROWS`], less any fact a shown row's excerpt already states
+//!    ([`states`]). This is where a general search's facts come from: a fact that only matches the query's words or
+//!    meaning is not a row of its own, its episode is.
 //!
 //! Then the hybrid rows are cut at the steep drop in their own scores, if there is one ([`cut`]): the hybrid
 //! search's fused score, in its order. No model rates a row. The graph rows are all kept, in the walk's order, after
@@ -105,11 +106,12 @@ impl Item {
 /// (`fact_search::walk`), in the walk's order.
 ///
 /// The walk starts from the entities the query names (`named`), and then runs beside the hybrid search; else from
-/// the entities the first [`WALK_FROM`] hybrid rows are about, in the hybrid search's own order. Before the hybrid
-/// list is cut ([`cut`]), a fact whose source episode is a hybrid row is left out, whichever hybrid row it is: that
-/// episode's row already says it. Then the graph list is cut to [`GRAPH_ROWS`]. A hybrid row that the query names
-/// is left out too: it is a named row already. `facts`: whether the search asks for facts; if not, nothing is
-/// walked.
+/// the entities the query calls by name ([`called`], looked up beside the hybrid search), then those the first
+/// [`WALK_FROM`] hybrid rows are about, in the hybrid search's own order. A name is only a likely match, so it adds to
+/// where the walk starts and never replaces it. The facts of what the query names or calls come first in the graph list,
+/// then the rest, each in the walk's order. A hybrid row that the query names is left out: it is a named row
+/// already. Which facts the rows already say is decided once the rows shown are known ([`cut`]). `facts`: whether the
+/// search asks for facts; if not, nothing is walked.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn lists(
     reads: &Reads,
@@ -124,36 +126,37 @@ pub(super) async fn lists(
     let walk = |origins: Vec<String>| async move {
         fact_search::walk(reads, store, who, plan, rank, &origins).await
     };
-    let (mut items, found) = match facts && named.entities.is_empty() {
+    let (mut items, found, asked) = match facts && named.entities.is_empty() {
         true => {
-            let items = hybrid.await;
-            let mut origins: Vec<String> = vec![];
+            let (items, called) = tokio::join!(hybrid, called(reads, store, who, plan.query));
+            crate::phases::mark("hybrid list and names");
+            let mut origins = called.clone();
             for e in items.iter().take(WALK_FROM).flat_map(|i| &i.about) {
                 if !origins.contains(e) {
                     origins.push(e.clone());
                 }
             }
             let found = walk(origins).await;
-            (items, found)
+            (items, found, called)
         }
         false => {
             let origins = match facts {
                 true => named.entities.clone(),
                 false => vec![],
             };
-            tokio::join!(hybrid, walk(origins))
+            let (items, found) = tokio::join!(hybrid, walk(origins.clone()));
+            (items, found, origins)
         }
     };
     let mut found = found?;
     crate::phases::mark("graph walk");
-    let shown: HashSet<&str> = items.iter().map(|i| i.episode_id.as_str()).collect();
-    let said = |f: &crate::Fact| f.source_episodes.iter().any(|e| shown.contains(e.as_str()));
-    found.hits.items.retain(|h| !said(&h.fact));
-    // A kept fact's group (its entity's other facts from the same sources) leaves the same ones out.
-    for h in &mut found.hits.items {
-        h.group.retain(|f| !said(f));
-    }
-    found.hits.items.truncate(GRAPH_ROWS);
+    // What the query asks about, before what is only linked to it or to the rows: a page has room for few entities, and
+    // a person with one fact is outranked by any account with hundreds. The walk's order is kept within each.
+    found
+        .hits
+        .items
+        .sort_by_key(|h| !asked.iter().any(|e| *e == *h.fact.entity));
+    found.asked = asked;
     items.retain(|i| !named.items.iter().any(|n| n.episode_id == i.episode_id));
     Ok((found, items))
 }
@@ -161,10 +164,23 @@ pub(super) async fn lists(
 /// Cuts a general search's hybrid rows (`items`, in the hybrid search's order) at the steep drop in their scores
 /// ([`step_cut`]), if there is one: the hybrid search's own fused scores ([`scaled`]). The rows that score at least
 /// the lowest one above the drop are kept, in the order found; all of them where the scores have no such drop. The
-/// advice notes and skills searched apart are cut by the same score. No model rates a row. The graph rows (`found`)
-/// are all kept, in the walk's order, after the hybrid rows; they are noted as what the read returned
-/// (`Reads::served`). Named rows are never cut: they come first, always kept.
-pub(super) fn cut(reads: &Reads, found: &fact_search::Found, items: &mut Vec<Item>) {
+/// advice notes and skills searched apart are cut by the same score. No model rates a row. Named rows are never cut:
+/// they come first, always kept.
+///
+/// Then the graph rows (`found`), in the order of [`lists`], after the hybrid rows: a fact that an excerpt the answer shows
+/// already states is left out ([`states`]), and at most [`GRAPH_ROWS`] are kept, noted as what the read returned
+/// (`Reads::served`). Only the rows shown count: the `named` ones and the first `rows` of `items`. A fact whose episode
+/// was cut, or is shown by a part that says something else, is said nowhere else in the answer. A fact about what the
+/// query asks for is never left out: it is the answer, and the text answer may show another line of its episode than the
+/// excerpt read here (`super::cards` picks the best unit of the whole episode).
+pub(super) fn cut(
+    reads: &Reads,
+    query: &str,
+    named: &[Item],
+    rows: usize,
+    found: &mut fact_search::Found,
+    items: &mut Vec<Item>,
+) {
     let mut sorted: Vec<f64> = items.iter().map(|i| scaled(i.score)).collect();
     sorted.sort_by(|a, b| b.total_cmp(a));
     let keep = step_cut(&sorted);
@@ -179,7 +195,51 @@ pub(super) fn cut(reads: &Reads, found: &fact_search::Found, items: &mut Vec<Ite
             sorted.len()
         );
     }
-    reads.served(&found.hits.items);
+    let mut excerpts: HashMap<&str, String> = HashMap::new();
+    for i in named.iter().chain(items.iter().take(rows)) {
+        let text = super::best_window(&i.text, query, super::cards::SNIPPET_CHARS);
+        excerpts.insert(&i.episode_id, spaced(&text));
+    }
+    let asked = std::mem::take(&mut found.asked);
+    let said = |f: &crate::Fact| {
+        !asked.iter().any(|e| *e == *f.entity)
+            && f.source_episodes
+                .iter()
+                .filter_map(|e| excerpts.get(e.as_str()))
+                .any(|text| states(text, f))
+    };
+    let hits = &mut found.hits.items;
+    hits.retain(|h| !said(&h.fact));
+    // A kept fact's group (its entity's other facts from the same sources) leaves the same ones out.
+    for h in hits.iter_mut() {
+        h.group.retain(|f| !said(f));
+    }
+    hits.truncate(GRAPH_ROWS);
+    reads.served(hits);
+}
+
+/// `text`'s words in lower case, one space around each: what a phrase is looked for in whole.
+fn spaced(text: &str) -> String {
+    let mut out = String::from(" ");
+    for w in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        out.extend(w.chars().flat_map(char::to_lowercase));
+        out.push(' ');
+    }
+    out
+}
+
+/// Whether an excerpt ([`spaced`]) states `f`: it holds the fact's value whole, and either its entity's name or the
+/// fact's quote. The value alone is not enough: `yes`, `2` or a title says nothing of whom it is about.
+fn states(excerpt: &str, f: &crate::Fact) -> bool {
+    let holds = |text: &str| {
+        let text = spaced(text);
+        text.len() > 1 && excerpt.contains(&text)
+    };
+    let name = f.entity.split_once(':').map_or(&*f.entity, |(_, k)| k);
+    holds(&f.value) && (holds(name) || f.quote.as_deref().is_some_and(holds))
 }
 
 /// A hybrid row's fused score (the sum of `1 / (search::RRF_K + rank)` over the keyword and the meaning rankings it
@@ -372,6 +432,128 @@ impl About {
                 title: i.title.clone(),
             })
     }
+}
+
+/// Entity types a single word names (`Acme`): people, companies and deals. A word of any other type's name is mostly
+/// just a word (`search`, `billing`).
+const PARTIES: [&str; 11] = [
+    "person",
+    "contact",
+    "rep",
+    "account",
+    "company",
+    "customer",
+    "organization",
+    "deal",
+    "competitor",
+    "lead",
+    "stakeholder",
+];
+/// The other types a name of several words, or one written as an id's key (`billing_rollout`), is looked up in, beside
+/// those the scope's schemas declare.
+const THINGS: [&str; 8] = [
+    "topic", "feature", "project", "product", "meeting", "repo", "task", "finding",
+];
+/// Words of a query read for names, and of one name, at most: a prompt of pages is searched, not looked up.
+const CALLED_WORDS: usize = 40;
+const NAME_WORDS: usize = 6;
+
+/// The names `query` may call an entity by, longest first: each run of up to [`NAME_WORDS`] of its words that neither
+/// starts nor ends in a word that says nothing (`the`, `of`), as where its words start and end and the keys an entity
+/// of that name has (`Jane Roe` is `jane_roe`; an email address is also its own key).
+fn runs(query: &str) -> Vec<(std::ops::Range<usize>, Vec<String>)> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .take(CALLED_WORDS)
+        .map(|w| {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+            let w = w.strip_suffix("'s").or(w.strip_suffix("’s")).unwrap_or(w);
+            w.to_lowercase()
+        })
+        .collect();
+    // A word that says something: `search::informative`, or a number (a name may end in one).
+    let says =
+        |w: &str| search::informative(w) || w.bytes().all(|b| b.is_ascii_digit()) && !w.is_empty();
+    let mut out = vec![];
+    for n in (1..=NAME_WORDS.min(words.len())).rev() {
+        for (i, run) in words.windows(n).enumerate() {
+            if !says(&run[0]) || !says(&run[n - 1]) || (n == 1 && run[0].chars().count() < 3) {
+                continue;
+            }
+            let key = slug(&run.join(" ")).replace('-', "_");
+            if key.is_empty() || key.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+                continue;
+            }
+            let mut keys = vec![key];
+            if n == 1 && run[0].contains('@') {
+                keys.push(run[0].clone());
+            }
+            out.push((i..i + n, keys));
+        }
+    }
+    out
+}
+
+/// The entities `query` calls by name that the reader may read, longest name first: `Jane Roe's title` calls
+/// `contact:jane_roe`, `the Acme renewal` calls `account:acme`. An entity's name is its id's key, so this looks up ids:
+/// no list of names is read, and one known only by another name (an alias) isn't found. A name within a longer one that
+/// was found (`Jane` in `Jane Roe`) names nothing of its own. A lookup that fails finds none: the search still runs.
+async fn called(reads: &Reads, store: &Store, who: &Principal, query: &str) -> Vec<String> {
+    let runs = runs(query);
+    let mut types: Vec<&str> = PARTIES.iter().chain(&THINGS).copied().collect();
+    for s in reads.sessions() {
+        for t in s.vis().schema.iter().flat_map(|s| s.types.keys()) {
+            if !types.contains(&t.as_str()) {
+                types.push(t);
+            }
+        }
+    }
+    let ids = |(at, keys): &(std::ops::Range<usize>, Vec<String>)| -> Vec<String> {
+        let whole = at.len() > 1 || keys[0].contains('_');
+        let types = match whole {
+            true => &types[..],
+            false => &types[..PARTIES.len()],
+        };
+        keys.iter()
+            .flat_map(|k| types.iter().map(move |t| format!("{t}:{k}")))
+            .collect()
+    };
+    let asked: Vec<String> = runs.iter().flat_map(ids).collect();
+    if asked.is_empty() {
+        return vec![];
+    }
+    let read = reads
+        .read_in(store, who, search::Col::Entity, &asked, Some(i64::MAX))
+        .await;
+    let known: HashSet<String> = match read {
+        Ok(facts) => facts.into_iter().map(|f| f.entity.to_string()).collect(),
+        Err(e) => {
+            eprintln!("search: names: {}", super::writer::redacted(&e));
+            return vec![];
+        }
+    };
+    let mut out: Vec<String> = vec![];
+    let mut taken: Vec<std::ops::Range<usize>> = vec![];
+    for run in &runs {
+        if taken
+            .iter()
+            .any(|t| t.start <= run.0.start && run.0.end <= t.end)
+        {
+            continue;
+        }
+        let found: Vec<String> = ids(run).into_iter().filter(|i| known.contains(i)).collect();
+        if !found.is_empty() {
+            taken.push(run.0.clone());
+            out.extend(
+                found
+                    .into_iter()
+                    .filter(|e| !out.contains(e))
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    out.truncate(NAMED_MAX * 2);
+    out
 }
 
 /// What `query` names exactly, as far as the reader may read it:

@@ -121,9 +121,11 @@ answers with three lists, in this order:
   of the query's words, each counted once. Up to 5 advice notes and skills are searched for apart and added to
   the 50. An episode that matches only in meaning is a row like any other. Working files (an index, a skill's
   graph, a connector's state) are never rows.
-- **The graph list** (`hits`). Facts about, and one link from, the entities the query names, or, when it names none, the
-  entities the hybrid list's first 5 rows are about: at most 20, less every fact that cites an episode the hybrid
-  list already holds. Facts that only match the query's words or meaning are not part of this answer.
+- **The graph list** (`hits`). Facts about, and one link from, the entities the query names by number or id, or, when it
+  names none that way, the entities it calls by name (`Jane Roe` is `contact:jane_roe`; a single word calls only a
+  person, a company or a deal) and those the hybrid list's first 5 rows are about: at most 20, less every fact whose
+  value a shown row's excerpt already states. Facts that only match the query's words or meaning are not part of this
+  answer.
 
 No model rates the rows. The hybrid rows come in the hybrid search's order and are cut at the one steep drop in
 their scores, if there is one. A row's score is the hybrid search's own: the reciprocal-rank fusion of its keyword
