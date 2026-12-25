@@ -892,6 +892,7 @@ pub async fn local_dir(dir: &std::path::Path) -> Result<Arc<dyn Catalog>> {
     };
     let warehouse = format!("file://{}", dir.join("warehouse").display());
     let moved = Moved::of(&dir, &warehouse, &saved)?;
+    moved.clear_writing()?;
     let mut warehouses = moved.from.clone();
     warehouses.push(warehouse.clone());
     let recorded = saved.warehouses != warehouses;
@@ -977,6 +978,17 @@ impl Moved {
             now: now.to_string(),
             from,
         })
+    }
+
+    /// Where a file's bytes are written before they take its name ([`replace_file`]): in the warehouse, so on its disk.
+    fn writing(&self) -> std::path::PathBuf {
+        std::path::Path::new(self.now.trim_start_matches("file://")).join(".writing")
+    }
+
+    /// Deletes what a write that never finished left in [`Moved::writing`].
+    fn clear_writing(&self) -> iceberg::Result<()> {
+        let dir = self.writing();
+        clear_writing(&dir).map_err(|e| io_error(format!("clear {}", dir.display()), e))
     }
 
     fn props(&self) -> HashMap<String, String> {
@@ -1077,8 +1089,63 @@ impl StorageFactory for LocalStorageFactory {
     }
 }
 
-/// A local store's files, each at its path under the store's directory now ([`Moved::reach`]); a path outside it
-/// is refused.
+/// The files [`replace_file`] is writing now.
+static WRITING: LazyLock<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>> =
+    LazyLock::new(Default::default);
+
+/// Puts `bytes` at `to` in one step: written under a name of its own in `writing`, on the same disk, and renamed. A
+/// reader finds the file as it was or as it is now, whole.
+fn replace_file(
+    writing: &std::path::Path,
+    to: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(writing)?;
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let part = writing.join(uuid::Uuid::new_v4().to_string());
+    WRITING.lock().unwrap().insert(part.clone());
+    let done = std::fs::write(&part, bytes).and_then(|()| {
+        #[cfg(debug_assertions)]
+        tokio::runtime::Handle::current()
+            .block_on(crate::pause_here("pause_before_rename"))
+            .map_err(std::io::Error::other)?;
+        std::fs::rename(&part, to)
+    });
+    if done.is_err() {
+        // What can't be deleted now goes with the next delete or start ([`clear_writing`]).
+        let _ = std::fs::remove_file(&part);
+    }
+    WRITING.lock().unwrap().remove(&part);
+    done
+}
+
+/// Deletes the files in `writing` that no write under way here is of: one process has a local store ([`own`]).
+fn clear_writing(writing: &std::path::Path) -> std::io::Result<()> {
+    let files = match std::fs::read_dir(writing) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        files => files?,
+    };
+    for file in files {
+        let path = file?.path();
+        if WRITING.lock().unwrap().contains(&path) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn io_error(what: String, e: std::io::Error) -> iceberg::Error {
+    iceberg::Error::new(iceberg::ErrorKind::Unexpected, what).with_source(e)
+}
+
+/// A local store's files, each at its path under the store's directory now ([`Moved::reach`]), replaced in one step
+/// ([`replace_file`]); a path outside it is refused.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MovedStorage {
     moved: Moved,
@@ -1105,23 +1172,33 @@ impl Storage for MovedStorage {
     }
 
     async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
-        self.inner.write(&self.moved.reach(path)?, bs).await
+        let path = self.moved.reach(path)?;
+        let to = std::path::PathBuf::from(path.trim_start_matches("file://"));
+        let writing = self.moved.writing();
+        // One step that no caller can leave halfway: a future dropped meanwhile doesn't stop it.
+        let done = tokio::task::spawn_blocking(move || replace_file(&writing, &to, &bs)).await;
+        done.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            .map_err(|e| io_error(format!("write {path}"), e))
     }
 
+    // In parts, for a table's new files: each has a name of its own, which no reader knows until the table names it.
     async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn FileWrite>> {
         self.inner.writer(&self.moved.reach(path)?).await
     }
 
     async fn delete(&self, path: &str) -> iceberg::Result<()> {
+        self.moved.clear_writing()?;
         self.inner.delete(&self.moved.reach(path)?).await
     }
 
     async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
+        self.moved.clear_writing()?;
         self.inner.delete_prefix(&self.moved.reach(path)?).await
     }
 
     async fn delete_stream(&self, paths: BoxStream<'static, String>) -> iceberg::Result<()> {
         use futures::StreamExt;
+        self.moved.clear_writing()?;
         // A path outside the store is never deleted.
         let moved = self.moved.clone();
         let here = paths.filter_map(move |p| std::future::ready(moved.here(&p)));
