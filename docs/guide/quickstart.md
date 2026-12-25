@@ -7,12 +7,14 @@ one machine with no cloud account.
 
 ```bash
 uv tool install ampup-memory-cli      # or: pipx install ampup-memory-cli, or pip install ampup-memory-cli
+ampup-memory install                  # download the server now (70 to 90 MB, once)
 ```
 
 That installs `ampup-memory` (server and CLI) and `ampup-memory-client` on your `PATH` from
-[`ampup-memory-cli`](https://pypi.org/project/ampup-memory-cli/) on PyPI, a wheel per platform holding the two
-binaries (no Python code runs). `uv tool upgrade ampup-memory-cli` updates them. To try it without installing
-anything, `uvx --from ampup-memory-cli ampup-memory serve --local` runs step 2.
+[`ampup-memory-cli`](https://pypi.org/project/ampup-memory-cli/) on PyPI. The server is larger than PyPI
+allows, so `ampup-memory install` fetches it from the matching GitHub release and checks its sha256; skip it and the first
+`serve --local` does the same, answering on its port only once the download is done. `uv tool upgrade ampup-memory-cli`
+updates them. To try it without installing anything, `uvx --from ampup-memory-cli ampup-memory serve --local` runs step 2.
 
 ### Or with the installer
 
@@ -43,7 +45,7 @@ cargo install --locked --path crates/memstore-client --root ~/.local   # ampup-m
 ## 2. Run it
 
 ```bash
-ampup-memory serve --local
+AMPUP_MEMORY_LLM=claude ampup-memory serve --local    # its model calls run through the Claude Code you're signed in to
 # ampup-memory: serving memory_org from ~/.ampup-memory on http://127.0.0.1:8080/mcp (as group:local)
 ```
 
@@ -65,14 +67,10 @@ Open http://127.0.0.1:8080/studio/ (the port you serve on), or run `ampup-memory
 browser: the Studio browses and searches what the local server keeps. Only `serve --local` serves it, to this
 machine alone.
 
-With a coding agent's hooks (the Claude Code plugin, or `ampup-memory hooks install`) you needn't do either: where no
-team server is named, a session's start runs `ampup-memory serve --local --background` when nothing answers on
-port 8080 ([coding-agents.md](coding-agents.md#claude-code); `AMPUP_MEMORY_AUTOSTART=0` turns it off). Where no
-model is saved yet, that first start saves the one the agent's environment names in `~/.ampup-memory/llm.json`, as
-`service install` does.
+A coding agent's hooks use this server when it answers on port 8080, but start it only in [personal mode](personal.md).
 
-With no model key, the server stores and searches but extracts, compiles and learns nothing. To turn the model work
-on, start it with a key:
+Without a model the server still stores and searches, but gives no advice. In place of `AMPUP_MEMORY_LLM=claude` you can use Codex
+(`AMPUP_MEMORY_LLM=codex`) or a key:
 
 ```bash
 OPENROUTER_API_KEY=... ampup-memory serve --local
@@ -144,16 +142,25 @@ extracted any. Over MCP, `search_memory` shows the same.
 ## 5. Connect an agent
 
 ```bash
-claude mcp add --transport http ampup-memory http://localhost:8080/mcp
+# Claude Code
+claude plugin marketplace add A79-ai/ampup-memory
+claude plugin install ampup-memory@ampup-memory
+# Codex; then restart it, run /hooks and trust them
+ampup-memory-client hooks install --harness codex
+# the server it found, and how the last hook went
+ampup-memory-client doctor
 ```
 
+These install the hooks, which record each session and hand the agent advice at its start, and the MCP server. For the MCP tools
+only, without the hooks: `claude mcp add --transport http ampup-memory http://localhost:8080/mcp`, or
+`codex mcp add ampup-memory --url http://localhost:8080/mcp`. More agents: [coding-agents.md](coding-agents.md).
+
 The agent is offered `start_session`, `end_session`, `search_memory`, `get_episode`, `remember_memory` and
-`forget_memory`, plus `get_advice` once the server has a model. For hooks that drive the loop without the model
-choosing to, install the Claude Code plugin: [coding-agents.md](coding-agents.md).
+`forget_memory`, plus `get_advice` once the server has a model.
 
 ## 6. A first session and first advice
 
-Advice needs a model key (step 2). Without one, `POST /advice` answers 503.
+Advice needs the model from step 2. On a server started without one, `POST /advice` answers 503.
 
 ```bash
 curl -s localhost:8080/sessions -d '{"context": "deploy the billing service", "harness": "curl"}'
@@ -173,7 +180,8 @@ procedure before any runs exist. Notes sent to `/remember` are stored under the 
 `mcp:remember_memory:<caller>:<source>`, so this compiles every remembered note:
 
 ```bash
-OPENROUTER_API_KEY=... AMPUP_MEMORY_COMPILE_SOURCES=mcp:remember_memory: ampup-memory serve --local
+# with the server from step 2 stopped
+AMPUP_MEMORY_LLM=claude AMPUP_MEMORY_COMPILE_SOURCES=mcp:remember_memory: ampup-memory serve --local
 curl -s localhost:8080/remember --data-binary @- <<'EOF'
 {"source": "note:runbook", "body": "To deploy billing: run ./deploy.sh billing from CI, check /healthz, then post in #deploys."}
 EOF
@@ -205,7 +213,7 @@ Rules this example works around, on purpose:
 On a running `serve --local`, the same happens on its own: rewarded sessions and runs come in, and every 10 minutes
 the server learns once 10 new rewarded ones are waiting. See [advice.md](advice.md).
 
-Not verified end to end for this guide: the compile and learn steps above (they call a paid model). The build, the
+Not verified end to end for this guide: the learn step above (it calls a paid model). The compile step, the build, the
 server, `/remember`, the passage search, `/sessions`, `/sessions/end`, `/runs`, `/runs/reward`, `runs load` and the
 503 from `/advice` without a model were run against this tree.
 

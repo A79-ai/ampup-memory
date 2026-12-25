@@ -81,10 +81,8 @@ def fetch(release: dict, name: str, dest, progress: bool = False) -> str:
         with urllib.request.urlopen(url, timeout=60) as r:
             total = int(r.headers.get("Content-Length") or 0)
             done, shown = 0, -1
-            if progress:
-                size = f" ({total / 2**20:.0f} MiB)" if total else ""
-                where = tilde(os.path.join(state_dir(), "bin", release["tag"]))
-                say(f"downloading the {release['tag']} server{size} to {where}, once")
+            # A terminal gets one line rewritten at each percent; a file or a pipe gets a line at each 10%.
+            tty = sys.stderr.isatty()
             while True:
                 chunk = r.read(1 << 20)
                 if not chunk:
@@ -93,11 +91,13 @@ def fetch(release: dict, name: str, dest, progress: bool = False) -> str:
                 dest.write(chunk)
                 done += len(chunk)
                 percent = done * 100 // total if total else -1
-                if progress and total and sys.stderr.isatty() and percent != shown:
-                    shown = percent
-                    sys.stderr.write("\r")
-                    say(f"{percent}% of {total / 2**20:.0f} MiB", end="")
-            if progress and total and sys.stderr.isatty():
+                step = percent if tty else percent // 10 * 10
+                if progress and total and step != shown:
+                    shown = step
+                    if tty:
+                        sys.stderr.write("\r")
+                    say(f"{'' if tty else 'downloaded '}{step}% of {total / 2**20:.0f} MiB", end="" if tty else "\n")
+            if progress and total and tty:
                 sys.stderr.write("\n")
                 sys.stderr.flush()
     except urllib.error.HTTPError as e:
@@ -132,6 +132,12 @@ def install(release: dict, home: str) -> None:
     parent = os.path.dirname(home)
     os.makedirs(parent, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix=f".{release['tag']}.", dir=parent)
+    serving = sys.argv[1:2] == ["serve"]
+    if not os.environ.get("AMPUP_MEMORY_INSTALL_FROM"):
+        # Before the first request, which on a slow network can take a while: a log with nothing in it, and a port
+        # that refuses, read as a crash.
+        port = "; its port opens once this is done" if serving else ""
+        say(f"downloading the {release['tag']} server (70 to 90 MB) to {tilde(home)}, once{port}")
     try:
         sums = os.path.join(tmp, asset + ".sha256")
         with open(sums, "wb") as f:
@@ -171,7 +177,7 @@ def install(release: dict, home: str) -> None:
             # Another first run got there first: its binary is the same, checked as this one was.
             if not os.path.isfile(os.path.join(home, BIN)):
                 fail(f"couldn't put the server in {home}: {e}")
-        say(f"{release['tag']} matches its sha256; installed in {tilde(home)}")
+        say(f"{release['tag']} matches its sha256; installed in {tilde(home)}{'; starting it' if serving else ''}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -48,8 +48,8 @@ against the sha256 this package was built with, and keeps it in `~/.ampup-memory
 
 ```bash
 uv tool install ampup-memory-cli     # or: pipx install ampup-memory-cli, pip install ampup-memory-cli
+ampup-memory install                 # download the server now (else the first run does, before its port opens)
 ampup-memory serve --local           # a memory on this machine, MCP at http://127.0.0.1:8080/mcp
-ampup-memory install                 # optional: download the server now (a Dockerfile, CI), print its path
 ```
 
 Or with nothing installed: `uvx --from ampup-memory-cli ampup-memory serve --local`.
