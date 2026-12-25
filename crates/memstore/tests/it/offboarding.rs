@@ -7264,14 +7264,16 @@ async fn the_model_that_reads_runs_is_shown_nothing_forgotten() {
     let kept = files_with(log.path(), "xrunbacklate");
     assert!(kept.is_empty(), "in the training log: {kept:?}");
 
-    // The opening of its person's next session is shown beside a session. A sweep, with a session forgotten as the
-    // model is asked about another (`at`: what that one says, and the session): what the model was shown.
-    let mut asked = async |at: Option<(&str, &str)>| -> Vec<String> {
+    // The opening of its person's next session is shown beside a session. A sweep, with sessions forgotten as the
+    // model is asked about another (`at`: what that one says, and the sessions): what the model was shown.
+    let mut asked = async |at: Option<(&str, &[&str])>| -> Vec<String> {
         let mut shown = vec![];
         let answers = async {
             while let Some((body, go)) = reads.recv().await {
-                if let Some((_, id)) = at.filter(|(says, _)| body.contains(says)) {
-                    forget(id).await;
+                if let Some((_, ids)) = at.filter(|(says, _)| body.contains(says)) {
+                    for id in ids {
+                        forget(id).await;
+                    }
                 }
                 shown.push(body);
                 go.send(()).unwrap();
@@ -7299,7 +7301,7 @@ async fn the_model_that_reads_runs_is_shown_nothing_forgotten() {
     assert!(kept.is_empty(), "in the training log: {kept:?}");
     // Forgotten while the model reads the other: its verdict isn't kept, nor the call.
     let (before, upon) = (ended("before").await, ended("upon").await);
-    let shown = asked(Some(("xrunstaysbefore", &upon))).await;
+    let shown = asked(Some(("xrunstaysbefore", &[&upon]))).await;
     assert!(
         beside(&shown, "xrunstaysbefore", "xrunbackupon"),
         "{shown:?}"
@@ -7308,6 +7310,20 @@ async fn the_model_that_reads_runs_is_shown_nothing_forgotten() {
     assert!(!raven(v.clone()), "{v:?}");
     let kept = files_with(log.path(), "xrunbackupon");
     assert!(kept.is_empty(), "in the training log: {kept:?}");
+    // Forgotten after the sweep listed them, while the model reads the newest: it reads neither, and a later sweep reads
+    // what is left of them.
+    let (first, second) = (ended("first").await, ended("second").await);
+    let third = ended("third").await;
+    let shown = asked(Some(("xrunstaysthird", &[&second, &first]))).await;
+    assert!(!shown.is_empty() && raven(verdicts(&third).await));
+    for tag in ["xrunstayssecond", "xrunstaysfirst"] {
+        assert!(!shown.iter().any(|b| b.contains(tag)), "{tag}: {shown:?}");
+    }
+    let shown = asked(None).await.join("\n");
+    for name in ["first", "second"] {
+        let (stays, gone) = (format!("xrunstays{name}"), format!("xrunback{name}"));
+        assert!(shown.contains(&stays) && !shown.contains(&gone), "{shown}");
+    }
     // Forgotten before, of a session still open: it isn't shown.
     let (ahead, open) = (ended("ahead").await, opened("open").await);
     forget(&open).await;
