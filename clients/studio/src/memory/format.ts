@@ -207,6 +207,7 @@ export function sourceKind(source: string): SourceKind {
     return { kind: "crm", label: "CRM" };
   if (p === "github") return { kind: "code", label: "GitHub" };
   if (p === "gitlab") return { kind: "code", label: "GitLab" };
+  if (p === "git") return { kind: "code", label: "Git" };
   if (p === "granola") return { kind: "notes", label: "Notes" };
   if (p === "doc") return { kind: "doc", label: "Document" };
   if (p === "skill" || p === "aip") return { kind: "skill", label: "Skill" };
