@@ -5,6 +5,25 @@ it never depends on the model choosing to call a tool. The same hooks install in
 Factory Droid, Qwen Code, Hermes, Kiro, Devin, Cline, OpenCode, Kilo Code, Amp, Antigravity and OpenHands with one
 command; Continue, Zed and Goose get the MCP server and the skills, and Aider runs through `ampup-memory-client aider`.
 
+## Claude Code and Codex, with a local server
+
+```bash
+uv tool install ampup-memory-cli                      # or pipx install ampup-memory-cli
+ampup-memory install                                  # download the server (70 to 90 MB, once)
+AMPUP_MEMORY_LLM=claude ampup-memory serve --local --background    # or AMPUP_MEMORY_LLM=codex, or a key: models.md
+
+claude plugin marketplace add A79-ai/ampup-memory     # Claude Code
+claude plugin install ampup-memory@ampup-memory
+ampup-memory-client hooks install --harness codex     # Codex: hooks, MCP server, rules
+
+ampup-memory-client doctor                            # the server it found, and how the last hook went
+```
+
+Restart both. In Codex, run `/hooks` and trust AmpUp Memory's: it skips new hooks until you do, and `doctor` says so.
+With no `AMPUP_MEMORY_URL` and no sign-in, both agents find the server on port 8080; on a machine signed in to a hosted or
+team server they use that one. `claude mcp add` or `codex mcp add` alone adds the tools only: nothing
+records your sessions or hands the agent advice at its start.
+
 ## Claude Code
 
 1. Nothing to build: the plugin runs `ampup-memory-client`, a small binary (sign-in, hooks, MCP bridge), and
@@ -13,6 +32,7 @@ command; Continue, Zed and Goose get the MCP server and the skills, and Aider ru
 
    ```bash
    uv tool install ampup-memory-cli    # or pipx install ampup-memory-cli
+   ampup-memory install                # download the server now, or the first start does
    ```
 
    or with the installer (`AMPUP_MEMORY_INSTALL=client` for the client alone):
@@ -24,23 +44,24 @@ command; Continue, Zed and Goose get the MCP server and the skills, and Aider ru
    A client built from source (`cargo install --locked --path crates/memstore-client --root ~/.local`) also works;
    the plugin looks in `~/.local/bin` (where uv and pipx put commands too) first, then your `PATH`.
 
-2. Pick the server. With no server named and no sign-in, the memory is a local server on `http://127.0.0.1:8080`,
-   and you don't start it: a session's start runs `ampup-memory serve --local --background` when nothing answers
-   there, detached, and the session goes on at once (its memory is in `~/.ampup-memory`, its log in
-   `~/.ampup-memory/logs/serve.log`). Sessions starting together start one server. It runs until you stop it or the
-   machine restarts. `AMPUP_MEMORY_AUTOSTART=0` turns this off.
+2. Pick the server. With no server named and no sign-in, the memory is the local server answering on
+   `http://127.0.0.1:8080`. Start it before the session: `ampup-memory serve --local --background`, or
+   `ampup-memory service install` to keep it always on. With nothing answering there, a session's start asks you to sign in
+   to the hosted memory instead.
+
+   Only in [personal mode](personal.md) do you not start it: a session's start runs `ampup-memory serve --local
+   --background` when nothing answers there, detached, and the session goes on at once (its memory is in
+   `~/.ampup-memory`, its log in `~/.ampup-memory/logs/serve.log`). Sessions starting together start one server. It runs
+   until you stop it or the machine restarts. `AMPUP_MEMORY_AUTOSTART=0` turns this off.
 
    That needs the server, `ampup-memory`, which the plugin doesn't download (it fetches only the client): step 1's
    `uv tool install ampup-memory-cli` or installer puts it in place. Without it, a session's start says how to
    install it.
 
    It learns with the model kept in `~/.ampup-memory/llm.json`, readable by you alone, as `service install` keeps
-   it. Where none is saved yet, the first start saves the one the agent's environment names (`OPENROUTER_API_KEY`,
-   `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `AMPUP_MEMORY_LLM*`, in `service install`'s order) and the session's
-   start says which, never the key. A model saved before is never replaced, and the server itself never gets a key
-   in its environment. With no key in the environment it keeps and searches memory but learns nothing, and the
-   session's start says so: `OPENROUTER_API_KEY=... ampup-memory service save-model` saves one for the server's
-   next start. `OPENROUTER_API_KEY=... ampup-memory service install` keeps the server always on, at login too
+   it; a key found in the agent's environment is never adopted. With no model saved it keeps and searches memory but
+   learns nothing, and the session's start says so: `OPENROUTER_API_KEY=... ampup-memory service save-model` saves one
+   for the server's next start. `OPENROUTER_API_KEY=... ampup-memory service install` keeps the server always on, at login too
    (`ampup-memory service status` checks it, `ampup-memory service uninstall` stops it). To run it in a terminal
    instead: `OPENROUTER_API_KEY=... ampup-memory serve --local`.
 
@@ -169,7 +190,7 @@ The prompt hook records a rating command before it expands, so none of them cost
 
 | Variable | Default | What it does |
 |---|---|---|
-| `AMPUP_MEMORY_URL` | the CLI context's server, else `http://127.0.0.1:8080` | Where the memory is. |
+| `AMPUP_MEMORY_URL` | the CLI context's server, else a local server answering on `http://127.0.0.1:8080`, else (in the plugin) the hosted one | Where the memory is. |
 | `AMPUP_MEMORY_ORG` | the CLI context's org | The org, with `AMPUP_MEMORY_URL`. |
 | `AMPUP_MEMORY_TOKEN` | the CLI's sign-in | A bearer to send instead (an API key, for CI). |
 | `AMPUP_MEMORY_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory. |
@@ -179,7 +200,7 @@ The prompt hook records a rating command before it expands, so none of them cost
 | `AMPUP_MEMORY_RECALL` | first prompt | `every` recalls facts on every prompt. |
 | `AMPUP_MEMORY_QUICK_RATE` | on | `quiet`: `+` and `-` still rate the session, but Stop never says so. `off`: neither; a bare `+` or `-` goes to Claude. |
 | `AMPUP_MEMORY_INSTALL_DIR` | `~/.local/bin` | Where the plugin looks for `ampup-memory-client`, and a session's start for `ampup-memory`. |
-| `AMPUP_MEMORY_AUTOSTART` | on | `0`: a session's start never starts the local server. |
+| `AMPUP_MEMORY_AUTOSTART` | on | `0`: in [personal mode](personal.md), a session's start never starts the local server. |
 | `AMPUP_MEMORY_CLIENT_UPDATE` | on | `off` keeps the installed client, and plugin. |
 | `AMPUP_MEMORY_PLUGIN_UPDATE` | on | `off` keeps the installed Claude Code plugin. |
 
@@ -313,12 +334,14 @@ set these in the environment Claude Code starts in:
 
 ```bash
 ampup-memory-client hooks install --harness codex   # or any agent below; --dry-run first
-ampup-memory-client join <server> --org <org>      # or --api-key <key>, which needs no browser
+ampup-memory-client join <server> --org <org>      # a hosted or team server; a local one needs no sign-in
+ampup-memory-client doctor                         # the server, and how the last hook went
 ampup-memory-client hooks uninstall --harness codex
 ```
 
 The lightweight client does it all (`ampup-memory hooks install` too). Without `--url`, the hooks and the MCP entry
-(the command `ampup-memory-client mcp`) follow the client's sign-in, so `join` can come before or after. With
+(the command `ampup-memory-client mcp`) follow the client's sign-in, so `join` can come before or after (`--api-key <key>`
+signs in without a browser); with no sign-in they use a local server answering on port 8080. With
 `--url <server> [--org <org>]` they name that server instead. `--dry-run` prints the hooks block too, for an org-wide
 config.
 
@@ -374,7 +397,7 @@ turn of real work. The other agents have no way to keep a prompt from the model,
 last session from a terminal: `ampup-memory-client hook outcome good|bad [why]`.
 
 `ampup-memory setup <server> --org <org> [--harness codex,cursor] [--dry-run]` signs in and sets up every agent it
-finds in one go, then runs `ampup-memory doctor`.
+finds in one go, then runs `ampup-memory doctor`. It needs a server with sign-in: for a local one, run `hooks install` per agent.
 
 ## Cursor and VS Code in one click
 

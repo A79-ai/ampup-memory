@@ -5,7 +5,9 @@ answers with what it learned from earlier runs of that kind of task, or with a p
 documents; how the run went teaches the next answer.
 
 All of it needs a model. With no model configured, `get_advice` is not listed over MCP and `POST /advice` answers
-503 ("advice is routed by a model: this server has none").
+503. Sessions are still recorded. To turn advice on, stop the server and start it again with a model:
+`AMPUP_MEMORY_LLM=claude ampup-memory serve --local` (with the directory and port you started it with, if you gave
+any) uses the Claude Code you're signed in to. [models.md](models.md) has the other choices.
 
 ## Sessions
 

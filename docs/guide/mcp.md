@@ -6,8 +6,14 @@ command.
 
 ```bash
 ampup-memory serve --local
-claude mcp add --transport http ampup-memory http://localhost:8080/mcp
+claude mcp add --transport http ampup-memory http://localhost:8080/mcp    # Claude Code
+codex mcp add ampup-memory --url http://localhost:8080/mcp                # Codex
 ```
+
+`mcp add` adds the tools only: nothing records your sessions or hands the agent advice at its start.
+For the tools and the hooks, install the plugin in Claude Code, or run
+`ampup-memory-client hooks install --harness codex` for Codex,
+then check with `ampup-memory-client doctor` ([coding-agents.md](coding-agents.md#claude-code-and-codex-with-a-local-server)).
 
 For a server with sign-in, select the org and team with headers (`x-memstore-org`, `x-memstore-team`) or, for
 clients that can't set headers, on the URL: `https://memory.example.com/mcp?org=acme&team=sales`.

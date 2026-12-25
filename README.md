@@ -235,28 +235,40 @@ memory learns from prior outcomes.
 The memory is stored on your machine, in `~/.ampup-memory`. Secret-looking strings are redacted before a session is
 sent to it, and its model calls go through your own Claude Code.
 
-### 3. Keep it learning
+### 3. Keep it learning: Claude Code, Codex and other agents
 
-Install the Claude Code plugin, and every new session asks for advice at its start and teaches the memory at its end:
+Hooks make every new session ask for advice at its start and teach the memory at its end. With the server from step 2
+running, set up each agent you use, in a terminal:
 
-```text
-/plugin marketplace add A79-ai/ampup-memory
-/plugin install ampup-memory@ampup-memory
+```bash
+# Claude Code: the plugin (or, inside it: /plugin marketplace add ..., then /plugin install ...)
+claude plugin marketplace add A79-ai/ampup-memory
+claude plugin install ampup-memory@ampup-memory
+
+# Codex: the hooks, the MCP server and the rules. Then restart Codex, run /hooks and trust them: it skips them until you do
+ampup-memory-client hooks install --harness codex    # or cursor, gemini, copilot, ...
+
+# Check: the server it found, and how the last hook went
+ampup-memory-client doctor
 ```
+
+`codex mcp add` or `claude mcp add` alone adds the tools only: nothing records your sessions or hands the agent advice
+at its start. Both agents use the local server on port 8080, unless you signed this machine in to a hosted or
+team server (`ampup-memory-client join`): then they use that one. More: [Codex](https://docs.ampup.ai/ampup-memory/codex),
+[every agent](https://docs.ampup.ai/ampup-memory/coding-agents).
 
 In the Claude desktop app, `/plugin` opens its plugin settings instead: there, **Add** → **Add marketplace**, paste
 `https://github.com/A79-ai/ampup-memory`, and install **AmpUp Memory**. With the plugin, `/ampup-memory:index` runs the
-index step for you. The plugin starts the local server itself when nothing is running on port 8080
-(`AMPUP_MEMORY_AUTOSTART=0` turns that off). Other agents: [coding agents](https://docs.ampup.ai/ampup-memory/coding-agents).
+index step for you.
 
-Cursor or VS Code: one click adds the running server's MCP tools
+Cursor or VS Code: one click adds the running server's MCP tools, without the hooks
 ([for the hosted server, and the hooks](https://docs.ampup.ai/ampup-memory/coding-agents#cursor-and-vs-code-in-one-click)).
 
 [![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=ampup-memory&config=eyJ1cmwiOiJodHRwOi8vMTI3LjAuMC4xOjgwODAvbWNwIn0%3D)
 [![Add to VS Code](https://img.shields.io/badge/VS_Code-Add_AmpUp_Memory-0098FF?logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect/mcp/install?name=ampup-memory&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22http%3A%2F%2F127.0.0.1%3A8080%2Fmcp%22%7D)
 
-To keep the server running with no terminal open, install it as a background service (a LaunchAgent on macOS, a
-systemd user unit on Linux):
+The agents don't start the server. To keep it running with no terminal open, install it as a background service (a
+LaunchAgent on macOS, a systemd user unit on Linux):
 
 ```bash
 AMPUP_MEMORY_LLM=claude ampup-memory service install   # starts now, at login, and whenever it stops
@@ -276,10 +288,12 @@ only the plugin, and its Starter plan is free for 30 days
 
 ```bash
 uv tool install ampup-memory-cli     # or: pipx install ampup-memory-cli
+ampup-memory install                 # download the server now (70 to 90 MB, once)
 ```
 
-The server is larger than PyPI allows, so the first run downloads it from the matching GitHub release into
-`~/.ampup-memory/bin/` and checks it against the sha256 the package was built with.
+The server is larger than PyPI allows, so `ampup-memory install` downloads it from the matching GitHub release into
+`~/.ampup-memory/bin/` and checks it against the sha256 the package was built with. Skip it and the first
+`serve --local` does the same, answering on its port only once the download is done.
 
 **Windows.** Releases include the client for Windows, and the Claude Code plugin downloads it for you. Run the
 server under WSL 2 (Ubuntu 24.04 or newer) or use the hosted memory.
@@ -333,28 +347,26 @@ as a link to `ampup-memory`.
 
 ## Use it from code
 
-The server needs a model to extract facts, compile procedures and learn advice. Without one it still stores and
-searches, but `get_advice` isn't offered over MCP and `/advice` returns 503.
+Start the server with a model. Without one it still stores and searches, but gives no advice: `/advice` returns 503,
+and `get_advice` isn't offered over MCP.
 
 ```bash
-AMPUP_MEMORY_LLM=claude ampup-memory serve --local    # http://127.0.0.1:8080; the Studio is at /studio/
-# or with a key: OPENROUTER_API_KEY=... ampup-memory serve --local
-claude mcp add --transport http ampup-memory http://localhost:8080/mcp
+# The model calls run through the Claude Code you're signed in to. Or, with a key: OPENROUTER_API_KEY=... in its place.
+# AMPUP_MEMORY_COMPILE_SOURCES names what gets compiled into procedures (here, your notes); by default nothing does.
+AMPUP_MEMORY_LLM=claude AMPUP_MEMORY_COMPILE_SOURCES=mcp:remember_memory: ampup-memory serve --local
 ```
 
-`curl -s localhost:8080/ready` returns `{"ready":true,...}` once the server is ready for requests.
+It serves on http://127.0.0.1:8080, the Studio at `/studio/`. `curl -s localhost:8080/ready` returns
+`{"ready":true,...}` once the server is ready for requests.
 
 `--local` needs no Docker, catalog service or sign-in, and listens only on 127.0.0.1. Anthropic, OpenAI, Gemini,
 Codex, Bedrock, Vertex AI, any OpenAI-compatible endpoint and Ollama also work
 ([models](https://docs.ampup.ai/ampup-memory/configuration#models)).
 
-Remember a note, and the memory compiles it into a procedure within about a minute. Then a session asks for advice
-and is rewarded at the end:
+Remember a note, and the memory compiles it into a procedure in a minute or two (until then the advice is null). Then
+a session asks for advice and is rewarded at the end:
 
 ```bash
-# AMPUP_MEMORY_COMPILE_SOURCES names what gets compiled into procedures; by default nothing does.
-AMPUP_MEMORY_LLM=claude AMPUP_MEMORY_COMPILE_SOURCES=mcp:remember_memory: ampup-memory serve --local
-
 curl -s localhost:8080/remember -d '{"source": "note:deploy", "body": "Deploy billing with ./deploy.sh billing. Never from a laptop on Fridays."}'
 curl -s localhost:8080/query -d '{"data": [[0, {"find": "passages", "text": "deploy billing"}]]}'
 
@@ -389,6 +401,11 @@ run = mem.session("deploy the billing service")  # the learning loop: advice per
 print(run.advice()["advice"])  # the procedure above
 run.end("deployed", reward=1)
 ```
+
+To give an agent this server's tools by hand, run
+`claude mcp add --transport http ampup-memory http://localhost:8080/mcp` or
+`codex mcp add ampup-memory --url http://localhost:8080/mcp`. That adds the tools only;
+[step 3](#3-keep-it-learning-claude-code-codex-and-other-agents) sets up the hooks too.
 
 ### Offline
 
