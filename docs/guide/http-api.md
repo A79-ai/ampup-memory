@@ -129,7 +129,11 @@ and meaning rankings, scaled so that a row first in both scores 1, a row first i
 one alone about 0.27. The rows that score at least the lowest one above the drop are kept and the rest dropped. A
 drop is steep when the scores above and below it differ by 0.3 on average and fall
 by half of that within three rows. With no steep drop, every hybrid row is kept. The
-graph rows follow in the walk's order, never cut. With `options` or without, `/search` answers:
+graph rows follow in the walk's order, never cut. A fact is left out for any episode the hybrid list found, also one
+the cut then drops, so an answer can hold neither the fact nor its episode, mostly in a memory of a few hundred episodes
+or fewer. `/query` with `{"find": "facts"}` reads the selected memory's facts without that step.
+
+With `options` or without, `/search` answers:
 
 ```json
 {"named": [{"kind": "pr", "title": "…", "episode_id": "…", "source": "github:acme/app#413", "named": true, …}],
