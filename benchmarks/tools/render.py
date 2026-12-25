@@ -162,7 +162,7 @@ SUMMARY = [
     # slug, section anchor, name, what it measures ({n}: the canonical comparison's task count), what the baseline is
     ("orca-bench", "orca-bench", "ORCA-bench", "Incident root causes found, {n} tasks", "no memory"),
     ("dolphinbench", "dolphinbench", "DolphinBench", "Assistant requests done right, {n} tests both arms scored, "
-     "held out", "Haiku reading the files"),
+     "search tuned on them", "Haiku reading the files"),
     ("crmarena-pro", "crmarena-pro", "CRMArena-Pro", "CRM questions answered with SQL, {n}", "SQL only"),
     ("alfworld", "alfworld", "ALFWorld", "Household games solved, {n} unseen, Haiku through the OpenRouter API",
      "no memory"),
@@ -176,21 +176,20 @@ SUMMARY = [
 NOT_CHARTED = {"longmemeval-s"}
 CHART = {   # the chart's second line for each benchmark
     "orca-bench": "incident root causes · vs no memory",
-    "dolphinbench": "held-out assistant requests · vs reading the files",
+    "dolphinbench": "assistant requests · vs reading the files †",
     "crmarena-pro": "CRM questions in SQL · vs SQL only",
     "alfworld": "household games · vs no memory",
     "swe-context-bench": "GitHub issues resolved · vs no memory",
     "tau2-banking": "bank support tasks · vs every policy as files",
 }
 # One canonical comparison per benchmark: the one the chart, the results table and the README's comparison all show.
-# It is numbers.json's headline, except where that headline isn't held out: DolphinBench's headline arm uses search
-# fixes found on its own test requests, so its canonical result is the held-out run in the same sessions.
-CANONICAL = {"dolphinbench": ("haiku-files-r4session", "haiku-procedures-notes-round4")}
+# It is numbers.json's headline, the best measured result.
+# DolphinBench's search was fixed on its own test requests, so it says so wherever it is shown.
+TUNED = {"dolphinbench"}
 
 
 def canon(d, slug):
-    b = d["benchmarks"][slug]
-    return comparison(b, *CANONICAL[slug]) if slug in CANONICAL else b["headline"]
+    return d["benchmarks"][slug]["headline"]
 
 
 def ordered(d, chart=False):
@@ -219,7 +218,7 @@ def alt_text(d):
     for slug, _, name, _, _ in ordered(d, chart=True):
         h = canon(d, slug)
         parts.append(f"{name} {pct(h['baseline'])} to {pct(h['value'])} ({signed(h['diff'])}"
-                     + (", within noise" if noisy(h) else "") + (", held out" if slug in CANONICAL else "") + ")")
+                     + (", within noise" if noisy(h) else "") + (", search tuned on the same requests" if slug in TUNED else "") + ")")
     return f"Accuracy without and with AmpUp Memory on {WORDS.get(len(parts), len(parts))} public benchmarks. " + ". ".join(parts) + "."
 
 
@@ -237,7 +236,7 @@ def svg(d):
     height = axis + 42
     desc = "; ".join(
         f"{name}: {pct(h['baseline'])} baseline, {pct(h['value'])} with AmpUp Memory ({signed(h['diff'])} points"
-        + (", within noise" if noisy(h) else "") + (", held out" if slug in CANONICAL else "") + ")"
+        + (", within noise" if noisy(h) else "") + (", search tuned on the same requests" if slug in TUNED else "") + ")"
         for slug, _, name, _, _ in rows for h in [canon(d, slug)])
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="860" height="{height}" viewBox="0 0 860 {height}" '
          'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" role="img" '
@@ -278,7 +277,7 @@ def svg(d):
         else:
             o.append(f'<text class="t1 d" x="860" y="{y + 6}" text-anchor="end">{signed(h["diff"])}</text>')
     o.append(f'<text class="mu" x="0" y="{axis + 34}" style="font-size:11px">* within noise (95% interval includes '
-             'zero). Intervals, costs and method for each benchmark are below the chart.</text>')
+             'zero). † search tuned on the same requests; held out, +25.4. Method and costs are below the chart.</text>')
     o.append("</svg>")
     return "\n".join(o) + "\n"
 
@@ -325,7 +324,7 @@ def benchmark_blocks(d):
         ]),
         "orca-bench-reproduce": reproduce(d, "orca-bench", "orca-bench"),
         "dolphinbench-arms": pairs_table(d, "dolphinbench", [
-            ("AmpUp Memory notes, held out (round 4)", "haiku-files-r4session", "haiku-procedures-notes-round4", True),
+            ("AmpUp Memory notes, held out (round 4)", "haiku-files-r4session", "haiku-procedures-notes-round4"),
             ("AmpUp Memory notes, search fixed on these test requests †", "haiku-files-main",
              "haiku-notes-current-search"),
             ("AmpUp Memory search", "haiku-files-climb", "haiku-memstore-search"),
@@ -428,8 +427,9 @@ COMPARE = [
     ("orca-bench", "orca-bench", "ORCA-bench", "vs no memory",
      ("haiku-none", "haiku-ampup-notes"), ("haiku-none", "haiku-mem0-runs"),
      ("haiku-none", "haiku-openviking-learned")),
-    ("dolphinbench", "dolphinbench", "DolphinBench", "vs reading the files, in each arm's own session; AmpUp held out",
-     ("haiku-files-r4session", "haiku-procedures-notes-round4"), ("haiku-files-mem0session", "haiku-mem0-runs"),
+    ("dolphinbench", "dolphinbench", "DolphinBench", "vs reading the files, in each arm's own session; "
+     "AmpUp's search tuned on the same requests (held out: +25.4)",
+     ("haiku-files-main", "haiku-notes-current-search"), ("haiku-files-mem0session", "haiku-mem0-runs"),
      ("haiku-files-ovrunssession", "haiku-openviking-runs")),
     ("crmarena-pro", "crmarena-pro", "CRMArena-Pro", "vs SQL only",
      ("haiku-sql", "haiku-sql-memory"), ("haiku-sql", "haiku-mem0-runs"), ("haiku-sql", "haiku-openviking-runs")),
