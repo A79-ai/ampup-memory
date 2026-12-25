@@ -16,6 +16,8 @@ to grade runs to use it.
 - **In an app:** `pip install "ampup-memory[local]"`, then [save and recall per user](#add-memory-to-an-app), with no
   server to start, no account and no API key.
 - **With a coding agent:** the installer below. With Claude Code there's no API key to set.
+- **In your own cloud:** memory is Apache Iceberg tables in your S3 bucket, Snowflake, Databricks or Google Cloud. Set
+  `AMPUP_MEMORY_PLATFORM` and start the server ([self-hosting](docs/guide/self-hosting.md)).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
@@ -108,8 +110,7 @@ revision the memory proposes from the ones that failed.
 | Where it lives | Your repo | Your vector store | Their cloud, or self-hosted | Iceberg tables in your bucket, or your laptop |
 
 Choose it when you want agents to get better at repeated work, answers that cite their source, or memory that stays in
-your own storage. If finding one fact again in very long chats is all you need, Mem0 scores higher on LongMemEval: see
-[how it compares](#how-it-compares).
+your own storage. The scores beside other memories are in [how it compares](#how-it-compares).
 
 ## Add memory to an app
 
