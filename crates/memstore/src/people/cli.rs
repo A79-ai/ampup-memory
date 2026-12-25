@@ -1286,7 +1286,12 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
         }
         PeopleCmd::Org(OrgCmd::Purge { org }) => {
             let v = match to.store {
-                Some(store) => crate::offboard::purge_retracted(store, &owner(), org).await?,
+                Some(store) => {
+                    let began = chrono::Utc::now();
+                    let mut v = crate::offboard::purge_retracted(store, &owner(), org).await?;
+                    crate::offboard::unnamed::add_leftovers(store, &mut v, began).await;
+                    v
+                }
                 None => {
                     let body = json!({"op": "purge_retracted", "org": org});
                     client::call_waiting("POST", "/admin", Some(body), DELETE_WAIT).await?

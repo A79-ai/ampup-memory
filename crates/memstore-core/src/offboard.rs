@@ -14,12 +14,16 @@
 //!   the rows to keep are written to new data files and one compare-and-set commit replaces every data
 //!   file of the table with them (rows other writers commit meanwhile are read and carried over before it
 //!   lands); then every older snapshot is expired and every file only those referenced is deleted, so
-//!   nothing of the removed rows is left in any snapshot or file. No catalog rename is needed (BigLake's
+//!   nothing of the removed rows is left in any snapshot, or in any file a snapshot named. A file no snapshot
+//!   ever named, which a save that stopped can leave, is no part of that: it is counted ([`unnamed`]) and said in
+//!   the answer. No catalog rename is needed (BigLake's
 //!   Iceberg REST catalog has none). Their episodes' bodies are deleted, and the scope's search indexes
 //!   are deleted (they are rebuilt from the tables, reusing the vectors of the facts that stay, which are kept
 //!   through the deletion by their text's hash and without the text: `search::keep_fact_vectors`).
 //!
 //! Every step can be run again: a delete or forget that stopped halfway is finished by running it again.
+
+pub mod unnamed;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -728,22 +732,21 @@ impl Store {
     }
 
     /// Expire the history of the tables of `scope` (the system's for None) `names` lists, as [`Store::maintain`]
-    /// does, past the newest `keep` snapshots, for tables [`Store::tables_in`] listed: one load of each. Returns
-    /// (table, snapshots before, after) per table.
+    /// does, past the newest `keep` snapshots, for tables [`Store::tables_in`] listed: one load of each. Returns, per
+    /// table, the snapshots before and the table as it is after.
     pub async fn trim_listed(
         &self,
         scope: Option<&Scope>,
         names: &[&str],
         keep: usize,
-    ) -> Result<Vec<(String, usize, usize)>> {
+    ) -> Result<Vec<(usize, iceberg::table::Table)>> {
         let ns = scope.map_or(SYSTEM_NS.to_string(), Scope::namespace);
         let mut out = vec![];
         for name in names {
             let ident = TableIdent::new(NamespaceIdent::new(ns.clone()), (*name).into());
             let table = self.load_fresh(&ident).await?;
-            let (before, after) = crate::trim_to(&*self.catalog(), &table, keep).await?;
+            out.push(crate::trim_to(&*self.catalog(), &table, keep).await?);
             self.invalidate(&ns, name);
-            out.push((format!("{ns}.{name}"), before, after));
         }
         Ok(out)
     }

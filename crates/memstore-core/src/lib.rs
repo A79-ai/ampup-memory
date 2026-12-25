@@ -10920,6 +10920,7 @@ impl Store {
                 trim_to(&*self.catalog(), &table, n.max(keep)).await?
             };
             self.invalidate(tns, name);
+            let after = after.metadata().snapshots().count();
             out.push((format!("{tns}.{name}"), before, after));
         }
         Ok(out)
@@ -17602,23 +17603,23 @@ async fn forget_metadata(before: &Table, after: &Table) {
 
 /// Expire the snapshots of `table` past the newest `keep` ([`expire_history`]) when it holds more; otherwise only
 /// delete what earlier expiries left due (and, on a local table, what was there from before). Returns the snapshots
-/// before and after.
+/// before, and the table as it is after.
 pub(crate) async fn trim_to(
     catalog: &dyn Catalog,
     table: &Table,
     keep: usize,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, Table)> {
     let history = History {
         keep,
         ..History::default()
     };
     let n = table.metadata().snapshots().count();
     if n > keep {
-        return expire_history(catalog, table, history).await;
+        return expire_past(catalog, table, history).await;
     }
     delete_retired().await;
     sweep_local(catalog, table, history).await;
-    Ok((n, n))
+    Ok((n, table.clone()))
 }
 
 /// Expire the snapshots of `table` past what `history` keeps, then delete their manifest lists and the
@@ -17628,10 +17629,20 @@ pub async fn expire_history(
     table: &Table,
     history: History,
 ) -> Result<(usize, usize)> {
+    let (before, table) = expire_past(catalog, table, history).await?;
+    Ok((before, table.metadata().snapshots().count()))
+}
+
+/// [`expire_history`], returning the table as it is after.
+async fn expire_past(
+    catalog: &dyn Catalog,
+    table: &Table,
+    history: History,
+) -> Result<(usize, Table)> {
     let before = table.metadata().snapshots().count();
     let mut table = table.clone();
     if history.keep == 0 {
-        return Ok((before, before));
+        return Ok((before, table));
     }
     // The metadata log is kept as long as the snapshots: what leaves it is deleted on every commit. Best
     // effort, in a commit of its own, so a catalog that refuses the property still expires.
@@ -17720,7 +17731,7 @@ pub async fn expire_history(
     }
     delete_retired().await;
     sweep_local(catalog, &table, history).await;
-    Ok((before, table.metadata().snapshots().count()))
+    Ok((before, table))
 }
 
 /// A table on the local filesystem may hold metadata from before its history was trimmed (every metadata file

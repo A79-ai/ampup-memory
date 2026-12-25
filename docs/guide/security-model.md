@@ -221,8 +221,11 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
 - **Purge** deletes from storage what `POST /retract` hid and what aged out under retention.
   `set_settings {purge: true}` has the nightly window do it once hidden for `AMPUP_MEMORY_PURGE_GRACE` (7 days).
 - **Files no table names:** a save that is interrupted can leave a file that never became part of a table, and that file
-  can hold text from the save that stopped. No read reaches it, and a forget or a purge doesn't open or delete it.
-  `org delete` and a team's purge delete it with the tables.
+  can hold text from the save that stopped. No read reaches it, and a forget or a purge doesn't open or delete it. Both
+  answer with `leftover_files`, how many such files their tables held when they began, saves under way included; it is
+  absent where they couldn't all be counted within 10 seconds, and the audit doesn't carry it. The nightly window counts
+  those older than 7 days (`memstore_unnamed_files_counted_total`). `org delete` and a team's purge delete them with the
+  tables.
 - A forget, a purge or a delete waits up to 75 seconds for an index update of that memory to stop, rewrites the tables,
   waits as long again if it has to, then deletes its search indexes until none of their files are left. Where the update
   is still running, only the index is left: the caller is told, the audit says unfinished, searches read the tables, and

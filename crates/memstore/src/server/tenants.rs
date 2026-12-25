@@ -866,7 +866,9 @@ async fn tenants_route(
                     .unwrap_or_else(|MemberRemoved(name)| name),
                 Err(e) => return error_reply(e),
             };
-            match super::forget_user_for_good(state, &actor(platform), &member, Some(&org)).await {
+            match super::forget_user_for_good(state, &actor(platform), &member, Some(&org), true)
+                .await
+            {
                 Ok(mut v) => {
                     v["tenant"] = json!(tenant);
                     v["user"] = json!(user);
