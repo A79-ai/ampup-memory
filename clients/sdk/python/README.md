@@ -38,7 +38,23 @@ you name them: this keeps your users' memories apart, and doesn't guard against 
 works on a client of a local server: `AmpUpMemory("http://127.0.0.1:8080", None).for_user("alice@example.com")`. For
 customers of a hosted platform, see [Serving many tenants](#serving-many-tenants-platforms).
 
-The calls block. In async code, run them in a thread: `await asyncio.to_thread(alice.search, message)`.
+### In async code
+
+`AsyncMemory` is `Memory` with every call awaited, for FastAPI, LlamaIndex Workflows and other asyncio apps:
+
+```python
+from ampup_memory import AsyncMemory
+
+async with AsyncMemory() as m:
+    alice = m.for_user("alice@example.com")  # not awaited: it asks the server nothing
+    await alice.add("Alice wants her reports in euros.")
+    await alice.search("reports")
+```
+
+It can also be a module's global, `memory = AsyncMemory()`: the server starts at the first call, off the event loop,
+and `await memory.close()` stops it (as does the process's exit). Searches run side by side with `asyncio.gather`.
+
+`AsyncAmpUpMemory` is the client of a server, `AmpUpMemory`, in the same way. See [Async](#async).
 
 ### How it runs
 
@@ -110,6 +126,25 @@ from it.
 `AMPUP_MEMORY_CONTEXT`, then the current one, and renews an expiring sign-in with the saved refresh token, writing
 it back where the CLI reads it.
 
+## Async
+
+`AsyncAmpUpMemory` has every method of `AmpUpMemory`, with the same arguments, answers and errors, awaited. So do
+`run.advice` and `run.end` on the session it starts, and `tenants`:
+
+```python
+from ampup_memory import AsyncAmpUpMemory
+
+async with AsyncAmpUpMemory("http://127.0.0.1:8080", None) as mem:  # or: await AsyncAmpUpMemory.from_profile()
+    found = await mem.search("who owns the Acme renewal", k=5)
+    run = await mem.session("Handle a refund request for order 8841", harness="support-bot")
+    print((await run.advice("Issue the $620 refund", moment="next"))["advice"])
+    await run.end("refund issued after sign-off", reward=1)
+```
+
+`from_profile()` and `connect()` are awaited too, as they may renew the sign-in. `for_user` and `for_tenant` aren't:
+they send nothing. The clients never block the event loop. In one app, make one client and close it when the app stops
+(in FastAPI, in its `lifespan`).
+
 ## Agent frameworks
 
 An adapter makes each conversation of an agent built on a framework (Claude Agent SDK, OpenAI Agents SDK, LangGraph,
@@ -124,7 +159,8 @@ session ends with a transcript of at most 300 words. Make one adapter object per
 LiteLLM, Agent Framework, Agno and AgentCore serve many, one session each). A memory that is down never stops the agent: the turn goes on without it,
 with a warning logged.
 
-Each adapter finds the memory with `AmpUpMemory.connect()`, or takes a client as its first argument:
+Each adapter finds the memory with `AmpUpMemory.connect()`, or takes a client as its first argument (an `AmpUpMemory`,
+in async code too: the adapter keeps its calls off the event loop):
 
 1. `AMPUP_MEMORY_URL`, with `AMPUP_MEMORY_TOKEN` (sent only with it), `AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM`;
 2. else, in personal mode (`personal.json` in `~/.ampup-memory`, or `AMPUP_MEMORY_PERSONAL=1`; `=0` turns it off),
@@ -333,22 +369,21 @@ a `Memory` of your own, add `memory.block` to its `memory_blocks` and end with
 A `Workflow` that calls the LLM itself has no agent to hand a `Memory` to. Search before the call and add after it:
 
 ```python
-import asyncio
-from ampup_memory import Memory
+from ampup_memory import AsyncMemory
 from llama_index.core.llms import ChatMessage
 from llama_index.core.workflow import StartEvent, StopEvent, Workflow, step
 
-memory = Memory()  # pip install "ampup-memory[local]"
+memory = AsyncMemory()  # pip install "ampup-memory[local]"; the server starts at the first call
 
 
 class ChatWorkflow(Workflow):
     @step
     async def answer(self, ev: StartEvent) -> StopEvent:
         mine = memory.for_user(ev.user)  # an email, or f"{user_id}@users.local"
-        known = await asyncio.to_thread(mine.search, ev.message, 5)
+        known = await mine.search(ev.message, 5)
         system = "What you know about this user:\n" + "\n".join(hit["text"] for hit in known)
         reply = await llm.achat([ChatMessage(role="system", content=system), ChatMessage(role="user", content=ev.message)])
-        await asyncio.to_thread(mine.add, ev.message)
+        await mine.add(ev.message)
         return StopEvent(result=str(reply))
 
 
@@ -732,6 +767,7 @@ those.
 | `tenants.list(after=None, limit=None)` | `GET /tenants` | a page of the platform's tenants with usage (up to 500) |
 | `tenants.delete(tenant)` | `DELETE /tenants/{tenant}` | purges the tenant; `{purging: true}` while it runs |
 | `tenants.forget_user(tenant, user)` | `POST /tenants/{tenant}/users/{user}/forget` | forgets the user and what they wrote |
+| `AsyncAmpUpMemory`, `AsyncMemory` | | the async clients: the same methods, awaited (see [Async](#async)) |
 | `micros(datetime)` | | `occurred_at` in microseconds since the epoch |
 
 Every failure raises `AmpUpMemoryError` with `status`, `message` and, on a 429, `retry_after` (seconds). An error

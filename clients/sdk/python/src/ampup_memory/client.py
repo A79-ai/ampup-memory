@@ -108,11 +108,7 @@ class AmpUpMemory:
         """A client for `server`. A platform key names a `tenant` (its own id for one of its customers) and,
         optionally, the `user` acting in it; see `for_tenant` and `for_user`. On a local server (`serve --local`)
         `user` alone, an email, is the person your app serves."""
-        # The server's logs name the app a call came from by its User-Agent.
-        headers = {"user-agent": f"ampup-memory-python/{_version()}"}
-        if token:
-            headers["authorization"] = f"Bearer {token}"
-        self._http = httpx.Client(base_url=server.rstrip("/"), headers=headers, timeout=timeout)
+        self._http = httpx.Client(**_http_settings(server, token, timeout))
         self._owns_http = True
         self._headers = _identity(org, team, tenant, tenant_name, user, user_email, user_name)
         self._tenant, self._tenant_name = tenant, tenant_name
@@ -322,6 +318,15 @@ class AmpUpMemory:
         if reason is not None:
             req["reason"] = reason
         return cast(str, self._call("POST", "/runs/reward", req)["run_id"])
+
+
+def _http_settings(server: str, token: str | None, timeout: float) -> dict[str, Any]:
+    """What the httpx client of a server is made with, sync or async."""
+    # The server's logs name the app a call came from by its User-Agent.
+    headers = {"user-agent": f"ampup-memory-python/{_version()}"}
+    if token:
+        headers["authorization"] = f"Bearer {token}"
+    return {"base_url": server.rstrip("/"), "headers": headers, "timeout": timeout}
 
 
 def _retry_after(v: Any) -> float | None:
