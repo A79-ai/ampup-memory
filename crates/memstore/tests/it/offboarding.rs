@@ -9515,13 +9515,62 @@ async fn past_its_retention(how: &'static str, new_time: bool) {
 /// facts and the spans, leaves nothing in any file: for a delete by id, by source, a person forgotten and
 /// the nightly window's purge. One written again for as long as a delete runs stops it at its last
 /// pass: it answers that it isn't finished and how many records are left, says so in the audit, keeps the record's rows,
-/// and the next one takes the rest. So does the next night where a table before the episodes couldn't be rewritten.
+/// and the next one takes the rest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
     if !crate::own_process("offboarding::a_record_written_again_while_it_is_deleted_leaves_nothing")
     {
         return;
     }
+    written_again(Again::EachDelete).await;
+}
+
+/// So does one written again at any load of the episodes a purge makes once the facts are rewritten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_written_again_at_any_load_of_a_purge_leaves_nothing() {
+    if !crate::own_process(
+        "offboarding::a_record_written_again_at_any_load_of_a_purge_leaves_nothing",
+    ) {
+        return;
+    }
+    written_again(Again::EveryLoadOfAPurge).await;
+}
+
+/// And at any load of them a night makes: the next one takes what it left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_written_again_at_any_load_of_a_night_leaves_nothing() {
+    if !crate::own_process(
+        "offboarding::a_record_written_again_at_any_load_of_a_night_leaves_nothing",
+    ) {
+        return;
+    }
+    written_again(Again::EveryLoadOfANight).await;
+}
+
+/// A fact written again alone, and what a night leaves whose rewrite of a table before the episodes failed, go with the
+/// next night. A released record written again is kept, and an export holds the facts of stored records alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fact_written_again_alone_or_after_a_failed_night_leaves_nothing() {
+    if !crate::own_process(
+        "offboarding::a_fact_written_again_alone_or_after_a_failed_night_leaves_nothing",
+    ) {
+        return;
+    }
+    written_again(Again::Others).await;
+}
+
+/// The cases of [`written_again`], a test each: run on one store, its tables' history made every round slower than the
+/// last.
+#[derive(Clone, Copy)]
+enum Again {
+    EachDelete,
+    EveryLoadOfAPurge,
+    EveryLoadOfANight,
+    Others,
+}
+
+/// `cases`, on a server and a store of their own: a record written again while it is deleted.
+async fn written_again(cases: Again) {
     let dir = tempfile::tempdir().unwrap();
     let warehouse = dir.path().join("warehouse");
     std::fs::create_dir_all(&warehouse).unwrap();
@@ -9593,7 +9642,11 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
         );
         v["left_for_later"].as_u64()
     };
-    for how in ["id", "source", "person", "night"] {
+    let deletes: &[&str] = match cases {
+        Again::EachDelete => &["id", "source", "person", "night"],
+        _ => &[],
+    };
+    for &how in deletes {
         for (before, times) in [
             (memstore::QUOTES, 1),
             ("governance", 1),
@@ -9658,7 +9711,12 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
 
     // At every load of the episodes once the facts are rewritten: their own rewrite, and what follows it. The
     // night's next one takes what the first left.
-    for how in ["store", "night"] {
+    let loads: &[&str] = match cases {
+        Again::EveryLoadOfAPurge => &["store"],
+        Again::EveryLoadOfANight => &["night"],
+        _ => &[],
+    };
+    for &how in loads {
         for nth in 1.. {
             let what = format!("{how}, written again at load {nth} of the episodes");
             let record = Episode::new(
@@ -9694,6 +9752,9 @@ async fn a_record_written_again_while_it_is_deleted_leaves_nothing() {
                 break;
             }
         }
+    }
+    if !matches!(cases, Again::Others) {
+        return;
     }
 
     // A fact alone, written once the night has passed the facts: it leaves the record too, by which the next finds it.
