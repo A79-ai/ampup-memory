@@ -18405,6 +18405,15 @@ async fn search_rows(
             {
                 o.insert("ranking".into(), json!(ranking));
             }
+            if let Some(o) = v.as_object_mut().filter(|o| !o.contains_key("error")) {
+                let out = reads.left_out(query);
+                if !out.is_empty() {
+                    let partial = o.entry("partial").or_insert_with(|| json!([]));
+                    if let Some(p) = partial.as_array_mut() {
+                        p.extend(out.iter().map(crate::search::LeftOut::json));
+                    }
+                }
+            }
             v
         };
         if result.get("error").is_none() {
@@ -20046,7 +20055,7 @@ async fn mcp(
                                         list: ARRIVALS_LISTED,
                                         ..Default::default()
                                     };
-                                    Some(reads.arrivals(&store, who, &a).await)
+                                    Some(reads.arrivals(&store, who, &a, query).await)
                                 }
                                 false => None,
                             }
@@ -20069,6 +20078,7 @@ async fn mcp(
                             .await
                             .unwrap_or_else(|e| {
                                 eprintln!("search_memory: source text: {}", writer::redacted(&e));
+                                reads.note_left_out(query, crate::search::PASSAGES_FAILED);
                                 vec![]
                             })
                         };
@@ -20132,13 +20142,15 @@ async fn mcp(
                                 // Ranked without the query's embedding (the model not loaded), or some text's: the
                                 // answer says so.
                                 let ranking = ranking(reads, query);
+                                let left_out = reads.left_out(query);
                                 missing.map(|missing| {
                             let plain = missing.is_empty()
                                 && passages.is_empty()
                                 && arrived.is_none()
                                 && contradicted == 0
                                 && !explain
-                                && ranking.is_none();
+                                && ranking.is_none()
+                                && left_out.is_empty();
                             let mut v = match (first, plain) {
                                 (true, true) => json!(hits),
                                 (true, false) => {
@@ -20176,6 +20188,10 @@ async fn mcp(
                             };
                             if let Some(r) = ranking {
                                 v["ranking"] = json!(r);
+                            }
+                            if !left_out.is_empty() {
+                                let out = left_out.iter().map(crate::search::LeftOut::json);
+                                v["partial"] = out.collect();
                             }
                             serde_json::to_string_pretty(&v).unwrap_or_default()
                             })
@@ -26615,6 +26631,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
             .await
             .unwrap_or_else(|e| {
                 eprintln!("ask_memory: source text: {}", writer::redacted(&e));
+                read.note_left_out(q, crate::search::PASSAGES_FAILED);
                 vec![]
             })
     };
@@ -26708,9 +26725,14 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         Some(Answerer::Gemini(m)) => platform::gemini(&m, &prompt).await,
         None => Err(ToolError("unknown tool".into()).into()),
     }?;
-    Ok(match cards::ranked_by_words(&reads, q) {
-        Some(says) => format!("{answer}\n\n{says}"),
-        None => answer,
+    let says: Vec<String> = cards::ranked_by_words(&reads, q)
+        .map(String::from)
+        .into_iter()
+        .chain(cards::left_out(&reads, q))
+        .collect();
+    Ok(match says.is_empty() {
+        true => answer,
+        false => format!("{answer}\n\n{}", says.join("\n")),
     })
 }
 

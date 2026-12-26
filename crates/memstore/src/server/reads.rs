@@ -58,6 +58,8 @@ struct Seen {
     sources: Vec<(FactId, Vec<String>)>,
     /// The queries whose searches ranked some text by its words alone ([`Reads::ranked_by_words`]).
     by_words: BTreeSet<String>,
+    /// The queries whose searches left something out, and what ([`Reads::left_out`]).
+    left_out: BTreeSet<(String, search::LeftOut)>,
 }
 
 impl Deref for Reads {
@@ -371,6 +373,20 @@ impl Reads {
         self.seen.lock().unwrap().by_words.contains(query)
     }
 
+    /// Note that a search for `query` left `what` out.
+    pub fn note_left_out(&self, query: &str, what: search::LeftOut) {
+        let mut s = self.seen.lock().unwrap();
+        s.left_out.insert((query.to_string(), what));
+    }
+
+    /// What these reads' search for `query` left out, in any scope read: its answer is partial, and says so without
+    /// naming the scope or the error (the server's log has both).
+    pub fn left_out(&self, query: &str) -> Vec<search::LeftOut> {
+        let s = self.seen.lock().unwrap();
+        let of = s.left_out.iter().filter(|(q, _)| q == query);
+        of.map(|(_, w)| *w).collect()
+    }
+
     /// Note a document read by its key: one item, its version's episode.
     pub fn read_document(&self, episode: &str) {
         let mut s = self.seen.lock().unwrap();
@@ -576,7 +592,7 @@ impl Reads {
                 })
             })
             .collect();
-        let lists = self.lists(own?, also, "search");
+        let lists = self.lists(own?, also, "search", query);
         self.combine(store, lists, missed, None, k, explain).await
     }
 
@@ -614,7 +630,7 @@ impl Reads {
             one(&self.own),
             futures::future::join_all(self.also.iter().map(one))
         );
-        let lists = self.lists(own?, also, "graph walk");
+        let lists = self.lists(own?, also, "graph walk", query);
         let (hits, _) = self
             .combine_unserved(store, lists, vec![], None, usize::MAX, false)
             .await?;
@@ -738,6 +754,9 @@ impl Reads {
                 if let Some(t) = text.filter(|_| found.by_words) {
                     self.note_by_words(t);
                 }
+                if found.left_out {
+                    self.note_left_out(text.unwrap_or(""), search::NEW_TEXT_LEFT_OUT);
+                }
                 anyhow::Ok(found.hits)
             }
         };
@@ -756,7 +775,7 @@ impl Reads {
             one(&self.own),
             futures::future::join_all(self.also.iter().map(one))
         );
-        let lists = self.lists(own?, also, "passage search");
+        let lists = self.lists(own?, also, "passage search", text.unwrap_or(""));
         let merged = dedup(
             merge(lists, |p: &PassageHit| p.score),
             |p| vec![p.passage.episode_id.as_str()],
@@ -773,12 +792,14 @@ impl Reads {
 
     /// What arrived in the window `ask` names ([`crate::arrivals`]) across the scopes read, an episode two of them
     /// hold (by id or source) counted once, the listed ones with their titles; and the scope each listed one is from
-    /// where it isn't the caller's own. Another scope that can't be read now is left out (and logged).
+    /// where it isn't the caller's own. Another scope that can't be read now is left out, logged and noted for `query`
+    /// ([`Reads::left_out`]).
     pub async fn arrivals(
         &self,
         store: &Store,
         who: &Principal,
         ask: &crate::arrivals::Ask<'_>,
+        query: &str,
     ) -> Result<(crate::arrivals::Arrivals, HashMap<String, usize>)> {
         let mut seen = HashSet::new();
         let mut out = crate::arrivals::Arrivals::default();
@@ -795,6 +816,7 @@ impl Reads {
                         self.own.scope(),
                         writer::redacted(&e)
                     );
+                    self.note_left_out(query, search::SCOPE_FAILED);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -820,8 +842,15 @@ impl Reads {
         Ok((out, from))
     }
 
-    /// Each scope's list, the caller's own first; another scope's that failed is left out (and logged).
-    fn lists<T>(&self, own: Vec<T>, also: Vec<Result<Vec<T>>>, what: &str) -> Vec<Vec<T>> {
+    /// Each scope's list for `query`, the caller's own first; another scope's that failed is left out, logged and
+    /// noted ([`Reads::left_out`]).
+    fn lists<T>(
+        &self,
+        own: Vec<T>,
+        also: Vec<Result<Vec<T>>>,
+        what: &str,
+        query: &str,
+    ) -> Vec<Vec<T>> {
         let mut lists = vec![own];
         for (s, r) in self.also.iter().zip(also) {
             lists.push(r.unwrap_or_else(|e| {
@@ -831,6 +860,7 @@ impl Reads {
                     self.own.scope(),
                     writer::redacted(&e)
                 );
+                self.note_left_out(query, search::SCOPE_FAILED);
                 vec![]
             }));
         }

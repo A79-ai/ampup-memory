@@ -1972,6 +1972,7 @@ pub(super) async fn warm_with(
         ));
         let texts: Vec<String> = tail(store, scope, &files, &index.held, &|_| true)
             .await?
+            .0
             .into_iter()
             .map(|p| p.text)
             .collect();
@@ -2090,14 +2091,15 @@ async fn index_for(
 /// Chunks of the episodes in files the index doesn't hold that `wanted` keeps (judged by the row alone, without its
 /// text), read from the table and the bodies: of the newest episodes, as many as [`TAIL_EPISODES`] and [`TAIL_BYTES`]
 /// allow. Bodies are read a few at a time, newest first, each chunked as it arrives and dropped; while the server sheds
-/// work for memory ([`crate::running::shed`]) none is read, and only chunks already cached are used.
+/// work for memory ([`crate::running::shed`]) none is read, and only chunks already cached are used. And whether any
+/// episode was left out by those limits.
 async fn tail(
     store: &Store,
     scope: &Scope,
     files: &HashMap<String, Arc<Vec<RecordBatch>>>,
     held: &HashSet<String>,
     wanted: &(dyn Fn(&Passage) -> bool + Sync),
-) -> Result<Vec<Passage>> {
+) -> Result<(Vec<Passage>, bool)> {
     let rows: Vec<EpisodeRow> = files
         .iter()
         .filter(|(k, _)| !held.contains(*k))
@@ -2105,7 +2107,7 @@ async fn tail(
         .filter(|r| wanted(&passage(r, 0, String::new())))
         .collect();
     if rows.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     }
     // Each episode once, newest first: the order the budget takes them in.
     let mut newest: HashMap<&str, i64> = HashMap::new();
@@ -2216,7 +2218,8 @@ async fn tail(
     // Reads still under way stop here, before the turn goes to the next search.
     drop(reads);
     drop(turn);
-    if cut.is_some() || shed || kept.len() + unreadable < total {
+    let left_out = cut.is_some() || kept.len() + unreadable < total;
+    if left_out {
         let why = cut.unwrap_or(match shed {
             true => "memory pressure",
             false => "its episode budget",
@@ -2230,7 +2233,7 @@ async fn tail(
             started.elapsed().as_millis()
         );
     }
-    Ok(rows
+    let passages = rows
         .iter()
         .flat_map(|r| {
             kept.get(r.id.as_str())
@@ -2242,7 +2245,8 @@ async fn tail(
                 })
                 .unwrap_or_default()
         })
-        .collect())
+        .collect();
+    Ok((passages, left_out))
 }
 
 /// The keyword terms a search for `text` matches: its informative words and `extra` ones (other
@@ -2282,6 +2286,8 @@ pub struct Found {
     /// Whether any text it searched was ranked by its words alone: the query, or an unindexed text, had no embedding
     /// (not in time, too many at once, or the embedder failed). What says the same in other words may be missing.
     pub by_words: bool,
+    /// Whether unindexed texts the reader may see weren't searched at all, for want of time or memory ([`tail`]).
+    pub left_out: bool,
 }
 
 /// [`search`], and whether every text it searched was ranked by meaning too.
@@ -2354,7 +2360,7 @@ async fn search_once(
         placed(file, p) && !vis.holds_forgotten(&p.source, text)
     };
     let reading_tail = Stage::Tail.start();
-    let tail = tail(store, scope, &files, &index.held, &wanted).await?;
+    let (tail, left_out) = tail(store, scope, &files, &index.held, &wanted).await?;
     drop(reading_tail);
     mark!("tail");
     let tail_len = tail.len();
@@ -2486,6 +2492,7 @@ async fn search_once(
         return Ok(Found {
             hits: hits.collect(),
             by_words: false,
+            left_out,
         });
     };
 
@@ -2872,6 +2879,7 @@ async fn search_once(
     Ok(Found {
         hits: out,
         by_words,
+        left_out,
     })
 }
 

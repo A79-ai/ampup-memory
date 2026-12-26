@@ -64,7 +64,7 @@ export interface SearchResult {
   cursor: unknown; // the next page's cursor, or null
   groups?: string[]; // the kinds of row, in order of their best
   counts?: Record<string, number>; // how many rows of each kind
-  partial?: Json[]; // what was left out, when the source text failed or took too long
+  partial?: Json[]; // what the search left out: each its `part` and `reason`
   ranking?: string; // "keyword": the query had no embedding; "partly_keyword": some of the texts had none yet
   [k: string]: unknown;
 }

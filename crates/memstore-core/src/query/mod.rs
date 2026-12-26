@@ -2128,6 +2128,7 @@ impl Exec<'_> {
         )
         .await?;
         let mut hits = found.hits;
+        let found_partial = found.left_out;
         let ranking = (q.text.as_deref()).and_then(|t| crate::search::ranking(t, found.by_words));
         if by_time {
             hits.sort_by_key(|h| std::cmp::Reverse(h.passage.occurred_at));
@@ -2158,6 +2159,9 @@ impl Exec<'_> {
         // As `/search` says it.
         if let Some(r) = ranking {
             out["ranking"] = json!(r);
+        }
+        if found_partial {
+            out["partial"] = json!([crate::search::NEW_TEXT_LEFT_OUT.json()]);
         }
         // How fresh the memory behind the answer is: when the newest source the reader may see
         // occurred by the time the search is judged as of.

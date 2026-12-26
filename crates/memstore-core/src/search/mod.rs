@@ -439,6 +439,36 @@ pub fn ranking(query: &str, by_words: bool) -> Option<&'static str> {
     }
 }
 
+/// Something a search left out, as its answer's `partial` names it: which part, and why. Never a scope's name or an
+/// error's text, which its reader may not be allowed to see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LeftOut {
+    pub part: &'static str,
+    pub reason: &'static str,
+}
+
+/// New texts still being indexed, more than a search may read in its time or memory ([`passages::Found::left_out`]).
+pub const NEW_TEXT_LEFT_OUT: LeftOut = LeftOut {
+    part: "new_passages",
+    reason: "too many",
+};
+/// Another scope the caller reads, whose search failed.
+pub const SCOPE_FAILED: LeftOut = LeftOut {
+    part: "another_scope",
+    reason: "failed",
+};
+/// The search of source text.
+pub const PASSAGES_FAILED: LeftOut = LeftOut {
+    part: "passages",
+    reason: "failed",
+};
+
+impl LeftOut {
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({"part": self.part, "reason": self.reason})
+    }
+}
+
 /// A search's embedder failed (the local model not fetched yet, and no network to fetch it): it ranks by keyword
 /// alone instead of failing, and the first in a while says why.
 pub fn keyword_only(e: &anyhow::Error) {

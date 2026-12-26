@@ -50,7 +50,7 @@ class SearchResult(TypedDict, total=False):
     passages: list[dict[str, Any]]  # each with its `episode_id`, `kind`, `title`, `text`, `source` and `score`
     hits: list[Hit]  # each with `kind: "fact"`, `source_kind` and `source: {episode_id, source, occurred_at}` too
     cursor: Any  # the next page's cursor, or None
-    partial: list[dict[str, Any]]  # what was left out, when the source text failed or took too long
+    partial: list[dict[str, Any]]  # what the search left out: each its `part` and `reason`
     groups: list[str]  # the kinds of row, in order of their best
     counts: dict[str, int]  # how many rows of each kind
     ranking: str  # "keyword": the query had no embedding; "partly_keyword": some of the texts had none yet
