@@ -3,6 +3,7 @@
 # AmpUp Memory: long-term memory for AI agents
 
 [![CI](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml?query=branch%3Amain)
+[![CodeQL](https://github.com/A79-ai/ampup-memory/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/A79-ai/ampup-memory/actions/workflows/codeql.yml?query=branch%3Amain)
 [![License: Apache-2.0](https://img.shields.io/github/license/A79-ai/ampup-memory)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/A79-ai/ampup-memory?filter=v0.2.*&label=release&color=brightgreen)](https://github.com/A79-ai/ampup-memory/releases)
 [![PyPI](https://img.shields.io/pypi/v/ampup-memory?label=PyPI%20ampup-memory&color=brightgreen)](https://pypi.org/project/ampup-memory/)
@@ -492,6 +493,12 @@ See [CONTRIBUTING.md](.github/CONTRIBUTING.md); contributions need the [CLA](.gi
 ```bash
 cargo test --features dylib    # runs on a local in-memory catalog, with servers inside the test process
 ```
+
+## Security
+
+Report a vulnerability privately, as the [security policy](.github/SECURITY.md) says, never in a public issue.
+[CodeQL](.github/workflows/codeql.yml) scans the code as `main` changes and weekly, and Dependabot watches the
+dependencies. AmpUp's compliance status and documents are in its [trust center](https://www.ampup.ai/trust).
 
 ## Star history
 
