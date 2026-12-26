@@ -9566,7 +9566,7 @@ async fn mark_rules(store: &Store, scope: &Scope, l: &Logged, to: Option<Value>)
 /// person's words), nor for an org past its limits, as [`keep_later`] reads none; it takes the scope's turn at
 /// keeping as [`keep_later`]'s readings do, since each reads the scope's kept notes whole. A rule a session graded
 /// again sets again is a note the person has already, and isn't kept twice. Nothing is kept once some of what
-/// the session was read from is forgotten.
+/// the session was read from is forgotten, nor of a session a call of which asked that nothing be ([`keep_none`]).
 ///
 /// Its row says they wait ([`TO_KEEP`]) until that is done, so a sweep starts those a stopped server or an error left,
 /// [`JUDGE_TRIES`] times at most. Whether they were started, or are under way.
@@ -9601,7 +9601,9 @@ fn keep_rules_later(store: &Store, scope: &Scope, l: &Logged, signed: &str) -> b
         let keeping = async {
             // Read at once, not with the sweep's shared reads: a rule waiting here holds up the scope's other notes.
             let now = store.reads_apart(Duration::ZERO);
-            if now.forgotten_now(&scope, &read).await?.is_empty() {
+            if now.forgotten_now(&scope, &read).await?.is_empty()
+                && !none_kept(&store, &scope, &l).await?
+            {
                 let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
                 // Dated by the session, however long after it was graded they are kept.
                 let said = l.session.as_ref().and_then(|s| s.ended_at);
