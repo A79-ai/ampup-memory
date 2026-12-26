@@ -34,6 +34,7 @@
 //! - on a catalog that can't rename a table, put a second table at one location, or delete a purged table's
 //!   files (as some REST catalogs can't), a forget and a delete are refused before anything changes.
 
+use crate::local_serve::bound;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -418,14 +419,6 @@ impl Catalog for DemoteMidForget {
         }
         Ok(table)
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A person's ID token from the stand-in identity provider.
@@ -910,12 +903,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
                 .await
                 .unwrap(),
         );
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(served),
             token_auth: Some(token_auth),
             audit_flush: Some(Duration::from_millis(500)),
@@ -5234,12 +5228,13 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
                 .await
                 .unwrap(),
         );
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog.clone()),
             token_auth: Some(token_auth),
             ..Default::default()
@@ -5720,12 +5715,13 @@ async fn a_fold_racing_a_forget_leaves_nothing_of_what_was_forgotten() {
                 .await
                 .unwrap(),
         );
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog.clone()),
             token_auth: Some(token_auth),
             ..Default::default()
@@ -7899,12 +7895,13 @@ async fn about_you_is_its_owners_alone_and_goes_with_them() {
                 .await
                 .unwrap(),
         );
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog.clone()),
             token_auth: Some(token_auth),
             ..Default::default()
@@ -8397,12 +8394,13 @@ async fn servers(store: &Store, issuer: &str, catalogs: Vec<Arc<dyn Catalog>>) -
                     .await
                     .unwrap(),
             );
-        let port = free_port();
+        let (listener, port) = bound();
         tokio::spawn(serve_with(
             port,
             Scope::Org,
             vec![],
             Options {
+                listener: Some(listener),
                 catalog: Some(catalog),
                 index_base: Some(store.index_base().to_string()),
                 token_auth: Some(token_auth),

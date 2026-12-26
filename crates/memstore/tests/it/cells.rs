@@ -3,6 +3,7 @@
 //! delete and forget are done by its own cell, and a forget in every org names an org that wasn't done; a
 //! cell's servers keep a writer lease of their own.
 
+use crate::local_serve::{bound, free_port};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -13,14 +14,6 @@ use memstore::{Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 struct Server(Child);
 
@@ -245,12 +238,13 @@ async fn another_cells_org_is_never_opened_here_and_its_delete_and_forget_are_it
 
     let keys = json!([{"id": "platform", "user": "svc:platform", "admin": true,
                        "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes()))}]);
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog),
             token_auth: Some(TokenAuth::new(Some(&keys.to_string()), None).unwrap()),
             ..Default::default()

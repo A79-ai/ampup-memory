@@ -4,6 +4,7 @@
 //! model, and a readable skill that cites a pull request the caller may not read is left out whole. A condensing
 //! reply the server kept is served again only to a caller whose own readable skills make the same request.
 
+use crate::local_serve::bound;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -169,16 +170,13 @@ async fn advice_by_files_serves_only_what_the_caller_may_read() {
         key_row("outsider", OUTSIDER_KEY, &[]),
         key_row("team-b", TEAM_B_KEY, &["team-b"])
     ]);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog),
             token_auth: Some(TokenAuth::new(Some(&keys.to_string()), None).unwrap()),
             ..Default::default()
