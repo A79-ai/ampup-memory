@@ -5,6 +5,8 @@
 # (`advice_never_blocks_agents` overflowed on CI). The binary gives its own debug workers 32 MiB too
 # (crates/memstore/src/main.rs); reserved, not committed, so the size costs nothing idle.
 RUST_MIN_STACK = "33554432"
+# Tests and local runs price from the built-in list: none of them reads OpenRouter's.
+AMPUP_MEMORY_PRICES = "off"
 # Tests and `cargo run` embed with the local model, whatever API keys the machine carries, so the
 # suite never calls an embeddings API (crates/memstore-core/src/search/embed.rs: an OpenRouter or OpenAI key
 # otherwise picks that API). Set AMPUP_MEMORY_EMBED to choose otherwise; the built binary has no such pin.

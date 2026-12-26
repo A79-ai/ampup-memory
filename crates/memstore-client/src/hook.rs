@@ -1743,11 +1743,13 @@ impl Harness {
     }
 
     /// Its name on a memstore session: with `:sdk` when a program runs it, not a person (Claude Code started by
-    /// `claude -p` or an SDK, `CLAUDE_CODE_ENTRYPOINT` `sdk-*`: a reviewer, a probe, an eval's generator), whose
-    /// sessions advice doesn't learn from.
+    /// `claude -p` or an SDK: a reviewer, a probe, an eval's generator), whose words are no person's. Claude Code says
+    /// so by `CLAUDE_CODE_ENTRYPOINT` (`sdk-*`), but one started inside a session has that session's (`claude-desktop`,
+    /// `cli`): there `CLAUDE_CODE_SESSION_ATTENDED` is `0`.
     fn session_name(self) -> String {
         let automated = self == Harness::ClaudeCode
-            && std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|e| e.starts_with("sdk"));
+            && (std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|e| e.starts_with("sdk"))
+                || std::env::var("CLAUDE_CODE_SESSION_ATTENDED").is_ok_and(|a| a == "0"));
         match automated {
             true => format!("{}:sdk", self.name()),
             false => self.name().to_string(),

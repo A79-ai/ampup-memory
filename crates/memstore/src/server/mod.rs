@@ -849,6 +849,10 @@ pub async fn serve_with(
             keys_file_watch(st.clone())
         }));
     }
+    // Model prices, once a day. A person's own local server asks no one for anything they didn't ask of it.
+    if crate::settings::PRICES.get() && !state.loopback_only {
+        tokio::spawn(crate::rounds::restarted("prices", crate::pricing::refresh));
+    }
     // Session rows are committed in batches, never per step (`crate::sessions::flush`).
     tokio::spawn(crate::rounds::restarted(
         "session_flush",

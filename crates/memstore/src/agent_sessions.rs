@@ -1551,7 +1551,7 @@ async fn whole(
         chrono::DateTime::from_timestamp_micros(first_day)
             .map(|t| t.format("%Y-%m-%d").to_string())
     );
-    usage["priced_as"] = json!(crate::pricing::PRICED_AS);
+    usage["priced_as"] = json!(crate::pricing::priced_as());
     Ok(Whole {
         usage,
         head: json!({
@@ -1561,7 +1561,7 @@ async fn whole(
         "people": people,
         "automated_sessions": automated_sessions,
         "hidden_threads": hidden_threads,
-        "priced_as": crate::pricing::PRICED_AS,
+        "priced_as": crate::pricing::priced_as(),
         "totals": {
             "sessions": total.sessions,
             "with_outcome": total.with_outcome,

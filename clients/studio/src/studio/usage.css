@@ -656,6 +656,14 @@
 .tu-c-shape {
   width: 44px;
 }
+.tu-c-plan span {
+  display: block;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.tu-c-plan b {
+  font-weight: 600;
+}
 .tu-mini {
   display: block;
 }

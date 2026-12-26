@@ -441,6 +441,7 @@ settings! {
     TELEMETRY_MIRROR = "AMPUP_MEMORY_TELEMETRY_MIRROR": String, TEXT, None, plain, "A copy of each report sent, with the spool beside it; unset, telemetry.jsonl beside the credential.";
     TELEMETRY_INTERVAL_SECS = "AMPUP_MEMORY_TELEMETRY_INTERVAL_SECS": u64, whole(), Some(60), plain, "How often the deployment reports its state; 5 at least.";
     TELEMETRY_INVENTORY_SECS = "AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS": u64, whole(), Some(3600), plain, "How often what it holds is counted for a report; 60 at least.";
+    PRICES = "AMPUP_MEMORY_PRICES": bool, SWITCH, Some(true), plain, "Read model list prices once a day from OpenRouter's public list; off uses the built-in ones.";
     BYOK = "AMPUP_MEMORY_BYOK": bool, SWITCH, Some(false), plain, "Count model tokens and answers as on the customer's own model key.";
     TRACE_ORGS = "AMPUP_MEMORY_TRACE_ORGS": String, TEXT, None, plain, "The orgs whose model calls are traced, comma-separated, where a trace endpoint is set; unset, every org's.";
     // Who is let in, and as whom.
