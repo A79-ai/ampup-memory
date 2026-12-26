@@ -163,8 +163,14 @@ pub(super) async fn lists(
 /// the lowest one above the drop are kept, in the order found; all of them where the scores have no such drop. The
 /// advice notes and skills searched apart are cut by the same score. No model rates a row. The graph rows (`found`)
 /// are all kept, in the walk's order, after the hybrid rows; they are noted as what the read returned
-/// (`Reads::served`). Named rows are never cut: they come first, always kept.
-pub(super) fn cut(reads: &Reads, found: &fact_search::Found, items: &mut Vec<Item>) {
+/// (`Reads::served`). Named rows are never cut: they come first, always kept. Nothing is cut where the search for
+/// `query` ranked some text by its words alone ([`Reads::ranked_by_words`]): a drop in the scores may then say only
+/// that a row has no embedding yet.
+pub(super) fn cut(reads: &Reads, query: &str, found: &fact_search::Found, items: &mut Vec<Item>) {
+    if reads.ranked_by_words(query) {
+        reads.served(&found.hits.items);
+        return;
+    }
     let mut sorted: Vec<f64> = items.iter().map(|i| scaled(i.score)).collect();
     sorted.sort_by(|a, b| b.total_cmp(a));
     let keep = step_cut(&sorted);
@@ -923,6 +929,7 @@ pub(super) async fn source_text(
     if query.trim().is_empty() {
         return Ok(vec![]);
     }
+    let asked = query;
     let query = about.map_or(query, |a| a.title.as_str());
     let rank = search::Rank {
         as_of: Some(when.1.unwrap_or_else(|| reads.now())),
@@ -956,6 +963,9 @@ pub(super) async fn source_text(
         }
     );
     crate::phases::mark("passage search");
+    if reads.ranked_by_words(query) {
+        reads.note_by_words(asked);
+    }
     let all = all?;
     let mut from = all.from;
     // The advice and skills searched apart come after the rest: kept in their own right, not ahead of it.

@@ -18399,11 +18399,11 @@ async fn search_rows(
                     .await?
                 }
             };
-            // Ranked without the query's embedding (the model not loaded): the answer says so.
+            // Ranked without the query's embedding (the model not loaded), or some text's: the answer says so.
             if let Some(o) = v.as_object_mut().filter(|o| !o.contains_key("error"))
-                && crate::search::ranked_by_keyword(query)
+                && let Some(ranking) = ranking(reads, query)
             {
-                o.insert("ranking".into(), json!("keyword"));
+                o.insert("ranking".into(), json!(ranking));
             }
             v
         };
@@ -18971,6 +18971,11 @@ struct Searched {
     items: Vec<universal::Item>,
 }
 
+/// [`crate::search::ranking`] of these reads' search for `query`.
+fn ranking(reads: &Reads, query: &str) -> Option<&'static str> {
+    crate::search::ranking(query, reads.ranked_by_words(query))
+}
+
 /// The hybrid list's search ([`universal::source_text`]), started once [`facts`] knows what the query names: a pull
 /// request or ticket it names is searched by its title ([`universal::About`]).
 type SourceText<'a> = Box<
@@ -19093,7 +19098,7 @@ async fn facts(
         let (found, mut items) =
             universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
         crate::phases::mark("hybrid and graph lists");
-        universal::cut(&reads, &found, &mut items);
+        universal::cut(&reads, query, &found, &mut items);
         if !first {
             items.clear();
         }
@@ -20124,15 +20129,16 @@ async fn mcp(
                                         v
                                     })
                                     .collect();
-                                // Ranked without the query's embedding (the model not loaded): the answer says so.
-                                let keyword = crate::search::ranked_by_keyword(query);
+                                // Ranked without the query's embedding (the model not loaded), or some text's: the
+                                // answer says so.
+                                let ranking = ranking(reads, query);
                                 missing.map(|missing| {
                             let plain = missing.is_empty()
                                 && passages.is_empty()
                                 && arrived.is_none()
                                 && contradicted == 0
                                 && !explain
-                                && !keyword;
+                                && ranking.is_none();
                             let mut v = match (first, plain) {
                                 (true, true) => json!(hits),
                                 (true, false) => {
@@ -20168,8 +20174,8 @@ async fn mcp(
                                     v
                                 }
                             };
-                            if keyword {
-                                v["ranking"] = json!("keyword");
+                            if let Some(r) = ranking {
+                                v["ranking"] = json!(r);
                             }
                             serde_json::to_string_pretty(&v).unwrap_or_default()
                             })
@@ -26697,11 +26703,15 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
             format!("\n\nSource excerpts:\n{sources}")
         }
     );
-    match answerer() {
+    let answer = match answerer() {
         Some(Answerer::Model(x)) => x.complete(&prompt).await,
         Some(Answerer::Gemini(m)) => platform::gemini(&m, &prompt).await,
         None => Err(ToolError("unknown tool".into()).into()),
-    }
+    }?;
+    Ok(match cards::ranked_by_words(&reads, q) {
+        Some(says) => format!("{answer}\n\n{says}"),
+        None => answer,
+    })
 }
 
 /// At most `max` bytes of `body`: all of it when it fits, else a window centred on the first

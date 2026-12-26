@@ -185,6 +185,8 @@ Queries are JSON, the same over `POST /query`, MCP `query_memory` and `ampup-mem
   source (`"diverse": false` turns that off). Newer sources win near-ties (`"recency": false` turns that off).
 - `{"find": "passages", "id": [...]}` reads up to ten passages or episodes by id.
 - `group_by` a type rolls hits up to the entities they are about.
+- `ranking` says where words alone ranked the answer or some of it
+  ([http-api.md](http-api.md#one-search-for-everything)).
 
 ## How fact search ranks
 

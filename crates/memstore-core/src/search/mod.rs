@@ -428,6 +428,17 @@ pub fn ranked_by_keyword(query: &str) -> bool {
         && !QUERY_CACHE.lock().unwrap().contains_key(&key)
 }
 
+/// What a search's answer says of how it was ranked (`ranking`), where that isn't by words and meaning both: `keyword`
+/// without the query's embedding, `partly_keyword` where some text it searched had none
+/// ([`passages::Found::by_words`]).
+pub fn ranking(query: &str, by_words: bool) -> Option<&'static str> {
+    match (ranked_by_keyword(query), by_words) {
+        (true, _) => Some("keyword"),
+        (_, true) => Some("partly_keyword"),
+        _ => None,
+    }
+}
+
 /// A search's embedder failed (the local model not fetched yet, and no network to fetch it): it ranks by keyword
 /// alone instead of failing, and the first in a while says why.
 pub fn keyword_only(e: &anyhow::Error) {

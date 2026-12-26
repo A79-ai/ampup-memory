@@ -65,7 +65,7 @@ export interface SearchResult {
   groups?: string[]; // the kinds of row, in order of their best
   counts?: Record<string, number>; // how many rows of each kind
   partial?: Json[]; // what was left out, when the source text failed or took too long
-  ranking?: string; // "keyword" when ranked without the query's embedding
+  ranking?: string; // "keyword": the query had no embedding; "partly_keyword": some of the texts had none yet
   [k: string]: unknown;
 }
 

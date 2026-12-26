@@ -2114,7 +2114,7 @@ impl Exec<'_> {
             // one more than the page, to tell whether there is a next one
             (None, false) => want + 1,
         };
-        let mut hits = crate::search::passages::search(
+        let found = crate::search::passages::search_ranked(
             self.store,
             self.session.scope(),
             self.session.vis(),
@@ -2127,6 +2127,8 @@ impl Exec<'_> {
             rank,
         )
         .await?;
+        let mut hits = found.hits;
+        let ranking = (q.text.as_deref()).and_then(|t| crate::search::ranking(t, found.by_words));
         if by_time {
             hits.sort_by_key(|h| std::cmp::Reverse(h.passage.occurred_at));
         }
@@ -2152,6 +2154,10 @@ impl Exec<'_> {
         };
         if !variants.is_empty() {
             out["variants"] = json!(variants);
+        }
+        // As `/search` says it.
+        if let Some(r) = ranking {
+            out["ranking"] = json!(r);
         }
         // How fresh the memory behind the answer is: when the newest source the reader may see
         // occurred by the time the search is judged as of.

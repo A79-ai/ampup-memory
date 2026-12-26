@@ -56,6 +56,8 @@ struct Seen {
     facts: Vec<FactId>,
     /// Every fact the reads served, with the episodes it came from, for `crate::fact_reuse`.
     sources: Vec<(FactId, Vec<String>)>,
+    /// The queries whose searches ranked some text by its words alone ([`Reads::ranked_by_words`]).
+    by_words: BTreeSet<String>,
 }
 
 impl Deref for Reads {
@@ -356,6 +358,17 @@ impl Reads {
                 s.episodes.push(id.to_string());
             }
         }
+    }
+
+    /// Note that a search for `query` ranked some text by its words alone ([`search::passages::Found::by_words`]).
+    pub fn note_by_words(&self, query: &str) {
+        self.seen.lock().unwrap().by_words.insert(query.to_string());
+    }
+
+    /// Whether these reads' search for `query` ranked some text by its words alone, in any scope read: such a row's
+    /// score doesn't compare with the others', and what says the same in other words may be missing.
+    pub fn ranked_by_words(&self, query: &str) -> bool {
+        self.seen.lock().unwrap().by_words.contains(query)
     }
 
     /// Note a document read by its key: one item, its version's episode.
@@ -709,7 +722,7 @@ impl Reads {
         let one = move |s: &Session| {
             let s = s.clone();
             async move {
-                search::passages::search(
+                let found = search::passages::search_ranked(
                     store,
                     s.scope(),
                     s.vis(),
@@ -721,7 +734,11 @@ impl Reads {
                     k,
                     rank,
                 )
-                .await
+                .await?;
+                if let Some(t) = text.filter(|_| found.by_words) {
+                    self.note_by_words(t);
+                }
+                anyhow::Ok(found.hits)
             }
         };
         if !self.fans_out() {
