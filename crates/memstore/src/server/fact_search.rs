@@ -39,6 +39,8 @@ pub(super) struct Plan<'a> {
 pub(super) struct Found {
     pub hits: reads::Scoped<search::Hit, FactId>,
     pub missed: Vec<(usize, search::Miss)>,
+    /// The entities the query names or calls by name (`super::universal::lists`): what it asks about.
+    pub asked: Vec<String>,
 }
 
 /// What `plan` narrows its facts to, before ranking: only those carrying every tag asked for, and matching its filter.
@@ -81,6 +83,7 @@ pub(super) async fn walk(
     Ok(Found {
         hits,
         missed: vec![],
+        asked: vec![],
     })
 }
 

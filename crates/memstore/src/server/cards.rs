@@ -35,7 +35,7 @@ const MERGED_CHARS: usize = 300;
 const SAID_EXTRA: usize = 40;
 /// A value or quote is cut to this many characters, a line of source text to this.
 const QUOTE_CHARS: usize = 200;
-const SNIPPET_CHARS: usize = 240;
+pub(super) const SNIPPET_CHARS: usize = 240;
 /// Ids named per page, beyond the people its episodes name.
 const NAMES: usize = 200;
 /// Episodes read to place items, and per result to name it.
@@ -359,9 +359,16 @@ pub(super) async fn search(
         a.map_err(|e| eprintln!("search_memory: arrivals: {}", super::writer::redacted(&e)))
             .ok()
     });
-    let (found, mut items) = lists?;
-    // The hybrid rows cut at the step in their scores (`universal::cut`); the graph rows all kept, after them.
-    universal::cut(&reads, &found, &mut items);
+    let (mut found, mut items) = lists?;
+    // The hybrid rows cut at the step in their scores, and the graph rows they don't already state (`universal::cut`).
+    universal::cut(
+        &reads,
+        ask.query,
+        &by_name.items,
+        ask.k,
+        &mut found,
+        &mut items,
+    );
     if offset > 0 {
         items.clear();
     }
