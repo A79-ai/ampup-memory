@@ -562,6 +562,19 @@ pub static UNNAMED_FILES: std::sync::LazyLock<prometheus::IntCounterVec> = std::
     },
 );
 
+/// Those of them the nightly window deleted (`crate::offboard::unnamed`), by table (its name, never whose) and kind.
+pub static UNNAMED_DELETED: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "memstore_unnamed_files_deleted_total",
+                "Files older than 7 days that no table names, deleted by the nightly window, by table and kind",
+            ),
+            &["table", "kind"],
+        )
+        .unwrap()
+    });
+
 /// Tables the nightly window looked for unnamed files in, by outcome: `counted`, or `not_counted` (the night's log line
 /// says why).
 pub static UNNAMED_TABLES: std::sync::LazyLock<prometheus::IntCounterVec> =

@@ -48,6 +48,7 @@
 //!   member's event reaches their own sessions alone, and another org's connector, a team's ingest key and the
 //!   connector acting for someone reach none of the org's.
 
+use crate::local_serve::{bound, free_port};
 use std::time::{Duration, Instant};
 
 use http_body_util::Full;
@@ -75,14 +76,6 @@ const OTHER_PROVISIONER_KEY: &str = "msk_another_provisioner_key_for_the_review"
 const APP_SECRET: &str = "the-app-jwt-secret-for-the-security-review";
 const APP_ISSUER: &str = "https://app.example";
 const ACME_SECRET: &str = "acme-cli-client-secret-value";
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 fn sha(k: &str) -> String {
     auth::hex(&sha2::Sha256::digest(k.as_bytes()))
@@ -113,11 +106,11 @@ fn id_token_for(issuer: &str, user: &str, aud: &str) -> String {
 
 /// The identity provider's public side: OpenID discovery and its signing key.
 async fn start_idp() -> String {
-    let port = free_port();
-    let issuer = format!("http://127.0.0.1:{port}");
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let issuer = format!("http://127.0.0.1:{port}");
     let iss = issuer.clone();
     tokio::spawn(async move {
         loop {
@@ -276,12 +269,13 @@ async fn serve_on(
             .await
             .unwrap(),
     );
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         tune(Options {
+            listener: Some(listener),
             catalog: Some(catalog.clone()),
             token_auth: Some(token_auth),
             secret_env: Some(
@@ -1357,11 +1351,11 @@ async fn a_forgotten_session_leaves_the_connectors_panel_for_everyone() {
 /// which the server must refuse like any address that isn't public). Returns its base URL and when it last
 /// answered.
 async fn start_tricky_idp(up: u16) -> (String, std::sync::Arc<std::sync::Mutex<Instant>>) {
-    let port = free_port();
-    let base = format!("http://127.0.0.1:{port}");
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
     let answered = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
     let (b, last) = (base.clone(), answered.clone());
     tokio::spawn(async move {
@@ -2811,12 +2805,13 @@ async fn serve_keyed(
                 .await
                 .unwrap(),
         );
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog),
             token_auth: Some(token_auth),
             secret_key,

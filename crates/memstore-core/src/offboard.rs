@@ -2269,7 +2269,18 @@ impl Store {
             }
             let _ = table.file_io().delete_prefix(&loc).await;
         }
+        let ends = matches!(result, Ok(true));
+        self.dir
+            .ends_rewrites
+            .store(ends, std::sync::atomic::Ordering::Relaxed);
         result.map_err(|(step, e)| busy_or_refused(step, e))
+    }
+
+    /// Whether this server's last [`Store::check_rewrites`] found that the catalog can end a rewrite.
+    fn can_end_rewrites(&self) -> bool {
+        self.dir
+            .ends_rewrites
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     async fn probe_rewrite(

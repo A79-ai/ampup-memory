@@ -22,6 +22,7 @@
 //! And a purge whose search index can't be deleted: it says so, its rows and bodies are gone and nothing is read from
 //! what is left of the index, and the server deletes that at its next index round, asked by no one.
 
+use crate::local_serve::bound;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -38,14 +39,6 @@ const CLIENT_ID: &str = "memstore-cli";
 const ADMIN_KEY: &str = "msk_platform_admin_for_retention";
 const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 const DAY: i64 = 86_400_000_000;
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// A person's ID token from the stand-in identity provider.
 fn id_token(issuer: &str, user: &str) -> String {
@@ -67,11 +60,11 @@ fn id_token(issuer: &str, user: &str) -> String {
 
 /// The identity provider's public side: OpenID discovery and its signing key.
 async fn start_idp() -> String {
-    let port = free_port();
-    let issuer = format!("http://127.0.0.1:{port}");
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let issuer = format!("http://127.0.0.1:{port}");
     let iss = issuer.clone();
     tokio::spawn(async move {
         loop {
@@ -364,12 +357,13 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
                 .await
                 .unwrap(),
         );
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog.clone()),
             token_auth: Some(token_auth),
             ..Default::default()
@@ -1337,12 +1331,13 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
                 .await
                 .unwrap(),
         );
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog.clone()),
             token_auth: Some(token_auth),
             ..Default::default()
@@ -1678,12 +1673,13 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
                 .await
                 .unwrap(),
         );
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog.clone()),
             token_auth: Some(token_auth),
             ..Default::default()
@@ -2198,12 +2194,13 @@ async fn an_index_a_purge_could_not_delete_is_deleted_by_the_next_index_round() 
     store.ensure_scope(&Scope::Org).await.unwrap();
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
                        "user": "svc:platform", "admin": true}]);
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog.clone()),
             token_auth: Some(TokenAuth::new(Some(&keys.to_string()), None).unwrap()),
             ..Default::default()
