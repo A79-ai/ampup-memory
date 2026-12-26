@@ -6123,7 +6123,8 @@ fn rule_said(prompt: &str) -> String {
 
 /// A standing rule a person's session set becomes a note of theirs only from what they haven't forgotten: not where a
 /// server whose tables are from before the forget grades the session, nor where the forget lands while the grader reads
-/// it, or before the rule is kept. A session graded beside them gives its note.
+/// it, or before the rule is kept; and not from a session a call of which asked that nothing they said be kept. A
+/// session graded beside them gives its note.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_from_what_was_forgotten_is_never_kept() {
     if !crate::own_process("offboarding::a_rule_from_what_was_forgotten_is_never_kept") {
@@ -6193,7 +6194,7 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
         assert_eq!(status, 200, "{path} {body}: {said}");
         serde_json::from_str(&said).unwrap()
     };
-    let ended = async |tag: &str| -> String {
+    let ended_with = async |tag: &str, keep: bool| -> String {
         let v = ask("/sessions", json!({"task": "draft the renewal"})).await;
         let id = v["session_id"].as_str().unwrap().to_string();
         // Its words are its own: a rule most of whose words a kept one has is taken for a repeat of it.
@@ -6205,12 +6206,13 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
         memstore::sessions::flush().await.unwrap();
         ask(
             "/sessions/end",
-            json!({"session_id": id, "outcome": "sent it"}),
+            json!({"session_id": id, "outcome": "sent it", "keep": keep}),
         )
         .await;
         memstore::sessions::flush().await.unwrap();
         id
     };
+    let ended = async |tag: &str| ended_with(tag, true).await;
     let forget = async |id: &str| {
         let all = now().current_episodes(&scope).await.unwrap();
         let doc = format!("sessions/{id}/conversation/");
@@ -6296,11 +6298,14 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
     }
     forget(&graded_then).await;
     std::fs::remove_file(&at).unwrap();
+    // Its person asked that nothing they said be kept.
+    ended_with("xruleoff", false).await;
+    graded().await;
     // One graded after them, whose note is kept after any of theirs would be.
     ended("xrulelast").await;
     graded().await;
     let said = notes("xrulelast").await;
-    for tag in ["xrulelate", "xrulegone", "xrulethen"] {
+    for tag in ["xrulelate", "xrulegone", "xrulethen", "xruleoff"] {
         assert!(!said.contains(tag), "{tag}: {said}");
     }
 
