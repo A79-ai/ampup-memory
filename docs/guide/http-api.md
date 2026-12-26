@@ -140,6 +140,11 @@ seconds and they are 500 or fewer. Where it can't, they are ranked by their word
 answer says `"ranking": "partly_keyword"`: after a large import, older texts ranked both ways can still crowd new ones
 out of the 50 rows until they are indexed. `"ranking": "keyword"` says the query itself had no embedding.
 
+A search that left something out says so in `partial`, a list of `{part, reason}`: `passages` where the source text
+failed or timed out, `another_scope` where a search of another scope you read failed, and `new_passages` where more new
+texts were waiting to be indexed than a search may read. It names no scope and no error; the server's log has both.
+`/query` carries `partial` too, and `search_memory` and `ask_memory` say it in words.
+
 With `options` or without, `/search` answers:
 
 ```json

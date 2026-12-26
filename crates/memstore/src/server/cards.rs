@@ -254,14 +254,46 @@ impl Card {
     }
 }
 
-/// A search of source text's items; none where it failed.
-fn found_items(found: anyhow::Result<Vec<universal::Item>>) -> Vec<universal::Item> {
+/// A search for `query` of source text's items; none where it failed, noted as left out.
+fn found_items(
+    reads: &Reads,
+    query: &str,
+    found: anyhow::Result<Vec<universal::Item>>,
+) -> Vec<universal::Item> {
     found.unwrap_or_else(|e| {
         eprintln!(
             "search_memory: source text: {}",
             super::writer::redacted(&e)
         );
+        reads.note_left_out(query, crate::search::PASSAGES_FAILED);
         vec![]
+    })
+}
+
+/// What the answer says where the search for `query` left something out ([`Reads::left_out`]).
+pub(super) fn left_out(reads: &Reads, query: &str) -> Option<String> {
+    use crate::search::{NEW_TEXT_LEFT_OUT, PASSAGES_FAILED, SCOPE_FAILED};
+    let out = reads.left_out(query);
+    let says = [
+        (
+            NEW_TEXT_LEFT_OUT,
+            "some new texts still being indexed weren't searched",
+        ),
+        (
+            SCOPE_FAILED,
+            "part of the memory you read couldn't be searched",
+        ),
+        (PASSAGES_FAILED, "source text couldn't be searched"),
+    ]
+    .iter()
+    .filter(|(w, _)| out.contains(w))
+    .map(|(_, t)| *t)
+    .collect::<Vec<_>>();
+    (!says.is_empty()).then(|| {
+        format!(
+            "This answer is partial: {}. A later search may find more.",
+            says.join("; ")
+        )
     })
 }
 
@@ -345,6 +377,8 @@ pub(super) async fn search(
         let when = (ask.since, ask.until);
         let about = about.as_ref();
         found_items(
+            &reads,
+            ask.query,
             universal::source_text(&reads, store, who, ask.query, about, when, &[], ask.kinds)
                 .await,
         )
@@ -362,7 +396,7 @@ pub(super) async fn search(
                     list: super::ARRIVALS_LISTED,
                     ..Default::default()
                 };
-                Some(reads.arrivals(store, who, &a).await)
+                Some(reads.arrivals(store, who, &a, ask.query).await)
             }
             _ => None,
         }
@@ -934,6 +968,7 @@ pub(super) async fn search(
     }
     lines.push(summary);
     lines.extend(ranked_by_words(&reads, ask.query).map(String::from));
+    lines.extend(left_out(&reads, ask.query));
     // Read across scopes, the answer says which.
     if reads.fans_out() {
         lines.push(format!(

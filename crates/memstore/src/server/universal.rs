@@ -966,6 +966,9 @@ pub(super) async fn source_text(
     if reads.ranked_by_words(query) {
         reads.note_by_words(asked);
     }
+    for what in reads.left_out(query) {
+        reads.note_left_out(asked, what);
+    }
     let all = all?;
     let mut from = all.from;
     // The advice and skills searched apart come after the rest: kept in their own right, not ahead of it.
