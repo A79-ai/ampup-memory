@@ -742,6 +742,8 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::ENDING_CHECKS.clone()));
     metrics.register(Box::new(crate::metrics::UNNAMED_FILES.clone()));
     metrics.register(Box::new(crate::metrics::UNNAMED_TABLES.clone()));
+    metrics.register(Box::new(crate::metrics::STORED_TEXTS.clone()));
+    metrics.register(Box::new(crate::metrics::STORED_TEXTS_SCOPES.clone()));
     metrics.register(Box::new(crate::metrics::UNNAMED_DELETED.clone()));
     metrics.register(Box::new(crate::metrics::LEDGER_COMPACTION_FAILURES.clone()));
     metrics.register(Box::new(
@@ -6386,6 +6388,8 @@ struct ScopeWalk {
     seen: HashMap<Scope, (Version, i64)>,
     /// Scopes this loop found nothing to do in: at which version, and until when they are left alone.
     quiet: HashMap<Scope, (Version, Instant)>,
+    /// How many scopes the last round left out as settled.
+    left_out: usize,
 }
 
 /// What a scope's version is made of: its ledger rows (how many, the newest's time) and its settings, which say
@@ -6459,6 +6463,7 @@ impl ScopeWalk {
             floor: Duration::from_secs(180),
             seen: HashMap::new(),
             quiet: HashMap::new(),
+            left_out: 0,
         }
     }
 
@@ -6559,6 +6564,7 @@ impl ScopeWalk {
         store: &Store,
         keep: &(dyn Fn(&Scope) -> bool + Sync),
     ) -> Vec<Scope> {
+        self.left_out = 0;
         self.floor = store.hard_staleness() + Duration::from_secs(120);
         if self.young.is_some() {
             // A third of the window: a read once the copy is past it refreshes it behind, and the next one is fresh.
@@ -6701,6 +6707,7 @@ impl ScopeWalk {
         self.quiet
             .retain(|s, (v, _)| handed.get(s).is_some_and(|(now, _)| now == v));
         self.seen = handed;
+        self.left_out = before - scopes.len();
         WALKS.lock().unwrap().insert(
             crate::loads::caller(),
             (scopes.len(), before - scopes.len()),

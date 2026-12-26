@@ -19,8 +19,7 @@ pub(crate) const YOUNG: Duration = Duration::from_secs(60 * 60);
 const AT_ONCE: usize = 32;
 
 /// What the names of the objects put to read the storage's clock start with. An episode's id is a hash.
-#[cfg(feature = "cloud")]
-const CLOCK: &str = "clock-";
+pub(crate) const CLOCK: &str = "clock-";
 
 /// A body as a look found it.
 #[derive(Clone, Debug, PartialEq)]

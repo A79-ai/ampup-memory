@@ -244,6 +244,11 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   given for it. The count and the deletion look at a table's data and metadata files. The stored text of a note whose
   save was cut short before its record was written isn't among them. `org delete` and a team's purge delete both with
   the tables.
+- **Stored texts:** the nightly window also counts each memory's stored texts against its records, both ways: texts older
+  than 7 days that no record names, and current records whose text isn't there. It logs numbers only, with an `ALERT`
+  line when a record has lost its text (`memstore_stored_texts_counted_total`), and changes nothing. A memory where
+  nothing changed has no turn most nights and isn't counted then: `memstore_stored_texts_scopes_total` says how many
+  were counted and how many skipped, so no loss found doesn't mean every memory was checked.
 - A forget, a purge or a delete waits up to 75 seconds for an index update of that memory to stop, rewrites the tables,
   waits as long again if it has to, then deletes its search indexes until none of their files are left. Where the update
   is still running, only the index is left: the caller is told, the audit says unfinished, searches read the tables, and
