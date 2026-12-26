@@ -551,6 +551,7 @@ pub async fn renote(
                 session: Some(&t.l),
                 read: &t.eps,
                 said: None,
+                ..Default::default()
             };
             crate::keep::from_user_but(
                 store,
@@ -626,6 +627,7 @@ pub async fn renote(
                                 session: Some(&t.l),
                                 read: &t.eps,
                                 said: None,
+                                ..Default::default()
                             };
                             crate::keep::from_user_but(
                                 store, scope, &t.l.asker, &signed, typed, from, theirs, going, None,

@@ -21788,7 +21788,7 @@ async fn advice(
     // best is served (`crate::advice::get_across`).
     measure!(
         "team",
-        crate::advice::get_across(
+        crate::extract::train_log::asked(crate::advice::get_across(
             session,
             store,
             who,
@@ -21798,7 +21798,7 @@ async fn advice(
             notes.as_ref(),
             &others,
             own_notes,
-        )
+        ))
         .await
     )
 }
@@ -22310,7 +22310,7 @@ async fn open_session(
         );
         let job = async move {
             let asked = (crate::advice::Format::default(), None, procedures);
-            let routed = Box::pin(advice(
+            let routed = advice(
                 &session,
                 &store,
                 &who,
@@ -22319,6 +22319,12 @@ async fn open_session(
                 true,
                 &also,
                 Some(crate::advice_route::Asked::opening()),
+            );
+            let routed = Box::pin(crate::extract::train_log::said_in(
+                &store,
+                session.scope(),
+                &opening,
+                routed,
             ));
             let found = routed.await.unwrap_or_else(|e| {
                 eprintln!("advice: a session's opening routed nothing: {e:#}");
@@ -22342,7 +22348,7 @@ async fn open_session(
         let max_chars = args["max_chars"].as_u64().map(|n| n.max(500) as usize);
         let procedures = advice_procedures(args).unwrap_or_default();
         // Boxed, as the other routes to `advice` here are: inline, it is a third of a megabyte of this frame.
-        match Box::pin(advice(
+        let routed = advice(
             session,
             store,
             who,
@@ -22351,6 +22357,12 @@ async fn open_session(
             true,
             &also,
             Some(crate::advice_route::Asked::opening()),
+        );
+        match Box::pin(crate::extract::train_log::said_in(
+            store,
+            session.scope(),
+            &l,
+            routed,
         ))
         .await
         {
@@ -22733,7 +22745,7 @@ async fn session_advice(
     if !agent {
         let arm = l.session.as_ref().map(|s| s.arm.clone());
         let served = async {
-            let found = advice(
+            let routed = advice(
                 session,
                 store,
                 who,
@@ -22742,7 +22754,13 @@ async fn session_advice(
                 true,
                 &also,
                 Some(place),
-            )
+            );
+            let found = Box::pin(crate::extract::train_log::said_in(
+                store,
+                session.scope(),
+                &l,
+                routed,
+            ))
             .await?;
             // A hook's step hands on what it routed only if the decisions model finds it useful now, and only
             // then is it recorded as served: one withheld here is no note of the session's, so no later step
@@ -22820,7 +22838,7 @@ async fn session_advice(
     let id = id.to_string();
     let job = async move {
         let served = async {
-            let routed = Box::pin(advice(
+            let routed = advice(
                 &session,
                 &store,
                 &who,
@@ -22829,8 +22847,14 @@ async fn session_advice(
                 true,
                 &also,
                 Some(place),
-            ));
-            let found = routed.await?;
+            );
+            let found = Box::pin(crate::extract::train_log::said_in(
+                &store,
+                session.scope(),
+                &l,
+                routed,
+            ))
+            .await?;
             crate::sessions::advise(
                 &store,
                 session.scope(),
@@ -25847,6 +25871,8 @@ async fn forget(
     // Whether it is a note (not a record AmpUp Memory keeps of a session): records of their sessions may quote it.
     let note = std::sync::Mutex::new(false);
     let named = (!state.fixed()).then_some(me);
+    // The session it is the conversation or a record of.
+    let talk = std::sync::Mutex::new(None);
     let (parts, records, (copies, mixed), overlapping, (ended, sessions), episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
@@ -25868,6 +25894,7 @@ async fn forget(
                 ToolError(format!("no episode {asked} remembered by {me} in {scope}")).into(),
             );
         }
+        *talk.lock().unwrap() = crate::sessions::session_of(session.vis(), &episode_id);
         let of = std::sync::Mutex::new(None);
         session
             .sourced_by(store, &[episode_id.as_str()], |source| {
@@ -25876,6 +25903,9 @@ async fn forget(
                 }
                 if crate::own_source(source).is_some_and(|(_, own)| crate::profile::is_note(own)) {
                     *note.lock().unwrap() = true;
+                }
+                if let Some(s) = crate::sessions::record_session(source, me) {
+                    *talk.lock().unwrap() = Some(s.to_string());
                 }
                 false
             })
@@ -25947,9 +25977,10 @@ async fn forget(
         if let Err(e) = crate::sessions::keep_without(store, scope, me, &sessions, &gone).await {
             eprintln!("sessions {scope}: one whose record was forgotten is listed no more: {e:#}");
         }
-        // Listed still, so the training log's sweep would keep the calls that read it ([`crate::sessions::unlog`]).
-        for l in &sessions {
-            crate::sessions::unlog(scope, &l.answer_id).await;
+        // Listed still, ended or not, so the training log's sweep would keep the calls that read it
+        // ([`crate::sessions::unlog`]).
+        if let Some(id) = talk.into_inner().unwrap() {
+            crate::sessions::unlog_session(scope, &id, me).await;
         }
         let more = forgot[..parts.len()].iter().filter(|f| **f).count();
         // The calls the training log kept that read it go with it, not at the next sweep.

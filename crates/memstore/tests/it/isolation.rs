@@ -13430,9 +13430,9 @@ async fn a_forgotten_conversation_is_on_no_page_of_its_session() {
 
 /// Once a person forgets some of a session's conversation, no whole text of it their client sends again is kept, on
 /// whichever server it arrives or waits: not as the conversation so far, nor in its end's record, a note, a model's
-/// prompt or the training log. The answer says so, the end keeps what is left, and a session of which nothing was
-/// forgotten keeps everything. `xback` is what was forgotten, `xagain` what only a whole text sent after it says,
-/// `xstays` what is left.
+/// prompt or the training log, which lets go of what it holds of that session's questions too. The answer says so, the
+/// end keeps what is left, and a session of which nothing was forgotten keeps everything. `xback` is what was
+/// forgotten, `xagain` what only a whole text sent after it says, `xstays` what is left.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     if !crate::own_process("isolation::no_whole_text_of_a_session_is_kept_after_a_forget") {
@@ -13442,6 +13442,8 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     let model = crate::advice_reads::router(seen.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("train-log");
+    let hold = dir.path().join("hold");
+    std::fs::create_dir(&hold).unwrap();
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
         for (k, v) in [
@@ -13467,7 +13469,10 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
             // What is held is written when this says so.
             ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600".into()),
             // A server goes on from its last state after a write that only adds: nothing here waits for the next one.
-            ("AMPUP_MEMORY_TEST", "vis_refresh_ms=600000".into()),
+            (
+                "AMPUP_MEMORY_TEST",
+                format!("vis_refresh_ms=600000;train_log_hold={}", hold.display()),
+            ),
         ] {
             std::env::set_var(k, v);
         }
@@ -13995,7 +14000,9 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
                 match f.path().is_dir() {
                     true => dirs.push(f.path()),
                     false => {
-                        said.push_str(&String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()))
+                        // One taken since it was listed says nothing.
+                        let read = std::fs::read(f.path()).unwrap_or_default();
+                        said.push_str(&String::from_utf8_lossy(&read))
                     }
                 }
             }
@@ -14051,4 +14058,102 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
             "an episode says {tag}"
         );
     }
+
+    // The control's, forgotten now: what the log holds of it goes at once, its questions and its run read at a moment.
+    forget("xagaincontrol", false).await;
+    let said = logged();
+    assert!(!said.contains("xagaincontrol"), "the training log");
+    // A question on its way to the log as its session is forgotten on the other server: not marked yet, then marked.
+    let up = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+        let up = Instant::now();
+        while !is() {
+            assert!(up.elapsed() < Duration::from_secs(30), "{what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // One asked outside any session is never logged: the controls below are asked after it.
+    let outside = json!({"question": "an xtriage alert fired xoutside"});
+    let said = ask(one, "/advice", outside).await.to_string();
+    assert!(said.contains("ACME-NOTE-TEXT"), "{said}");
+    // How many calls weren't kept, their session forgotten since.
+    let dropped = async || -> u64 {
+        let said = CLIENT.get(format!("{one}/metrics")).bearer_auth(ADMIN_KEY);
+        let said = said.send().await.unwrap().text().await.unwrap();
+        let of = "memstore_training_log_queue_total{outcome=\"forgotten\"} ";
+        let mut lines = said.lines();
+        let n = lines.find_map(|l| l.strip_prefix(of));
+        n.map_or(0, |n| n.trim().parse().unwrap())
+    };
+    for (point, tag) in [("queued", "xlateone"), ("queued_record", "xlatetwo")] {
+        let (late, on) = (
+            start("draft the renewal, late").await,
+            start("draft the renewal, on").await,
+        );
+        let q = format!("an xtriage alert fired {tag}");
+        stop(one, &late, None, &format!("User: {q}")).await;
+        flush().await;
+        std::fs::write(hold.join(point), "").unwrap();
+        ask(one, "/advice", json!({"session_id": late, "question": q})).await;
+        up("nothing is logged", &|| {
+            hold.join(format!("{point}.at")).exists()
+        })
+        .await;
+        let id = newest(tag, false).await.episode_id;
+        ask(two, "/forget", json!({"episode_id": id})).await;
+        assert!(!logged().contains(tag), "{point}: held");
+        let were = dropped().await;
+        std::fs::remove_file(hold.join(point)).unwrap();
+        // One asked after it, of which nothing is forgotten, is logged.
+        let q = format!("an xtriage alert fired xon{tag}");
+        ask(one, "/advice", json!({"session_id": on, "question": q})).await;
+        up("no control", &|| logged().contains(&format!("xon{tag}"))).await;
+        let since = Instant::now();
+        while dropped().await == were {
+            assert!(since.elapsed() < Duration::from_secs(30), "{point}: kept");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        up(point, &|| !logged().contains(&format!("fired {tag}"))).await;
+    }
+    assert!(!logged().contains("xoutside"), "asked outside a session");
+    // Only its end's record holds what was said: that forgotten, its question goes from the log.
+    let ended = start("draft the renewal, ended").await;
+    let q = "an xtriage alert fired xlateended";
+    ask(one, "/advice", json!({"session_id": ended, "question": q})).await;
+    up("no control", &|| logged().contains("xlateended")).await;
+    let end = json!({"session_id": ended, "transcript": format!("User: {q}"), "outcome": "done"});
+    ask(one, "/sessions/end", end).await;
+    flush().await;
+    let of = format!("memstore:session:{ended}");
+    let mut all = texts().await.into_iter();
+    let (e, _) = all.find(|(e, _)| e.source.ends_with(&of)).unwrap();
+    ask(two, "/forget", json!({"episode_id": e.episode_id})).await;
+    assert!(!logged().contains("xlateended"), "the record's");
+    // One written as its session was forgotten, on a server that stops before it removes it: no export reads it, and
+    // the next sweep removes it.
+    let (late, q) = (
+        start("draft the renewal, last").await,
+        "an xtriage alert fired xlatestop",
+    );
+    stop(one, &late, None, &format!("User: {q}")).await;
+    flush().await;
+    std::fs::write(hold.join("queued_record"), "").unwrap();
+    std::fs::write(hold.join("queued_written"), "stop").unwrap();
+    std::fs::remove_file(hold.join("queued_record.at")).unwrap();
+    ask(one, "/advice", json!({"session_id": late, "question": q})).await;
+    up("nothing is logged", &|| {
+        hold.join("queued_record.at").exists()
+    })
+    .await;
+    let id = newest("xlatestop", false).await.episode_id;
+    ask(two, "/forget", json!({"episode_id": id})).await;
+    std::fs::remove_file(hold.join("queued_record")).unwrap();
+    up("nothing is written", &|| logged().contains("xlatestop")).await;
+    let mut out = vec![];
+    memstore::train_data::export(&store(), &scope, true, &mut out)
+        .await
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("xonxlatetwo") && !out.contains("xlatestop"));
+    memstore::train_data::sweep(&store(), None).await.unwrap();
+    assert!(!logged().contains("xlatestop"), "the sweep");
 }

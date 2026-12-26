@@ -4644,6 +4644,13 @@ impl Vis {
             .is_some_and(|acl| acl.iter().all(|a| a == FORGOTTEN))
     }
 
+    /// The episodes their author forgot ([`Vis::is_forgotten`]), from the ACLs' index: no other is looked at.
+    pub fn forgotten_episodes(&self) -> impl Iterator<Item = &str> {
+        self.index
+            .granted(FORGOTTEN)
+            .filter(|e| self.is_forgotten(e))
+    }
+
     /// Whether this state holds the episode at all, readable or not: one it doesn't may be committed since.
     pub fn knows_episode(&self, episode: &str) -> bool {
         self.acls.contains_key(episode)
@@ -14201,14 +14208,15 @@ impl Store {
         read
     }
 
-    /// The episodes of `scope` a forget wrote a row for, on whichever server, of those whose document `of` accepts:
-    /// one catalog read, and no visibility state built. A forget writes its rows before its commit, so an episode here
-    /// may not be forgotten (yet), and one not here isn't. `since`: a read begun by then or later will do.
+    /// The episodes of `scope` a forget wrote a row for, on whichever server, of those whose source and
+    /// document `of` accepts: one catalog read, and no visibility state built. A forget writes its rows before its
+    /// commit, so an episode here may not be forgotten (yet), and one not here isn't. `since`: a read begun by then or
+    /// later will do.
     pub async fn forget_rows_now(
         &self,
         scope: &Scope,
         since: Option<Instant>,
-        of: impl Fn(&str) -> bool,
+        of: impl Fn(&str, Option<&str>) -> bool,
     ) -> Result<HashSet<String>> {
         let ns = scope.namespace();
         let held = since.and_then(|since| {
@@ -14222,17 +14230,18 @@ impl Store {
         };
         let mut found = HashSet::new();
         for b in rows.iter() {
-            let (Some(id), Some(acl)) = (text_of(b, "episode_id"), text_of(b, "acl")) else {
-                anyhow::bail!("episodes have no episode_id or acl");
-            };
+            let of_row = |c: &str| text_of(b, c).with_context(|| format!("episodes have no {c}"));
+            let (id, acl, source) = (of_row("episode_id")?, of_row("acl")?, of_row("source")?);
             // None in a batch from before episodes had documents.
-            let Some(document) = text_of(b, "document") else {
-                continue;
+            let document = text_of(b, "document");
+            let document = |i: usize| {
+                let d = document.as_ref().filter(|d| !d.is_null(i));
+                d.map(|d| d.value(i))
             };
             found.extend(
                 (0..b.num_rows())
                     .filter(|&i| acl.value(i) == FORGOTTEN)
-                    .filter(|&i| !document.is_null(i) && of(document.value(i)))
+                    .filter(|&i| of(source.value(i), document(i)))
                     .map(|i| id.value(i).to_string()),
             );
         }
