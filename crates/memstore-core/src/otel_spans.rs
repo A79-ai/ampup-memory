@@ -247,11 +247,14 @@ fn newest(mut rows: Vec<(i64, SpanRow)>) -> Vec<SpanRow> {
 impl Store {
     /// The table, loaded in one round trip to the catalog: whether it exists is asked (two more) only when the load
     /// fails.
-    async fn otel_spans_table(&self, scope: &Scope) -> Result<Option<iceberg::table::Table>> {
+    async fn trace_table(
+        &self,
+        scope: &Scope,
+        name: &str,
+    ) -> Result<Option<iceberg::table::Table>> {
         let ns = scope.namespace();
-        let ident =
-            iceberg::TableIdent::new(iceberg::NamespaceIdent::new(ns.clone()), OTEL_SPANS.into());
-        match self.table(&ns, OTEL_SPANS).await {
+        let ident = iceberg::TableIdent::new(iceberg::NamespaceIdent::new(ns.clone()), name.into());
+        match self.table(&ns, name).await {
             Ok(t) => Ok(Some(t)),
             Err(_) if !self.has_table(&ident).await? => Ok(None),
             Err(e) => Err(e),
@@ -268,9 +271,19 @@ impl Store {
         F: Fn(iceberg::table::Table) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
+        self.trace_table_read(scope, OTEL_SPANS, read).await
+    }
+
+    /// [`Store::spans_read`], of the trace table `name`.
+    async fn trace_table_read<T, F, Fut>(&self, scope: &Scope, name: &str, read: F) -> Result<T>
+    where
+        T: Default,
+        F: Fn(iceberg::table::Table) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
         let mut tries = 0u64;
         loop {
-            let Some(table) = self.otel_spans_table(scope).await? else {
+            let Some(table) = self.trace_table(scope, name).await? else {
                 return Ok(T::default());
             };
             match read(table).await {
@@ -326,14 +339,41 @@ impl Store {
         .await
     }
 
-    /// Every episode a span of `scope` is read through, once each.
-    pub async fn otel_span_episodes(&self, scope: &Scope) -> Result<Vec<String>> {
-        self.spans_read(scope, |table| async move {
-            let mut seen = std::collections::HashSet::new();
-            for b in crate::scan_rows(&table, Some(&["episodes"]), None).await? {
-                seen.extend(strings(&b, "episodes"));
+    /// Those of `ids` a row of `scope`'s trace table `name` (its calls or its spans) is read through, as the catalog
+    /// holds it now. Only that column is read, a few files at a time, and only what is found is held: these tables
+    /// grow with every call, and none of it is wanted in the cache. A file that can't be read fails the whole
+    /// answer, never leaves its rows out of it.
+    pub async fn trace_cites(
+        &self,
+        scope: &Scope,
+        name: &str,
+        ids: &std::collections::HashSet<String>,
+    ) -> Result<std::collections::HashSet<String>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        self.trace_table_read(scope, name, |table| async move {
+            let mut found = std::collections::HashSet::new();
+            if (table.metadata().current_schema())
+                .field_by_name("episodes")
+                .is_none()
+            {
+                return Ok(found);
             }
-            Ok(seen.into_iter().collect())
+            let mut files = crate::scan_files(&table, Some(&["episodes"]), None).await?;
+            while let Some(batches) = files.try_next().await? {
+                for b in &batches {
+                    let episodes = crate::string_column(b, "episodes");
+                    for i in 0..episodes.len() {
+                        for e in episodes.value(i).split(',').map(str::trim) {
+                            if ids.contains(e) && !found.contains(e) {
+                                found.insert(e.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(found)
         })
         .await
     }

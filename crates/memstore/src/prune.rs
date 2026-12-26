@@ -321,6 +321,9 @@ pub async fn cited(
 ) -> Result<HashMap<String, String>> {
     let ns = scope.namespace();
     let mut out: HashMap<String, String> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
     for (table, col) in [
         (FACTS, "source_episodes"),
         (CLOSURES, "episode_id"),
@@ -333,6 +336,13 @@ pub async fn cited(
         (crate::otel_lists::OTEL_LISTS, "episodes"),
         (crate::otel_scores::OTEL_SCORES, "episodes"),
     ] {
+        // One row a traced call: too many to hold for this one question.
+        if table == crate::otel_calls::OTEL_CALLS {
+            for e in store.trace_cites(scope, table, ids).await? {
+                out.entry(e).or_insert_with(|| format!("cited_{table}"));
+            }
+            continue;
+        }
         for b in store.side_rows(&ns, table).await?.iter() {
             if b.column_by_name(col).is_none() {
                 continue;
@@ -355,12 +365,9 @@ pub async fn cited(
             }
         }
     }
-    // Spans are many and their bodies long: only the column citing an episode is read.
-    for e in store.otel_span_episodes(scope).await? {
-        if ids.contains(&e) {
-            out.entry(e)
-                .or_insert_with(|| format!("cited_{}", crate::otel_spans::OTEL_SPANS));
-        }
+    let spans = crate::otel_spans::OTEL_SPANS;
+    for e in store.trace_cites(scope, spans, ids).await? {
+        out.entry(e).or_insert_with(|| format!("cited_{spans}"));
     }
     for b in store.rows(&ns, EPISODES).await?.rows.iter() {
         for d in crate::optional_strings(b, "document").into_iter().flatten() {
@@ -919,6 +926,7 @@ pub async fn apply(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied>
 
 async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied> {
     let ns = scope.namespace();
+    // The calls and spans are read from the catalog each time ([`Store::trace_cites`]).
     for t in [
         EPISODES,
         FACTS,
@@ -927,8 +935,6 @@ async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied
         QA_LOG,
         FEEDBACK,
         crate::scripts::SCRIPTS,
-        crate::otel_calls::OTEL_CALLS,
-        crate::otel_spans::OTEL_SPANS,
         crate::otel_feedback::OTEL_FEEDBACK,
         crate::otel_lists::OTEL_LISTS,
         crate::otel_scores::OTEL_SCORES,
