@@ -8,6 +8,19 @@ authors signs our [Contributor License Agreement](#contributor-license-agreement
 [Code of Conduct](CODE_OF_CONDUCT.md). Report security issues privately, as [SECURITY.md](SECURITY.md) describes,
 never in a public issue.
 
+If you like AmpUp Memory, please [star the repository](https://github.com/A79-ai/ampup-memory): it helps other people
+find it. It is optional, and never affects who gets an issue or what we merge.
+
+## Claiming an issue
+
+1. Pick an open issue that nobody is assigned to, and comment with a short plan.
+2. Wait for a maintainer to assign it to you before you start. It is one issue per person at a time, unless the issue
+   says otherwise.
+3. Open a pull request from your fork that links the issue (`Closes #123`). If you are taking part in an event, such as
+   Social Winter of Code or Winter of Code Social, say which, so we can add its labels before merging.
+
+If you can't finish it, say so on the issue, so someone else can take it.
+
 ## Contributor License Agreement
 
 AmpUp Memory is developed by A79, Inc., the company behind AmpUp. Every author of the commits in a pull request
