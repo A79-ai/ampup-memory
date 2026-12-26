@@ -473,7 +473,22 @@ class Session:
         *,
         transcript: str | None = None,
         reason: str | None = None,
+        usage: dict[str, Any] | None = None,
+        keep: bool | None = None,
+        graded: bool = False,
     ) -> dict[str, Any]:
         """End the session: what came of it, and a reward from -1 (failed) to 1 (succeeded) if you know it now
-        (else reward it later with `AmpUpMemory.reward(session.id, ...)`). `transcript` is what happened."""
-        return self._memory.end_session(self.id, outcome, reward, transcript=transcript, reason=reason, task=self.task)
+        (else reward it later with `AmpUpMemory.reward(session.id, ...)`). With `graded=True`, `reward` is your
+        program's own grade of the run; `transcript` is what happened, `usage` what its model calls used, and
+        `keep=False` keeps nothing of it as the user's memory."""
+        return self._memory.end_session(
+            self.id,
+            outcome,
+            reward,
+            transcript=transcript,
+            reason=reason,
+            task=self.task,
+            usage=usage,
+            keep=keep,
+            graded=graded,
+        )
