@@ -1573,9 +1573,10 @@ struct OpenIndex {
     checked: std::time::Instant,
     /// When these handles were opened (`checked` moves on each re-check that finds them current).
     loaded: std::time::Instant,
-    files_version: Option<u64>,
+    /// `files`, the part written last, as in the facts index's.
+    files: Option<Dataset>,
     /// The version of the index manifest when the handles were last found current (see `search::recheck`).
-    manifest_version: Option<u64>,
+    manifest_version: Option<search::Written>,
     /// The part searched by keyword and vector: the first layout's passages, or the deduplicated layout's texts.
     passages: Option<Dataset>,
     /// The deduplicated layout's occurrences (`v2`); none for the first layout.
@@ -1751,8 +1752,8 @@ async fn recheck(
     {
         return Ok(o.clone());
     }
-    let cached = current.or(cached);
-    let dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
+    let mut cached = current.or(cached);
+    let mut dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
     // The deduplicated layout once it is on and built for the scope, else the first.
     let v2 = v2::reads(store, scope).await?;
     crate::phases::mark("passage index: layout");
@@ -1773,19 +1774,33 @@ async fn recheck(
         false => search::manifest_version(&dir).await?,
     };
     crate::phases::mark("passage index: manifest");
-    let files = match deleting {
+    let mut files = match deleting {
         true => None,
         false => open(&f_uri).await?,
     };
     crate::phases::mark("passage index: files");
-    let version = files.as_ref().map(|f| f.version().version);
-    let version_of = |d: &Option<Dataset>| d.as_ref().map(|d| d.version().version);
+    if let Some(o) = cached.as_ref().filter(|o| o.v2 == v2)
+        && let Some(held) = &o.files
+        && search::deleted_since(held, &files).await?
+    {
+        search::let_go_deleted(
+            store.index_base(),
+            &scope.namespace(),
+            &[&o.files, &o.passages, &o.occurrences],
+        );
+        dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
+        cached = None;
+        // In the session searches use from now on.
+        if files.is_some() {
+            files = open(&f_uri).await?;
+        }
+    }
     let same = match &cached {
         // Handles from a session since replaced are opened again, as for the facts index (`search::recheck`).
         Some(o)
             if o.v2 == v2
-                && o.files_version == version
-                && search::in_current_session(&[&o.passages, &o.occurrences]) =>
+                && search::same_version(&o.files, &files)
+                && search::in_current_session(&[&o.files, &o.passages, &o.occurrences]) =>
         {
             // The parts' versions, read together: each is written before `files`, so neither needs the other first.
             o.manifest_version == manifest_version || {
@@ -1795,8 +1810,8 @@ async fn recheck(
                         None => Ok(None),
                     }
                 })?;
-                version_of(&r) == version_of(&o.passages)
-                    && (o_uri.is_none() || version_of(&occ) == version_of(&o.occurrences))
+                search::same_version(&r, &o.passages)
+                    && (o_uri.is_none() || search::same_version(&occ, &o.occurrences))
             }
         }
         _ => false,
@@ -1806,7 +1821,7 @@ async fn recheck(
         Some(o) if same => OpenIndex {
             checked: std::time::Instant::now(),
             loaded: o.loaded,
-            files_version: version,
+            files,
             manifest_version,
             passages: o.passages.clone(),
             occurrences: o.occurrences.clone(),
@@ -1872,7 +1887,7 @@ async fn recheck(
             OpenIndex {
                 checked: std::time::Instant::now(),
                 loaded: std::time::Instant::now(),
-                files_version: version,
+                files,
                 manifest_version,
                 passages,
                 occurrences,
@@ -1882,11 +1897,6 @@ async fn recheck(
             }
         }
     };
-    if let Some(o) = &cached
-        && !same
-    {
-        search::forget_rebuilt_copies(&[(&o.passages, &fresh.passages)]);
-    }
     let fresh = Arc::new(fresh);
     let published = {
         let mut open = OPEN.lock().unwrap();
@@ -2000,8 +2010,8 @@ pub async fn current_versions(
 ) -> Result<std::collections::BTreeMap<String, u64>> {
     let o = open_cached(store, scope).await?;
     let mut out = std::collections::BTreeMap::new();
-    if let Some(v) = o.files_version {
-        out.insert("files".to_string(), v);
+    if let Some(d) = &o.files {
+        out.insert("files".to_string(), d.version().version);
     }
     let names = match o.v2 {
         true => ["texts", "occurrences"],
@@ -2029,7 +2039,7 @@ async fn index_for(
         return Ok(Arc::new(OpenIndex {
             checked: std::time::Instant::now(),
             loaded: std::time::Instant::now(),
-            files_version: None,
+            files: None,
             manifest_version: None,
             passages: None,
             occurrences: None,
@@ -2056,14 +2066,14 @@ async fn index_for(
     }
     let _t = Stage::IndexOpen.start();
     // The parts are opened at once: none needs another, and each is a storage round trip or more.
-    let ((files_version, held), passages, occurrences) = tokio::try_join!(
+    let ((files, held), passages, occurrences) = tokio::try_join!(
         async {
             let files = search::checkout(&dir, c, "files").await?;
             let held = match &files {
                 Some(f) => search::covered(f).await?,
                 None => HashSet::new(),
             };
-            anyhow::Ok((files.as_ref().map(|f| f.version().version), held))
+            anyhow::Ok((files, held))
         },
         search::checkout(&dir, c, ranked),
         async {
@@ -2076,7 +2086,7 @@ async fn index_for(
     let o = Arc::new(OpenIndex {
         checked: std::time::Instant::now(),
         loaded: std::time::Instant::now(),
-        files_version,
+        files,
         manifest_version: None,
         passages,
         occurrences,
@@ -4173,6 +4183,13 @@ pub async fn restore_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) 
         search::record_tidied(&dir_uri(store, scope), versions).await?;
     }
     Ok(out.len())
+}
+
+/// Lets go of the texts held of new episodes and of their titles, which are read again when next asked for.
+pub(super) fn forget_texts() {
+    *TAIL.lock().unwrap() = Default::default();
+    *TAIL_STEMS.lock().unwrap() = Default::default();
+    TITLES.lock().unwrap().clear();
 }
 
 pub fn forget_open(prefix: &str) {

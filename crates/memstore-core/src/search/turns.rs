@@ -196,7 +196,7 @@ impl Open {
                 o
             }
             old => {
-                let (session, index) = match &old {
+                let (mut session, mut index) = match &old {
                     Some(o) => (o.session.clone(), o.index.clone()),
                     None => new_session(),
                 };
@@ -205,11 +205,21 @@ impl Open {
                     true => None,
                     false => IN.scope(session.clone(), open(store, scope, key)).await?,
                 };
+                let mut old = old;
+                let ds = match &old {
+                    // Another index written since that one was deleted: read with none of its caches.
+                    Some(o) if ds.is_some() && super::deleted_since(&o.ds, &ds).await? => {
+                        old = None;
+                        (session, index) = new_session();
+                        IN.scope(session.clone(), open(store, scope, key)).await?
+                    }
+                    _ => ds,
+                };
                 let Some(ds) = ds else {
                     let_go(|u| u == uri);
                     return Ok(None);
                 };
-                let same = old.filter(|o| o.ds.version().version == ds.version().version && !again);
+                let same = old.filter(|o| super::written(&o.ds) == super::written(&ds) && !again);
                 let parts = match same {
                     Some(o) => o.parts,
                     None => Arc::new(parts(&ds).await?.keys().map(|id| part_key(id)).collect()),

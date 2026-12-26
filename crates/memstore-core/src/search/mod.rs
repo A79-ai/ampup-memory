@@ -1257,9 +1257,10 @@ struct OpenIndex {
     checked: std::time::Instant,
     /// When these handles were opened (`checked` moves on each re-check that finds them current).
     loaded: std::time::Instant,
-    files_version: Option<u64>,
+    /// `files`, the part written last: what an update wrote, or whether the index was built again, shows in it.
+    files: Option<Dataset>,
     /// The version of the index manifest (`manifest.lance`) when the handles were last found current.
-    manifest_version: Option<u64>,
+    manifest_version: Option<Written>,
     open: Option<Dataset>,
     closed: Option<Dataset>,
     held: Arc<HashSet<String>>,
@@ -1277,7 +1278,7 @@ impl OpenIndex {
         OpenIndex {
             checked: std::time::Instant::now(),
             loaded: std::time::Instant::now(),
-            files_version: None,
+            files: None,
             manifest_version: None,
             open: None,
             closed: None,
@@ -1338,10 +1339,11 @@ fn key_hash(ekey: &str) -> u64 {
 pub async fn current_versions(store: &Store, scope: &Scope) -> Result<BTreeMap<String, u64>> {
     let o = open_cached(store, scope).await?;
     let mut out = BTreeMap::new();
-    if let Some(v) = o.files_version {
-        out.insert("files".to_string(), v);
-    }
-    for (name, d) in [("open", &o.open), ("closed", &o.closed)] {
+    for (name, d) in [
+        ("files", &o.files),
+        ("open", &o.open),
+        ("closed", &o.closed),
+    ] {
         if let Some(d) = d {
             out.insert(name.to_string(), d.version().version);
         }
@@ -1374,7 +1376,7 @@ async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Resu
     let o = Arc::new(OpenIndex {
         checked: std::time::Instant::now(),
         loaded: std::time::Instant::now(),
-        files_version: files.as_ref().map(|f| f.version().version),
+        files,
         manifest_version: None,
         open: checkout(&dir, c, "open").await?,
         closed: checkout(&dir, c, "closed").await?,
@@ -1407,7 +1409,7 @@ async fn load_index(
     };
     // `files` is written last, so without it the first build is still under way: `open` may exist with
     // no full-text index yet. Nothing is trusted from the parts until it lands; the facts are read directly.
-    let (open, closed) = match files {
+    let (open, closed) = match &files {
         Some(_) => (open, closed),
         None => (None, None),
     };
@@ -1439,7 +1441,7 @@ async fn load_index(
     Ok(OpenIndex {
         checked: std::time::Instant::now(),
         loaded: std::time::Instant::now(),
-        files_version: files.as_ref().map(|f| f.version().version),
+        files,
         manifest_version,
         open,
         closed,
@@ -1719,10 +1721,81 @@ fn drop_open(drop: impl Fn(&str) -> bool) {
     open.retain(|k, _| !drop(k));
 }
 
+/// What tells one version of a dataset from every other: its number, and the name of the transaction file Lance wrote
+/// it with, which holds a random id. The number alone doesn't: a dataset deleted and written again at the same path
+/// starts at 1 again. Read with the version's manifest, so it costs no request, and every version ever written has it.
+pub(crate) type Written = (u64, Option<String>);
+
+pub(crate) fn written(ds: &Dataset) -> Written {
+    (ds.version().version, ds.manifest().transaction_file.clone())
+}
+
+/// Whether two handles of a part (or none) are of the same version of the same dataset.
+pub(crate) fn same_version(a: &Option<Dataset>, b: &Option<Dataset>) -> bool {
+    a.as_ref().map(written) == b.as_ref().map(written)
+}
+
+/// The key, in the schema of an index's `files`, of the id the index was given when `files` was first written
+/// ([`append_rows`]): every version of it since has the same one, and one built again after a delete another.
+const BUILD: &str = "memstore:build";
+
+/// Whether the part `held` was opened from (an index's `files`, or a person's turns) was deleted since, whether or not
+/// another (`now`) was written at its path.
+///
+/// Told by the index's id ([`BUILD`]). Without one on either side (built before indexes had one, or by an older server),
+/// a version no newer than `held`'s is another's, and a newer one that shares a data file with it is the same's; one
+/// that shares none is the same's only if `held`'s version is still there as it was, the only case that costs a read.
+pub(crate) async fn deleted_since(held: &Dataset, now: &Option<Dataset>) -> Result<bool> {
+    let Some(now) = now else {
+        return Ok(true);
+    };
+    if now.uri() != held.uri() || written(now) == written(held) {
+        return Ok(false);
+    }
+    let build = |d: &Dataset| d.schema().metadata.get(BUILD).cloned();
+    let (was, is) = (build(held), build(now));
+    if was.is_some() || is.is_some() {
+        return Ok(was != is);
+    }
+    if now.version().version <= held.version().version {
+        return Ok(true);
+    }
+    let files = |d: &Dataset| -> HashSet<String> {
+        let m = d.manifest();
+        let files = m.fragments.iter().flat_map(|f| &f.files);
+        files.map(|f| f.path.clone()).collect()
+    };
+    if !files(held).is_disjoint(&files(now)) {
+        return Ok(false);
+    }
+    match now.checkout_version(held.version().version).await {
+        Ok(then) => Ok(written(&then) != written(held)),
+        Err(lance::Error::DatasetNotFound { .. } | lance::Error::NotFound { .. }) => Ok(true),
+        Err(e) => Err(e).context("read an index part's older version"),
+    }
+}
+
+/// Lets go of all this process holds of the indexes of `ns`, which another process deleted: a re-check found that
+/// `held`'s parts are of one deleted since. As the process that deletes them does ([`drop_files`]); but the caches only
+/// once, not again for the scope's other index (`held` is then of a session since replaced).
+pub(crate) fn let_go_deleted(base: &str, ns: &str, held: &[&Option<Dataset>]) {
+    if in_current_session(held) {
+        eprintln!(
+            "memstore: an index held open was deleted by another process: every index is opened again"
+        );
+        *TAIL_CACHE.lock().unwrap() = Default::default();
+        passages::forget_texts();
+        forget_cached();
+    }
+    if let Err(e) = rerank::forget_under(&format!("{}/{ns}", base.trim_end_matches('/'))) {
+        eprintln!("memstore: local vectors of a deleted index not removed: {e:#}");
+    }
+}
+
 /// The latest version of the manifest of the index in `dir` ([`record_coverage`]); none without one.
-pub(crate) async fn manifest_version(dir: &str) -> Result<Option<u64>> {
+pub(crate) async fn manifest_version(dir: &str) -> Result<Option<Written>> {
     match open_ds(&format!("{dir}/manifest.lance")).await {
-        Ok(d) => Ok(Some(d.version().version)),
+        Ok(d) => Ok(Some(written(&d))),
         Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
         Err(e) => Err(e).context("open index manifest"),
     }
@@ -1731,10 +1804,7 @@ pub(crate) async fn manifest_version(dir: &str) -> Result<Option<u64>> {
 /// Whether `open` or `closed` has a newer version than `o` holds (or appeared, or went).
 async fn parts_moved(base: &str, scope: &Scope, o: &OpenIndex) -> Result<bool> {
     for (held, part) in [(&o.open, Part::Open), (&o.closed, Part::Closed)] {
-        let now = open_part(base, scope, part)
-            .await?
-            .map(|d| d.version().version);
-        if now != held.as_ref().map(|d| d.version().version) {
+        if !same_version(held, &open_part(base, scope, part).await?) {
             return Ok(true);
         }
     }
@@ -1832,7 +1902,7 @@ async fn recheck(
         return Ok(o.clone());
     }
     let cached = current.or(cached);
-    let dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
+    let mut dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
     // Being deleted, or a delete of it stopped partway: nothing is read from it, the facts are read directly.
     let deleting = dropping::marked(base, &scope.namespace()).await?;
     // The manifest version the handles are found current at, when they are.
@@ -1841,48 +1911,54 @@ async fn recheck(
         Some(o) => {
             // The manifest first, as in `load_index`.
             let manifest = manifest_version(&uri).await?;
-            let files = open_part(base, scope, Part::Files)
-                .await?
-                .map(|f| f.version().version);
+            let files = open_part(base, scope, Part::Files).await?;
             // Handles from a session since replaced (an index was deleted meanwhile) are opened again.
-            let same = files == o.files_version
-                && in_current_session(&[&o.open, &o.closed])
+            let same = same_version(&files, &o.files)
+                && in_current_session(&[&o.files, &o.open, &o.closed])
                 && (manifest == o.manifest_version || !parts_moved(base, scope, o).await?);
             same.then_some(manifest)
         }
         None => None,
     };
     let reloaded = cached.is_none() || unchanged.is_none();
+    let mut cached = cached;
+    if let Some(o) = cached.as_ref().filter(|_| unchanged.is_none())
+        && let Some(files) = &o.files
+    {
+        let now = match deleting {
+            true => None,
+            false => open_part(base, scope, Part::Files).await?,
+        };
+        if deleted_since(files, &now).await? {
+            let_go_deleted(base, &scope.namespace(), &[&o.files, &o.open, &o.closed]);
+            dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
+            cached = None;
+        }
+    }
     let fresh = Arc::new(match (cached, unchanged) {
         (Some(o), Some(manifest_version)) => OpenIndex {
             checked: std::time::Instant::now(),
             loaded: o.loaded,
-            files_version: o.files_version,
+            files: o.files.clone(),
             manifest_version,
             open: o.open.clone(),
             closed: o.closed.clone(),
             held: o.held.clone(),
             multi: o.multi.clone(),
         },
-        (cached, _) => {
-            let fresh = match deleting {
-                true => OpenIndex {
-                    checked: std::time::Instant::now(),
-                    loaded: std::time::Instant::now(),
-                    files_version: None,
-                    manifest_version: None,
-                    open: None,
-                    closed: None,
-                    held: Arc::default(),
-                    multi: Arc::default(),
-                },
-                false => load_index(base, scope, background, cached.as_deref()).await?,
-            };
-            if let Some(o) = &cached {
-                forget_rebuilt_copies(&[(&o.open, &fresh.open), (&o.closed, &fresh.closed)]);
-            }
-            fresh
-        }
+        (cached, _) => match deleting {
+            true => OpenIndex {
+                checked: std::time::Instant::now(),
+                loaded: std::time::Instant::now(),
+                files: None,
+                manifest_version: None,
+                open: None,
+                closed: None,
+                held: Arc::default(),
+                multi: Arc::default(),
+            },
+            false => load_index(base, scope, background, cached.as_deref()).await?,
+        },
     });
     let published = {
         let mut open = OPEN.lock().unwrap();
@@ -1908,28 +1984,6 @@ pub(crate) async fn drop_replaced(parts: &[&Option<Dataset>]) {
     let parts: Vec<Dataset> = parts.iter().filter_map(|d| (*d).clone()).collect();
     for ds in &parts {
         index.drop_replaced(ds).await;
-    }
-}
-
-/// Of parts re-opened as (before, now), those dropped meanwhile (an erasure in another process dropped the index) or
-/// rebuilt from nothing (now at an older version than before: dropped, then written again by an update) lose their
-/// local vector copies ([`rerank::forget_part`]): a rebuilt part's fragment ids start again, so the old copies of
-/// higher ids would look like a newer version's.
-pub(crate) fn forget_rebuilt_copies(parts: &[(&Option<Dataset>, &Option<Dataset>)]) {
-    for (before, now) in parts {
-        let Some(before) = before else {
-            continue;
-        };
-        // Another part now (a passage index of the other layout) is no rebuild of this one.
-        if now.as_ref().is_none_or(|now| {
-            now.uri() == before.uri() && now.version().version < before.version().version
-        }) && let Err(e) = rerank::forget_part(before)
-        {
-            eprintln!(
-                "memstore: local vectors of rebuilt {} not removed: {e:#}",
-                before.uri()
-            );
-        }
     }
 }
 
@@ -2061,7 +2115,7 @@ pub(crate) struct Reuse {
     at: HashMap<[u8; 16], (usize, u64)>,
     /// Which of `parts` is the facts' vectors kept through an erasure ([`keep_fact_vectors`]), whose rows are a
     /// text's full hash and its vector rather than the text, and the version of it read.
-    kept: Option<(usize, u64)>,
+    kept: Option<(usize, Written)>,
 }
 
 impl Reuse {
@@ -2162,14 +2216,14 @@ impl Reuse {
                 self.at.entry(h).or_insert((p, ids.value(i)));
             }
         }
-        self.kept = Some((p, ds.version().version));
+        self.kept = Some((p, written(&ds)));
         self.parts.push(ds);
         Ok(self)
     }
 
     /// The version of the kept vectors it read, if it read them.
-    pub(crate) fn kept_version(&self) -> Option<u64> {
-        self.kept.map(|(_, v)| v)
+    pub(crate) fn kept_version(&self) -> Option<Written> {
+        self.kept.as_ref().map(|(_, v)| v.clone())
     }
 
     /// The vectors it holds of `texts`, by text. A read that fails leaves its texts out (they are embedded): reuse
@@ -2201,7 +2255,7 @@ impl Reuse {
         let taken: Vec<_> = futures::stream::iter(takes)
             .map(|(p, rows)| {
                 let d = self.parts[p].clone();
-                let kept = self.kept.is_some_and(|(k, _)| k == p);
+                let kept = self.kept.as_ref().is_some_and(|(k, _)| *k == p);
                 (kept, d, rows)
             })
             .map(|(kept, d, rows)| async move {
@@ -2302,6 +2356,7 @@ pub(crate) fn in_current_session(parts: &[&Option<Dataset>]) -> bool {
 /// answer for. Lance has no cache clear; datasets opened since get the new session.
 fn new_caches() {
     *SESSION.write().unwrap() = new_session();
+    cache::forget_seen();
 }
 
 /// Lets go of every entry the shared Lance session caches (index entries and file metadata), in place: the session
@@ -2518,7 +2573,7 @@ pub(crate) async fn append_rows(
             if *before.lock().unwrap().get_or_insert(version) != version {
                 return Ok(ds);
             }
-            let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+            let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
             Ok(Some(match ds {
                 Some(mut d) => {
                     d.append(reader, None).await?;
@@ -2530,12 +2585,22 @@ pub(crate) async fn append_rows(
                         session: Some(session()),
                         ..Default::default()
                     };
+                    let reader = RecordBatchIterator::new(reader, given_id(&schema));
                     Dataset::write(reader, uri, Some(params)).await?
                 }
             }))
         }
     })
     .await
+}
+
+/// `schema` as a dataset is first written with it: an index's `files` with a new id ([`BUILD`]).
+fn given_id(schema: &Arc<Schema>) -> Arc<Schema> {
+    if *schema != files_schema() {
+        return schema.clone();
+    }
+    let id = (BUILD.to_string(), uuid::Uuid::new_v4().to_string());
+    Arc::new(schema.as_ref().clone().with_metadata([id].into()))
 }
 
 /// Rows an index is built over at once; more are indexed in segments of about this many ([`build_in_steps`]).
@@ -4337,7 +4402,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     // (it dropped this index again, and the next update reads them).
     if let Some(v) = reuse.as_ref().and_then(Reuse::kept_version) {
         let uri = kept_uri(base, &scope.namespace());
-        if open_ds(&uri).await.is_ok_and(|d| d.version().version == v) {
+        if open_ds(&uri).await.is_ok_and(|d| written(&d) == v) {
             delete_tree(&uri).await?;
         }
     }

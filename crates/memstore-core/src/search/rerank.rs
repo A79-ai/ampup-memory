@@ -22,8 +22,8 @@
 //! directory holds its URI (`uri`), so the parts under a location are found without opening anything. When a scope's
 //! index is dropped (its memory deleted or erased, [`super::dropping`], or one layout of it dropped) its
 //! parts' copies go at once ([`forget_under`]); when a part's files are rewritten or dropped (compaction, a delete
-//! that empties a file) the replaced fragments' copies go after the commit ([`drop_stale`]); a part found dropped or
-//! rebuilt from nothing by another process loses all of its ([`forget_part`]). A build under way when a removal runs
+//! that empties a file) the replaced fragments' copies go after the commit ([`drop_stale`]); an index found
+//! deleted by another process loses all of its copies too ([`super::let_go_deleted`]). A build under way when a removal runs
 //! puts nothing in place after it. A process that stopped before it could remove them, or a deletion another
 //! process made, leaves copies of a namespace the catalog no longer holds (or of an org being purged): those go with
 //! the next sweep ([`keep_namespaces`], at a process's first index read and then every few minutes). Removals and
@@ -529,7 +529,7 @@ async fn copy_fragment(
         }
         out.flush().await?;
         drop(out);
-        // Under the removals' lock, so a removal ([`forget_under`], [`forget_part`], a sweep) is either after the copy
+        // Under the removals' lock, so a removal ([`forget_under`], a sweep) is either after the copy
         // is in place (and takes it) or before the check (and the copy never lands).
         let n = REMOVALS.lock().unwrap();
         if *n != started {
@@ -659,13 +659,6 @@ pub fn forget_under(location: &str) -> Result<()> {
         }
         anyhow::Ok(())
     })
-}
-
-/// Removes every copy of `ds`'s part (another process dropped it, or rebuilt it from nothing: its fragment ids start
-/// again, so a newer fragment's id can't tell an old copy from one of a newer version's); true if there were any.
-pub fn forget_part(ds: &Dataset) -> Result<bool> {
-    let path = part_of(ds.uri());
-    removing(|| remove_tree(&path)).with_context(|| format!("remove {}", path.display()))
 }
 
 /// How often a process sweeps the copies of namespaces gone ([`keep_namespaces`]).
