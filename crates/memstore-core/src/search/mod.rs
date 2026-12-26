@@ -643,7 +643,7 @@ impl Key<'_> {
             Key::Value(..) => "vkey",
         }
     }
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         match self {
             Key::Entity(a, b) | Key::Value(a, b) => format!("{a}{SEP}{b}"),
         }
@@ -5084,6 +5084,18 @@ pub async fn scan_each(
     let current = index.trusted(current);
     crate::phases::mark("fact files listed");
     let sql = filter.to_sql();
+    // Many keys are looked up in a set: every unindexed row is checked against them.
+    let many: Option<(Col, HashSet<String>)> = match filter {
+        Filter::In(c, ls) if ls.len() > 8 => ls
+            .iter()
+            .map(|l| match l {
+                Lit::Str(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .map(|set| (*c, set)),
+        _ => None,
+    };
     let parts = [Some(&index.open), history.then_some(&index.closed)];
     for ds in parts.into_iter().flatten().flatten() {
         if keyed(filter) {
@@ -5180,7 +5192,13 @@ pub async fn scan_each(
         store,
         &scope.namespace(),
         batches,
-        move |f| ((history || f.valid_to.is_none()) && filter.matches(f)).then_some(()),
+        move |f| {
+            let matches = |f: &Fact| match &many {
+                Some((c, set)) => matches!(c.of(f), Some(Lit::Str(v)) if set.contains(&v)),
+                None => filter.matches(f),
+            };
+            ((history || f.valid_to.is_none()) && matches(f)).then_some(())
+        },
         |(commit, f, ())| each(commit, f),
     )
     .await;

@@ -949,6 +949,15 @@ pub struct Fact {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Fact>() <= 176);
 
+/// What a reader reads now beside a fact ([`Store::standing_facts`]).
+#[derive(Clone, Debug, Default)]
+pub struct Standing {
+    /// Those that say the same, each with who wrote it (the actor of its commit).
+    pub same: Vec<(Fact, Option<String>)>,
+    /// When the newest other value of the same entity and predicate began.
+    pub other_from: Option<i64>,
+}
+
 /// The number, date and unit of a fact's typed value, read and set through [`Fact`]'s accessors. Never all unset: a
 /// fact with none of them holds no box ([`Fact::typed`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -1086,6 +1095,17 @@ pub fn cite_json(f: &Fact) -> Option<serde_json::Value> {
 pub const TIME_BASES: [&str; 3] = ["stated", "as_of_source", "inferred"];
 
 impl Fact {
+    /// Whether `other` says what this does, whenever each began: the same entity, predicate, value (and unit), quote
+    /// and tags, from the same episodes.
+    pub fn says_same(&self, other: &Fact) -> bool {
+        let set = |l: &[SharedStr]| l.iter().cloned().collect::<BTreeSet<_>>();
+        (&self.entity, &self.predicate, &self.value, &self.quote)
+            == (&other.entity, &other.predicate, &other.value, &other.quote)
+            && self.unit() == other.unit()
+            && set(&self.source_episodes) == set(&other.source_episodes)
+            && set(&self.tags) == set(&other.tags)
+    }
+
     pub fn new(entity: &str, predicate: &str, value: &str) -> Self {
         Fact {
             fact_id: FactId::new_random(),
@@ -14220,6 +14240,67 @@ impl Store {
             .filter(|(c, f)| ids.contains(&f.fact_id) && vis.allows(c, f, who, None))
             .map(|(_, f)| (f.fact_id.clone(), vis.annotate(f, who)))
             .collect())
+    }
+
+    /// What `who` reads now on main that says what each of `facts` does ([`Fact::says_same`]), and what else its
+    /// entity's predicate holds, found by the search index and in the files it doesn't hold yet, never by a read of
+    /// every fact (one committed a moment ago on another server may not be found yet). Never a fact they may not
+    /// read, nor one ended or forgotten.
+    pub async fn standing_facts(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        facts: &[Fact],
+    ) -> Result<Vec<Standing>> {
+        let mut by: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+        for (i, f) in facts.iter().enumerate() {
+            by.entry((&f.entity, &f.predicate)).or_default().push(i);
+        }
+        let keys: BTreeSet<String> = by
+            .keys()
+            .map(|(e, p)| search::Key::Entity(e, p).text())
+            .collect();
+        let filter = search::Filter::In(
+            search::Col::EKey,
+            keys.into_iter().map(search::Lit::Str).collect(),
+        );
+        let (ledger, vis, rows) = tokio::try_join!(
+            self.rows(SYSTEM_NS, LEDGER),
+            self.visibility(scope, MAIN),
+            search::scan(self, scope, &filter, false)
+        )?;
+        let found: Vec<(String, Fact)> = rows
+            .into_iter()
+            .filter(|(c, f)| vis.allows(c, f, who, None))
+            .map(|(c, f)| (c, vis.annotate(f, who)))
+            .filter(|(_, f)| f.valid_to.is_none())
+            .collect();
+        let big = ledger.rows.iter().map(RecordBatch::num_rows).sum::<usize>() >= running::CPU_ROWS;
+        running::cpu(big && !found.is_empty(), || {
+            let commits: HashSet<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
+            let mut actor_of: HashMap<&str, &str> = HashMap::new();
+            for b in ledger.rows.iter().filter(|_| !commits.is_empty()) {
+                let (commit, actor) = (string_column(b, "commit_id"), string_column(b, "actor"));
+                for i in 0..b.num_rows() {
+                    if commits.contains(commit.value(i)) {
+                        actor_of.insert(commit.value(i), actor.value(i));
+                    }
+                }
+            }
+            let mut out = vec![Standing::default(); facts.len()];
+            for (commit, f) in &found {
+                for &i in &by[&(f.entity.as_str(), f.predicate.as_str())] {
+                    if facts[i].says_same(f) {
+                        let author = actor_of.get(commit.as_str()).map(|a| a.to_string());
+                        out[i].same.push((f.clone(), author));
+                    }
+                    if facts[i].value != f.value {
+                        out[i].other_from = out[i].other_from.max(Some(f.valid_from));
+                    }
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// The facts on main `who` may read that cite an episode from `user`: one they wrote (a remembered note, their
