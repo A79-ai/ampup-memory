@@ -6168,6 +6168,34 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
     for tag in ["xrulelate", "xrulegone", "xrulethen"] {
         assert!(!said.contains(tag), "{tag}: {said}");
     }
+
+    // A server stopped before it kept them: a later sweep keeps the one read from nothing forgotten by then, once.
+    std::fs::remove_file(&waits).unwrap();
+    std::fs::write(&at, "stop").unwrap();
+    // The next session's opening is shown with a session: the first of these was read from what is forgotten too.
+    ended("xruleprior").await;
+    let halted = ended("xrulehalt").await;
+    ended("xrulestop").await;
+    graded().await;
+    let up = std::time::Instant::now();
+    while !waits.exists() {
+        assert!(up.elapsed() < Duration::from_secs(30), "no rule is kept");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Longer than they take to end there.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    forget(&halted).await;
+    std::fs::remove_file(&at).unwrap();
+    graded().await;
+    notes("xrulestop").await;
+    graded().await;
+    ended("xruleend").await;
+    graded().await;
+    let said = notes("xruleend").await;
+    for tag in ["xruleprior", "xrulehalt"] {
+        assert!(!said.contains(tag), "{tag}: {said}");
+    }
+    assert_eq!(said.matches("xrulestopopen").count(), 1, "{said}");
 }
 
 /// The reviser's answer: a rule for each session it is shown whose conversation has a word starting `xback`, saying
