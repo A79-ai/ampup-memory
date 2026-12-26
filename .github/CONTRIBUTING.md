@@ -177,6 +177,11 @@ CI fails on any formatting difference, clippy warning or broken repository rule 
   It must pass before a maintainer merges.
 - Open an issue first for a large change or a new feature, so we can agree on the approach before you build it.
 
+### AI tools
+
+You may use AI tools. You are responsible for everything you submit: understand it, run it, and be ready to explain
+it. Say in the pull request if AI wrote a significant part of it. We may close bulk or untested AI pull requests.
+
 ### How an accepted pull request lands
 
 When your pull request is accepted (its CLA and CI checks green, and reviewed), a maintainer merges it into `main`
