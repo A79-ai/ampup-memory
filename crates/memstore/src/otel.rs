@@ -2384,12 +2384,10 @@ async fn list_traces(
     let since = crate::now_micros() - days as i64 * 86_400_000_000;
     let reads = |e: &str| vis.can_see_episode(e, who);
     // The spans' heads carry no attributes: usage is read from the rows kept of each call.
-    let mut readable = store.otel_calls(scope, reads).await?;
-    // Before the window narrows them: a call is cached or not whatever window it is read in, as its own page says.
-    crate::otel_calls::mark_cached(&mut readable);
-    let usage: Usage = readable
+    let usage: Usage = store
+        .otel_calls_since(scope, since, reads)
+        .await?
         .into_iter()
-        .filter(|c| c.started_at >= since)
         .map(|c| {
             let model = (c.kind == "model").then_some((
                 c.input_tokens,
