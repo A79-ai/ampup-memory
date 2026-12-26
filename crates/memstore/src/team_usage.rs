@@ -36,7 +36,7 @@ use crate::session_usage::{ToolUse, Usage};
 
 const DAY_MICROS: i64 = 86_400_000_000;
 /// The most tools, and kinds of task, listed for a person.
-const TOOLS: usize = 12;
+pub(crate) const TOOLS: usize = 12;
 const KINDS: usize = 5;
 
 /// Names, each given its position in the order they were first seen.

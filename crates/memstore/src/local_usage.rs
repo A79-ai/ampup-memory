@@ -470,7 +470,7 @@ fn read(rows: Vec<UsageDay>, first: chrono::NaiveDate, days: u32) -> HashMap<Str
 }
 
 /// The position of `name` in `usage[list]`, added at its end where it isn't there.
-fn place(usage: &mut Value, list: &str, name: &str) -> usize {
+pub(crate) fn place(usage: &mut Value, list: &str, name: &str) -> usize {
     let Some(names) = usage[list].as_array_mut() else {
         return 0;
     };
@@ -479,6 +479,19 @@ fn place(usage: &mut Value, list: &str, name: &str) -> usize {
     }
     names.push(json!(name));
     names.len() - 1
+}
+
+/// The position of `user` among the answer's people, added with no session where they have none in the window.
+pub(crate) fn person(usage: &mut Value, user: &str) -> usize {
+    let all = usage["people"].as_array_mut().expect("people is a list");
+    if let Some(i) = all.iter().position(|x| x["user"] == json!(user)) {
+        return i;
+    }
+    all.push(
+        json!({"user": user, "sessions": 0, "with_usage": 0, "last_at": 0,
+                    "use": [], "runs": [], "tools": [], "kinds": [], "prs": []}),
+    );
+    all.len() - 1
 }
 
 /// One row of what a person's machines counted of an agent.
@@ -612,14 +625,7 @@ pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, repos: &Repos, of: impl Fn
         if known.is_none() && cells.is_empty() && !sent {
             continue;
         }
-        let i = known.unwrap_or_else(|| {
-            let all = usage["people"].as_array_mut().expect("people is a list");
-            all.push(
-                json!({"user": user, "sessions": 0, "with_usage": 0, "last_at": 0,
-                            "use": [], "runs": [], "tools": [], "kinds": [], "prs": []}),
-            );
-            all.len() - 1
-        });
+        let i = person(usage, &user);
         let row = &mut usage["people"][i];
         let covered = |c: &Value, h: usize| {
             c[0].as_u64().is_some_and(|d| (from..=to).contains(&d))

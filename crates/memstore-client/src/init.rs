@@ -49,6 +49,21 @@ const CARRIES: &str = "It carries each model and tool call's timings, tokens and
                        tools' inputs and outputs and Claude's answers (as the plugin's transcript does), read by you \
                        and the org's admins. Its copy of a session the plugin records is merged into that session and \
                        costs nothing extra.";
+/// The same where only the numbers go ([`NUMBERS`]).
+const CARRIES_NUMBERS: &str = "It carries numbers: each model call's model, tokens, cost and timings, and each tool \
+                               call's tool (an MCP server's by name), timings and whether it failed, with your Claude \
+                               account's email and ids. Not your prompts, Claude's answers, or what a tool was given \
+                               or returned, but which program a shell command ran (git, cat). Read by you and the \
+                               org's admins.";
+/// The settings that say how much of a session's words the export carries, each with its value where all of them go
+/// and where only the numbers do. The words of a turn are its log events', so without them no log is sent.
+const NUMBERS: [(&str, &str, &str); 5] = [
+    ("OTEL_LOGS_EXPORTER", "otlp", "none"),
+    ("OTEL_LOG_USER_PROMPTS", "1", "0"),
+    ("OTEL_LOG_TOOL_DETAILS", "1", "0"),
+    ("OTEL_LOG_TOOL_CONTENT", "1", "0"),
+    ("OTEL_LOG_ASSISTANT_RESPONSES", "1", "0"),
+];
 const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
 const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 /// The endpoints that send a signal elsewhere when set, whatever [`ENDPOINT`] says.
@@ -103,13 +118,16 @@ pub async fn run(o: Options) -> Result<()> {
     let claude = hosts.contains(&Harness::ClaudeCode);
     let settings = claude_settings(&home, o.path.is_some());
     let mut otel = claude && !o.no_otel;
+    // As it is here now: `init` run again never sends words a person chose to keep.
+    let numbers = numbers_only(&settings);
     if otel {
         if let Some(why) = blocked(&settings, &server)? {
             println!("\nClaude Code's OpenTelemetry export stays as it is:\n{why}");
             otel = false;
         } else if !o.yes {
             otel = yes_no(&format!(
-                "\nAlso send Claude Code's OpenTelemetry to the same org? {CARRIES} [Y/n] "
+                "\nAlso send Claude Code's OpenTelemetry to the same org? {} [Y/n] ",
+                carries(numbers)
             ))?;
         }
     }
@@ -118,7 +136,7 @@ pub async fn run(o: Options) -> Result<()> {
     let old = otel.then(|| old_key(&settings)).flatten();
     let (notes, previews) = hook_install::previewing(|| {
         let mut notes = plugin(&hosts, false, true)?;
-        if otel && let Some(n) = otel_edit(&settings, &server, &org, true)? {
+        if otel && let Some(n) = otel_edit(&settings, &server, &org, numbers, true)? {
             notes.push(n);
         }
         Ok(notes)
@@ -144,7 +162,7 @@ pub async fn run(o: Options) -> Result<()> {
 
     plugin(&hosts, false, false)?;
     if otel {
-        otel_edit(&settings, &server, &org, false)?;
+        otel_edit(&settings, &server, &org, numbers, false)?;
     }
     if hosts.contains(&Harness::ClaudeCode) {
         claude_plugin(&home, o.path.is_some(), false).await?;
@@ -296,14 +314,15 @@ fn plugin(hosts: &[Harness], remove: bool, dry: bool) -> Result<Vec<String>> {
     Ok(notes)
 }
 
-/// The settings `init` puts in Claude Code's `env` for the export: those of `docs/guide/coding-agents.md`.
-fn otel_env(server: &str) -> Vec<(&'static str, String)> {
+/// The settings `init` puts in Claude Code's `env` for the export: those of `docs/guide/coding-agents.md`; with
+/// `numbers`, those that send no words ([`NUMBERS`]).
+fn otel_env(server: &str, numbers: bool) -> Vec<(&'static str, String)> {
     let v = |s: &str| s.to_string();
-    vec![
+    let words = NUMBERS.map(|(k, all, none)| (k, v(if numbers { none } else { all })));
+    let mut env = vec![
         ("CLAUDE_CODE_ENABLE_TELEMETRY", v("1")),
         ("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", v("1")),
         ("OTEL_TRACES_EXPORTER", v("otlp")),
-        ("OTEL_LOGS_EXPORTER", v("otlp")),
         ("OTEL_METRICS_EXPORTER", v("none")),
         ("OTEL_EXPORTER_OTLP_PROTOCOL", v("http/protobuf")),
         (ENDPOINT, server.trim_end_matches('/').to_string()),
@@ -311,11 +330,24 @@ fn otel_env(server: &str) -> Vec<(&'static str, String)> {
             "CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS",
             HELPER_EVERY_MS.to_string(),
         ),
-        ("OTEL_LOG_USER_PROMPTS", v("1")),
-        ("OTEL_LOG_TOOL_DETAILS", v("1")),
-        ("OTEL_LOG_TOOL_CONTENT", v("1")),
-        ("OTEL_LOG_ASSISTANT_RESPONSES", v("1")),
-    ]
+    ];
+    env.extend(words);
+    env
+}
+
+/// Whether the export these settings turn on sends the numbers alone.
+fn numbers_only(settings: &Path) -> bool {
+    settings_doc(settings).is_ok_and(|doc| {
+        let env = env_of(&doc);
+        NUMBERS
+            .iter()
+            .all(|(k, _, none)| env.get(*k).and_then(Value::as_str) == Some(none))
+    })
+}
+
+/// What the export carries, as it is said before anyone is asked.
+fn carries(numbers: bool) -> &'static str {
+    if numbers { CARRIES_NUMBERS } else { CARRIES }
 }
 
 /// What [`MARK`] says: the key's name and the settings `init` added.
@@ -409,7 +441,10 @@ fn init_wrote(name: &str, value: &str, server: Option<&str>) -> bool {
     match name {
         HEADERS => our_key(value),
         ENDPOINT => server.is_some_and(|s| s.trim_end_matches('/') == value.trim_end_matches('/')),
-        _ => otel_env("").iter().any(|(k, w)| *k == name && w == value),
+        _ => [false, true]
+            .iter()
+            .flat_map(|numbers| otel_env("", *numbers))
+            .any(|(k, w)| k == name && w == value),
     }
 }
 
@@ -429,8 +464,14 @@ fn old_key(settings: &Path) -> Option<String> {
 }
 
 /// Puts the export's settings in Claude Code's `env`. Settings the person already had are kept as they are, and not
-/// marked as `init`'s.
-fn otel_edit(settings: &Path, server: &str, org: &str, dry: bool) -> Result<Option<String>> {
+/// marked as `init`'s; but where only the `numbers` are to go, one that would send words is refused, not kept.
+fn otel_edit(
+    settings: &Path,
+    server: &str,
+    org: &str,
+    numbers: bool,
+    dry: bool,
+) -> Result<Option<String>> {
     let mut doc = settings_doc(settings)?;
     if !doc.is_object() {
         bail!("{} is not a JSON object", settings.display());
@@ -450,7 +491,7 @@ fn otel_edit(settings: &Path, server: &str, org: &str, dry: bool) -> Result<Opti
         set.retain(|s| s != HEADERS);
     }
     let mut kept = vec![];
-    for (name, value) in otel_env(server) {
+    for (name, value) in otel_env(server, numbers) {
         let ours = set.iter().any(|s| s == name);
         match env.get(name).and_then(Value::as_str) {
             Some(had) if !ours && had != value => kept.push(name),
@@ -462,6 +503,16 @@ fn otel_edit(settings: &Path, server: &str, org: &str, dry: bool) -> Result<Opti
                 }
             }
         }
+    }
+    let words: Vec<&str> = (kept.iter().copied())
+        .filter(|k| numbers && NUMBERS.iter().any(|(n, ..)| n == k))
+        .collect();
+    if !words.is_empty() {
+        bail!(
+            "your own {} in {} would send more than the numbers: take it out first",
+            words.join(", "),
+            settings.display()
+        );
     }
     env.insert(
         MARK.into(),

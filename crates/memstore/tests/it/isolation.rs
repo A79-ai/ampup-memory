@@ -1403,6 +1403,72 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         (400..500).contains(&status) && !raw.contains("carol@acme.com"),
         "erin read acme's usage: {status} {raw}"
     );
+    // What their Claude Code's telemetry says they used, sent with a key of their own, is read as the rest of their
+    // usage is; and an org's own key counts for no one, whoever it names as the reader.
+    let keys = [
+        (
+            person("carol@acme.com"),
+            json!({"name": "otel_xuse", "personal": true}),
+            "xusecarol",
+        ),
+        (
+            ADMIN_KEY.to_string(),
+            json!({"name": "shared_xuse", "readers": ["user:bob@acme.com"]}),
+            "xuseshared",
+        ),
+    ];
+    let now = memstore::now_micros();
+    for (bearer, more, model) in keys {
+        let key = format!("msk_{}xuse", uuid::Uuid::new_v4().simple());
+        let mut change = json!({"op": "create_key", "org": "acme", "role": "ingest", "key": key,
+                                "expires_at": now / 1_000_000 + 86_400});
+        for (k, v) in more.as_object().unwrap() {
+            change[k] = v.clone();
+        }
+        let (status, raw) = post(&format!("{s}/admin?org=acme"), &bearer, &change).await;
+        assert_eq!(status, 200, "{model}'s key: {raw}");
+        let text = |k: &str, v: &str| json!({"key": k, "value": {"stringValue": v}});
+        let span = json!({
+            "traceId": uuid::Uuid::new_v4().simple().to_string(), "spanId": "00000000000000a1",
+            "name": "claude_code.llm_request", "kind": 1,
+            "startTimeUnixNano": (now * 1000).to_string(), "endTimeUnixNano": (now * 1000 + 1).to_string(),
+            "attributes": [
+                text("session.id", &uuid::Uuid::new_v4().to_string()),
+                text("gen_ai.operation.name", "chat"), text("gen_ai.response.model", model),
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "70"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "7"}},
+            ],
+        });
+        let export = json!({"resourceSpans": [{
+            "resource": {"attributes": [text("service.name", "claude-code")]},
+            "scopeSpans": [{"spans": [span]}],
+        }]});
+        let (status, raw) = post(&format!("{s}/v1/traces"), &key, &export).await;
+        assert_eq!(status, 200, "{model}'s export: {raw}");
+    }
+    for (who, reads) in [
+        ("carol@acme.com", true),
+        ("alice@acme.com", true),
+        ("bob@acme.com", false),
+        ("erin@globex.com", false),
+    ] {
+        let (status, raw) = usage(person(who), Value::Null).await;
+        assert!(
+            raw.contains("xusecarol") == reads && !raw.contains("xuseshared"),
+            "{who}'s usage, with carol's telemetry and an org key's: {status} {raw}"
+        );
+    }
+    // Her key revoked, what it sent is counted as no one's.
+    let revoke = json!({"op": "revoke_key", "org": "acme", "name": "otel_xuse"});
+    let (status, raw) = post(
+        &format!("{s}/admin?org=acme"),
+        &person("carol@acme.com"),
+        &revoke,
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let (_, raw) = usage(person("carol@acme.com"), Value::Null).await;
+    assert!(!raw.contains("xusecarol"), "a revoked key's use: {raw}");
     // What a person's own machine says their agents used (`/usage/local`): kept only while their org takes it, about
     // whoever sent it, and read as the rest of their usage is.
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();

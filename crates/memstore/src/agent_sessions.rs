@@ -915,6 +915,8 @@ struct Whole {
     rows: Vec<Listed>,
     /// The same rows summed by person ([`crate::team_usage`]), as [`team_usage`] answers them.
     usage: Value,
+    /// Those rows' conversations, for the use only their traces say ([`crate::traced_usage`]).
+    known: crate::traced_usage::Known,
 }
 
 impl Whole {
@@ -922,6 +924,7 @@ impl Whole {
     fn bytes(&self) -> usize {
         crate::kept_answers::value_bytes(&self.head)
             + crate::kept_answers::value_bytes(&self.usage)
+            + self.known.bytes()
             + self
                 .rows
                 .iter()
@@ -1013,16 +1016,26 @@ pub async fn team_usage(
         automated: Some(automated),
         narrow: Narrow::of(&Value::Null)?,
     };
-    let mut usage = whole_kept(store, session, reader, asked)
-        .await?
-        .usage
-        .clone();
+    let kept = whole_kept(store, session, reader, asked).await?;
+    let mut usage = kept.usage.clone();
     if let Some(t) = team {
         usage["of"] = json!("team");
         usage["team"] = json!(t.name);
     }
     usage["may"] = json!({"everyone": reader.every_session,
                           "teams": reader.teams.iter().map(|t| &t.name).collect::<Vec<_>>()});
+    let me = crate::auth::acl::norm_id(reader.who.user());
+    let of = |person: &str| match team {
+        Some(t) => t
+            .people
+            .contains(&crate::people::directory::user_id(person)),
+        None => reader.every_session || person == me,
+    };
+    // What Claude Code's own telemetry says of the sessions whose use nothing else does, read apart from the kept
+    // answer too: an export is sent every few seconds of a session. Before the machines' totals, which cover it.
+    if !automated {
+        crate::traced_usage::add_to(store, session.scope(), &mut usage, &kept.known, of).await?;
+    }
     // What people's own machines sent ([`crate::local_usage`]), read apart from the kept answer: a machine's send
     // then costs no one a second pass over the log. Never beside a program's sessions alone, and only while the org
     // takes it: turned off, what was sent before is no longer shown.
@@ -1033,13 +1046,7 @@ pub async fn team_usage(
     if takes && !automated {
         let rows = store.usage_days(session.scope()).await?;
         let repos = crate::local_usage::Repos::read(store, session.scope()).await?;
-        let me = crate::auth::acl::norm_id(reader.who.user());
-        crate::local_usage::add_to(&mut usage, rows, &repos, |person| match team {
-            Some(t) => t
-                .people
-                .contains(&crate::people::directory::user_id(person)),
-            None => reader.every_session || person == me,
-        });
+        crate::local_usage::add_to(&mut usage, rows, &repos, of);
     }
     Ok(usage)
 }
@@ -1319,6 +1326,7 @@ async fn whole(
     let mut merged_days = vec![0u64; n_days];
     // The same rows by person, in cells ([`crate::team_usage`]): the reader's own where not everyone's.
     let mut tally = crate::team_usage::Tally::default();
+    let mut known = crate::traced_usage::Known::default();
     for r in &rows {
         let i = ((r.at - first_day).div_euclid(DAY_MICROS)).clamp(0, n_days as i64 - 1) as usize;
         let ok = r.outcome().0;
@@ -1359,6 +1367,7 @@ async fn whole(
         {
             let f = r.first();
             let s = f.session.as_ref();
+            known.counted(f, r.at, i as u32, usage.is_some());
             tally.add(crate::team_usage::Session {
                 user: &crate::auth::acl::norm_id(&f.asker),
                 day: i as u32,
@@ -1554,6 +1563,7 @@ async fn whole(
     usage["priced_as"] = json!(crate::pricing::priced_as());
     Ok(Whole {
         usage,
+        known,
         head: json!({
         "harness": harness,
         "days": days,

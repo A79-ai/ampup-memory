@@ -24,12 +24,13 @@ struct Place {
     org: String,
 }
 
-pub async fn run(switch: Option<Switch>) -> Result<()> {
+/// `numbers`: with `on`, only the numbers go ([`CARRIES_NUMBERS`]), never the words.
+pub async fn run(switch: Option<Switch>, numbers: bool) -> Result<()> {
     let home = crate::naming::home_dir().context("HOME is not set")?;
     let settings = claude_settings(&home, false);
     match switch {
         None => say(&settings),
-        Some(Switch::On) => on(&settings).await,
+        Some(Switch::On) => on(&settings, numbers).await,
         Some(Switch::Off) => off(&settings).await,
     }
 }
@@ -55,7 +56,8 @@ fn goes_to(settings: &Path) -> Option<(String, String)> {
 fn say(settings: &Path) -> Result<()> {
     if managed() {
         println!(
-            "Telemetry: on for everyone, set by your organization's administrator.\n{CARRIES}"
+            "Telemetry: on for everyone, set by your organization's administrator.\n{}",
+            carries(managed_numbers())
         );
         return Ok(());
     }
@@ -72,7 +74,13 @@ fn say(settings: &Path) -> Result<()> {
         && blocked(settings, &p.server)?.is_none()
         && (kept_key(&p.server, &p.org) || old_key(settings).is_some())
     {
-        println!("Telemetry: on, to {} on {}.", p.org, p.server);
+        let what = match numbers_only(settings) {
+            true => {
+                " Numbers only: `telemetry on` sends the prompts, answers and tools' contents too."
+            }
+            false => " `telemetry on --numbers-only` sends the numbers alone.",
+        };
+        println!("Telemetry: on, to {} on {}.{what}", p.org, p.server);
         return Ok(());
     }
     if let Some(why) = blocked(settings, &p.server)? {
@@ -98,8 +106,12 @@ fn say(settings: &Path) -> Result<()> {
         _ => println!("Telemetry: off. It would go to {} on {}.", p.org, p.server),
     }
     println!("{CARRIES}");
+    println!("With `telemetry on --numbers-only`: {CARRIES_NUMBERS}");
     // Named, never shown as a diff: an agent reads this, and the lines around a change may hold the person's secrets.
-    let names: Vec<&str> = otel_env(&p.server).into_iter().map(|(n, _)| n).collect();
+    let names: Vec<&str> = otel_env(&p.server, false)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
     println!(
         "It changes {}: in `env`, {} (any you set yourself stay as they are) and {MARK}, which marks them; and {HELPER}, \
          which runs this client for a key of your own that only sends your traces.",
@@ -118,22 +130,25 @@ fn older_key(settings: &Path) -> Option<(String, String, String)> {
 
 /// Turns the export on, or moves it to the memory in use now. The key is made first: where the server refuses one (a
 /// viewer, a server from before personal ingest keys) the settings stay as they were.
-async fn on(settings: &Path) -> Result<()> {
+async fn on(settings: &Path, numbers: bool) -> Result<()> {
     let p = place().map_err(|why| anyhow::anyhow!("telemetry stays off: {why}"))?;
     if let Some(why) = blocked(settings, &p.server)? {
         bail!("telemetry stays as it is:\n{why}");
     }
     let was = goes_to(settings).filter(|w| *w != (p.server.clone(), p.org.clone()));
     let old = older_key(settings);
+    // As a dry run first: refused, it leaves no key behind.
+    otel_edit(settings, &p.server, &p.org, numbers, true)?;
     own_key(&p.server, &p.org, true)
         .await
         .context("telemetry stays as it is")?;
-    if let Some(note) = otel_edit(settings, &p.server, &p.org, false)? {
+    if let Some(note) = otel_edit(settings, &p.server, &p.org, numbers, false)? {
         println!("note: {note}");
     }
     let _ = std::fs::remove_file(client::config_dir().join(DECLINED_FILE));
     println!(
-        "Telemetry: on, to {} on {}, from your next session ({}).",
+        "Telemetry: on{}, to {} on {}, from your next session ({}).",
+        if numbers { ", numbers only" } else { "" },
         p.org,
         p.server,
         settings.display()
@@ -183,9 +198,14 @@ pub(super) fn managed() -> bool {
             .any(|p| hook_install::read_json(&p).is_ok_and(|v| set(&v)))
 }
 
+/// Whether those managed settings send the numbers alone, as Claude Code hands its commands their `env`.
+fn managed_numbers() -> bool {
+    (NUMBERS.iter()).all(|(k, _, none)| std::env::var(k).is_ok_and(|v| v == *none))
+}
+
 /// `managed-settings`: Claude Code's managed settings that give everyone the plugin and the memory in use here and,
-/// with `export`, send each person's OpenTelemetry to it as theirs. Printed to be pasted, never written.
-pub fn managed_settings(export: bool) -> Result<()> {
+/// with `export`, send each person's OpenTelemetry to it as theirs, the `numbers` alone where that is asked. Printed to be pasted, never written.
+pub fn managed_settings(export: bool, numbers: bool) -> Result<()> {
     let p = place().map_err(|why| anyhow::anyhow!("sign in to the org first: {why}"))?;
     // Both go into a command every machine in the company runs.
     let plain = |s: &str| {
@@ -204,7 +224,7 @@ pub fn managed_settings(export: bool) -> Result<()> {
     });
     if export {
         let env = doc["env"].as_object_mut().expect("an object above");
-        for (name, value) in otel_env(&p.server) {
+        for (name, value) in otel_env(&p.server, numbers) {
             env.insert(name.into(), json!(value));
         }
         // Each signal's own endpoint, and the headers, so that one a person has set for another backend neither takes
@@ -225,7 +245,8 @@ pub fn managed_settings(export: bool) -> Result<()> {
          /ampup-memory:login once.{}",
         match export {
             true => format!(
-                "\nNobody is asked about telemetry then, so tell people what is sent. {CARRIES}"
+                "\nNobody is asked about telemetry then, so tell people what is sent. {}",
+                carries(numbers)
             ),
             false => String::new(),
         }

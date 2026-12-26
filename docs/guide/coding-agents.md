@@ -232,6 +232,11 @@ doesn't). A model is sent by the last part of its
 id, and as `other` where that isn't a plain name. Never a prompt, a file's path, a folder's name, a session or an account. It goes to your org's memory server and
 nowhere else.
 
+Where neither these totals nor the hooks say what a Claude Code session used, the pages take it from
+[its telemetry](#claude-codes-own-telemetry-as-well), if its person sends that with a key of their own: a member with no plugin, or a
+session still running. It is never counted twice. A session known by its telemetry alone names no repository, and one a
+program ran can't be told from a person's.
+
 A member sees their own; the org's admins see everyone's while the org shows its people's activity. Turned off, nothing
 more is taken and what was sent is no longer shown; it is kept up to a year, and goes when the person is forgotten.
 `AMPUP_MEMORY_USAGE=off`
@@ -248,6 +253,11 @@ With the plugin installed, `/ampup-memory:login` offers it after the sign-in, sa
 it on only on a yes; a no is remembered. In a terminal, `ampup-memory-client telemetry` says whether it is on and what turning
 it on would change, `telemetry on` turns it on (or moves it to the org in use now) and `telemetry off` takes it out and
 revokes its key. Signing in to another org leaves it going where it went until you say yes to moving it.
+
+`telemetry on --numbers-only` sends the numbers alone: each model call's model, tokens, cost and timings, and each tool call's
+tool (an MCP server's by name), timings and whether it failed, with your Claude account's email and ids. Not your prompts,
+Claude's answers, or what a tool was given or returned, but which program a shell command ran (`git`, `cat`). It refuses where a setting of your own would send
+more. `telemetry on` goes back to sending everything.
 
 On a machine without the plugin, `ampup-memory-client init` does all of this in one go: it signs in, installs the plugin in Claude Code (and Codex),
 writes the settings below into the `env` of `~/.claude/settings.json` and sets its `otelHeadersHelper` to
@@ -271,6 +281,7 @@ at claude.ai (**Organization settings > Claude Code > Managed settings**; per gr
 
 ```bash
 ampup-memory-client managed-settings                  # --no-telemetry: the plugin and the org alone
+ampup-memory-client managed-settings --numbers-only   # telemetry without prompts, answers or tools' contents
 ```
 
 They install the plugin, name the server and org, and turn the export on. Claude Code installs the plugin in the background of
