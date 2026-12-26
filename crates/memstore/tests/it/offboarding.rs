@@ -3219,6 +3219,55 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     };
     written("carol@acme.com", 2);
     written("bob@acme.com", 1);
+    // The traces her own personal keys send, to her alone, name her nowhere in their source: one key she holds until the
+    // forget below takes her out of acme (and stops there, so the one that finishes it finds no key of hers), and one
+    // she revoked before. Beside them, what Bob's personal key sent, and what the org's own key sent to Carol alone.
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 86_400;
+    for (who, name, session, trace, said) in [
+        (&carol, "carol_laptop", "s-xqownlaptop", "d1", "xqownlaptop"),
+        (&carol, "carol_old", "s-xqownold", "d2", "xqownold"),
+        (&bob, "bob_laptop", "s-xqownbobs", "d3", "xqownbobs"),
+    ] {
+        let key = format!("msk_{}{name}", uuid::Uuid::new_v4().simple());
+        let change = json!({"op": "create_key", "org": "acme", "name": name, "role": "ingest", "personal": true,
+                            "key": key, "expires_at": expires});
+        let (status, body) = post(&format!("{s}/admin?org=acme"), who, &change).await;
+        assert_eq!(status, 200, "{body}");
+        // Their agent's account is another than who they are here: the key says whose it is.
+        let export = spans_of(
+            session,
+            &trace.repeat(16),
+            &[(&trace.repeat(8), "someone@example.com", said)],
+        );
+        let (status, body) = post(&format!("{s}/v1/traces"), &key, &export).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let revoke = json!({"op": "revoke_key", "org": "acme", "name": "carol_old"});
+    let (status, body) = post(&format!("{s}/admin?org=acme"), &carol, &revoke).await;
+    assert_eq!(status, 200, "{body}");
+    let r = CLIENT
+        .post(format!("{s}/v1/traces?org=acme"))
+        .bearer_auth(traces_key)
+        .header("x-memstore-readers", "user:carol@acme.com")
+        .body(
+            spans_of(
+                "s-xqorgsent",
+                &"d4".repeat(16),
+                &[("d4d4d4d4d4d4d4d4", "carol@acme.com", "xqorgsent")],
+            )
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    for t in ["xqownlaptop", "xqownold", "xqownbobs", "xqorgsent"] {
+        assert!(!in_files(t).is_empty(), "{t} never stored");
+    }
     // Acme's admin is demoted as she forgets Carol: right after the directory takes Carol out of acme, before
     // anything of hers is deleted. The forget stops there, refused, and says how to finish it: Carol is out of
     // acme, nothing of hers is deleted, and no tombstone is left. Made an admin again, Alice runs it again below,
@@ -3239,7 +3288,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         body.contains("may not forget") && body.contains("run the forget again"),
         "{body}"
     );
-    for t in carol_tags.iter().chain(&["xqgovsource", "xqcarolprefix"]) {
+    for t in carol_tags
+        .iter()
+        .chain(&["xqgovsource", "xqcarolprefix", "xqownlaptop"])
+    {
         assert!(!in_files(t).is_empty(), "{t} deleted by a demoted admin");
     }
     assert!(
@@ -3733,14 +3785,24 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             "{t} listed for bob right after the forget: {text}"
         );
     }
+    // Nothing of the traces her own keys sent is left, by the key she revoked before either; Bob's, and what the org's
+    // key sent, stay.
+    for t in ["xqownlaptop", "xqownold"] {
+        assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t} is left");
+    }
+    for t in ["xqownbobs", "xqorgsent"] {
+        assert!(!in_files(t).is_empty(), "{t} went with her");
+    }
+    assert!(trace_of(&bob, &"d3".repeat(16)).await.contains("xqownbobs"));
     let done: Value = serde_json::from_str(&body).unwrap();
     // Her eight notes with the records of what she was served before the last four, both parts of her advice trace,
     // her session transcript's three versions of two parts (the two she forgot too), the part she wrote and forgot
     // of the session whose spans name Bob too, her session's conversation so far, the two kept of the session that
     // searched her turns, and the two parts of the conversation her hook's Stops sent (0 to 2, which she forgot, and 2
     // to 4). Of what was deleted by its source: three parts of another session's conversation (0 to 2 and 2 to 4,
-    // deleted, and 4 to 6, sent after) and two of its transcript (0 to 4, deleted, and 4 to 9, sent after).
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 28, "{body}");
+    // deleted, and 4 to 6, sent after) and two of its transcript (0 to 4, deleted, and 4 to 9, sent after). And the
+    // two sessions' traces her own keys sent.
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 30, "{body}");
     // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), a1's lens fact drawn
     // from her note, and her eight notes' own (each note is a fact citing it alone). The sentences she forgot go with
     // them: the fact's, and the one she forgot before any fact was drawn from it.
@@ -10467,4 +10529,247 @@ async fn a_released_record_put_lately_waits_whole_for_a_later_purge_but_not_for_
         .await
         .unwrap();
     assert_eq!(left("xqimport"), [false, false]);
+}
+
+/// Files older than the limit that no table names are deleted, those that hold a note included, and nothing else is:
+/// - a save under way since before the limit isn't left naming one: it writes its rows again;
+/// - one that lands between the count and the delete keeps its files;
+/// - a rewrite under way keeps its files, and lands;
+/// - a table is left as it is where names can't be told from strays, however few files it has: another table is at its
+///   location, a file it names is written another way than it is listed or isn't listed, or a manifest list of any of
+///   its snapshots can't be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_no_table_names_is_deleted_and_nothing_a_save_or_a_table_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let plain = Store::new(catalog.clone());
+    let served = Arc::new(DemoteMidForget {
+        inner: catalog.clone(),
+        store: plain.clone(),
+        armed: Default::default(),
+        rewrite: Default::default(),
+        leaves: Default::default(),
+        panics: Default::default(),
+        compacts: Default::default(),
+        holds: Default::default(),
+        refuses: Default::default(),
+        stalls: Default::default(),
+        late: Default::default(),
+        made: Default::default(),
+        dropped: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
+        resends: Default::default(),
+        waits: Default::default(),
+    });
+    let acme = Scope::org("acme").unwrap();
+    let mut said: Vec<String> = (0..16).map(|n| format!("xqkept{n}")).collect();
+    for tag in &said {
+        seed(&plain, &acme, tag).await;
+    }
+    let ident = |scope: &Scope, table: &str| {
+        TableIdent::new(NamespaceIdent::new(scope.namespace()), table.into())
+    };
+    // Whatever `run` does, held at its `nth` update of `table`, and what lets it go on.
+    let held = async |scope: &Scope, table: &'static str, nth: usize| {
+        let (reached, waits) = tokio::sync::oneshot::channel();
+        let (go, held) = tokio::sync::oneshot::channel();
+        let ns = ident(scope, table).namespace().clone();
+        let hold = Held {
+            ns,
+            reached,
+            go: held,
+        };
+        *served.late.lock().unwrap() = Some((table, nth, hold));
+        (waits, go)
+    };
+    // A save of a note, held as it commits its record: its files are written, and nothing names them.
+    let save = async |scope: &Scope, tag: &'static str| {
+        let (waits, go) = held(scope, memstore::EPISODES, 1).await;
+        let (store, scope) = (Store::new(served.clone()), scope.clone());
+        let run = tokio::spawn(async move {
+            let mut note = Episode::new(&format!("notes:{tag}"), tag.as_bytes(), &["*"]);
+            // In its row too, which is what the table's files hold.
+            note.about = vec![format!("person:{tag}")];
+            let fact = Fact::new("deal:slow", "says", tag).from_episodes(&[&note]);
+            store.commit(&scope, "test", &[note], &[fact]).await
+        });
+        waits.await.unwrap();
+        (run, go)
+    };
+    let warehouse = |scope: &Scope| dir.path().join(scope.namespace());
+    let rows_with = |scope: &Scope, tag: &str| {
+        let mut files = files_with(&warehouse(scope), tag);
+        let table = warehouse(scope).join(memstore::EPISODES);
+        files.retain(|f| {
+            ["data", "metadata"]
+                .iter()
+                .any(|d| f.starts_with(table.join(d)))
+        });
+        files
+    };
+    let (dead, _never) = save(&acme, "xqdead").await;
+    dead.abort();
+    let (slow, go_slow) = save(&acme, "xqslow").await;
+    let (lands, go_lands) = save(&acme, "xqlands").await;
+    let (waits, go_rewrite) = held(&acme, memstore::FACTS, 3).await;
+    let rewrite = tokio::spawn({
+        let (store, scope) = (Store::new(served.clone()), acme.clone());
+        async move {
+            let quiet = &memstore::offboard::quiet;
+            let facts = memstore::FACTS;
+            store
+                .rewrite_in(Some(&scope), facts, true, None, quiet)
+                .await
+        }
+    });
+    waits.await.unwrap();
+    // Teams with two notes each and a stray beside them, and something wrong with their episodes' table: before the
+    // count, or between it and the delete.
+    let team = |name: &str| Scope::team("acme", name).unwrap();
+    let mut never = vec![];
+    let mixed = [
+        "both1",
+        "spelled1",
+        "unlisted1",
+        "unread1",
+        "both2",
+        "spelled2",
+        "unlisted2",
+        "unread2",
+    ];
+    for name in mixed {
+        let scope = team(name);
+        seed(&plain, &scope, &format!("xqone{name}")).await;
+        seed(&plain, &scope, &format!("xqtwo{name}")).await;
+        let (stopped, go) = save(&scope, "xqstray").await;
+        stopped.abort();
+        never.push(go);
+        assert!(!rows_with(&scope, "xqstray").is_empty(), "{name}: no stray");
+    }
+    // Their episodes' data files: the stray, or one of the two that are named.
+    let rows = |name: &str, strays: bool| {
+        let scope = team(name);
+        let stray = rows_with(&scope, "xqstray");
+        let mut files = files_with(&warehouse(&scope).join(memstore::EPISODES), "PAR1");
+        files.retain(|f| stray.contains(f) == strays);
+        files.into_iter().next().unwrap()
+    };
+    let mix_up = async |name: &str| {
+        use iceberg::spec::{DataContentType, DataFileBuilder, DataFileFormat, Struct};
+        use iceberg::transaction::{ApplyTransactionAction, Transaction};
+        let t = ident(&team(name), memstore::EPISODES);
+        let t = catalog.load_table(&t).await.unwrap();
+        match name.trim_end_matches(['1', '2']) {
+            // Another table is there: the stray may be its.
+            "both" => {
+                let odd = TableCreation::builder()
+                    .name("odd".into())
+                    .schema(t.metadata().current_schema().as_ref().clone())
+                    .location(t.metadata().location().to_string())
+                    .build();
+                let ns = t.identifier().namespace();
+                catalog.create_table(ns, odd).await.unwrap();
+            }
+            // The table names the stray, by another path to it.
+            "spelled" => {
+                let stray = rows(name, true);
+                let file = stray.file_name().unwrap().to_str().unwrap();
+                let file = DataFileBuilder::default()
+                    .content(DataContentType::Data)
+                    .file_path(format!("{}/data/../data/{file}", t.metadata().location()))
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(Struct::empty())
+                    .partition_spec_id(0)
+                    .record_count(1)
+                    .file_size_in_bytes(std::fs::metadata(&stray).unwrap().len())
+                    .build()
+                    .unwrap();
+                let tx = Transaction::new(&t);
+                let tx = tx.fast_append().add_data_files([file]).apply(tx).unwrap();
+                tx.commit(&*catalog).await.unwrap();
+            }
+            // A file it names isn't there to be listed.
+            "unlisted" => std::fs::remove_file(rows(name, false)).unwrap(),
+            // The list of its first snapshot, which isn't its current one, is cut off.
+            _ => {
+                let first = t.metadata().snapshots().min_by_key(|s| s.sequence_number());
+                let first = first.unwrap();
+                let current = t.metadata().current_snapshot_id().unwrap();
+                assert_ne!(first.snapshot_id(), current);
+                let list = first.manifest_list().trim_start_matches("file://");
+                let bytes = std::fs::read(list).unwrap();
+                std::fs::write(list, &bytes[..bytes.len() / 2]).unwrap();
+            }
+        }
+    };
+    for name in &mixed[..4] {
+        mix_up(name).await;
+    }
+    for tag in ["xqdead", "xqslow", "xqlands"] {
+        assert!(
+            !rows_with(&acme, tag).is_empty(),
+            "{tag}: its save wrote nothing"
+        );
+    }
+
+    // Eight days on.
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+    let mut stack = vec![dir.path().to_path_buf()];
+    while let Some(at) = stack.pop() {
+        match std::fs::read_dir(&at) {
+            Ok(entries) => stack.extend(entries.map(|e| e.unwrap().path())),
+            Err(_) => {
+                let file = std::fs::File::options().write(true).open(at).unwrap();
+                file.set_modified(then).unwrap();
+            }
+        }
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut deleted = vec![];
+    let mut landing = Some((lands, go_lands));
+    let teams = mixed.map(team);
+    for scope in std::iter::once(&acme).chain(&teams) {
+        let mut tables = vec![];
+        for t in [memstore::EPISODES, memstore::FACTS] {
+            tables.push(catalog.load_table(&ident(scope, t)).await.unwrap());
+        }
+        let (_, found) = plain.count_unnamed(&tables, until).await;
+        if let Some((lands, go)) = landing.take() {
+            go.send(()).unwrap();
+            lands.await.unwrap().unwrap();
+        }
+        if let Some(name) = mixed[4..].iter().find(|n| team(n) == *scope) {
+            mix_up(name).await;
+        }
+        deleted.push(plain.delete_unnamed(&tables, found, until).await);
+    }
+    let left = rows_with(&acme, "xqdead");
+    assert!(left.is_empty(), "{left:?} {deleted:?}");
+    for (name, deleted) in mixed.iter().zip(&deleted[1..]) {
+        let left = rows_with(&team(name), "xqstray");
+        assert!(!left.is_empty(), "{name}: {deleted:?}");
+    }
+    go_slow.send(()).unwrap();
+    slow.await.unwrap().unwrap();
+    go_rewrite.send(()).unwrap();
+    rewrite.await.unwrap().unwrap();
+
+    let store = Store::new(catalog);
+    let who = memstore::Principal::new("alice@acme.com", &[]);
+    let read = store.read(&acme, &who, None).await;
+    let mut read: Vec<String> = (read.expect("a table names a file that was deleted"))
+        .into_iter()
+        .map(|f| f.value)
+        .collect();
+    read.sort();
+    said.extend(["xqslow".to_string(), "xqlands".into()]);
+    said.sort();
+    assert_eq!(read, said);
+    let notes = store.current_episodes(&acme).await;
+    let notes = notes.expect("the records' table names a file that was deleted");
+    assert_eq!(notes.len(), said.len());
 }

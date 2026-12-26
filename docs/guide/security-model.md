@@ -216,12 +216,14 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   citing one, and their quotes and closures, by rewriting each table so nothing is left in any snapshot, or in any file
   a snapshot named.
   The search indexes are dropped and rebuilt. A tombstone records who forgot whom and how much went, never what.
-  What their machines sent of their agents' usage goes too.
+  What their machines sent of their agents' usage goes too, and so do the traces and logs their own personal keys sent
+  over OpenTelemetry, by a key revoked before as well.
 - **Removing** a member (`ampup-memory member remove`), or disabling them, deletes nothing: what they wrote stays the
   org's, their sessions the server hadn't saved yet among it, until someone forgets them. They can be forgotten once
   removed too.
 - **What forget can't find:** memory that doesn't name its author (episodes ingested from Slack, calls, email or
-  a CRM). Those go with the source's own deletion (`POST /retract`) and a purge.
+  a CRM, and traces the org's own ingest key sent, though to that person alone). Those go with the source's own deletion
+  (`POST /retract`) and a purge.
 - **Purge** deletes from storage what `POST /retract` hid and what aged out under retention.
   `set_settings {purge: true}` has the nightly window do it once hidden for `AMPUP_MEMORY_PURGE_GRACE` (7 days).
   A record hidden with `"hold": false`, or past its retention, may be written again while a purge runs, and is then
@@ -233,8 +235,15 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   can hold text from the save that stopped. No read reaches it, and a forget or a purge doesn't open or delete it. Both
   answer with `leftover_files`, how many such files their tables held when they began, saves under way included; it is
   absent where they couldn't all be counted within 10 seconds, and the audit doesn't carry it. The nightly window counts
-  those older than 7 days (`memstore_unnamed_files_counted_total`). `org delete` and a team's purge delete them with the
-  tables.
+  those older than 7 days (`memstore_unnamed_files_counted_total`), and with `AMPUP_MEMORY_DELETE_UNNAMED_FILES=on`
+  deletes the data files and manifests among them. On or off, its log line says how many that is at most
+  (`would_delete`), and how many stay in tables with too many (`left_over_a_quarter`, by the rule below). A forget or
+  a purge then also answers `leftover_by`, the day the window should have deleted them by: those tables go first, and
+  the audit says when that is done. A table that can't be read whole, or where over a quarter and more than 20 of the
+  data files are unnamed, is left as it is, and no day is
+  given for it. The count and the deletion look at a table's data and metadata files. The stored text of a note whose
+  save was cut short before its record was written isn't among them. `org delete` and a team's purge delete both with
+  the tables.
 - A forget, a purge or a delete waits up to 75 seconds for an index update of that memory to stop, rewrites the tables,
   waits as long again if it has to, then deletes its search indexes until none of their files are left. Where the update
   is still running, only the index is left: the caller is told, the audit says unfinished, searches read the tables, and

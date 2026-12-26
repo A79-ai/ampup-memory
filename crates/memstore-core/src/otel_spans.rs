@@ -32,6 +32,75 @@ use crate::{Scope, SharedStr, Store, longs, now_micros, strings, timestamps};
 /// The table of a scope's spans.
 pub const OTEL_SPANS: &str = "otel_spans";
 
+/// The [`SpanRow::writer`] of what `sender` sent to `readers`: sorted, so a late span joins only a conversation the
+/// same sender sent to the same readers.
+pub fn writer(sender: &str, readers: &[String]) -> String {
+    let mut readers = readers.to_vec();
+    readers.sort();
+    readers.dedup();
+    format!("{sender} to {}", readers.join(","))
+}
+
+/// The [`writer`] of what key `name` of `org` sent to `readers`.
+pub fn key_writer(org: &str, name: &str, readers: &[String]) -> String {
+    writer(&format!("key:{org}/{name}"), readers)
+}
+
+/// The [`writer`] of what `owner`'s own trace keys send to an org that opens its members' traces: the person, to
+/// them alone, whichever of their keys sent it. Only the server writes it, by the key's owner, so it says whose a
+/// session is where its spans may not (`user.email` is their agent's account, not who they are here).
+pub fn own_writer(org: &str, owner: &str) -> String {
+    let user = crate::people::directory::user_id(owner);
+    format!("own:{org}/{user} to user:{user}")
+}
+
+/// Which copy of what it sent an episode is: its sender's and readers' (`writer`), as a short digest, the last part of
+/// the episode's source (`otel:<service>:<conversation>:<copy>`). Two sets of readers sent the same spans each get an
+/// episode of their own, its id another's, so neither takes over the other's readers; the same sender's retry to the
+/// same readers is the same episode again.
+pub fn copy_of(writer: &str) -> String {
+    use sha2::Digest;
+    crate::auth::hex(&sha2::Sha256::digest(writer.as_bytes()))[..16].to_string()
+}
+
+/// The copies ([`copy_of`]) that `user`'s own keys sent to `org`, whichever they ever had there (`events`, the
+/// directory's: a key revoked since is in them alone), whether the org opened its members' traces then or not.
+/// Memory a personal key sent names no one in its source, and its reader isn't its author: this is what says it is
+/// theirs. An org's own key is never among them, though it sent to them alone; one made under the name of a personal
+/// key they revoked, sending to them alone, can't be told from it.
+pub fn own_copies(
+    events: &[crate::people::directory::Event],
+    org: &str,
+    user: &str,
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::from([copy_of(&own_writer(org, user))]);
+    for e in events
+        .iter()
+        .filter(|e| e.op == "key.create" && e.org == org)
+    {
+        let key = e
+            .detail
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<crate::people::directory::KeyDetail>(d).ok());
+        if let Some(k) = key
+            && let Some(owner) = &k.owner
+            && crate::people::directory::forgets(owner, user)
+        {
+            out.insert(copy_of(&own_writer(org, owner)));
+            out.insert(copy_of(&key_writer(org, &k.name, &k.readers)));
+        }
+    }
+    out
+}
+
+/// Whether the episode of `source` is one of `copies` ([`own_copies`]).
+pub fn is_copy(source: &str, copies: &std::collections::HashSet<String>) -> bool {
+    source
+        .strip_prefix("otel:")
+        .and_then(|s| s.rsplit(':').next())
+        .is_some_and(|copy| copies.contains(copy))
+}
+
 /// The columns read to list spans without their bodies.
 const HEADS: [&str; 14] = [
     "trace_id",
