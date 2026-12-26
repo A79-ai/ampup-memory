@@ -353,7 +353,7 @@ impl Narrow {
 
 /// Whether part `l` is one of `harness`'s sessions the list shows: a session of that agent (its harness's first
 /// part: `claude-code:sdk` is Claude Code's), asked something, not ended discarded, not an eval's.
-fn shown(l: &Logged, harness: Option<&str>) -> bool {
+pub(crate) fn shown(l: &Logged, harness: Option<&str>) -> bool {
     let Some(s) = l.session.as_ref() else {
         return false;
     };
@@ -1032,8 +1032,9 @@ pub async fn team_usage(
     };
     if takes && !automated {
         let rows = store.usage_days(session.scope()).await?;
+        let repos = crate::local_usage::Repos::read(store, session.scope()).await?;
         let me = crate::auth::acl::norm_id(reader.who.user());
-        crate::local_usage::add_to(&mut usage, rows, |person| match team {
+        crate::local_usage::add_to(&mut usage, rows, &repos, |person| match team {
             Some(t) => t
                 .people
                 .contains(&crate::people::directory::user_id(person)),

@@ -1,6 +1,6 @@
 //! What each person's coding agents used on their own machine, by day (`usage_days`): totals their client worked out
-//! there and sent, never a session, a prompt, a path or a repository (`memstore`'s `local_usage` says what one holds
-//! and who may send it). A side table of its scope, read by the usage pages alone: no search, listing or export reads
+//! there and sent, never a session, a prompt or a path (`memstore`'s `local_usage` says what one holds, a repository's
+//! name among it, and who may send it). A side table of its scope, read by the usage pages alone: no search, listing or export reads
 //! it.
 //!
 //! Rows are only added. A day of one person's machine is its newest row, so a day sent again replaces what was sent

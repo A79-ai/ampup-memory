@@ -5,7 +5,9 @@
 //! {op: "team_usage"}` ([`add_to`]).
 //!
 //! What may be sent is what [`Sent`] names, and a request saying anything else is refused whole: no prompt, path,
-//! repository, session or account has a field, and names are held to the characters a model, an agent or a skill has.
+//! session or account has a field, and names are held to the characters a model, an agent, a skill or a repository
+//! has. A machine names a repository only where the person's own sessions already did ([`Repos`]), and one they
+//! didn't is kept as none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -47,6 +49,9 @@ const PLANS_STAND: i64 = 14 * 86_400 * 1_000_000;
 const PLANS_MAX: usize = 8;
 const WINDOWS_MAX: usize = 4;
 const COUNT_MAX: u64 = 1 << 40;
+/// The longest repository name, and the most a machine is told of.
+const REPO_LEN: usize = 100;
+const REPOS_MAX: usize = 300;
 /// The days kept: a year, which is the longest `team_usage` reads, and the days either side of it.
 pub const KEPT_DAYS: i64 = 370;
 /// The name a machine's plans are kept under, where a day's date is.
@@ -99,6 +104,9 @@ struct Use {
     /// As the hooks name a session's (`claude-code`, `codex`).
     agent: String,
     model: String,
+    /// The git repository it was in, by name, where it is one of [`Repos`]'s. None from a client from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
     /// The tokens as [`ModelUsage`] counts them: `input` leaves out what was read from or written to a cache.
     #[serde(default)]
     input: u64,
@@ -199,6 +207,9 @@ impl Day {
             if digits.map(str::len).max() >= Some(12) {
                 return Err(refuse("model isn't one"));
             }
+            if let Some(r) = &u.repo {
+                named("repo", r, REPO_LEN, "-_.")?;
+            }
             counts(&[
                 u.input,
                 u.cache_write,
@@ -240,20 +251,69 @@ impl Plan {
     }
 }
 
+/// The repositories each person's own sessions name, by when they last did: those a session of theirs still in the log,
+/// and listed as theirs, says. The only ones their machine may name; one that is on no such session any more (forgotten,
+/// past its retention) is shown on no use either ([`add_to`]).
+pub struct Repos(HashMap<String, BTreeMap<String, i64>>);
+
+impl Repos {
+    pub async fn read(store: &Store, scope: &Scope) -> Result<Self> {
+        let mut by: HashMap<String, BTreeMap<String, i64>> = HashMap::new();
+        for l in crate::sessions::list(store, scope).await?.iter() {
+            let Some(r) = l.session.as_ref().and_then(|s| s.repo.as_deref()) else {
+                continue;
+            };
+            if crate::agent_sessions::shown(l, None) && named("repo", r, REPO_LEN, "-_.").is_ok() {
+                let theirs = by.entry(norm_id(&l.asker)).or_default();
+                let at = theirs.entry(r.to_string()).or_default();
+                *at = l.asked_at.max(*at);
+            }
+        }
+        Ok(Self(by))
+    }
+
+    fn holds(&self, person: &str, repo: &str) -> bool {
+        self.0.get(person).is_some_and(|r| r.contains_key(repo))
+    }
+
+    /// `who`'s, the newest first, so those left out past the most are the longest unused: what their client is told
+    /// before it reads anything (`{check: true}`). Never another person's.
+    pub fn of(&self, who: &Principal) -> Vec<&str> {
+        let theirs = self.0.get(&norm_id(who.user().trim()));
+        let mut all: Vec<(&str, i64)> = theirs
+            .into_iter()
+            .flatten()
+            .map(|(r, at)| (r.as_str(), *at))
+            .collect();
+        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        all.into_iter().take(REPOS_MAX).map(|(r, _)| r).collect()
+    }
+}
+
 /// Keeps what `who`'s machine sent (`args`) in `scope`; how many days. Refused ([`Refused`]) where it says anything
 /// a [`Sent`] doesn't hold.
 pub async fn keep(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Result<usize> {
-    let sent: Sent =
+    let mut sent: Sent =
         serde_json::from_value(args.clone()).map_err(|e| refuse(format!("usage: {e}")))?;
     named("machine", &sent.machine, 64, "-")?;
     if sent.days.len() > DAYS_MAX {
         return Err(refuse(format!("at most {DAYS_MAX} days at once")));
     }
     let today = chrono::Utc::now().date_naive();
+    let me = norm_id(who.user().trim());
+    let names = |d: &Day| d.r#use.iter().any(|u| u.repo.is_some());
+    let known = match sent.days.iter().any(names) {
+        true => Some(Repos::read(store, scope).await?),
+        false => None,
+    };
     let mut rows = vec![];
     let mut seen = BTreeSet::new();
-    for d in &sent.days {
+    for d in &mut sent.days {
         d.check(today)?;
+        for u in &mut d.r#use {
+            u.repo = (u.repo.take()).filter(|r| known.as_ref().is_some_and(|k| k.holds(&me, r)));
+        }
+        let d = &*d;
         if !seen.insert(d.day.as_str()) {
             return Err(refuse("each day once"));
         }
@@ -269,7 +329,6 @@ pub async fn keep(store: &Store, scope: &Scope, who: &Principal, args: &Value) -
         }
         rows.push((PLANS.into(), serde_json::to_string(plans)?));
     }
-    let me = norm_id(who.user().trim());
     let held = store.usage_days(scope).await?;
     let machines: BTreeSet<&str> = held
         .iter()
@@ -310,8 +369,8 @@ pub async fn prune(store: &Store, scope: &Scope) -> Result<usize> {
 /// One person's, over the window.
 #[derive(Default)]
 struct Person {
-    /// By day, agent and model: over their machines.
-    used: BTreeMap<(u32, String, String), ModelUsage>,
+    /// By day, agent, model and repository (empty: none named): over their machines.
+    used: BTreeMap<(u32, String, String, String), ModelUsage>,
     work: BTreeMap<(u32, String), (u64, u64)>,
     skills: BTreeMap<(u32, String), u64>,
     plans: BTreeMap<String, Plan>,
@@ -319,6 +378,19 @@ struct Person {
     /// The days their machines' totals cover, as positions in the window: from the first one sent (0 where that is
     /// before the window) to the last send's.
     covers: Option<(u32, u32)>,
+}
+
+fn add(to: &mut ModelUsage, n: &ModelUsage) {
+    for (a, b) in [
+        (&mut to.input, n.input),
+        (&mut to.cache_write, n.cache_write),
+        (&mut to.cache_write_1h, n.cache_write_1h),
+        (&mut to.cache_read, n.cache_read),
+        (&mut to.output, n.output),
+        (&mut to.calls, n.calls),
+    ] {
+        *a = a.saturating_add(b);
+    }
 }
 
 fn read(rows: Vec<UsageDay>, first: chrono::NaiveDate, days: u32) -> HashMap<String, Person> {
@@ -367,13 +439,17 @@ fn read(rows: Vec<UsageDay>, first: chrono::NaiveDate, days: u32) -> HashMap<Str
         let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
         for u in list("use") {
             if let Ok(u) = serde_json::from_value::<Use>(u) {
-                let e = p.used.entry((day, u.agent, u.model)).or_default();
-                e.input = e.input.saturating_add(u.input);
-                e.cache_write = e.cache_write.saturating_add(u.cache_write);
-                e.cache_write_1h = e.cache_write_1h.saturating_add(u.cache_write_1h);
-                e.cache_read = e.cache_read.saturating_add(u.cache_read);
-                e.output = e.output.saturating_add(u.output);
-                e.calls = e.calls.saturating_add(u.calls);
+                let repo = u.repo.unwrap_or_default();
+                let e = p.used.entry((day, u.agent, u.model, repo)).or_default();
+                let n = ModelUsage {
+                    input: u.input,
+                    cache_write: u.cache_write,
+                    cache_write_1h: u.cache_write_1h,
+                    cache_read: u.cache_read,
+                    output: u.output,
+                    calls: u.calls,
+                };
+                add(e, &n);
             }
         }
         for w in list("work") {
@@ -405,45 +481,67 @@ fn place(usage: &mut Value, list: &str, name: &str) -> usize {
     names.len() - 1
 }
 
-/// The `use` cells of one agent's use as a person's machines counted it (`used`: by day and model), in place of what
-/// their sessions said of the same days (`said`: tokens by model and repository, as positions).
+/// One row of what a person's machines counted of an agent.
+struct Counted<'a> {
+    day: u32,
+    model: &'a String,
+    /// Empty where the machine named none.
+    repo: &'a str,
+    used: &'a ModelUsage,
+}
+
+/// The `use` cells of one agent's use as a person's machines counted it (`used`), in place of what their sessions said
+/// of the same days (`said`: tokens by model and repository, as positions).
 ///
-/// A machine counts every call its agents logged, but says no repository; a session says one, but is counted whole on
-/// the day it began, once it ends. So the days and the totals are the machine's, and of each model's use the tokens
-/// sessions tied to a repository stay with it, spread over the days as the model's use is. The rest names none.
+/// A machine counts every call its agents logged, on its day, and says the repository where it knows one (a client
+/// from before never does); a session says one, but is counted whole on the day it began, once it ends. So the days
+/// and the totals are the machine's, and so is a repository it named. Of what it named none for, the tokens sessions
+/// tied to a repository beyond what the machine did stay with it, spread over the days as that use is. The rest names
+/// none.
 fn counted_cells(
     usage: &mut Value,
     agent: &str,
-    used: &[(u32, &String, &ModelUsage)],
+    used: &[Counted],
     said: &BTreeMap<(u64, u64), u64>,
 ) -> Vec<Value> {
     let h = place(usage, "harnesses", agent);
     let none = place(usage, "repos", "") as u64;
-    let mut whole: BTreeMap<&String, u64> = BTreeMap::new();
-    for (_, model, n) in used {
-        *whole.entry(model).or_default() += n.tokens();
+    let rows: Vec<(u64, u64, &Counted)> = used
+        .iter()
+        .map(|u| {
+            let m = place(usage, "models", u.model) as u64;
+            (m, place(usage, "repos", u.repo) as u64, u)
+        })
+        .collect();
+    // What the machine named, and by model what it named none for.
+    let mut named: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    for (m, r, u) in &rows {
+        *named.entry((*m, *r)).or_default() += u.used.tokens();
     }
     let mut cells = vec![];
-    for (day, model, n) in used {
-        let m = place(usage, "models", model) as u64;
-        let cost = crate::pricing::model_cost(model, n);
-        let tied: Vec<(u64, u64)> = said
-            .iter()
-            .filter(|((x, repo), _)| *x == m && *repo != none)
-            .map(|((_, repo), t)| (*repo, *t))
-            .collect();
-        let of = whole[model].max(tied.iter().map(|(_, t)| t).sum()).max(1) as f64;
-        let mut parts: Vec<(u64, f64)> = tied.iter().map(|(r, t)| (*r, *t as f64 / of)).collect();
-        parts.push((
-            none,
-            1.0 - parts.iter().map(|(_, share)| share).sum::<f64>(),
-        ));
+    for (m, r, u) in rows {
+        let mut parts: Vec<(u64, f64)> = vec![];
+        if r == none {
+            let left =
+                |repo: &u64, t: &u64| t.saturating_sub(*named.get(&(m, *repo)).unwrap_or(&0));
+            let tied: Vec<(u64, u64)> = said
+                .iter()
+                .filter(|((x, repo), _)| *x == m && *repo != none)
+                .map(|((_, repo), t)| (*repo, left(repo, t)))
+                .collect();
+            let of = named[&(m, none)]
+                .max(tied.iter().map(|(_, t)| t).sum())
+                .max(1) as f64;
+            parts.extend(tied.iter().map(|(r, t)| (*r, *t as f64 / of)));
+        }
+        parts.push((r, 1.0 - parts.iter().map(|(_, share)| share).sum::<f64>()));
+        let cost = crate::pricing::model_cost(u.model, u.used);
         for (repo, share) in parts {
-            let tokens = (n.tokens() as f64 * share).round() as u64;
+            let tokens = (u.used.tokens() as f64 * share).round() as u64;
             if tokens > 0 {
                 let cost = cost.map(|c| (c * share * 1e6).round() / 1e6);
-                let calls = (n.calls as f64 * share).round() as u64;
-                cells.push(json!([day, m, repo, h, tokens, cost, calls]));
+                let calls = (u.used.calls as f64 * share).round() as u64;
+                cells.push(json!([u.day, m, repo, h, tokens, cost, calls]));
             }
         }
     }
@@ -458,7 +556,7 @@ fn counted_cells(
 ///   (`with_usage`). Where the sessions said more than the machine did (they ran on another, too), theirs stands.
 /// - `work`: `[day, kind, turns, tokens]`; `skills`: `[day, name, turns]`; `plans`; `local_at`, when their machine
 ///   last sent. Someone with no session in the window is added with none.
-pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, of: impl Fn(&str) -> bool) {
+pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, repos: &Repos, of: impl Fn(&str) -> bool) {
     let Some(first) = usage["first_day"]
         .as_str()
         .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
@@ -469,14 +567,27 @@ pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, of: impl Fn(&str) -> bool)
     let rows = rows.into_iter().filter(|r| of(&r.person)).collect();
     let mut people: Vec<(String, Person)> = read(rows, first, days).into_iter().collect();
     people.sort_by(|a, b| a.0.cmp(&b.0));
-    for (user, p) in people {
+    for (user, mut p) in people {
+        // A repository no session of theirs names any more is none, whatever was sent when one did.
+        for ((day, agent, model, repo), n) in std::mem::take(&mut p.used) {
+            let repo = Some(repo)
+                .filter(|r| repos.holds(&user, r))
+                .unwrap_or_default();
+            let e = p.used.entry((day, agent, model, repo)).or_default();
+            add(e, &n);
+        }
         let known = usage["people"]
             .as_array()
             .and_then(|all| all.iter().position(|x| x["user"] == json!(user)));
         let (from, to) = p.covers.map_or((1, 0), |(a, b)| (a as u64, b as u64));
-        let mut by_agent: BTreeMap<&String, Vec<(u32, &String, &ModelUsage)>> = BTreeMap::new();
-        for ((day, agent, model), n) in &p.used {
-            by_agent.entry(agent).or_default().push((*day, model, n));
+        let mut by_agent: BTreeMap<&String, Vec<Counted>> = BTreeMap::new();
+        for ((day, agent, model, repo), used) in &p.used {
+            by_agent.entry(agent).or_default().push(Counted {
+                day: *day,
+                model,
+                repo,
+                used,
+            });
         }
         let mut cells = vec![];
         // The agents whose sessions' cells of the days covered give way, as positions.
@@ -491,7 +602,7 @@ pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, of: impl Fn(&str) -> bool)
                     *said.entry((n(1), n(2))).or_default() += n(4);
                 }
             }
-            let counted: u64 = used.iter().map(|(_, _, n)| n.tokens()).sum();
+            let counted: u64 = used.iter().map(|u| u.used.tokens()).sum();
             if counted >= said.values().sum() {
                 cells.extend(counted_cells(usage, agent, &used, &said));
                 replaced.insert(h);

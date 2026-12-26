@@ -221,13 +221,15 @@ fetches once from nodejs.org (a 50 to 90 MB download, checked against a pinned c
 runs with no network access and can write only to its own cache.
 
 The first send covers the last 60 days, some of which may be from before the org turned it on; later ones cover what is
-new. It counts every session of those agents on the machine, whichever project or org it was for, since the totals name
-none.
+new. It counts every session of those agents on the machine, whichever project or org it was for. It names a git repository
+only where one of the person's own remembered sessions already named it to the memory: use anywhere else, a project of
+their own among it, is counted as in no known repository. Repositories are told apart by name alone, so two of one
+name are one. Once no remembered session names a repository, its name is shown on no use either.
 
-What is sent, for each day: tokens and calls by agent and model, turns and tokens by type of work, turns by skill (its
+What is sent, for each day: tokens and calls by agent, model and repository (its origin's name, as `app`), turns and tokens by type of work, turns by skill (its
 name), and for each agent its plan's name and the share used that the agent itself wrote down (Codex does; Claude Code
 doesn't). A model is sent by the last part of its
-id, and as `other` where that isn't a plain name. Never a prompt, a file's path, a project, a session or an account. It goes to your org's memory server and
+id, and as `other` where that isn't a plain name. Never a prompt, a file's path, a folder's name, a session or an account. It goes to your org's memory server and
 nowhere else.
 
 A member sees their own; the org's admins see everyone's while the org shows its people's activity. Turned off, nothing
