@@ -575,6 +575,35 @@ pub static UNNAMED_DELETED: std::sync::LazyLock<prometheus::IntCounterVec> =
         .unwrap()
     });
 
+/// Stored texts that don't match a scope's records, as the nightly window counted them (`crate::offboard::texts`), by
+/// kind: `lost` (a current record's, not there), `unnamed` (no record's, older than 7 days) or `empty`. Counted again
+/// each night its scope has a turn.
+pub static STORED_TEXTS: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "memstore_stored_texts_counted_total",
+                "Stored texts that don't match the records, counted by the nightly window, by kind",
+            ),
+            &["kind"],
+        )
+        .unwrap()
+    });
+
+/// Scopes of a night by what became of the count of their stored texts: `counted`, `not_counted` (its line says why),
+/// `unchanged_skipped` (nothing changed there, so it had no turn) or `done_earlier` (before a restart that night).
+pub static STORED_TEXTS_SCOPES: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "memstore_stored_texts_scopes_total",
+                "Scopes of the nightly window, by what became of the count of their stored texts",
+            ),
+            &["outcome"],
+        )
+        .unwrap()
+    });
+
 /// Tables the nightly window looked for unnamed files in, by outcome: `counted`, or `not_counted` (the night's log line
 /// says why).
 pub static UNNAMED_TABLES: std::sync::LazyLock<prometheus::IntCounterVec> =

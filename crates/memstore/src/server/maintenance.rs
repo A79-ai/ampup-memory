@@ -52,7 +52,11 @@
 //!    again only for one that seems to have such files, 2 s apart. Its line says how many of them the delete would take,
 //!    on or off, and how many it would leave in tables with too many. With `AMPUP_MEMORY_DELETE_UNNAMED_FILES` on, what
 //!    it counted is then deleted (`"unnamed_deleted"`), unless the catalog fails [`Store::check_rewrites`], tried once a
-//!    night and only if there is something to delete.
+//!    night and only if there is something to delete;
+//! 5. the count of the stored texts against the records ([`crate::offboard::texts`]), both ways: texts older than 7 days
+//!    that no record names, and current records whose text isn't there (`"lost"`, with an `ALERT` line of its own).
+//!    Nothing is repaired or deleted. A scope where nothing changed has no turn, so it isn't counted that night: the
+//!    night's last line says how many were counted and how many not (`"texts_scopes"`).
 //!
 //! Each scope's turn logs one line, counts only: `maintenance: {"night":...,"scope":...,"result":"done",
 //! "dream":{...},"rewrites":{"facts":{"result":"ok","data_files_before":...,"data_files_after":...,"rows":...},
@@ -259,6 +263,9 @@ const DREAM_BUDGET: Duration = Duration::from_secs(600);
 
 /// The most counting the files nothing names may take in one scope, and deleting them as much again.
 const UNNAMED_BUDGET: Duration = Duration::from_secs(300);
+
+/// The most counting the stored texts may take in one scope.
+const TEXTS_BUDGET: Duration = Duration::from_secs(300);
 
 /// The window and what it does.
 #[derive(Clone, Debug)]
@@ -676,12 +683,47 @@ async fn turn(
             }
         }
     }
+    // 5. The stored texts against the records, counted: in no one's way either.
+    if ended == Ended::Done
+        && let Some(scope) = scope
+        && !left().is_zero()
+    {
+        let v = count_texts(store, scope, TEXTS_BUDGET.min(left())).await;
+        o.insert("texts".into(), v);
+    }
     o.insert(
         "duration_ms".into(),
         json!(started.elapsed().as_millis() as u64),
     );
     o.insert("result".into(), json!(ended.name()));
     (ended, line)
+}
+
+/// Counts `scope`'s stored texts against its records ([`crate::offboard::texts`]), for the night's line and the metrics:
+/// numbers, never whose or which.
+async fn count_texts(store: &Store, scope: &Scope, budget: Duration) -> Value {
+    let started = Instant::now();
+    let mut v = match tokio::time::timeout(budget, store.count_texts(scope)).await {
+        Ok(Ok(t)) => {
+            for (kind, n) in [("lost", t.lost), ("unnamed", t.unnamed), ("empty", t.empty)] {
+                crate::metrics::STORED_TEXTS
+                    .with_label_values(&[kind])
+                    .inc_by(n as u64);
+            }
+            if t.lost > 0 {
+                let least = if t.lost_at_least { "at least " } else { "" };
+                eprintln!(
+                    "ALERT maintenance: {scope}: {least}{} current records have no stored text",
+                    t.lost
+                );
+            }
+            json!(t)
+        }
+        Ok(Err(e)) => json!({"not_counted": super::writer::redacted(&e)}),
+        Err(_) => json!({"not_counted": "out of time"}),
+    };
+    v["duration_ms"] = json!(started.elapsed().as_millis() as u64);
+    v
 }
 
 /// Counts the files of `tables`, as the sweep left them, that nothing names ([`crate::offboard::unnamed`]), for the
@@ -760,6 +802,13 @@ fn files_wait(line: &Value) -> bool {
         || line["unnamed"].get("not_counted").is_some()
         || line["unnamed_deleted"].get("not_deleted").is_some()
         || line["unnamed_deleted"].get("result").is_some()
+}
+
+/// Whether a scope that nothing changed in should still have its turn the next night for its stored texts: some are lost,
+/// were too young to be counted, or couldn't be counted.
+fn texts_wait(line: &Value) -> bool {
+    let n = |k: &str| line["texts"][k].as_u64().unwrap_or(0);
+    n("lost") > 0 || n("younger") > 0 || line["texts"].get("not_counted").is_some()
 }
 
 /// The scheduled purge's row in the org's audit (`memstore audit`), through the fenced store: as `org purge`'s,
@@ -1042,6 +1091,8 @@ async fn pass(
     let scopes = walk
         .next_keeping(st, &store, &|s: &Scope| purges(s).is_some())
         .await;
+    let unchanged = walk.left_out;
+    let handed_out = scopes.len();
     let mut queue = vec![];
     for scope in scopes {
         let at = match maintained.get(&scope) {
@@ -1066,6 +1117,7 @@ async fn pass(
     }
     queue.sort();
     let mut queue: VecDeque<(Scope, u32)> = queue.into_iter().map(|(_, s)| (s, 0)).collect();
+    let (due, mut texts_counted) = (queue.len(), 0);
     let mut pause = c.pace;
     while let Some((scope, tries)) = queue.pop_front() {
         // A pause between two turns, so a night's reads and commits never come as a burst.
@@ -1100,6 +1152,7 @@ async fn pass(
         let ran = crate::rounds::caught("maintenance_window", &scope, ran);
         let ran = crate::log_org::with(scope.org_name(), ran).await;
         let (ended, mut l) = ran.unwrap_or_else(|_| panicked(night, Some(&scope)));
+        texts_counted += usize::from(l["texts"]["lost"].is_u64());
         match ended {
             Ended::Done => {
                 let at = Utc::now().timestamp_millis();
@@ -1107,7 +1160,7 @@ async fn pass(
                     l["mark_error"] = json!(super::writer::redacted(&e));
                 }
                 maintained.insert(scope.clone(), at);
-                if !(crate::offboard::unnamed::deletes() && files_wait(&l)) {
+                if !(crate::offboard::unnamed::deletes() && files_wait(&l)) && !texts_wait(&l) {
                     walk.settled(&scope);
                 }
                 pause = c.pace;
@@ -1127,6 +1180,19 @@ async fn pass(
                              "deadline": deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)});
     for (k, n) in counts {
         summary[k] = json!(n);
+    }
+    // So that no loss found is never read as every scope looked at.
+    let texts = [
+        ("counted", texts_counted),
+        ("not_counted", due - texts_counted),
+        ("unchanged_skipped", unchanged),
+        ("done_earlier", handed_out - due),
+    ];
+    summary["texts_scopes"] = json!(std::collections::BTreeMap::from(texts));
+    for (outcome, n) in texts {
+        crate::metrics::STORED_TEXTS_SCOPES
+            .with_label_values(&[outcome])
+            .inc_by(n as u64);
     }
     eprintln!("maintenance night: {summary}");
     true
