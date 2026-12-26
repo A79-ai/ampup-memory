@@ -68,6 +68,7 @@ use std::io::Read as _;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
+use crate::otel_spans::{copy_of, own_writer};
 use crate::otlp::pb;
 use sha2::{Digest, Sha256};
 
@@ -370,23 +371,6 @@ pub fn with_key_readers(meta: &Meta, key: &[String]) -> std::result::Result<Meta
         )),
         None => Ok(meta.clone()),
     }
-}
-
-/// A span row's `writer`: who sent it (`sender`, a key's `key:<org>/<name>` or the caller's `caller:<id>`) and to
-/// which readers, sorted, so a late span joins only a conversation the same sender sent to the same readers.
-pub fn writer(sender: &str, meta: &Meta) -> String {
-    let mut readers = meta.readers.clone();
-    readers.sort();
-    readers.dedup();
-    format!("{sender} to {}", readers.join(","))
-}
-
-/// The [`writer`] of what `owner`'s own trace keys send to an org that opens its members' traces: the person, to
-/// them alone, whichever of their keys sent it. Only the server writes it, by the key's owner, so it says whose a
-/// session is where its spans may not (`user.email` is their agent's account, not who they are here).
-pub fn own_writer(org: &str, owner: &str) -> String {
-    let user = memstore_core::people::directory::user_id(owner);
-    format!("own:{org}/{user} to user:{user}")
 }
 
 /// The Claude Code session that document `doc`, read by `acl`, is of, and whose it is, where that person's own key
@@ -785,13 +769,6 @@ pub fn build(
         built.ingest = Some(json!({"episodes": episodes}).to_string().into_bytes());
     }
     Ok(built)
-}
-
-/// Which copy of what it sent an episode is: its sender's and readers' (`writer`), as a short digest. Two sets of
-/// readers sent the same spans each get an episode of their own, its id another's, so neither takes over the
-/// other's readers; the same sender's retry to the same readers is the same episode again.
-fn copy_of(writer: &str) -> String {
-    digest(writer)[..16].to_string()
 }
 
 /// Where the episode of one Claude Code session's spans from one sender (`writer`, which names its readers too) is

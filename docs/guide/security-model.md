@@ -216,9 +216,11 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   citing one, and their quotes and closures, by rewriting each table so nothing is left in any snapshot, or in any file
   a snapshot named.
   The search indexes are dropped and rebuilt. A tombstone records who forgot whom and how much went, never what.
-  What their machines sent of their agents' usage goes too.
+  What their machines sent of their agents' usage goes too, and so do the traces and logs their own personal keys sent
+  over OpenTelemetry, by a key revoked before as well.
 - **What forget can't find:** memory that doesn't name its author (episodes ingested from Slack, calls, email or
-  a CRM). Those go with the source's own deletion (`POST /retract`) and a purge.
+  a CRM, and traces the org's own ingest key sent, though to that person alone). Those go with the source's own deletion
+  (`POST /retract`) and a purge.
 - **Purge** deletes from storage what `POST /retract` hid and what aged out under retention.
   `set_settings {purge: true}` has the nightly window do it once hidden for `AMPUP_MEMORY_PURGE_GRACE` (7 days).
   A record hidden with `"hold": false`, or past its retention, may be written again while a purge runs, and is then
