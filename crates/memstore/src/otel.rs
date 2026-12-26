@@ -405,8 +405,9 @@ pub fn own_session<'a>(org: &str, doc: &'a str, acl: &'a [String]) -> Option<(&'
 
 /// Whose Claude Code session document `doc`, read by `acl`, is of, where a personal key of theirs sent it to `org`:
 /// [`own_session`], or in an org that keeps its members' traces to themselves, one of `keys` (the org's, by name) that
-/// is theirs. An org's own key says nothing of who ran what it sends, whoever it names as the reader, and neither does
-/// a key no longer there (revoked, or its owner out of the org).
+/// is theirs. An org's own key says nothing of who ran what it sends, whoever it names as the reader. The first is the
+/// server's own word on whose the session is, so it outlasts the key; the second is read off the key, so once that is
+/// revoked nothing says whose they were.
 pub fn sent_by<'a>(
     org: &str,
     keys: &BTreeMap<String, memstore_core::people::directory::ServiceKey>,

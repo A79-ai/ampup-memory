@@ -335,14 +335,28 @@ fn otel_env(server: &str, numbers: bool) -> Vec<(&'static str, String)> {
     env
 }
 
-/// Whether the export these settings turn on sends the numbers alone.
+/// Whether [`MARK`] says the numbers alone were asked for (`mode=numbers`; one with no mode: everything).
+fn marked_numbers(env: &serde_json::Map<String, Value>) -> bool {
+    env.get(MARK)
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.split(';').any(|p| p == "mode=numbers"))
+}
+
+/// Whether the export these settings turn on was asked to send the numbers alone.
 fn numbers_only(settings: &Path) -> bool {
-    settings_doc(settings).is_ok_and(|doc| {
-        let env = env_of(&doc);
-        NUMBERS
-            .iter()
-            .all(|(k, _, none)| env.get(*k).and_then(Value::as_str) == Some(none))
-    })
+    settings_doc(settings).is_ok_and(|doc| marked_numbers(&env_of(&doc)))
+}
+
+/// The settings a person turned on since that send words, where the numbers alone were asked for.
+fn words_on(settings: &Path) -> Vec<&'static str> {
+    let env = settings_doc(settings)
+        .map(|d| env_of(&d))
+        .unwrap_or_default();
+    NUMBERS
+        .iter()
+        .filter(|(k, _, none)| env.get(*k).and_then(Value::as_str) != Some(none))
+        .map(|(k, ..)| *k)
+        .collect()
 }
 
 /// What the export carries, as it is said before anyone is asked.
@@ -436,15 +450,15 @@ fn our_key(v: &str) -> bool {
 }
 
 /// Whether a setting [`MARK`] names still holds what `init` wrote, `server` being where its export went: a value the
-/// person changed since is theirs.
-fn init_wrote(name: &str, value: &str, server: Option<&str>) -> bool {
+/// person changed since is theirs. `numbers`: what it was asked for then ([`marked_numbers`]), as a person who turned
+/// one kind of text off by hand holds the value the other mode would have written.
+fn init_wrote(name: &str, value: &str, server: Option<&str>, numbers: bool) -> bool {
     match name {
         HEADERS => our_key(value),
         ENDPOINT => server.is_some_and(|s| s.trim_end_matches('/') == value.trim_end_matches('/')),
-        _ => [false, true]
+        _ => otel_env("", numbers)
             .iter()
-            .flat_map(|numbers| otel_env("", *numbers))
-            .any(|(k, w)| k == name && w == value),
+            .any(|(k, w)| *k == name && w == value),
     }
 }
 
@@ -479,11 +493,12 @@ fn otel_edit(
     let mut env = env_of(&doc);
     let mut set: Vec<String> = mark_of(&env).map(|(_, s)| s).unwrap_or_default();
     // What the person changed since is theirs: kept, and no longer marked.
+    let was_numbers = marked_numbers(&env);
     let went = export_target(&doc).map(|(s, _)| s);
     set.retain(|s| {
         env.get(s)
             .and_then(Value::as_str)
-            .is_none_or(|v| init_wrote(s, v, went.as_deref()))
+            .is_none_or(|v| init_wrote(s, v, went.as_deref(), was_numbers))
     });
     // An older install's ingest key: the helper sends the person's sign-in instead.
     if set.iter().any(|s| s == HEADERS) {
@@ -516,7 +531,11 @@ fn otel_edit(
     }
     env.insert(
         MARK.into(),
-        json!(format!("org={org};set={}", set.join(","))),
+        json!(format!(
+            "org={org};{}set={}",
+            if numbers { "mode=numbers;" } else { "" },
+            set.join(",")
+        )),
     );
     doc["env"] = Value::Object(env);
     doc[HELPER] = json!(helper_command(server, org));
@@ -540,12 +559,13 @@ fn otel_remove(settings: &Path, server: Option<&str>, dry: bool) -> Result<Optio
     let Some((name, set)) = mark_of(&env) else {
         return Ok(None);
     };
+    let was_numbers = marked_numbers(&env);
     let went = export_target(&doc)
         .map(|(s, _)| s)
         .or(server.map(String::from));
     for s in &set {
         let v = env.get(s).and_then(Value::as_str);
-        if v.is_some_and(|v| init_wrote(s, v, went.as_deref())) {
+        if v.is_some_and(|v| init_wrote(s, v, went.as_deref(), was_numbers)) {
             env.remove(s);
         }
     }
@@ -603,6 +623,7 @@ fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
     let doc = hook_install::read_json(settings).unwrap_or(Value::Null);
     let env = env_of(&doc);
     let set: Vec<String> = mark_of(&env).map(|(_, s)| s).unwrap_or_default();
+    let was_numbers = marked_numbers(&env);
     let went = export_target(&doc).map(|(s, _)| s);
     // Claude Code hands its commands the settings' `env`: what `init` set there, as this session started with it, is
     // not the person's own.
@@ -615,10 +636,9 @@ fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
         })
         .unwrap_or_default();
     let theirs = |k: &str| -> Vec<(String, &'static str)> {
-        let file = env
-            .get(k)
-            .and_then(Value::as_str)
-            .filter(|v| !(set.iter().any(|s| s == k) && init_wrote(k, v, went.as_deref())));
+        let file = env.get(k).and_then(Value::as_str).filter(|v| {
+            !(set.iter().any(|s| s == k) && init_wrote(k, v, went.as_deref(), was_numbers))
+        });
         let shell = std::env::var(k)
             .ok()
             .filter(|v| !v.is_empty() && !shell_set.iter().any(|s| s == k));

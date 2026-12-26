@@ -74,11 +74,14 @@ fn say(settings: &Path) -> Result<()> {
         && blocked(settings, &p.server)?.is_none()
         && (kept_key(&p.server, &p.org) || old_key(settings).is_some())
     {
-        let what = match numbers_only(settings) {
-            true => {
+        let on = words_on(settings).join(", ");
+        let what = match (numbers_only(settings), on.is_empty()) {
+            (true, true) => {
                 " Numbers only: `telemetry on` sends the prompts, answers and tools' contents too."
+                    .to_string()
             }
-            false => " `telemetry on --numbers-only` sends the numbers alone.",
+            (true, false) => format!(" Set to numbers only, but your own {on} sends more."),
+            (false, _) => " `telemetry on --numbers-only` sends the numbers alone.".to_string(),
         };
         println!("Telemetry: on, to {} on {}.{what}", p.org, p.server);
         return Ok(());
