@@ -1236,7 +1236,8 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
 }
 
 /// [`list`], only the entries `keep` keeps: each answer's entry as `list` gives it (its newest row with its PRs and
-/// review), kept or not, so `list_where(.., f)` is `list(..)` filtered by `f`. A caller after one session, one person's
+/// review), kept or not, so `list_where(.., f)` is `list(..)` filtered by `f`. Neither has the records that nothing is
+/// to be kept of a session ([`crate::sessions::keep_none`]), which only [`list_ids`] reads. A caller after one session, one person's
 /// or one kind's entries lists only those.
 pub async fn list_where(
     store: &Store,
@@ -1247,7 +1248,9 @@ pub async fn list_where(
     let (decoded, pass) = pass_now(store, scope).await?;
     // Its entries, newest first, made of the pass once the turn is let go ([`Passed::picks`]).
     let picks = pass.picks(&decoded);
-    Ok(listed(&decoded, &picks, goal, keep))
+    let shown =
+        |l: &Logged| !crate::sessions::says_none_kept(&l.answer_id, l.kind.as_deref()) && keep(l);
+    Ok(listed(&decoded, &picks, goal, shown))
 }
 
 /// [`list`]'s entries of answers `ids` only (each answer's entry as `list` gives it, newest first), without making
@@ -2576,7 +2579,8 @@ impl StoreQaLog for Store {
     /// long session is one session, not hundreds of entries). Not the one row ending a session `empty` (an admin's `clear_empty_sessions` writes one per session it clears, in
     /// the asker's name). Its start was a row of its own, which counts, as does any other row of it. Nor an ended
     /// backfilled session's rows (`crate::sessions::BACKFILL`: past sessions sent long after they ran), which have a
-    /// day's most of their own, so sending them never refuses what the person does now. One left open (its end
+    /// day's most of their own, so sending them never refuses what the person does now. Nor the record that nothing is
+    /// to be kept of a session (`crate::sessions::keep_none`). One left open (its end
     /// failed) counts like any other: steps in it are the person's own activity.
     async fn qa_row_times_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<Vec<i64>> {
         let rows = self.side_rows(&scope.namespace(), QA_LOG).await?;
@@ -2585,23 +2589,28 @@ impl StoreQaLog for Store {
         for b in rows.iter() {
             let ended_by = optional_strings(b, "ended_by");
             let harness = optional_strings(b, "harness");
+            let kinds = optional_strings(b, "kind");
             // A batch from before sessions had an end has no such column: none of its rows ended.
             let ended_at = match b.schema().column_with_name("ended_at") {
                 Some(_) => timestamps(b, "ended_at"),
                 None => vec![None; b.num_rows()],
             };
-            for (((((a, t), e), id), h), end) in strings(b, "asker")
+            for ((((((a, t), e), id), h), end), kind) in strings(b, "asker")
                 .iter()
                 .zip(timestamps(b, "recorded_at"))
                 .zip(&ended_by)
                 .zip(strings(b, "answer_id"))
                 .zip(&harness)
                 .zip(&ended_at)
+                .zip(&kinds)
             {
                 if a.as_str() != asker || !t.is_some_and(|t| t >= since) {
                     continue;
                 }
                 if end.is_some() && h.as_deref().is_some_and(crate::sessions::is_backfill) {
+                    continue;
+                }
+                if crate::sessions::says_none_kept(&id, kind.as_deref()) {
                     continue;
                 }
                 if e.as_deref().and_then(Ended::parse) == Some(Ended::Empty)

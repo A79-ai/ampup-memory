@@ -520,6 +520,18 @@ fn parse(reply: &str) -> Vec<Kept> {
         .collect()
 }
 
+/// Where the messages [`from_user`] reads were said.
+#[derive(Clone, Copy, Default)]
+pub struct From<'a> {
+    /// The session they are read from again: nothing is kept where a call of it asked for that by the time the model
+    /// answered ([`crate::sessions::none_kept`]).
+    pub session: Option<&'a crate::qa_log::Logged>,
+    /// The episodes they were read from: nothing is kept where one is forgotten by then.
+    pub read: &'a [String],
+    /// When they were said, where that is longer ago than now.
+    pub said: Option<i64>,
+}
+
 /// Keeps for `asker` (an ACL id) the preferences they showed in the messages `typed` ([`find`]), each as a note of
 /// theirs alone filed under its category and topic (`<signed>keep:<category>:<topic>`, `signed` their signature),
 /// and readable by them alone. A note their kept notes already say ([`same`]) isn't kept again, and nothing is
@@ -533,8 +545,7 @@ pub async fn from_user(
     asker: &str,
     signed: &str,
     typed: Vec<Typed>,
-    read: &[String],
-    said: Option<i64>,
+    from: From<'_>,
     still_theirs: impl Fn(&crate::people::directory::Directory) -> bool,
 ) -> Result<usize> {
     let none = HashSet::new();
@@ -544,8 +555,7 @@ pub async fn from_user(
         asker,
         signed,
         typed,
-        read,
-        said,
+        from,
         still_theirs,
         &none,
         None,
@@ -565,8 +575,7 @@ pub async fn from_user_but(
     asker: &str,
     signed: &str,
     typed: Vec<Typed>,
-    read: &[String],
-    said: Option<i64>,
+    from: From<'_>,
     still_theirs: impl Fn(&crate::people::directory::Directory) -> bool,
     going: &HashSet<String>,
     preview: Option<&Mutex<Vec<String>>>,
@@ -578,7 +587,7 @@ pub async fn from_user_but(
         return Ok(vec![]);
     };
     let mut so_far = SoFar::read(store, scope, asker, signed, going, !going.is_empty()).await?;
-    so_far.said = said;
+    so_far.said = from.said;
     let mut eps = vec![];
     // A whole conversation (a transcript sent at a session's end) in calls of at most SAID_MAX messages, oldest
     // first, each told what the ones before kept.
@@ -587,7 +596,12 @@ pub async fn from_user_but(
         let found_n = found.len();
         // Read at once: another server may have taken a forget since the call.
         let now = store.reads_apart(std::time::Duration::ZERO);
-        if !found.is_empty() && !now.forgotten_now(scope, read).await?.is_empty() {
+        if !found.is_empty() && !now.forgotten_now(scope, from.read).await?.is_empty() {
+            return Ok(eps);
+        }
+        if let Some(l) = from.session.filter(|_| !found.is_empty())
+            && crate::sessions::none_kept(store, scope, l).await?
+        {
             return Ok(eps);
         }
         let kept = write(

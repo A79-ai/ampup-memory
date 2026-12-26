@@ -2903,7 +2903,7 @@ fn keep_turn(scope: &Scope) -> KeepTurn {
 
 /// Where a session's verdicts say that messages of its person's aren't read for preferences yet ([`keep_later`]): `at`
 /// (micros), when they came, `left` once a reading didn't happen or failed, and `tries` and `tried_at` of the sweeps'
-/// own ([`read_again`]).
+/// own ([`read_again`]). `left_at` is when it was last left so: a sweep takes off only the mark it read for.
 const UNREAD: &str = "unread";
 
 /// How many readings of each session's messages wait or run in this process ([`keep_later`]).
@@ -2973,6 +2973,27 @@ impl Drop for Reading {
     }
 }
 
+/// The sessions of [`READING`] a sweep reads ([`read_again`]): from what they had kept when it began, so not a message
+/// that comes meanwhile.
+static READING_AGAIN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<Key>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A sweep's [`Reading`].
+struct Again(Reading);
+
+impl Again {
+    fn new(key: Key) -> Self {
+        READING_AGAIN.lock().insert(key.clone());
+        Again(Reading::new(key))
+    }
+}
+
+impl Drop for Again {
+    fn drop(&mut self) {
+        READING_AGAIN.lock().remove(&self.0.0);
+    }
+}
+
 /// Session `l`'s [`UNREAD`], where it has one.
 fn unread_of(l: &Logged) -> Option<Value> {
     let v = l.session.as_ref()?.verdicts.as_deref()?;
@@ -3018,6 +3039,7 @@ fn unread_joined(
         return was;
     };
     joins["left"] = json!(true);
+    joins["left_at"] = json!(now_micros());
     if let Some(at) = was.and_then(|w| w["at"].as_i64())
         && joins["at"].as_i64().is_none_or(|j| at < j)
     {
@@ -3065,6 +3087,8 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     let left = |was: Option<Value>| {
         let mut v = was.unwrap_or_else(|| json!({"at": now_micros()}));
         v["left"] = json!(true);
+        // Another mark than one a sweep may be reading for, which takes off only that one ([`read_again`]).
+        v["left_at"] = json!(now_micros());
         Some(v)
     };
     // Not for an org past its limits (`crate::limits`): its messages stay unread, and are read once the allowance
@@ -3107,7 +3131,7 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
         return mark_unread(store, scope, l, left);
     };
     let one = key(store, scope, &l.answer_id);
-    let others = READING.lock().contains_key(&one);
+    let others = READING.lock().contains_key(&one) && !READING_AGAIN.lock().contains(&one);
     let one = Reading::new(one);
     // One marked already with no reading of it here was marked by a server that stopped first.
     mark_unread(store, scope, l, |was| match was {
@@ -3124,8 +3148,15 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
         #[cfg(debug_assertions)]
         crate::extract::train_log::held("reading").await;
         let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
-        let reading =
-            crate::keep::from_user(&store, &scope, &l.asker, &signed, typed, &[], None, theirs);
+        let reading = crate::keep::from_user(
+            &store,
+            &scope,
+            &l.asker,
+            &signed,
+            typed,
+            Default::default(),
+            theirs,
+        );
         let read = match tokio::time::timeout(KEEP_TIMEOUT, reading).await {
             Ok(Ok(_)) => true,
             Ok(Err(e)) => {
@@ -3173,19 +3204,30 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     }));
 }
 
+/// How the id of a record that nothing is to be kept of a session ends ([`keep_none`]). No session's own id has a colon.
+const SAYS_NONE_KEPT: &str = ":none-kept";
+
 /// The id of the record that nothing is to be kept of what session `id`'s person said ([`keep_none`]).
 fn none_kept_id(id: &str) -> String {
-    format!("{id}:none-kept")
+    format!("{id}{SAYS_NONE_KEPT}")
 }
 
-/// The records of [`keep_none`] this process wrote, each once.
-static NONE_KEPT: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<Key>>> =
+/// Whether log entry `id` of kind `kind` is such a record and no session: no listing of the log has one, nor a count of
+/// its entries. By its kind too, as a run's id is its caller's.
+pub(crate) fn says_none_kept(id: &str, kind: Option<&str>) -> bool {
+    kind == Some(KIND) && id.ends_with(SAYS_NONE_KEPT)
+}
+
+/// The records of [`keep_none`] this process wrote, each once, with when its session opened: one opened under the same
+/// id once its person or org was removed, and their records with them, has its own.
+static NONE_KEPT: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<(Key, i64)>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Says that a call of session `l` asked that nothing be kept of what its person said (`keep: false`): no sweep reads
-/// its conversation for that ([`read_again`]), whatever else was said in it. A record of its own, a session that ended
-/// empty (so listed, counted and judged nowhere), and not a mark on the session's row: that row is written whole, by
-/// any server, from a copy that may have been read before this.
+/// its conversation for that ([`read_again`]), whatever else was said in it. A record of its own, which
+/// no listing or count has ([`says_none_kept`]), and not a mark on the session's row: that row is written whole, by
+/// any server, from a copy that may have been read before this. It cites no episode, so it stays when the session's
+/// conversation is forgotten, and goes, as every row of its asker's does, with the person or the org.
 pub fn keep_none(store: &Store, scope: &Scope, l: &Logged) {
     let Some(s) = l.session.as_ref().filter(|_| !recorded(l) && !automated(l)) else {
         return;
@@ -3198,7 +3240,7 @@ pub fn keep_none(store: &Store, scope: &Scope, l: &Logged) {
         if all.len() >= KEEP_SESSIONS {
             all.clear();
         }
-        if !all.insert(one.clone()) {
+        if !all.insert((one.clone(), l.asked_at)) {
             return;
         }
     }
@@ -3224,7 +3266,7 @@ pub fn keep_none(store: &Store, scope: &Scope, l: &Logged) {
 
 /// Whether a call of session `l`, or of the session or copy it was joined with ([`fold`]), asked that nothing be kept
 /// of what its person said ([`keep_none`]), as the log says now and this server holds.
-async fn none_kept(store: &Store, scope: &Scope, l: &Logged) -> Result<bool> {
+pub(crate) async fn none_kept(store: &Store, scope: &Scope, l: &Logged) -> Result<bool> {
     let base = base_of(&l.answer_id, &l.asker);
     let ids = [
         none_kept_id(base),
@@ -3254,7 +3296,7 @@ fn read_again(store: &Store, scope: &Scope, l: &Logged, signed: &str, was: Value
     let Some(waiting) = Waiting::new(scope) else {
         return true;
     };
-    let one = Reading::new(one);
+    let one = Again::new(one);
     let (store, scope, l, signed) = (store.clone(), scope.clone(), l.clone(), signed.to_string());
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
@@ -3288,19 +3330,15 @@ fn read_again(store: &Store, scope: &Scope, l: &Logged, signed: &str, was: Value
                 return Ok(true);
             }
             let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
-            crate::keep::from_user(
-                &store,
-                &scope,
-                &l.asker,
-                &signed,
-                typed,
-                &read,
-                Some(came),
-                theirs,
-            )
-            .await?;
+            let from = crate::keep::From {
+                session: Some(&l),
+                read: &read,
+                said: Some(came),
+            };
+            crate::keep::from_user(&store, &scope, &l.asker, &signed, typed, from, theirs).await?;
             anyhow::Ok(true)
         };
+        let read_for = was.clone();
         let went = match tokio::time::timeout(KEEP_TIMEOUT, reading).await {
             Ok(went) => went,
             Err(_) => Err(anyhow::anyhow!("no answer in {} s", KEEP_TIMEOUT.as_secs())),
@@ -3341,8 +3379,18 @@ fn read_again(store: &Store, scope: &Scope, l: &Logged, signed: &str, was: Value
             }
         };
         let who = Principal::from_parts(l.asker.clone(), vec![]);
-        match Box::pin(find(&store, &scope, &who, &l.answer_id)).await {
-            Ok(l) => mark_unread(&store, &scope, &l, |_| to),
+        let found = async {
+            store
+                .side_rows_now(&scope.namespace(), crate::QA_LOG)
+                .await?;
+            Box::pin(find(&store, &scope, &who, &l.answer_id)).await
+        };
+        match found.await {
+            // One marked again since holds a message this didn't read: that mark stays, for a later sweep.
+            Ok(l) => mark_unread(&store, &scope, &l, |now| match now == Some(read_for) {
+                true => to,
+                false => now,
+            }),
             // Forgotten meanwhile, or read again by a later sweep.
             Err(e) => eprintln!("keep: {scope}: a session read again, its row not marked: {e:#}"),
         }
@@ -3644,6 +3692,9 @@ async fn log_and_held(
     u64,
 )> {
     let settling = SETTLING.read().await;
+    // Only a read by id has the records that nothing is to be kept ([`keep_none`]), as in the log's own listings.
+    let listed = |l: &Logged| ids.is_some() || !says_none_kept(&l.answer_id, l.kind.as_deref());
+    let held = |l: &Logged| listed(l) && held(l);
     let all = match ids {
         Some(ids) => crate::qa_log::list_ids(store, scope, ids)
             .await?
