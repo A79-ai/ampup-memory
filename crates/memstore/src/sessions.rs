@@ -1444,7 +1444,7 @@ struct HeldTranscript {
     ep: std::sync::Arc<Episode>,
     store: Store,
     scope: Scope,
-    /// Its session's asker, who writes it, and when the session opened ([`still_theirs`]).
+    /// Its session's asker, who writes it, and when the session opened ([`goes`]).
     asker: String,
     asked_at: i64,
     /// Its session's id.
@@ -1459,7 +1459,7 @@ impl HeldTranscript {
         self.ep.body.len() + self.ep.source.len() + 1_024
     }
 
-    /// Its session, as [`still_theirs`] and [`recheck`] read it.
+    /// Its session, as [`goes`] and [`recheck`] read it.
     fn row(&self) -> Logged {
         Logged {
             answer_id: self.session.clone(),
@@ -2136,9 +2136,9 @@ type Groups = BTreeMap<(usize, String, String), (Store, Scope, Vec<Logged>, Vec<
 
 /// Commits the held session rows, one commit per catalog, scope and actor; returns how many. Each row goes to the
 /// catalog it was held for, checked against that catalog's directory: a process serving several (as the tests run
-/// their servers) never commits one's session to another's. A row whose asker was removed from its org
-/// (forgotten, offboarded) or disabled since, or whose org was deleted, is dropped, never written: it would bring
-/// back what the forget deleted. Rows that fail, or whose catalog's directory can't be read, stay for the next
+/// their servers) never commits one's session to another's. A row whose asker was forgotten since, or whose org was
+/// deleted, is dropped, never written: it would bring back what the forget deleted. One whose asker an admin only
+/// removed or disabled is written ([`goes`]). Rows that fail, or whose catalog's directory can't be read, stay for the next
 /// flush.
 ///
 /// The held transcripts are committed first ([`flush_transcripts`]), and a row naming one still held (it failed, or
@@ -2218,12 +2218,13 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     let mut dropped = vec![];
     for (key, h) in held {
         let at = directory_of(&mut catalogs, &h.store, &mut failed).await;
-        let Some(dir) = &catalogs[at].1 else {
-            continue;
-        };
-        if !still_theirs(dir, &h.scope, &h.l) {
-            dropped.push((key, h.version));
-            continue;
+        match stays(&mut catalogs, at, &h.store, &h.scope, &h.l, &mut failed).await {
+            None => continue,
+            Some(false) => {
+                dropped.push((key, h.version));
+                continue;
+            }
+            Some(true) => {}
         }
         let g = groups
             .entry((at, key.1.clone(), h.actor))
@@ -2233,7 +2234,7 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     }
     if !dropped.is_empty() {
         eprintln!(
-            "memstore: {} session rows dropped, not written: their askers left their orgs",
+            "memstore: {} session rows dropped, not written: their askers were forgotten, or their orgs deleted",
             dropped.len()
         );
         settle(&dropped).await;
@@ -2280,8 +2281,62 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     }
 }
 
-/// The catalogs a flush writes to, each with its directory as it is now (none: it can't be read).
-type Catalogs = Vec<(std::sync::Arc<dyn iceberg::Catalog>, Option<Directory>)>;
+/// The catalogs a flush writes to, each with its directory as it is now (none: it can't be read), and the directory's
+/// log once a row needed it ([`stays`]).
+type Catalogs = Vec<(
+    std::sync::Arc<dyn iceberg::Catalog>,
+    Option<Directory>,
+    Option<Vec<crate::people::directory::Event>>,
+)>;
+
+/// Whether the held row `l` of `scope` is written, by the directory of the flush's catalog `at` ([`goes`]). None when
+/// that can't be read: it stays held for the next flush, the error in `failed`.
+async fn stays(
+    catalogs: &mut Catalogs,
+    at: usize,
+    store: &Store,
+    scope: &Scope,
+    l: &Logged,
+    failed: &mut Option<anyhow::Error>,
+) -> Option<bool> {
+    let (_, dir, log) = &mut catalogs[at];
+    match goes(store, dir.as_ref()?, log, scope, l).await {
+        Ok(goes) => Some(!goes),
+        Err(e) => {
+            eprintln!(
+                "memstore: session rows not written yet (kept): the directory's log can't be read: {e:#}"
+            );
+            failed.get_or_insert(e);
+            None
+        }
+    }
+}
+
+/// Whether what `l`'s asker did in `scope` goes with them: their org deleted or emptied since, or they were forgotten.
+/// Someone an admin only removed, or disabled, keeps what they did before it, as they keep all they wrote: it is
+/// the org's memory until someone forgets them. Which it was is in the directory's `log`, read once it is needed.
+async fn goes(
+    store: &Store,
+    dir: &Directory,
+    log: &mut Option<Vec<crate::people::directory::Event>>,
+    scope: &Scope,
+    l: &Logged,
+) -> Result<bool> {
+    if still_theirs(dir, scope, l) {
+        return Ok(false);
+    }
+    let Some(org) = scope.org_name() else {
+        return Ok(false);
+    };
+    if !org_still_theirs(dir, org, scope, l) {
+        return Ok(true);
+    }
+    let log = match log {
+        Some(log) => log,
+        None => log.insert(store.directory_events().await?),
+    };
+    Ok(crate::people::directory::forgotten(log, org, &l.asker))
+}
 
 /// Where `store`'s catalog is among `catalogs`, its directory read once per flush; a directory that can't be read is
 /// none, and its error kept in `failed`.
@@ -2293,7 +2348,7 @@ async fn directory_of(
     let catalog = store.catalog();
     if let Some(at) = catalogs
         .iter()
-        .position(|(c, _)| std::sync::Arc::ptr_eq(c, &catalog))
+        .position(|(c, ..)| std::sync::Arc::ptr_eq(c, &catalog))
     {
         return at;
     }
@@ -2308,7 +2363,7 @@ async fn directory_of(
             None
         }
     };
-    catalogs.push((catalog, dir));
+    catalogs.push((catalog, dir, None));
     catalogs.len() - 1
 }
 
@@ -2335,7 +2390,7 @@ impl std::error::Error for ForgottenSince {}
 
 /// Commits the held transcripts ([`TRANSCRIPTS`]): one commit per catalog, scope and asker ([`commit_held`]), those
 /// groups [`TRANSCRIPT_GROUPS_AT_ONCE`] at a time, so a flush of a burst of one person's ends is one commit, as their
-/// rows are. One whose asker left their org since is dropped, never written, as their rows are ([`still_theirs`]).
+/// rows are. One whose asker was forgotten since is dropped, never written, as their rows are ([`goes`]).
 /// One refused for good ([`refused_for_good`]) is dropped too, and its session's row no longer names it: the session
 /// is kept without its transcript, rather than held for ever. Any other failure keeps it for the next flush, its
 /// error in `failed`. Those `only` takes alone. How many were written.
@@ -2359,21 +2414,18 @@ async fn flush_transcripts(
     let mut gone = vec![];
     for (k, t) in held {
         let at = directory_of(catalogs, &t.store, failed).await;
-        let Some(dir) = &catalogs[at].1 else {
-            continue;
-        };
-        if still_theirs(dir, &t.scope, &t.row()) {
-            groups
+        match stays(catalogs, at, &t.store, &t.scope, &t.row(), failed).await {
+            None => {}
+            Some(true) => groups
                 .entry((at, k.1.clone(), t.asker.clone()))
                 .or_default()
-                .push((k, t));
-        } else {
-            gone.push((k, t));
+                .push((k, t)),
+            Some(false) => gone.push((k, t)),
         }
     }
     if !gone.is_empty() {
         eprintln!(
-            "memstore: {} session transcripts dropped, not written: their askers left their orgs",
+            "memstore: {} session transcripts dropped, not written: their askers were forgotten, or their orgs deleted",
             gone.len()
         );
     }
@@ -2584,13 +2636,13 @@ async fn settle_transcripts(
     ROOM.notify_waiters();
 }
 
-/// Session rows committed whose askers aren't known yet to still be in their orgs: see [`recheck`].
+/// Session rows committed whose askers may have been forgotten as they were: see [`recheck`].
 type Committed = Vec<(Store, Scope, Arc<Vec<Logged>>)>;
 static RECHECK: std::sync::LazyLock<parking_lot::Mutex<Committed>> =
     std::sync::LazyLock::new(Default::default);
 
-/// For the rows each flush committed, reads the directory again and, for each asker who left meanwhile (a forget
-/// that ran during the commit, and found none of them), forgets them in that scope again. What fails (the directory
+/// For the rows each flush committed, reads the directory again and, for each asker forgotten meanwhile (a forget
+/// that ran during the commit, and found none of them; [`goes`]), forgets them in that scope again. What fails (the directory
 /// or a forget) stays for the next flush, and the rest go on: what a forgotten person wrote never outlives it.
 ///
 /// An entry leaves the list only once it is done, so one cut short or that panics is gone over again too. A flush alone
@@ -2614,7 +2666,7 @@ async fn recheck() {
     }
 }
 
-/// Forgets in `scope` again each asker of `rows` who left ([`recheck`]). The rows to go over again: all where the
+/// Forgets in `scope` again each asker of `rows` forgotten since ([`recheck`]). The rows to go over again: all where the
 /// directory can't be read, else those of the askers whose forget failed.
 async fn forget_departed(store: &Store, scope: &Scope, rows: &[Logged]) -> Vec<Logged> {
     let now = match Directory::fresh(store).await {
@@ -2626,14 +2678,27 @@ async fn forget_departed(store: &Store, scope: &Scope, rows: &[Logged]) -> Vec<L
             return rows.to_vec();
         }
     };
-    let left: std::collections::BTreeSet<String> = rows
-        .iter()
-        .filter(|l| !still_theirs(&now, scope, l))
-        .map(|l| l.asker.clone())
-        .collect();
+    let mut left = std::collections::BTreeSet::new();
+    let mut log = None;
+    for l in rows {
+        match goes(store, &now, &mut log, scope, l).await {
+            Ok(true) => {
+                left.insert(l.asker.clone());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!(
+                    "memstore: session rows in {scope} not checked yet against the directory's log: {e:#}"
+                );
+                return rows.to_vec();
+            }
+        }
+    }
     let mut failed = vec![];
     for asker in left {
-        eprintln!("memstore: session rows in {scope} forgotten again: their asker left");
+        eprintln!(
+            "memstore: session rows in {scope} forgotten again: their asker was, or their org deleted"
+        );
         let ns = scope.namespace();
         let forget = store.forget_in(&ns, &asker);
         if let Err(e) = crate::rounds::tried("session_flush", scope, forget).await {
@@ -2670,12 +2735,18 @@ pub(crate) fn still_theirs(dir: &Directory, scope: &Scope, l: &Logged) -> bool {
     let Some(org) = scope.org_name() else {
         return true;
     };
-    if dir.purging.contains(org) || dir.purged.contains(org) {
-        return false;
-    }
-    dir.orgs.get(org).is_some_and(|o| {
-        !o.removed(&id) && o.since_in(scope).is_some_and(|since| l.asked_at >= since)
-    })
+    dir.orgs.get(org).is_some_and(|o| !o.removed(&id)) && org_still_theirs(dir, org, scope, l)
+}
+
+/// [`still_theirs`]'s part about the org, whoever row `l`'s asker is to it now.
+fn org_still_theirs(dir: &Directory, org: &str, scope: &Scope, l: &Logged) -> bool {
+    !dir.purging.contains(org)
+        && !dir.purged.contains(org)
+        && dir
+            .orgs
+            .get(org)
+            .and_then(|o| o.since_in(scope))
+            .is_some_and(|since| l.asked_at >= since)
 }
 
 /// The messages each session's keep read already, by session, in this process ([`keep_later`]), as their words

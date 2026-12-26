@@ -218,6 +218,9 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   The search indexes are dropped and rebuilt. A tombstone records who forgot whom and how much went, never what.
   What their machines sent of their agents' usage goes too, and so do the traces and logs their own personal keys sent
   over OpenTelemetry, by a key revoked before as well.
+- **Removing** a member (`ampup-memory member remove`), or disabling them, deletes nothing: what they wrote stays the
+  org's, their sessions the server hadn't saved yet among it, until someone forgets them. They can be forgotten once
+  removed too.
 - **What forget can't find:** memory that doesn't name its author (episodes ingested from Slack, calls, email or
   a CRM, and traces the org's own ingest key sent, though to that person alone). Those go with the source's own deletion
   (`POST /retract`) and a purge.

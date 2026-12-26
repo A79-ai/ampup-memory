@@ -2436,6 +2436,26 @@ pub fn forgets(stored: &str, user: &str) -> bool {
     user_id(stored) == user_id(user) || stored.trim().to_lowercase() == user.trim().to_lowercase()
 }
 
+/// The detail of the `member.remove` a forget makes, before it deletes anything (`crate::offboard::forget_user`): what
+/// tells it from an admin's removal, which takes the person out and leaves what they wrote.
+pub const FORGET: &str = "forget";
+
+/// Whether `user` was forgotten in `org`, as the log `events` (in order) says, and not let in again since: by the
+/// removal a forget began with ([`FORGET`]), or by its tombstone.
+pub fn forgotten(events: &[Event], org: &str, user: &str) -> bool {
+    let mut gone = false;
+    let theirs = |e: &&Event| e.org == org && e.user.as_deref().is_some_and(|u| forgets(u, user));
+    for e in events.iter().filter(theirs) {
+        match e.op.as_str() {
+            "member.add" => gone = false,
+            "member.forget" => gone = true,
+            "member.remove" => gone |= e.detail.as_deref() == Some(FORGET),
+            _ => {}
+        }
+    }
+    gone
+}
+
 impl Directory {
     /// The state after `events`. The default org always exists: it is the catalog's own memory.
     /// Like [`Folded::apply`], it stops before a change of a newer version than this engine reads.
