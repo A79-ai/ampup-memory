@@ -1623,6 +1623,8 @@ struct Cache {
     used: Mutex<HashMap<String, u64>>,
     clock: std::sync::atomic::AtomicU64,
     refreshing: Mutex<HashSet<String>>,
+    /// Told each time a background refresh of a facts plan ends ([`Store::facts_replanned`]).
+    replanned: tokio::sync::Notify,
     /// Per namespace: the org's [`directory::Org::since`] what is cached of it was read under ([`Store::touch`]).
     orgs: Mutex<HashMap<String, Option<i64>>>,
     /// Per table: held by the reader doing a blocking refresh, so readers that arrive meanwhile wait for
@@ -13872,6 +13874,7 @@ impl Store {
                         .lock()
                         .unwrap()
                         .remove(&format!("plan:{ns}"));
+                    cache.replanned.notify_waiters();
                 }));
             }
             return Ok((p.table.clone(), p.tasks.clone()));
@@ -13911,6 +13914,54 @@ impl Store {
             }
         }
         Ok((plan.table, plan.tasks))
+    }
+
+    /// Those of `scopes` whose facts plan held here is past the staleness window, each with when it was planned: a
+    /// read of one now is served that plan while a newer one is read behind it ([`Store::facts_plan`]).
+    pub fn facts_plans_behind<'a>(
+        &self,
+        scopes: impl Iterator<Item = &'a Scope>,
+    ) -> Vec<(String, Instant)> {
+        let plans = self.plans.lock().unwrap();
+        scopes
+            .map(Scope::namespace)
+            .filter_map(|ns| {
+                let at = plans.get(&ns)?.at?;
+                (at.elapsed() >= self.max_staleness).then_some((ns, at))
+            })
+            .collect()
+    }
+
+    /// Waits, `wait` at most, for the refreshes a read of `behind` ([`Store::facts_plans_behind`], taken before it)
+    /// left under way; whether a later plan of any is held now, to be read without waiting. Starts none itself: every
+    /// reader of a scope waits for the one refresh, so this costs the catalog nothing.
+    pub async fn facts_replanned(&self, behind: &[(String, Instant)], wait: Duration) -> bool {
+        let later = |ns: &str, at: &Instant| {
+            let plans = self.plans.lock().unwrap();
+            plans
+                .get(ns)
+                .and_then(|p| p.at)
+                .is_some_and(|now| now > *at)
+        };
+        let done = async {
+            loop {
+                // Listening before looking, so an end between the two isn't missed.
+                let ended = self.cache.replanned.notified();
+                tokio::pin!(ended);
+                ended.as_mut().enable();
+                // Each until its later plan is held, not through the refresh after that.
+                let under_way = behind.iter().any(|(ns, at)| {
+                    !later(ns, at)
+                        && (self.cache.refreshing.lock().unwrap()).contains(&format!("plan:{ns}"))
+                });
+                if !under_way {
+                    return;
+                }
+                ended.await;
+            }
+        };
+        let _ = tokio::time::timeout(wait, done).await;
+        behind.iter().any(|(ns, at)| later(ns, at))
     }
 
     /// The facts table of `scope` as this server reads it now: its snapshot's sequence number, and its facts
