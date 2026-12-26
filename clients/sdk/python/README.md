@@ -101,6 +101,26 @@ print(mem.query({"find": "passages", "text": "Acme renewal"})["results"])
 mem.ingest([{"source": "email:1", "body": "...", "occurred_at": micros(datetime.now(timezone.utc)), "acl": ["group:sales"]}])
 ```
 
+## Reading every result
+
+Use `search` for the best matches to a question. Use `query` when you need everything: it answers a page at a time,
+with at most `limit` rows and a `cursor` for the next page. Pass the `cursor` back until there is none.
+
+```python
+q = {"find": "passages", "text": "deploy owner", "limit": 100}
+cursor = None
+while True:
+    page = mem.query({**q, "cursor": cursor} if cursor else q)
+    for row in page["results"]:
+        print(row)
+    cursor = page["cursor"]
+    if not cursor:
+        break
+```
+
+`{"find": "facts", "limit": 100}` reads every fact the same way. With a `text`, a `facts` query returns only its best
+`limit` facts and no cursor, so leave `text` out to read them all. `limit` is at most 500.
+
 ## The learning loop
 
 A session per task: advice as it goes, and how it went at the end. Advice is learned from how sessions went, and
@@ -753,7 +773,7 @@ those.
 | `remember(source, body, *, acl, document)` | `POST /remember` | `{episode_id, scope, readers}`, or `{queued, message}` |
 | `forget(episode_id)` | `POST /forget` | the forgotten id |
 | `search(query, k=10)` | `POST /search` | `{named, passages, hits, cursor, ...}`: what the query names and the source text that matches, then facts reached from them |
-| `query(q)` | `POST /query` | a query-language result (`find`: entities, facts, count, changes, passages, schema, metrics) |
+| `query(q)` | `POST /query` | a query-language result (`find`: entities, facts, count, changes, passages, schema, metrics); `q` takes `limit` and `cursor`, see [Reading every result](#reading-every-result) |
 | `episode(episode_id)` | `POST /episode` | the episode's text, or `None` |
 | `session(task, *, harness)` | `POST /sessions` | a `Session`: `id`, `task`, `opening` (the advice served at its start) |
 | `Session.advice(question=None, *, moment, conversation)` | `POST /advice` | advice for the task or the step at hand, recorded in the session |

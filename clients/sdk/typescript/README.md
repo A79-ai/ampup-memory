@@ -26,6 +26,24 @@ console.log((await mem.query({ find: "passages", text: "Acme renewal" })).result
 await mem.ingest([{ source: "email:1", body: "...", occurred_at: micros(new Date()), acl: ["group:sales"] }]);
 ```
 
+## Reading every result
+
+Use `search` for the best matches to a question. Use `query` when you need everything: it answers a page at a time,
+with at most `limit` rows and a `cursor` for the next page. Pass the `cursor` back until there is none.
+
+```ts
+const q = { find: "passages", text: "deploy owner", limit: 100 };
+let cursor: string | undefined;
+do {
+  const page = await mem.query(cursor ? { ...q, cursor } : q);
+  for (const row of page.results) console.log(row);
+  cursor = page.cursor;
+} while (cursor);
+```
+
+`{"find": "facts", "limit": 100}` reads every fact the same way. With a `text`, a `facts` query returns only its best
+`limit` facts and no cursor, so leave `text` out to read them all. `limit` is at most 500.
+
 ## The learning loop
 
 A session per task: advice as it goes, and how it went at the end. Advice is learned from sessions that ended with
@@ -223,7 +241,7 @@ those.
 | `remember(source, body, {acl, document})` | `POST /remember` | `{episode_id, scope, readers}`, or `{queued, message}` |
 | `forget(episodeId)` | `POST /forget` | the forgotten id |
 | `search(query, k = 10)` | `POST /search` | `{named, passages, hits, cursor, ...}`: what the query names and the source text that matches, then facts reached from them |
-| `query(q)` | `POST /query` | a query-language result (`find`: entities, facts, count, changes, passages, schema, metrics) |
+| `query(q)` | `POST /query` | a query-language result (`find`: entities, facts, count, changes, passages, schema, metrics); `q` takes `limit` and `cursor`, see [Reading every result](#reading-every-result) |
 | `episode(episodeId)` | `POST /episode` | the episode's text, or `null` |
 | `session({task, harness})` | `POST /sessions` | a `Session`: `id`, `task`, `opening` (the advice served at its start) |
 | `session.advice({question, moment, conversation})` | `POST /advice` | advice for the task or the step at hand, recorded in the session |
