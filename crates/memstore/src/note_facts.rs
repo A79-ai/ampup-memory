@@ -540,14 +540,18 @@ pub async fn renote(
             let theirs = |dir: &crate::people::directory::Directory| {
                 crate::sessions::still_theirs(dir, scope, &t.l)
             };
+            let from = crate::keep::From {
+                session: Some(&t.l),
+                read: &t.eps,
+                said: None,
+            };
             crate::keep::from_user_but(
                 store,
                 scope,
                 &t.l.asker,
                 &signed,
                 typed,
-                &t.eps,
-                None,
+                from,
                 theirs,
                 &going,
                 Some(&would),
@@ -611,9 +615,13 @@ pub async fn renote(
                             let theirs = |dir: &crate::people::directory::Directory| {
                                 crate::sessions::still_theirs(dir, scope, &t.l)
                             };
+                            let from = crate::keep::From {
+                                session: Some(&t.l),
+                                read: &t.eps,
+                                said: None,
+                            };
                             crate::keep::from_user_but(
-                                store, scope, &t.l.asker, &signed, typed, &t.eps, None, theirs,
-                                going, None,
+                                store, scope, &t.l.asker, &signed, typed, from, theirs, going, None,
                             )
                             .await
                         };

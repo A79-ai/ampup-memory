@@ -1421,8 +1421,8 @@ async fn nothing_is_kept_for_someone_forgotten_while_the_model_ran() {
 }
 
 /// Messages a stopped server left unread are read once their session has ended, from the conversation it kept: none of
-/// a session some of which its person forgot, before it is read or while a model reads it, nor of one a call of which
-/// asked that nothing they said be kept.
+/// a session some of which its person forgot, or a call of which asked that nothing they said be kept, before it is read
+/// or while a model reads it.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_was_left_unread_is_never_read_once_forgotten() {
     if !crate::own_process("kept_notes::what_was_left_unread_is_never_read_once_forgotten") {
@@ -1437,7 +1437,8 @@ async fn what_was_left_unread_is_never_read_once_forgotten() {
     std::fs::write(at("reading"), "stop").unwrap();
     std::fs::write(at("unread"), "").unwrap();
     let seen = Seen::default();
-    let mut rig = Rig::start(&models(seen.clone(), None).await).await;
+    let (answers, gate) = tokio::sync::watch::channel(true);
+    let mut rig = Rig::start(&models(seen.clone(), Some(gate)).await).await;
     let carol = rig.token("carol@acme.com");
     let other = serve(&rig.store, &rig.issuer).await;
     let ended = async |rig: &Rig, said: &str| -> String {
@@ -1469,7 +1470,7 @@ async fn what_was_left_unread_is_never_read_once_forgotten() {
     let before = ended(&rig, "Always use pnpm for every script").await;
     forget(&rig, &during).await;
     forget(&rig, &before).await;
-    ended(&rig, "Always pin exact versions").await;
+    let pinned = ended(&rig, "Always pin exact versions").await;
     // Marked and its conversation kept, before its end says nothing of it is to be. The newest, so a sweep comes to
     // it before the one it keeps.
     let (text, _) = rig
@@ -1525,7 +1526,7 @@ async fn what_was_left_unread_is_never_read_once_forgotten() {
             .then_some(())
     })
     .await;
-    for id in [&off, &id] {
+    for id in [&off, &id, &pinned] {
         until("a sweep came to it", async || {
             unread(&rig, id).await.filter(|u| !*u)
         })
@@ -1534,8 +1535,53 @@ async fn what_was_left_unread_is_never_read_once_forgotten() {
     let kept = rig.kept().await;
     assert_eq!(kept.len(), 1, "{kept:?}");
     let typed = seen.typed();
-    let shown = |w: &str| typed.iter().any(|(_, s)| s.contains(w));
+    let shown = |w: &str| typed.iter().any(|(said, _)| said.contains(w));
+    assert!(shown("pin exact"), "{typed:?}");
     for w in ["pnpm", "bun", "yarn"] {
         assert!(!shown(w), "{w}: {typed:?}");
     }
+
+    // One that went idle is read by the model, then resumed by a call that says nothing of it is to be kept.
+    answers.send(false).unwrap();
+    let (text, _) = rig
+        .hook(&carol, "start_session", json!({"harness": "claude-code"}))
+        .await;
+    let late = session_id(&text);
+    let stop = |keep: bool| {
+        json!({"session_id": late, "harness": "claude-code", "question": "-", "keep": keep,
+               "event": {"kind": "stop"},
+               "conversation_so_far": "User: Never push straight to main\nClaude: ok\n"})
+    };
+    rig.hook(&carol, "get_advice", stop(true)).await;
+    memstore::sessions::flush().await.unwrap();
+    let signed = |a: &str| format!("mcp:remember_memory:{a}:");
+    until("the model is shown it", async || {
+        memstore::sessions::sweep(&rig.store, &acme(), None, true, Duration::ZERO, signed)
+            .await
+            .unwrap();
+        memstore::sessions::flush().await.unwrap();
+        let typed = seen.typed();
+        let shown = |(said, _): &(String, String)| said.contains("straight to main");
+        typed.iter().any(shown).then_some(())
+    })
+    .await;
+    rig.hook(&carol, "get_advice", stop(false)).await;
+    let says = format!("{late}:none-kept");
+    until("that is on record", async || {
+        let found = memstore::qa_log::list_ids(&rig.store, &acme(), &[&says]).await;
+        (!found.unwrap().is_empty()).then_some(())
+    })
+    .await;
+    answers.send(true).unwrap();
+    // Swept until then: its server's row of it may be written over the one the first reading left.
+    until("a sweep is done with it", async || {
+        memstore::sessions::sweep(&rig.store, &acme(), None, true, Duration::ZERO, signed)
+            .await
+            .unwrap();
+        memstore::sessions::flush().await.unwrap();
+        unread(&rig, &late).await.filter(|u| !*u)
+    })
+    .await;
+    let kept = rig.kept().await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
 }
