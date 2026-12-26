@@ -521,6 +521,11 @@ struct Seen {
 static SEEN: std::sync::LazyLock<Mutex<HashMap<String, Seen>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Forgets the parts seen, with the caches they were in.
+pub(super) fn forget_seen() {
+    SEEN.lock().unwrap().clear();
+}
+
 /// The segments of `ds`: its vector ones (the `vec` index of every part, fact or passage), and the others (keyword
 /// and scalar); none if its index list can't be read.
 async fn index_segments(ds: &lance::Dataset) -> Option<(Vec<uuid::Uuid>, Vec<uuid::Uuid>)> {
