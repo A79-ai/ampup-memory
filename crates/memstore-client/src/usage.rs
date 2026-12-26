@@ -13,7 +13,10 @@
 //!   and one folder it may write (its cache). Its environment holds where the agents keep their logs and nothing else:
 //!   no key or token.
 //! - **What it prints is not passed on as it is.** [`day`] and [`plan`] rebuild it from the fields the server takes, so
-//!   nothing else leaves the machine whatever it prints: no prompt, path, project, session or account.
+//!   nothing else leaves the machine whatever it prints: no prompt, path, session or account.
+//! - **A repository is named only where the memory already knows the person works in it** ([`Repos`]): it answers with
+//!   the names their own sessions gave it, and use anywhere else is sent as naming none. So no project of theirs is
+//!   named that a session of theirs hasn't.
 //!
 //! A day already sent as it is isn't sent again. `AMPUP_MEMORY_USAGE=off` turns it off here, whatever the org says, as
 //! do `AMPUP_MEMORY_CAPTURE=off` and personal mode.
@@ -23,7 +26,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::Digest;
 
 use crate::hook::Client;
@@ -141,9 +144,13 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
     let mut state = State::of(&client).await;
+    let mut repos = Repos::default();
     // Asked first: where the org doesn't take it (or its server is from before this), nothing is fetched or read.
     let takes = match client.post("/usage/local", &json!({"check": true})).await {
-        Ok(v) => v["local_usage"] == true,
+        Ok(v) => {
+            repos = Repos::of(&v["repos"]);
+            v["local_usage"] == true
+        }
         // Not reached, or signed out: that says nothing of what the org takes.
         Err(e) if crate::hook::worth_retrying(&e) || crate::hook::signed_out(&e) => return Err(e),
         Err(_) => false,
@@ -154,6 +161,11 @@ pub async fn run() -> Result<()> {
     }
     if !takes || state.v["not_before"].as_u64().is_some_and(|t| t > now()) {
         return Ok(());
+    }
+    // One known only since the last send names use sent before it was: those days are worked out again.
+    let told = Repos::of(&state.v["repos"]);
+    if repos.0.iter().any(|r| !told.0.contains(r)) {
+        state.v["last_day"] = Value::Null;
     }
     let found = match collect(&state).await {
         Ok(v) => v,
@@ -166,7 +178,8 @@ pub async fn run() -> Result<()> {
             return Err(e);
         }
     };
-    send(&client, &mut state, &found).await
+    state.v["repos"] = json!(repos.0);
+    send(&client, &mut state, &found, &repos).await
 }
 
 /// Runs the collector over the days not sent yet, and the two before the last send, which may have gone on since.
@@ -269,11 +282,13 @@ fn lowest_priority(node: &Path) -> Command {
     Command::new(node)
 }
 
-async fn send(client: &Client, state: &mut State, found: &Value) -> Result<()> {
+async fn send(client: &Client, state: &mut State, found: &Value, repos: &Repos) -> Result<()> {
     let id = machine()?;
     let mut days: Vec<(String, Value, String)> = vec![];
     for v in found["days"].as_array().into_iter().flatten() {
-        let Some((name, body)) = day(v) else { continue };
+        let Some((name, body)) = day(v, repos) else {
+            continue;
+        };
         let hash = hex(&sha2::Sha256::digest(body.to_string().as_bytes()))[..16].to_string();
         if state.v["days"][&name] != hash {
             days.push((name, body, hash));
@@ -287,7 +302,8 @@ async fn send(client: &Client, state: &mut State, found: &Value) -> Result<()> {
         .take(8)
         .collect();
     if days.is_empty() && plans.is_empty() {
-        return Ok(());
+        state.v["last_day"] = json!((now() / 86_400) as i64);
+        return state.save();
     }
     let mut batches: Vec<&[(String, Value, String)]> = days.chunks(BATCH).collect();
     if batches.is_empty() {
@@ -358,25 +374,94 @@ fn rows(v: &Value, row: impl Fn(&Value) -> Option<Value>) -> Vec<Value> {
     all.filter_map(row).take(100).collect()
 }
 
-/// One day as the server takes it, built from the fields it names: its date, and the body to send.
-fn day(v: &Value) -> Option<(String, Value)> {
-    let date = name(&v["day"], 10, "-").filter(|d| d.len() == 10)?;
-    let used = rows(&v["use"], |u| {
-        let mut o = Map::new();
-        o.insert("agent".into(), json!(name(&u["agent"], 40, "-_")?));
-        o.insert("model".into(), json!(model(&u["model"])));
-        for k in [
-            "input",
-            "cache_write",
-            "cache_write_1h",
-            "cache_read",
-            "output",
-            "calls",
-        ] {
-            o.insert(k.into(), json!(count(&u[k])));
+/// The repositories the person's own sessions already named to the memory, as it answered (none from a server from
+/// before): the only ones a send names.
+#[derive(Default)]
+struct Repos(Vec<String>);
+
+impl Repos {
+    fn of(v: &Value) -> Self {
+        let mut names: Vec<String> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| name(n, 100, "-_."))
+            .collect();
+        names.sort();
+        names.dedup();
+        Self(names)
+    }
+
+    /// The memory's name for the repository a machine calls `v`, where it knows it.
+    fn known(&self, v: &Value) -> Option<&String> {
+        let v = v.as_str()?;
+        self.0.iter().find(|n| n.eq_ignore_ascii_case(v))
+    }
+}
+
+/// The rows of a day's use one request may hold.
+const USE_ROWS: usize = 100;
+
+/// A day's use, by agent, model and repository: a repository not known to the memory is none, and where there are
+/// more rows than a request holds, the smallest give up their repository, never their tokens.
+fn uses(v: &Value, repos: &Repos) -> Vec<Value> {
+    const COUNTS: [&str; 6] = [
+        "input",
+        "cache_write",
+        "cache_write_1h",
+        "cache_read",
+        "output",
+        "calls",
+    ];
+    type Key = (String, String, Option<String>);
+    let mut by: std::collections::BTreeMap<Key, [u64; 6]> = Default::default();
+    for u in v.as_array().into_iter().flatten() {
+        let Some(agent) = name(&u["agent"], 40, "-_") else {
+            continue;
+        };
+        let e = by
+            .entry((agent, model(&u["model"]), repos.known(&u["repo"]).cloned()))
+            .or_default();
+        for (n, k) in e.iter_mut().zip(COUNTS) {
+            *n = n.saturating_add(count(&u[k])).min(1 << 40);
         }
-        Some(Value::Object(o))
-    });
+    }
+    while by.len() > USE_ROWS {
+        // Tokens alone: the last count is the calls, and the third a part of the second.
+        let size = |n: &[u64; 6]| n[0] + n[1] + n[3] + n[4];
+        let Some(least) = by
+            .iter()
+            .filter(|((_, _, repo), _)| repo.is_some())
+            .min_by_key(|(_, n)| size(n))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        let n = by.remove(&least).unwrap_or_default();
+        let e = by.entry((least.0, least.1, None)).or_default();
+        for (a, b) in e.iter_mut().zip(n) {
+            *a = a.saturating_add(b).min(1 << 40);
+        }
+    }
+    by.into_iter()
+        .take(USE_ROWS)
+        .map(|((agent, model, repo), n)| {
+            let mut o = json!({"agent": agent, "model": model});
+            if let Some(r) = repo {
+                o["repo"] = json!(r);
+            }
+            for (n, k) in n.iter().zip(COUNTS) {
+                o[k] = json!(n);
+            }
+            o
+        })
+        .collect()
+}
+
+/// One day as the server takes it, built from the fields it names: its date, and the body to send.
+fn day(v: &Value, repos: &Repos) -> Option<(String, Value)> {
+    let date = name(&v["day"], 10, "-").filter(|d| d.len() == 10)?;
+    let used = uses(&v["use"], repos);
     // A kind of work is a lower-case word or two; the server knows which there are.
     let work = rows(&v["work"], |w| {
         Some(

@@ -11115,7 +11115,23 @@ async fn handle(
         }
         let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if args["check"] == json!(true) {
-            return Ok(reply(StatusCode::OK, json!({"local_usage": true})));
+            // The repositories their sessions named, which their machine may name too. Unread, it asks again later:
+            // told of none, it would send what it named before without them.
+            let repos = match crate::local_usage::Repos::read(&store, &scope).await {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("usage/local's repositories failed: {e:#}");
+                    crate::report::failure("usage_local", &e);
+                    return Ok(reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "usage couldn't be read"}),
+                    ));
+                }
+            };
+            return Ok(reply(
+                StatusCode::OK,
+                json!({"local_usage": true, "repos": repos.of(&who)}),
+            ));
         }
         return Ok(
             match crate::local_usage::keep(&store, &scope, &who, &args).await {

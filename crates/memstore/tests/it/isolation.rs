@@ -1485,6 +1485,78 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         raw.contains("xqbobskill") && !raw.contains("xqcarolskill"),
         "bob reads his alone: {raw}"
     );
+    // A machine names a repository only where its person's own sessions did: it is told theirs alone, and what it
+    // names beyond them is kept as none. A path is no repository.
+    for (who, repo) in [("carol", "xqcarolrepo"), ("bob", "xqbobrepo")] {
+        let bearer = person(&format!("{who}@acme.com"));
+        let (status, raw) = post(
+            &format!("{s}/sessions?org=acme"),
+            &bearer,
+            &json!({"harness": "isocode", "repo": repo, "context": "fix the build"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{who} starts a session: {raw}");
+        let sid = serde_json::from_str::<Value>(&raw).unwrap()["session_id"].clone();
+        let (status, raw) = post(
+            &format!("{s}/sessions/end?org=acme"),
+            &bearer,
+            &json!({"session_id": sid, "outcome": "fixed"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{who} ends it: {raw}");
+    }
+    flush_sessions(dir.path()).await;
+    let start = Instant::now();
+    loop {
+        let (_, raw) = local(person("carol@acme.com"), "acme", json!({"check": true})).await;
+        assert!(!raw.contains("xqbobrepo"), "carol was told bob's: {raw}");
+        if raw.contains("xqcarolrepo") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "carol isn't told her own repository: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let (_, raw) = local(person("bob@acme.com"), "acme", json!({"check": true})).await;
+    assert!(
+        raw.contains("xqbobrepo") && !raw.contains("xqcarolrepo"),
+        "bob is told his alone: {raw}"
+    );
+    let (_, raw) = local(person("erin@globex.com"), "globex", json!({"check": true})).await;
+    assert!(!raw.contains("xq"), "erin was told acme's: {raw}");
+    let in_repo = |repo: &str| {
+        let mut b = sent("xqcarolskill");
+        b["days"][0]["use"][0]["repo"] = json!(repo);
+        b
+    };
+    for (repo, kept) in [
+        ("xqcarolprivate", false),
+        ("xqbobrepo", false),
+        ("xqcarolrepo", true),
+    ] {
+        let (status, raw) = local(person("carol@acme.com"), "acme", in_repo(repo)).await;
+        assert_eq!(status, 200, "carol names {repo}: {raw}");
+        let (_, raw) = usage(person("carol@acme.com"), Value::Null).await;
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let named: Vec<&Value> = v["people"][0]["use"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| &v["repos"][c[2].as_u64().unwrap() as usize])
+            .collect();
+        assert_eq!(
+            named,
+            [&json!(if kept { repo } else { "" })],
+            "carol's use in {repo}: {raw}"
+        );
+    }
+    let (status, raw) = local(person("carol@acme.com"), "acme", in_repo("/Users/carol/x")).await;
+    assert!(
+        (400..500).contains(&status),
+        "a path was taken as a repository: {status} {raw}"
+    );
     // The org's admin reads everyone's while it shows its people's activity (it does here), and no one's while not.
     for activity in [false, true] {
         admin(
@@ -2657,12 +2729,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 // share none with any episode): every episode the caller may read there, and no other reader's.
                 (
                     "search_memory",
-                    json!({"query": "zzunrelated", "start_date": "2000-01-01", "end_date": "2100-01-01"}),
+                    json!({"query": "zzunrelated", "k": 50, "start_date": "2000-01-01", "end_date": "2100-01-01"}),
                     mine_memory.clone(),
                 ),
                 (
                     "search_memory",
-                    json!({"query": "zzunrelated", "start_date": "2000-01-01", "end_date": "2100-01-01",
+                    json!({"query": "zzunrelated", "k": 50, "start_date": "2000-01-01", "end_date": "2100-01-01",
                            "format": "json"}),
                     mine_memory.clone(),
                 ),

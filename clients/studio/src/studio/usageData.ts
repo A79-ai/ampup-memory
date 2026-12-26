@@ -133,6 +133,8 @@ const NO_REPO = "Repo not known";
 export const FOLDERS = "Other folders";
 /** The fewest sessions, for each 30 days, that make a name a place someone works; with a pull request, a third. */
 const PLACE_MIN = 10;
+/** Or the least share of everyone's tokens: a machine's count names a repository its sessions here are few of. */
+const PLACE_SHARE = 0.005;
 const repoName = (r: string) => (r ? (r.split("/").pop() ?? r) : NO_REPO);
 
 /** People's first names; two people of one first name are told apart by the rest of their id. */
@@ -247,17 +249,21 @@ export function bookOf(all: Answer): Book {
   const ran = a.repos.map((_, i) => sum(a.people, (p) => sum(p.runs.filter((r) => r[1] === i), (r) => r[3])));
   const landed = new Set(a.people.flatMap((p) => p.prs.map((x) => x.repo)));
   const enough = Math.max(3, (PLACE_MIN * Math.min(a.days, 30)) / 30);
-  const passing = new Set(a.repos.filter((r, i) => r && ran[i]! < (landed.has(i) ? Math.min(3, enough) : enough)));
   const tokens = (at: 1 | 2 | 3, n: number) => {
     const t = new Array<number>(n).fill(0);
     for (const p of a.people) for (const c of p.use) t[c[at]] = (t[c[at]] ?? 0) + c[4];
     return t;
   };
+  const used = tokens(2, a.repos.length);
+  const least = sum(used, (t) => t) * PLACE_SHARE;
+  const passing = new Set(
+    a.repos.filter((r, i) => r && ran[i]! < (landed.has(i) ? Math.min(3, enough) : enough) && !(used[i]! > 0 && used[i]! >= least)),
+  );
   const model = ranked(a.models, tokens(1, a.models.length), versionOf);
   // Two owners' repositories of one name keep their whole names.
   const placed = a.repos.filter((r) => !passing.has(r));
   const short = placed.map(repoName);
-  const repo = ranked(a.repos, tokens(2, a.repos.length), (r) =>
+  const repo = ranked(a.repos, used, (r) =>
     passing.has(r) ? FOLDERS : short.filter((s) => s === repoName(r)).length > 1 ? r : repoName(r),
   );
   const harness = ranked(a.harnesses, tokens(3, a.harnesses.length), agentName);

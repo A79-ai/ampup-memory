@@ -1,6 +1,8 @@
 // What a person's coding agents used, by day, as `POST /usage/local` takes it (crates/memstore/src/local_usage.rs).
 // CodeBurn's parser (https://github.com/getagentseal/codeburn, MIT) reads each agent's own logs on this machine; this
-// adds its calls up into totals and prints them. No prompt, path, project or session is printed.
+// adds its calls up into totals and prints them. No prompt, path or session is printed; of a project, the name of its
+// git repository where it has an origin, which the client passes on only for those its server already knows of the
+// person (crates/memstore-client/src/usage.rs).
 //
 // The client runs it (crates/memstore-client/src/usage.rs) under Node's permission model with no `--allow-net`, no
 // child processes and one folder it may write: it can't send anything itself.
@@ -10,12 +12,14 @@ import "./sandbox.js";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { folderNameOriginKey, originRepoName, projectOriginKey } from "codeburn/src/git-origin.js";
 import { billableOutputTokens } from "codeburn/src/models.js";
 import { parseAllSessions } from "codeburn/src/parser.js";
 
 type Use = {
   agent: string;
   model: string;
+  repo?: string;
   input: number;
   cache_write: number;
   cache_write_1h: number;
@@ -29,6 +33,15 @@ type Day = { use: Map<string, Use>; work: Map<string, { turns: number; tokens: n
 const AGENTS: Record<string, string> = { claude: "claude-code", "kilo-code": "kilo", "cursor-agent": "cursor" };
 
 const count = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.round(n) : 0);
+
+/** The repository a project's folder is a checkout of, by its origin's name (`github.com/acme/app.git` is `app`): none
+ * where it has no origin, whose only name would be a folder's. */
+function repoOf(path: string): string | undefined {
+  // A worktree Claude Code made is in its repository's folder, and still says which once it is deleted.
+  const main = /^(.+?)[\\/]\.claude[\\/]worktrees[\\/]/.exec(path)?.[1];
+  const origin = projectOriginKey(path) ?? (main && projectOriginKey(main)) ?? folderNameOriginKey(path);
+  return origin ? originRepoName(origin) : undefined;
+}
 
 function work(d: Day, kind: string) {
   let w = d.work.get(kind);
@@ -51,6 +64,7 @@ async function days(first: string) {
     return d;
   };
   for (const project of await parseAllSessions({ start: from, end: new Date() })) {
+    const repo = repoOf(project.projectPath);
     for (const session of project.sessions) {
       for (const turn of session.turns) {
         const skills = new Set<string>();
@@ -59,10 +73,10 @@ async function days(first: string) {
           // Claude Code's own stand-ins for a reply name no model.
           if (!d || c.model === "<synthetic>") continue;
           const agent = AGENTS[c.provider] ?? c.provider;
-          const key = `${agent}\n${c.model}`;
+          const key = `${agent}\n${c.model}\n${repo ?? ""}`;
           let u = d.use.get(key);
           if (!u) {
-            u = { agent, model: c.model, input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 0, calls: 0 };
+            u = { agent, model: c.model, ...(repo ? { repo } : {}), input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 0, calls: 0 };
             d.use.set(key, u);
           }
           const one = {
@@ -95,7 +109,7 @@ async function days(first: string) {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([key, d]) => ({
       day: key,
-      use: [...d.use.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.model.localeCompare(b.model)),
+      use: [...d.use.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.model.localeCompare(b.model) || (a.repo ?? "").localeCompare(b.repo ?? "")),
       work: [...d.work].map(([kind, w]) => ({ kind, ...w })).sort((a, b) => a.kind.localeCompare(b.kind)),
       skills: [...d.skills].map(([name, turns]) => ({ name, turns })).sort((a, b) => a.name.localeCompare(b.name)),
     }));

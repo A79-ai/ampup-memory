@@ -1614,8 +1614,8 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_feed: Option<bool>,
     /// Whether members' clients work out what their coding agents used, on their own machine, and send the totals by
-    /// day (`usage_days`: tokens by agent and model, turns by type of work and skill, and what their plans say is
-    /// left; never a prompt, a path or a repository). An org setting (a team's is refused); off unless set true.
+    /// day (`usage_days`: tokens by agent, model and repository their sessions name, turns by type of work and skill,
+    /// and what their plans say is left; never a prompt or a path). An org setting (a team's is refused); off unless set true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_usage: Option<bool>,
     /// Whether every member of the org reads every member's coding agent transcripts, read only and with no name on
