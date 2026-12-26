@@ -36,7 +36,7 @@ use iceberg::{NamespaceIdent, TableIdent};
 use serde_json::{Value, json};
 
 use crate::people::directory::{
-    Actor, Busy, Directory, Event, Forgotten, Invalid, Refused, user_id,
+    Actor, Busy, Directory, Event, FORGET, Forgotten, Invalid, Refused, user_id,
 };
 use crate::search::dropping::{self, Dropping, Unfinished};
 use crate::stored_bodies::StoredBodies;
@@ -5851,7 +5851,9 @@ pub async fn forget_user(
                     .rsplit_once('@')
                     .is_some_and(|(_, d)| org.domains.contains_key(d))
                     || !org.groups.is_empty();
-                let remove = Event::new(&me, "member.remove", o).user(&user);
+                let remove = Event::new(&me, "member.remove", o)
+                    .user(&user)
+                    .detail(FORGET);
                 // Keys imported in their name go with them, member or not (one imported before their
                 // removal revoked nothing).
                 let revokes = crate::people::directory::import_revokes(
@@ -5859,7 +5861,10 @@ pub async fn forget_user(
                     &me,
                     std::slice::from_ref(&remove),
                 );
-                let mut out = match org.members.contains_key(&user) || joins {
+                // One an admin removed before is said to be forgotten all the same: a server holding what they wrote for
+                // its next commit drops it by this alone.
+                let left = org.removed(&user);
+                let mut out = match org.members.contains_key(&user) || joins || left {
                     true => vec![remove],
                     false => vec![],
                 };

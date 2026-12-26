@@ -8131,7 +8131,10 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
 
     let args = json!({"context": "xqcutshort plan the offsite"});
     let who = memstore::Principal::new(carol, &[]);
-    let removal = Event::new("svc:platform", "member.remove", "acme").user(carol);
+    // The removal a forget begins with, before it deletes anything.
+    let removal = Event::new("svc:platform", "member.remove", "acme")
+        .user(carol)
+        .detail(memstore::people::directory::FORGET);
     *served.leaves.lock().unwrap() = Some(removal);
     memstore::sessions::start(&store, &acme, &who, &[], &args, None, false, None)
         .await
@@ -8149,8 +8152,50 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
     let left = files_with(dir.path(), "xqcutshort");
     assert!(
         left.is_empty(),
-        "a removed person's session is kept: {left:?}"
+        "a forgotten person's session is kept: {left:?}"
     );
+
+    // Someone an admin only removes keeps what they did: removed as a flush commits a session of theirs, neither it nor
+    // the note they wrote before is forgotten, and one still held as they were removed is written.
+    let dan = "dan@acme.com";
+    let mut joins = Event::new("svc:platform", "member.add", "acme").user(dan);
+    joins.role = Some("member".into());
+    plain.append_directory(&[joins]).await.unwrap();
+    let source = format!("{}:{dan}:note:dan", memstore::REMEMBER_SOURCE);
+    let note = Episode::new(&source, b"xqdansnote", &["group:acme.all"]);
+    plain.commit(&acme, dan, &[note], &[]).await.unwrap();
+    let who = memstore::Principal::new(dan, &[]);
+    let start = async |said: &str| {
+        let args = json!({"context": format!("{said} plan the offsite")});
+        memstore::sessions::start(&store, &acme, &who, &[], &args, None, false, None)
+            .await
+            .unwrap();
+    };
+    start("xqdancommits").await;
+    let removal = Event::new("svc:platform", "member.remove", "acme").user(dan);
+    *served.leaves.lock().unwrap() = Some(removal);
+    memstore::sessions::flush().await.unwrap();
+    assert!(served.leaves.lock().unwrap().is_none(), "never removed");
+    start("xqdanheld").await;
+    memstore::sessions::flush().await.unwrap();
+    for t in ["xqdansnote", "xqdancommits", "xqdanheld"] {
+        assert!(!files_with(dir.path(), t).is_empty(), "{t} was forgotten");
+    }
+    // Forgotten after all, he keeps nothing, what is held as he is forgotten neither.
+    start("xqdanlast").await;
+    let operator = memstore::people::directory::Actor {
+        user: "svc:platform".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    memstore::offboard::forget_user(&plain, &operator, dan, Some("acme"))
+        .await
+        .unwrap();
+    memstore::sessions::flush().await.unwrap();
+    for t in ["xqdansnote", "xqdancommits", "xqdanheld", "xqdanlast"] {
+        let left = files_with(dir.path(), t);
+        assert!(left.is_empty(), "{t} is kept: {left:?}");
+    }
 }
 
 /// What of a session had arrived before a delete by its source, and is written after it, is taken by it: the first time
