@@ -298,7 +298,14 @@ as if it didn't exist.
   Never on its keyed port. Every episode must be of a known [episode type](concepts.md#episodes); one bad record refuses
   the batch. `replaces_source: true` retires the source's other versions once the batch commits.
 - `/facts`: each fact's quote (at least 12 characters) must occur in a cited episode, and every word of its entity
-  and value (common words aside) must occur in the cited text.
+  and value (common words aside) must occur in the cited text. A fact sent again isn't stored twice: where its sender
+  already has a current one they can read with the same entity, predicate, value, quote, tags and episodes (and the
+  same `valid_from`, when one is sent), `fact_ids` gives that one's id and `committed` doesn't count it. Without a
+  `valid_from`, a value sent again after another value of the same attribute began is stored, as the newest, unless
+  the schema says the attribute holds `many`. Two identical requests at the same moment may both be stored, and
+  facts stored twice before stay as they are.
+- `/close` also ends the other current facts by the same author that say the same (`also_closed`). One that began at
+  or after `when` stays current (`still_current`), as does the same fact sent by someone else.
 - `/forget` re-ACLs the episode to an entry nobody holds; the ledger keeps the change. `episode_id` may be a passage id a
   search showed. A part of a session's conversation goes with the other parts that hold some of it, and a version of a
   conversation kept whole with its other versions.

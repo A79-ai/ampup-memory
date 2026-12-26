@@ -10314,10 +10314,9 @@ async fn handle(
             let store = state.store.read().unwrap().clone();
             return Ok(match writes {
                 Writes::Scope => match post_facts(&store, &scope, &who, &args).await {
-                    Ok(ids) => reply(
-                        StatusCode::OK,
-                        json!({"committed": ids.len(), "fact_ids": ids}),
-                    ),
+                    Ok((ids, new)) => {
+                        reply(StatusCode::OK, json!({"committed": new, "fact_ids": ids}))
+                    }
                     Err(e) => match e.downcast_ref::<ToolError>() {
                         Some(m) if m.0.starts_with("no episode") => {
                             reply(StatusCode::NOT_FOUND, json!({"error": m.0}))
@@ -10344,8 +10343,15 @@ async fn handle(
             let store = state.store.read().unwrap().clone();
             return Ok(match writes {
                 Writes::Scope => match close(&state, &store, &scope, &who, &args).await {
-                    Ok((fact, ep)) => {
-                        reply(StatusCode::OK, json!({"closed": fact, "episode_id": ep}))
+                    Ok(c) => {
+                        let mut v = json!({"closed": c.fact, "episode_id": c.episode});
+                        if !c.same.is_empty() {
+                            v["also_closed"] = json!(c.same);
+                        }
+                        if !c.later.is_empty() {
+                            v["still_current"] = json!(c.later);
+                        }
+                        reply(StatusCode::OK, v)
                     }
                     Err(e) => match e.downcast_ref::<ToolError>() {
                         Some(m) if m.0.starts_with("no fact") => {
@@ -20283,7 +20289,7 @@ async fn mcp(
                 }
                 "close_memory" if writes == Writes::Scope => close(state, &store, scope, who, args)
                     .await
-                    .map(|(fact, ep)| format!("ended fact {fact}; the reason is episode {ep}")),
+                    .map(|c| c.text()),
                 "forget_memory" if writes == Writes::Scope => {
                     let eid = args["episode_id"].as_str().unwrap_or_default();
                     // One fact, not a note: ended as close_memory ends one (history kept), which the default tools
@@ -25111,14 +25117,16 @@ fn provenance(who: &Principal, source: &str) -> String {
 
 /// `close_memory` and `/close`: end a fact the caller can see, with their reason as the closure's evidence,
 /// remembered as their own episode (signed like `remember_memory`, and readable by `acl`, default everyone
-/// who reads the scope). The fact ends for those who may read the reason. Answers (fact id, episode id).
+/// who reads the scope). The fact ends for those who may read the reason, and with it every other current fact the
+/// caller reads by the same author that says the same ([`Store::standing_facts`]): it was sent more than once. One
+/// that began at or after the end is left, as it can't have ended then. Answers what it ended.
 async fn close(
     state: &State,
     store: &Store,
     scope: &Scope,
     who: &Principal,
     args: &Value,
-) -> Result<(String, String)> {
+) -> Result<Closed> {
     let fact_id = args["fact_id"].as_str().unwrap_or_default().trim();
     let reason = args["reason"].as_str().unwrap_or_default();
     if fact_id.is_empty() || reason.trim().is_empty() {
@@ -25159,10 +25167,65 @@ async fn close(
         &entries,
     );
     crate::episode_types::check(&ep).map_err(|e| ToolError(format!("{e:#}")))?;
-    store
-        .close_facts(scope, MAIN, who.user(), &[(fact_id, end, &ep)])
+    let mut standing = store
+        .standing_facts(scope, who, std::slice::from_ref(&fact))
         .await?;
-    Ok((fact_id.to_string(), ep.episode_id))
+    let same = standing.pop().unwrap_or_default().same;
+    let author = same
+        .iter()
+        .find(|(f, _)| f.fact_id == *fact_id)
+        .and_then(|(_, by)| by.clone());
+    let (ending, later): (Vec<FactId>, Vec<FactId>) = {
+        let twins = same
+            .into_iter()
+            .filter(|(f, by)| f.fact_id != *fact_id && by.is_some() && *by == author);
+        let (ending, later): (Vec<_>, Vec<_>) = twins.partition(|(f, _)| f.valid_from < end);
+        let ids = |v: Vec<(crate::Fact, _)>| v.into_iter().map(|(f, _)| f.fact_id).collect();
+        (ids(ending), ids(later))
+    };
+    let ends: Vec<(&FactId, i64, &crate::Episode)> = std::iter::once(fact_id)
+        .chain(&ending)
+        .map(|f| (f, end, &ep))
+        .collect();
+    store.close_facts(scope, MAIN, who.user(), &ends).await?;
+    Ok(Closed {
+        fact: fact_id.clone(),
+        same: ending,
+        later,
+        episode: ep.episode_id,
+    })
+}
+
+/// What [`close`] ended: the fact named, the others that said the same, and those left because they began later; with
+/// the reason's episode.
+struct Closed {
+    fact: FactId,
+    same: Vec<FactId>,
+    later: Vec<FactId>,
+    episode: String,
+}
+
+impl Closed {
+    fn text(&self) -> String {
+        let list = |v: &[FactId]| {
+            v.iter()
+                .map(FactId::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut out = format!("ended fact {}", self.fact);
+        if !self.same.is_empty() {
+            out.push_str(&format!(", and {} that said the same", list(&self.same)));
+        }
+        out.push_str(&format!("; the reason is episode {}", self.episode));
+        if !self.later.is_empty() {
+            out.push_str(&format!(
+                "; still current: {}, which says the same but began later",
+                list(&self.later)
+            ));
+        }
+        out
+    }
 }
 
 /// Most facts one `/facts` request may carry.
@@ -25184,13 +25247,15 @@ const STOPWORDS: [&str; 24] = [
 /// - Its `valid_from` lies between the oldest cited episode and now (default now): no fact dated into the
 ///   future can outrank every real value, and none can be planted in history before its source.
 ///
-/// Readers see a fact only if they may read every episode it cites. Committed together; answers the new ids.
+/// Readers see a fact only if they may read every episode it cites. Committed together; answers each one's id and how
+/// many were written. One the caller sent before and still reads as current isn't written again ([`sent_before`]):
+/// its id is the one it has.
 async fn post_facts(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     args: &Value,
-) -> Result<Vec<FactId>> {
+) -> Result<(Vec<FactId>, usize)> {
     let rows = args["facts"]
         .as_array()
         .filter(|a| !a.is_empty())
@@ -25207,7 +25272,8 @@ async fn post_facts(
     let schema = store.schema(scope, MAIN).await?;
     // Each cited episode's text, squashed, and its words: read once a request.
     let mut texts: HashMap<String, (String, std::collections::HashSet<String>)> = HashMap::new();
-    let mut facts = Vec::with_capacity(rows.len());
+    let mut facts: Vec<crate::Fact> = Vec::with_capacity(rows.len());
+    let mut as_stored: Vec<crate::Fact> = Vec::with_capacity(rows.len());
     let now = crate::now_micros();
     for (i, r) in rows.iter().enumerate() {
         let field = |k: &str| r[k].as_str().unwrap_or_default().trim().to_string();
@@ -25322,14 +25388,70 @@ async fn post_facts(
         f.source_episodes = cited.into_iter().map(crate::SharedStr::from).collect();
         f.quote = Some(quote.chars().take(300).collect::<String>().into());
         f.valid_from = valid_from;
+        // As it will be stored: a schema writes a value its own way (`$50k` as `50000`).
+        let mut stored = f.clone();
         if let Some(s) = &schema {
-            s.normalize(&mut f.clone())
+            s.normalize(&mut stored)
                 .map_err(|e| ToolError(format!("fact {i}: {e:#}")))?;
         }
         facts.push(f);
+        as_stored.push(stored);
     }
-    store.commit(scope, who.user(), &[], &facts).await?;
-    Ok(facts.into_iter().map(|f| f.fact_id).collect())
+    let standing = store.standing_facts(scope, who, &as_stored).await?;
+    // Whether the schema says the fact's predicate holds several values at once: nothing replaces one there.
+    let holds_many = |f: &crate::Fact| {
+        let ty = f.entity_type.as_deref().unwrap_or_default();
+        (schema.as_ref().and_then(|s| s.predicate(ty, &f.predicate)))
+            .is_some_and(|p| p.card == query::schema::Card::Many)
+    };
+    let (mut ids, mut new): (Vec<FactId>, Vec<crate::Fact>) = (vec![], vec![]);
+    // Those of `new`, as they will be stored.
+    let mut writing: Vec<&crate::Fact> = vec![];
+    for (i, f) in facts.into_iter().enumerate() {
+        let stored = &as_stored[i];
+        let dated = !rows[i]["valid_from"].is_null();
+        // Twice in this request, or sent before.
+        let twin = (writing.iter().copied())
+            .find(|n| n.valid_from == stored.valid_from && n.says_same(stored));
+        let before = || {
+            let many = holds_many(stored);
+            sent_before(stored, dated, many, &standing[i], who.user())
+        };
+        if let Some(same) = twin.or_else(before) {
+            ids.push(same.fact_id.clone());
+            continue;
+        }
+        ids.push(f.fact_id.clone());
+        new.push(f);
+        writing.push(stored);
+    }
+    if !new.is_empty() {
+        store.commit(scope, who.user(), &[], &new).await?;
+    }
+    Ok((ids, new.len()))
+}
+
+/// The fact `author` sent before that `f` is, sent again: it says the same and is still current, and began when `f`
+/// does if `f` was sent with a date (`dated`). Sent without one, `f` says it holds now: where another value of the
+/// same entity and predicate began since, it is news (the newest value wins), not the old fact again, unless the
+/// schema says the predicate holds several values (`many`).
+fn sent_before<'a>(
+    f: &crate::Fact,
+    dated: bool,
+    many: bool,
+    standing: &'a crate::Standing,
+    author: &str,
+) -> Option<&'a crate::Fact> {
+    standing
+        .same
+        .iter()
+        .filter(|(_, by)| by.as_deref() == Some(author))
+        .map(|(s, _)| s)
+        .filter(|s| match dated {
+            true => s.valid_from == f.valid_from,
+            false => many || standing.other_from.is_none_or(|o| o <= s.valid_from),
+        })
+        .max_by(|a, b| (a.valid_from, &a.fact_id).cmp(&(b.valid_from, &b.fact_id)))
 }
 
 /// `forget_memory` given words rather than an id: the caller's own notes that hold them and, where a note says more than
