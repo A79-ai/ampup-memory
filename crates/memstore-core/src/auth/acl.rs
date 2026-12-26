@@ -147,6 +147,13 @@ impl AclIndex {
         }
     }
 
+    /// The episodes whose ACL holds `entry`.
+    pub(crate) fn granted(&self, entry: &str) -> impl Iterator<Item = &str> {
+        let of = self.by_entry.get(&norm_entry(entry));
+        let ordinals = of.into_iter().flat_map(|b| b.iter());
+        ordinals.filter_map(|o| self.ids.get(o as usize).map(String::as_str))
+    }
+
     /// This index with `added` episodes (none of them in it) appended: what [`AclIndex::build`] gives for the
     /// union, under a new [`AclIndex::id`], so nothing memoized for this snapshot is served for the next. It shares
     /// this one's ordinals and ids, and the bitmap of every entry none of the added grants.

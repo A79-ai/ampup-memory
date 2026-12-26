@@ -65,6 +65,9 @@ fn recent(day: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// How long a session's calls are kept with no entry of it in the answer log, which is written after they are.
+const NEW_SESSION: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// The ids of the scope's answer-log entries: its runs and answers.
 async fn answers(store: &Store, scope: &Scope) -> Result<HashSet<String>> {
     Ok(crate::qa_log::list(store, scope, None)
@@ -86,8 +89,10 @@ pub async fn sweep_with(
     org: Option<&str>,
 ) -> Result<Swept> {
     let mut done = Swept::default();
-    let mut answered: HashMap<Scope, Option<HashSet<String>>> = HashMap::new();
+    // With when each was listed.
+    let mut answered: HashMap<Scope, Option<(i64, HashSet<String>)>> = HashMap::new();
     let mut first_unknown: Option<String> = None;
+    let mut marks = train_log::SessionMarks::default();
     // Each marker is checked as it is listed and let go: on a large log, reading them all first held every path and
     // marker for longer than the hour between sweeps.
     let mut markers = train_log::markers(org).await?;
@@ -102,16 +107,26 @@ pub async fn sweep_with(
             done.dangling += 1;
             continue;
         }
+        if let Some(s) = &m.session
+            && !marks.holds(&m.scope, s, &m.role, &m.call).await?
+        {
+            purge(&m).await?;
+            done.purged += 1;
+            continue;
+        }
         let store = current();
         let alive: Result<bool> = match m.kind.as_str() {
             "episode" => episode_alive(&store, &m.scope, &m.id, &m.acl).await,
             "run" => {
                 if !answered.contains_key(&m.scope) {
+                    let listed = crate::now_micros();
                     let a = answers(&store, &m.scope).await.ok();
-                    answered.insert(m.scope.clone(), a);
+                    answered.insert(m.scope.clone(), a.map(|a| (listed, a)));
                 }
                 match &answered[&m.scope] {
-                    Some(a) => Ok(a.contains(&m.id)),
+                    Some((listed, a)) => Ok(a.contains(&m.id)
+                        || m.at
+                            .is_some_and(|at| at > listed - NEW_SESSION.as_micros() as i64)),
                     None => Err(anyhow::anyhow!("the answer log can't be read")),
                 }
             }
@@ -204,6 +219,7 @@ pub async fn export(
     let runs = crate::advice::run_outcomes(store, scope).await?;
     let answered = answers(store, scope).await?;
     let mut episodes: HashMap<String, bool> = HashMap::new();
+    let mut marks = train_log::SessionMarks::default();
     for c in calls {
         let (r, role) = (&c.record, c.record["role"].as_str().unwrap_or_default());
         let mut skip = |why: &str| *report.left_out.entry(why.to_string()).or_default() += 1;
@@ -274,10 +290,19 @@ pub async fn export(
             .as_array()
             .into_iter()
             .flatten()
-            .chain(std::iter::once(&refs["answer_id"]))
+            .chain([&refs["answer_id"], &refs["session_id"]])
             .filter_map(|v| v.as_str())
             .collect();
         if ids.iter().any(|i| !answered.contains(*i)) {
+            skip("what it read is gone");
+            continue;
+        }
+        // Some of the session whose words it shows was forgotten as it was written.
+        if let Some(s) = refs["session_id"].as_str()
+            && !marks
+                .holds(scope, s, role, r["id"].as_str().unwrap_or_default())
+                .await?
+        {
             skip("what it read is gone");
             continue;
         }

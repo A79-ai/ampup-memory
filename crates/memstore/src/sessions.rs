@@ -3075,7 +3075,8 @@ fn mark_unread(
 /// Keeps, in the background, the preferences the person shows in what they typed into session `l` (`text`, read as
 /// [`typed_in`] reads it), signed `signed` ([`crate::keep::from_user`]): each message once ([`KEEP_READ`]). Never
 /// from a recorder key's session (the key's account of their work isn't their words) or a program's, and never
-/// where the call that carried it is waiting: it answers first.
+/// where the call that carried it is waiting: it answers first. Nothing is kept of them where some of the session's
+/// conversation is forgotten before their notes are written.
 ///
 /// Until they are read the session's row says so ([`UNREAD`]): those of a session that ended before a later call could
 /// bring them again (too many waited, the server stopped, the reading failed) are read from the conversation it kept
@@ -3142,21 +3143,22 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     let (store, scope, l, signed) = (store.clone(), scope.clone(), l.clone(), signed.to_string());
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+        // Before it waits its turn. What the call that sent them has read is what this reads.
+        let had = forgotten_of(&store, &scope, &l.asker, &l.answer_id, false).await;
         let Some(_turn) = waiting.turn().await else {
             return;
         };
         #[cfg(debug_assertions)]
         crate::extract::train_log::held("reading").await;
         let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
-        let reading = crate::keep::from_user(
-            &store,
-            &scope,
-            &l.asker,
-            &signed,
-            typed,
-            Default::default(),
-            theirs,
-        );
+        let reading = async {
+            let had = had?;
+            let from = crate::keep::From {
+                came: Some((&l, &had)),
+                ..Default::default()
+            };
+            crate::keep::from_user(&store, &scope, &l.asker, &signed, typed, from, theirs).await
+        };
         let read = match tokio::time::timeout(KEEP_TIMEOUT, reading).await {
             Ok(Ok(_)) => true,
             Ok(Err(e)) => {
@@ -3334,6 +3336,7 @@ fn read_again(store: &Store, scope: &Scope, l: &Logged, signed: &str, was: Value
                 session: Some(&l),
                 read: &read,
                 said: Some(came),
+                ..Default::default()
             };
             crate::keep::from_user(&store, &scope, &l.asker, &signed, typed, from, theirs).await?;
             anyhow::Ok(true)
@@ -3614,6 +3617,20 @@ async fn still_kept(store: &Store, scope: &Scope, kept: &AsKept) -> Result<Optio
 pub async fn unlog(scope: &Scope, id: &str) {
     if let Err(e) = crate::extract::train_log::purge_ref(scope, "run", id).await {
         eprintln!("training log: not purged of session {id}: {e:#}");
+    }
+}
+
+/// The session whose conversation episode `id` holds some of, if it does.
+pub fn session_of(vis: &crate::Vis, id: &str) -> Option<String> {
+    let (session, _) = vis.document_of(id).and_then(conversation_in)?;
+    Some(session.to_string())
+}
+
+/// [`unlog`] of session `id` of `asker`'s, under each id its calls may name it by: its own, and that of the session or
+/// copy it was joined with ([`fold`]).
+pub async fn unlog_session(scope: &Scope, id: &str, asker: &str) {
+    for id in ids_of(id, asker) {
+        unlog(scope, &id).await;
     }
 }
 
@@ -4717,22 +4734,83 @@ async fn forgotten_now(
     id: &str,
     since: Option<std::time::Instant>,
 ) -> Result<BTreeSet<String>> {
-    let base = base_of(id, asker);
-    let ids = [base.to_string(), named_copy(base, asker)];
-    let theirs = |d: &str| {
-        ids.iter()
-            .any(|id| d == conversation_key(id) || part_of(id, d).is_some())
-    };
+    let ids = ids_of(id, asker);
+    let theirs = |_: &str, d: Option<&str>| d.is_some_and(|d| of_conversation(d, &ids));
     let rows = store.forget_rows_now(scope, since, theirs).await?;
-    let known = forgotten(&*store.lagging_visibility(scope, MAIN).await?, id, asker);
-    if rows.is_subset(&known.iter().cloned().collect()) {
-        return Ok(known);
+    Ok(forgotten(&*holding(store, scope, &rows).await?, id, asker))
+}
+
+/// What was forgotten of session `id`, for what shows its person's words and holds no episode of it (a preference as it
+/// is typed, a call the training log keeps): its conversation, and the records its ends wrote ([`records_of`]), which
+/// are all there is of one whose client sent its conversation only as it ended. An episode is forgotten where a state
+/// says so ([`crate::Vis::is_forgotten`]): not one that a delete by source or retention took since.
+///
+/// `now`: by a forget another server took a moment ago too, as [`forgotten_now`] reads it. Else, for what was forgotten
+/// before what is said now, as the states held here have it: no episode is read for it. That one has all its person
+/// forgot, whichever session it is of, and all of the session's conversation, whoever's name that was kept under, so
+/// that nothing is in what `now` gives alone but what was forgotten since.
+///
+/// The one place that says so: another way to forget a session is one more thing it answers with, both ways.
+pub(crate) async fn forgotten_of(
+    store: &Store,
+    scope: &Scope,
+    asker: &str,
+    id: &str,
+    now: bool,
+) -> Result<BTreeSet<String>> {
+    let ids = ids_of(id, asker);
+    if !now {
+        let vis = store.lagging_visibility(scope, MAIN).await?;
+        let me = Some(crate::origin::sayer_id(&format!(
+            "{}:{asker}:",
+            crate::REMEMBER_SOURCE
+        )));
+        let theirs = |e: &&str| {
+            vis.episode_sayer(e) == me
+                || vis.document_of(e).is_some_and(|d| of_conversation(d, &ids))
+        };
+        let forgot = vis.forgotten_episodes().filter(theirs);
+        return Ok(forgot.map(String::from).collect());
+    }
+    let theirs = |source: &str, d: Option<&str>| {
+        d.is_some_and(|d| of_conversation(d, &ids))
+            || record_session(source, asker).is_some_and(|s| ids.iter().any(|id| id == s))
+    };
+    let rows = store.forget_rows_now(scope, None, theirs).await?;
+    let vis = holding(store, scope, &rows).await?;
+    Ok(rows.into_iter().filter(|e| vis.is_forgotten(e)).collect())
+}
+
+/// The ids session `id` of `asker`'s goes by: the one it was opened under, and its copy's ([`named_copy`]).
+fn ids_of(id: &str, asker: &str) -> [String; 2] {
+    let base = base_of(id, asker);
+    [base.to_string(), named_copy(base, asker)]
+}
+
+/// Whether document `d` holds some of the conversation of a session of `ids`.
+fn of_conversation(d: &str, ids: &[String]) -> bool {
+    // Most documents name neither id: no key is made for them.
+    ids.iter()
+        .filter(|id| d.contains(id.as_str()))
+        .any(|id| d == conversation_key(id) || part_of(id, d).is_some())
+}
+
+/// A state that says which of `rows` ([`Store::forget_rows_now`]) are forgotten: the one held here where it has them
+/// all, else one with what was committed since.
+async fn holding(
+    store: &Store,
+    scope: &Scope,
+    rows: &std::collections::HashSet<String>,
+) -> Result<Arc<crate::Vis>> {
+    let held = store.lagging_visibility(scope, MAIN).await?;
+    if rows.iter().all(|e| held.is_forgotten(e)) {
+        return Ok(held);
     }
     // Whether it was committed.
     store.side_rows_now(crate::SYSTEM_NS, crate::LEDGER).await?;
     // The request's reads so far were served a state from before it: the next ones aren't.
     crate::request_wrote_to(scope);
-    Ok(forgotten(&*store.visibility(scope, MAIN).await?, id, asker))
+    store.visibility(scope, MAIN).await
 }
 
 /// What a client is told whose text wasn't kept ([`forgot_some`]).
@@ -5647,10 +5725,14 @@ pub async fn keep_without(
 
 /// Whether `source` is that of a record of `person`'s own session, written as it ended ([`records_of`]).
 pub fn is_their_record(source: &str, person: &str) -> bool {
-    crate::own_source(source).is_some_and(|(p, own)| {
-        let session = own.strip_prefix(crate::SESSION_SOURCE);
-        p == person && session.is_some_and(|id| !id.is_empty() && !id.contains(':'))
-    })
+    record_session(source, person).is_some()
+}
+
+/// The session of `person`'s the record of `source` is of ([`is_their_record`]).
+pub fn record_session<'a>(source: &'a str, person: &str) -> Option<&'a str> {
+    let (p, own) = crate::own_source(source)?;
+    let id = own.strip_prefix(crate::SESSION_SOURCE)?;
+    (p == person && !id.is_empty() && !id.contains(':')).then_some(id)
 }
 
 /// Whether `source` is that of `person`'s own session's conversation ([`overlapping`]).
@@ -6765,7 +6847,13 @@ pub async fn revisit(
                 }),
         };
         if let Some(run) = run
-            && let Some(read) = read_against_run(scope, moment, &l.question, &run, &r.text).await
+            && let Some(read) = Box::pin(crate::extract::train_log::said_in(
+                store,
+                scope,
+                &l,
+                read_against_run(scope, moment, &l.question, &run, &r.text),
+            ))
+            .await
         {
             r.text = format!("{read}\n\n{}", r.text);
         }

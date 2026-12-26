@@ -63,6 +63,8 @@ pub struct Correction {
     pub reason: String,
     /// The episode it rests on (its trace or transcript): gone, the correction no longer counts.
     pub rests_on: String,
+    /// Every episode of the run or session it is of.
+    pub read: Vec<String>,
     pub at: i64,
 }
 
@@ -98,6 +100,7 @@ fn correction(l: &Logged) -> Option<Correction> {
         reward,
         reason: cut(reason, EXCERPT).to_string(),
         rests_on,
+        read: l.episodes.to_vec(),
         at: l.updated_at.max(l.asked_at),
     })
 }
@@ -274,7 +277,17 @@ pub async fn review(
             template,
             cx.complete_if(&prompt, 8_000, |r| answer(r).is_some()),
         ))
-        .await?;
+        .await;
+    // Forgotten while the model read it: the call may have been logged after the forget took what the log held.
+    let read: Vec<String> = found.iter().flat_map(|c| c.read.clone()).collect();
+    let gone = store.forgotten_now(scope, &read).await?;
+    if !gone.is_empty() {
+        for c in (found.iter()).filter(|c| c.read.iter().any(|e| gone.contains(e))) {
+            crate::sessions::unlog(scope, &c.id).await;
+        }
+        return Ok(None);
+    }
+    let reply = reply?;
     let Some(a) = answer(&reply) else {
         bail!("the learning model's reply holds no verdict");
     };

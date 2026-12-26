@@ -526,6 +526,9 @@ pub struct From<'a> {
     /// The session they are read from again: nothing is kept where a call of it asked for that by the time the model
     /// answered ([`crate::sessions::none_kept`]).
     pub session: Option<&'a crate::qa_log::Logged>,
+    /// The session they were just said in, and what of it was forgotten as they came
+    /// ([`crate::sessions::forgotten_of`]): nothing is kept where more of it is by the time the model answered.
+    pub came: Option<(&'a crate::qa_log::Logged, &'a BTreeSet<String>)>,
     /// The episodes they were read from: nothing is kept where one is forgotten by then.
     pub read: &'a [String],
     /// When they were said, where that is longer ago than now.
@@ -597,6 +600,13 @@ pub async fn from_user_but(
         // Read at once: another server may have taken a forget since the call.
         let now = store.reads_apart(std::time::Duration::ZERO);
         if !found.is_empty() && !now.forgotten_now(scope, from.read).await?.is_empty() {
+            return Ok(eps);
+        }
+        if let Some((l, had)) = from.came.filter(|_| !found.is_empty())
+            && !crate::sessions::forgotten_of(store, scope, &l.asker, &l.answer_id, true)
+                .await?
+                .is_subset(had)
+        {
             return Ok(eps);
         }
         if let Some(l) = from.session.filter(|_| !found.is_empty())

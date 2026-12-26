@@ -1831,7 +1831,8 @@ async fn an_imported_skill_s_revision_goes_with_its_sessions() {
 /// An org's proposed context (`crate::context_review`) goes with the runs it rests on. Made from the corrections
 /// people gave their own runs (a reward with a reason, `"by": "person"`), it is the engine's own record, served only
 /// to the org's admins; hidden the moment the traces of those runs are deleted (an admin's `/retract` of each), and
-/// erased from storage, its bytes with it, by the purge that erases them.
+/// erased from storage, its bytes with it, by the purge that erases them. Nor is one made, or the call logged, where
+/// one of the runs is forgotten while the model reads it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_org_s_context_proposal_goes_with_its_runs() {
     if !crate::own_process("org_retract::an_org_s_context_proposal_goes_with_its_runs") {
@@ -1840,8 +1841,20 @@ async fn an_org_s_context_proposal_goes_with_its_runs() {
     // The learning model a review asks: a revised context that holds a tag, so what is left of it on disk can be
     // looked for. Anything else it is asked gets nothing to keep.
     let tag = "zzcontextproposaltag";
+    // While this holds, a review's answer waits.
+    let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let waits = held.clone();
     let (url, asked) = crate::access_flow::stand_in_model(move |prompt| {
         if prompt.contains("People corrected how some runs were judged") {
+            // Off the runtime's own thread, which others' requests may need.
+            tokio::task::block_in_place(|| {
+                let t = Instant::now();
+                while waits.load(std::sync::atomic::Ordering::SeqCst)
+                    && t.elapsed() < Duration::from_secs(60)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
             json!({"verdict": "revise", "summary": "Say what done means.",
                    "why": "Several people marked runs done that skipped the release check.",
                    "context": format!("# Acme\n\nA release is done once {tag} passes.\n")})
@@ -1851,7 +1864,9 @@ async fn an_org_s_context_proposal_goes_with_its_runs() {
         }
     })
     .await;
+    let log = tempfile::tempdir().unwrap();
     unsafe {
+        std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", log.path());
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_CONTEXT_REVIEW_SECS", "0");
         std::env::set_var("AMPUP_MEMORY_LLM", "openai");
@@ -1904,6 +1919,7 @@ async fn an_org_s_context_proposal_goes_with_its_runs() {
     for change in [
         json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
         json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
+        json!({"op": "set_settings", "org": "acme", "settings": {"train_log": true}}),
     ] {
         let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
         assert_eq!(status, 200, "{change}: {body}");
@@ -2087,6 +2103,54 @@ async fn an_org_s_context_proposal_goes_with_its_runs() {
     store.purge_retracted_in(&ns).await.unwrap();
     let left = files_with(dir.path(), "\u{0}", tag);
     assert!(left.is_empty(), "the proposal is still on disk: {left:?}");
+
+    // One of the runs a review reads, forgotten by its person while the model reads it: nothing is proposed, and the
+    // training log keeps nothing of the call.
+    let mut last = String::new();
+    for (who, n) in [(&carol, 4), (&bob, 5), (&bob, 6)] {
+        let run = json!({"task": format!("Ship zzreviewed {n}"), "trace": "Called it done.",
+                         "used": [], "outcome": "done"});
+        let (status, v) = post(&format!("{s}/runs"), who, &in_acme, &run).await;
+        assert_eq!(status, 200, "{v}");
+        last = v["run_id"].as_str().unwrap().to_string();
+        let reward =
+            json!({"run_id": last, "reward": -1, "by": "person", "reason": "it was not done"});
+        let (status, v) = post(&format!("{s}/runs/reward"), who, &in_acme, &reward).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let shown = || (asked.lock().unwrap().iter()).any(|p| p.contains("zzreviewed 6"));
+    held.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reviewed = async {
+        let t = Instant::now();
+        loop {
+            let (status, v) = proposal(&alice, true).await;
+            assert_eq!(status, 200, "{v}");
+            if shown() {
+                break v;
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "never reviewed");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let forgotten = async {
+        let t = Instant::now();
+        while !shown() {
+            assert!(t.elapsed() < Duration::from_secs(30), "never asked");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let all = store.current_episodes(&Scope::org("acme").unwrap()).await;
+        let of = format!(":run:{last}");
+        let mut all = all.unwrap().into_values();
+        let trace = all.find(|e| e.source.ends_with(&of)).expect("its trace");
+        let id = json!({"episode_id": trace.episode_id});
+        let (status, v) = post(&format!("{s}/forget"), &bob, &in_acme, &id).await;
+        assert_eq!(status, 200, "{v}");
+        held.store(false, std::sync::atomic::Ordering::SeqCst);
+    };
+    let (v, ()) = tokio::join!(reviewed, forgotten);
+    assert!(v["proposal"].is_null(), "{v}");
+    let left = files_with(log.path(), "\u{0}", "zzreviewed");
+    assert!(left.is_empty(), "the training log: {left:?}");
 }
 
 /// Once memory lost something, a server makes its recent Studio readers' reads again ahead of their next visit

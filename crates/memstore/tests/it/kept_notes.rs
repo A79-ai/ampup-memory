@@ -1385,6 +1385,7 @@ async fn advice_learns_from_each_graded_request_and_hands_its_preferences() {
     );
 }
 
+/// What the keep model answers is kept only where its person, and all of the session it was said in, are still there.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_kept_for_someone_forgotten_while_the_model_ran() {
     if !crate::own_process("kept_notes::nothing_is_kept_for_someone_forgotten_while_the_model_ran")
@@ -1395,9 +1396,58 @@ async fn nothing_is_kept_for_someone_forgotten_while_the_model_ran() {
     let (open, gate) = tokio::sync::watch::channel(false);
     let rig = Rig::start(&models(seen.clone(), Some(gate)).await).await;
     let carol = rig.token("carol@acme.com");
-    rig.hooked(&carol, TRANSCRIPT, &[]).await;
+    // Forgotten while the model reads what she said: a session's record, all that is kept of one sent as it ended, and
+    // the conversation so far of one still open, which waits its turn.
+    let said = "User: Always pin exact versions\nClaude: ok\n";
+    let ended = rig.hooked(&carol, said, &[]).await;
     until("the keep model asked", async || {
         (seen.keep_asks.load(Ordering::SeqCst) > 0).then_some(())
+    })
+    .await;
+    let claude = json!({"harness": "claude-code", "max_chars": 4000});
+    let going = session_id(&rig.hook(&carol, "start_session", claude).await.0);
+    for more in [
+        json!({"question": "Always pin exact versions"}),
+        json!({"question": "-", "event": {"kind": "stop"}, "conversation_so_far": said}),
+    ] {
+        let mut args = json!({"session_id": going, "harness": "claude-code", "max_chars": 4000});
+        let more = more.as_object().unwrap().clone();
+        args.as_object_mut().unwrap().extend(more);
+        rig.hook(&carol, "get_advice", args).await;
+    }
+    for of in [ended, format!("{going}:conversation")] {
+        let id = until("it is kept", async || {
+            let mut all = rig.episodes().await.into_iter();
+            let kept = all.find(|(_, e)| e.source.ends_with(&of));
+            kept.map(|(id, _)| id)
+        })
+        .await;
+        let (status, said) = post(
+            &format!("{}/forget", rig.s),
+            &carol,
+            &[("x-memstore-org", "acme")],
+            &json!({"episode_id": id}),
+        )
+        .await;
+        assert_eq!(status, 200, "{said}");
+    }
+    open.send(true).unwrap();
+    // One said after it, read after it: a scope's sessions take turns.
+    rig.hooked(&carol, "User: Always use bun\nClaude: ok\n", &[])
+        .await;
+    until("the next is kept", async || {
+        let kept = rig.kept().await;
+        kept.iter().any(|(_, _, t)| t.contains("bun")).then_some(())
+    })
+    .await;
+    let kept = rig.kept().await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+
+    open.send(false).unwrap();
+    let asked = seen.keep_asks.load(Ordering::SeqCst);
+    rig.hooked(&carol, TRANSCRIPT, &[]).await;
+    until("the keep model asked", async || {
+        (seen.keep_asks.load(Ordering::SeqCst) > asked).then_some(())
     })
     .await;
 
