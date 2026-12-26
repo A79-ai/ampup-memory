@@ -75,6 +75,8 @@ const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 /// after the next drop of a table of that namespace.
 /// And, once `resends` is set, writes a record again as a purge comes to a table ([`Resend`]).
 /// And, once `waits` holds a table's name, says when it is next loaded, and loads it only when told to go on.
+/// And, once `loses` holds another org, the next commit of the ledger lands and is answered as refused, once the ledger
+/// was compacted and that org committed enough for the table to show it no more.
 struct DemoteMidForget {
     inner: Arc<dyn Catalog>,
     /// The demotion's writer, straight on `inner`.
@@ -97,6 +99,7 @@ struct DemoteMidForget {
     absent: std::sync::Mutex<Option<Held>>,
     after: std::sync::Mutex<Option<(NamespaceIdent, After)>>,
     waits: std::sync::Mutex<Option<(&'static str, Said, Told)>>,
+    loses: std::sync::Mutex<Option<Scope>>,
 }
 
 type After = Box<dyn FnOnce() + Send>;
@@ -377,6 +380,22 @@ impl Catalog for DemoteMidForget {
             false => None,
         };
         let table = self.inner.update_table(commit).await?;
+        let loses = match id.name() == "ledger" {
+            true => self.loses.lock().unwrap().take(),
+            false => None,
+        };
+        if let Some(other) = loses {
+            let quiet = &memstore::offboard::quiet;
+            self.store.compact_ledger(quiet).await.unwrap().unwrap();
+            for n in 0..12 {
+                let e = Episode::new(&format!("note:{n}"), b"another org's", &["*"]);
+                self.store.commit(&other, "test", &[e], &[]).await.unwrap();
+            }
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::CatalogCommitConflicts,
+                "refused: the answer was lost",
+            ));
+        }
         let swapped = waits && sweeps(&table).is_some_and(|now| Some(now) != before);
         let made = swapped.then(|| self.made.lock().unwrap().take()).flatten();
         if let Some((_, held)) = made {
@@ -889,6 +908,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         absent: Default::default(),
         after: Default::default(),
         waits: Default::default(),
+        loses: Default::default(),
     });
     // The operator's admin key, and a plain file key the keys file gives alice's name.
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
@@ -5175,6 +5195,7 @@ async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
         absent: Default::default(),
         after: Default::default(),
         waits: Default::default(),
+        loses: Default::default(),
         resends: Default::default(),
     });
     let store = Store::new(served.clone());
@@ -6551,6 +6572,7 @@ async fn a_review_under_way_shows_no_model_what_was_forgotten() {
         made: Default::default(),
         late: Default::default(),
         waits: Default::default(),
+        loses: Default::default(),
         gone: Default::default(),
         absent: Default::default(),
         after: Default::default(),
@@ -8231,6 +8253,7 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         absent: Default::default(),
         after: Default::default(),
         waits: Default::default(),
+        loses: Default::default(),
         resends: Default::default(),
     });
     let store = Store::new(served.clone());
@@ -8613,6 +8636,7 @@ async fn an_import_empties_a_purged_name_before_it_makes_the_team() {
         absent: Default::default(),
         after: Default::default(),
         waits: Default::default(),
+        loses: Default::default(),
         resends: Default::default(),
     });
     let url = servers(&store, &issuer, vec![served.clone()])
@@ -8951,6 +8975,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
             absent: Default::default(),
             after: Default::default(),
             waits: Default::default(),
+            loses: Default::default(),
             resends: Default::default(),
         })
     };
@@ -9290,6 +9315,7 @@ async fn a_delete_by_source_leaves_no_record_without_its_text() {
                 after: Default::default(),
                 resends: Default::default(),
                 waits: Default::default(),
+                loses: Default::default(),
             })
         };
         let held = |ns: &str| {
@@ -9422,6 +9448,7 @@ fn sends_again(catalog: &Arc<dyn Catalog>, store: &Store) -> Arc<DemoteMidForget
         after: Default::default(),
         resends: Default::default(),
         waits: Default::default(),
+        loses: Default::default(),
         made: Default::default(),
     })
 }
@@ -9932,6 +9959,7 @@ async fn a_purge_that_ends_a_stopped_rewrite_keeps_every_other_fact() {
         after: Default::default(),
         resends: Default::default(),
         waits: Default::default(),
+        loses: Default::default(),
     });
     let acme = Scope::org("acme").unwrap();
     for tag in ["xqstays", "xqstaystoo"] {
@@ -10060,6 +10088,7 @@ async fn a_team_purge_ends_only_once_its_folder_is_empty() {
         absent: Default::default(),
         after: Default::default(),
         waits: Default::default(),
+        loses: Default::default(),
     });
     let urls = servers(&store, &issuer, vec![served.clone(), catalog.clone()]).await;
     let (a, b) = (urls[0].as_str(), urls[1].as_str());
@@ -10377,6 +10406,7 @@ async fn a_save_held_while_a_local_table_is_swept_leaves_it_readable() {
             after: Default::default(),
             resends: Default::default(),
             waits: Default::default(),
+            loses: Default::default(),
         });
         plain.ensure_scope(&acme).await.unwrap();
         for tag in ["one", "two"] {
@@ -10676,6 +10706,7 @@ async fn what_no_table_names_is_deleted_and_nothing_a_save_or_a_table_needs() {
         after: Default::default(),
         resends: Default::default(),
         waits: Default::default(),
+        loses: Default::default(),
     });
     let acme = Scope::org("acme").unwrap();
     let mut said: Vec<String> = (0..16).map(|n| format!("xqkept{n}")).collect();
@@ -10886,53 +10917,113 @@ async fn what_no_table_names_is_deleted_and_nothing_a_save_or_a_table_needs() {
     assert_eq!(notes.len(), said.len());
 }
 
-/// A delete by source takes a message appended to the session that had arrived by then and still waits to be written:
-/// the first time and when the source is deleted again. What arrives after a delete is kept, though the delete was timed
-/// by a clock an hour ahead.
+/// A checked commit that landed, though it was told it didn't and the ledger's history no longer shows it, is found in
+/// the ledger itself: it answers as committed and keeps its text, which taking back would leave its record without.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_delete_by_source_takes_a_message_on_its_way() {
-    if !crate::own_process("offboarding::a_delete_by_source_takes_a_message_on_its_way") {
+async fn a_checked_commit_whose_answer_was_lost_keeps_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = crate::local_store(dir.path()).await;
+    let (acme, globex) = (Scope::org("acme").unwrap(), Scope::org("globex").unwrap());
+    for scope in [&Scope::Org, &acme, &globex] {
+        plain.ensure_scope(scope).await.unwrap();
+    }
+    let loses = Arc::new(DemoteMidForget {
+        inner: plain.catalog(),
+        store: plain.clone(),
+        armed: Default::default(),
+        rewrite: Default::default(),
+        leaves: Default::default(),
+        panics: Default::default(),
+        compacts: Default::default(),
+        holds: Default::default(),
+        refuses: Default::default(),
+        stalls: Default::default(),
+        late: Default::default(),
+        made: Default::default(),
+        dropped: Default::default(),
+        resends: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
+        waits: Default::default(),
+        loses: Default::default(),
+    });
+    let store = Store::new(loses.clone());
+    let e = Episode::new("note:kept", b"xqkeptbody", &["*"]).version_of("notes/xqkept");
+    *loses.loses.lock().unwrap() = Some(globex);
+    // It lands only while the document has no version: its own, once landed, says that has changed.
+    let holds = |vis: &memstore::Vis| vis.document_versions("notes/xqkept").is_empty();
+    let one = std::slice::from_ref(&e);
+    let done = store
+        .commit_checked(&acme, "test", one, &[], &holds, None, &|_| true)
+        .await
+        .unwrap();
+    assert!(loses.loses.lock().unwrap().is_none(), "no answer was lost");
+    for s in [&store, &plain] {
+        let ids = vec![e.episode_id.clone()];
+        let bodies = s.episode_bodies(&acme, ids).await.unwrap();
+        assert_eq!(bodies.len(), 1, "a saved record lost its text");
+    }
+    assert_eq!(done, memstore::Checked::Committed);
+}
+
+/// A delete by source takes a message appended to the session that had arrived by then and still waits to be written:
+/// the first time, when the source is deleted again, and where it is the session's first. What arrives after a delete
+/// is kept, though the delete was timed by a clock an hour ahead. An append under way while another server forgets an
+/// earlier message of the session doesn't write that one again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_or_a_forget_takes_what_an_append_on_its_way_would_write() {
+    if !crate::own_process(
+        "offboarding::a_delete_or_a_forget_takes_what_an_append_on_its_way_would_write",
+    ) {
         return;
     }
+    let dir = tempfile::tempdir().unwrap();
+    let rows = dir.path().join("rows");
     // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
     unsafe {
         std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
-        // Of these an append may take a quarter: past that it waits, up to 10 s.
-        std::env::set_var("AMPUP_MEMORY_TEST", "table_updates_per_10s=16");
+        let pause = format!("pause_checked={}", rows.display());
+        std::env::set_var("AMPUP_MEMORY_TEST", pause);
     }
-    let dir = tempfile::tempdir().unwrap();
     let store = crate::local_store(dir.path()).await;
     store.ensure_scope(&Scope::Org).await.unwrap();
     let issuer = crate::isolation::start_idp().await;
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
                        "user": "svc:platform", "admin": true}]);
-    let auth = TokenAuth::new(Some(&keys.to_string()), None)
-        .unwrap()
-        .allow_local_issuers()
-        .with_oidc(
-            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
-                .await
-                .unwrap(),
-        );
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let s = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(serve_with(
-        listener.local_addr().unwrap().port(),
-        Scope::Org,
-        vec![],
-        Options {
-            listener: Some(listener),
-            catalog: Some(store.catalog()),
-            index_base: Some(store.index_base().into()),
-            token_auth: Some(auth),
-            ..Default::default()
-        },
-    ));
-    let up = Instant::now();
-    while reqwest::get(&s).await.is_err() {
-        assert!(up.elapsed() < Duration::from_secs(30), "never came up");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    // Two servers of the one store.
+    let mut urls = vec![];
+    for _ in 0..2 {
+        let auth = TokenAuth::new(Some(&keys.to_string()), None)
+            .unwrap()
+            .allow_local_issuers()
+            .with_oidc(
+                OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                    .await
+                    .unwrap(),
+            );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(serve_with(
+            listener.local_addr().unwrap().port(),
+            Scope::Org,
+            vec![],
+            Options {
+                listener: Some(listener),
+                catalog: Some(store.catalog()),
+                index_base: Some(store.index_base().into()),
+                token_auth: Some(auth),
+                ..Default::default()
+            },
+        ));
+        let up = Instant::now();
+        while reqwest::get(&s).await.is_err() {
+            assert!(up.elapsed() < Duration::from_secs(30), "never came up");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        urls.push(s);
     }
+    let (s, s2) = (urls[0].clone(), urls[1].clone());
     let org = json!({"op": "create_org", "org": "acme", "admin": "amy@acme.com"});
     let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &org).await;
     assert_eq!(status, 200, "{body}");
@@ -10947,49 +11038,102 @@ async fn a_delete_by_source_takes_a_message_on_its_way() {
             serde_json::from_str::<Value>(&body).unwrap()
         }
     };
-    let read = async || {
-        let req = json!({"app": "helpdesk", "session_id": "s-way", "limit": 200});
+    let read = async |session: &str| {
+        let req = json!({"app": "helpdesk", "session_id": session, "limit": 200});
         let (status, body) = post(&format!("{s}/turns/read?org=acme"), &amy, &req).await;
         assert_eq!(status, 200, "{body}");
         body
     };
+    // An append whose rows are written, and whose commit waits while the file is there.
+    let reached = rows.with_extension("reached");
+    let hold = |session: &str, id: &str| {
+        let _ = std::fs::remove_file(&reached);
+        std::fs::write(&rows, "").unwrap();
+        tokio::spawn(append(session, id))
+    };
+    let held = async |waits: &tokio::task::JoinHandle<Value>, id: &str| {
+        let began = Instant::now();
+        while !reached.exists() {
+            let long = began.elapsed() > Duration::from_secs(10);
+            assert!(
+                !long && !waits.is_finished(),
+                "{id}: {reached:?} never came"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
     let acme = Scope::org("acme").unwrap();
     // Another server, its clock an hour ahead of this one's.
     let other = Store::new(store.catalog()).with_clock_offset(Duration::from_secs(3600), true);
-    let source = "mcp:remember_memory:amy@acme.com:memstore:transcript:helpdesk:launch:s-way";
-    for round in ["a", "b"] {
-        if round == "b" {
-            // The first round's appends no longer count, so this round's use up the share together.
-            tokio::time::sleep(Duration::from_secs(11)).await;
+    for (round, session) in [("a", "s-way"), ("b", "s-way"), ("c", "s-new")] {
+        let source = format!(
+            "mcp:remember_memory:amy@acme.com:memstore:transcript:helpdesk:launch:{session}"
+        );
+        if round != "c" {
+            // It arrives after the last delete, if any, and is kept.
+            let v = append(session, &format!("{round}kept")).await;
+            assert_eq!(v["stored"], 1, "round {round}: {v}");
+            assert!(read(session).await.contains(&format!("xqway{round}kept")));
         }
-        // It arrives after the last delete, if any, and is kept.
-        let v = append("s-way", &format!("{round}kept")).await;
-        assert_eq!(v["stored"], 1, "round {round}: {v}");
-        assert!(read().await.contains(&format!("xqway{round}kept")));
-        // With that one these use up the appends' share, and the next waits for its turn while the source is deleted.
-        for i in 0..3 {
-            append("s-other", &format!("{round}{i}")).await;
-        }
-        let waits = tokio::spawn(append("s-way", &format!("{round}late")));
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let target = AclTarget::Source(source.into());
+        // The next one's commit waits while the source is deleted.
+        let waits = hold(session, &format!("{round}late"));
+        held(&waits, round).await;
+        let target = AclTarget::Source(source);
         other
             .retract_episodes(&acme, "test", &target)
             .await
             .unwrap();
-        assert!(!waits.is_finished(), "round {round}: it never waited");
+        std::fs::remove_file(&rows).unwrap();
         let v = waits.await.unwrap();
         assert_eq!(
             (&v["stored"], &v["messages"][0]["forgotten"]),
             (&json!(0), &json!(true)),
             "round {round}: {v}"
         );
-        assert!(!read().await.contains("xqway"), "round {round}");
+        assert!(!read(session).await.contains("xqway"), "round {round}");
     }
     let v = append("s-way", "last").await;
     assert_eq!(v["stored"], 1, "{v}");
-    assert!(read().await.contains("xqwaylast"));
-    let files =
-        files_with(dir.path(), "xqwayalate").len() + files_with(dir.path(), "xqwayblate").len();
-    assert_eq!(files, 0, "a message taken on its way was written");
+    assert!(read("s-way").await.contains("xqwaylast"));
+    let files: usize = ["xqwayalate", "xqwayblate", "xqwayclate"]
+        .map(|text| files_with(dir.path(), text).len())
+        .iter()
+        .sum();
+    assert_eq!(files, 0, "a message taken on its way is still stored");
+    // Forgotten through the other server while an append waits to write their block again.
+    append("s-forget", "first").await;
+    // The other server knows who she is, and the session, before anything waits.
+    let began = Instant::now();
+    loop {
+        let req = json!({"app": "helpdesk", "session_id": "s-forget", "limit": 200});
+        let (status, body) = post(&format!("{s2}/turns/read?org=acme"), &amy, &req).await;
+        if status == 200 && body.contains("xqwayfirst") {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(15), "{status} {body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let waits = hold("s-forget", "second");
+    held(&waits, "second").await;
+    let req = json!({"app": "helpdesk", "session_id": "s-forget", "seq": 1});
+    let (status, body) = post(&format!("{s2}/turns/forget?org=acme"), &amy, &req).await;
+    assert!(
+        status == 200 && body.contains("\"forgotten\":true"),
+        "{status} {body}"
+    );
+    std::fs::remove_file(&rows).unwrap();
+    let v = waits.await.unwrap();
+    assert_eq!(v["messages"][0]["seq"], 2, "{v}");
+    let now = read("s-forget").await;
+    assert!(
+        now.contains("xqwaysecond") && !now.contains("xqwayfirst"),
+        "{now}"
+    );
+    // The append's try before the forget put both in one text: only the block as it was before stays, for a purge.
+    let both = files_with(dir.path(), "xqwayfirst");
+    assert_eq!(
+        both.len(),
+        1,
+        "a forgotten message is stored again: {both:?}"
+    );
 }

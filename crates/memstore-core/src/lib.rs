@@ -6549,6 +6549,11 @@ pub enum Checked {
     Refused,
 }
 
+/// The commits of this process whose rows were written and which landed nowhere ([`Store::take_back_texts`]): few, as
+/// each lost a race.
+static LANDED_NOWHERE: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// How often [`Store::commit_checked`] reads main again when others keep committing to the scope.
 const CHECKED_TRIES: usize = 40;
 
@@ -8305,26 +8310,35 @@ impl Store {
             }
         }
         let commit = uuid::Uuid::new_v4().to_string();
-        let (mut written, mut erased) = (false, false);
-        for _ in 0..CHECKED_TRIES {
+        let (mut written, mut erased, mut tries) = (false, false, 0);
+        let ended = loop {
             // Its heads first, then the tables: a state that sees from these heads holds every row of their commits,
             // as a commit's rows are written before its ledger row.
-            let mut heads = {
+            let (mut heads, landed) = {
                 let snap = self.ledger_now().await?;
-                self.ledger_at(&ns, &snap.rows).await.heads(MAIN)
+                let ledger = self.ledger_at(&ns, &snap.rows).await;
+                let landed = written && ledger.rows.iter().any(|r| r.commit_id == commit);
+                (ledger.heads(MAIN), landed)
             };
+            // An append whose answer was lost, which a rewrite of the ledger since hid from it.
+            if landed {
+                break Checked::Committed;
+            }
+            if tries == CHECKED_TRIES {
+                break Checked::Changed;
+            }
+            tries += 1;
             heads.sort();
             let vis = self.fresh_visibility(scope, MAIN).await?;
             if vis.heads() != heads.as_slice() {
                 continue;
             }
-            if !holds(&vis) {
-                return Ok(Checked::Changed);
+            let mut same = holds(&vis);
+            if same && let Some((source, at)) = deleted {
+                same = self.source_deleted_at(scope, source).await? == at;
             }
-            if let Some((source, at)) = deleted
-                && self.source_deleted_at(scope, source).await? != at
-            {
-                return Ok(Checked::Changed);
+            if !same {
+                break Checked::Changed;
             }
             if !written {
                 let rows: Vec<(&str, &Episode)> = episodes
@@ -8345,18 +8359,18 @@ impl Store {
                     erased = self.take_back(&ns, &commit, &table, &there).await? > 0;
                 }
                 written = true;
+                #[cfg(debug_assertions)]
+                if adds {
+                    pause_here("pause_checked").await?;
+                }
             }
             let dir = self.directory_loaded_after(Some(Instant::now())).await?;
             let refused = !may(&dir.dir);
-            if refused || erased {
-                // Rows no commit names are read by no one; their text goes too.
-                let table = self.write_target(&ns, EPISODES).await?;
-                let own: Vec<String> = episodes.iter().map(|e| e.episode_id.clone()).collect();
-                self.take_back(&ns, &commit, &table, &own).await?;
-                return Ok(match refused {
-                    true => Checked::Refused,
-                    false => Checked::Changed,
-                });
+            if refused {
+                break Checked::Refused;
+            }
+            if erased {
+                break Checked::Changed;
             }
             let landed = self
                 .append_ledger(&commit, scope, MAIN, actor, &|l: &Ledger| {
@@ -8369,22 +8383,24 @@ impl Store {
                 })
                 .await;
             match landed {
-                Ok(()) => {
-                    if let Some(r) = capped.take() {
-                        r.landed();
-                    }
-                    if let Some(org) = scope.org_name() {
-                        workspace::landed(org, sources.iter().copied());
-                    }
-                    drop(room.take());
-                    self.content_written(scope);
-                    return Ok(Checked::Committed);
-                }
+                Ok(()) => break Checked::Committed,
                 Err(e) if e.is::<HeadsMoved>() => continue,
                 Err(e) => return Err(e),
             }
+        };
+        if ended == Checked::Committed {
+            if let Some(r) = capped.take() {
+                r.landed();
+            }
+            if let Some(org) = scope.org_name() {
+                workspace::landed(org, sources.iter().copied());
+            }
+            drop(room.take());
+            self.content_written(scope);
+        } else if written {
+            self.take_back_texts(&ns, &commit, episodes).await;
         }
-        Ok(Checked::Changed)
+        Ok(ended)
     }
 
     /// [`Store::commit`] of team lens `lens`'s facts (`<team>/<id>@v<n>`) into an org's scope, as actor `lens:<lens>`: the
@@ -10784,6 +10800,30 @@ impl Store {
             .await
     }
 
+    /// Deletes the texts `commit` put of `episodes`, once it is sure to land nowhere: its rows are read by no one, nor
+    /// would a forget find their texts. Best effort: a failure is said.
+    async fn take_back_texts(&self, ns: &str, commit: &str, episodes: &[Episode]) {
+        LANDED_NOWHERE.lock().unwrap().insert(commit.to_string());
+        let took = async {
+            let table = self.write_target(ns, EPISODES).await?;
+            let own: Vec<String> = episodes.iter().map(|e| e.episode_id.clone()).collect();
+            if self.take_back(ns, commit, &table, &own).await? == 0 {
+                return anyhow::Ok(());
+            }
+            // Another server's commit of the same record may have looked for the text between the two: put back for it.
+            // One whose row isn't there yet looks after it is, and puts the text again itself.
+            let others = self.rows_of_others(ns, commit).await?;
+            let back: Vec<&Episode> = episodes
+                .iter()
+                .filter(|e| others.contains(&e.episode_id))
+                .collect();
+            write_bodies(&table, &back).await
+        };
+        if let Err(e) = took.await {
+            eprintln!("a text of {ns} no commit has stays in storage: {e:#}");
+        }
+    }
+
     /// Delete the bodies `commit` put of the episodes `ids` no other commit has a row of; one that has shares it. Answers
     /// how many.
     async fn take_back(
@@ -10804,14 +10844,17 @@ impl Store {
         Ok(n)
     }
 
-    /// The ids of the episodes of `ns` with a row of another commit than `commit`, as the table is now.
+    /// The ids of the episodes of `ns` with a row of another commit than `commit`, as the table is now, but one this
+    /// process knows landed nowhere.
     async fn rows_of_others(&self, ns: &str, commit: &str) -> Result<HashSet<String>> {
         let rows = self.rows_now(ns, EPISODES, Some(&["commit_id", "episode_id"]));
         let mut out = HashSet::new();
         for b in rows.await? {
             let ids = strings(&b, "episode_id");
             let by = strings(&b, "commit_id").into_iter().zip(ids);
-            out.extend(by.filter(|(c, _)| c != commit).map(|(_, id)| id));
+            let nowhere = LANDED_NOWHERE.lock().unwrap();
+            let theirs = by.filter(|(c, _)| c != commit && !nowhere.contains(c));
+            out.extend(theirs.map(|(_, id)| id));
         }
         Ok(out)
     }
