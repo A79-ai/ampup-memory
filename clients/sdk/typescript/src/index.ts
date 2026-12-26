@@ -224,6 +224,9 @@ export class AmpUpMemory {
       const retry = data?.retry_after_secs ?? r.headers.get("retry-after");
       throw new AmpUpMemoryError(r.status, data?.error ?? (text || r.statusText), retryAfter(retry));
     }
+    if (data === undefined && text.trim() !== "") {
+      throw new AmpUpMemoryError(r.status, `${method} ${this.server}${path}: answer wasn't JSON`);
+    }
     return data;
   }
 

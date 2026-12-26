@@ -179,14 +179,18 @@ class AmpUpMemory:
             r = self._http.request(method, path, json=body, params=params, headers=self._headers if scoped else None)
         except httpx.HTTPError as e:  # not reached, timed out, cut off: no HTTP status
             raise AmpUpMemoryError(0, f"{method} {self._http.base_url}{path}: {type(e).__name__}: {e}") from e
+        bad_json = False
         try:
             data = r.json()
         except ValueError:
             data = None
+            bad_json = True
         if r.is_error:
             msg = data.get("error") if isinstance(data, dict) else None
             retry = (data.get("retry_after_secs") if isinstance(data, dict) else None) or r.headers.get("retry-after")
             raise AmpUpMemoryError(r.status_code, msg or r.text or r.reason_phrase, _retry_after(retry))
+        if bad_json and r.text.strip():
+            raise AmpUpMemoryError(r.status_code, f"{method} {self._http.base_url}{path}: answer wasn't JSON")
         return data
 
     def _row(self, path: str, *args: Any) -> Any:
