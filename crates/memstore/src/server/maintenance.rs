@@ -49,15 +49,17 @@
 //!    and metadata files only they named deleted;
 //! 4. the count of the files nothing names ([`crate::offboard::unnamed`]), those older than 7 days by kind. A table
 //!    it can't read whole isn't counted. It starts from the tables as the sweep loaded them, and asks the catalog
-//!    again only for one that seems to have such files, 2 s apart. With `AMPUP_MEMORY_DELETE_UNNAMED_FILES` on, what it
-//!    counted is then deleted (`"unnamed_deleted"`), unless the catalog fails [`Store::check_rewrites`], tried once a
+//!    again only for one that seems to have such files, 2 s apart. Its line says how many of them the delete would take,
+//!    on or off, and how many it would leave in tables with too many. With `AMPUP_MEMORY_DELETE_UNNAMED_FILES` on, what
+//!    it counted is then deleted (`"unnamed_deleted"`), unless the catalog fails [`Store::check_rewrites`], tried once a
 //!    night and only if there is something to delete.
 //!
 //! Each scope's turn logs one line, counts only: `maintenance: {"night":...,"scope":...,"result":"done",
 //! "dream":{...},"rewrites":{"facts":{"result":"ok","data_files_before":...,"data_files_after":...,"rows":...},
 //! "episodes":{"result":"not_due","data_files":12},...},"reindex":{...},"index_tidy":{...},"sweep":{"tables":13,
 //! "snapshots_before":...,"snapshots_after":...},"unnamed":{"tables":13,"files":{"manifest":2},"bytes":...,
-//! "younger":0,"over_a_quarter":0,...},"duration_ms":...}`, a scope the night didn't reach
+//! "younger":0,"over_a_quarter":0,"would_delete":{"files":2,"bytes":...},"left_over_a_quarter":{"files":0,"bytes":0,
+//! "tables":[]},...},"duration_ms":...}`, a scope the night didn't reach
 //! `{"result":"skipped_for_budget"}`, and the night one more (`maintenance night: {...}`). The day's maintenance round
 //! (`AMPUP_MEMORY_MAINTAIN_SECS`) still expires snapshots of busy tables, which every write needs, and keeps the
 //! ledger's metrics; it rewrites nothing.
