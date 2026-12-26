@@ -1,0 +1,53 @@
+name: OpenSSF Scorecard
+
+# Rates this repository's security practices (pinned dependencies, token permissions, code review, signed releases and
+# more) and publishes the score at https://scorecard.dev/viewer/?uri=github.com/A79-ai/ampup-memory, which the
+# README's badge reads. The findings aren't sent to the Security tab, which stays CodeQL's; they are in the run's
+# artifact and on that page.
+#
+# Publishing is refused if this workflow has a top-level `env` or `defaults`, a workflow-level write permission, or a
+# `run` step in the job below: https://github.com/ossf/scorecard-action#workflow-restrictions
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 9 * * 1"
+  # By hand, on main: Scorecard rates the default branch only. It publishes the score too. (There is no
+  # `branch_protection_rule` trigger: `main` is protected by a ruleset, and that event is for classic rules.)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The job can sign as this workflow, so it reads nothing another run left in the cache.
+cache-mode: none
+
+# Only the newest commit's score is published: an older run still going is stopped.
+concurrency:
+  group: scorecard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analysis:
+    name: Scorecard
+    if: github.repository == 'A79-ai/ampup-memory' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write # proves to scorecard.dev that the published score comes from this workflow
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorecard
+          path: results.sarif
+          retention-days: 14
