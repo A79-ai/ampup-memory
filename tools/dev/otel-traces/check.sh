@@ -74,10 +74,11 @@ root="$(cd "$here/../../.." && pwd)"
 work="$(mktemp -d)"
 mode="${1:-}"
 if [ "$mode" != "--real" ]; then
-  esbuild="$root/clients/studio/node_modules/.bin/esbuild"
-  [ -x "$esbuild" ] || (cd "$root/clients/studio" && npm ci --silent)
-  "$esbuild" "$here/cli.ts" --bundle --platform=node --format=esm --target=node20 --log-level=error \
-    --outfile="$work/cli.mjs"
+  # Studio's own bundler, which its vite brings; the styles its pages import are left out.
+  rolldown="$root/clients/studio/node_modules/.bin/rolldown"
+  [ -x "$rolldown" ] || (cd "$root/clients/studio" && npm ci --silent)
+  "$rolldown" "$here/cli.ts" --platform node --format esm --module-types .css:empty --log-level warn \
+    --file "$work/cli.mjs" >/dev/null
 fi
 
 if [ "$mode" = "--read" ]; then
@@ -102,11 +103,13 @@ for p in $R $S $T; do
   ! curl -s -m2 -o /dev/null "http://127.0.0.1:$p/" || { echo "port $p is taken; set OTEL_CHECK_PORT to another base"; exit 1; }
 done
 
-fast=(AMPUP_MEMORY_ADVICE_SECS=20 AMPUP_MEMORY_CONTEXT_REVIEW_SECS=20 AMPUP_MEMORY_AUTO_REVIEW_EVERY=20
-  AMPUP_MEMORY_AGGREGATE_SECS=20)
+# The traced server's loops sped up, and its episodes read for facts: off unless a scope's settings turn it on, which
+# a local server has none of.
+drive=(AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 AMPUP_MEMORY_ADVICE_SECS=20 AMPUP_MEMORY_CONTEXT_REVIEW_SECS=20
+  AMPUP_MEMORY_AUTO_REVIEW_EVERY=20 AMPUP_MEMORY_AGGREGATE_SECS=20)
 if [ "$mode" = "--real" ]; then
   : "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:?--real exports where the environment says}"
-  env "${fast[@]}" "$bin" serve --local "$work/traced" $T >"$work/traced.log" 2>&1 &
+  env "${drive[@]}" "$bin" serve --local "$work/traced" $T >"$work/traced.log" 2>&1 &
   pids+=($!)
   up $T "$work/traced.log"
 else
@@ -125,7 +128,7 @@ pids+=($!)
 env -u OPENROUTER_API_KEY -u OPENAI_API_KEY -u AMPUP_MEMORY_LLM \
   AMPUP_MEMORY_LLM_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_LLM_MODEL=stub-model AMPUP_MEMORY_LLM_KEY=stub \
   AMPUP_MEMORY_DECIDE=openai AMPUP_MEMORY_DECIDE_URL=http://127.0.0.1:$S/decisions AMPUP_MEMORY_DECIDE_KEY=stub \
-  "${fast[@]}" \
+  "${drive[@]}" \
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:$R/v1/traces \
   OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-memstore-readers=group%3Alocal" OTEL_SERVICE_NAME=memstore-check \
   "$bin" serve --local "$work/traced" $T >"$work/traced.log" 2>&1 &
