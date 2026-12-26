@@ -8324,7 +8324,7 @@ impl Store {
             if landed {
                 break Checked::Committed;
             }
-            if tries == CHECKED_TRIES {
+            if tries == CHECKED_TRIES || loads::out_of_time() {
                 break Checked::Changed;
             }
             tries += 1;
@@ -8376,7 +8376,7 @@ impl Store {
                 .append_ledger(&commit, scope, MAIN, actor, &|l: &Ledger| {
                     let mut now = l.heads(MAIN);
                     now.sort();
-                    if now != heads {
+                    if now != heads || loads::out_of_time() {
                         return Err(HeadsMoved.into());
                     }
                     Ok(now)
@@ -18086,6 +18086,10 @@ async fn commit_tries(
             return Err(e);
         }
         match (conflict, on_conflict) {
+            // An append whose time is up wasn't sent again, so nothing says that a try before it can't land yet.
+            (true, OnConflict::Fail) if open && loads::out_of_time() => {
+                anyhow::bail!(retry::OUTCOME_UNKNOWN)
+            }
             // The ledger's compare-and-set lost a race: the caller recomputes parents and writes new files.
             (true, OnConflict::Fail) => return Err(e),
             // Data appends commute: re-commit the same files onto the newer snapshot.

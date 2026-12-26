@@ -39,8 +39,9 @@ tokio::task_local! {
     static LATER: bool;
     static COMMITTING: ();
     static PACED: ();
-    /// Its table updates are held to the small part of a table's rate that appended messages may take ([`appending`]).
-    static APPENDING: bool;
+    /// Its table updates are held to the small part of a table's rate that appended messages may take, until when it may
+    /// still send one of the ledger's ([`appending`]).
+    static APPENDING: Option<Instant>;
 }
 
 /// `fut`, its catalog loads counted as `caller`'s.
@@ -422,7 +423,13 @@ async fn paced<T>(
     }
     PACED
         .scope((), async {
-            pace_update(table).await;
+            if !pace_update(table).await {
+                // Never sent, so as sure as a lost race that it didn't land.
+                return Err(iceberg::Error::new(
+                    iceberg::ErrorKind::CatalogCommitConflicts,
+                    "no turn at the ledger came up in time",
+                ));
+            }
             let r = update.await;
             update_throttled(table, &r);
             r
@@ -488,14 +495,20 @@ fn append_share(limit: usize) -> usize {
     (limit / 4).max(1)
 }
 
-/// `fut`, its table updates counted as appended messages' ([`append_share`]).
-pub async fn appending<F: Future>(fut: F) -> F::Output {
-    APPENDING.scope(true, fut).await
+/// `fut`, its table updates counted as appended messages' ([`append_share`]). It sends the ledger none after `until`.
+pub async fn appending<F: Future>(until: Instant, fut: F) -> F::Output {
+    APPENDING.scope(Some(until), fut).await
+}
+
+/// Whether this is an append ([`appending`]) whose time is up.
+pub(crate) fn out_of_time() -> bool {
+    let until = APPENDING.try_with(|a| *a).ok().flatten();
+    until.is_some_and(|t| Instant::now() >= t)
 }
 
 /// `fut`, a table's upkeep after a commit: never held to what its caller may take ([`appending`]).
 pub(crate) async fn upkeep<F: Future>(fut: F) -> F::Output {
-    APPENDING.scope(false, fut).await
+    APPENDING.scope(None, fut).await
 }
 
 /// The one append's turn at `table` in this process, once the table may take one, so what it writes is worked out then
@@ -530,11 +543,13 @@ pub async fn append_turn(
 }
 
 /// Wait until `table` may take another update: past any hold a refusal set, and within the rate. The turn is taken
-/// (the update counted) when this returns.
-pub async fn pace_update(table: &TableIdent) {
+/// (the update counted) when this returns true; false says that none came up in the time an append has ([`appending`]).
+async fn pace_update(table: &TableIdent) -> bool {
     let key = format!("{}.{}", table.namespace().to_url_string(), table.name());
     let limit = *UPDATES_PER_WINDOW;
-    let append = APPENDING.try_with(|a| *a).unwrap_or(false);
+    let until = APPENDING.try_with(|a| *a).ok().flatten();
+    // Its rows, on a table before the ledger, are sent all the same: only the ledger's update makes them count.
+    let last = until.filter(|_| key == ledger());
     loop {
         let wait = {
             let now = Instant::now();
@@ -547,11 +562,12 @@ pub async fn pace_update(table: &TableIdent) {
                 });
             }
             let u = all.entry(key.clone()).or_default();
-            match u.full_until(now, limit, append) {
-                Some(until) => until - now,
+            match u.full_until(now, limit, until.is_some()) {
+                Some(free) if last.is_some_and(|t| free > t) => return false,
+                Some(free) => free - now,
                 None => {
-                    u.sent.push_back((now, append));
-                    break;
+                    u.sent.push_back((now, until.is_some()));
+                    return true;
                 }
             }
         };
