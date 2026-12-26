@@ -179,19 +179,8 @@ CI fails on any formatting difference, clippy warning or broken repository rule 
 
 ### How an accepted pull request lands
 
-This repository's `main` is generated from AmpUp's internal repository, which it mirrors on every change there: a
-commit to `main` here would be overwritten by the next sync, so nothing is merged here directly. When your pull
-request is accepted (its CLA and CI checks green, and reviewed):
-
-1. A maintainer brings it into the internal repository as one commit, with you as its author and a
-   `Co-authored-by` line for every author of your pull request's commits.
-2. The next sync publishes it to `main` here, as a commit by the sync's bot that keeps your `Co-authored-by` line,
-   so GitHub credits you on it.
-3. The maintainer closes your pull request with a link to that commit.
-
-Your pull request shows as closed rather than merged: that is how every accepted change lands here. A pull
-request that touches files whose public version is generated (the workflows, the README, `install.sh` among them)
-is carried over by hand, so it may land as a slightly different change; the maintainer says so on it.
+When your pull request is accepted (its CLA and CI checks green, and reviewed), a maintainer merges it into `main`
+here. It shows as merged, and GitHub credits you on it.
 
 ## Releases
 
