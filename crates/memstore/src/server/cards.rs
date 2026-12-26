@@ -265,6 +265,21 @@ fn found_items(found: anyhow::Result<Vec<universal::Item>>) -> Vec<universal::It
     })
 }
 
+/// What the answer says where the search for `query` ranked it, or some of the texts, by keyword alone: what says the
+/// same in other words may be missing.
+pub(super) fn ranked_by_words(reads: &Reads, query: &str) -> Option<&'static str> {
+    Some(match super::ranking(reads, query)? {
+        "keyword" => {
+            "Ranked by keyword alone: the query couldn't be embedded (the server's /doctor says why), so what \
+             says the same in other words may be missing."
+        }
+        _ => {
+            "Some texts aren't embedded yet (new ones still being indexed) and were ranked by keyword alone, so some \
+             that answer may be missing."
+        }
+    })
+}
+
 /// The text answer to `ask`, from every scope read (`Reads`): each result and source from another scope than the
 /// caller's own names it.
 pub(super) async fn search(
@@ -361,7 +376,7 @@ pub(super) async fn search(
     });
     let (found, mut items) = lists?;
     // The hybrid rows cut at the step in their scores (`universal::cut`); the graph rows all kept, after them.
-    universal::cut(&reads, &found, &mut items);
+    universal::cut(&reads, ask.query, &found, &mut items);
     if offset > 0 {
         items.clear();
     }
@@ -918,14 +933,7 @@ pub(super) async fn search(
         ));
     }
     lines.push(summary);
-    // Ranked without the query's embedding: what says the same in other words may be missing.
-    if crate::search::ranked_by_keyword(ask.query) {
-        lines.push(
-            "Ranked by keyword alone: the query couldn't be embedded (the server's /doctor says why), so what \
-             says the same in other words may be missing."
-                .into(),
-        );
-    }
+    lines.extend(ranked_by_words(&reads, ask.query).map(String::from));
     // Read across scopes, the answer says which.
     if reads.fans_out() {
         lines.push(format!(

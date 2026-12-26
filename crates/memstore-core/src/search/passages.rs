@@ -2272,6 +2272,32 @@ pub async fn search(
     k: usize,
     rank: search::Rank,
 ) -> Result<Vec<PassageHit>> {
+    let found = search_ranked(store, scope, vis, pin, who, text, extra, filter, k, rank).await?;
+    Ok(found.hits)
+}
+
+/// What [`search_ranked`] found.
+pub struct Found {
+    pub hits: Vec<PassageHit>,
+    /// Whether any text it searched was ranked by its words alone: the query, or an unindexed text, had no embedding
+    /// (not in time, too many at once, or the embedder failed). What says the same in other words may be missing.
+    pub by_words: bool,
+}
+
+/// [`search`], and whether every text it searched was ranked by meaning too.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_ranked(
+    store: &Store,
+    scope: &Scope,
+    vis: &Vis,
+    pin: Option<&search::IndexPin>,
+    who: &Principal,
+    text: Option<&str>,
+    extra: &[String],
+    filter: &PassageFilter,
+    k: usize,
+    rank: search::Rank,
+) -> Result<Found> {
     let once = || search_once(store, scope, vis, pin, who, text, extra, filter, k, rank);
     match once().await {
         // A handle to a version since dropped is opened again, and the search run once more.
@@ -2292,7 +2318,7 @@ async fn search_once(
     filter: &PassageFilter,
     k: usize,
     rank: search::Rank,
-) -> Result<Vec<PassageHit>> {
+) -> Result<Found> {
     // Each phase's end, for the slow-search log below, and how busy the process was meanwhile.
     let t0 = std::time::Instant::now();
     let usage = crate::running::Usage::now();
@@ -2453,13 +2479,14 @@ async fn search_once(
         // each episode once, from its start
         out.dedup_by(|a, b| a.episode_id == b.episode_id);
         out.truncate(k);
-        return Ok(out
-            .into_iter()
-            .map(|passage| PassageHit {
-                passage,
-                score: 0.0,
-            })
-            .collect());
+        let hits = out.into_iter().map(|passage| PassageHit {
+            passage,
+            score: 0.0,
+        });
+        return Ok(Found {
+            hits: hits.collect(),
+            by_words: false,
+        });
     };
 
     let q_terms = query_terms(text, extra);
@@ -2758,6 +2785,9 @@ async fn search_once(
         Some(q) => tail_embedded.map(|v| (v, q)),
         None => None,
     };
+    // Unindexed texts without an embedding, though the rest have one: ranked by their words alone.
+    let words_only = q_vec.is_some() && tail_vecs.is_none() && !tail.is_empty();
+    let by_words = q_vec.is_none() || words_only;
     // Matched as the index would match it: stemmed, stop words out.
     let q_stems = search::stems(&q_terms.iter().cloned().collect::<Vec<_>>().join(" "));
     let matched = |t: &str| tail_stems(t).intersection(&q_stems).count();
@@ -2839,7 +2869,10 @@ async fn search_once(
             usage.since(t0.elapsed().as_millis() as u64),
         );
     }
-    Ok(out)
+    Ok(Found {
+        hits: out,
+        by_words,
+    })
 }
 
 /// The stage a ranked list is timed as.

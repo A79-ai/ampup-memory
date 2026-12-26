@@ -135,6 +135,11 @@ graph rows follow in the walk's order, never cut. A fact is left out for any epi
 the cut then drops, so an answer can hold neither the fact nor its episode, mostly in a memory of a few hundred episodes
 or fewer. `/query` with `{"find": "facts"}` reads the selected memory's facts without that step.
 
+A search made while new texts are still being indexed ranks those by meaning too where it can embed them in about 2
+seconds and they are 500 or fewer. Where it can't, they are ranked by their words alone, no hybrid row is cut, and the
+answer says `"ranking": "partly_keyword"`: after a large import, older texts ranked both ways can still crowd new ones
+out of the 50 rows until they are indexed. `"ranking": "keyword"` says the query itself had no embedding.
+
 With `options` or without, `/search` answers:
 
 ```json
