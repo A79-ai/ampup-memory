@@ -4332,7 +4332,7 @@ async fn record_facts_coverage(
     record_coverage(&base_uri(base, scope), heads, versions, config()).await
 }
 
-/// A fact column a filter can test.
+/// A fact column a filter can test. Not its end: a row has only the one it was written with ([`crate::Vis::valid_to`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Col {
     Entity,
@@ -4343,7 +4343,6 @@ pub enum Col {
     ValueTs,
     ValueRef,
     ValidFrom,
-    ValidTo,
     /// The (entity, predicate) key column (see [`Key::Entity`]), BTree-indexed.
     EKey,
     /// The fact's tags as `,a,b,`: a tag is matched whole with `Contains(Tags, ",tag,")`.
@@ -4365,7 +4364,6 @@ impl Col {
             Col::ValueTs => "`value_ts`",
             Col::ValueRef => "`value_ref`",
             Col::ValidFrom => "`valid_from`",
-            Col::ValidTo => "`valid_to`",
             Col::EKey => "`ekey`",
             Col::Tags => "`tags`",
             Col::FactId => "`fact_id`",
@@ -4383,7 +4381,6 @@ impl Col {
             Col::ValueTs => f.value_ts().map(Lit::Int),
             Col::ValueRef => f.value_ref.as_deref().map(|r| Lit::Str(r.into())),
             Col::ValidFrom => Some(Lit::Int(f.valid_from)),
-            Col::ValidTo => f.valid_to.map(Lit::Int),
             Col::EKey => Some(Lit::Str(Key::Entity(&f.entity, &f.predicate).text())),
             Col::Tags => crate::tags_column(&f.tags).map(Lit::Str),
             Col::FactId => Some(Lit::Str(f.fact_id.to_string())),

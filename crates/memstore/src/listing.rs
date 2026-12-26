@@ -8,8 +8,8 @@
 //! - `source`: source prefixes (`mcp:remember_memory:` for conversations, `slack:`, `ampup:meeting:`): the fact
 //!   cites an episode whose source starts with one of them;
 //! - `tags`: the fact carries any of them;
-//! - `status`: `open` (no end), `ended`, or `any` (default); `valid_from`: `{gte, gt, lte, lt}`, each a time in
-//!   microseconds, an RFC 3339 time or a `YYYY-MM-DD` date;
+//! - `status`: `open` (no end, or one still to come), `ended`, or `any` (default), each fact's end as the caller sees
+//!   it; `valid_from`: `{gte, gt, lte, lt}`, each a time in microseconds, an RFC 3339 time or a `YYYY-MM-DD` date;
 //! - `text`: a case-insensitive substring of the value or its quote;
 //! - `notes: false`: without the fact each note is kept as (the facts `entities/` files);
 //!
@@ -214,11 +214,6 @@ pub async fn facts(
     for (op, t) in &from {
         all.push(Filter::Cmp(Col::ValidFrom, *op, Lit::Int(*t)));
     }
-    match status {
-        "open" => all.push(Filter::Null(Col::ValidTo)),
-        "ended" => all.push(Filter::NotNull(Col::ValidTo)),
-        _ => {}
-    }
     // A source no episode the caller may read came from: none of its facts can be read.
     let mut no_source = false;
     if !prefixes.is_empty() {
@@ -260,7 +255,7 @@ pub async fn facts(
     let many = found.len() >= crate::running::CPU_ROWS || many_episodes;
     let page = crate::running::cpu(many, || {
         page_of(
-            found, session, who, req, &files, notes, &types, &text, oldest, &after, limit,
+            found, session, who, req, &files, notes, &types, &text, status, oldest, &after, limit,
         )
     });
     crate::phases::mark("page cut");
@@ -278,6 +273,7 @@ fn page_of(
     notes: bool,
     types: &[String],
     text: &Option<String>,
+    status: &str,
     oldest: bool,
     after: &Option<(i64, String)>,
     limit: usize,
@@ -288,8 +284,15 @@ fn page_of(
             .map(String::from)
             .unwrap_or_else(|| f.entity.split_once(':').map_or("_", |(t, _)| t).to_string())
     };
+    // Not narrowed on in the index: a fact's row has only the end it was written with, not one set since
+    // ([`crate::Vis::valid_to`]), which `found` has.
+    let now = crate::now_micros();
     let mut facts: Vec<Arc<Fact>> = once_each(found)
         .into_iter()
+        .filter(|f| {
+            let ended = f.valid_to.is_some_and(|t| t <= now);
+            status == "any" || ended == (status == "ended")
+        })
         .filter(|f| notes || !crate::is_note_fact(f))
         .filter(|f| types.is_empty() || types.contains(&type_of(f)))
         .filter(|f| {
