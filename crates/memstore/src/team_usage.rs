@@ -16,7 +16,7 @@
 //!   first). `cost_usd` is at list price, null for a model the price table doesn't name.
 //! - `runs`: `[day, repo, harness, sessions, with_outcome, went_well, graded, stepped_in, lookups, lookups_again,
 //!   tool_calls, tool_calls_checked, tool_errors, with_usage]`. `stepped_in` (corrected requests, interrupts and mid-turn
-//!   messages) is over the `graded` sessions alone, and `tool_errors` over the `tool_calls_checked` (the calls of
+//!   messages) is over the `graded` sessions alone (those of an agent whose hooks record it), and `tool_errors` over the `tool_calls_checked` (the calls of
 //!   the sessions whose client counted failures). `with_usage` is how many of the sessions their use is known for.
 //! - `prs`: each pull request their sessions opened or pushed to, once: `id`, the same number for everyone in the
 //!   answer who touched it (count each once where people are summed), `{day, repo, harness}` of the first session
@@ -36,7 +36,7 @@ use crate::session_usage::{ToolUse, Usage};
 
 const DAY_MICROS: i64 = 86_400_000_000;
 /// The most tools, and kinds of task, listed for a person.
-const TOOLS: usize = 12;
+pub(crate) const TOOLS: usize = 12;
 const KINDS: usize = 5;
 
 /// Names, each given its position in the order they were first seen.
@@ -130,6 +130,12 @@ pub(crate) struct Session<'a> {
     pub prs: &'a [Pr],
 }
 
+/// Whether a session's agent is one whose hooks record it, turn by turn (`crate::hook::Harness`).
+fn hooked(harness: &str) -> bool {
+    let name = harness.split(':').next().unwrap_or_default();
+    crate::hook::Harness::ALL.iter().any(|h| h.name() == name)
+}
+
 /// The window's sessions, summed by person.
 #[derive(Default)]
 pub(crate) struct Tally {
@@ -161,8 +167,11 @@ impl Tally {
             r.went_well += ok as u64;
         }
         if let Some(x) = s.stepped {
-            r.graded += x.sessions;
-            r.stepped_in += x.corrected + x.interrupts + x.mid_turn;
+            // Once, however many parts it was kept in. A chat app's says nothing of it: no hook heard the person there.
+            if x.sessions > 0 && s.harness.is_some_and(hooked) {
+                r.graded += 1;
+                r.stepped_in += x.corrected + x.interrupts + x.mid_turn;
+            }
             r.lookups += x.lookups;
             r.lookups_again += x.lookups_again;
         }

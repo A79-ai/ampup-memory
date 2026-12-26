@@ -286,6 +286,7 @@ start.
 | `AMPUP_MEMORY_TRACE_ORGS` | With `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`: trace only the calls made for these orgs (comma-separated). What a call is sent and answers reaches whoever reads the traces, so a server serving many orgs names the ones whose calls may go there. Unset: every call. |
 | `AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL` | The file `ampup-memory deployment enroll` wrote, by which the deployment reports counts and conditions, never memory, to its control plane. Unset: it reports nothing. |
 | `AMPUP_MEMORY_TELEMETRY=off` | Send and write no telemetry. |
+| `AMPUP_MEMORY_PRICES=off` | Price what agents used from the built-in list alone. Otherwise a server (never a personal, local one) reads OpenRouter's public list of model prices when it starts and once a day after: a plain request that says nothing of your org, its models or its use. Where it can't be reached, the built-in list stands. |
 | `AMPUP_MEMORY_TELEMETRY_MIRROR` | A copy of each report sent, with the spool beside it (`telemetry.jsonl` beside the credential). |
 | `AMPUP_MEMORY_TELEMETRY_INTERVAL_SECS` (60), `AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS` (3600) | How often the deployment reports its state (5 at least), and counts what it holds (60 at least). |
 | `AMPUP_MEMORY_BYOK=on` | The deployment's model calls run on the customer's own key: their tokens and answers are counted as such. |

@@ -349,7 +349,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         "days": days,
         "since": since,
         "method": "holdout-v2",
-        "priced_as": crate::pricing::PRICED_AS,
+        "priced_as": crate::pricing::priced_as(),
         "state": match (share, arms[1], cost_empty) {
             (s, 0, _) if s <= 0.0 => "off",
             (_, _, true) => "waiting",

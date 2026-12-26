@@ -538,7 +538,7 @@ const COLS: { id: string; name: string; tip?: string; num?: boolean }[] = [
   { id: "kept", name: "Kept", num: true, tip: "Merged and not undone later, of the PRs merged or closed" },
   { id: "green", name: "CI first time", num: true, tip: "Merged PRs whose CI passed on the first push" },
   { id: "stepped", name: "Stepped in", num: true, tip: "Corrections and interruptions for each session" },
-  { id: "plan", name: "Plan used", num: true, tip: "How much of the plan's longest limit is used; of two plans, the one used most" },
+  { id: "plan", name: "Plan", num: true, tip: "Each agent's plan as their machine has it, and how much of its longest limit is used where the agent says" },
   { id: "last", name: "Last used", num: true },
 ];
 
@@ -647,8 +647,16 @@ function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: Vi
                   {cols.some((c) => c.id === "green") && rate(s.green, pc, (s.green ?? 1) < 0.5)}
                   {rate(s.stepped, (x) => x.toFixed(2), stepsInMore(s, mid))}
                   {cols.some((c) => c.id === "plan") && (
-                    <td className={`tu-n${(planOf(p, view.on.harness)?.used ?? 0) >= HOT ? " tu-weak" : ""}`}>
-                      {planOf(p, view.on.harness) ? `${planOf(p, view.on.harness)!.used}%` : "—"}
+                    <td className="tu-n tu-c-plan">
+                      {p.plans
+                        .filter((x) => !view.on.harness || x.agent === view.on.harness)
+                        .map((x) => (
+                          <span key={x.agent} title={`${x.agent}${x.per && x.used != null ? `: ${x.used}% of the ${x.per} limit` : ""}`}>
+                            {x.agent.replace(/ Code$/, "")} {x.plan}
+                            {x.used != null && <b className={x.used >= HOT ? "tu-weak" : undefined}> {x.used}%</b>}
+                          </span>
+                        ))}
+                      {!p.plans.length && "—"}
                     </td>
                   )}
                   <td className="tu-n">{ago(p.lastAt)}</td>

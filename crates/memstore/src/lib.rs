@@ -144,6 +144,7 @@ pub mod trace_queues;
 pub mod trace_replay;
 pub mod trace_scores;
 pub mod trace_sets;
+mod traced_usage;
 pub mod train_data;
 pub mod transcribe;
 pub mod transcripts;

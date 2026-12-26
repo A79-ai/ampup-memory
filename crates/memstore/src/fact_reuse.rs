@@ -632,7 +632,7 @@ async fn work_out(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         "since": since,
         "method": "reuse-v1",
         "read_as": READ_AS,
-        "priced_as": crate::pricing::PRICED_AS,
+        "priced_as": crate::pricing::priced_as(),
         "asked": priced(&asked, &p),
         "recall": priced(&unasked, &p),
         "by_kind": by_kind.iter().map(|(k, s)| (k.clone(), priced(s, &p))).collect::<serde_json::Map<_, _>>(),

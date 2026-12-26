@@ -387,6 +387,33 @@ pub fn own_session<'a>(org: &str, doc: &'a str, acl: &'a [String]) -> Option<(&'
         .then_some((owner, session))
 }
 
+/// Whose Claude Code session document `doc`, read by `acl`, is of, where a personal key of theirs sent it to `org`:
+/// [`own_session`], or in an org that keeps its members' traces to themselves, one of `keys` (the org's, by name) that
+/// is theirs. An org's own key says nothing of who ran what it sends, whoever it names as the reader. The first is the
+/// server's own word on whose the session is, so it outlasts the key; the second is read off the key, so once that is
+/// revoked nothing says whose they were.
+pub fn sent_by<'a>(
+    org: &str,
+    keys: &BTreeMap<String, memstore_core::people::directory::ServiceKey>,
+    doc: &str,
+    acl: &'a [String],
+) -> Option<&'a str> {
+    let [reader] = acl else {
+        return None;
+    };
+    let owner = reader.strip_prefix("user:")?;
+    if own_session(org, doc, acl).is_some() {
+        return Some(owner);
+    }
+    let mut at = doc.strip_prefix("otel/")?.split('/');
+    let (key, service, session, copy) = (at.next()?, at.next()?, at.next()?, at.next()?);
+    (service == CLAUDE_CODE
+        && session != "spans"
+        && keys.get(key).and_then(|k| k.owner.as_deref()) == Some(owner)
+        && copy == copy_of(&format!("key:{org}/{key} to {reader}")))
+    .then_some(owner)
+}
+
 /// A Claude Code session's spans (OTLP JSON, as stored) as a kept transcript's paragraphs
 /// ([`memstore_client::hook::paragraphs`]), in the order they happened: what was asked and answered, each
 /// tool's call and what it returned (memory's own tools', a reference to what they named). Nothing else a span says is in it: not the account, the organization or the
@@ -885,10 +912,21 @@ fn calls<'a>(
     conv: &'a str,
 ) -> impl Iterator<Item = crate::otel_calls::CallRow> + 'a {
     let has_calls = spans.iter().any(Span::is_call);
+    let of_call = |s: &Span| s.attr("gen_ai.tool.call.id");
+    // Claude Code's tool span ends well however its tool did: the span of its running, inside it, says it failed.
+    let failed: HashSet<String> = spans
+        .iter()
+        .filter(|s| s.error.is_some())
+        .filter_map(of_call)
+        .collect();
     spans
         .iter()
         .filter(move |s| s.is_counted(has_calls) || s.is_tool())
-        .map(move |s| s.call(service, conv))
+        .map(move |s| {
+            let mut row = s.call(service, conv);
+            row.error |= s.is_tool() && of_call(s).is_some_and(|id| failed.contains(&id));
+            row
+        })
 }
 
 /// Spans of no conversation as the body of an `agent_trace` episode: by trace, each a tree of its spans with

@@ -162,6 +162,10 @@ enum Cmd {
     Telemetry {
         #[arg(value_enum)]
         switch: Option<memstore_client::init::telemetry::Switch>,
+        /// With `on`: only the numbers (models, tools, tokens, cost, timings), never prompts, answers or what tools
+        /// were given and returned
+        #[arg(long)]
+        numbers_only: bool,
     },
     /// The settings that set AmpUp Memory up for everyone in a company, to paste into Claude Code's managed settings
     /// (claude.ai: Organization settings > Claude Code > Managed settings): the plugin, your org, and Claude Code's
@@ -170,6 +174,10 @@ enum Cmd {
         /// Leave Claude Code's OpenTelemetry export out
         #[arg(long)]
         no_telemetry: bool,
+        /// Send only its numbers (models, tools, tokens, cost, timings), never prompts, answers or what tools were
+        /// given and returned
+        #[arg(long, conflicts_with = "no_telemetry")]
+        numbers_only: bool,
     },
     /// The headers Claude Code's OpenTelemetry export sends (its `otelHeadersHelper`, as `init` sets it): your
     /// personal ingest key for the org, as JSON
@@ -414,10 +422,14 @@ async fn run() -> Result<()> {
             })
             .await
         }
-        Cmd::Telemetry { switch } => memstore_client::init::telemetry::run(switch).await,
-        Cmd::ManagedSettings { no_telemetry } => {
-            memstore_client::init::telemetry::managed_settings(!no_telemetry)
-        }
+        Cmd::Telemetry {
+            switch,
+            numbers_only,
+        } => memstore_client::init::telemetry::run(switch, numbers_only).await,
+        Cmd::ManagedSettings {
+            no_telemetry,
+            numbers_only,
+        } => memstore_client::init::telemetry::managed_settings(!no_telemetry, numbers_only),
         Cmd::OtelHeaders {
             server,
             org,
