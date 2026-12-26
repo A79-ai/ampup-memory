@@ -50,7 +50,30 @@ const NAMED: usize = 20;
 /// is. With a part asked for (offset, limit, around, window, whole), only the newest episode, in that part;
 /// else the newest few that fit in a page together, and the others' ids. Facts and episodes are looked for in
 /// every scope read.
+///
+/// Where nothing is found and this server's list of a scope's fact files was past the staleness window, it is looked for
+/// once more in the list being read behind it, [`REPLAN_WAIT`] at most: a search may show a new note, read apart, before
+/// the facts it gave are in the list. An id the caller may not read waits as one that names nothing does.
 pub(super) async fn of_facts(
+    reads: &Reads,
+    store: &Store,
+    who: &Principal,
+    args: &Value,
+    id: &str,
+) -> Result<Option<String>> {
+    let behind = store.facts_plans_behind(reads.sessions().map(|s| s.scope()));
+    let found = of_facts_held(reads, store, who, args, id).await?;
+    if found.is_some() || !store.facts_replanned(&behind, REPLAN_WAIT).await {
+        return Ok(found);
+    }
+    of_facts_held(reads, store, who, args, id).await
+}
+
+/// How long [`of_facts`] waits for a later list of facts before it says there is nothing.
+const REPLAN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`of_facts`], in the facts as this server holds them.
+async fn of_facts_held(
     reads: &Reads,
     store: &Store,
     who: &Principal,
