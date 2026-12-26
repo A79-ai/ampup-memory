@@ -2451,16 +2451,18 @@ impl Store {
     /// their author), the facts citing any of those episodes, the backfilled quotes of those facts, the
     /// closures those episodes are evidence for, the episodes' bodies and the namespace's search indexes.
     pub async fn forget_in(&self, ns: &str, user: &str) -> Result<Forgotten> {
-        self.forget_in_with(ns, user, false).await
+        self.forget_in_with(ns, user, false, &HashSet::new()).await
     }
 
-    /// [`Self::forget_in`], and with `sole_reader` also the episodes no one but `user` may read (every entry of
-    /// their ACL names them), whoever wrote them: what a platform ingested for one of its users is theirs.
+    /// [`Self::forget_in`], and the traces their own keys sent (`copies`, [`crate::otel_spans::own_copies`]), with the
+    /// spans and calls read through them; and with `sole_reader` also the episodes no one but `user` may read (every
+    /// entry of their ACL names them), whoever wrote them: what a platform ingested for one of its users is theirs.
     pub async fn forget_in_with(
         &self,
         ns: &str,
         user: &str,
         sole_reader: bool,
+        copies: &HashSet<String>,
     ) -> Result<Forgotten> {
         let _losing = crate::Losing::of(ns);
         self.sweep_rewrites(ns).await?;
@@ -2604,7 +2606,11 @@ impl Store {
             crate::PERSONAL_ADVICE_SOURCE,
             crate::auth::acl::norm_id(user.trim())
         );
-        let authored = |source: &str| crate::remembered_by(source, user) || source == mine;
+        let authored = |source: &str| {
+            crate::remembered_by(source, user)
+                || source == mine
+                || crate::otel_spans::is_copy(source, copies)
+        };
         // Every entry names them: `user:<id>` as the ACL holds it.
         let only_theirs = |acl: &str| {
             let entries = crate::split_list(acl);
@@ -5894,10 +5900,13 @@ pub async fn forget_user(
         let mut total = Forgotten::default();
         // A platform's user: what it ingested for them alone is theirs too.
         let sole_reader = actor.via.platform.is_some();
+        // The traces their own keys sent, by every key they ever had here: those the removal above revoked, and those
+        // revoked before (they left earlier, or this forget is run again), are in the directory's log alone.
+        let copies = crate::otel_spans::own_copies(&store.directory_events().await?, o, &user);
         let mut stopped = Ok(());
         for ns in store.org_namespaces(o).await? {
             still(&Directory::fresh(store).await?)?;
-            match store.forget_in_with(&ns, &user, sole_reader).await {
+            match store.forget_in_with(&ns, &user, sole_reader, &copies).await {
                 Ok(n) => total.add(&n),
                 Err(e) => {
                     stopped = first_error(stopped, &ns, e);

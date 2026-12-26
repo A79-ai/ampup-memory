@@ -3219,6 +3219,55 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     };
     written("carol@acme.com", 2);
     written("bob@acme.com", 1);
+    // The traces her own personal keys send, to her alone, name her nowhere in their source: one key she holds until the
+    // forget below takes her out of acme (and stops there, so the one that finishes it finds no key of hers), and one
+    // she revoked before. Beside them, what Bob's personal key sent, and what the org's own key sent to Carol alone.
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 86_400;
+    for (who, name, session, trace, said) in [
+        (&carol, "carol_laptop", "s-xqownlaptop", "d1", "xqownlaptop"),
+        (&carol, "carol_old", "s-xqownold", "d2", "xqownold"),
+        (&bob, "bob_laptop", "s-xqownbobs", "d3", "xqownbobs"),
+    ] {
+        let key = format!("msk_{}{name}", uuid::Uuid::new_v4().simple());
+        let change = json!({"op": "create_key", "org": "acme", "name": name, "role": "ingest", "personal": true,
+                            "key": key, "expires_at": expires});
+        let (status, body) = post(&format!("{s}/admin?org=acme"), who, &change).await;
+        assert_eq!(status, 200, "{body}");
+        // Their agent's account is another than who they are here: the key says whose it is.
+        let export = spans_of(
+            session,
+            &trace.repeat(16),
+            &[(&trace.repeat(8), "someone@example.com", said)],
+        );
+        let (status, body) = post(&format!("{s}/v1/traces"), &key, &export).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let revoke = json!({"op": "revoke_key", "org": "acme", "name": "carol_old"});
+    let (status, body) = post(&format!("{s}/admin?org=acme"), &carol, &revoke).await;
+    assert_eq!(status, 200, "{body}");
+    let r = CLIENT
+        .post(format!("{s}/v1/traces?org=acme"))
+        .bearer_auth(traces_key)
+        .header("x-memstore-readers", "user:carol@acme.com")
+        .body(
+            spans_of(
+                "s-xqorgsent",
+                &"d4".repeat(16),
+                &[("d4d4d4d4d4d4d4d4", "carol@acme.com", "xqorgsent")],
+            )
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    for t in ["xqownlaptop", "xqownold", "xqownbobs", "xqorgsent"] {
+        assert!(!in_files(t).is_empty(), "{t} never stored");
+    }
     // Acme's admin is demoted as she forgets Carol: right after the directory takes Carol out of acme, before
     // anything of hers is deleted. The forget stops there, refused, and says how to finish it: Carol is out of
     // acme, nothing of hers is deleted, and no tombstone is left. Made an admin again, Alice runs it again below,
@@ -3239,7 +3288,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         body.contains("may not forget") && body.contains("run the forget again"),
         "{body}"
     );
-    for t in carol_tags.iter().chain(&["xqgovsource", "xqcarolprefix"]) {
+    for t in carol_tags
+        .iter()
+        .chain(&["xqgovsource", "xqcarolprefix", "xqownlaptop"])
+    {
         assert!(!in_files(t).is_empty(), "{t} deleted by a demoted admin");
     }
     assert!(
@@ -3733,14 +3785,24 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             "{t} listed for bob right after the forget: {text}"
         );
     }
+    // Nothing of the traces her own keys sent is left, by the key she revoked before either; Bob's, and what the org's
+    // key sent, stay.
+    for t in ["xqownlaptop", "xqownold"] {
+        assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t} is left");
+    }
+    for t in ["xqownbobs", "xqorgsent"] {
+        assert!(!in_files(t).is_empty(), "{t} went with her");
+    }
+    assert!(trace_of(&bob, &"d3".repeat(16)).await.contains("xqownbobs"));
     let done: Value = serde_json::from_str(&body).unwrap();
     // Her eight notes with the records of what she was served before the last four, both parts of her advice trace,
     // her session transcript's three versions of two parts (the two she forgot too), the part she wrote and forgot
     // of the session whose spans name Bob too, her session's conversation so far, the two kept of the session that
     // searched her turns, and the two parts of the conversation her hook's Stops sent (0 to 2, which she forgot, and 2
     // to 4). Of what was deleted by its source: three parts of another session's conversation (0 to 2 and 2 to 4,
-    // deleted, and 4 to 6, sent after) and two of its transcript (0 to 4, deleted, and 4 to 9, sent after).
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 28, "{body}");
+    // deleted, and 4 to 6, sent after) and two of its transcript (0 to 4, deleted, and 4 to 9, sent after). And the
+    // two sessions' traces her own keys sent.
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 30, "{body}");
     // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), a1's lens fact drawn
     // from her note, and her eight notes' own (each note is a fact citing it alone). The sentences she forgot go with
     // them: the fact's, and the one she forgot before any fact was drawn from it.

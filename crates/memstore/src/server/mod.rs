@@ -7094,16 +7094,13 @@ async fn ingest_traces(
     // conversation the same sender sent before to the same readers has its late spans (a root that ended last) read
     // through that conversation's episode; to other readers, they are listed as any span of no conversation is.
     // A member's own key in an org that opens its members' traces: the member, whichever key of theirs it is, so
-    // what they sent is known as theirs to open and to delete ([`crate::otel::own_writer`]).
+    // what they sent is known as theirs to open and to delete ([`crate::otel_spans::own_writer`]).
     let writer = match key.and_then(|k| Some((k, k.owner.as_deref()?))) {
-        Some((k, owner)) if opens => crate::otel::own_writer(&k.org, owner),
-        _ => crate::otel::writer(
-            &match key {
-                Some(k) => format!("key:{}/{}", k.org, k.name),
-                None => format!("caller:{actor}"),
-            },
-            meta,
-        ),
+        Some((k, owner)) if opens => crate::otel_spans::own_writer(&k.org, owner),
+        _ => match key {
+            Some(k) => crate::otel_spans::key_writer(&k.org, &k.name, &meta.readers),
+            None => crate::otel_spans::writer(&format!("caller:{actor}"), &meta.readers),
+        },
     };
     // A span this sender stored before (an exporter's retry, or the same span again in a batch grouped otherwise) is
     // the same span: it is left out, so it is neither stored nor counted twice.
