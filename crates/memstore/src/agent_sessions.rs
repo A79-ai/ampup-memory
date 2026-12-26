@@ -44,7 +44,7 @@
 //! - **A row's PRs** (`pull_requests`): each PR its parts opened or pushed to, once, and where it stands
 //!   ([`pr_state`]); `prs` is how many.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -842,6 +842,7 @@ pub async fn run(
     };
     let narrow = Narrow::of(req)?;
     let asked = Asked {
+        among: None,
         everyone,
         harness: harness.map(String::from),
         user,
@@ -887,7 +888,11 @@ pub async fn run(
 /// What a request asks for, checked, but the page: what [`Whole`] is worked out for.
 #[derive(Debug)]
 struct Asked {
+    /// Every person's, not the reader's own alone; of `among` alone where it is given.
     everyone: bool,
+    /// A team's people (`directory::user_id`), whose sessions alone are read: nothing of anyone else's reaches the
+    /// answer, not a name it lists.
+    among: Option<BTreeSet<String>>,
     harness: Option<String>,
     user: Option<String>,
     days: u64,
@@ -948,11 +953,21 @@ static OWN: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
             .sized("team_usage_own", Whole::bytes)
     });
 
+/// Teams' people's sessions, as [`team_usage`]'s `members_of` asks for them: kept apart too, so an admin going from
+/// team to team pushes out neither.
+static TEAMS: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::new(16)
+            .however_old()
+            .sized("team_usage_teams", Whole::bytes)
+    });
+
 /// The answer to `/browse {op: "team_usage", days?, automated?}` ([`crate::team_usage`]): what each person's sessions
 /// used and how they went, over the last `days` (30). Everyone's for a memory's admin (`of: "everyone"`), exactly
 /// where `agent_sessions` lists everyone's ([`Reader::every_session`]); the reader's own alone for anyone else
-/// (`of: "you"`), whatever the request says: it names no person and no `whose`, so there is nothing to refuse and
-/// nothing to widen. A person's sessions alone unless `automated` is true (a program's alone).
+/// (`of: "you"`): it names no person and no `whose`. `members_of` names a team: its people's alone, wherever they
+/// worked in the org's memory (`of: "team"`), for that team's admins and the org's ([`Reader::teams`]), refused to
+/// anyone else. `may` says which of these the reader may ask for. A person's sessions alone unless `automated` is true (a program's alone).
 ///
 /// It is the [`Whole`] a page of everyone's sessions is read from, so an admin's read shares that kept answer and
 /// makes no second pass over the log.
@@ -978,9 +993,20 @@ pub async fn team_usage(
             ));
         }
     };
+    let team = match &req["members_of"] {
+        Value::Null => None,
+        v => Some(
+            v.as_str()
+                .and_then(|name| reader.teams.iter().find(|t| t.name == name))
+                .ok_or_else(|| {
+                    bad("only a team's admins, and the org's, read its people's usage, while the org shows its people's activity")
+                })?,
+        ),
+    };
     let asked = Asked {
-        // Never the request's to say.
-        everyone: reader.every_session,
+        // Never the request's to say: a team it names is one the server let this reader read.
+        everyone: reader.every_session || team.is_some(),
+        among: team.map(|t| t.people.clone()),
         harness: None,
         user: None,
         days,
@@ -991,6 +1017,12 @@ pub async fn team_usage(
         .await?
         .usage
         .clone();
+    if let Some(t) = team {
+        usage["of"] = json!("team");
+        usage["team"] = json!(t.name);
+    }
+    usage["may"] = json!({"everyone": reader.every_session,
+                          "teams": reader.teams.iter().map(|t| &t.name).collect::<Vec<_>>()});
     // What people's own machines sent ([`crate::local_usage`]), read apart from the kept answer: a machine's send
     // then costs no one a second pass over the log. Never beside a program's sessions alone, and only while the org
     // takes it: turned off, what was sent before is no longer shown.
@@ -1000,7 +1032,13 @@ pub async fn team_usage(
     };
     if takes && !automated {
         let rows = store.usage_days(session.scope()).await?;
-        crate::local_usage::add_to(&mut usage, rows, reader.every_session, reader.who.user());
+        let me = crate::auth::acl::norm_id(reader.who.user());
+        crate::local_usage::add_to(&mut usage, rows, |person| match team {
+            Some(t) => t
+                .people
+                .contains(&crate::people::directory::user_id(person)),
+            None => reader.every_session || person == me,
+        });
     }
     Ok(usage)
 }
@@ -1054,9 +1092,10 @@ async fn whole_kept(
     );
     let lag = asked.everyone;
     // A reader's own of every agent is only [`team_usage`]'s to ask: `agent_sessions` names an agent for those.
-    let kept: &crate::kept_answers::Kept<Whole> = match asked.everyone || asked.harness.is_some() {
-        true => &WHOLE,
-        false => &OWN,
+    let kept: &crate::kept_answers::Kept<Whole> = match (&asked.among, &asked.harness) {
+        (Some(_), _) => &TEAMS,
+        (None, None) if !asked.everyone => &OWN,
+        _ => &WHOLE,
     };
     let (store2, session2, who, every) = (
         store.clone(),
@@ -1068,6 +1107,7 @@ async fn whole_kept(
         let reader = Reader {
             who: &who,
             every_session: every,
+            teams: &[],
         };
         whole(&store2, &session2, reader, &asked).await
     })
@@ -1111,6 +1151,7 @@ async fn whole(
 ) -> Result<Whole> {
     let Asked {
         everyone,
+        among,
         harness,
         user,
         days,
@@ -1131,7 +1172,11 @@ async fn whole(
     // conversation.
     let mut by: BTreeMap<String, Vec<&Logged>> = BTreeMap::new();
     for l in log.iter().map(|l| &**l) {
-        if (!everyone && crate::auth::acl::norm_id(&l.asker) != me) || !shown(l, harness) {
+        let theirs = match among {
+            Some(people) => people.contains(&crate::people::directory::user_id(&l.asker)),
+            None => everyone || crate::auth::acl::norm_id(&l.asker) == me,
+        };
+        if !theirs || !shown(l, harness) {
             continue;
         }
         let key = l

@@ -72,6 +72,9 @@ function read<T>(
 export const keptBrowse = <T>(req: Record<string, unknown>, sel: Selection) =>
   kept.get(keyOf("browse", req, sel)) as T | undefined;
 
+/** Drops what `browse(req, sel)` last answered: the reader was refused it since. */
+export const dropBrowse = (req: Record<string, unknown>, sel: Selection) => void kept.delete(keyOf("browse", req, sel));
+
 export const browse = <T>(req: Record<string, unknown>, sel: Selection) =>
   read<T>("browse", req, sel);
 export const me = <T>(sel: Selection) => call<T>(sel, "me");

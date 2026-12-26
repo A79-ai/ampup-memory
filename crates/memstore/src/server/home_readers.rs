@@ -400,7 +400,11 @@ async fn prime_whole_log(state: &Arc<State>, scope: &Scope, readers: &[Split], p
             let _running = crate::running::running(format!("prime {scope}: a reader's Overview"));
             let store = state.store.read().unwrap().clone();
             let every_session = every_session(&store, scope, who, via, false).await;
-            let reader = crate::browse::Reader { who, every_session };
+            let reader = crate::browse::Reader {
+                who,
+                every_session,
+                teams: &[],
+            };
             let reads = std::slice::from_ref(q);
             match crate::kept_answers::ahead(replay_reads(state, &store, scope, reader, via, reads))
                 .await
@@ -1368,7 +1372,11 @@ async fn remake(
                 |&(who, via, reads, id, named)| async move {
                     // No one written down reads as a superuser.
                     let every_session = every_session(store, scope, who, via, false).await;
-                    let reader = crate::browse::Reader { who, every_session };
+                    let reader = crate::browse::Reader {
+                        who,
+                        every_session,
+                        teams: &[],
+                    };
                     let made = match pass {
                         0 => beside_home(state, store, scope, reader, via, reads, true)
                             .await
@@ -1426,6 +1434,7 @@ async fn list_readers(state: &Arc<State>, scope: &Scope) -> Result<usize> {
         let reader = crate::browse::Reader {
             who: &who,
             every_session,
+            teams: &[],
         };
         keys.insert(home::listed(state, scope, reader, &via, false).await);
     }
@@ -1541,6 +1550,7 @@ async fn make_ahead(state: &Arc<State>, scope: &Scope) -> Result<(usize, usize, 
         let reader = crate::browse::Reader {
             who: &who,
             every_session,
+            teams: &[],
         };
         match beside_home(state, &store, scope, reader, &via, &reads, true).await {
             Ok((_, n)) => made += n,
@@ -1676,7 +1686,11 @@ pub(super) async fn prime_readers(
             let _running = crate::running::running(format!("prime {scope}: a reader's Home"));
             let store = state.store.read().unwrap().clone();
             let every_session = every_session(&store, scope, who, via, false).await;
-            let reader = crate::browse::Reader { who, every_session };
+            let reader = crate::browse::Reader {
+                who,
+                every_session,
+                teams: &[],
+            };
             home::prime(state, scope, reader, via, false).await
         }))
         .await;
@@ -1712,7 +1726,11 @@ pub(super) async fn prime_readers(
                         crate::running::running(format!("prime {scope}: a reader's reads"));
                     let store = state.store.read().unwrap().clone();
                     let every_session = every_session(&store, scope, who, via, false).await;
-                    let reader = crate::browse::Reader { who, every_session };
+                    let reader = crate::browse::Reader {
+                        who,
+                        every_session,
+                        teams: &[],
+                    };
                     if listings {
                         crate::kept_answers::ahead(replay_reads(
                             state, &store, scope, reader, via, last,

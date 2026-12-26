@@ -190,7 +190,10 @@ lists nothing for a note the caller may not read; with `"person": "*"`, each per
 they went: tokens and list-price cost by day, model, repository and agent (`use`), sessions, outcomes, corrections and
 tool calls by day, repository and agent (`runs`), pull requests, most-called tools and kinds of task, never a prompt or
 code. It is everyone's (`"of": "everyone"`) for the org's admins while the org shows its people's activity, and the
-caller's own alone (`"of": "you"`) for anyone else, whatever the request says. Where the org takes `POST /usage/local`,
+caller's own alone (`"of": "you"`) for anyone else. `"members_of": "<team>"` asks for one team's people's (`"of": "team"`):
+their use wherever they worked in the org's memory, for that team's admins (`team admin`) and the org's, while the org
+shows its people's activity, refused with a 400 to anyone else. The team's people are those added to it by name, not
+those only an email domain or a provider's group admits. `may` (`{"everyone", "teams"}`) says which the caller may ask for. Where the org takes `POST /usage/local`,
 a person also has `work`, `skills` and `plans`, and their machine's count of what their agents used stands in place of their
 sessions' over the days it covers, unless the sessions counted more. A person's sessions alone, unless
 `"automated": true` asks for a program's. A path is a JSON array of segments:

@@ -492,6 +492,7 @@ async fn full_kept(
             let reader = Reader {
                 who: &who,
                 every_session: every,
+                teams: &[],
             };
             full(&store2, &session2, reader, &want2, limit, since()).await
         },
@@ -614,6 +615,7 @@ pub async fn again_after_changes(store: impl Fn() -> std::sync::Arc<Store>) {
                 let reader = Reader {
                     who: &a.who,
                     every_session: a.every_session,
+                    teams: &[],
                 };
                 let again = async {
                     let session =
@@ -1473,6 +1475,7 @@ mod tests {
             let reader = Reader {
                 who: &who,
                 every_session,
+                teams: &[],
             };
             lesson(&note(key), None, &runs, &trails, user, reader, 12, 0).unwrap()["served_in"]
                 .clone()

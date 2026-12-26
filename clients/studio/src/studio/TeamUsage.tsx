@@ -53,6 +53,8 @@ import {
   usageLink,
   useOf,
   useUsage,
+  whoseLink,
+  type Whose,
   useView,
   type Book,
   type Dim,
@@ -99,8 +101,40 @@ const narrowedBy = (on: Narrowed) => Object.keys(on).length > 0;
 
 /* ---------- The header the pages share ---------- */
 
-/** `whose`: whose usage it is, for an admin to switch between their own and everyone's. */
-function Top({ b, v, unit, whose, children }: { b?: Book; v: View; unit: Unit; whose?: "you" | "everyone"; children: React.ReactNode }) {
+/** Whose usage the page shows: the reader's own, everyone's (an org admin's), or a team's people's (its admins', and
+ * the org's). Nothing for a member, who has only their own. */
+function WhoseSwitch({ may, on }: { may: Book["may"]; on: Whose }) {
+  const all: [string, string, Whose][] = [
+    ["you", "You", "you"],
+    ...(may.everyone ? [["everyone", "Everyone", "everyone"] as [string, string, Whose]] : []),
+    ...may.teams.map((t): [string, string, Whose] => [`team:${t}`, t, { team: t }]),
+  ];
+  if (all.length < 2) return null;
+  const at = typeof on === "object" ? `team:${on.team}` : on;
+  const go = (id: string) => id !== at && goTo(whoseLink(all.find(([x]) => x === id)![2]));
+  if (all.length < 4) return <Seg label="Whose" items={all.map(([id, name]) => [id, name])} on={at} set={go} />;
+  return (
+    <Menu label={all.find(([id]) => id === at)?.[1] ?? "Whose"}>
+      {(close) =>
+        all.map(([id, name]) => (
+          <Choice
+            key={id}
+            on={id === at}
+            go={() => {
+              close();
+              go(id);
+            }}
+          >
+            {name}
+          </Choice>
+        ))
+      }
+    </Menu>
+  );
+}
+
+/** `whose`: whose usage it is, for whoever may switch. */
+function Top({ b, v, unit, whose, children }: { b?: Book; v: View; unit: Unit; whose?: Whose; children: React.ReactNode }) {
   const agents = b?.names.harness ?? [];
   const chips = (["model", "repo"] as const).flatMap((d) => (v.on[d] ? [[d, v.on[d]] as const] : []));
   return (
@@ -141,17 +175,7 @@ function Top({ b, v, unit, whose, children }: { b?: Book; v: View; unit: Unit; w
             )}
           </Menu>
         )}
-        {whose && (
-          <Seg
-            label="Whose"
-            items={[
-              ["you", "You"],
-              ["everyone", "Everyone"],
-            ]}
-            on={whose}
-            set={(w) => w !== whose && goTo(usageLink(undefined, undefined, false, w === "you"))}
-          />
-        )}
+        {whose && b && <WhoseSwitch may={b.may} on={whose} />}
         <Seg
           label="Period"
           items={[
@@ -815,34 +839,34 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
   );
 }
 
-/** Team usage: everyone's, for the org's admins. */
+/** Everyone's usage, for the org's admins, or one team's people's (`?of=<team>`), for that team's admins too. */
 export function TeamUsage({ sel }: { sel: Selection }) {
   const v = useView();
-  const got = useUsage(sel, v.days);
+  const got = useUsage(sel, v.days, v.of);
   const b = got.book;
   // The period before, in an answer twice as long, read once the page's own is in: it adds the changes alone.
   const corners = useCorners(b);
-  const { book: before } = useUsage(sel, v.days * 2, b?.of === "everyone");
+  const { book: before } = useUsage(sel, v.days * 2, v.of, !!b && b.of !== "you");
   const unit = unitOf(v, b);
   const f = useMemo(() => (b ? filterOf(b, v.on) : {}), [b, v.on]);
   const mineOnly = b?.of === "you";
   return (
     <div className="studio tu">
-      <Top b={mineOnly ? undefined : b} v={v} unit={unit} whose={mineOnly ? undefined : "everyone"}>
+      <Top b={mineOnly ? undefined : b} v={v} unit={unit} whose={mineOnly ? undefined : v.of ? { team: v.of } : "everyone"}>
         <h1>Usage</h1>
-        <p>{b && !mineOnly ? `${n0(sum(b.people, (p) => p.sessions))} agent sessions by ${b.people.length} ${b.people.length === 1 ? "person" : "people"}` : "What your team's agents use, and how it goes"}</p>
+        <p>{b && !mineOnly ? `${n0(sum(b.people, (p) => p.sessions))} agent sessions by ${b.people.length} ${b.people.length === 1 ? "person" : "people"}${b.team ? ` in ${b.team}` : ""}` : "What your team's agents use, and how it goes"}</p>
       </Top>
       <Waiting got={got}>
         {!b ? null : mineOnly ? (
-          <EmptyState title={sel.team ? "Usage is counted for the whole org" : "People's activity is off for this org"}>
+          <EmptyState title="Only your own usage is shown to you">
             <p>
-              {sel.team ? "Pick the org's memory, not a team's, to see everyone's." : "Admins see no one else's usage until an owner turns activity on in the org's settings."}{" "}
+              The org&apos;s admins see everyone&apos;s, and a team&apos;s admins its people&apos;s, while the org&apos;s activity setting is on.{" "}
               <a href="#/usage">See your own</a>
             </p>
           </EmptyState>
         ) : !b.people.length ? (
           <EmptyState title={`No agent sessions in the last ${v.days} days`}>
-            <p>Usage appears here once your team&apos;s coding agents have the AmpUp Memory plugin.</p>
+            <p>{b.team ? `None of the people in ${b.team} used one with the AmpUp Memory plugin.` : <>Usage appears here once your team&apos;s coding agents have the AmpUp Memory plugin.</>}</p>
           </EmptyState>
         ) : (
           <>
@@ -1038,8 +1062,8 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
   const say = show(unit);
   const a = sideOf(own ? "You" : p.name, [p], f, b);
   const other = vs && sideOf(vs.name, [vs], f, b);
-  // Only the team's admins are answered with a team to be measured against.
-  const mid = useMemo(() => (b.of === "everyone" ? medianOf(b.people.map((x) => sideOf(x.name, [x], f, b))) : undefined), [b, f]);
+  // Only an admin is answered with others to be measured against.
+  const mid = useMemo(() => (b.of !== "you" ? medianOf(b.people.map((x) => sideOf(x.name, [x], f, b))) : undefined), [b, f]);
   const known = mid && FIGURES.some((m) => mid[m.id] != null) ? mid : undefined;
   const whole = (x: Person): number[] => {
     const d = new Array<number>(b.days).fill(0);
@@ -1172,10 +1196,10 @@ const PersonHead = ({ b, p, title, side, sub }: { b: Book; p: Person; title: str
  */
 export function PersonUsage({ sel, person, me }: { sel: Selection; person?: string; me?: string }) {
   const v = useView();
-  const got = useUsage(sel, v.days);
+  const own = !person;
+  const got = useUsage(sel, v.days, own ? undefined : v.of);
   const b = got.book;
   const [vsId] = useOption("vs");
-  const own = !person;
   const corners = useCorners(b);
   // A member is answered with themselves alone, however their id is spelled.
   const p = b?.people.find((x) => same(x.user, person ?? me)) ?? (own && b?.of === "you" ? b.people[0] : undefined);
@@ -1192,11 +1216,11 @@ export function PersonUsage({ sel, person, me }: { sel: Selection; person?: stri
     <div className="studio tu" ref={top}>
       {!own && (
         <nav className="tu-crumb">
-          <a href={usageLink()}>← Everyone</a>
-          <a href={`#/sessions?${new URLSearchParams({ show: "all", user: person })}`}>Sessions →</a>
+          <a href={usageLink()}>← {v.of ?? "Everyone"}</a>
+          {b?.may.everyone && <a href={`#/sessions?${new URLSearchParams({ show: "all", user: person })}`}>Sessions →</a>}
         </nav>
       )}
-      <Top b={b} v={v} unit={unit} whose={own && b?.of === "everyone" ? "you" : undefined}>
+      <Top b={b} v={v} unit={unit} whose={own ? "you" : undefined}>
         {b && p ? (
           <div className="tu-heads">
             <PersonHead b={b} p={p} title={own ? "Your usage" : p.name} side="a" />
@@ -1217,11 +1241,11 @@ export function PersonUsage({ sel, person, me }: { sel: Selection; person?: stri
           <h1>{own ? "Your usage" : person}</h1>
         )}
       </Top>
-      {own && <p className="tu-note">Your org&apos;s admins can see this too while the org shows them its people&apos;s activity. Prompts and code are not part of it.</p>}
+      {own && <p className="tu-note">Your org&apos;s admins, and the admins of your teams, can see this too while the org shows them its people&apos;s activity. Prompts and code are not part of it.</p>}
       <Waiting got={got}>
         {!b ? null : !p ? (
           <EmptyState title={own ? `No agent sessions in the last ${v.days} days` : `No sessions of theirs in the last ${v.days} days`}>
-            <p>{own ? "Your usage appears here once your coding agent runs with the AmpUp Memory plugin." : b.of === "you" ? "This org keeps its people's activity to themselves." : "Try a longer period."}</p>
+            <p>{own ? "Your usage appears here once your coding agent runs with the AmpUp Memory plugin." : b.of === "you" ? "You're shown your own usage alone here." : "Try a longer period."}</p>
           </EmptyState>
         ) : (
           <>

@@ -106,6 +106,15 @@ impl Ep {
 pub struct Reader<'a> {
     pub who: &'a Principal,
     pub every_session: bool,
+    /// The teams whose people's usage they may read together (`team_usage`'s `members_of`), and nothing else of theirs:
+    /// the server decides, for that op alone. Empty wherever it wasn't asked.
+    pub teams: &'a [UsageTeam],
+}
+
+/// One of the org's teams, and its people as the directory holds them (`directory::user_id`).
+pub struct UsageTeam {
+    pub name: String,
+    pub people: std::collections::BTreeSet<String>,
 }
 
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
@@ -266,6 +275,7 @@ pub async fn run(
                     let reader = Reader {
                         who: &who,
                         every_session: every,
+                        teams: &[],
                     };
                     crate::connector_answers::run(&store, &scope, reader, days).await
                 },
@@ -276,7 +286,7 @@ pub async fn run(
         // the reader's own alone.
         "agent_sessions" => crate::agent_sessions::run(store, session, reader, req).await,
         // What each person's sessions used and how they went (`crate::team_usage`): everyone's for a memory's
-        // admin, the reader's own alone for anyone else.
+        // admin, a team's people's for that team's admin who names it, the reader's own alone for anyone else.
         "team_usage" => crate::agent_sessions::team_usage(store, session, reader, req).await,
         // What it learned, lesson by lesson, with where each came from and where it was served (`/lessons`).
         "lessons" => crate::lessons::run(store, session, reader, req).await,
@@ -800,6 +810,7 @@ async fn entities_kept(
                 let reader = Reader {
                     who: &who,
                     every_session: every,
+                    teams: &[],
                 };
                 let narrow = Narrow::default();
                 let listing = match ls(

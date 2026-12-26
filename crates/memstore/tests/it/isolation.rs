@@ -1500,6 +1500,130 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             "acme's admin with activity {activity}: {raw}"
         );
     }
+    // A team's admin reads its people's totals (`members_of`), wherever they worked, and nothing else of anyone's: not
+    // another team's, nor someone outside it by name or figure, nor a session. bob runs a1 (carol's); dan is a2's.
+    let (status, raw) = local(person("dan@acme.com"), "acme", sent("xqdanskill")).await;
+    assert_eq!(status, 200, "dan sends his: {raw}");
+    // A session of his too, by an agent no one else runs.
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &person("dan@acme.com"),
+        "start_session",
+        json!({"harness": "xqdanagent", "question": "fix the build"}),
+    )
+    .await;
+    let (text, failed) = tool_text(&raw);
+    assert!(!failed, "{raw}");
+    let dans = serde_json::from_str::<Value>(&text).unwrap()["session_id"].clone();
+    let (_, raw) = mcp_call(
+        s,
+        "/hook?org=acme",
+        &person("dan@acme.com"),
+        "end_session",
+        json!({"session_id": dans, "transcript": "User: fix the build", "outcome": "fixed"}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    flush_sessions(dir.path()).await;
+    let start = Instant::now();
+    loop {
+        let (_, raw) = usage(person("alice@acme.com"), Value::Null).await;
+        if raw.contains("xqdanagent") && raw.contains("xqdanskill") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the org's admin doesn't read dan's usage: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let a1 = |op: &str, who: &str| json!({"op": op, "org": "acme", "team": "a1", "users": [who]});
+    let leads = |on: bool| json!({"op": "set_team_admin", "org": "acme", "team": "a1", "user": "bob@acme.com", "admin": on});
+    let of = |team: &str| json!({"members_of": team});
+    admin(s, a1("add_to_team", "bob@acme.com")).await;
+    let (status, raw) = usage(person("bob@acme.com"), of("a1")).await;
+    assert!(
+        status == 400 && !raw.contains("carol@acme.com"),
+        "a team's member read its people's usage: {status} {raw}"
+    );
+    admin(s, leads(true)).await;
+    let (status, raw) = usage(person("bob@acme.com"), of("a1")).await;
+    assert!(
+        status == 200
+            && raw.contains("\"of\":\"team\"")
+            && usage_of(&raw, "carol@acme.com")
+            && raw.contains("xqcarolskill")
+            && raw.contains("xqbobskill"),
+        "a1's admin reads its people's usage: {status} {raw}"
+    );
+    for outside in ["dan@acme.com", "xqdanskill", "xqdanagent"] {
+        assert!(!raw.contains(outside), "a1's admin read {outside}: {raw}");
+    }
+    let (status, raw) = usage(person("bob@acme.com"), Value::Null).await;
+    assert!(
+        status == 200
+            && raw.contains("\"of\":\"you\"")
+            && raw.contains(r#"{"everyone":false,"teams":["a1"]}"#)
+            && !raw.contains("carol@acme.com"),
+        "a1's admin's own: {status} {raw}"
+    );
+    let (status, raw) = everyones(person("bob@acme.com"), json!("carol@acme.com")).await;
+    assert!(
+        (400..500).contains(&status) && !raw.contains(agent_mark),
+        "a1's admin read carol's sessions: {status} {raw}"
+    );
+    let (status, raw) = usage(person("alice@acme.com"), of("a1")).await;
+    assert!(
+        status == 200 && raw.contains("xqcarolskill") && !raw.contains("xqdanskill"),
+        "the org's admin reads a1's: {status} {raw}"
+    );
+    for (what, bearer, team) in [
+        ("a1's admin, a2's", person("bob@acme.com"), "a2"),
+        ("a1's admin, no team's", person("bob@acme.com"), "nosuch"),
+        ("a member", person("carol@acme.com"), "a1"),
+        ("another team's member", person("dan@acme.com"), "a1"),
+        ("another org's member", person("erin@globex.com"), "a1"),
+        ("another org's admin", person("gary@globex.com"), "a1"),
+        ("a reader key", a_reader.clone(), "a1"),
+        ("an ingest key", a_ingest.clone(), "a1"),
+        ("another org's key", b_writer.clone(), "a1"),
+    ] {
+        let (status, raw) = usage(bearer, of(team)).await;
+        assert!(
+            (400..500).contains(&status) && !raw.contains("xq") && !raw.contains("@acme.com"),
+            "{what}: {status} {raw}"
+        );
+    }
+    // Someone who leaves the team is out at once; so is its admin once they are not, or the org keeps its people's
+    // activity to themselves.
+    admin(s, a1("remove_from_team", "carol@acme.com")).await;
+    let (status, raw) = usage(person("bob@acme.com"), of("a1")).await;
+    assert!(
+        status == 200 && raw.contains("xqbobskill") && !raw.contains("carol"),
+        "a1's admin read someone who left: {status} {raw}"
+    );
+    admin(s, a1("add_to_team", "carol@acme.com")).await;
+    let activity =
+        |on: bool| json!({"op": "set_settings", "org": "acme", "settings": {"activity": on}});
+    for (off, on) in [
+        (activity(false), activity(true)),
+        (leads(false), leads(true)),
+    ] {
+        admin(s, off.clone()).await;
+        let (status, raw) = usage(person("bob@acme.com"), of("a1")).await;
+        assert!(
+            status == 400 && !raw.contains("carol"),
+            "read after {off}: {status} {raw}"
+        );
+        admin(s, on).await;
+    }
+    admin(s, a1("remove_from_team", "bob@acme.com")).await;
+    let (status, raw) = usage(person("bob@acme.com"), of("a1")).await;
+    assert!(
+        status == 400 && !raw.contains("carol"),
+        "read after leaving the team: {status} {raw}"
+    );
     // Turned off, what was sent is shown to no one.
     for on in [false, true] {
         admin(

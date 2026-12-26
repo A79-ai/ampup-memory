@@ -616,7 +616,8 @@ pub struct Org {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub team_settings: BTreeMap<String, Settings>,
     /// Each team's admins (`set_team_admin`): members of the team who also change its own context and decide what
-    /// its reviews propose for it ([`Directory::is_team_admin`]), nothing else of the org's. Leaving the team, or the
+    /// its reviews propose for it ([`Directory::is_team_admin`]), and read its people's usage totals while the org
+    /// shows its people's activity, nothing else of the org's. Leaving the team, or the
     /// org, ends it; a team deleted and made again starts with none.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub team_admins: BTreeMap<String, BTreeSet<String>>,
@@ -3883,7 +3884,8 @@ impl Directory {
 
     /// Whether `user` is an admin of `org`'s team `team` (`set_team_admin`), signed in as themselves: a person, not a
     /// key, in the team now (however they are: by name, a group or a domain) and no viewer of the org. A team admin
-    /// changes only the team's own context and decides its context proposals; an org admin may do that anyway.
+    /// changes only the team's own context and decides its context proposals, and reads only its people's usage totals
+    /// (`/browse {op: "team_usage", members_of}`); an org admin may do that anyway.
     pub fn is_team_admin(&self, user: &str, via: &SignIn, org: &str, team: &str) -> bool {
         if via.key.is_some() || !via.person {
             return false;
