@@ -3924,7 +3924,11 @@ pub async fn text_rows(store: &Store, scope: &Scope) -> Result<TextRows> {
         "occurred_at",
         "about",
         "text",
-    ])?;
+    ])?
+    // Read no further ahead than a few batches, as the other whole scans of an index: Lance's default is 2 GiB
+    // against object storage, and every row here has its text.
+    .batch_size(1024)
+    .io_buffer_size(64 << 20);
     let mut batches = scan.try_into_stream().await?;
     let mut ids: HashMap<String, u32> = HashMap::new();
     let mut seen: HashSet<(u32, i32)> = HashSet::new();
