@@ -49,6 +49,7 @@ const CLEARING_PROP: &str = "memstore.clearing-files";
 /// stops a delete; a table of a file or two is over a quarter with one stray, and is left to the other checks
 /// ([`Store::delete_of`]).
 const FEW: usize = 20;
+const TOO_MANY: &str = "over a quarter of its data files are unnamed";
 
 /// How many files are deleted between two looks at the writer lease.
 const BATCH: usize = 50;
@@ -82,6 +83,35 @@ pub struct Unnamed {
     pub younger: usize,
     /// Tables where more than a quarter of the data files are unnamed.
     pub over_a_quarter: usize,
+    /// The files [`Store::delete_unnamed`] would take, whether or not it is on: at most these, as it looks at each
+    /// table and its catalog again first.
+    pub would_delete: Share,
+    /// Those it would take but for the tables with too many unnamed ([`FEW`]), which it leaves whole.
+    pub left_over_a_quarter: LeftWhole,
+}
+
+/// Some of the files counted.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct Share {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+impl Share {
+    fn add(&mut self, l: &Leftover) {
+        for f in l.deletable() {
+            self.files += 1;
+            self.bytes += f.bytes;
+        }
+    }
+}
+
+/// The files of tables left whole, and which tables.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct LeftWhole {
+    #[serde(flatten)]
+    pub share: Share,
+    pub tables: Vec<String>,
 }
 
 impl Unnamed {
@@ -153,9 +183,27 @@ impl Leftover {
         self.over_a_quarter && self.strays() > FEW
     }
 
+    /// The files of the forms the delete takes.
+    fn deletable(&self) -> impl Iterator<Item = &File> {
+        self.files.iter().filter(|f| f.deletable())
+    }
+
+    /// Why the delete leaves every file of the table, by what the count found. None: it goes on to its other checks.
+    fn left_whole(&self) -> Option<&'static str> {
+        let meta = self.table.metadata();
+        // No sequence numbers, so a save couldn't tell that its files were cleared.
+        if meta.format_version() == iceberg::spec::FormatVersion::V1 {
+            return Some("a table of the first format");
+        }
+        if (meta.partition_specs_iter()).any(|s| !s.is_unpartitioned()) {
+            return Some("a partitioned table");
+        }
+        self.too_many().then_some(TOO_MANY)
+    }
+
     /// Whether the delete has anything to do with it.
     pub fn to_do(&self) -> bool {
-        due(&self.table).is_some() || self.files.iter().any(File::deletable)
+        due(&self.table).is_some() || self.deletable().next().is_some()
     }
 }
 
@@ -306,6 +354,15 @@ impl Unnamed {
                 return false;
             }
             Ok(Ok((t, left))) => {
+                match left.left_whole() {
+                    None => self.would_delete.add(&left),
+                    Some(TOO_MANY) => {
+                        self.left_over_a_quarter.share.add(&left);
+                        let name = ident.name().to_string();
+                        self.left_over_a_quarter.tables.push(name);
+                    }
+                    Some(_) => {}
+                }
                 found(left);
                 self.tables += 1;
                 self.bytes += t.bytes;
@@ -520,7 +577,7 @@ impl Store {
         for l in &found {
             let ident = l.table.identifier();
             let mut gone = Unnamed::default();
-            if l.files.iter().any(File::deletable) {
+            if l.deletable().next().is_some() {
                 let r = self.delete_of(l, tables, until, &mut gone);
                 let e = match tokio::time::timeout_at(until.into(), r).await {
                     Ok(Ok(())) => None,
@@ -580,20 +637,9 @@ impl Store {
         gone: &mut Unnamed,
     ) -> Result<()> {
         let ident = l.table.identifier();
-        let meta = l.table.metadata();
-        // No sequence numbers, so a save couldn't tell that its files were cleared.
-        anyhow::ensure!(
-            meta.format_version() != iceberg::spec::FormatVersion::V1,
-            NotCounted("a table of the first format")
-        );
-        anyhow::ensure!(
-            (meta.partition_specs_iter()).all(|s| s.is_unpartitioned()),
-            NotCounted("a partitioned table")
-        );
-        anyhow::ensure!(
-            !l.too_many(),
-            NotCounted("over a quarter of its data files are unnamed")
-        );
+        if let Some(why) = l.left_whole() {
+            return Err(NotCounted(why).into());
+        }
         let props = l.table.file_io().config().props().clone();
         let at = |t: &Table| located(t.metadata().location().trim_end_matches('/'), &props);
         let loc = at(&l.table);
@@ -629,8 +675,9 @@ impl Store {
             }
         }
         let passes: Vec<String> = passes(&table).collect();
-        let files: Vec<&File> = (l.files.iter())
-            .filter(|f| f.deletable() && listed.contains(&f.path))
+        let files: Vec<&File> = l
+            .deletable()
+            .filter(|f| listed.contains(&f.path))
             .filter(|f| !now.files.contains(&f.path) && !theirs.contains(&f.path))
             .filter(|f| !passes.iter().any(|p| f.path.starts_with(p)))
             .collect();
