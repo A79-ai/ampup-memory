@@ -245,8 +245,9 @@ is refused (403), and everything else here goes on answering, forgetting include
 tables every other write shares, and a hosted catalog limits those: BigLake takes 5 updates of a table every 10 seconds.
 There (`AMPUP_MEMORY_PLATFORM=gcp`) a server sends 4 and lets appends use a quarter of them, so that they can't keep
 other writes from landing: one append every 10 seconds, for everyone on that server.
-More than that waits up to 20 seconds for its turn, then gets the `503` below. While other writes take the whole rate no
-append lands, and the `503` can take over a minute. Elsewhere, as on a local store, appends aren't held.
+More than that waits up to 20 seconds for its turn, then gets the `503` below. One that others keep landing before gives up
+after about 30: while other writes take the whole rate, no append lands. **Don't turn it on against a hosted catalog** until
+appends no longer commit one by one. Elsewhere, as on a local store, appends aren't held.
 
 `POST /turns` keeps up to 200 messages (2 MB, 256 KB each; 32 MB a session) at the end of the session
 `session_id` of `app`, which starts with its first. The server numbers them 1, 2, 3 with no gap, whichever server takes

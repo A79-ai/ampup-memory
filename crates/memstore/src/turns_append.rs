@@ -60,6 +60,8 @@ const TRIES: u32 = 8;
 const FORGET_TRIES: u32 = 40;
 /// How long an append waits for its turn, at its session and where the catalog limits a table's updates.
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+/// After how long an append sends nothing more: it had its turn, and others kept landing first.
+const GIVES_UP: std::time::Duration = std::time::Duration::from_secs(30);
 const ROLES: [&str; 3] = ["user", "assistant", "tool"];
 
 /// The session kept changing under this write, and nothing was kept: to be sent again.
@@ -752,7 +754,7 @@ pub async fn append(store: &Store, scope: &Scope, by: &Writer<'_>, args: &Value)
         .await
         .map_err(|_| Busy)?;
     let (mut attempt, mut slot) = (0, None);
-    while attempt < TRIES {
+    while attempt < TRIES && started.elapsed() < GIVES_UP {
         let record = Record::read(store, scope, by.who, &app, &session).await?;
         let source = record.source(by.signed, &app, &session, repo);
         if record.forgotten() {
@@ -829,7 +831,7 @@ pub async fn append(store: &Store, scope: &Scope, by: &Writer<'_>, args: &Value)
             }
             let deleted = Some((source.as_str(), deleted));
             let landing = record.land(store, by.who, &blocks, &[], Same::Appended, deleted);
-            match loads::appending(landing).await? {
+            match loads::appending(started + GIVES_UP, landing).await? {
                 Checked::Committed => {}
                 Checked::Refused => return Err(gone(by.who)),
                 Checked::Changed => {
