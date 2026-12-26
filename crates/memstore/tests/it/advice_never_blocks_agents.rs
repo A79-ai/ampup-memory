@@ -4,6 +4,7 @@
 //! it picked, rather than answering "still being looked up". A hook's call (one that fits the advice to its
 //! context, `max_chars`) still waits for the advice.
 
+use crate::local_serve::bound;
 use std::time::{Duration, Instant};
 
 use memstore::server::{Options, serve_with};
@@ -154,16 +155,13 @@ async fn an_agents_session_opens_before_its_advice_is_routed() {
         .commit(&Scope::Org, "test", &[skill, index], &[])
         .await
         .unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec!["team-a".to_string()],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog),
             writes_here: true,
             ..Default::default()

@@ -2,6 +2,7 @@
 //! signed JWTs, episodes written through the store the way the app's writer would, membership pushed to
 //! `/closure` the way Slack join/leave events would be.
 
+use crate::local_serve::{bound, free_port};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,14 +41,6 @@ fn token_auth() -> TokenAuth {
     TokenAuth::new(Some(&keys.to_string()), Some(jwt)).unwrap()
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// A store on a local catalog, served over HTTP with token auth. The server shares the store's catalog.
 async fn start() -> Env {
     start_with(None).await
@@ -81,12 +74,13 @@ async fn serve_on(
     dir: tempfile::TempDir,
 ) -> Env {
     let catalog = store.catalog();
-    let port = free_port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog),
             index_base: Some(store.index_base().to_string()),
             token_auth: Some(auth),

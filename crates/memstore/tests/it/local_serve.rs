@@ -35,6 +35,14 @@ pub(crate) fn free_port() -> u16 {
     panic!("no free port in {LOW}-{}", LOW + SPAN - 1)
 }
 
+/// A port already bound, and its number, for a server started in this process: it takes the listener
+/// (`Options::listener`), so nothing else can take the port in between.
+pub(crate) fn bound() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
 /// The real binary, serving `dir` on `port`.
 pub(crate) struct Server(Child);
 

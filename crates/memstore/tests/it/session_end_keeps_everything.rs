@@ -1,6 +1,7 @@
 //! A session's end is never refused for what it carries: an outcome past the entry's 2,000 characters ends the
 //! session, the entry keeps its start and the session's episode keeps it whole.
 
+use crate::local_serve::bound;
 use std::time::{Duration, Instant};
 
 use memstore::server::{Options, serve_with};
@@ -62,16 +63,13 @@ async fn serve() -> (tempfile::TempDir, Store, u16) {
         .unwrap();
     let store = Store::new(catalog.clone());
     store.ensure_scope(&Scope::Org).await.unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (listener, port) = bound();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec!["team-a".to_string()],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog),
             writes_here: true,
             ..Default::default()

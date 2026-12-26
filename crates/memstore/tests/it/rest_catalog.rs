@@ -35,6 +35,7 @@
 //! Glue over S3), against a stand-in for AWS that answers both at `AMPUP_MEMORY_TEST_REST_URI`, such as moto
 //! (`moto_server -p 5055`, a bucket made first). The catalog's own purges are then the engine's, through Glue.
 
+use crate::local_serve::free_port;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -221,14 +222,6 @@ fn fresh(what: &str) -> String {
     format!("{what}{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// A `memstore serve` process; killed when dropped, its log printed if the test failed.
 struct Server {
     url: String,
@@ -363,11 +356,11 @@ fn id_token(issuer: &str, user: &str) -> String {
 /// The identity provider's public side, in this process: OpenID discovery and its signing key. The servers,
 /// other processes, fetch it over HTTP.
 async fn start_idp() -> String {
-    let port = free_port();
-    let issuer = format!("http://127.0.0.1:{port}");
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let issuer = format!("http://127.0.0.1:{port}");
     let iss = issuer.clone();
     tokio::spawn(async move {
         loop {
@@ -457,10 +450,10 @@ async fn stand_in(
     + Sync
     + 'static,
 ) -> String {
-    let port = free_port();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
+    let port = listener.local_addr().unwrap().port();
     let upstream = upstream.trim_end_matches('/').to_string();
     let refuse = Arc::new(refuse);
     tokio::spawn(async move {
