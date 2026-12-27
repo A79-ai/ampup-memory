@@ -27,7 +27,9 @@ type Use = {
   output: number;
   calls: number;
 };
-type Day = { use: Map<string, Use>; work: Map<string, { turns: number; tokens: number }>; skills: Map<string, number> };
+type Work = { agent: string; kind: string; turns: number; tokens: number };
+type Skill = { agent: string; name: string; turns: number };
+type Day = { use: Map<string, Use>; work: Map<string, Work>; skills: Map<string, Skill> };
 
 /** The agents the client's hooks name otherwise (`Harness::session_name`, crates/memstore-client/src/hook.rs). */
 const AGENTS: Record<string, string> = { claude: "claude-code", "kilo-code": "kilo", "cursor-agent": "cursor" };
@@ -43,10 +45,18 @@ function repoOf(path: string): string | undefined {
   return origin ? originRepoName(origin) : undefined;
 }
 
-function work(d: Day, kind: string) {
-  let w = d.work.get(kind);
-  if (!w) d.work.set(kind, (w = { turns: 0, tokens: 0 }));
+function work(d: Day, agent: string, kind: string) {
+  const key = `${agent}\n${kind}`;
+  let w = d.work.get(key);
+  if (!w) d.work.set(key, (w = { agent, kind, turns: 0, tokens: 0 }));
   return w;
+}
+
+function skill(d: Day, agent: string, name: string) {
+  const key = `${agent}\n${name}`;
+  let s = d.skills.get(key);
+  if (!s) d.skills.set(key, (s = { agent, name, turns: 0 }));
+  return s;
 }
 
 async function days(first: string) {
@@ -68,6 +78,9 @@ async function days(first: string) {
     for (const session of project.sessions) {
       for (const turn of session.turns) {
         const skills = new Set<string>();
+        // A turn is one agent's: its session's.
+        const by = turn.assistantCalls[0]?.provider ?? "";
+        const whose = AGENTS[by] ?? by;
         for (const c of turn.assistantCalls) {
           const d = day(c.timestamp);
           // Claude Code's own stand-ins for a reply name no model.
@@ -94,14 +107,14 @@ async function days(first: string) {
           // A record of tokens beside a call already counted is no call of its own.
           u.calls += c.supplementaryAccounting ? 0 : (c.requestCount ?? 1);
           // Its tokens on its own day, as `use` has them; the turn itself on the day it began.
-          work(d, turn.category).tokens += one.input + one.cache_write + one.cache_read + one.output;
+          work(d, agent, turn.category).tokens += one.input + one.cache_write + one.cache_read + one.output;
           for (const s of c.skills) skills.add(s);
         }
         const d = turn.assistantCalls.length ? day(turn.timestamp) : undefined;
         if (!d) continue;
         // The part of a turn that went on in another project is not a turn of its own.
-        work(d, turn.category).turns += turn.projectContinuation ? 0 : 1;
-        for (const s of skills) d.skills.set(s, (d.skills.get(s) ?? 0) + 1);
+        work(d, whose, turn.category).turns += turn.projectContinuation ? 0 : 1;
+        for (const s of skills) skill(d, whose, s).turns += 1;
       }
     }
   }
@@ -110,8 +123,8 @@ async function days(first: string) {
     .map(([key, d]) => ({
       day: key,
       use: [...d.use.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.model.localeCompare(b.model) || (a.repo ?? "").localeCompare(b.repo ?? "")),
-      work: [...d.work].map(([kind, w]) => ({ kind, ...w })).sort((a, b) => a.kind.localeCompare(b.kind)),
-      skills: [...d.skills].map(([name, turns]) => ({ name, turns })).sort((a, b) => a.name.localeCompare(b.name)),
+      work: [...d.work.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.kind.localeCompare(b.kind)),
+      skills: [...d.skills.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.name.localeCompare(b.name)),
     }));
 }
 

@@ -17,6 +17,7 @@ import {
   DayChart,
   Face,
   Flow,
+  HowTip,
   Menu,
   Mini,
   Panel,
@@ -25,6 +26,7 @@ import {
   along,
   colour,
   dayName,
+  n0,
   pc,
   pc1,
   seriesOf,
@@ -62,6 +64,7 @@ import {
   type Loaded,
   type Narrowed,
   type Person,
+  type Plan,
   type Side,
   type Unit,
   type View,
@@ -71,15 +74,25 @@ import "./learned.css";
 import "./usage.css";
 
 const TIPS = {
-  spend: "What the tokens would cost at list price. It isn't your bill: most seats are on a plan. A model with no list price is left out.",
+  spend: "What the tokens would cost at the models' public prices. It isn't a bill: most seats are on a plan. A model with no list price is left out.",
   tools: "How often agents called each tool, from each person's 12 most called. What an app calls to run itself, such as its task list, is left out.",
-  work: "Worked out on each person's machine from what each turn did. Every agent, whatever the page is narrowed to.",
-  skills: "How many turns loaded each skill. Every agent, whatever the page is narrowed to.",
-  plan: "How much of each plan's longest limit is used (a week's, for most), as the agent last wrote it down. Codex does; Claude Code doesn't tell other programs, so its plans show a dash.",
-  kinds: "What the sessions were about, from each person's 5 most frequent kinds of task.",
+  work: "Worked out on each person's machine from what each turn did. It can be narrowed to one agent, not to a model or repo.",
+  skills: "How many turns loaded each skill, worked out on each person's machine. It can be narrowed to one agent, not to a model or repo.",
+  plan: "How much of each plan's longest limit is used (a week's, for most), as the agent last wrote it down. Codex does. Claude Code doesn't tell other programs, so only its plan's name is shown.",
+  kinds: "What the sessions were about, in groups, from each person's 5 most frequent tasks. Hover over a group to see the tasks in it.",
+  models: "Which models answered, by the tokens each used or what they cost at list price.",
+  repos: "Which git repository the work was in, by tokens or their list price. A repository is named only once a session of theirs with the plugin was in it.",
+  agents: "Which coding agent the work was done in, by tokens or their list price.",
+  tokens: "Everything the models read and wrote: input, output, and what was read from or written to the cache. Rereading a long conversation from the cache is most of it.",
+  average: "The period's total divided by its days, days with no use among them.",
+  busiest: "The day with the highest total.",
+  active: "People with a session, or any tokens used, in the period.",
+  sessions: "Conversations with an agent. One picked up again later is the same session.",
+  merged: "Pull requests merged that an agent session opened or pushed to. One that several sessions touched counts once.",
+  looks: "Figures well outside the rest of the team's, with enough work behind them to mean something. A place to ask, not a verdict.",
+  last: "When they last took a step in an agent session.",
 };
 const LEAST = "At least this: some of their sessions haven't said what they used, and their machine hasn't sent its own count yet";
-const n0 = (v: number) => Math.round(v).toLocaleString();
 const same = (a: string | undefined, b: string | undefined) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 const goTo = (link: string) => {
   location.hash = link;
@@ -134,13 +147,14 @@ function WhoseSwitch({ may, on }: { may: Book["may"]; on: Whose }) {
 }
 
 /** `whose`: whose usage it is, for whoever may switch. */
-function Top({ b, v, unit, whose, children }: { b?: Book; v: View; unit: Unit; whose?: Whose; children: React.ReactNode }) {
+function Top({ b, v, unit, whose, act, children }: { b?: Book; v: View; unit: Unit; whose?: Whose; act?: React.ReactNode; children: React.ReactNode }) {
   const agents = b?.names.harness ?? [];
   const chips = (["model", "repo"] as const).flatMap((d) => (v.on[d] ? [[d, v.on[d]] as const] : []));
   return (
     <header className="tu-top">
       <div className="tu-title">{children}</div>
       <div className="tu-filters">
+        {act}
         {chips.map(([d, name]) => (
           <button key={d} type="button" className="tu-chip" onClick={() => v.narrow(d)} aria-label={`Remove ${name}`}>
             {name} <span aria-hidden>×</span>
@@ -188,7 +202,7 @@ function Top({ b, v, unit, whose, children }: { b?: Book; v: View; unit: Unit; w
         <Seg
           label="Unit"
           items={[
-            ["spend", "Spend"],
+            ["spend", "List price"],
             ["tokens", "Tokens"],
           ]}
           on={unit}
@@ -199,7 +213,7 @@ function Top({ b, v, unit, whose, children }: { b?: Book; v: View; unit: Unit; w
   );
 }
 
-/** The unit picked; with none picked, spend, or tokens where nothing used has a price. */
+/** The unit picked; with none picked, list price, or tokens where nothing used has a price. */
 const unitOf = (v: View, b?: Book): Unit =>
   v.unit ?? (b && total(b.people, {}, "tokens") > 0 && total(b.people, {}, "spend") === 0 ? "tokens" : "spend");
 
@@ -254,7 +268,7 @@ function LeftOut({ b, ps, f, unit, error }: { error?: Error; b: Book; ps: Person
   const old = Date.now() - b.at / 1000 > 3_600_000;
   const says = [
     (old || error) && `These figures are from ${ago(b.at)}${error ? ", and couldn't be read again" : ""}.`,
-    share > 0 && `Spend leaves out ${listed(models)}, ${pc(share)} of the tokens: no list price is known for ${models.length === 1 ? "it" : "them"}.`,
+    share > 0 && `The list price leaves out ${listed(models)}, ${pc(share)} of the tokens: no list price is known for ${models.length === 1 ? "it" : "them"}.`,
     told < all && `Tokens are known for ${n0(told)} of ${n0(all)} sessions, so totals are at least this: the rest ran before the plugin counted them, or haven't ended.`,
     b.scripts > 0 && ps.length === b.people.length && `${n0(b.scripts)} ${b.scripts === 1 ? "session" : "sessions"} opened by scripts and test runs ${b.scripts === 1 ? "isn't" : "aren't"} counted.`,
   ].filter((x): x is string => typeof x === "string");
@@ -290,14 +304,21 @@ function toolRows(ps: Person[], vs?: Person): Row[] {
   }));
 }
 function kindRows(ps: Person[]): Row[] {
-  const by = new Map<string, Row & { v: number }>();
+  // By group, whose names are short; the tasks in each, most first, on hover.
+  const by = new Map<string, { v: number; tasks: Map<string, number> }>();
   for (const p of ps)
     for (const k of p.kinds) {
-      const e = by.get(k.key) ?? { name: k.situation || k.category || k.key, title: k.situation, v: 0 };
+      const name = k.category || k.situation || k.key;
+      const e = by.get(name) ?? { v: 0, tasks: new Map<string, number>() };
       e.v += k.sessions;
-      by.set(k.key, e);
+      if (k.situation && k.situation !== name) e.tasks.set(k.situation, (e.tasks.get(k.situation) ?? 0) + k.sessions);
+      by.set(name, e);
     }
-  return [...by.values()];
+  return [...by].map(([name, e]) => ({
+    name,
+    v: e.v,
+    title: [...e.tasks].sort((a, b) => b[1] - a[1]).map(([t, n]) => `${t} (${n0(n)})`).join("\n") || undefined,
+  }));
 }
 /** What people's machines sent, by type of work or skill. */
 function sentRows(ps: Person[], k: "work" | "skills", vs?: Person): Row[] {
@@ -320,48 +341,69 @@ const planOf = (p: Person, agent?: string) =>
   p.plans.filter((x) => x.used != null && (!agent || x.agent === agent)).sort((x, y) => y.used! - x.used!)[0];
 const HOT = 90;
 
-/** Everyone's plans as columns, most used first. */
+/** Why a plan has no figure: its limit started over since the agent wrote it down, or the agent never says. */
+const unsaid = (s: Plan) => (s.per ? "Limit started over since it last said" : "Doesn't say how much is used");
+
+/** Everyone's plans: how much is used as columns, most first, then the plans that don't say, counted by name. */
 function Plans({ b, agent }: { b: Book; agent?: string }) {
-  const all = b.people
-    .flatMap((p) => p.plans.map((s) => ({ p, s })))
-    .filter((x) => !agent || x.s.agent === agent)
-    .sort((x, y) => (y.s.used ?? -1) - (x.s.used ?? -1));
-  const told = all.filter((x) => x.s.used != null);
+  const all = b.people.flatMap((p) => p.plans.map((s) => ({ p, s }))).filter((x) => !agent || x.s.agent === agent);
+  const told = all.filter((x) => x.s.used != null).sort((x, y) => y.s.used! - x.s.used!);
+  const rest = new Map<string, { plan: string; why: string; who: string[] }>();
+  for (const { p, s } of all.filter((x) => x.s.used == null)) {
+    const plan = [s.agent, s.plan].filter(Boolean).join(" ");
+    const row = rest.get(plan + unsaid(s)) ?? { plan, why: unsaid(s), who: [] };
+    row.who.push(p.name);
+    rest.set(plan + unsaid(s), row);
+  }
   return (
     <div className="tu-cell">
       <h2>
-        Plan used
+        {told.length ? "Plan used" : "Plans"}
         <InfoTip label="About plans">{TIPS.plan}</InfoTip>
       </h2>
-      <div className="tu-two">
-        <div>
-          <b className="tu-big">{told.length ? `${Math.round(sum(told, (x) => x.s.used!) / told.length)}%` : "—"}</b>
-          <span>
-            {told.length ? `${told.length === 1 ? "the one plan that says" : `average of the ${told.length} plans that say`}, from ${new Set(told.map((x) => x.p)).size} of ${b.people.length} people` : "No plan here says how much is used"}
-          </span>
-        </div>
-      </div>
-      <div className="tu-seats">
-        {all.slice(0, 14).map(({ p, s }) => (
-          <a
-            key={p.user + s.agent}
-            href={usageLink(p.user)}
-            title={`${p.name}, ${s.agent}${s.plan ? ` ${s.plan}` : ""}: ${s.used == null ? "not reported" : `${s.used}%`}`}
-            className={s.used == null ? "tu-unsaid" : s.used >= HOT ? "tu-hot" : ""}
-          >
-            <span>
-              <i style={{ height: `${Math.min(100, s.used ?? 0)}%` }} />
-            </span>
-            {p.initials}
-          </a>
-        ))}
-      </div>
-      {all.length > 14 && <p className="tu-small">and {all.length - 14} more, in the team below</p>}
+      {told.length > 0 && (
+        <>
+          <div className="tu-two">
+            <div>
+              <b className="tu-big">{Math.round(sum(told, (x) => x.s.used!) / told.length)}%</b>
+              <span>
+                {told.length === 1 ? "the one plan that says" : `average of the ${told.length} plans that say`}, from {new Set(told.map((x) => x.p)).size} of {b.people.length} people
+              </span>
+            </div>
+          </div>
+          <div className="tu-seats">
+            {told.slice(0, 14).map(({ p, s }) => (
+              <a
+                key={p.user + s.agent}
+                href={usageLink(p.user)}
+                title={`${p.name}, ${s.agent}${s.plan ? ` ${s.plan}` : ""}: ${s.used}%`}
+                className={s.used! >= HOT ? "tu-hot" : ""}
+              >
+                <span>
+                  <i style={{ height: `${Math.min(100, s.used!)}%` }} />
+                </span>
+                {p.initials}
+              </a>
+            ))}
+          </div>
+          {told.length > 14 && <p className="tu-small">and {told.length - 14} more, in the team below</p>}
+        </>
+      )}
+      {rest.size > 0 && (
+        <ul className="tu-plan-rest">
+          {[...rest.values()].map((x) => (
+            <li key={x.plan + x.why} title={x.who.join(", ")}>
+              <b>{x.plan}</b> {x.who.length} {x.who.length === 1 ? "person" : "people"}
+              <small>{x.why}</small>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
 
-/** A person's plans, each as a bar. */
+/** A person's plans, each with a bar where the agent says how much is used. */
 const PlanRows = ({ p, named }: { p: Person; named?: boolean }) => (
   <>
     {p.plans.map((s) => (
@@ -370,13 +412,17 @@ const PlanRows = ({ p, named }: { p: Person; named?: boolean }) => (
           <b>{s.agent}</b> {s.plan}
           {named && `, ${p.name}`}
         </span>
-        <span>{s.used == null ? "Not reported" : `${s.used}%${s.per ? ` of the ${s.per} limit` : ""}`}</span>
-        <span className={`tu-plan-bar${(s.used ?? 0) >= HOT ? " tu-hot" : ""}`}>
-          <i style={{ width: `${Math.min(100, s.used ?? 0)}%` }} />
-        </span>
+        {s.used != null && (
+          <>
+            <span>{`${s.used}%${s.per ? ` of the ${s.per} limit` : ""}`}</span>
+            <span className={`tu-plan-bar${s.used >= HOT ? " tu-hot" : ""}`}>
+              <i style={{ width: `${Math.min(100, s.used)}%` }} />
+            </span>
+          </>
+        )}
         <small>
           {s.used == null
-            ? "This agent doesn't say how much of the plan is used."
+            ? `${unsaid(s)}.`
             : s.resets
               ? `Starts over ${new Date(s.resets / 1000).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" })}.`
               : `As of ${ago(s.at)}.`}
@@ -390,11 +436,23 @@ const PlanRows = ({ p, named }: { p: Person; named?: boolean }) => (
 const Whole = ({ v }: { v: View }) => (narrowedBy(v.on) ? <span className="tu-aside">All sessions, {v.days} days</span> : null);
 
 /** Type of work and skills, where a machine sent them. */
-function Sent({ ps, vs }: { ps: Person[]; vs?: Person }) {
+function Sent({ ps: who, vs: rival, f }: { ps: Person[]; vs?: Person; f: Filter }) {
+  const every = rival ? [...who, rival] : who;
+  // One agent's alone, once a machine has said which agent each was in; until then, every agent's.
+  const split = (p: Person) => [...p.work, ...p.skills].some((r) => r.harness != null);
+  const one = f.harness != null && every.some(split);
+  const of = (p: Person): Person =>
+    one ? { ...p, work: p.work.filter((r) => r.harness === f.harness), skills: p.skills.filter((r) => r.harness === f.harness) } : p;
+  const [ps, vs] = [who.map(of), rival && of(rival)];
+  const wide = [
+    f.harness != null && !one && "agents",
+    f.model != null && "models",
+    f.repo != null && "repos",
+  ].filter((x) => !!x) as string[];
   const all = vs ? [...ps, vs] : ps;
   // Said beside the title where it isn't everyone's: these come from people's machines, a few at first.
-  const from = all.filter((p) => p.work.length || p.skills.length);
-  const some = from.length < all.length ? `From ${all.length > 2 ? `${from.length} of ${all.length} people` : `${from[0]?.name} alone`}` : "";
+  const from = every.filter((p) => (one ? split(p) : p.work.length || p.skills.length));
+  const some = from.length < every.length ? `From ${every.length > 2 ? `${from.length} of ${every.length} people` : `${from[0]?.name} alone`}` : "";
   const has = (["work", "skills"] as const).filter((k) => all.some((p) => p[k].length));
   return (
     <>
@@ -404,7 +462,7 @@ function Sent({ ps, vs }: { ps: Person[]; vs?: Person }) {
           title={k === "work" ? "Type of work" : "Skills"}
           tip={TIPS[k]}
           cls={has.length > 1 ? "tu-w6" : "tu-w12"}
-          end={<span className="tu-aside">{[some, k === "work" && "In tokens"].filter(Boolean).join(" · ")}</span>}
+          end={<span className="tu-aside">{[wide.length > 0 && `All ${listed(wide)}`, some, k === "work" && "In tokens"].filter(Boolean).join(" · ")}</span>}
         >
           <Ranked
             rows={sentRows(ps, k, vs)}
@@ -423,8 +481,9 @@ const useCorners = (b?: Book) => useMemo(() => (b ? cornersOf(b) : { axes: [], t
 
 /* ---------- Team usage ---------- */
 
-function Meter({ v, was, label, say, up = true, bar = true }: {
-  v: number | null;
+function Meter({ s, id, was, label, say, up = true, bar = true }: {
+  s: Side;
+  id: Axis["id"];
   was?: number | null;
   label: string;
   say: (v: number) => string;
@@ -433,10 +492,14 @@ function Meter({ v, was, label, say, up = true, bar = true }: {
   /** Draws it as a share of the whole. */
   bar?: boolean;
 }) {
+  const v = s[id];
   const moved = v != null && was != null && say(v) !== say(was);
   return (
     <div className="tu-meter">
-      <span>{label}</span>
+      <span className="tu-named">
+        {label}
+        <HowTip id={id} name={label} sides={[{ ...s, name: "Here" }]} />
+      </span>
       <b>{v == null ? "—" : say(v)}</b>
       {moved && <em className={v > was === up ? "tu-up" : "tu-down"}>was {say(was)}</em>}
       {bar && (
@@ -530,16 +593,16 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
   return out.slice(0, 3);
 }
 
-const COLS: { id: string; name: string; tip?: string; num?: boolean }[] = [
+const COLS: { id: string; name: string; tip?: string; how?: Axis["id"]; num?: boolean }[] = [
   { id: "name", name: "Person" },
-  { id: "spend", name: "Spend", num: true },
-  { id: "sessions", name: "Sessions", num: true },
-  { id: "merged", name: "PRs merged", num: true },
-  { id: "kept", name: "Kept", num: true, tip: "Merged and not undone later, of the PRs merged or closed" },
-  { id: "green", name: "CI first time", num: true, tip: "Merged PRs whose CI passed on the first push" },
-  { id: "stepped", name: "Stepped in", num: true, tip: "Corrections and interruptions for each session" },
-  { id: "plan", name: "Plan", num: true, tip: "Each agent's plan as their machine has it, and how much of its longest limit is used where the agent says" },
-  { id: "last", name: "Last used", num: true },
+  { id: "spend", name: "List price", num: true, tip: TIPS.spend },
+  { id: "sessions", name: "Sessions", num: true, tip: TIPS.sessions },
+  { id: "merged", name: "PRs merged", num: true, tip: TIPS.merged },
+  { id: "kept", name: "Kept", num: true, how: "kept" },
+  { id: "green", name: "CI first time", num: true, how: "green" },
+  { id: "stepped", name: "Stepped in", num: true, how: "stepped" },
+  { id: "plan", name: "Plan", num: true, tip: TIPS.plan },
+  { id: "last", name: "Last used", num: true, tip: TIPS.last },
 ];
 
 function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: View }) {
@@ -589,11 +652,16 @@ function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: Vi
               {cols.flatMap((c) => {
                 const on = by === c.id;
                 const th = (
-                  <th key={c.id} className={c.num ? "tu-n" : undefined} title={c.tip} aria-sort={on ? (down ? "descending" : "ascending") : undefined}>
+                  <th key={c.id} className={c.num ? "tu-n" : undefined} aria-sort={on ? (down ? "descending" : "ascending") : undefined}>
                     <button type="button" className={on ? "tu-on" : ""} onClick={() => setSort(on ? (down ? c.id : `-${c.id}`) : c.id === "name" ? c.id : `-${c.id}`)}>
                       {c.id === "spend" && unit === "tokens" ? "Tokens" : c.name}
                       {on && (down ? " ↓" : " ↑")}
                     </button>
+                    {c.how ? (
+                      <HowTip id={c.how} name={c.name} />
+                    ) : (
+                      c.tip && <InfoTip label={`About ${c.name}`}>{c.id === "spend" && unit === "tokens" ? TIPS.tokens : c.tip}</InfoTip>
+                    )}
                   </th>
                 );
                 if (c.id === "name") return [th, <th key="shape" className="tu-c-shape" aria-label="Shape" />];
@@ -705,7 +773,8 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
       <Panel cls="tu-hero">
         <div className="tu-cell tu-cell-big">
           <h2>
-            {unit === "spend" ? "Spend" : "Tokens"}, last {v.days} days
+            {unit === "spend" ? "Usage at list price" : "Tokens"}, last {v.days} days
+            <InfoTip label={unit === "spend" ? "About list price" : "About tokens"}>{unit === "spend" ? TIPS.spend : TIPS.tokens}</InfoTip>
           </h2>
           <b className="tu-huge">{say(T)}</b>
           <p>
@@ -728,17 +797,17 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
           </p>
           <dl className="tu-facts">
             <div>
-              <dt>Average a day</dt>
+              <dt className="tu-named">Average a day<InfoTip label="About the average">{TIPS.average}</InfoTip></dt>
               <dd>{say(T / b.days)}</dd>
             </div>
             <div>
-              <dt>Busiest day</dt>
+              <dt className="tu-named">Busiest day<InfoTip label="About the busiest day">{TIPS.busiest}</InfoTip></dt>
               <dd>
                 {T ? say(perDay[peak]!) : "—"} {T > 0 && <small>{dayName(b, peak)}</small>}
               </dd>
             </div>
             <div>
-              <dt>Active</dt>
+              <dt className="tu-named">Active<InfoTip label="About active people">{TIPS.active}</InfoTip></dt>
               <dd>
                 {active} <small>{active === 1 ? "person" : "people"}</small>
               </dd>
@@ -750,16 +819,22 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
           <div className="tu-two">
             <div>
               <b className="tu-big">{n0(t.merged)}</b>
-              <span>{t.merged === 1 ? "PR merged" : "PRs merged"}</span>
+              <span className="tu-named">
+                {t.merged === 1 ? "PR merged" : "PRs merged"}
+                <InfoTip label="About PRs merged">{TIPS.merged}</InfoTip>
+              </span>
             </div>
             <div>
               <b className="tu-big">{t.perPr == null ? "—" : usd(t.perPr)}</b>
-              <span>{t.noPrice ? "cost not fully known" : t.costed < active ? `each, for the ${t.costed} people fully counted` : "spend each"}</span>
+              <span className="tu-named">
+                {t.noPrice ? "cost not fully known" : t.costed < active ? `each at list price, for the ${t.costed} people fully counted` : "each, at list price"}
+                <HowTip id="perPr" name="list price per merged PR" sides={[{ ...t, name: "Here" }]} />
+              </span>
             </div>
           </div>
-          <Meter label="Went well" v={t.well} was={t0?.well} say={pc} />
-          <Meter label="Kept, not undone" v={t.kept} was={t0?.kept} say={pc} />
-          {t.green != null && <Meter label="CI green first time" v={t.green} was={t0?.green} say={pc} />}
+          <Meter label="Went well" s={t} id="well" was={t0?.well} say={pc} />
+          <Meter label="Kept, not undone" s={t} id="kept" was={t0?.kept} say={pc} />
+          {t.green != null && <Meter label="CI green first time" s={t} id="green" was={t0?.green} say={pc} />}
         </div>
         {b.people.some((p) => p.plans.length) ? (
           <Plans b={b} agent={v.on.harness} />
@@ -769,29 +844,35 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
           <div className="tu-two">
             <div>
               <b className="tu-big">{n0(t.sessions)}</b>
-              <span>{t.sessions === 1 ? "session" : "sessions"}</span>
+              <span className="tu-named">
+                {t.sessions === 1 ? "session" : "sessions"}
+                <InfoTip label="About sessions">{TIPS.sessions}</InfoTip>
+              </span>
             </div>
             <div>
               <b className="tu-big">{t.stepped == null ? "—" : t.stepped.toFixed(2)}</b>
-              <span>times stepped in, each</span>
+              <span className="tu-named">
+                times stepped in, each
+                <HowTip id="stepped" name="stepping in" sides={[{ ...t, name: "Here" }]} />
+              </span>
             </div>
           </div>
-          <Meter label="Failed tool calls" v={t.errors} was={t0?.errors} say={pc1} up={false} />
-          <Meter label="Repeated lookups" v={t.again} was={t0?.again} say={pc} up={false} />
+          <Meter label="Failed tool calls" s={t} id="errors" was={t0?.errors} say={pc1} up={false} />
+          <Meter label="Repeated lookups" s={t} id="again" was={t0?.again} say={pc} up={false} />
           {f.model != null && <p className="tu-small">A session can use several models, so how it went isn&apos;t split by one.</p>}
         </div>
         )}
       </Panel>
       <Panel
-        title={unit === "spend" ? "Spend by day" : "Tokens by day"}
-        tip={TIPS.spend}
+        title={unit === "spend" ? "List price by day" : "Tokens by day"}
+        tip={unit === "spend" ? TIPS.spend : TIPS.tokens}
         cls={looks.length ? "tu-w8" : "tu-w12"}
         end={<ByMenu by={by} set={setBy} />}
       >
         <DayChart b={b} series={seriesOf(b.people, by, f, unit, b)} unit={unit} />
       </Panel>
       {looks.length > 0 && (
-        <Panel title="Worth a look" cls="tu-w4 tu-mid12" end={narrowedBy(v.on) ? <span className="tu-aside">All sessions, {v.days} days</span> : undefined}>
+        <Panel title="Worth a look" tip={TIPS.looks} cls="tu-w4 tu-mid12" end={narrowedBy(v.on) ? <span className="tu-aside">All sessions, {v.days} days</span> : undefined}>
           <ul className="tu-looks">
             {looks.map((w) => (
               <li key={w.title}>
@@ -831,7 +912,7 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
           onRepo={(r) => v.narrow("repo", r)}
         />
       </Panel>
-      <Panel title="Repos" cls={kinds.length ? "tu-w4" : "tu-w6"}>
+      <Panel title="Repos" tip={TIPS.repos} cls={kinds.length ? "tu-w4" : "tu-w6"}>
         <Ranked rows={rowsOf("repo", b.people, f, unit, b)} say={say} />
       </Panel>
       <Panel title="Tools" cls={kinds.length ? "tu-w4" : "tu-w6"} tip={TIPS.tools} end={<Whole v={v} />}>
@@ -842,7 +923,7 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
           <Ranked rows={kinds} say={(x) => `${n0(x)} ${x === 1 ? "session" : "sessions"}`} />
         </Panel>
       )}
-      <Sent ps={b.people} />
+      <Sent ps={b.people} f={f} />
     </div>
   );
 }
@@ -897,7 +978,7 @@ const FIGURE_NAMES: Record<Axis["id"], [string, (v: number) => string]> = {
   kept: ["Kept, not undone", pc],
   green: ["CI green first time", pc],
   rounds: ["Review rounds per PR", (v) => v.toFixed(1)],
-  perPr: ["Spend per merged PR", usd],
+  perPr: ["List price per merged PR", usd],
   errors: ["Failed tool calls", pc1],
   stepped: ["Stepped in per session", (v) => v.toFixed(2)],
   again: ["Repeated lookups", pc],
@@ -936,7 +1017,10 @@ function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you:
               {x == null ? "—" : m.say(x)}
             </span>
             <span role="cell" className="tu-hh-m">
-              <span>{m.name}</span>
+              <span className="tu-named">
+                {m.name}
+                <HowTip id={m.axis.id} name={m.name} sides={other && vs ? [a, other] : [a]} median={!!other && !vs} />
+              </span>
               <span className="tu-hh-b">
                 <span>
                   <i style={{ width: `${barOf(m, a) * 100}%` }} />
@@ -982,22 +1066,23 @@ function Summary({ a, mid, own, v }: { a: Side; mid?: Side; own?: boolean; v: Vi
     return mine == null || theirs == null ? [] : [{ x, gap: mine - theirs }];
   }).sort((p, q) => q.gap - p.gap);
   const [best, worst] = [gaps[0], gaps[gaps.length - 1]];
+  const against = (x: Axis) => `(${x.say(a[x.id]!)}, team ${x.say(mid[x.id]!)})`;
   if (!best || !worst) return <p className="tu-sum">Too few teammates have enough work for a team median.</p>;
   return (
     <p className="tu-sum">
       {best.gap > 0.02 ? (
         <>
-          {own ? "You stand" : `${a.name} stands`} out on <b>{best.x.name}</b>.
+          {own ? "You're" : `${a.name} is`} furthest ahead of the team median on <b>{best.x.name}</b> {against(best.x)}.
         </>
       ) : (
         <>{own ? "You're" : `${a.name} is`} close to or under the team median throughout.</>
       )}{" "}
       {worst.gap < -0.02 ? (
         <>
-          The widest gap to the team is <b>{worst.x.name}</b>.
+          Furthest behind on <b>{worst.x.name}</b> {against(worst.x)}.
         </>
       ) : (
-        "Nothing falls short of the team median."
+        "Nowhere clearly behind it."
       )}
     </p>
   );
@@ -1013,7 +1098,7 @@ function Compare({ b, p, vs }: { b: Book; p: Person; vs?: Person }) {
   if (!rivals.length) return null;
   return (
     <div className="tu-acts">
-      <Menu wide cls={vs ? "tu-btn" : "tu-btn tu-go"} label={vs ? "Change" : "Compare with"}>
+      <Menu wide label={vs ? "Change" : "Compare with"}>
         {(close) => {
           const pick = (x: Person) => {
             goTo(usageLink(p.user, x.user));
@@ -1119,7 +1204,7 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
         <div>
           <div className="tu-card-h">
             {vs ? <h2>Head to head</h2> : <Summary a={a} mid={known} own={own} v={v} />}
-            {!own && <Compare b={b} p={p} vs={vs} />}
+            {vs && <Compare b={b} p={p} vs={vs} />}
           </div>
           <Figures a={a} other={other ?? known} you={a.name} vs={!!vs} on={on} setOn={setOn} />
           {f.model != null && <p className="tu-small">A session can use several models, so these aren&apos;t split by one.</p>}
@@ -1127,15 +1212,15 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
       </Panel>
       {vs ? (
         ([[p, "a"], [vs, "b"]] as const).map(([x, side]) => (
-          <Panel key={side} title={`${x.name}, by day`} tip={TIPS.spend} cls="tu-w6" end={<b>{say(total([x], f, unit))}</b>}>
+          <Panel key={side} title={`${x.name}, by day`} tip={unit === "spend" ? TIPS.spend : TIPS.tokens} cls="tu-w6" end={<b>{say(total([x], f, unit))}</b>}>
             <DayChart b={b} series={[{ name: x.name, colour: `var(--tu-${side})`, days: whole(x) }]} unit={unit} cap={cap} />
           </Panel>
         ))
       ) : (
         <>
           <Panel
-            title={unit === "spend" ? "Spend by day" : "Tokens by day"}
-            tip={TIPS.spend}
+            title={unit === "spend" ? "List price by day" : "Tokens by day"}
+            tip={unit === "spend" ? TIPS.spend : TIPS.tokens}
             cls="tu-w8"
             end={
               <span className="tu-aside">
@@ -1151,7 +1236,7 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
                 <PlanRows p={p} />
               </Panel>
             )}
-            <Panel title="Models" cls="tu-fill">
+            <Panel title="Models" tip={TIPS.models} cls="tu-fill">
               {Models}
             </Panel>
           </div>
@@ -1168,13 +1253,13 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
       <Panel title="Tools" tip={TIPS.tools} cls="tu-w4" end={<Whole v={v} />}>
         <Ranked rows={toolRows([p], vs)} two={!!vs} say={(x) => (vs ? count(x) : `${count(x)} calls`)} />
       </Panel>
-      <Panel title="Repos" cls="tu-w4">
+      <Panel title="Repos" tip={TIPS.repos} cls="tu-w4">
         <Ranked rows={of("repo")} two={!!vs} say={say} />
       </Panel>
       {vs || !kinds.length ? (
         <div className="tu-w4 tu-column">
-          {vs && <Panel title="Models">{Models}</Panel>}
-          <Panel title="Agents">
+          {vs && <Panel title="Models" tip={TIPS.models}>{Models}</Panel>}
+          <Panel title="Agents" tip={TIPS.agents}>
             <Ranked rows={of("harness")} two={!!vs} say={say} />
           </Panel>
         </div>
@@ -1183,7 +1268,7 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
           <Ranked rows={kinds} say={(x) => `${n0(x)} ${x === 1 ? "session" : "sessions"}`} />
         </Panel>
       )}
-      <Sent ps={[p]} vs={vs} />
+      <Sent ps={[p]} vs={vs} f={f} />
     </div>
   );
 }
@@ -1228,7 +1313,7 @@ export function PersonUsage({ sel, person, me }: { sel: Selection; person?: stri
           {b?.may.everyone && <a href={`#/sessions?${new URLSearchParams({ show: "all", user: person })}`}>Sessions →</a>}
         </nav>
       )}
-      <Top b={b} v={v} unit={unit} whose={own ? "you" : undefined}>
+      <Top b={b} v={v} unit={unit} whose={own ? "you" : undefined} act={!own && b && p && !vs && <Compare b={b} p={p} />}>
         {b && p ? (
           <div className="tu-heads">
             <PersonHead b={b} p={p} title={own ? "Your usage" : p.name} side="a" />

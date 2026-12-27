@@ -145,10 +145,12 @@ pub async fn run() -> Result<()> {
     }
     let mut state = State::of(&client).await;
     let mut repos = Repos::default();
+    let mut by_agent = false;
     // Asked first: where the org doesn't take it (or its server is from before this), nothing is fetched or read.
     let takes = match client.post("/usage/local", &json!({"check": true})).await {
         Ok(v) => {
             repos = Repos::of(&v["repos"]);
+            by_agent = v["by_agent"] == true;
             v["local_usage"] == true
         }
         // Not reached, or signed out: that says nothing of what the org takes.
@@ -167,6 +169,10 @@ pub async fn run() -> Result<()> {
     if repos.0.iter().any(|r| !told.0.contains(r)) {
         state.v["last_day"] = Value::Null;
     }
+    // So are those sent before the memory kept which agent each kind of work and skill was in.
+    if by_agent && state.v["by_agent"] != true {
+        state.v["last_day"] = Value::Null;
+    }
     let found = match collect(&state).await {
         Ok(v) => v,
         Err(e) => {
@@ -179,7 +185,8 @@ pub async fn run() -> Result<()> {
         }
     };
     state.v["repos"] = json!(repos.0);
-    send(&client, &mut state, &found, &repos).await
+    state.v["by_agent"] = json!(by_agent);
+    send(&client, &mut state, &found, &repos, by_agent).await
 }
 
 /// Runs the collector over the days not sent yet, and the two before the last send, which may have gone on since.
@@ -282,11 +289,17 @@ fn lowest_priority(node: &Path) -> Command {
     Command::new(node)
 }
 
-async fn send(client: &Client, state: &mut State, found: &Value, repos: &Repos) -> Result<()> {
+async fn send(
+    client: &Client,
+    state: &mut State,
+    found: &Value,
+    repos: &Repos,
+    by_agent: bool,
+) -> Result<()> {
     let id = machine()?;
     let mut days: Vec<(String, Value, String)> = vec![];
     for v in found["days"].as_array().into_iter().flatten() {
-        let Some((name, body)) = day(v, repos) else {
+        let Some((name, body)) = day(v, repos, by_agent) else {
             continue;
         };
         let hash = hex(&sha2::Sha256::digest(body.to_string().as_bytes()))[..16].to_string();
@@ -367,11 +380,6 @@ fn model(v: &Value) -> String {
 
 fn count(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0).min(1 << 40)
-}
-
-fn rows(v: &Value, row: impl Fn(&Value) -> Option<Value>) -> Vec<Value> {
-    let all = v.as_array().into_iter().flatten();
-    all.filter_map(row).take(100).collect()
 }
 
 /// The repositories the person's own sessions already named to the memory, as it answered (none from a server from
@@ -458,20 +466,48 @@ fn uses(v: &Value, repos: &Repos) -> Vec<Value> {
         .collect()
 }
 
+/// A day's rows of `list`, added up by their name (`key`) and, where the memory takes it (`by_agent`), the agent they
+/// were in: a memory from before refuses a row that names one.
+fn named_rows<const N: usize>(
+    v: &Value,
+    list: &str,
+    (key, max, more): (&str, usize, &str),
+    counts: [&str; N],
+    by_agent: bool,
+) -> Vec<Value> {
+    let mut by: std::collections::BTreeMap<(Option<String>, String), [u64; N]> = Default::default();
+    for r in v[list].as_array().into_iter().flatten() {
+        let Some(n) = name(&r[key], max, more) else {
+            continue;
+        };
+        let agent = name(&r["agent"], 40, "-_").filter(|_| by_agent);
+        let e = by.entry((agent, n)).or_insert([0; N]);
+        for (a, k) in e.iter_mut().zip(counts) {
+            *a = a.saturating_add(count(&r[k])).min(1 << 40);
+        }
+    }
+    by.into_iter()
+        .take(100)
+        .map(|((agent, n), sums)| {
+            let mut o = json!({ key: n });
+            if let Some(a) = agent {
+                o["agent"] = json!(a);
+            }
+            for (k, n) in counts.iter().zip(sums) {
+                o[*k] = json!(n);
+            }
+            o
+        })
+        .collect()
+}
+
 /// One day as the server takes it, built from the fields it names: its date, and the body to send.
-fn day(v: &Value, repos: &Repos) -> Option<(String, Value)> {
+fn day(v: &Value, repos: &Repos, by_agent: bool) -> Option<(String, Value)> {
     let date = name(&v["day"], 10, "-").filter(|d| d.len() == 10)?;
     let used = uses(&v["use"], repos);
     // A kind of work is a lower-case word or two; the server knows which there are.
-    let work = rows(&v["work"], |w| {
-        Some(
-            json!({"kind": name(&w["kind"], 20, "/")?, "turns": count(&w["turns"]),
-                    "tokens": count(&w["tokens"])}),
-        )
-    });
-    let skills = rows(&v["skills"], |s| {
-        Some(json!({"name": name(&s["name"], 80, "-_.:")?, "turns": count(&s["turns"])}))
-    });
+    let work = named_rows(v, "work", ("kind", 20, "/"), ["turns", "tokens"], by_agent);
+    let skills = named_rows(v, "skills", ("name", 80, "-_.:"), ["turns"], by_agent);
     let body = json!({"day": date, "use": used, "work": work, "skills": skills});
     Some((date, body))
 }

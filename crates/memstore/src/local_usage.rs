@@ -125,6 +125,9 @@ struct Use {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Work {
+    /// The agent it was in, as [`Use`] names one. None from a client from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
     kind: String,
     turns: u64,
     tokens: u64,
@@ -133,6 +136,9 @@ struct Work {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Skill {
+    /// The agent it was in, as [`Use`] names one. None from a client from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
     name: String,
     turns: u64,
 }
@@ -196,7 +202,10 @@ impl Day {
         if !(-1..=KEPT_DAYS).contains(&age) {
             return Err(refuse("day is one of the last year's"));
         }
-        if self.r#use.len().max(self.skills.len()) > ROWS_MAX || self.work.len() > WORK.len() {
+        if [self.r#use.len(), self.work.len(), self.skills.len()]
+            .iter()
+            .any(|n| *n > ROWS_MAX)
+        {
             return Err(refuse(format!("at most {ROWS_MAX} rows of a kind a day")));
         }
         for u in &self.r#use {
@@ -223,10 +232,12 @@ impl Day {
             if !WORK.contains(&w.kind.as_str()) {
                 return Err(refuse(format!("work's kind is one of {}", WORK.join(", "))));
             }
+            w.agent.as_deref().map_or(Ok(()), agent)?;
             counts(&[w.turns, w.tokens])?;
         }
         for s in &self.skills {
             named("skill", &s.name, 80, "-_.:")?;
+            s.agent.as_deref().map_or(Ok(()), agent)?;
             counts(&[s.turns])?;
         }
         Ok(())
@@ -371,8 +382,9 @@ pub async fn prune(store: &Store, scope: &Scope) -> Result<usize> {
 struct Person {
     /// By day, agent, model and repository (empty: none named): over their machines.
     used: BTreeMap<(u32, String, String, String), ModelUsage>,
-    work: BTreeMap<(u32, String), (u64, u64)>,
-    skills: BTreeMap<(u32, String), u64>,
+    /// By day, the agent (none: not said) and the kind or the name.
+    work: BTreeMap<(u32, Option<String>, String), (u64, u64)>,
+    skills: BTreeMap<(u32, Option<String>, String), u64>,
     plans: BTreeMap<String, Plan>,
     sent: i64,
     /// The days their machines' totals cover, as positions in the window: from the first one sent (0 where that is
@@ -454,14 +466,14 @@ fn read(rows: Vec<UsageDay>, first: chrono::NaiveDate, days: u32) -> HashMap<Str
         }
         for w in list("work") {
             if let Ok(w) = serde_json::from_value::<Work>(w) {
-                let e = p.work.entry((day, w.kind)).or_default();
+                let e = p.work.entry((day, w.agent, w.kind)).or_default();
                 e.0 = e.0.saturating_add(w.turns);
                 e.1 = e.1.saturating_add(w.tokens);
             }
         }
         for s in list("skills") {
             if let Ok(s) = serde_json::from_value::<Skill>(s) {
-                let e = p.skills.entry((day, s.name)).or_default();
+                let e = p.skills.entry((day, s.agent, s.name)).or_default();
                 *e = e.saturating_add(s.turns);
             }
         }
@@ -567,8 +579,8 @@ fn counted_cells(
 /// - Use (`use` cells) in place of what the person's sessions said of the same agent over the days a send covers
 ///   ([`counted_cells`]), so nothing is counted twice; the sessions of those days count as ones whose use is known
 ///   (`with_usage`). Where the sessions said more than the machine did (they ran on another, too), theirs stands.
-/// - `work`: `[day, kind, turns, tokens]`; `skills`: `[day, name, turns]`; `plans`; `local_at`, when their machine
-///   last sent. Someone with no session in the window is added with none.
+/// - `work`: `[day, kind, turns, tokens, harness]`; `skills`: `[day, name, turns, harness]`, the agent they were in
+///   by its position, null where their client didn't say; `plans`; `local_at`, when their machine last sent. Someone with no session in the window is added with none.
 pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, repos: &Repos, of: impl Fn(&str) -> bool) {
     let Some(first) = usage["first_day"]
         .as_str()
@@ -625,6 +637,13 @@ pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, repos: &Repos, of: impl Fn
         if known.is_none() && cells.is_empty() && !sent {
             continue;
         }
+        let mut at = |a: &Option<String>| a.as_ref().map(|a| place(usage, "harnesses", a));
+        let work: Vec<Value> = (p.work.iter())
+            .map(|((d, a, k), (turns, tokens))| json!([d, k, turns, tokens, at(a)]))
+            .collect();
+        let skills: Vec<Value> = (p.skills.iter())
+            .map(|((d, a, s), turns)| json!([d, s, turns, at(a)]))
+            .collect();
         let i = person(usage, &user);
         let row = &mut usage["people"][i];
         let covered = |c: &Value, h: usize| {
@@ -643,16 +662,8 @@ pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, repos: &Repos, of: impl Fn
             with_usage += r[13].as_u64().unwrap_or_default();
         }
         row["with_usage"] = json!(with_usage);
-        row["work"] = p
-            .work
-            .iter()
-            .map(|((d, k), (turns, tokens))| json!([d, k, turns, tokens]))
-            .collect();
-        row["skills"] = p
-            .skills
-            .iter()
-            .map(|((d, s), turns)| json!([d, s, turns]))
-            .collect();
+        row["work"] = json!(work);
+        row["skills"] = json!(skills);
         row["plans"] = p.plans.values().map(|p| json!(p)).collect();
         row["local_at"] = json!(p.sent);
     }

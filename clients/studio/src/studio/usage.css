@@ -130,12 +130,6 @@
 .tu .tu-btn:hover {
   border-color: var(--line-strong);
 }
-.tu .tu-btn.tu-go {
-  background: var(--ink);
-  color: var(--bg) !important;
-  border-color: var(--ink);
-  font-weight: 600 !important;
-}
 .tu .tu-link {
   border: 0;
   background: none;
@@ -158,6 +152,10 @@
   box-shadow: var(--shadow-lg);
   max-height: 360px;
   overflow: auto;
+}
+.tu-pop.tu-from-left {
+  right: auto;
+  left: 0;
 }
 .tu-pop.tu-wide {
   width: 270px;
@@ -1293,13 +1291,26 @@
 .tu-plan-bar.tu-hot i {
   background: var(--error);
 }
-.tu-seats .tu-unsaid > span {
-  box-sizing: border-box;
-  border: 1px dashed var(--line-strong);
-  background: none;
+.tu .tu-plan-rest {
+  display: grid;
+  gap: 8px;
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: 13px;
+}
+.tu-plan-rest b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.tu-plan-rest small {
+  display: block;
+  font-size: 12px;
 }
 .tu-plan {
   display: grid;
+  align-content: start;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 6px 12px;
   font-size: 14px;
@@ -1349,4 +1360,72 @@
   margin-left: 1px;
   color: var(--muted);
   font-weight: 400;
+}
+/* A figure's name with its info button after it, and what the button opens. */
+.tu .tu-named .hm-info {
+  margin-left: 1px;
+  vertical-align: middle;
+}
+.tu .tu-facts .hm-info-btn,
+.tu .tu-two .hm-info-btn {
+  width: 18px;
+  height: 18px;
+}
+.tu .tu-facts .hm-info-btn svg,
+.tu .tu-two .hm-info-btn svg {
+  width: 13px;
+  height: 13px;
+}
+.tu .tu-facts dt,
+.tu .tu-two > div:first-child {
+  white-space: nowrap;
+}
+.tu .tu-facts {
+  gap: 12px 16px;
+}
+/* One person's name gives way before the page's controls drop to a row of their own. */
+.tu .tu-title:not(:has(.tu-vs)) {
+  flex: 1 1 380px;
+}
+.tu .hm-pop {
+  text-align: left;
+  white-space: normal;
+}
+.tu-how {
+  display: grid;
+  gap: 8px;
+}
+.tu-how b {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+.tu-how .tu-how-n {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+/* In a column's head the button is smaller, so the table still fits its page. */
+.tu-roster th .hm-info {
+  vertical-align: middle;
+}
+.tu .tu-roster th .hm-info-btn {
+  width: 16px;
+  height: 16px;
+  margin-left: 2px;
+}
+.tu .tu-roster th .hm-info-btn svg {
+  width: 12px;
+  height: 12px;
+}
+.tu-roster th,
+.tu-roster td {
+  padding-left: 8px;
+  padding-right: 8px;
+}
+.tu-choice .tu-rival {
+  min-width: 0;
+}
+.tu-choice .tu-rival small {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

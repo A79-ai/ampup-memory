@@ -70,6 +70,14 @@ export function Menu({
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const btn = useRef<HTMLButtonElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
+  // Under the button's right edge, or its left one where that would run off the page.
+  const [left, setLeft] = useState(false);
+  useLayoutEffect(() => {
+    if (!open || !btn.current || !pop.current) return setLeft(false);
+    const page = btn.current.closest(".studio")?.getBoundingClientRect().left ?? 0;
+    setLeft(btn.current.getBoundingClientRect().right - pop.current.offsetWidth < page);
+  }, [open]);
   const close = () => {
     setOpen(false);
     btn.current?.focus();
@@ -93,7 +101,7 @@ export function Menu({
           <path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
         </svg>
       </button>
-      {open && <div className={`tu-pop${wide ? " tu-wide" : ""}`}>{children(close)}</div>}
+      {open && <div ref={pop} className={`tu-pop${wide ? " tu-wide" : ""}${left ? " tu-from-left" : ""}`}>{children(close)}</div>}
     </div>
   );
 }
@@ -290,7 +298,6 @@ export function Ranked({ rows, say, two, most = 6 }: { rows: Bar[]; say: (v: num
 export type Axis = {
   id: "well" | "kept" | "green" | "rounds" | "perPr" | "errors" | "stepped" | "again";
   name: string;
-  tip: string;
   say: (v: number) => string;
   /** The figure at the centre, and at the rim. */
   lo: number;
@@ -298,15 +305,81 @@ export type Axis = {
 };
 /** Every axis reads outward as better, on fixed scales, so a shape never moves because a teammate did. */
 export const ALL_AXES: Axis[] = [
-  { id: "well", name: "Goes well", tip: "Sessions whose work went well, of those with an outcome", say: pc, lo: 0.4, hi: 1 },
-  { id: "kept", name: "Work that lands", tip: "PRs merged and not undone later, of those merged or closed", say: pc, lo: 0.3, hi: 1 },
-  { id: "green", name: "Right first time", tip: "Merged PRs whose CI passed on the first push", say: pc, lo: 0.2, hi: 1 },
-  { id: "rounds", name: "Easy to review", tip: "Reviews asking for changes, for each merged PR", say: (v) => `${v.toFixed(1)} rounds`, lo: 3.2, hi: 0 },
-  { id: "perPr", name: "Good value", tip: "Spend for each merged PR, at list price", say: (v) => `${usd(v)} a PR`, lo: 230, hi: 10 },
-  { id: "errors", name: "Clean runs", tip: "Tool calls that failed", say: (v) => `${pc1(v)} fail`, lo: 0.115, hi: 0 },
-  { id: "stepped", name: "Runs unaided", tip: "Corrections and interruptions for each session", say: (v) => `${v.toFixed(2)} fixes`, lo: 4, hi: 0 },
-  { id: "again", name: "Remembers", tip: "Lookups an agent made again, of all it made", say: (v) => `${pc(v)} repeated`, lo: 0.25, hi: 0 },
+  { id: "well", name: "Goes well", say: pc, lo: 0.4, hi: 1 },
+  { id: "kept", name: "Work that lands", say: pc, lo: 0.3, hi: 1 },
+  { id: "green", name: "Right first time", say: pc, lo: 0.2, hi: 1 },
+  { id: "rounds", name: "Easy to review", say: (v) => `${v.toFixed(1)} rounds`, lo: 3.2, hi: 0 },
+  { id: "perPr", name: "Good value", say: (v) => `${usd(v)} a PR`, lo: 230, hi: 10 },
+  { id: "errors", name: "Clean runs", say: (v) => `${pc1(v)} fail`, lo: 0.115, hi: 0 },
+  { id: "stepped", name: "Runs unaided", say: (v) => `${v.toFixed(2)} fixes`, lo: 4, hi: 0 },
+  { id: "again", name: "Remembers", say: (v) => `${pc(v)} repeated`, lo: 0.25, hi: 0 },
 ];
+export const n0 = (v: number) => Math.round(v).toLocaleString();
+/** What each figure means, how it is worked out, and what it counts ("31 of 32 sessions"). */
+export const HOW: Record<Axis["id"], { what: string; how: string; of: (n: number, all: number) => string }> = {
+  well: {
+    what: "How often a session's work went well.",
+    how: "Sessions that went well, out of those with an outcome. Its pull requests decide: merged is good, undone later is bad. With none, the person's rating decides, then whether they accepted at least as many of its requests as they corrected.",
+    of: (n, all) => `${n0(n)} of ${n0(all)} sessions`,
+  },
+  kept: {
+    what: "How much finished work was merged and stayed.",
+    how: "Pull requests merged and not undone, out of those merged or closed. One that was reverted, or that broke something a later one fixed, counts as undone. Open ones are left out.",
+    of: (n, all) => `${n0(n)} of ${n0(all)} PRs`,
+  },
+  green: {
+    what: "How often a change passed its checks the first time.",
+    how: "Merged pull requests whose CI passed on the first push, out of those GitHub reported CI for.",
+    of: (n, all) => `${n0(n)} of ${n0(all)} PRs`,
+  },
+  rounds: {
+    what: "How much back and forth a pull request took.",
+    how: "Reviews by people that asked for changes, divided by the merged pull requests GitHub reported reviews for.",
+    of: (n, all) => `${n0(n)} reviews over ${n0(all)} PRs`,
+  },
+  perPr: {
+    what: "What the tokens behind each merged pull request would cost at public prices.",
+    how: "The list price of all tokens in the period, divided by the pull requests merged. Work that led to no pull request is in it. It isn't a bill.",
+    of: (n, all) => `${usd(n)} over ${n0(all)} PRs`,
+  },
+  errors: {
+    what: "How often a tool the agent called failed, such as a command that ended in an error.",
+    how: "Failed calls, out of all calls in the sessions that report failures.",
+    of: (n, all) => `${n0(n)} of ${n0(all)} calls`,
+  },
+  stepped: {
+    what: "How often the person had to step in on the agent.",
+    how: "Requests they corrected, times they stopped it and messages sent while it was working, divided by the sessions that record these.",
+    of: (n, all) => `${n0(n)} times over ${n0(all)} sessions`,
+  },
+  again: {
+    what: "How often the agent looked up something it had already looked up.",
+    how: "File reads and searches made with exactly the same input earlier in the same session, out of all of them.",
+    of: (n, all) => `${n0(n)} of ${n0(all)} lookups`,
+  },
+};
+/** A figure's info button: what it means, how it is worked out, and the counts behind each side's. */
+export function HowTip({ id, name, sides = [], median }: { id: Axis["id"]; name: string; sides?: Side[]; median?: boolean }) {
+  const { axes } = useContext(CornersOf);
+  const h = HOW[id];
+  const corner = axes.find((x) => x.id === id);
+  const told = sides.filter((s) => s[id] != null && s.from[id]);
+  return (
+    <InfoTip label={`About ${name}`}>
+      <span className="tu-how">
+        <b>{h.what}</b>
+        <span>{h.how}</span>
+        {told.map((s) => (
+          <span key={s.name} className="tu-how-n">
+            {s.name}: {h.of(...s.from[id]!)}
+          </span>
+        ))}
+        {median && <span>The team median is the middle one of everyone&apos;s own figures.</span>}
+        {corner && <span>On the chart: {corner.name}</span>}
+      </span>
+    </InfoTip>
+  );
+}
 /** The fewest sessions behind a shape. */
 const SHAPE_MIN = 10;
 /** The most corners a shape has. */
@@ -423,7 +496,7 @@ export function Spider({
         const short = (n: number) => x.say(n).split(" ")[0];
         return (
           <g key={x.id} className={`tu-axis${on === x.id ? " tu-on" : ""}`} onMouseEnter={() => setOn(x.id)} onMouseLeave={() => setOn(null)}>
-            <title>{x.tip}</title>
+            <title>{HOW[x.id].what}</title>
             <text x={px} y={py + up} textAnchor={anchor} className="tu-axis-n">
               {x.name}
             </text>
