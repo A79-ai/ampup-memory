@@ -13192,10 +13192,16 @@ async fn a_record_checked_before_a_forget_is_not_written_after_it() {
         "judged again, from what is left"
     );
     hidden(&id, "judged").await;
-    // And one whose record's source is deleted as it is judged, by a server whose clock is behind.
+    // And one whose record's source is deleted as it is judged, by a server whose clock is behind. A server whose clock
+    // is ahead made a commit on another branch before that.
     let id = recordless("sourced").await;
     let before = stored(&id);
     let behind = now().with_clock_offset(Duration::from_secs(5), false);
+    let ahead = now().with_clock_offset(Duration::from_secs(3600), true);
+    ahead
+        .create_branch(&scope, "proposal", "test")
+        .await
+        .unwrap();
     let source = format!("mcp:remember_memory:alice@acme.com:memstore:session:{id}");
     held[0].before(&ns, memstore::EPISODES, 1, {
         let (scope, target) = (scope.clone(), AclTarget::Source(source));

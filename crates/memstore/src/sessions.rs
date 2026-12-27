@@ -3784,7 +3784,7 @@ struct AsKept {
     l: Logged,
     /// What was forgotten of its conversation by then ([`forgotten`]).
     forgot: BTreeSet<String>,
-    /// The newest commit there was before it was read ([`Store::newest_commit_at`]).
+    /// The newest commit on main before it was read ([`Store::newest_commit_at`]).
     read_at: Option<i64>,
     /// The person's next message after it ([`next_message`]) within [`next_within`], and within
     /// [`NEXT_SESSION_WITHIN`] in the same client: the session it opened and how long after. None where that session's
