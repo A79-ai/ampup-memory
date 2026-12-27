@@ -10,7 +10,7 @@ import { day, displayName, plain, sourceKind, sourceTitle, when } from "../memor
 import { optionsOf, setOptions, subscribe } from "../memory/hashOptions";
 import { initials, Inspector } from "../memory/inspector";
 import { groupOf, refOf } from "../memory/sourceLinks";
-import type { EpisodeList, EpisodeRow, Focus, Listing, OrgType, Selection } from "../memory/types";
+import type { EpisodeList, EpisodeRow, Focus, Listing, Named, OrgType, Selection } from "../memory/types";
 import { Icon } from "../memory/ui";
 import type { Answer, Item } from "../memory/universal";
 import {
@@ -31,6 +31,7 @@ import {
   TABS,
   thingOf,
   useEpisodeList,
+  whoOf,
   type Known,
   type MarkOf,
   type Thing,
@@ -438,31 +439,39 @@ export function EpisodesPage({
     onPick(t.ids[0]!);
   };
 
-  // Who else there is to filter by, read when their list is first opened on a tab, once the memory's kinds are known: the
-  // newest records of each kind, and every meeting's (a tab's own, on it). One that fails is read again on the next open.
-  // ponytail: up to 1,000 of those; the server listing who the memory knows if people look for someone older.
+  // Who else there is to filter by, read when their list is first opened on a tab, once the memory's kinds are known: in
+  // one read, from the server. A server that doesn't list them is asked for the newest records of each kind, and every
+  // meeting's (a tab's own, on it), up to 1,000. A read that fails is made again on the next open.
+  const [told, setTold] = useState<{ [tab: string]: Named[] }>({});
   const [met, setMet] = useState<{ [tab: string]: EpisodeRow[] }>({});
   const [meeting, setMeeting] = useState(0);
   const metOn = useRef(new Set<string>());
   useEffect(() => {
     if (!pop?.live || pop.live === "sources" || !kinds.length || metOn.current.has(tab)) return;
     metOn.current.add(tab);
-    for (const t of [...TABS, OTHER].filter((t) => !tab || t.id === tab)) {
-      const kind = kinds.map((k) => k.kind).filter((k) => tabOf(k) === t);
-      if (!kind.length) continue;
-      const read = async () => {
-        let cursor: string | null | undefined;
-        for (let page = 0; page < (tab || t.id === "meetings" ? 5 : 1) && cursor !== null; page++) {
-          const l = await browse<EpisodeList>({ op: "episodes", grouped: true, kind, limit: 200, ...(cursor ? { cursor } : {}) }, sel);
-          setMet((was) => ({ ...was, [tab]: [...(was[tab] ?? []), ...l.episodes] }));
-          cursor = l.cursor ?? null;
-        }
-      };
-      setMeeting((n) => n + 1);
-      read().catch(() => metOn.current.delete(tab)).finally(() => setMeeting((n) => n - 1));
-    }
+    const of = (t: (typeof TABS)[number]) => kinds.map((k) => k.kind).filter((k) => tabOf(k) === t);
+    const pages = async (t: (typeof TABS)[number]) => {
+      const kind = of(t);
+      let cursor: string | null | undefined = kind.length ? undefined : null;
+      for (let page = 0; page < (tab || t.id === "meetings" ? 5 : 1) && cursor !== null; page++) {
+        const l: EpisodeList = await browse<EpisodeList>({ op: "episodes", grouped: true, kind, limit: 200, ...(cursor ? { cursor } : {}) }, sel);
+        setMet((was) => ({ ...was, [tab]: [...(was[tab] ?? []), ...l.episodes] }));
+        cursor = l.cursor ?? null;
+      }
+    };
+    const read = async () => {
+      const on = [...TABS, OTHER].filter((t) => !tab || t.id === tab);
+      // No kind named would be every kind's.
+      if (tab && !on.some((t) => of(t).length)) return;
+      const l = await browse<EpisodeList>({ op: "episodes", grouped: true, people: true, limit: 1, ...(tab ? { kind: on.flatMap(of) } : {}) }, sel);
+      if (l.people) setTold((was) => ({ ...was, [tab]: l.people! }));
+      else await Promise.all(on.map(pages));
+    };
+    setMeeting((n) => n + 1);
+    read().catch(() => metOn.current.delete(tab)).finally(() => setMeeting((n) => n - 1));
   }, [pop?.live, tab, kinds]);
   const metThings = useMemo(() => (met[tab] ?? []).map((r) => thingOf(r, known)), [met, tab, known]);
+  const toldWho = useMemo(() => (told[tab] ?? []).flatMap((p) => whoOf(p, known) ?? []), [told, tab, known]);
 
   /* ---------- What the headings, the cells and the Filter offer ---------- */
 
@@ -473,6 +482,10 @@ export function EpisodesPage({
   for (const t of all)
     for (const w of [...t.who, ...(t.deal ? [t.deal] : [])])
       if (w.id) ids.set(w.name, (ids.get(w.name) ?? new Set()).add(w.id));
+  // Whom the server listed, called as the rows here call them.
+  const called = new Map([...ids].flatMap(([name, of]) => [...of].map((id) => [id, name] as const)));
+  const others = toldWho.map((w) => ({ ...w, name: called.get(w.id!) ?? w.name }));
+  for (const w of others) ids.set(w.name, (ids.get(w.name) ?? new Set()).add(w.id!));
   const byWho = (w: Who, square = false): Choice => {
     const on = !!f.about && f.aboutName === w.name;
     const key = on ? f.about : [...(ids.get(w.name) ?? [w.id!])].join("\n");
@@ -508,8 +521,8 @@ export function EpisodesPage({
       .map((s) => bySource(s)),
     ...(kinds.some((k) => k.kind === "slack") && (!tab || tab === "slack") ? [bySource("slack:", "Slack, every channel")] : []),
   ]);
-  const people = once([...picked, ...about.flatMap((t) => [...t.who, ...(t.deal && !t.who.some((w) => w.id === t.deal!.id) ? [t.deal] : [])]).filter((w) => w.id)].map((w) => byWho(w)));
-  const deals = once(about.flatMap((t) => (t.deal ? [byWho(t.deal, true)] : [])));
+  const people = once([...picked, ...about.flatMap((t) => [...t.who, ...(t.deal && !t.who.some((w) => w.id === t.deal!.id) ? [t.deal] : [])]).filter((w) => w.id), ...others].map((w) => byWho(w)));
+  const deals = once([...about.flatMap((t) => t.deal ?? []), ...others.filter((w) => /^(account|deal):/.test(w.id!))].map((w) => byWho(w, true)));
   const priorities = PRIORITIES.map((p) => ({
     key: p,
     label: p,
@@ -1098,6 +1111,9 @@ async function tilesOf(all: EpisodeList | null, triage: EpisodeList | null, sel:
   return out;
 }
 
+/** How many of a list's choices are drawn; the rest are found by typing. */
+const DRAWN = 300;
+
 /** The list a heading or a cell opens: what to filter by, found by typing when there are many. */
 function Pop({ at, reading, onClose, children }: { at: PopAt; reading?: boolean; onClose: () => void; children?: React.ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -1120,7 +1136,7 @@ function Pop({ at, reading, onClose, children }: { at: PopAt; reading?: boolean;
           <input type="search" aria-label={at.find} placeholder={at.find} value={find} onChange={(e) => setFind(e.target.value)} />
         )}
         <div className="ep-opts">
-          {items.map((c) => (
+          {items.slice(0, DRAWN).map((c) => (
             <button
               key={c.key}
               type="button"
@@ -1136,6 +1152,7 @@ function Pop({ at, reading, onClose, children }: { at: PopAt; reading?: boolean;
               {c.on && <span className="ep-off">Remove</span>}
             </button>
           ))}
+          {items.length > DRAWN && <p className="ep-nope">Type a name to find {(items.length - DRAWN).toLocaleString()} more</p>}
           {reading && <p className="ep-nope" role="status">Looking for more…</p>}
           {!at.dates && !reading && !items.length && <p className="ep-nope">{at.items.length ? "No matches" : "None here"}</p>}
         </div>

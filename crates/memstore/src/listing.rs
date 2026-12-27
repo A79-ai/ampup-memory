@@ -47,7 +47,8 @@
 //! (those of the last seven days), `latest` (the newest's time), `kinds` (how many of each kind, before `kind`
 //! narrows them, so a page's tabs keep their counts) and `groups` (the sources holding the most of them, a source
 //! without its last segment: a channel, a repository) and `busiest` (the accounts most of the last seven days'
-//! are about, five at most). `limit` is 50 by default and at most 200.
+//! are about, five at most). `limit` is 50 by default and at most 200. With `people: true` come `people`: everyone and
+//! every company those records are about, for a list to filter by ([`Named`]).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -66,6 +67,14 @@ pub(crate) const MAX_ADVICE: usize = 200;
 const MAX_EPISODES: usize = 200;
 /// The sources holding the most records that an `episodes` page names, at most.
 const GROUPS: usize = 20;
+
+/// Whom a page names in `people`, at most: those most records are about.
+const PEOPLE: usize = 5_000;
+/// The records of each of [`TEXT_KINDS`] whose text is read for whom it names, the newest: few enough bodies in all
+/// that the read waits for no turn ([`crate::arrivals::titled`]), and held once read.
+const PEOPLE_READ: usize = 200;
+/// The kinds that say who is in them in their text alone; a call or an email is about its people by id.
+const TEXT_KINDS: [&str; 4] = ["github", "gitlab", "linear", "slack"];
 
 /// A field that is a string or a list of strings: the strings, none when it is absent.
 fn strings(req: &Value, field: &str) -> Result<Vec<String>> {
@@ -448,6 +457,125 @@ struct EpisodePage {
     next: Option<String>,
 }
 
+/// Whom the records a list takes are about: each person, contact, account and deal by id, with how many records are
+/// about them and when the newest happened; and whom a pull request, a ticket or a Slack thread names in its text
+/// alone, by that name, over the newest [`PEOPLE_READ`] of each kind. All from records the caller may read: someone
+/// only another's records name isn't here.
+struct Named {
+    by_id: HashMap<String, (usize, i64)>,
+    /// The records whose text is read, by the record of the list each is of (itself, or the request it is a part of).
+    read: Vec<(String, crate::browse::Ep)>,
+}
+
+impl Named {
+    fn of(
+        taken: &[crate::browse::Ep],
+        parts: &HashMap<String, Vec<crate::browse::Ep>>,
+        kinds: &[String],
+    ) -> Named {
+        let mut by_id: HashMap<String, (usize, i64)> = HashMap::new();
+        let mut text: BTreeMap<&str, Vec<&crate::browse::Ep>> = BTreeMap::new();
+        for e in taken {
+            let kind = crate::arrivals::kind_of(&e.source);
+            if !kinds.is_empty() && !kinds.contains(&kind) {
+                continue;
+            }
+            // Once a record, however many of its parts are about them.
+            let about: BTreeSet<&str> = whole(e, parts)
+                .flat_map(|e| e.about.iter().map(String::as_str))
+                .filter(|a| {
+                    a.split_once(':').is_some_and(|(t, _)| {
+                        ["person", "rep", "contact", "account", "deal"].contains(&t)
+                    })
+                })
+                .collect();
+            for a in about {
+                match by_id.get_mut(a) {
+                    Some(at) => *at = (at.0 + 1, at.1.max(e.occurred_at)),
+                    None => drop(by_id.insert(a.to_string(), (1, e.occurred_at))),
+                }
+            }
+            if let Some(k) = TEXT_KINDS.iter().find(|k| **k == kind) {
+                text.entry(k).or_default().push(e);
+            }
+        }
+        let mut read = vec![];
+        for (_, mut eps) in text {
+            eps.sort_by(|a, b| (b.occurred_at, &b.id).cmp(&(a.occurred_at, &a.id)));
+            let of = eps.into_iter().flat_map(|e| {
+                whole(e, parts).map(|p| {
+                    let mut p = p.clone();
+                    // When the record of the list happened, as `latest` says of the others.
+                    p.occurred_at = e.occurred_at;
+                    (e.id.clone(), p)
+                })
+            });
+            read.extend(of.take(PEOPLE_READ));
+        }
+        Named { by_id, read }
+    }
+
+    /// `[{id, name?, company?, count, latest}]`, those most records are about first. `id` is what the list's `about`
+    /// takes: an entity id, or the name itself where the text gives no id the record is about.
+    async fn people(self, store: &Store, session: &Session, who: &Principal) -> Result<Value> {
+        let ask: Vec<(String, String)> = (self.read.iter())
+            .map(|(_, e)| (e.id.clone(), e.source.clone()))
+            .collect();
+        let read = crate::arrivals::titled(store, session, who, &ask).await?;
+        crate::phases::mark("people read");
+        let mut names: HashMap<&str, &str> = HashMap::new();
+        // A name's records, each once.
+        let mut by_name: HashMap<&str, (HashSet<&str>, i64, bool)> = HashMap::new();
+        for (of, e) in &self.read {
+            let Some(says) = read.get(&e.id).map(|t| &t.says) else {
+                continue;
+            };
+            for p in says.people.iter().filter(|p| !p.name.is_empty()) {
+                match p.id.as_deref().filter(|id| self.by_id.contains_key(*id)) {
+                    Some(id) => drop(names.entry(id).or_insert(&p.name)),
+                    None => {
+                        let at = by_name.entry(&p.name).or_insert_with(|| {
+                            (
+                                HashSet::new(),
+                                i64::MIN,
+                                says.customer.as_ref() == Some(&p.name),
+                            )
+                        });
+                        at.0.insert(of);
+                        at.1 = at.1.max(e.occurred_at);
+                    }
+                }
+            }
+        }
+        let mut all: Vec<(&str, Option<&str>, bool, usize, i64)> = (self.by_id.iter())
+            .map(|(id, (n, latest))| {
+                (
+                    id.as_str(),
+                    names.get(id.as_str()).copied(),
+                    false,
+                    *n,
+                    *latest,
+                )
+            })
+            .chain((by_name.iter()).map(|(name, (of, latest, company))| {
+                (*name, Some(*name), *company, of.len(), *latest)
+            }))
+            .collect();
+        all.sort_by_key(|(id, _, _, n, latest)| (Reverse(*n), Reverse(*latest), *id));
+        let row = |(id, name, company, count, latest): (&str, Option<&str>, bool, usize, i64)| {
+            let mut v = json!({"id": id, "count": count, "latest": latest});
+            if let Some(name) = name {
+                v["name"] = json!(name);
+            }
+            if company {
+                v["company"] = json!(true);
+            }
+            v
+        };
+        Ok(all.into_iter().take(PEOPLE).map(row).collect())
+    }
+}
+
 /// `eps` with each pull or merge request once, and its further parts by the id of the one kept: the request
 /// itself (its newest text), else a review thread (whose heading carries the request's title), else what there is.
 fn one_each(
@@ -529,6 +657,11 @@ pub async fn episodes(
         Value::Bool(b) => *b,
         _ => return Err(bad("grouped is true or false")),
     };
+    let wants_people = match &req["people"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return Err(bad("people is true or false")),
+    };
     let order = EpisodeOrder {
         oldest: match &req["order"] {
             Value::Null => false,
@@ -606,10 +739,10 @@ pub async fn episodes(
         let named = match names.is_empty() {
             true => HashMap::new(),
             false => {
-                let mut of = taken.iter().flat_map(|e| whole(e, &parts)).filter(|e| {
-                    ["github", "gitlab", "linear", "slack"]
-                        .contains(&crate::arrivals::kind_of(&e.source).as_str())
-                });
+                let mut of = taken
+                    .iter()
+                    .flat_map(|e| whole(e, &parts))
+                    .filter(|e| TEXT_KINDS.contains(&crate::arrivals::kind_of(&e.source).as_str()));
                 crate::arrivals::titled(store, session, who, &ask(&mut of)).await?
             }
         };
@@ -626,10 +759,20 @@ pub async fn episodes(
     if reads_text {
         _turn = Some(crate::browse::whole_listing_turn().await?);
     }
-    let read = crate::running::cpu(crate::browse::many_rows(&files), || {
-        episode_page(taken, &kinds, order, &after, limit, now)
+    let (named, read) = crate::running::cpu(crate::browse::many_rows(&files), || {
+        let named = wants_people.then(|| Named::of(&taken, &parts, &kinds));
+        (
+            named,
+            episode_page(taken, &kinds, order, &after, limit, now),
+        )
     });
+    // What follows reads the page's bodies and its facts' index, which may wait on storage: no pass over every record.
+    drop(_turn);
     crate::phases::mark("episodes listed");
+    let people = match named {
+        Some(n) => Some(n.people(store, session, who).await?),
+        None => None,
+    };
     // The page's titles (held once per server: only one not read before has its body read) and the facts citing
     // its records, those the caller may read.
     let ask: Vec<(String, String)> = read
@@ -682,7 +825,8 @@ pub async fn episodes(
         .collect();
     let out = json!({"episodes": rows, "count": read.count, "week": read.week, "latest": read.latest,
                      "kinds": read.kinds, "groups": read.groups, "cursor": read.next,
-                     "busiest": (!read.busiest.is_empty()).then(|| json!({"about": read.busiest}))});
+                     "busiest": (!read.busiest.is_empty()).then(|| json!({"about": read.busiest})),
+                     "people": people});
     // An entity a record is about is named by its `_name` fact, else by a record of it on this page.
     crate::names::attach(store, session, who, out, &read.page).await
 }

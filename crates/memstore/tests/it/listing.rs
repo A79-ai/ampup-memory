@@ -521,6 +521,71 @@ async fn a_pull_requests_parts_and_tickets_are_only_those_a_caller_may_read() {
     let hers = episodes(&store, &alice, hidden.clone()).await;
     assert_eq!(sources(&hers), ["github:acme/api#12"]);
     assert_eq!(episodes(&store, &bob, hidden).await["count"], 0);
+
+    // Whom to filter by: one only a record the caller may not read is about, or names, isn't listed to them.
+    let call = |of: &str, who: &str, readers: &[&str]| {
+        let mut e = Episode::sourced(of, b"We spoke.", readers);
+        e.about = vec![who.to_string(), "account:acme".to_string()];
+        e
+    };
+    let shared = call("fireflies:1", "person:mara@acme.com", &both);
+    let private = call("fireflies:2", "person:secret@acme.com", &["user:alice"]);
+    store
+        .commit(&Scope::Org, "test", &[shared, private.clone()], &[])
+        .await
+        .unwrap();
+    let ask = json!({"people": true, "grouped": true, "limit": 1});
+    let listed = |v: &Value| -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = (v["people"].as_array().unwrap().iter())
+            .map(|p| {
+                (
+                    p["id"].as_str().unwrap().into(),
+                    p["count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let named = |of: &[(&str, u64)]| -> Vec<(String, u64)> {
+        of.iter().map(|(id, n)| (id.to_string(), *n)).collect()
+    };
+    let hers = episodes(&store, &alice, ask.clone()).await;
+    let all = [
+        ("Dana Lee", 1),
+        ("account:acme", 2),
+        ("dana", 1),
+        ("kim", 1),
+        ("lee", 1),
+        ("person:mara@acme.com", 1),
+        ("person:secret@acme.com", 1),
+    ];
+    assert_eq!(listed(&hers), named(&all), "{hers}");
+    let his = episodes(&store, &bob, ask.clone()).await;
+    let shared = [
+        ("account:acme", 1),
+        ("dana", 1),
+        ("lee", 1),
+        ("person:mara@acme.com", 1),
+    ];
+    assert_eq!(listed(&his), named(&shared), "{his}");
+    // One narrowed from them since goes from their list too.
+    let mut narrowed = private;
+    narrowed.acl = vec!["user:bob".into()];
+    store
+        .commit(&Scope::Org, "test", &[narrowed], &[])
+        .await
+        .unwrap();
+    let hers = episodes(&store, &alice, ask).await;
+    assert_eq!(
+        listed(&hers)
+            .iter()
+            .filter(|(id, _)| id.contains("secret"))
+            .count(),
+        0,
+        "{hers}"
+    );
+    assert!(episodes(&store, &alice, json!({})).await["people"].is_null());
 }
 
 #[tokio::test]
