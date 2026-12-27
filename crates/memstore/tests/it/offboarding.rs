@@ -7085,6 +7085,10 @@ async fn a_skills_revision_never_says_what_was_forgotten() {
     assert!(said.contains("xlearnedfour"), "the control: {said}");
     forget(&bare, first).await;
     assert_eq!(read().await, None, "a part of it was forgotten");
+    // Its ask was in that part.
+    revise().await.unwrap();
+    let said = read().await.expect("a revision of what is left");
+    assert!(!said.contains("xlearnedfour"), "{said}");
 }
 
 /// What the reviser was asked since a test last cleared it ([`shown_and_learned`]).
@@ -7380,7 +7384,8 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     .await
     .unwrap();
     memstore::sessions::flush().await.unwrap();
-    // While it is ended: one that waits for a topic.
+    // While it is ended: one that waits for a topic, beside one that keeps its ask.
+    end(&start("xendstaysasked").await, "sent it").await;
     let (labels, idle_then) = copy().await;
     stop(&live, 4, "xendafterlive").await;
     let mut sessions = vec![];
@@ -7537,7 +7542,7 @@ async fn forgetting_a_part_of_a_conversation_takes_the_sessions_record() {
     };
     let label = memstore::session_topics::label(&labels, &scope, &decider, &idle_then, 100, false);
     Store::refreshing_after(hour, label).await.unwrap();
-    took(["xendstayslive", "xendbacklive"], "a topic");
+    took(["xendstaysasked", "xendbacklive"], "a topic");
     for id in &sessions {
         let l = before.iter().find(|l| l.answer_id == *id).unwrap();
         let mut l = memstore::qa_log::Logged::clone(l);
@@ -8101,8 +8106,8 @@ async fn the_model_that_reads_runs_is_shown_nothing_forgotten() {
         "{shown:?}"
     );
     assert!(raven(verdicts(&ahead).await) && !logged("xrunbackopen"));
-    // Forgotten before, of one that went on, and whose person then asked the same again: its row says the ask, and no
-    // model is shown it, reading that session or the one before.
+    // Forgotten before, of one that went on, and whose person then asked the same again: its row doesn't say the ask.
+    // Where a row does, no model is shown it, reading that session or the one before.
     let (_, again) = (ended("prev").await, opened("again").await);
     let idle = |a: &str| format!("mcp:remember_memory:{a}:");
     memstore::sessions::sweep(&now(), &scope, None, false, Duration::ZERO, idle)
@@ -8124,9 +8129,52 @@ async fn the_model_that_reads_runs_is_shown_nothing_forgotten() {
     let end = json!({"session_id": again, "outcome": "sent"});
     ask(&servers[1], "/sessions/end", end).await;
     memstore::sessions::flush().await.unwrap();
-    let log = memstore::qa_log::list(&now(), &scope, None).await.unwrap();
-    let row = log.into_iter().find(|l| l.answer_id == again).unwrap();
-    assert!(row.question.contains("xrunbackagain"), "{row:?}");
+    let row = async || {
+        let log = memstore::qa_log::list(&now(), &scope, None).await.unwrap();
+        log.into_iter().find(|l| l.answer_id == again).unwrap()
+    };
+    let l = row().await;
+    assert!(l.question.is_empty(), "{l:?}");
+    let text = |t: &str| Arc::new(arrow_array::StringArray::from(vec![t.to_string()])) as _;
+    let at = |t: i64| memstore::ts([Some(t)]);
+    let (s, commit) = (
+        l.session.as_ref().unwrap(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let columns = vec![
+        ("commit_id", text(&commit)),
+        ("answer_id", text(&again)),
+        ("asker", text(&l.asker)),
+        ("question", text("draft the renewal xrunbackagain")),
+        ("cited", text("")),
+        ("episodes", text(&l.episodes.join(","))),
+        ("asked_at", at(l.asked_at)),
+        ("recorded_at", at(memstore::now_micros())),
+        ("kind", text("session")),
+        ("ended_at", at(s.ended_at.unwrap())),
+        ("ended_by", text("agent")),
+        ("replaces", text(&s.replaces.join(","))),
+    ];
+    let of = now();
+    let table = of
+        .write_target(&scope.namespace(), memstore::QA_LOG)
+        .await
+        .unwrap();
+    memstore::appended(
+        &*of.catalog(),
+        &table,
+        columns,
+        memstore::OnConflict::Recommit,
+    )
+    .await
+    .unwrap();
+    of.append_ledger(&commit, &scope, memstore::MAIN, "test", &|l| {
+        Ok(l.heads(memstore::MAIN))
+    })
+    .await
+    .unwrap();
+    let l = row().await;
+    assert!(l.question.contains("xrunbackagain"), "{l:?}");
     let shown = asked(None).await.join("\n");
     for tag in ["xrunstaysprev", "xrunstaysagain"] {
         assert!(shown.contains(tag), "the control, {tag}: {shown}");
@@ -13566,4 +13614,372 @@ async fn a_record_checked_before_a_forget_is_not_written_after_it() {
     wrote.unwrap();
     assert!(says("xbackstops").await);
     assert_eq!(memstore::sessions::records_held(), 0);
+}
+
+/// Part of a session's conversation forgotten: once the forget is answered, and whatever is written later, the
+/// session's row says nothing of its ask, name, outcome or reason from before, whether the session is open, ended with
+/// no record kept, or held by another server with a step or its end. What came after stays: that it ended, and an outcome given since. A forget whose row can't be written says it
+/// isn't finished, and made again is, though the part is forgotten by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_part_leaves_its_sessions_row_too() {
+    if !crate::own_process("offboarding::a_forgotten_part_leaves_its_sessions_row_too") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("hold")).unwrap();
+    let hold = format!("train_log_hold={}", dir.path().join("hold").display());
+    let url = crate::advice_versions::model(Default::default()).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", url.as_str()),
+            ("AMPUP_MEMORY_LLM_KEY", "stand-in"),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let judge = memstore::extract::Extractor::from_env().unwrap().unwrap();
+    // SAFETY: as above.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_TEST", hold.as_str()),
+            ("AMPUP_MEMORY_DECIDE", "off"),
+            ("AMPUP_MEMORY_GRADE", "off"),
+            ("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0"),
+            ("AMPUP_MEMORY_SESSION_SWEEP_SECS", "36000"),
+            // What is held is written when this says so.
+            ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let store = crate::local_store(dir.path()).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let issuer = start_idp().await;
+    let held = [
+        DemoteMidForget::on(store.catalog()),
+        DemoteMidForget::on(store.catalog()),
+    ];
+    let catalogs = held.iter().map(|h| h.clone() as Arc<dyn Catalog>).collect();
+    let urls = servers(&store, &issuer, catalogs).await;
+    let create = json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"});
+    admin(&urls[0], create).await;
+    let scope = Scope::org("acme").unwrap();
+    let ns = scope.namespace();
+    store.ensure_scope(&scope).await.unwrap();
+    let alice = id_token(&issuer, "alice@acme.com");
+    let sent = async |s: usize, path: &str, body: Value| -> (u16, String) {
+        // As the hook client, whose names alone are taken.
+        let to = CLIENT.post(format!("{}{path}?org=acme", urls[s]));
+        let to = to.header("user-agent", "memstore-hook/0.1.76");
+        let r = to.bearer_auth(&alice).body(body.to_string()).send().await;
+        let r = r.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let ask = async |s: usize, path: &str, body: Value| -> Value {
+        let (status, said) = sent(s, path, body).await;
+        assert_eq!(status, 200, "{path}: {said}");
+        serde_json::from_str(&said).unwrap()
+    };
+    // Each server has read the new org.
+    for s in [0, 1] {
+        let up = Instant::now();
+        while sent(s, "/forget", json!({"episode_id": "none"})).await.0 == 403 {
+            assert!(up.elapsed() < Duration::from_secs(30), "no org acme");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let flush = async || memstore::sessions::flush().await.unwrap();
+    let now = || Store::new(store.catalog());
+    let row = async |id: &str| {
+        let log = memstore::qa_log::list_ids(&now(), &scope, &[id]).await;
+        log.unwrap().into_iter().next().expect("listed")
+    };
+    let step = async |s: usize, id: &str, tag: &str, from: u64, said: &str| {
+        let part = json!({"session_id": id, "event": {"kind": "stop"}, "name": format!("xname{tag}"),
+                          "conversation_from": from, "conversation_to": from + 2,
+                          "conversation_so_far": format!("User: {said}"),
+                          "usage": {"models": {"m": {"calls": from + 1, "input": 1}}}});
+        ask(s, "/advice", part).await;
+    };
+    // A session on server `s`, its conversation and row written: its ask, then more.
+    let begun = async |s: usize, tag: &str| -> String {
+        let task = format!("xask{tag} renewal");
+        let v = ask(s, "/sessions", json!({"task": task, "context": task})).await;
+        let id = v["session_id"].as_str().unwrap().to_string();
+        step(s, &id, tag, 0, &task).await;
+        step(s, &id, tag, 2, "and the rest").await;
+        flush().await;
+        id
+    };
+    let part = async |id: &str| -> Value {
+        let doc = format!("sessions/{id}/conversation/0000000000-0000000002");
+        let all = now().current_episodes(&scope).await.unwrap();
+        let of = all.values().find(|e| e.document.as_deref() == Some(&doc));
+        json!({"episode_id": of.expect("a part").episode_id})
+    };
+    let ends = |id: &str, tag: &str| json!({"session_id": id, "outcome": format!("xout{tag}")});
+    // Nothing of what `tag`'s session said before: its ended state and its outcome, if it has one.
+    let without = async |id: &str, tag: &str| {
+        let l = row(id).await;
+        let said = format!("{l:?}");
+        for word in ["xask", "xname"] {
+            assert!(!said.contains(&format!("{word}{tag}")), "{tag}: {said}");
+        }
+        assert!(l.question.is_empty(), "{tag}: {said}");
+        let s = l.session.as_ref().unwrap();
+        assert!(!s.replaces.is_empty(), "{tag}: {said}");
+        (
+            s.ended_at.is_some(),
+            l.answer.as_ref().map(|a| a.to_string()),
+        )
+    };
+
+    // An open one, that goes on and ends: nothing gives it back its ask or its name.
+    let id = begun(0, "open").await;
+    let said = format!("{:?}", row(&id).await);
+    assert!(
+        said.contains("xaskopen") && said.contains("xnameopen"),
+        "{said}"
+    );
+    ask(0, "/forget", part(&id).await).await;
+    assert_eq!(without(&id, "open").await, (false, None));
+    step(0, &id, "open", 4, "go on").await;
+    let asked = json!({"session_id": id, "question": "what is the renewal price"});
+    ask(0, "/advice", asked).await;
+    flush().await;
+    assert_eq!(without(&id, "open").await, (false, None));
+    let mut end = ends(&id, "open");
+    end["task"] = json!("xaskopen renewal");
+    end["name"] = json!("xnameopen");
+    ask(0, "/sessions/end", end).await;
+    flush().await;
+    let since = (true, Some("xoutopen".to_string()));
+    assert_eq!(without(&id, "open").await, since);
+    // One that ended with no record, its org taking no more as that was written: on the first try, and where its row
+    // can't be written at first, before anything of it is or once it is held.
+    let most = async |most: Value| {
+        let full = !most.is_null();
+        admin(
+            &urls[0],
+            json!({"op": "set_limits", "org": "acme", "max_episodes": most}),
+        )
+        .await;
+        let up = Instant::now();
+        let note = || Episode::new("note:full", uuid::Uuid::new_v4().as_bytes(), &["*"]);
+        while now().commit(&scope, "test", &[note()], &[]).await.is_err() != full {
+            assert!(up.elapsed() < Duration::from_secs(30), "limits not read");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let tags = ["bare", "unread", "unwritten"];
+    let mut ids = vec![];
+    for tag in tags {
+        ids.push(begun(0, tag).await);
+    }
+    for (tag, id) in tags.into_iter().zip(&ids) {
+        ask(0, "/sessions/end", ends(id, tag)).await;
+    }
+    most(json!(1)).await;
+    flush().await;
+    most(Value::Null).await;
+    let table = |ns: &str, t: &str| TableIdent::new(NamespaceIdent::new(ns.into()), t.into());
+    for (tag, id) in tags.into_iter().zip(&ids) {
+        let l = row(id).await;
+        let said = format!("{l:?}");
+        assert!(
+            l.episodes.is_empty() && said.contains(&format!("xout{tag}")),
+            "{said}"
+        );
+        let part = part(id).await;
+        // Its log not read from the forget's commit on, or its row's commit not listed.
+        let (on, of) = match tag {
+            "unread" => (
+                (memstore::SYSTEM_NS, memstore::LEDGER),
+                table(&ns, memstore::QA_LOG),
+            ),
+            _ => (
+                (&*ns, memstore::QA_LOG),
+                table(memstore::SYSTEM_NS, memstore::LEDGER),
+            ),
+        };
+        if tag != "bare" {
+            let fail = Arc::downgrade(&held[0]);
+            held[0].before(on.0, on.1, 1, move || {
+                *fail.upgrade().unwrap().fails.lock().unwrap() = Some(of.clone());
+                async {}
+            });
+            // The tool says so as its error.
+            let tool = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": "forget_memory", "arguments": part}});
+            let (unfinished, said) = match tag {
+                "unread" => sent(0, "/forget", part.clone()).await,
+                _ => sent(0, "/mcp", tool).await,
+            };
+            *held[0].fails.lock().unwrap() = None;
+            assert!(held[0].did(), "{tag}");
+            let failed = match tag {
+                "unread" => unfinished == 503,
+                _ => said.contains("\"isError\":true"),
+            };
+            assert!(failed && said.contains("Forget it again"), "{tag}: {said}");
+            let said = format!("{:?}", row(id).await);
+            assert!(said.contains(&format!("xout{tag}")), "the control: {said}");
+        }
+        ask(0, "/forget", part).await;
+        assert_eq!(without(id, tag).await, (true, None));
+        flush().await;
+        assert_eq!(without(id, tag).await, (true, None));
+    }
+    // Nor does the sweep give one its ask, that judges it from what is left.
+    let hour = Duration::from_secs(3600);
+    let signed = |a: &str| format!("mcp:remember_memory:{a}:");
+    let by = now();
+    let swept = memstore::sessions::sweep(&by, &scope, Some(&judge), true, hour, signed);
+    swept.await.unwrap();
+    flush().await;
+    let l = row(&ids[0]).await;
+    assert!(!l.episodes.is_empty(), "not judged: {l:?}");
+    assert!(without(&ids[0], "bare").await.0);
+
+    // Held by the other server, a step or its end from before the forget: written before that server has seen the
+    // forget, once it has, or as it is taken. Or ended there after the forget, the outcome given since.
+    for (tag, end, when) in [
+        ("step", false, "unseen"),
+        ("end", true, "unseen"),
+        ("stepseen", false, "seen"),
+        ("endseen", true, "seen"),
+        ("stepmeanwhile", false, "meanwhile"),
+        ("endmeanwhile", true, "meanwhile"),
+        ("endafter", true, "ended after"),
+    ] {
+        let id = begun(1, tag).await;
+        let part = part(&id).await;
+        if when == "ended after" {
+            ask(0, "/forget", part.clone()).await;
+        }
+        match end {
+            true => _ = ask(1, "/sessions/end", ends(&id, tag)).await,
+            false => step(1, &id, tag, 4, "one more").await,
+        }
+        match when {
+            "meanwhile" => {
+                let (at, alice) = (format!("{}/forget?org=acme", urls[0]), alice.clone());
+                let part = part.clone();
+                held[1].before(&ns, memstore::QA_LOG, 1, move || {
+                    let (at, alice, part) = (at.clone(), alice.clone(), part.clone());
+                    async move {
+                        let (status, said) = post(&at, &alice, &part).await;
+                        assert_eq!(status, 200, "{said}");
+                    }
+                });
+            }
+            "ended after" => {}
+            _ => _ = ask(0, "/forget", part.clone()).await,
+        }
+        if when == "seen" {
+            let up = Instant::now();
+            let of = json!({"data": [[0, part["episode_id"]]]});
+            let ask = format!("xask{tag}");
+            while sent(1, "/episode", of.clone()).await.1.contains(&ask) {
+                assert!(up.elapsed() < Duration::from_secs(30), "not seen");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        flush().await;
+        assert!(held[1].did(), "{tag}: nothing was forgotten meanwhile");
+        let since = (when == "ended after").then(|| format!("xout{tag}"));
+        assert_eq!(without(&id, tag).await, (end, since.clone()), "{tag}");
+        flush().await;
+        assert_eq!(without(&id, tag).await, (end, since), "{tag}");
+        // What the step says its session used so far, as well.
+        let said = format!("{:?}", row(&id).await.session.as_ref().unwrap().usage);
+        assert!(end || said.contains("calls: 5"), "{tag}: {said}");
+    }
+
+    // Ended on a server that hasn't read of it, which opens a copy: before the forget, or after it.
+    let alices = memstore::people::directory::user_id("alice@acme.com");
+    let alices = sha2::Sha256::digest(alices.as_bytes());
+    let alices: String = alices[..6].iter().map(|b| format!("{b:02x}")).collect();
+    for (what, after) in [("copyended", false), ("copyendedafter", true)] {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            assert!(tries < 20, "no copy was opened");
+            let tag = format!("{what}n{tries}x");
+            // Read there a moment ago, so its next read is of what it holds.
+            let q = json!({"op": "conversation", "org": "acme", "id": "none", "full": true});
+            post(&format!("{}/admin", urls[1]), ADMIN_KEY, &q).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let id = begun(0, &tag).await;
+            let part = part(&id).await;
+            let mut end = ends(&id, &tag);
+            end["task"] = json!(format!("xask{tag} renewal"));
+            if after {
+                ask(0, "/forget", part.clone()).await;
+            }
+            ask(1, "/sessions/end", end).await;
+            flush().await;
+            let copy = format!("{id}.{alices}");
+            let rows = async || {
+                let log = memstore::qa_log::list_ids(&now(), &scope, &[&id, &copy]).await;
+                log.unwrap()
+            };
+            let opened = rows().await.iter().any(|l| l.answer_id == copy);
+            if !after {
+                ask(0, "/forget", part).await;
+            }
+            let left = rows().await;
+            for l in &left {
+                let said = format!("{l:?}");
+                assert!(!said.contains(&format!("xask{tag}")), "{said}");
+                assert!(!said.contains(&format!("xname{tag}")), "{said}");
+                assert!(after || !said.contains(&format!("xout{tag}")), "{said}");
+            }
+            if opened {
+                // Both stay listed.
+                assert_eq!(left.len(), 2, "{tag}: {left:?}");
+                break;
+            }
+        }
+    }
+
+    // A step routed since before the forget puts nothing back: on the row the forget wrote, or the one it left held.
+    let hold = dir.path().join("hold");
+    for (tag, finished) in [("routed", true), ("routedheld", false)] {
+        let id = begun(0, tag).await;
+        let part = part(&id).await;
+        std::fs::write(hold.join("advising"), "").unwrap();
+        let question = format!("xask{tag} renewal, how long");
+        let asked = json!({"session_id": id, "question": question});
+        let lands = async {
+            let up = Instant::now();
+            while !hold.join("advising.at").exists() {
+                assert!(up.elapsed() < Duration::from_secs(30), "not routed");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if !finished {
+                let (of, fail) = (
+                    table(memstore::SYSTEM_NS, memstore::LEDGER),
+                    Arc::downgrade(&held[0]),
+                );
+                held[0].before(&ns, memstore::QA_LOG, 1, move || {
+                    *fail.upgrade().unwrap().fails.lock().unwrap() = Some(of.clone());
+                    async {}
+                });
+            }
+            let (status, said) = sent(0, "/forget", part.clone()).await;
+            *held[0].fails.lock().unwrap() = None;
+            assert_eq!(status == 200, finished, "{tag}: {said}");
+            std::fs::remove_file(hold.join("advising")).unwrap();
+        };
+        tokio::join!(ask(0, "/advice", asked), lands);
+        std::fs::remove_file(hold.join("advising.at")).unwrap();
+        flush().await;
+        assert_eq!(without(&id, tag).await, (false, None));
+        ask(0, "/forget", part).await;
+        assert_eq!(without(&id, tag).await, (false, None));
+    }
 }
