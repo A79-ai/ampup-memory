@@ -8761,9 +8761,12 @@ async fn a_deleted_org_leaves_no_text_of_a_write_under_way() {
         });
         (at, go)
     };
-    let looked = async |at: tokio::sync::oneshot::Receiver<()>| {
-        let at = tokio::time::timeout(Duration::from_secs(20), at).await;
-        at.expect("the catalog was never asked").unwrap();
+    let looked = async |mut at: tokio::sync::oneshot::Receiver<()>,
+                        by: tokio::task::AbortHandle| {
+        while at.try_recv().is_err() {
+            assert!(!by.is_finished(), "it ended and never asked the catalog");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     };
     let again = || {
         let (s, by) = (deletes.clone(), operator.clone());
@@ -8772,7 +8775,7 @@ async fn a_deleted_org_leaves_no_text_of_a_write_under_way() {
     };
     let (at, go) = looks(&served);
     let run = again();
-    looked(at).await;
+    looked(at, run.abort_handle()).await;
     for c in [
         make("acme"),
         json!({"op": "create_workspace", "org": "acme"}),
@@ -8792,7 +8795,7 @@ async fn a_deleted_org_leaves_no_text_of_a_write_under_way() {
     killed(&acme, "xqkilledtoo");
     let (at, go) = looks(&served);
     let run = again();
-    looked(at).await;
+    looked(at, run.abort_handle()).await;
     let lagging = Store::new(store.catalog());
     lagging.ensure_scope(&acme).await.unwrap();
     save(&lagging, &acme, "xqbehind").await.unwrap();
@@ -8842,15 +8845,15 @@ async fn a_deleted_org_leaves_no_text_of_a_write_under_way() {
     // the new org's copy of it stays.
     change(make("acme")).await.unwrap();
     resent("xqthird").await;
+    let write = begin(&["xqraced"]);
+    held(&write).await;
     change(delete("acme")).await.unwrap();
     let (at, go) = looks(&behind);
-    let (w, scope) = (writer.clone(), acme.clone());
-    let write =
-        tokio::spawn(async move { w.commit(&scope, "test", &[note("xqraced")], &[]).await });
-    looked(at).await;
+    std::fs::remove_file(&hold).unwrap();
+    looked(at, write.abort_handle()).await;
     let (again, last) = looks(&behind);
     go.send(()).unwrap();
-    looked(again).await;
+    looked(again, write.abort_handle()).await;
     change(make("acme")).await.unwrap();
     save(&store, &acme, "xqraced").await.unwrap();
     last.send(()).unwrap();
