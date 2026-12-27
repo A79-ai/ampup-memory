@@ -23983,9 +23983,8 @@ async fn get_advice_step(
                 i,
                 question,
                 args["harness"].as_str(),
-                // A session opened by the conversation's own id is that conversation's; a copy of another session
-                // (one this server can't see yet) isn't, or a start after a cut could hand it back.
-                thread.filter(|t| *t == i),
+                // The conversation its hooks say they are in, else its own where it is opened by the conversation's id.
+                args["thread"].as_str().or(thread.filter(|t| *t == i)),
                 false,
             )
             .await
@@ -24437,7 +24436,7 @@ async fn end_session(
         id,
         task,
         args["harness"].as_str(),
-        None,
+        args["thread"].as_str(),
         backfill,
     )
     .await?;

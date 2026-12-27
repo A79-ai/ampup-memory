@@ -222,21 +222,18 @@ fn asked(l: &Logged) -> bool {
 
 /// Where each of `page`'s entries stands in its conversation, among `window`'s entries: its part and how many there
 /// are, and for a later part the conversation's first question (its start), for a session that is one of several
-/// (a harness ends one at a compaction or when idle, and opens the next for the same conversation).
+/// (a harness ends one at a compaction or when idle, and opens the next for the same conversation). A conversation is
+/// its person's: an entry of somebody else's that names the same one is no part of it.
 fn parts<'a>(
     window: impl Iterator<Item = &'a Logged>,
     page: &[&'a Logged],
 ) -> BTreeMap<&'a str, Value> {
-    let wanted: BTreeSet<&str> = page
-        .iter()
-        .filter_map(|l| l.session.as_ref()?.thread.as_deref())
-        .collect();
-    let mut by: BTreeMap<&str, Vec<&Logged>> = BTreeMap::new();
+    let of = |l: &'a Logged| Some((l.asker.as_str(), l.session.as_ref()?.thread.as_deref()?));
+    let wanted: BTreeSet<(&str, &str)> = page.iter().filter_map(|l| of(l)).collect();
+    let mut by: BTreeMap<(&str, &str), Vec<&Logged>> = BTreeMap::new();
     for l in window {
-        if let Some(t) = l.session.as_ref().and_then(|s| s.thread.as_deref())
-            && wanted.contains(t)
-        {
-            by.entry(t).or_default().push(l);
+        if let Some(c) = of(l).filter(|c| wanted.contains(c)) {
+            by.entry(c).or_default().push(l);
         }
     }
     let mut out = BTreeMap::new();
