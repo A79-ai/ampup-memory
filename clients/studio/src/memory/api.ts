@@ -87,6 +87,10 @@ function read<T>(
   return p;
 }
 
+/** Whether a read was refused (not only failed or put off): what was read before it may no longer be the reader's. */
+export const refused = (e: unknown) =>
+  e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429;
+
 /**
  * `load`'s answer, kept as `name` for the next time a page opens on it (`keptAs`): that page shows it at once while
  * it reads again. A read that is refused drops what was kept: the reader may no longer see it.
@@ -103,7 +107,7 @@ export function keep<T>(name: string, load: () => Promise<T>): Promise<T> {
       return data;
     },
     (e: unknown) => {
-      if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 429) kept.delete(name);
+      if (refused(e)) kept.delete(name);
       throw e;
     },
   );

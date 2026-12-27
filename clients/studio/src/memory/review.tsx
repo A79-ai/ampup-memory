@@ -6,7 +6,7 @@
 // (the owner or an admin keeps one or writes the right value), and the owner panel an entity's page
 // shows. Modelled on an approvals inbox: requests, not rows; completed ones stay as the record.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ApiError, call, keep, keptAs } from "./api";
+import { ApiError, call, keep, keptAs, refused } from "./api";
 import { setOptions, useChoice, useFlag } from "./hashOptions";
 import { usePoll } from "./poll";
 import { ago, entityName, humanize, when } from "./format";
@@ -66,7 +66,7 @@ function useRead<T>(load: () => Promise<T>, deps: unknown[], name?: string) {
     setS((x) => ({ ...x, loading: true }));
     (as ? keep(as, load) : load()).then(
       (data) => live && setS({ data, loading: false }),
-      (e: unknown) => live && setS((x) => ({ ...x, error: errorOf(e), loading: false })),
+      (e: unknown) => live && setS((x) => ({ data: refused(e) ? undefined : x.data, error: errorOf(e), loading: false })),
     );
     return () => {
       live = false;

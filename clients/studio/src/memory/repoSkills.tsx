@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { call, keep, keptAs } from "./api";
+import { call, keep, keptAs, refused } from "./api";
 import { Markdown } from "./markdown";
 import type { Focus, Selection } from "./types";
 import { transport, type RepoConnection } from "../transport";
@@ -1807,7 +1807,14 @@ export function RepoSkills({
           }, AGAIN_MS);
         }
       })
-      .catch((e: Error) => setError(e.message))
+      .catch((e: Error) => {
+        if (refused(e)) {
+          setList(null);
+          setCounts(null);
+          setTotals(null);
+        }
+        setError(e.message);
+      })
       .finally(() => setLoading(false));
   };
   readNow.current = read;
