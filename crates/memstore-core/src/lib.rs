@@ -493,6 +493,12 @@ struct ForgottenBy {
     document: BTreeMap<String, Vec<u32>>,
 }
 
+/// [`ForgottenBy`] with each episode by its id.
+type ForgottenNamed<'a> = (
+    BTreeMap<u64, BTreeSet<&'a str>>,
+    BTreeMap<&'a str, BTreeSet<&'a str>>,
+);
+
 impl shared::HeapSize for ForgottenBy {
     fn heap(&self) -> usize {
         self.sayer.heap() + self.document.heap()
@@ -2662,6 +2668,26 @@ fn forgets_session(document: &str) -> bool {
     document.starts_with(SESSION_DOCUMENTS) && document.ends_with(SESSION_FORGOTTEN)
 }
 
+/// How the id ends of the log entry that says a session's person asked that nothing they said be kept: after the
+/// session's own, which has no colon.
+pub const SAYS_NONE_KEPT: &str = ":none-kept";
+
+/// Whether a row of `document` from `source` says `author` forgot `conversation` ([`conversation_of`]) whole.
+pub fn forgets_conversation(
+    document: &str,
+    source: &str,
+    conversation: &str,
+    author: &str,
+) -> bool {
+    let of = document.strip_suffix(SESSION_FORGOTTEN);
+    let by = transcript_source(source).map(|(by, _)| by);
+    let (Some(of), Some(by)) = (of.filter(|_| forgets_session(document)), by) else {
+        return false;
+    };
+    let said = [(of.to_string(), [directory::user_id(by)].into())];
+    forgot(&said.into(), conversation, author)
+}
+
 /// Of `b`'s rows, those that say a session was forgotten: they outlive a purge, whatever it was asked to take and
 /// however old they are, as a delete's own rows do, so that nothing of the session is read however late it lands.
 /// Erasing the person takes them.
@@ -4614,6 +4640,12 @@ impl Vis {
             ),
             (self.replaced_acls != full.replaced_acls, "replaced acls"),
             (self.replaced_aged != full.replaced_aged, "replaced aged"),
+            // Made as it is first asked for: one this state took from the last is what must agree.
+            (
+                self.forgotten_by.get().is_some()
+                    && self.forgotten_named() != full.forgotten_named(),
+                "forgotten by",
+            ),
         ]
         .into_iter()
         .find_map(|(differs, what)| differs.then(|| what.to_string()))
@@ -4875,6 +4907,18 @@ impl Vis {
             .take_while(move |(d, _)| d.starts_with(prefix))
             .flat_map(|(d, of)| of.iter().map(move |&o| (d.as_str(), o)))
             .filter_map(|(d, o)| Some((d, self.index.at(o)?)))
+    }
+
+    /// [`Vis::forgotten_index`], each episode by its id: ordinals are a state's own.
+    fn forgotten_named(&self) -> ForgottenNamed<'_> {
+        let by = self.forgotten_index();
+        let named = |of: &[u32]| of.iter().filter_map(|&o| self.index.at(o)).collect();
+        (
+            by.sayer.iter().map(|(s, of)| (*s, named(of))).collect(),
+            (by.document.iter())
+                .map(|(d, of)| (d.as_str(), named(of)))
+                .collect(),
+        )
     }
 
     fn forgotten_index(&self) -> &ForgottenBy {
@@ -14650,8 +14694,8 @@ impl Store {
         Ok(found)
     }
 
-    /// Those of episodes `ids` their author has forgotten by now, on whichever server: read before what was made from
-    /// them is written. One catalog read, of the scope's episodes, where none was: a forget writes a row there before
+    /// Those of episodes `ids` their author has forgotten by now, on whichever server, each by itself or with all of its
+    /// session: read before what was made from them is written. One catalog read, of the scope's episodes, where none was: a forget writes a row there before
     /// it commits. A second, of the ledger, only where one of `ids` has such a row, to tell whether it was committed.
     pub async fn forgotten_now(&self, scope: &Scope, ids: &[String]) -> Result<HashSet<String>> {
         if ids.is_empty() {
@@ -14675,20 +14719,27 @@ impl Store {
         ids: &[String],
     ) -> Result<HashSet<String>> {
         let asked: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        // The sessions a forget wrote it takes whole: a record of one says no more of it itself.
+        let whole = forgotten_sessions(rows, &|_, _| true);
         let mut found = HashSet::new();
         for b in rows.iter() {
             let col = |c: &str| text(b, c).with_context(|| format!("episodes have no {c}"));
-            let (id, acl) = (col("episode_id")?, col("acl")?);
+            let (id, acl, source) = (col("episode_id")?, col("acl")?, col("source")?);
             found.extend(
                 (0..b.num_rows())
-                    .filter(|&i| acl.value(i) == FORGOTTEN && asked.contains(id.value(i)))
+                    .filter(|&i| asked.contains(id.value(i)))
+                    .filter(|&i| {
+                        acl.value(i) == FORGOTTEN
+                            || in_forgotten(&whole, conversation(b, i), source.value(i))
+                    })
                     .map(|i| id.value(i).to_string()),
             );
         }
         if !found.is_empty() {
             self.side_rows_now(SYSTEM_NS, LEDGER).await?;
             let vis = self.visibility(scope, MAIN).await?;
-            found.retain(|e| vis.is_forgotten(e));
+            let whole = of_sessions(rows, &vis.forgotten_sessions);
+            found.retain(|e| vis.is_forgotten(e) || whole.contains(e));
         }
         Ok(found)
     }

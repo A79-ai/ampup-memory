@@ -14088,22 +14088,51 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         let n = lines.find_map(|l| l.strip_prefix(of));
         n.map_or(0, |n| n.trim().parse().unwrap())
     };
-    for (point, tag) in [("queued", "xlateone"), ("queued_record", "xlatetwo")] {
-        let (late, on) = (
-            start("draft the renewal, late").await,
-            start("draft the renewal, on").await,
-        );
-        let q = format!("an xtriage alert fired {tag}");
-        stop(one, &late, None, &format!("User: {q}")).await;
+    // Of a session in conversation `thread`, of which nothing but its row and its questions is kept.
+    let start_in = async |thread: &str| -> String {
+        let of =
+            json!({"harness": "claude-code", "thread": thread, "context": "draft the renewal"});
+        let v = ask(one, "/sessions", of).await;
         flush().await;
+        v["session_id"].as_str().unwrap().to_string()
+    };
+    let forget_whole = async |s: &str, thread: &str| {
+        let of = json!({"app": "claude-code", "session_id": thread});
+        let v = ask(s, "/turns/forget", of).await;
+        assert_eq!(v["forgotten"], true, "{v}");
+    };
+    for (point, tag, whole) in [
+        ("queued", "xlateone", None),
+        ("queued_record", "xlatetwo", None),
+        ("queued", "xwholeone", Some(two)),
+        ("queued_record", "xwholetwo", Some(two)),
+        ("queued", "xwholethree", Some(one)),
+        ("queued_record", "xwholefour", Some(one)),
+    ] {
+        let late = match whole {
+            None => start("draft the renewal, late").await,
+            Some(_) => start_in(tag).await,
+        };
+        let on = start("draft the renewal, on").await;
+        let q = format!("an xtriage alert fired {tag}");
+        if whole.is_none() {
+            stop(one, &late, None, &format!("User: {q}")).await;
+            flush().await;
+        }
+        let _ = std::fs::remove_file(hold.join(format!("{point}.at")));
         std::fs::write(hold.join(point), "").unwrap();
         ask(one, "/advice", json!({"session_id": late, "question": q})).await;
         up("nothing is logged", &|| {
             hold.join(format!("{point}.at")).exists()
         })
         .await;
-        let id = newest(tag, false).await.episode_id;
-        ask(two, "/forget", json!({"episode_id": id})).await;
+        match whole {
+            None => {
+                let id = newest(tag, false).await.episode_id;
+                ask(two, "/forget", json!({"episode_id": id})).await;
+            }
+            Some(s) => forget_whole(s, tag).await,
+        }
         assert!(!logged().contains(tag), "{point}: held");
         let were = dropped().await;
         std::fs::remove_file(hold.join(point)).unwrap();
@@ -14119,6 +14148,27 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
         up(point, &|| !logged().contains(&format!("fired {tag}"))).await;
     }
     assert!(!logged().contains("xoutside"), "asked outside a session");
+    // Logged already as its conversation is forgotten whole, the session open still: gone at once.
+    let open = start_in("xwholeopen").await;
+    let q = "an xtriage alert fired xwholeopen";
+    ask(one, "/advice", json!({"session_id": open, "question": q})).await;
+    up("no control", &|| logged().contains("xwholeopen")).await;
+    forget_whole(two, "xwholeopen").await;
+    assert!(!logged().contains("xwholeopen"), "an open session's");
+    // Nor is what its client asks on, on the server that took the forget or the other.
+    for (s, tag) in [(two, "xwholenext"), (one, "xwholeother")] {
+        let open = start_in(tag).await;
+        forget_whole(two, tag).await;
+        let q = format!("an xtriage alert fired {tag}");
+        let said = ask(s, "/advice", json!({"session_id": open, "question": q})).await;
+        assert!(said.to_string().contains("ACME-NOTE-TEXT"), "{said}");
+        let on = start("draft the renewal, on").await;
+        let q = format!("an xtriage alert fired xon{tag}");
+        ask(s, "/advice", json!({"session_id": on, "question": q})).await;
+        up("no control", &|| logged().contains(&format!("xon{tag}"))).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!logged().contains(&format!("fired {tag}")), "{tag}");
+    }
     // Only its end's record holds what was said: that forgotten, its question goes from the log.
     let ended = start("draft the renewal, ended").await;
     let q = "an xtriage alert fired xlateended";
@@ -14134,32 +14184,43 @@ async fn no_whole_text_of_a_session_is_kept_after_a_forget() {
     assert!(!logged().contains("xlateended"), "the record's");
     // One written as its session was forgotten, on a server that stops before it removes it: no export reads it, and
     // the next sweep removes it.
-    let (late, q) = (
-        start("draft the renewal, last").await,
-        "an xtriage alert fired xlatestop",
-    );
-    stop(one, &late, None, &format!("User: {q}")).await;
-    flush().await;
-    std::fs::write(hold.join("queued_record"), "").unwrap();
-    std::fs::write(hold.join("queued_written"), "stop").unwrap();
-    std::fs::remove_file(hold.join("queued_record.at")).unwrap();
-    ask(one, "/advice", json!({"session_id": late, "question": q})).await;
-    up("nothing is logged", &|| {
-        hold.join("queued_record.at").exists()
-    })
-    .await;
-    let id = newest("xlatestop", false).await.episode_id;
-    ask(two, "/forget", json!({"episode_id": id})).await;
-    std::fs::remove_file(hold.join("queued_record")).unwrap();
-    up("nothing is written", &|| logged().contains("xlatestop")).await;
-    let mut out = vec![];
-    memstore::train_data::export(&store(), &scope, true, &mut out)
-        .await
-        .unwrap();
-    let out = String::from_utf8(out).unwrap();
-    assert!(out.contains("xonxlatetwo") && !out.contains("xlatestop"));
-    memstore::train_data::sweep(&store(), None).await.unwrap();
-    assert!(!logged().contains("xlatestop"), "the sweep");
+    for (tag, whole) in [("xlatestop", false), ("xwholestop", true)] {
+        let late = match whole {
+            false => start("draft the renewal, last").await,
+            true => start_in(tag).await,
+        };
+        let q = format!("an xtriage alert fired {tag}");
+        if !whole {
+            stop(one, &late, None, &format!("User: {q}")).await;
+            flush().await;
+        }
+        let _ = std::fs::remove_file(hold.join("queued_written.at"));
+        std::fs::remove_file(hold.join("queued_record.at")).unwrap();
+        std::fs::write(hold.join("queued_record"), "").unwrap();
+        std::fs::write(hold.join("queued_written"), "stop").unwrap();
+        ask(one, "/advice", json!({"session_id": late, "question": q})).await;
+        up("nothing is logged", &|| {
+            hold.join("queued_record.at").exists()
+        })
+        .await;
+        match whole {
+            false => {
+                let id = newest(tag, false).await.episode_id;
+                ask(two, "/forget", json!({"episode_id": id})).await;
+            }
+            true => forget_whole(two, tag).await,
+        }
+        std::fs::remove_file(hold.join("queued_record")).unwrap();
+        up("nothing is written", &|| logged().contains(tag)).await;
+        let mut out = vec![];
+        memstore::train_data::export(&store(), &scope, true, &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("xonxlatetwo") && !out.contains(tag));
+        memstore::train_data::sweep(&store(), None).await.unwrap();
+        assert!(!logged().contains(tag), "the sweep");
+    }
 }
 
 /// A conversation its person forgets whole leaves nothing anyone reads, whatever kept it and whatever comes after: one
@@ -14335,6 +14396,22 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
             .sum()
     };
 
+    // Whose ids the log's rows hold, those no listing shows too.
+    let named = async |id: &str| -> Vec<String> {
+        let ns = scope.namespace();
+        let rows = store().side_rows_now(&ns, memstore::QA_LOG).await.unwrap();
+        let ids = rows.iter().flat_map(|b| {
+            let of = b.column_by_name("answer_id").unwrap();
+            let of = of.as_any().downcast_ref::<arrow_array::StringArray>();
+            of.unwrap()
+                .iter()
+                .flatten()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        });
+        ids.filter(|i| i.contains(id)).collect()
+    };
+
     // Open, with nothing of it stored yet: all of it is held by its server.
     let open = start(one, &carol, "t-open", "xallopen launch plan").await;
     stop(one, &carol, &open, Some((0, 2)), "xallopen is said").await;
@@ -14400,8 +14477,15 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
     assert_eq!(logged("xallheld").await, 0, "written once forgotten");
 
     // Its row in the log and its note stored, and more of it held by the other server, which the forget doesn't reach.
+    // Each said once that nothing be kept, which the log says in a row of its own.
     let amys = start(one, &amy, "t-both", "xhers launch plan").await;
     let both = start(one, &carol, "t-both", "xallboth launch plan").await;
+    for (who, id, said) in [(&amy, &amys, "xhers"), (&carol, &both, "xallboth")] {
+        let off = json!({"session_id": id, "event": {"kind": "stop"}, "keep": false,
+                         "conversation_from": 0, "conversation_to": 2,
+                         "conversation_so_far": format!("User: {said} is said")});
+        ask(one, who, "/advice", off).await;
+    }
     stop(one, &carol, &both, Some((0, 2)), "xallboth is said").await;
     stop(one, &amy, &amys, Some((0, 2)), "xhers is said").await;
     note(&carol, "t-both", "# shop session\nAsked: xallboth is noted").await;
@@ -14513,10 +14597,14 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
         &["user:carol@acme.com"],
     )
     .in_conversation(Some("transcripts/claude-code/t-both".into()));
+    let landed = vec![late.episode_id.clone()];
     store()
         .commit(&scope, "carol@acme.com", &[late], &[])
         .await
         .unwrap();
+    // What a model makes of it is kept no more than of one forgotten by itself.
+    let gone = store().forgotten_now(&scope, &landed).await.unwrap();
+    assert_eq!(gone.len(), 1, "read by a model still");
     nowhere("landed late", "xallboth", &of).await;
     // A note a server from before records named their conversation kept of it: gone from the state each server holds
     // once the forget is sent again.
@@ -14611,6 +14699,10 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
     );
 
     // A purge takes the words of its rows from storage, and leaves hers.
+    for id in [&both, &amys] {
+        let rows = named(id).await;
+        assert!(rows.iter().any(|r| r.ends_with(":none-kept")), "{rows:?}");
+    }
     assert!(logged("xallboth").await > 0, "nothing left to purge");
     assert!(stored("xallalone") && stored("xallboth told one"));
     admin(one, json!({"op": "purge_retracted", "org": "acme"})).await;
@@ -14627,6 +14719,8 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
     assert!(!stored("xallboth"), "a purge left a text of it");
     assert!(stored("xhers"), "a purge took another's text");
     assert_eq!(logged("xall").await, 0, "a purge left its rows");
+    assert_eq!(named(&both).await, Vec::<String>::new(), "a purge left");
+    assert!(named(&amys).await.len() > 1, "a purge took another's");
     assert!(logged("xhers").await > 0, "a purge took another's rows");
 
     // Forgotten once a flush had looked for forgets and before it wrote: the row lands with its words, and so does a

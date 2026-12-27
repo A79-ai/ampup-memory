@@ -6212,7 +6212,9 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
         serde_json::from_str(&said).unwrap()
     };
     let ended_with = async |tag: &str, keep: bool| -> String {
-        let v = ask("/sessions", json!({"task": "draft the renewal"})).await;
+        // One conversation each.
+        let of = json!({"task": "draft the renewal", "harness": "claude-code", "thread": tag});
+        let v = ask("/sessions", of).await;
         let id = v["session_id"].as_str().unwrap().to_string();
         // Its words are its own: a rule most of whose words a kept one has is taken for a repeat of it.
         let rule = format!("always {tag}open {tag}read {tag}close");
@@ -6315,6 +6317,19 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
     }
     forget(&graded_then).await;
     std::fs::remove_file(&at).unwrap();
+    std::fs::remove_file(&waits).unwrap();
+    // Its conversation forgotten whole then.
+    std::fs::write(&at, "").unwrap();
+    ended("xrulewhole").await;
+    graded().await;
+    let up = std::time::Instant::now();
+    while !waits.exists() {
+        assert!(up.elapsed() < Duration::from_secs(30), "no rule is kept");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let of = json!({"app": "claude-code", "session_id": "xrulewhole"});
+    assert_eq!(ask("/turns/forget", of).await["forgotten"], true);
+    std::fs::remove_file(&at).unwrap();
     // Its person asked that nothing they said be kept.
     ended_with("xruleoff", false).await;
     graded().await;
@@ -6322,7 +6337,13 @@ async fn a_rule_from_what_was_forgotten_is_never_kept() {
     ended("xrulelast").await;
     graded().await;
     let said = notes("xrulelast").await;
-    for tag in ["xrulelate", "xrulegone", "xrulethen", "xruleoff"] {
+    for tag in [
+        "xrulelate",
+        "xrulegone",
+        "xrulethen",
+        "xrulewhole",
+        "xruleoff",
+    ] {
         assert!(!said.contains(tag), "{tag}: {said}");
     }
 

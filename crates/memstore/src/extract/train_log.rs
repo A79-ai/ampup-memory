@@ -160,6 +160,8 @@ struct Said {
     scope: Scope,
     asker: String,
     id: String,
+    /// The conversation it ran in ([`crate::qa_log::conversation_of`]).
+    of: Option<String>,
     had: std::collections::BTreeSet<String>,
 }
 
@@ -167,7 +169,8 @@ impl Said {
     /// Whether more of the session's conversation is forgotten now, on any server.
     async fn forgot(&self) -> Result<bool> {
         let (store, scope) = (&self.store, &self.scope);
-        let now = crate::sessions::forgotten_of(store, scope, &self.asker, &self.id, true).await?;
+        let of = (self.asker.as_str(), self.id.as_str(), self.of.as_deref());
+        let now = crate::sessions::forgotten_of(store, scope, of, true).await?;
         Ok(!now.is_subset(&self.had))
     }
 
@@ -197,13 +200,27 @@ pub(crate) async fn said_in<F: Future>(
     if org_of(scope).is_none() || !keeps(scope) {
         return SAID.scope(None, f).await;
     }
-    let had = crate::sessions::forgotten_of(store, scope, &l.asker, &l.answer_id, false).await;
+    // Nothing said on in a conversation forgotten whole is kept: what was forgotten "before" is all of it.
+    match crate::sessions::forgot_whole_here(store, scope, l).await {
+        Ok(false) => {}
+        Ok(true) => return SAID.scope(None, f).await,
+        Err(e) => {
+            eprintln!(
+                "training log: calls of a session not kept, its forgets can't be read: {e:#}"
+            );
+            return SAID.scope(None, f).await;
+        }
+    }
+    let of = crate::qa_log::conversation_of(l);
+    let ran = (l.asker.as_str(), l.answer_id.as_str(), of.as_deref());
+    let had = crate::sessions::forgotten_of(store, scope, ran, false).await;
     let said = match had {
         Ok(had) => Some(Said {
             store: store.clone(),
             scope: scope.clone(),
             asker: l.asker.clone(),
             id: l.answer_id.to_string(),
+            of,
             had,
         }),
         Err(e) => {

@@ -1460,6 +1460,77 @@ async fn nothing_is_kept_for_someone_forgotten_while_the_model_ran() {
         assert_eq!(said, forgotten);
     }
 
+    // Its whole conversation forgotten while the model reads a message of it, on this server or on another: nothing
+    // but the message was ever sent.
+    let other = serve(&rig.store, &rig.issuer).await;
+    for (n, s) in [&rig.s, &other].into_iter().enumerate() {
+        open.send(false).unwrap();
+        let asked = seen.keep_asks.load(Ordering::SeqCst);
+        let thread = format!("t-whole{n}");
+        let of = json!({"harness": "claude-code", "thread": thread, "max_chars": 4000});
+        let id = session_id(&rig.hook(&carol, "start_session", of).await.0);
+        let said = json!({"session_id": id, "harness": "claude-code", "max_chars": 4000,
+                          "question": "Always pin exact versions", "remembered": true});
+        rig.hook(&carol, "get_advice", said).await;
+        until("the keep model asked", async || {
+            (seen.keep_asks.load(Ordering::SeqCst) > asked).then_some(())
+        })
+        .await;
+        // A note of it forgotten by itself first: the state held says so, then says only what one built fresh does.
+        let of = format!("transcripts/claude-code/{thread}");
+        let note = format!("mcp:remember_memory:carol@acme.com:claude-code:shop:{thread}");
+        let note = Episode::sourced(&note, b"xalone", &["user:carol@acme.com"])
+            .in_conversation(Some(of.clone()));
+        let added = rig
+            .store
+            .commit(&scope, "test", std::slice::from_ref(&note), &[]);
+        added.await.unwrap();
+        let forgotten = async |store: &Store| -> std::collections::BTreeSet<String> {
+            let vis = store.visibility(&scope, memstore::MAIN).await.unwrap();
+            let her = memstore::origin::sayer_id("mcp:remember_memory:carol@acme.com:");
+            vis.forgotten_by(her).map(String::from).collect()
+        };
+        let fresh = || Store::new(rig.store.catalog());
+        let alone = rig
+            .store
+            .forget(&scope, "carol@acme.com", &note.episode_id, |_: &str| true);
+        alone.await.unwrap();
+        let held = forgotten(&rig.store).await;
+        assert!(held.contains(&note.episode_id), "{held:?}");
+        assert_eq!(held, forgotten(&fresh()).await);
+        let (status, said) = post(
+            &format!("{s}/turns/forget"),
+            &carol,
+            &[("x-memstore-org", "acme")],
+            &json!({"app": "claude-code", "session_id": thread}),
+        )
+        .await;
+        assert_eq!(status, 200, "{said}");
+        assert_eq!(said["forgotten"], true, "{said}");
+        // The server's store took the forget: this one is made from its last state as it next reads the ledger.
+        until("the forget is seen", async || {
+            let vis = rig.store.visibility(&scope, memstore::MAIN).await.unwrap();
+            vis.forgot_conversation(&of, "carol@acme.com").then_some(())
+        })
+        .await;
+        let held = forgotten(&rig.store).await;
+        assert!(!held.contains(&note.episode_id), "{held:?}");
+        assert_eq!(held, forgotten(&fresh()).await);
+        open.send(true).unwrap();
+        let next = format!("User: Always use xnext{n}\nClaude: ok\n");
+        rig.hooked(&carol, &next, &[]).await;
+        until("the next is read", async || {
+            (seen.keep_asks.load(Ordering::SeqCst) > asked + 1).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let kept = rig.kept().await;
+        assert!(
+            kept.iter().all(|(_, _, t)| !t.contains("exact versions")),
+            "{kept:?}"
+        );
+    }
+
     open.send(false).unwrap();
     let asked = seen.keep_asks.load(Ordering::SeqCst);
     rig.hooked(&carol, TRANSCRIPT, &[]).await;

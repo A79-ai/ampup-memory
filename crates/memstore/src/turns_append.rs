@@ -1174,7 +1174,7 @@ impl Kept {
         // An answer kept from a read that listed its sessions is never given again.
         crate::count_lost(&scope.namespace());
         for id in &self.sessions {
-            crate::sessions::unlog(scope, id).await;
+            crate::sessions::unlog_session(scope, id, who.user()).await;
         }
         for e in &self.rows {
             let id = &e.episode_id;
