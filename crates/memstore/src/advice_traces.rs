@@ -336,6 +336,15 @@ pub async fn keep(
              {MAX_PREFIX_LINES} and {MAX_PREFIX_BYTES}"
         )));
     }
+    // Of a conversation its person forgot whole, none is kept: `kept` tells a hook from before `forgotten` that it is done
+    // with this part, or it would send it again at every stop.
+    let of = match crate::sessions::find(store, scope, who, session).await {
+        Ok(l) if crate::sessions::forgot_whole_here(store, scope, &l).await? => {
+            return Ok(json!({"kept": true, "forgotten": true, "calls": 0}));
+        }
+        Ok(l) => crate::qa_log::conversation_of(&l),
+        Err(_) => None,
+    };
     let source = format!("{signed}{SOURCE}{session}");
     let today = sent_today(store, scope, &format!("{signed}{SOURCE}")).await?;
     if today >= MAX_PER_DAY {
@@ -370,7 +379,9 @@ pub async fn keep(
     // Every part of the session under one source; one sent again (a retry) is the same episode, kept once: where main
     // holds it already but for its time it isn't written again, which would only make the next read build the
     // scope's state in full.
-    let ep = Episode::sourced(&source, &text, &acl).without_text_index();
+    let ep = Episode::sourced(&source, &text, &acl)
+        .without_text_index()
+        .in_conversation(of);
     crate::sessions::commit_unless_held(store, scope, who.user(), &ep).await?;
     Ok(json!({"kept": true, "episode_id": ep.episode_id, "calls": total_calls}))
 }

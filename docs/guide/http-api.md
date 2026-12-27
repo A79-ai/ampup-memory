@@ -87,7 +87,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /document` | `{"data": [[row, key, at_µs?, max?]]}` | A document's version at a time; a key ending in `/` lists |
 | `POST /turns` | `{app, session_id, messages: [{id, role, content, at?, tool?}], repo?}` | Keeps messages at the end of one of the caller's own sessions ([below](#your-own-sessions)) |
 | `POST /turns/sessions` | `{app?, since?, limit?, offset?}` | The caller's own sessions, newest first |
-| `POST /turns/forget` | `{app, session_id, seq?}` | Forgets one message appended to a session of the caller's, or all its messages and transcript |
+| `POST /turns/forget` | `{app, session_id, seq?}` | Forgets one message appended to a session of the caller's, or everything kept of the conversation |
 | `POST /turns/search` | `{query?, session_id?, app?, role?, since?, until?, limit?}` | The caller's own past sessions, by keyword ([below](#your-own-sessions)) |
 | `POST /turns/read` | `{session_id, app?, from_seq?, kind?, limit?}` | One of the caller's own sessions, its turns in order |
 | `POST /browse` | `{op, path?, …}` | Memory as file trees: `sources/`, `entities/`, `skills/` |
@@ -272,18 +272,28 @@ curl -s localhost:8080/turns -d '{"app": "helpdesk", "session_id": "chat-42", "m
   above, and nothing was kept: send it again.
 - A server from before this route answers `{"ok": true}` to it and keeps nothing: an answer without `stored` is one.
 
-**Forgetting.** `POST /turns/forget` with `seq` forgets that message; without it, every message appended to the session,
-every part of its transcript sent to `/transcripts` and, of a Claude Code session, the OpenTelemetry records whose every
-span names the caller. When it answers, no version of the message is read, nor a fact that cites it. Sent again, the message is not
+**Forgetting.** `POST /turns/forget` with `seq` forgets that message; without it, everything kept of the conversation:
+every message appended to the session, every part of its transcript sent to `/transcripts`, what a coding agent's hooks
+keep of it (each session the memory opened in it, with its conversation, the record written at its end, the hook's note
+and its row in the log of sessions) and, of a Claude Code session, the OpenTelemetry records whose every span names the
+caller. When it answers, no version of the message is read, nor a fact that cites it. Sent again, the message is not
 kept (`forgotten: true` beside its `id`), and a forgotten session takes nothing more through `/turns` or `/transcripts`
 (`{stored: 0, forgotten: true}`). A message or part on its way when the session was forgotten is hidden as it lands.
 
 A delete by the session's source (`/retract`) takes the messages that had arrived by then, one still waiting to be kept
 too: that one is answered `forgotten: true` with no `seq`. What is sent after the delete is kept.
 
-It does not forget what a coding agent's hooks keep of the session elsewhere: its conversation as sent with each stop
-(`sessions/<id>/conversation`), the record written at its end, the hook's note (`<app>:<repo>:<session>`) and its row in
-the log of sessions. Those go on being read, and so do notes saved from it. `forget_memory` forgets one such episode.
+Once a conversation is forgotten whole, nothing more of it is kept: its next messages, stops, note and end are answered
+with success and `forgotten: true`. A new session opened in it (`/resume`) is no new conversation, and nothing of it is
+kept either. Advice still works there. A new conversation is kept as usual. The answer says so too (`why`). The sessions
+leave every listing and what is counted from them (the Usage page); what model calls used stays counted. Advice's daily
+limit counts the sessions started in the last 24 hours, and stops counting one once a purge has deleted it. A forget is
+kept once it is answered: one that got no answer may not be, so send it again.
+
+What was learned from the conversation stays: advice, and the notes its author asked to be remembered or the memory took
+from their messages. A fact that cites only its records goes with them, and so does one that cites anything else too, since
+a fact is read only by who may read all it cites. `forget_memory` forgets a note or a fact. The next purge
+(`purge_retracted`, or the nightly one) deletes the forgotten text and the sessions' rows from storage.
 
 ### What it learned: `/lessons`
 

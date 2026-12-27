@@ -2024,6 +2024,15 @@ pub(crate) fn hook_session_note(source: &str) -> bool {
     })
 }
 
+/// The app and session a note's own source (what follows its author) names, filed as a hook files its session note
+/// (`<harness>:<repo>:<session>`), whatever the app's ids look like.
+pub(crate) fn conversation_noted(own: &str) -> Option<(&str, &str)> {
+    let (app, rest) = own.split_once(':')?;
+    let (_, session) = rest.rsplit_once(':')?;
+    (!["app", "session", "memstore"].contains(&app) && !session.is_empty())
+        .then_some((app, session))
+}
+
 /// The most of each kind of note [`bearing_on`] hands.
 const BEARING: usize = 8;
 

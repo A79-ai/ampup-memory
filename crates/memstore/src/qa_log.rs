@@ -1272,6 +1272,51 @@ pub async fn list_ids(store: &Store, scope: &Scope, ids: &[&str]) -> Result<Vec<
     Ok(listed(&chunks, &pass.picks(&chunks), None, |_| true))
 }
 
+/// Whether logged session `l` is of a conversation its asker forgot whole, as `vis` has it.
+pub(crate) fn forgot(vis: &crate::Vis, l: &Logged) -> bool {
+    vis.forgot_conversations()
+        && conversation_of(l).is_some_and(|c| vis.forgot_conversation(&c, &l.asker))
+}
+
+/// The conversation logged session `l` ran in ([`memstore_core::conversation_of`]); None for an answer or a run.
+pub(crate) fn conversation_of(l: &Logged) -> Option<String> {
+    let s = l.session.as_ref()?;
+    memstore_core::conversation_of(s.harness.as_deref(), s.thread.as_deref(), &l.answer_id)
+}
+
+/// Has this request's next reads of the log find what every server committed to it by now, and not only what this one
+/// read last: the rows, then which of their commits landed.
+pub(crate) async fn read_now(store: &Store, scope: &Scope) -> Result<()> {
+    store.side_rows_now(&scope.namespace(), QA_LOG).await?;
+    store.side_rows_now(crate::SYSTEM_NS, crate::LEDGER).await?;
+    crate::request_wrote_to(scope);
+    store.visibility(scope, MAIN).await?;
+    Ok(())
+}
+
+/// The newest committed row `keep` keeps of each answer, read or not: what no listing shows too. For the server's own
+/// bookkeeping alone, never what a caller is shown.
+pub(crate) async fn rows_where(
+    store: &Store,
+    scope: &Scope,
+    keep: impl Fn(&crate::Vis, &Logged) -> bool,
+) -> Result<Vec<Arc<Logged>>> {
+    let (view, chunks) = snapshot(store, scope).await?;
+    let mut newest: HashMap<&str, &Row> = HashMap::new();
+    for r in chunks.iter().flat_map(|c| c.iter()) {
+        let l = &r.logged;
+        if !view.is_committed(&r.commit) || !keep(&view.vis, l) {
+            continue;
+        }
+        let rank = |r: &Row| (r.final_end, r.logged.updated_at);
+        let n = newest.entry(l.answer_id.as_str()).or_insert(r);
+        if rank(r) > rank(n) {
+            *n = r;
+        }
+    }
+    Ok(newest.into_values().map(|r| r.logged.clone()).collect())
+}
+
 /// Load the same snapshot for a single answer and a full listing. The index only
 /// locates rows. Visibility always comes from the view acquired for this read.
 async fn snapshot(store: &Store, scope: &Scope) -> Result<(View, Chunks)> {
@@ -2267,6 +2312,8 @@ enum Seen {
     Skipped,
     /// Its answer goes whole: it cites an episode taken away.
     Takes,
+    /// Its answer goes whole and for good: a session of a conversation its person forgot whole.
+    Forgotten,
     /// Not yet: the view doesn't know its commit, or an episode it cites is gone.
     Unread,
     /// It counts toward its answer.
@@ -2306,6 +2353,8 @@ struct Pass {
 /// What was taken of an answer ([`Pass::taken`]).
 #[derive(Clone, Default)]
 struct Taken {
+    /// Its conversation was forgotten whole: no row of it is read, whatever it replaces.
+    whole: bool,
     asker: String,
     episodes: BTreeSet<String>,
 }
@@ -2314,7 +2363,7 @@ impl Taken {
     /// Whether `l` stands in for all of it.
     fn replaced_by(&self, l: &Logged) -> bool {
         let by = replaces(l);
-        l.asker == self.asker && self.episodes.iter().all(|e| by.contains(e))
+        !self.whole && l.asker == self.asker && self.episodes.iter().all(|e| by.contains(e))
     }
 }
 
@@ -2374,6 +2423,15 @@ impl Pass {
         let id = l.answer_id.as_str();
         match self.as_read(view, r) {
             Seen::Skipped => return Some(false),
+            Seen::Forgotten => {
+                // Only by its own asker: another's row of the same id takes nothing away.
+                if owner(view, chunks, l) != l.asker {
+                    return Some(false);
+                }
+                self.take(id, &l.asker, [].into_iter());
+                self.taken.entry(id.to_string()).or_default().whole = true;
+                return Some(true);
+            }
             Seen::Takes => {
                 let of = l.episodes.iter().filter(|e| view.is_taken(e));
                 self.take(id, owner(view, chunks, l), of);
@@ -2441,6 +2499,12 @@ impl Pass {
             return Seen::Skipped;
         }
         let taken = self.taken.get(l.answer_id.as_str());
+        if taken.is_some_and(|t| t.whole) {
+            return Seen::Skipped;
+        }
+        if view.is_committed(&r.commit) && forgot(&view.vis, l) {
+            return Seen::Forgotten;
+        }
         // One citing an episode taken away goes whole, its earlier rows too, wherever they come in the log.
         if view.is_committed(&r.commit) {
             let mut of = l.episodes.iter().filter(|e| view.is_taken(e)).peekable();

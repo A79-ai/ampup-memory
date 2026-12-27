@@ -3510,6 +3510,7 @@ impl Store {
                     body: vec![],
                     recorded_at: None,
                     document: document[i].clone(),
+                    conversation: None,
                 });
             }
         }

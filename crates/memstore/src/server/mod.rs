@@ -7115,6 +7115,24 @@ async fn ingest_traces(
     let bad = |e: anyhow::Error| BadRequest(format!("{e:#}"));
     let mut decoded = crate::otel::decode(raw, meta, pii).map_err(bad)?;
     memstore_core::phases::mark("traces: decoded");
+    // Of a conversation its person forgot whole, nothing more: theirs is what its spans name them in, or what their own
+    // key (or they themselves) sent, as the forget takes them ([`crate::otel::session_copies`]).
+    let vis = {
+        let store = state.store.read().unwrap().clone();
+        store.visibility(scope, crate::MAIN).await?
+    };
+    if vis.forgot_conversations() {
+        let sender = key.map_or(Some(actor), |k| k.owner.as_deref());
+        decoded.without_forgotten(|session, named| {
+            let of = memstore_core::conversation_of(Some("claude-code"), Some(session), "");
+            let of = of.unwrap_or_default();
+            [named, sender]
+                .iter()
+                .flatten()
+                .any(|who| vis.forgot_conversation(&of, who))
+        });
+    }
+    drop(vis);
     // Who sent the spans, to whom: a key's org and name (or the caller), and the readers it names. A trace whose
     // conversation the same sender sent before to the same readers has its late spans (a root that ended last) read
     // through that conversation's episode; to other readers, they are listed as any span of no conversation is.
@@ -10531,6 +10549,14 @@ async fn handle(
             Writes::Inbox => remember(&state, &who, &args)
                 .await
                 .map(|m| json!({"queued": true, "message": m})),
+            // A hook's note of a conversation its person forgot whole is not kept, and not sent again.
+            _ if forgotten_note(&store, &scope, &who, &args)
+                .await
+                .unwrap_or_default() =>
+            {
+                Ok(json!({"episode_id": null, "forgotten": true, "scope": scope.to_string(),
+                          "why": crate::sessions::FORGOTTEN_WHOLE}))
+            }
             _ => commit_note_counted(&state, &store, &scope, &who, &args, false, None, vec![])
                 .await
                 .map(|(id, readers, redacted)| {
@@ -11845,7 +11871,8 @@ async fn handle(
                         without_unkept(&store, &scope, &who, Some(id), &args, (came, None)).await;
                     if unkept {
                         served["forgotten"] = json!(true);
-                        served["why"] = json!(crate::sessions::NOT_KEPT);
+                        let why = crate::sessions::unkept_why(&store, &scope, &who, Some(id));
+                        served["why"] = json!(why.await);
                     }
                     let suggestions =
                         public_suggestions(&store, &scope, &who, Some(id), &args).await;
@@ -23171,6 +23198,7 @@ async fn late_or(
             situation: Some(late.situation),
             text: late.text,
             kept_to: None,
+            forgotten: false,
         })
         .unwrap_or(text),
         None => text,
@@ -23207,6 +23235,7 @@ fn nothing_yet(args: &Value) -> String {
             situation: None,
             text: String::new(),
             kept_to: None,
+            forgotten: false,
         })
         .unwrap_or_default(),
     }
@@ -23776,7 +23805,9 @@ async fn advise_tool(
     let mut text = crate::public_capabilities::append_text(text, &suggestions, args);
     // An event's answer says so itself ([`session_fire`]); a hook's step sends its conversation to be read, not kept.
     if unkept && asks {
-        text = format!("{text}\n\n{}", crate::sessions::NOT_KEPT);
+        let of = resolved.as_deref().or(id);
+        let why = crate::sessions::unkept_why(store, scope, who, of).await;
+        text = format!("{text}\n\n{why}");
     }
     // A session this call opened (the agent skipped start_session) named its task: none are owed in it.
     if id.is_none()
@@ -24303,7 +24334,7 @@ async fn session_fire(
     }
     // The conversation so far, with the event (a harness's Stop sends it every few minutes): kept, with no model
     // call, and the row read again so steps that landed while it was kept aren't lost.
-    let mut kept_to = None;
+    let (mut kept_to, mut forgotten) = (None, false);
     if let Some(c) = conversation
         .map(str::trim)
         .filter(|c| !c.is_empty() || unkept)
@@ -24321,10 +24352,10 @@ async fn session_fire(
             usage,
         ))
         .await?;
-        kept_to = took.kept_to;
+        (kept_to, forgotten) = (took.kept_to, took.forgotten);
         l = Box::pin(crate::sessions::find(store, session.scope(), who, id)).await?;
         // The person's messages in it: the preferences in them are kept ([`crate::keep`]).
-        if keep {
+        if keep && !forgotten {
             let said = took.said.as_deref().unwrap_or(c);
             crate::sessions::keep_later(store, session.scope(), &l, &signed, said, true);
         } else {
@@ -24333,10 +24364,16 @@ async fn session_fire(
     }
     if event.kind == "stop" {
         return crate::sessions::stopped(&l).map(|mut f| {
-            if unkept {
+            if forgotten {
+                f.text = crate::sessions::FORGOTTEN_WHOLE.into();
+            } else if unkept {
                 f.text = crate::sessions::NOT_KEPT.into();
             }
-            json!(crate::sessions::Fired { kept_to, ..f })
+            json!(crate::sessions::Fired {
+                kept_to,
+                forgotten,
+                ..f
+            })
         });
     }
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
@@ -24445,7 +24482,12 @@ async fn end_session(
     let mut v = json!({"session_id": id, "ended": true, "served": served});
     if unkept {
         v["forgotten"] = json!(true);
-        v["why"] = json!(crate::sessions::NOT_KEPT);
+        v["why"] = json!(match l.episodes.is_empty()
+            && crate::sessions::forgot_whole_here(store, scope, &l).await?
+        {
+            true => crate::sessions::FORGOTTEN_WHOLE,
+            false => crate::sessions::NOT_KEPT,
+        });
     }
     Ok(v)
 }
@@ -26475,6 +26517,32 @@ async fn commit_note(
     Ok((id, readers))
 }
 
+/// The conversation a hook's note is of (`<harness>:<repo>:<session>`, sent as the caller's alone). None for any other note:
+/// what someone asked to be remembered is of none, wherever they asked.
+fn note_conversation(args: &Value) -> Option<String> {
+    let source = args["source"].as_str()?.trim();
+    let mine = args["mine"].as_bool() == Some(true);
+    let (app, session) = crate::keep::conversation_noted(source).filter(|_| mine)?;
+    memstore_core::conversation_of(Some(app), Some(session), "")
+}
+
+/// Whether `args` is a hook's note of a conversation `who` forgot whole.
+async fn forgotten_note(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<bool> {
+    match note_conversation(args) {
+        // One forgotten on another server a moment ago is hidden as the note lands.
+        Some(of) => Ok(store
+            .lagging_visibility(scope, MAIN)
+            .await?
+            .forgot_conversation(&of, who.user())),
+        None => Ok(false),
+    }
+}
+
 /// [`commit_note`], and how many credentials or personal identifiers were replaced in the body before it was
 /// stored ([`redacted_for`]), so a writer can be told the stored text isn't what they sent.
 #[allow(clippy::too_many_arguments)]
@@ -26530,6 +26598,7 @@ async fn commit_note_counted(
         ep.occurred_at = at;
     }
     ep.about = about;
+    ep.conversation = note_conversation(args);
     crate::episode_types::check(&ep).map_err(|e| ToolError(format!("{e:#}")))?;
     let readers = note_readers(state, scope, &acl);
     // `document`: the text is a new version of that document. The same text as the version the caller
@@ -26583,7 +26652,8 @@ async fn commit_note_counted(
     let served = crate::echo::before(scope, who.user());
     let mut eps = vec![ep];
     if !served.is_empty() {
-        eps.push(crate::echo::record(&eps[0], who.user(), &served));
+        let of = eps[0].conversation.clone();
+        eps.push(crate::echo::record(&eps[0], who.user(), &served).in_conversation(of));
     }
     // The same note sent again (a hook's write retried after it timed out, an agent remembering the same text twice)
     // is the same episode with a new time: where main holds it already but for that time, it isn't written again,

@@ -96,6 +96,8 @@ type Told = (Instant, BTreeSet<String>);
 struct Entry {
     harness: Option<String>,
     repo: Option<String>,
+    /// The conversation it runs in: none is shown once its person forgot it.
+    of: Option<String>,
     /// When the session started (µs), from its record.
     started_at: i64,
     /// When this entry was made (µs): nothing kept before the memory's `since_in` is shown.
@@ -174,6 +176,11 @@ impl Table {
         }
         let key = (norm_id(who.user()), id.to_string());
         let now = now_micros();
+        // One of a conversation its person forgot whole sends no more.
+        let vis = store.lagging_visibility(scope, crate::MAIN).await?;
+        let forgot =
+            |e: &Entry| (e.of.as_deref()).is_some_and(|c| vis.forgot_conversation(c, who.user()));
+        let forgotten = || json!({"live_feed": false, "forgotten": true});
         // Kept already, and still fresh: the key names its owner, so only they reach it.
         if let Some(e) = self
             .sessions
@@ -181,13 +188,17 @@ impl Table {
             .unwrap()
             .get_mut(scope)
             .and_then(|s| s.get_mut(&key))
-            .filter(|e| e.seen.elapsed() < FRESH)
+            .filter(|e| e.seen.elapsed() < FRESH && !forgot(e))
         {
             (e.tool, e.target, e.agent, e.at, e.seen) =
                 (Some(tool), target, agent, now, Instant::now());
             return Ok(json!({"live_feed": true}));
         }
         let mut entry = self.opened(store, scope, who, id).await?;
+        if forgot(&entry) {
+            self.end(scope, who, id);
+            return Ok(forgotten());
+        }
         (entry.tool, entry.target, entry.agent) = (Some(tool), target, agent);
         self.keep(scope, key, entry);
         Ok(json!({"live_feed": true}))
@@ -275,6 +286,7 @@ impl Table {
         Ok(Entry {
             harness: part.and_then(|s| s.harness.as_deref().map(String::from)),
             repo: part.and_then(|s| s.repo.as_deref().map(String::from)),
+            of: crate::qa_log::conversation_of(&l),
             started_at: l.asked_at,
             kept_at: now,
             task: None,
@@ -442,12 +454,14 @@ impl Table {
         let held = folded.dir.orgs.get(org);
         let since = held.map_or(Some(0), |o| o.since_in(scope));
         let me = norm_id(who.user());
+        let vis = store.lagging_visibility(scope, crate::MAIN).await?;
         let mut rows: Vec<(i64, Value)> = vec![];
         if let Some(s) = self.sessions.lock().unwrap().get_mut(scope) {
             s.retain(|(person, _), e| {
                 e.seen.elapsed() < FRESH
                     && since.is_some_and(|t| e.kept_at >= t)
                     && !held.is_some_and(|o| o.forgotten.contains(person))
+                    && !(e.of.as_deref()).is_some_and(|c| vis.forgot_conversation(c, person))
             });
             for ((person, id), e) in s.iter() {
                 let mine = *person == me;

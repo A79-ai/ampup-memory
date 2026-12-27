@@ -374,6 +374,22 @@ impl Scope {
         }
     }
 
+    /// The scope whose [`Scope::namespace`] is `ns`. None for any other namespace (the system tables').
+    pub(crate) fn of_namespace(ns: &str) -> Option<Self> {
+        let scope = match (ns, ns.strip_prefix("memory_org_")) {
+            ("memory_org", _) => Scope::Org,
+            (_, Some(org)) => match org.split_once("__team_") {
+                Some((org, team)) => Scope::Team(format!("{org}/{team}")),
+                None => Scope::NamedOrg(org.into()),
+            },
+            _ => match ns.strip_prefix("memory_team_") {
+                Some(team) => Scope::Team(team.into()),
+                None => Scope::User(ns.strip_prefix("memory_user_")?.into()),
+            },
+        };
+        (scope.namespace() == ns).then_some(scope)
+    }
+
     /// `org`, `org:<org>`, `team:<id>`, `team:<org>/<team>` or `user:<id>`.
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s.split_once(':') {
@@ -793,6 +809,10 @@ pub struct Episode {
     /// one at a time: the newest they may read that occurred by the time asked (see
     /// [`Store::document`]); passage search hides the others.
     pub document: Option<String>,
+    /// The conversation of an agent's own that this is a record of (`transcripts/<app>/<its id for it>`), where neither
+    /// its document nor its source is of it: gone with the conversation when its author forgets that whole, however
+    /// late it lands ([`SESSION_FORGOTTEN`]).
+    pub conversation: Option<String>,
 }
 
 impl Episode {
@@ -811,6 +831,7 @@ impl Episode {
             body: body.to_vec(),
             recorded_at: None,
             document: None,
+            conversation: None,
         }
     }
 
@@ -837,6 +858,12 @@ impl Episode {
     /// The same episode, as a version of the document `key`.
     pub fn version_of(mut self, key: &str) -> Self {
         self.document = Some(key.into());
+        self
+    }
+
+    /// The same episode, a record of its author's conversation `of` ([`conversation_of`]).
+    pub fn in_conversation(mut self, of: Option<String>) -> Self {
+        self.conversation = of;
         self
     }
 
@@ -2563,10 +2590,68 @@ const RETRACTED: usize = 5;
 pub const SESSION_FORGOTTEN: &str = "/t0000000000";
 const SESSION_DOCUMENTS: &str = "transcripts/";
 
+/// The conversation logged session `id` ran in, as its records name it: `transcripts/<app>/<session>`, what the documents
+/// of its transcript start with. The app is its `harness` (an automated run's `claude-code:sdk` is `claude-code`'s),
+/// left empty where the session names none; the session is the `thread` the harness calls the conversation by, else the
+/// name the session was opened by (`<name>.<12 hex digits>`, `memstore::sessions`). None where neither says.
+pub fn conversation_of(harness: Option<&str>, thread: Option<&str>, id: &str) -> Option<String> {
+    let app = harness.and_then(|h| h.split(':').next());
+    let app = app.filter(|a| *a != "named").unwrap_or_default();
+    let session = thread
+        .filter(|t| !t.is_empty())
+        .or_else(|| named_session(id))?;
+    Some(format!("{SESSION_DOCUMENTS}{app}/{session}"))
+}
+
+/// The name session `id` was opened by, where its person named it (`<name>.<hash of who>`). None for one the server
+/// gave.
+pub fn named_session(id: &str) -> Option<&str> {
+    let (name, hash) = id.rsplit_once('.')?;
+    (hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(name)
+}
+
+/// Whether `author` forgot `conversation` ([`conversation_of`]) whole. One that names no app is any app's of that id.
+fn forgot(sessions: &ForgottenSessions, conversation: &str, author: &str) -> bool {
+    forgotten_as(sessions, conversation, author).is_some()
+}
+
+/// The forgotten conversation of `author`'s that `conversation` is ([`forgot`]), as `sessions` names it.
+fn forgotten_as<'a>(
+    sessions: &'a ForgottenSessions,
+    conversation: &str,
+    author: &str,
+) -> Option<&'a str> {
+    let theirs = |by: &HashSet<String>| by.contains(&directory::user_id(author));
+    if let Some((of, by)) = sessions.get_key_value(conversation) {
+        return theirs(by).then_some(of);
+    }
+    let session = conversation
+        .strip_prefix(SESSION_DOCUMENTS)
+        .and_then(|c| c.strip_prefix('/'))?;
+    sessions
+        .iter()
+        .find(|(k, by)| k.rsplit_once('/').is_some_and(|(_, s)| s == session) && theirs(by))
+        .map(|(k, _)| k.as_str())
+}
+
 /// Row `i`'s document.
 fn document(b: &RecordBatch, i: usize) -> Option<&str> {
     let c = text_of(b, "document")?;
     (!c.is_null(i)).then(|| c.value(i))
+}
+
+/// The conversation row `i` is a record of: the one it names, else the one its document is a transcript of. None for
+/// what says one was forgotten, which no one reads anyway.
+fn conversation(b: &RecordBatch, i: usize) -> Option<&str> {
+    let named = text_of(b, "conversation").filter(|c| !c.is_null(i));
+    match named {
+        Some(c) => Some(c.value(i)),
+        None => {
+            let d = document(b, i)?;
+            let of_transcript = d.starts_with(SESSION_DOCUMENTS) && !d.ends_with(SESSION_FORGOTTEN);
+            Some(d.rsplit_once('/').filter(|_| of_transcript)?.0)
+        }
+    }
 }
 
 /// Whether `document` says a session was forgotten ([`SESSION_FORGOTTEN`]).
@@ -2619,16 +2704,13 @@ fn forgotten_sessions<'a>(
     out
 }
 
-/// Whether an episode of `document` from `source` is of a session its author forgot, and so hidden whenever it landed.
-/// What says so isn't: no one reads it anyway.
-fn in_forgotten(sessions: &ForgottenSessions, document: Option<&str>, source: &str) -> bool {
+/// Whether an episode from `source`, a record of `conversation` ([`conversation`]), is of one its author forgot, and so
+/// hidden whenever it landed.
+fn in_forgotten(sessions: &ForgottenSessions, conversation: Option<&str>, source: &str) -> bool {
     !sessions.is_empty()
-        && document
-            .filter(|d| d.starts_with(SESSION_DOCUMENTS) && !d.ends_with(SESSION_FORGOTTEN))
-            .and_then(|d| sessions.get(d.rsplit_once('/')?.0))
-            .is_some_and(|by| {
-                transcript_source(source).is_some_and(|(a, _)| by.contains(&directory::user_id(a)))
-            })
+        && conversation.is_some_and(|c| {
+            own_source(source).is_some_and(|(author, _)| forgot(sessions, c, author))
+        })
 }
 
 /// The episodes of `sessions` ([`in_forgotten`]).
@@ -2638,12 +2720,9 @@ fn of_sessions(episodes: &[RecordBatch], sessions: &ForgottenSessions) -> HashSe
         return out;
     }
     for b in episodes {
-        let Some(documents) = text_of(b, "document") else {
-            continue;
-        };
         let (id, source) = (string_column(b, "episode_id"), string_column(b, "source"));
         for i in 0..b.num_rows() {
-            if in_forgotten(sessions, Some(documents.value(i)), source.value(i)) {
+            if in_forgotten(sessions, conversation(b, i), source.value(i)) {
                 out.insert(id.value(i).to_string());
             }
         }
@@ -2660,6 +2739,43 @@ pub(crate) fn in_forgotten_sessions(
         episodes,
         &forgotten_sessions(episodes, &|_, c| committed(c)),
     )
+}
+
+/// Every stored version of what a purge takes of sessions forgotten whole: the episodes `forgotten` of them, all of the
+/// same sources, and every record of the logged `sessions` (id and asker). A version from before episodes named their
+/// conversation is known by its source alone. What a note's writer was served is of no one conversation.
+pub(crate) fn forgotten_versions(
+    episodes: &[RecordBatch],
+    forgotten: &HashSet<String>,
+    sessions: &HashSet<(String, String)>,
+) -> HashSet<String> {
+    let rows = || {
+        episodes.iter().flat_map(|b| {
+            let (id, source) = (string_column(b, "episode_id"), string_column(b, "source"));
+            (0..b.num_rows()).map(move |i| (id.value(i), source.value(i)))
+        })
+    };
+    let sources: HashSet<&str> = rows()
+        .filter(|(id, source)| forgotten.contains(*id) && !is_served_source(source))
+        .map(|(_, source)| source)
+        .collect();
+    let sessions: HashSet<(&str, String)> = (sessions.iter())
+        .map(|(id, asker)| (id.as_str(), directory::user_id(asker)))
+        .collect();
+    let of_session = |source: &str| {
+        own_source(source).is_some_and(|(author, own)| {
+            let id = own.strip_prefix(SESSION_SOURCE);
+            let id = id.or_else(|| own.strip_prefix("session:"));
+            let id = id.map(|s| s.strip_suffix(":conversation").unwrap_or(s));
+            id.is_some_and(|id| sessions.contains(&(id, directory::user_id(author))))
+        })
+    };
+    rows()
+        .filter(|(_, source)| {
+            sources.contains(source) || (!sessions.is_empty() && of_session(source))
+        })
+        .map(|(id, _)| id.to_string())
+        .collect()
 }
 
 /// Whether all that the side table `now` holds past `was` is rows of commits the ledger `ledger` holds none of yet:
@@ -3176,9 +3292,9 @@ impl Vis {
             if none_forgotten {
                 return false;
             }
-            let (d, source) = (document(b, i), string_column(b, "source"));
-            in_forgotten(&self.forgotten_sessions, d, source.value(i))
-                || in_forgotten(&sessions, d, source.value(i))
+            let (c, source) = (conversation(b, i), string_column(b, "source"));
+            in_forgotten(&self.forgotten_sessions, c, source.value(i))
+                || in_forgotten(&sessions, c, source.value(i))
         };
         // An episode readers have written again: a forget, a narrowed ACL or a new version, which its commit may
         // take away. Rows of a new commit are looked for in every file: one written before its commit lands
@@ -3710,9 +3826,8 @@ impl Vis {
                 if deleted_sources.contains(s) && (!of_new_commit || conversation_source(s)) {
                     return Err(UNDER_DELETED_SOURCE);
                 }
-                let d = document.filter(|d| !d.is_null(i)).map(|d| d.value(i));
                 // Of a session forgotten before it landed; one forgotten since is looked for below, all of it.
-                if in_forgotten(&self.forgotten_sessions, d, s) {
+                if in_forgotten(&self.forgotten_sessions, conversation(b, i), s) {
                     hidden.insert(e.to_string());
                 }
                 if let Some(age) = self.retention.max_age_us(s) {
@@ -3965,11 +4080,14 @@ impl Vis {
         };
         if !gone.is_empty() {
             next.let_go(&gone);
+            if !next.source_acls.is_empty() {
+                next.source_acls = shared::shared(next.source_acls_in(&now[1]));
+            }
         }
         next.counted();
         // An episode read under a new ACL: a reader it no longer grants loses it, a loss a build counts
         // ([`Vis::lost_since`]), which drops every answer kept as of this state. So is one of a session forgotten.
-        if !(added.reacled.is_empty() && gone.is_empty())
+        if !(added.reacled.is_empty() && gone.is_empty() && added.sessions.is_empty())
             && let Some(why) = next.lost_since(self)
         {
             eprintln!("memstore: {ns} lost something ({why}): its kept metric answers go");
@@ -4199,36 +4317,7 @@ impl Vis {
                 r.insert((*e).clone(), self.acls[e.as_str()].clone());
             }
         });
-        // The ACLs readers see now of each source with a replaced version, counted as a build counts them: one per
-        // current version, under the first such source a row of it names, in table order.
-        let source_acls = {
-            let replaced: HashSet<&str> = next.superseded.values().map(String::as_str).collect();
-            let mut counted: HashSet<&str> = HashSet::new();
-            let mut out: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-            for b in now[1].iter() {
-                let (commit, id, source) = (
-                    string_column(b, "commit_id"),
-                    string_column(b, "episode_id"),
-                    string_column(b, "source"),
-                );
-                for i in 0..b.num_rows() {
-                    let (e, s) = (id.value(i), source.value(i));
-                    if !replaced.contains(s) || counted.contains(e) {
-                        continue;
-                    }
-                    let Some(acl) = next.acls.get(e) else {
-                        continue;
-                    };
-                    if !next.committed.contains(commit.value(i)) {
-                        continue;
-                    }
-                    counted.insert(e);
-                    out.entry(s.to_string()).or_default().push(acl.clone());
-                }
-            }
-            out
-        };
-        next.source_acls = shared::shared(source_acls);
+        next.source_acls = shared::shared(next.source_acls_in(&now[1]));
         // A retirement that leaves a reader of the version without a newer one is a loss, which a build counts
         // ([`Vis::lost_since`]): built for, so the state served says so.
         for e in &gone {
@@ -4245,6 +4334,36 @@ impl Vis {
         }
         next.counted();
         Ok(next)
+    }
+
+    /// [`Vis::source_acls`] of this state's `episodes`, counted as a build counts them: one per current version, under the
+    /// first source with a replaced version a row of it names, in table order.
+    fn source_acls_in(&self, episodes: &[RecordBatch]) -> HashMap<String, Vec<Vec<String>>> {
+        let replaced: HashSet<&str> = self.superseded.values().map(String::as_str).collect();
+        let mut counted: HashSet<&str> = HashSet::new();
+        let mut out: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+        for b in episodes {
+            let (commit, id, source) = (
+                string_column(b, "commit_id"),
+                string_column(b, "episode_id"),
+                string_column(b, "source"),
+            );
+            for i in 0..b.num_rows() {
+                let (e, s) = (id.value(i), source.value(i));
+                if !replaced.contains(s) || counted.contains(e) {
+                    continue;
+                }
+                let Some(acl) = self.acls.get(e) else {
+                    continue;
+                };
+                if !self.committed.contains(commit.value(i)) {
+                    continue;
+                }
+                counted.insert(e);
+                out.entry(s.to_string()).or_default().push(acl.clone());
+            }
+        }
+        out
     }
 
     /// Takes episodes `gone`, which this state holds, out of what readers are served.
@@ -4634,6 +4753,13 @@ impl Vis {
         {
             return Some("an episode retracted, forgotten or aged out");
         }
+        // Whatever episodes of it there are: what is logged of it may cite none.
+        if self.forgotten_sessions.iter().any(|(of, by)| {
+            let had = prev.forgotten_sessions.get(of);
+            by.iter().any(|a| had.is_none_or(|h| !h.contains(a)))
+        }) {
+            return Some("a conversation forgotten whole");
+        }
         if prev
             .superseded
             .keys()
@@ -4697,6 +4823,24 @@ impl Vis {
     pub fn is_taken(&self, episode: &str) -> bool {
         (self.is_retracted(episode) && !self.superseded.contains_key(episode))
             || self.is_forgotten(episode)
+    }
+
+    /// Whether `person` forgot their `conversation` ([`conversation_of`]) whole ([`SESSION_FORGOTTEN`]).
+    pub fn forgot_conversation(&self, conversation: &str, person: &str) -> bool {
+        forgot(&self.forgotten_sessions, conversation, person)
+    }
+
+    /// Whether `person` forgot any conversation whole ([`Vis::forgot_conversation`]).
+    pub fn forgot_a_conversation(&self, person: &str) -> bool {
+        let person = directory::user_id(person);
+        self.forgotten_sessions
+            .values()
+            .any(|by| by.contains(&person))
+    }
+
+    /// Whether anyone's conversation was forgotten whole ([`Vis::forgot_conversation`]).
+    pub fn forgot_conversations(&self) -> bool {
+        !self.forgotten_sessions.is_empty()
     }
 
     /// Whether its author forgot the episode (re-ACLed to [`FORGOTTEN`]).
@@ -9272,6 +9416,7 @@ impl Store {
                             body: vec![],
                             recorded_at: first,
                             document: docs[i].clone(),
+                            conversation: None,
                         });
                 }
             }
@@ -10996,6 +11141,12 @@ impl Store {
                             .iter()
                             .map(|e| e.document.as_deref())
                             .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    "conversation",
+                    Arc::new(StringArray::from_iter(
+                        episodes.iter().map(|e| e.conversation.as_deref()),
                     )),
                 ),
             ];
@@ -15406,10 +15557,11 @@ impl Store {
             }
             let (source, have) = (strings(b, "source"), strings(b, "acl"));
             let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
-            let (about, indexed, document) = (
+            let (about, indexed, document, conversation) = (
                 optional_strings(b, "about"),
                 optional_bools(b, "index_text"),
                 optional_strings(b, "document"),
+                optional_strings(b, "conversation"),
             );
             for i in rows {
                 let at = at[i].unwrap_or(i64::MIN);
@@ -15431,6 +15583,7 @@ impl Store {
                         body: vec![],
                         recorded_at: Some(at),
                         document: document[i].clone(),
+                        conversation: conversation[i].clone(),
                     },
                 );
             }
@@ -15509,10 +15662,11 @@ impl Store {
                 strings(b, "acl"),
             );
             let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
-            let (about, indexed, document) = (
+            let (about, indexed, document, conversation) = (
                 optional_strings(b, "about"),
                 optional_bools(b, "index_text"),
                 optional_strings(b, "document"),
+                optional_strings(b, "conversation"),
             );
             for i in rows {
                 let at = at[i].unwrap_or(i64::MIN);
@@ -15529,6 +15683,7 @@ impl Store {
                     body: vec![],
                     recorded_at: Some(at),
                     document: document[i].clone(),
+                    conversation: conversation[i].clone(),
                 };
                 match newest.get_mut(&id[i]) {
                     Some((seen, _)) if *seen > at => {}
@@ -17362,6 +17517,8 @@ fn episodes_schema() -> Result<Schema> {
         ("index_text", false, PrimitiveType::Boolean),
         // The document this episode is a version of; null for records without versions.
         ("document", false, PrimitiveType::String),
+        // The agent's conversation it is a record of; null where its document says it, or it is of none.
+        ("conversation", false, PrimitiveType::String),
     ])
 }
 
@@ -20332,10 +20489,11 @@ fn newest_episodes(rows: &[RecordBatch], vis: &Vis) -> HashMap<String, Episode> 
             strings(b, "acl"),
         );
         let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
-        let (about, indexed, document) = (
+        let (about, indexed, document, conversation) = (
             optional_strings(b, "about"),
             optional_bools(b, "index_text"),
             optional_strings(b, "document"),
+            optional_strings(b, "conversation"),
         );
         for i in 0..b.num_rows() {
             let at = at[i].unwrap_or(i64::MIN);
@@ -20353,6 +20511,7 @@ fn newest_episodes(rows: &[RecordBatch], vis: &Vis) -> HashMap<String, Episode> 
                 body: vec![],
                 recorded_at: Some(at),
                 document: document[i].clone(),
+                conversation: conversation[i].clone(),
             };
             match newest.get_mut(&id[i]) {
                 Some((seen, _)) if *seen > at => {}
