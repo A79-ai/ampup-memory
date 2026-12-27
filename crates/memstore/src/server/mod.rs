@@ -7115,24 +7115,6 @@ async fn ingest_traces(
     let bad = |e: anyhow::Error| BadRequest(format!("{e:#}"));
     let mut decoded = crate::otel::decode(raw, meta, pii).map_err(bad)?;
     memstore_core::phases::mark("traces: decoded");
-    // Of a conversation its person forgot whole, nothing more: theirs is what its spans name them in, or what their own
-    // key (or they themselves) sent, as the forget takes them ([`crate::otel::session_copies`]).
-    let vis = {
-        let store = state.store.read().unwrap().clone();
-        store.visibility(scope, crate::MAIN).await?
-    };
-    if vis.forgot_conversations() {
-        let sender = key.map_or(Some(actor), |k| k.owner.as_deref());
-        decoded.without_forgotten(|session, named| {
-            let of = memstore_core::conversation_of(Some("claude-code"), Some(session), "");
-            let of = of.unwrap_or_default();
-            [named, sender]
-                .iter()
-                .flatten()
-                .any(|who| vis.forgot_conversation(&of, who))
-        });
-    }
-    drop(vis);
     // Who sent the spans, to whom: a key's org and name (or the caller), and the readers it names. A trace whose
     // conversation the same sender sent before to the same readers has its late spans (a root that ended last) read
     // through that conversation's episode; to other readers, they are listed as any span of no conversation is.
@@ -7166,6 +7148,19 @@ async fn ingest_traces(
     let sessions = {
         let store = state.store.read().unwrap().clone();
         let vis = store.visibility(scope, crate::MAIN).await?;
+        // Of a conversation its person forgot whole, nothing more: theirs is what its spans name them in, or what their own
+        // key (or they themselves) sent, as the forget takes them ([`crate::otel::session_copies`]).
+        if vis.forgot_conversations() {
+            let sender = key.map_or(Some(actor), |k| k.owner.as_deref());
+            decoded.without_forgotten(|session, named| {
+                let of = memstore_core::conversation_of(Some("claude-code"), Some(session), "");
+                let of = of.unwrap_or_default();
+                [named, sender]
+                    .iter()
+                    .flatten()
+                    .any(|who| vis.forgot_conversation(&of, who))
+            });
+        }
         let readers: HashSet<&String> = meta.readers.iter().collect();
         // Each session's episodes under its prefix, oldest first, still read by exactly these readers.
         let candidates: Vec<(String, Vec<String>)> = decoded
