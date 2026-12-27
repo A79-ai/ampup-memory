@@ -55,6 +55,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 axum.workspace = true
 hex.workspace = true
+hostname.workspace = true
 http.workspace = true
 humantime.workspace = true
 if-addrs.workspace = true

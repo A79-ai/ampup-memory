@@ -16,6 +16,7 @@ pub use datafusion;
 pub use ed25519_dalek;
 pub use fastembed;
 pub use futures;
+pub use hostname;
 pub use http_body_util;
 pub use hyper;
 pub use hyper_util;
