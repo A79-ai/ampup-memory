@@ -2580,8 +2580,10 @@ impl std::error::Error for ForgottenSince {}
 /// groups [`TRANSCRIPT_GROUPS_AT_ONCE`] at a time, so a flush of a burst of one person's ends is one commit, as their
 /// rows are. One whose asker was forgotten since is dropped, never written, as their rows are ([`goes`]).
 /// One refused for good ([`refused_for_good`]) is dropped too, and its session's row no longer names it: the session
-/// is kept without its transcript, rather than held for ever. Any other failure keeps it for the next flush, its
-/// error in `failed`. Those `only` takes alone. How many were written.
+/// is kept without its transcript, rather than held for ever; with nothing said in it either where some of that was
+/// forgotten since ([`keep_without`]). One whose source was deleted goes as one deleted once written does
+/// ([`commit_checked`]). Any other failure keeps it for the next flush, its error in `failed`. Those `only` takes alone.
+/// How many were written.
 async fn flush_transcripts(
     catalogs: &mut Catalogs,
     failed: &mut Option<anyhow::Error>,
@@ -2644,7 +2646,13 @@ async fn flush_transcripts(
         .await;
     let mut landed = vec![];
     let mut refused = vec![];
-    for (k, t, r) in done {
+    for (k, t, mut r) in done {
+        // Before its session's row may go without it.
+        if r.as_ref().is_err_and(|e| e.is::<ForgottenSince>())
+            && let Err(e) = row_without(&k, &t).await
+        {
+            r = Err(e);
+        }
         match r {
             Ok(()) => {
                 // As a row is: a forget that ran during the commit found none of it, and runs again until it has.
@@ -2687,6 +2695,23 @@ async fn flush_transcripts(
     written
 }
 
+/// Has the held row that names record `t`, some of what it says forgotten since, stand without it, as it would had the
+/// record been written by then ([`keep_without`]).
+async fn row_without(k: &Key, t: &HeldTranscript) -> Result<()> {
+    let row = {
+        let buffer = BUFFER.lock();
+        let h = buffer.get(&key(&t.store, &t.scope, &t.session));
+        h.map(|h| &h.l)
+            .filter(|l| l.episodes.contains(&k.2))
+            .cloned()
+    };
+    let Some(l) = row else {
+        return Ok(());
+    };
+    let gone = std::slice::from_ref(&k.2);
+    keep_without(&t.store, &t.scope, &t.asker, &[Arc::new(l)], gone).await
+}
+
 /// Commits `group`, held transcripts of one catalog, scope and asker, in one commit ([`commit_together`]). When that
 /// fails, each is committed on its own, so one the store refuses doesn't hold up the rest. Each with how it went.
 async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscript, Result<()>)> {
@@ -2695,9 +2720,14 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
         let of = of.unwrap_or_default();
         crate::rounds::tried("session_flush", of, commit_together(held)).await
     };
-    let went = |u: &Unwritten, k: &Key| -> Result<()> {
-        // A row stops naming one whose source was deleted, as it does one some of which was forgotten.
-        match u.forgotten.contains(&k.2) || u.deleted.contains(&k.2) {
+    let went = |u: &Unwritten, k: &Key, t: &HeldTranscript| -> Result<()> {
+        let deleted = u.deleted.contains(&k.2);
+        // A row goes on naming a record whose source was deleted, and goes with it.
+        if deleted && is_their_record(&t.ep.source, &t.asker) {
+            return Ok(());
+        }
+        // It stops naming a conversation whose source was, and a record some of which was forgotten.
+        match deleted || u.forgotten.contains(&k.2) {
             true => Err(ForgottenSince.into()),
             false => Ok(()),
         }
@@ -2706,7 +2736,7 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
         Ok(u) => group
             .into_iter()
             .map(|(k, t)| {
-                let r = went(&u, &k);
+                let r = went(&u, &k, &t);
                 (k, t, r)
             })
             .collect(),
@@ -2728,7 +2758,7 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
             let mut done = vec![];
             for one in group {
                 let r = match commit(std::slice::from_ref(&one)).await {
-                    Ok(u) => went(&u, &one.0),
+                    Ok(u) => went(&u, &one.0, &one.1),
                     Err(e) => Err(e),
                 };
                 done.push((one.0, one.1, r));
@@ -2760,6 +2790,9 @@ async fn commit_together(group: &[(Key, HeldTranscript)]) -> Result<Unwritten> {
     commit_checked(&still).await
 }
 
+/// Who deletes a record by its id where its source was deleted while a server held it ([`commit_checked`]): the engine.
+const DELETED_AS_HELD: &str = "memstore:sessions";
+
 /// What [`commit_checked`] wrote nothing of.
 #[derive(Clone, Default)]
 struct Unwritten {
@@ -2783,6 +2816,10 @@ impl Unwritten {
 /// and those that aren't to be written now: what was forgotten and deleted is asked of the tables as they are once the
 /// commit's turn comes, and again of the ledger it lands on ([`crate::Arrival::checked`]). [`NotChecked`] where that
 /// couldn't be told, with none of them written.
+///
+/// A session's record whose source was deleted since it was held is deleted by its id too, once and for all: its
+/// session's row, which goes on naming it, is then read no more and goes at the next purge, as when the delete finds
+/// the record written. That is on main before the record is let go, so before the row may be.
 async fn commit_checked(records: &[&HeldTranscript]) -> Result<Unwritten> {
     let Some(first) = records.first() else {
         return Ok(Unwritten::default());
@@ -2852,6 +2889,15 @@ async fn commit_checked(records: &[&HeldTranscript]) -> Result<Unwritten> {
                 "sessions {scope}: {} records taken away on main, not written back",
                 u.taken.len()
             );
+        }
+        let deleted = (all.iter())
+            .filter(|e| u.deleted.contains(&e.episode_id))
+            .filter(|e| is_their_record(&e.source, &first.asker));
+        let deleted: Vec<crate::AclTarget> = deleted
+            .map(|e| crate::AclTarget::Episode(e.episode_id.clone()))
+            .collect();
+        if !deleted.is_empty() {
+            store.retract_all(scope, DELETED_AS_HELD, &deleted).await?;
         }
         // Those never to be written leave no text behind of an earlier try. A failure keeps them for the next flush.
         let gone: Vec<&Episode> = all.iter().filter(gone).collect();
@@ -9209,7 +9255,8 @@ async fn judge(
                 }
                 u => u?,
             };
-            if u.forgotten.is_empty() && u.deleted.is_empty() {
+            // One whose source was deleted is named too: its session goes with it.
+            if u.forgotten.is_empty() || !u.deleted.is_empty() {
                 // As a flush's records are ([`recheck`]).
                 let of = (t.store.clone(), t.scope.clone(), Arc::new(vec![t.row()]));
                 RECHECK.lock().push(of);
