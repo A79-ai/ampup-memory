@@ -1,6 +1,6 @@
 import "./home.css";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ApiError, browse, call } from "./api";
+import { ApiError, browse, call, keep, keptAs } from "./api";
 import { plain, usd } from "./format";
 import { InfoTip } from "./InfoTip";
 import { needsMe, review, type DreamList } from "./review-api";
@@ -250,14 +250,15 @@ type Got<T> = { key: string; data?: T; failed?: boolean };
 
 /**
  * One read for Home, again when `key` changes; none when `on` is false. A failure leaves its numbers out. `done`:
- * it answered, failed, or isn't made.
+ * it answered, failed, or isn't made. With a `name`, what this page last read under it shows until then.
  */
-function useGot<T>(key: string, on: boolean, load: () => Promise<T>): { data?: T; done: boolean } {
+function useGot<T>(key: string, on: boolean, load: () => Promise<T>, name?: string): { data?: T; done: boolean } {
+  const as = name && `home:${name}:${key}`;
   const [got, setGot] = useState<Got<T> | null>(null);
   useEffect(() => {
     if (!on) return;
     let live = true;
-    load().then(
+    (as ? keep(as, load) : load()).then(
       (data) => live && setGot({ key, data }),
       () => live && setGot({ key, failed: true }),
     );
@@ -265,7 +266,8 @@ function useGot<T>(key: string, on: boolean, load: () => Promise<T>): { data?: T
       live = false;
     };
   }, [key, on]);
-  const mine = got?.key === key ? got : null;
+  const last = as && on ? keptAs<T>(as) : undefined;
+  const mine = got?.key === key ? got : last ? { data: last } : null;
   return { data: mine?.data, done: !on || mine !== null };
 }
 
@@ -520,17 +522,19 @@ export function Home({
   // The last 30 days' use of each piece of advice: Served and Most used this month.
   const monthGot = useGot(key, true, () =>
     browse<AdviceUsage>({ op: "advice_usage", days: MONTH_DAYS }, sel),
+    "month",
   );
   const month = monthGot.data;
   // What memory changed for cost and outcomes, advice against the sessions held out from it (the admins').
-  const savingsGot = useGot(key, admin, () => browse<Savings>({ op: "savings", days: MONTH_DAYS }, sel));
+  const savingsGot = useGot(key, admin, () => browse<Savings>({ op: "savings", days: MONTH_DAYS }, sel), "savings");
   const savings = savingsGot.data;
   // What reuse saved (the admins'): its own read, not a Home part, so a server without it only leaves the panel out.
-  const reuseGot = useGot(key, admin, () => browse<Reuse>({ op: "reuse", days: REUSE_DAYS }, sel));
+  const reuseGot = useGot(key, admin, () => browse<Reuse>({ op: "reuse", days: REUSE_DAYS }, sel), "reuse");
   const reuse = reuseGot.data;
   // What agents paid connectors to read: its own read, so a server without it only leaves the panel out.
   const paidGot = useGot(key, true, () =>
     browse<ConnectorAnswers>({ op: "connector_answers", days: REUSE_DAYS }, sel),
+    "paid",
   );
   const paid = paidGot.data;
   const proposalsGot = useGot(key, each && can.review, () => review.proposals(sel));

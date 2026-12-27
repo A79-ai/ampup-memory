@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { call } from "./api";
+import { call, keep, keptAs } from "./api";
 import { Markdown } from "./markdown";
 import type { Focus, Selection } from "./types";
 import { transport, type RepoConnection } from "../transport";
@@ -1746,6 +1746,23 @@ export function RepoSkills({
   const readNow = useRef<(offset: number) => Promise<void>>(() =>
     Promise.resolve(),
   );
+  const show = (r: Paged, offset: number, whole: boolean) => {
+    if (offset === 0) setTotals(whole ? null : r);
+    setList((was) =>
+      offset === 0 ? r.skills : [...(was ?? []), ...r.skills],
+    );
+    setMayReview(r.may_review === true);
+    setMe(r.me ?? null);
+    setCounts(
+      typeof r.total === "number"
+        ? {
+            total: r.total,
+            attention: r.attention_total ?? 0,
+            repo: r.repo_total ?? 0,
+          }
+        : null,
+    );
+  };
   const read = (offset: number): Promise<void> => {
     if (offset > 0) again.current.scrolled = true;
     setLoading(true);
@@ -1753,40 +1770,27 @@ export function RepoSkills({
     const whole =
       engineFilters.current === false ||
       (!!(type || source) && engineFilters.current !== true);
-    return call<Paged>(
-      sel,
-      "skills",
-      whole
-        ? { op: "list" }
-        : {
-            op: "list",
-            limit: PAGE,
-            offset,
-            ...(asked ? { q: asked } : {}),
-            ...(proposed ? { attention: true } : {}),
-            ...(type ? { origin: type } : {}),
-            ...(source ? { source } : {}),
-          },
-    )
+    const req = whole
+      ? { op: "list" }
+      : {
+          op: "list",
+          limit: PAGE,
+          offset,
+          ...(asked ? { q: asked } : {}),
+          ...(proposed ? { attention: true } : {}),
+          ...(type ? { origin: type } : {}),
+          ...(source ? { source } : {}),
+        };
+    // A list opened again shows what this page last read of it until it is read (its next page waits for that).
+    const name = `skills:${JSON.stringify([sel.org, sel.team, sel.branch, req])}`;
+    const last = offset === 0 ? keptAs<Paged>(name) : undefined;
+    if (last) show(last, 0, whole);
+    return keep(name, () => call<Paged>(sel, "skills", req))
       .then((r): Promise<void> | void => {
         if (!whole && typeof r.total === "number")
           engineFilters.current = r.origin_totals !== undefined;
         if (!whole && engineFilters.current === false) return read(0);
-        if (offset === 0) setTotals(whole ? null : r);
-        setList((was) =>
-          offset === 0 ? r.skills : [...(was ?? []), ...r.skills],
-        );
-        setMayReview(r.may_review === true);
-        setMe(r.me ?? null);
-        setCounts(
-          typeof r.total === "number"
-            ? {
-                total: r.total,
-                attention: r.attention_total ?? 0,
-                repo: r.repo_total ?? 0,
-              }
-            : null,
-        );
+        show(r, offset, whole);
         setNext(r.next_offset ?? null);
         setError(null);
         const a = again.current;
