@@ -607,7 +607,13 @@ async fn clear_files(rows: &str, marks: &str, files: &[String]) -> Result<()> {
                 search::retrying(&format!("clear {u}"), || {
                     let d = d.clone();
                     let filter = search::in_list(keys);
-                    async move { Ok(search::at_newest(d).await?.delete(&filter).await?) }
+                    async move {
+                        let mut d = search::at_newest(d).await?;
+                        if u == marks {
+                            d = search::identified(d).await?;
+                        }
+                        Ok(d.delete(&filter).await?)
+                    }
                 })
                 .await?;
             }
