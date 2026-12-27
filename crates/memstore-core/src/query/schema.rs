@@ -122,9 +122,10 @@ pub struct Extract {
     pub aggregates: Option<Aggregates>,
     /// How facts are written: absent, as the episode type's catalog's typed statements and items; `statements`,
     /// as one self-contained sentence per fact under one subject, its kind as the predicate, the same subject
-    /// types for every source.
+    /// types for every source. Named for some sources alone ([`Style::Sources`]), the rest are read with their
+    /// catalogs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub style: Option<String>,
+    pub style: Option<Style>,
     /// Whether the prompt asks for what the text reports happened: dated results, decisions and changes (a
     /// personal assistant's memory needs the record), never the status or progress of what is still pending.
     /// Off, the prompt asks for no outcomes, as a deal's memory wants; a model may still write some where the
@@ -157,6 +158,46 @@ pub struct Extract {
     /// What becomes of the scope's episodes `sources` doesn't name ([`Others`]).
     #[serde(default, skip_serializing_if = "Others::is_empty")]
     pub others: Others,
+}
+
+/// `extract.style`: one style for every episode (`"statements"`), or the sources written as statements, every other
+/// read with its type's catalog: a sales memory keeps a call's typed fields and items, which what is worked out of a
+/// deal reads, and takes everything else as sentences.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Style {
+    All(String),
+    Sources(StyleSources),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StyleSources {
+    /// Source prefixes (`slack:`) whose episodes are written as statements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<String>,
+    /// Source prefixes (`gong:`) whose meetings are written as statements when only our own people are on them
+    /// (every participant is a `rep:`) and they are about no deal, account, contact or lead. One with anyone else
+    /// on it, or that lists no one, is read with its catalog.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internal_meetings: Vec<String>,
+}
+
+impl Style {
+    /// The style that writes sentences.
+    pub const STATEMENTS: &str = "statements";
+
+    /// Whether an episode from `source` is written as statements. `internal` says whether it is a meeting of our
+    /// own people alone, asked only where that decides it.
+    pub fn statements(&self, source: &str, internal: impl FnOnce() -> bool) -> bool {
+        let named = |prefixes: &[String]| prefixes.iter().any(|p| source.starts_with(p.as_str()));
+        match self {
+            Style::All(style) => style == Self::STATEMENTS,
+            Style::Sources(s) => {
+                named(&s.statements) || (named(&s.internal_meetings) && internal())
+            }
+        }
+    }
 }
 
 /// `extract.others`: the scope's episodes `sources` doesn't name, which the schema's own types are not filled from
@@ -522,14 +563,21 @@ pub fn builtin(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The earlier versions of built-in schema `name`, as each shipped (`crates/memstore/schemas/past/`): a memory whose schema is one of
-/// them, unchanged, has the built-in and nothing of its own, so the engine moves it to the newest version.
+/// The built-in schemas whose newest version a memory is moved to on its own, where it has an earlier one unchanged.
+/// Not `sales`: from version 8 most sources are written as sentences, and an email's or a thread's promises are no
+/// longer items of their own, so an org sets it (`schema set`) when it wants that.
+pub const SELF_UPGRADING: &[&str] = &["personal"];
+
+/// The earlier versions of built-in schema `name`, as each shipped (`crates/memstore/schemas/past/`): what a team's
+/// lenses stay pinned to, and how the engine knows a memory has the built-in and nothing of its own, which it moves
+/// to the newest version where the schema is one of [`SELF_UPGRADING`].
 pub fn builtin_past(name: &str) -> &'static [&'static str] {
     match name {
         "personal" => &[
             include_str!("../../../memstore/schemas/past/personal-v1.json"),
             include_str!("../../../memstore/schemas/past/personal-v2.json"),
         ],
+        "sales" => &[include_str!("../../../memstore/schemas/past/sales-v7.json")],
         _ => &[],
     }
 }
@@ -1260,6 +1308,33 @@ impl Schema {
             });
         }
         listed("sources skipped", &o.others.skip, &n.others.skip, &mut out);
+        let style = |x: &Extract| match &x.style {
+            None => (None, StyleSources::default()),
+            Some(Style::All(s)) => (Some(s.clone()), StyleSources::default()),
+            Some(Style::Sources(s)) => (None, s.clone()),
+        };
+        let ((was, was_in), (now, now_in)) = (style(o), style(n));
+        if was != now {
+            out.push(match now {
+                Some(s) => format!("every source written as {s}"),
+                None => format!(
+                    "sources no longer all written as {}",
+                    was.unwrap_or_default()
+                ),
+            });
+        }
+        listed(
+            "sources written as statements",
+            &was_in.statements,
+            &now_in.statements,
+            &mut out,
+        );
+        listed(
+            "sources whose internal meetings are written as statements",
+            &was_in.internal_meetings,
+            &now_in.internal_meetings,
+            &mut out,
+        );
         if (&o.sources.from, &o.sources.to) != (&n.sources.from, &n.sources.to) {
             out.push(format!(
                 "sources from {} to {}",

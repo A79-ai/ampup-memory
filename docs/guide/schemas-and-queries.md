@@ -108,7 +108,13 @@ characters, occurs in the text.
 - `"conflicts": true` keeps facts that disagree apart where the team's or org's `conflicts` setting doesn't say:
   for a memory with no directory to hold the setting, such as a personal one a local server keeps.
 - `"style": "statements"` writes each fact as one self-contained sentence under one subject, its predicate a kind
-  (`decision`, `commitment`, `plan`, `fix`, …).
+  (`decision`, `commitment`, `plan`, `fix`, …). To write only some sources that way, name them:
+  `"style": {"statements": ["slack:", "email:"], "internal_meetings": ["gong:"]}`. `internal_meetings` takes a
+  meeting only when every participant it lists is a `rep:` and it is about no deal, account, contact or lead; every
+  other episode is read with its type's fields. A sentence opens no items: a promise in it is a `commitment` fact, not
+  a `commitment:` entity with its own owner and due date, so nothing flags it once its date passes. The built-in
+  `sales` schema does this from version 8. An org on version 7 keeps it until an admin sets the newer one
+  (`ampup-memory schema set <scope> sales`), and episodes already read are not read again unless you run a backfill.
 - Each episode is read once per schema version. `ampup-memory backfill <scope>` reads the history with the schema as it
   stands (`--dry-run` estimates tokens, and dollars with `--price <in>,<out>` per million; `--max-episodes`, `--max-usd`).
 - `ampup-memory extract [scope] [--limit N] [--dry-run] [--branch b] [--local DIR]` runs once. `--dry-run` prints what

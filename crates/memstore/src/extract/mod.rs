@@ -4012,19 +4012,28 @@ async fn run_with(
         });
         let (todo, own) = only_added(store, scope, MAIN, &id, todo, own).await?;
         let schema = schema.as_deref();
-        // In a strictly typed scope, one offer per episode type, and what they add to the schema (their
+        // In a strictly typed scope, one offer per episode type and style, and what they add to the schema (their
         // catalogs), which the commit lays over the schema as the reads did.
-        let mut offers: BTreeMap<&'static str, Arc<goals::Offer>> = Default::default();
+        let mut offers: BTreeMap<goals::OfferKey, Arc<goals::Offer>> = Default::default();
+        let style = strict
+            .and_then(|s| s.extract.as_ref())
+            .and_then(|x| x.style.as_ref());
+        let key = |ep: &Episode| {
+            crate::episode_types::of(ep).map(|k| (k.name(), goals::statements(style, ep)))
+        };
         let mut adds: Option<crate::query::schema::Schema> = None;
         if let Some(base) = strict {
-            for kind in todo.iter().filter_map(crate::episode_types::of) {
-                if offers.contains_key(kind.name()) {
+            for ep in &todo {
+                let (Some(kind), Some(k)) = (crate::episode_types::of(ep), key(ep)) else {
+                    continue;
+                };
+                if offers.contains_key(&k) {
                     continue;
                 }
-                match goals::Offer::of_schema(ex, base, kind) {
+                match goals::Offer::of_schema(ex, base, kind, k.1) {
                     Ok(o) => {
                         adds = Some(crate::query::schema::overlay(adds.as_ref(), &o.adds)?);
-                        offers.insert(kind.name(), Arc::new(o));
+                        offers.insert(k, Arc::new(o));
                     }
                     Err(e) => eprintln!("extract {scope}: {e:#}"),
                 }
@@ -4034,20 +4043,15 @@ async fn run_with(
         // fact of which the schema would refuse.
         let todo: Vec<Episode> = todo
             .into_iter()
-            .filter(|e| {
-                strict.is_none()
-                    || crate::episode_types::of(e).is_some_and(|k| offers.contains_key(k.name()))
-            })
+            .filter(|e| strict.is_none() || key(e).is_some_and(|k| offers.contains_key(&k)))
             .collect();
         let listing =
             goals::Listing::for_offers(store, scope, MAIN, offers.values().map(|o| &**o)).await;
-        let (offers, listing) = (&offers, listing.as_ref());
+        let (offers, listing, key) = (&offers, listing.as_ref(), &key);
         // First every episode's facts, in parallel: the model calls are the slow part.
         let mut found: Vec<(Episode, Result<Found>, train_log::Ctx)> = futures::stream::iter(todo)
             .map(|ep| async move {
-                let offer = crate::episode_types::of(&ep)
-                    .and_then(|k| offers.get(k.name()))
-                    .map(|o| &**o);
+                let offer = key(&ep).and_then(|k| offers.get(&k)).map(|o| &**o);
                 let log = train_log::Ctx::episode(
                     if offer.is_some() {
                         "extract_goal"

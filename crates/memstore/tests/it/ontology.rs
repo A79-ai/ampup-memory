@@ -167,7 +167,7 @@ async fn members_read_each_link_both_ways_and_only_admins_name_them() {
             (Some("won"), Some("win stories")),
             "{l}"
         );
-        assert_eq!(s["version"], 7, "{s}");
+        assert_eq!(s["version"], 8, "{s}");
     }
 
     // A name too long, blank, not a string, or on something that isn't a link is refused, and the names stay.

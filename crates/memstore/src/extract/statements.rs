@@ -1,4 +1,4 @@
-//! Statement extraction (`extract.style: "statements"`): each fact is one self-contained sentence about one
+//! Statement extraction (`extract.style: "statements"`, or the sources it names for it): each fact is one self-contained sentence about one
 //! subject, as memory systems that answer questions well store them (Graphiti's fact edges, Mem0's memories,
 //! Hindsight's narrative facts), rather than a statement split into typed attribute rows by a per-source catalog.
 //!
@@ -21,8 +21,6 @@ use serde_json::{Value, json};
 use crate::episode_types::{self, EpisodeType, Unit};
 use crate::query::schema::{Card, PredicateDef, Schema, TypeDef, ValueType};
 
-/// `extract.style` that selects this extraction.
-pub const STYLE: &str = "statements";
 /// Bumped whenever the prompt below changes meaning: it is part of every such extractor's name.
 pub(super) const PROMPT_VERSION: &str = "s1";
 /// Most words a statement keeps: a sentence with its names, numbers and dates, not a paragraph.

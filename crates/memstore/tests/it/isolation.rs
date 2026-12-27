@@ -7202,10 +7202,8 @@ async fn cross_scope_reads(
         // Left out, the version is the one the built-in ships at for a team's first lenses, and after that the one
         // they hold: saving them again never moves their read key.
         let pinned = match what {
-            "lenses with no version" => memstore::people::directory::lens_schemas()
-                .into_iter()
-                .find(|(n, _)| *n == "sales")
-                .map(|(_, v)| v),
+            // Set at 7 just above, which a newer built-in doesn't move.
+            "lenses with no version" => Some(7),
             "saved again with no version" => Some(2),
             _ => None,
         };
