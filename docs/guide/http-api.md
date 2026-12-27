@@ -290,6 +290,14 @@ leave every listing and what is counted from them (the Usage page); what model c
 limit counts the sessions started in the last 24 hours, and stops counting one once a purge has deleted it. A forget is
 kept once it is answered: one that got no answer may not be, so send it again.
 
+`found` says whether anything of the conversation was found. `{forgotten: true, found: false}` is final too: the
+conversation is forgotten from then on, so what another server still held of it is hidden as it is stored, and there is
+nothing to send again. The answer is the same for an id nobody has and for a conversation of somebody else's, which is
+left as it is. Only the id's form is checked (400). A person may forget as many conversations nothing is found of in 24
+hours as they may start sessions (`AMPUP_MEMORY_SESSIONS_PER_DAY`), then gets 403; one of which something is found is
+always forgotten. With `seq`, `forgotten: false` says that no such message
+of the caller's is stored.
+
 What was learned from the conversation stays: advice, and the notes its author asked to be remembered or the memory took
 from their messages. A fact that cites only its records goes with them, and so does one that cites anything else too, since
 a fact is read only by who may read all it cites. `forget_memory` forgets a note or a fact. The next purge

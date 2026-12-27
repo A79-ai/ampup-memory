@@ -233,7 +233,7 @@ those.
 | `sessions.list({app, since, limit, offset})` | `POST /turns/sessions` | `{sessions, more}`: the user's own, the latest first |
 | `sessions.get(sessionId, {app, fromSeq, kind, limit})` | `POST /turns/read` | `{turns, next_seq, next_kind}`: its messages in order |
 | `sessions.search(query, {app, sessionId, role, since, until, limit})` | `POST /turns/search` | `{turns, partial}`: the messages that match |
-| `sessions.forget(app, sessionId, seq?)` | `POST /turns/forget` | whether there was one: a message, or all the session's messages and transcript |
+| `sessions.forget(app, sessionId, seq?)` | `POST /turns/forget` | whether it is forgotten: with `seq`, false where there is no such message; a session always is, from then on |
 | `advice(question)` | `POST /advice` | advice outside any session |
 | `callTool(name, args)` | `POST /mcp` | one of the server's MCP tools (`start_session`, `get_advice`, `search_memory`, ...): its text |
 | `reward(runId, reward, reason?)` | `POST /runs/reward` | the id; rewards an ended session (written within a minute of its end) or a run |

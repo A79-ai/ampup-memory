@@ -2628,18 +2628,19 @@ fn forgotten_as<'a>(
     author: &str,
 ) -> Option<&'a str> {
     let theirs = |by: &HashSet<String>| by.contains(&directory::user_id(author));
+    let (app, session) = conversation.rsplit_once('/')?;
+    let of = sessions.get(session)?;
     // Forgotten by someone else alone, it says nothing of theirs.
-    if let Some((of, by)) = sessions.get_key_value(conversation)
+    if let Some((of, by)) = of.get_key_value(conversation)
         && theirs(by)
     {
         return Some(of);
     }
-    let session = conversation
-        .strip_prefix(SESSION_DOCUMENTS)
-        .and_then(|c| c.strip_prefix('/'))?;
-    sessions
-        .iter()
-        .find(|(k, by)| k.rsplit_once('/').is_some_and(|(_, s)| s == session) && theirs(by))
+    if app != SESSION_DOCUMENTS {
+        return None;
+    }
+    of.iter()
+        .find(|(_, by)| theirs(by))
         .map(|(k, _)| k.as_str())
 }
 
@@ -2684,8 +2685,9 @@ pub fn forgets_conversation(
     let (Some(of), Some(by)) = (of.filter(|_| forgets_session(document)), by) else {
         return false;
     };
-    let said = [(of.to_string(), [directory::user_id(by)].into())];
-    forgot(&said.into(), conversation, author)
+    let mut said = ForgottenSessions::new();
+    forget_session(&mut said, of, directory::user_id(by));
+    forgot(&said, conversation, author)
 }
 
 /// Of `b`'s rows, those that say a session was forgotten: they outlive a purge, whatever it was asked to take and
@@ -2704,8 +2706,29 @@ fn marks_forgotten(document: Option<&str>, source: &str) -> bool {
     document.is_some_and(forgets_session) && transcript_source(source).is_some()
 }
 
-/// The sessions their authors forgot whole ([`SESSION_FORGOTTEN`]): under each (`transcripts/<app>/<session>`), who did.
-type ForgottenSessions = HashMap<String, HashSet<String>>;
+/// The sessions their authors forgot whole ([`SESSION_FORGOTTEN`]): by the session's own id, under each name it has
+/// (`transcripts/<app>/<session>`), who did. A record that names no app is looked for by the id alone, so however many
+/// were forgotten, each record costs one look.
+type ForgottenSessions = HashMap<String, BTreeMap<String, HashSet<String>>>;
+
+/// Keep in `sessions` that `author` (an id) forgot `session` (`transcripts/<app>/<session>`).
+fn forget_session(sessions: &mut ForgottenSessions, session: &str, author: String) {
+    let id = session.rsplit_once('/').map_or(session, |(_, id)| id);
+    let of = sessions.entry(id.to_string()).or_default();
+    of.entry(session.to_string()).or_default().insert(author);
+}
+
+/// Each of `sessions` with each who forgot it.
+fn each_forgotten(sessions: &ForgottenSessions) -> impl Iterator<Item = (&str, &str)> {
+    (sessions.values().flatten()).flat_map(|(s, by)| by.iter().map(move |a| (&**s, &**a)))
+}
+
+/// Whether `sessions` hold that `author` (an id) forgot just `session`.
+fn holds_forgotten(sessions: &ForgottenSessions, session: &str, author: &str) -> bool {
+    let id = session.rsplit_once('/').map_or(session, |(_, id)| id);
+    let by = sessions.get(id).and_then(|of| of.get(session));
+    by.is_some_and(|by| by.contains(author))
+}
 
 /// The sessions `episodes` say were forgotten, by the rows of the commits `committed` passes (with their batch).
 fn forgotten_sessions<'a>(
@@ -2725,8 +2748,7 @@ fn forgotten_sessions<'a>(
                 && let Some((session, _)) = d.rsplit_once('/')
                 && let Some((author, _)) = transcript_source(source.value(i))
             {
-                let by = out.entry(session.to_string()).or_default();
-                by.insert(directory::user_id(author));
+                forget_session(&mut out, session, directory::user_id(author));
             }
         }
     }
@@ -3304,15 +3326,15 @@ impl Vis {
         }
         // The sessions forgotten since, by a new commit or by a row read after its commit: what is held of them goes.
         let files: HashSet<usize> = episodes.iter().map(|b| batch_id(b)).collect();
-        let mut sessions = forgotten_sessions(now[1].iter(), &|b, c| {
+        let now_forgotten = forgotten_sessions(now[1].iter(), &|b, c| {
             commits.contains(c) || (files.contains(&batch_id(b)) && self.committed.contains(c))
         });
-        for (session, by) in self.forgotten_sessions.iter() {
-            if let Some(new) = sessions.get_mut(session) {
-                new.retain(|a| !by.contains(a));
+        let mut sessions = ForgottenSessions::new();
+        for (session, by) in each_forgotten(&now_forgotten) {
+            if !holds_forgotten(&self.forgotten_sessions, session, by) {
+                forget_session(&mut sessions, session, by.to_string());
             }
         }
-        sessions.retain(|_, by| !by.is_empty());
         if !sessions.is_empty() && !reacl {
             return Err(SESSION_GONE);
         }
@@ -3907,9 +3929,8 @@ impl Vis {
         let mut forgotten_sessions = self.forgotten_sessions.clone();
         if !added.sessions.is_empty() {
             shared::edit(&mut forgotten_sessions, |f| {
-                for (session, by) in &added.sessions {
-                    let to = f.entry(session.clone()).or_default();
-                    to.extend(by.iter().cloned());
+                for (session, by) in each_forgotten(&added.sessions) {
+                    forget_session(f, session, by.to_string());
                 }
             });
         }
@@ -4797,10 +4818,9 @@ impl Vis {
             return Some("an episode retracted, forgotten or aged out");
         }
         // Whatever episodes of it there are: what is logged of it may cite none.
-        if self.forgotten_sessions.iter().any(|(of, by)| {
-            let had = prev.forgotten_sessions.get(of);
-            by.iter().any(|a| had.is_none_or(|h| !h.contains(a)))
-        }) {
+        if each_forgotten(&self.forgotten_sessions)
+            .any(|(of, by)| !holds_forgotten(&prev.forgotten_sessions, of, by))
+        {
             return Some("a conversation forgotten whole");
         }
         if prev
@@ -4876,9 +4896,7 @@ impl Vis {
     /// Whether `person` forgot any conversation whole ([`Vis::forgot_conversation`]).
     pub fn forgot_a_conversation(&self, person: &str) -> bool {
         let person = directory::user_id(person);
-        self.forgotten_sessions
-            .values()
-            .any(|by| by.contains(&person))
+        each_forgotten(&self.forgotten_sessions).any(|(_, by)| by == person)
     }
 
     /// Whether anyone's conversation was forgotten whole ([`Vis::forgot_conversation`]).
@@ -8589,7 +8607,8 @@ impl Store {
         validate_write(episodes, &[])?;
         validate_write(narrowed, &[])?;
         // Taking memory away goes on in an org that may take no more ([`Store::change_acl_all`]).
-        let adds = narrowed.is_empty();
+        let marks = |e: &Episode| marks_forgotten(e.document.as_deref(), &e.source);
+        let adds = narrowed.is_empty() && !episodes.iter().all(marks);
         if adds && let Some(l) = crate::limits::write_gate(scope.org_name()) {
             return Err(l.into());
         }

@@ -481,7 +481,8 @@ class Sessions:
     def forget(self, app: str, session_id: str, seq: int | None = None) -> bool:
         """Forget one message, or with no `seq` every message and transcript kept of the session: sent again, neither
         is kept. What a coding agent's hooks keep of the session elsewhere (its conversation, its end, its note) and
-        notes saved from it stay. False where the user has no such message or session."""
+        notes saved from it stay. False where the user has no such message; a session is forgotten from then on
+        whether or not anything of it was found."""
         out = self._post("/turns/forget", {"app": app, "session_id": session_id, "seq": seq}, "forgotten")
         return cast(bool, out["forgotten"])
 
