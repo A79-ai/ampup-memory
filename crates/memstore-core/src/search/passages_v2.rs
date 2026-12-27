@@ -647,8 +647,15 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             &clear[..]
         };
         if !now.is_empty() {
-            recorded =
-                super::settle((store, scope), &dir, &files, &held, &progress, &o_uri).await?;
+            recorded = super::settle(
+                (store, scope),
+                &dir,
+                &files,
+                &held,
+                &progress,
+                (&o_uri, now),
+            )
+            .await?;
         }
         let marks = (!recorded).then_some(f_uri.as_str());
         clear_files(&o_uri, marks, now).await?;
@@ -723,7 +730,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         record_carry(&mut progress, &parts, &clear, c.written).await?;
         let under = |f: &str, r: &super::Row| c.rows.contains(&super::placed_in(f, r));
         recorded =
-            super::rewritten::settle((store, scope), &dir, &files, &held, Some(&under)).await?;
+            super::rewritten::settle((store, scope), &dir, &files, &held, replaced, Some(&under))
+                .await?;
         let marks = (!recorded).then_some(f_uri.as_str());
         clear_files(&o_uri, marks, replaced).await?;
         eprintln!(

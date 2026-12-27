@@ -1280,6 +1280,9 @@ impl Store {
         // Rows a delete file took aren't counted in `removed`: such a pass records no kept-since.
         let read_deletes = keys.iter().any(|k| k.contains('|'));
         let read_keys = cover.is_some().then_some(keys);
+        if let (Some(c), Some(keys)) = (cover.as_ref(), &read_keys) {
+            self.may_cover(ident, keys, c.wait).await?;
+        }
         // Which rows of each file `keep` marks, worked out on the first read and reused by any later one.
         let mut masks: Vec<Option<BooleanArray>> = vec![None; tasks.len()];
         // Not a compaction: whether anything goes is found out first, by a read that writes nothing.
@@ -1694,45 +1697,61 @@ impl Store {
         }))
     }
 
-    /// Before the commit of the rewrite `id` of the episodes, from the data files `read` (by key) to `written`: the
-    /// record of it for the scope's passage index ([`crate::search::passages::rewritten`]), left under the index turn, which
-    /// `cover` then holds. The store to commit with, refused once the turn is lost; none where there is no index to tell.
-    async fn cover_index(
+    /// Before a rewrite of the episodes reads anything: [`PutOff`] when it would be at its commit, going by the index as
+    /// it is now, so that a night it can't land costs no read and no write. [`Store::cover_index`] decides.
+    async fn may_cover(
         &self,
         ident: &TableIdent,
         read: &HashSet<String>,
-        written: &[iceberg::spec::DataFile],
-        id: &str,
-        cover: &mut Cover,
-    ) -> Result<Option<Store>> {
-        use crate::search::passages::{self, rewritten};
+        wait: std::time::Duration,
+    ) -> Result<()> {
         let ns = ident.namespace().to_url_string();
         let Some(scope) = crate::search::dropping::scope_of(&ns) else {
-            return Ok(None);
+            return Ok(());
         };
-        // Read before the turn is taken, so it isn't held for it, and as the table is now.
         self.invalidate(&ns, EPISODES);
         let files = self.episode_files(&scope).await?;
-        let deadline = chrono::Utc::now() + chrono::Duration::from_std(cover.wait)?;
-        let turn = match Turn::acquire(self, &format!("index:{scope}"), deadline).await {
-            Ok(t) => t,
-            Err(e) if e.is::<crate::writer::Unavailable>() => return Ok(None),
+        self.to_record(ident, &scope, read, &files).await?;
+        // And whether an update is under way now: let go of at once, as the rewrite itself needs no turn.
+        if let Some(turn) = self.index_turn(&scope, wait).await? {
+            turn.finish(self).await;
+        }
+        Ok(())
+    }
+
+    /// The scope's index turn, waited for up to `wait`, else [`PutOff`]; none where no lease can be kept.
+    async fn index_turn(&self, scope: &Scope, wait: std::time::Duration) -> Result<Option<Turn>> {
+        let deadline = chrono::Utc::now() + chrono::Duration::from_std(wait)?;
+        match Turn::acquire(self, &format!("index:{scope}"), deadline).await {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.is::<crate::writer::Unavailable>() => Ok(None),
             Err(e) => {
                 self.check_fence()?;
-                return Err(PutOff(format!("the index of {scope} is being written: {e:#}")).into());
+                Err(PutOff(format!("the index of {scope} is being written: {e:#}")).into())
             }
-        };
-        let store = turn.store(self);
-        cover.held = Some((turn, std::time::Instant::now()));
-        if crate::search::dropping::pending(&store, &ns).await? {
+        }
+    }
+
+    /// What a rewrite of the data files `read` of the episodes (`files`, by key) would leave in its record: the index's
+    /// directory, a file of them the index marks, and their rows it lacks. None where there is no index to tell;
+    /// [`PutOff`] when this rewrite can't be told to it.
+    async fn to_record(
+        &self,
+        ident: &TableIdent,
+        scope: &Scope,
+        read: &HashSet<String>,
+        files: &HashMap<String, Arc<Vec<RecordBatch>>>,
+    ) -> Result<Option<(String, String, HashSet<crate::search::passages::Row>)>> {
+        use crate::search::passages::{self, rewritten};
+        if crate::search::dropping::pending(self, &scope.namespace()).await? {
             return Ok(None);
         }
-        let dir = passages::read_dir_uri(&store, &scope).await?;
+        let dir = passages::read_dir_uri(self, scope).await?;
         let Some(held) = passages::marked(&dir).await? else {
             return Ok(None);
         };
         // Nor while the last one's record is all that finds its rows in the index: a new one would lose them.
-        if rewritten::in_force(&dir, &files, &held).await? {
+        if rewritten::in_force(&dir, files, &held).await? {
             return Err(PutOff(format!(
                 "the index of {scope} hasn't caught up with the last rewrite"
             ))
@@ -1757,10 +1776,42 @@ impl Store {
                 .into());
             }
         }
+        Ok(Some((dir, marked, unindexed)))
+    }
+
+    /// Before the commit of the rewrite `id` of the episodes, from the data files `read` (by key) to `written`: the
+    /// record of it for the scope's passage index ([`crate::search::passages::rewritten`]), left under the index turn, which
+    /// `cover` then holds. The store to commit with, refused once the turn is lost; none where there is no index to tell.
+    async fn cover_index(
+        &self,
+        ident: &TableIdent,
+        read: &HashSet<String>,
+        written: &[iceberg::spec::DataFile],
+        id: &str,
+        cover: &mut Cover,
+    ) -> Result<Option<Store>> {
+        use crate::search::passages::rewritten;
+        let ns = ident.namespace().to_url_string();
+        let Some(scope) = crate::search::dropping::scope_of(&ns) else {
+            return Ok(None);
+        };
+        // Read before the turn is taken, so it isn't held for it, and as the table is now.
+        self.invalidate(&ns, EPISODES);
+        let files = self.episode_files(&scope).await?;
+        let Some(turn) = self.index_turn(&scope, cover.wait).await? else {
+            return Ok(None);
+        };
+        let store = turn.store(self);
+        cover.held = Some((turn, std::time::Instant::now()));
+        let Some((dir, marked, unindexed)) = store.to_record(ident, &scope, read, &files).await?
+        else {
+            return Ok(None);
+        };
         let new = written.iter().map(|f| f.file_path().to_string()).collect();
         let live = files.keys().filter_map(|k| rewritten::id_of(k)).collect();
         rewritten::tidy(&dir, &live).await?;
-        let record = rewritten::Record::new(new, marked, &unindexed);
+        let rows = rewritten::rows_in(&dir).await?;
+        let record = rewritten::Record::new(new, marked, &unindexed, rows);
         rewritten::save((&store, &scope), &dir, id, &record).await?;
         Ok(Some(store))
     }

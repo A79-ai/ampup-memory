@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use arrow_array::RecordBatch;
+use lance::Dataset;
 
 use super::{EpisodeRow, Row, kept_rows, row_of};
 use crate::search::dropping;
@@ -37,15 +38,24 @@ pub(crate) struct Record {
     pub marked: String,
     /// The rows ([`Row`], in hex) the index didn't hold.
     pub unindexed: Vec<String>,
+    /// How many rows the index had, or has once what the update that left this deletes is gone. With fewer, a server
+    /// from before these records took rows out that it says nothing of.
+    pub rows: usize,
 }
 
 impl Record {
-    pub(crate) fn new(files: Vec<String>, marked: String, unindexed: &HashSet<Row>) -> Record {
+    pub(crate) fn new(
+        files: Vec<String>,
+        marked: String,
+        unindexed: &HashSet<Row>,
+        rows: usize,
+    ) -> Record {
         let mut r = Record {
             format: FORMAT,
             files,
             marked,
             unindexed: vec![],
+            rows,
         };
         r.leave(unindexed);
         r
@@ -133,23 +143,54 @@ pub(crate) async fn remove_all(store: &Store, ns: &str) -> Result<()> {
     Ok(())
 }
 
-/// Remove the records of rewrites none of whose files is `live`. The caller holds the scope's index turn.
+/// Remove the records of rewrites none of whose files is `live`, and what a write that was cut short left. The caller
+/// holds the scope's index turn.
 pub(crate) async fn tidy(dir: &str, live: &HashSet<&str>) -> Result<()> {
     for (name, _) in search::entries(&folder(dir)).await? {
-        if let Some(id) = name.strip_suffix(".json").filter(|id| !live.contains(id)) {
-            remove(dir, id).await?;
+        if !name
+            .strip_suffix(".json")
+            .is_some_and(|id| live.contains(id))
+        {
+            search::delete_file(&format!("{}/{name}", folder(dir))).await?;
         }
     }
     Ok(())
 }
 
+/// The part of the index in `dir` whose rows are kept by data file: the deduplicated layout's occurrences, or the
+/// first's passages.
+async fn rows_part(dir: &str) -> Result<Option<Dataset>> {
+    match super::open(&format!("{dir}/occurrences.lance")).await? {
+        Some(d) => Ok(Some(d)),
+        None => super::open(&format!("{dir}/passages.lance")).await,
+    }
+}
+
+/// How many rows the index in `dir` has.
+pub(crate) async fn rows_in(dir: &str) -> Result<usize> {
+    rows_but(dir, &[]).await
+}
+
+/// How many rows it has but for those under the data files `gone`.
+async fn rows_but(dir: &str, gone: &[String]) -> Result<usize> {
+    let Some(d) = rows_part(dir).await? else {
+        return Ok(0);
+    };
+    let mut n = d.count_rows(None).await?;
+    for keys in gone.chunks(500) {
+        n = n.saturating_sub(d.count_rows(Some(search::in_list(keys))).await?);
+    }
+    Ok(n)
+}
+
 /// The record of the rewrite `id` when it is of these: `files` are the table's of that rewrite, `held` what the index
-/// marks.
+/// marks and `rows` how many rows it has.
 async fn of(
     dir: &str,
     id: &str,
     files: &HashSet<&str>,
     held: &HashSet<String>,
+    rows: usize,
 ) -> Result<Option<Record>> {
     let Some(r) = load(dir, id).await? else {
         return Ok(None);
@@ -161,6 +202,11 @@ async fn of(
     anyhow::ensure!(
         held.contains(&r.marked),
         "the record of rewrite {id} is of an index since built again"
+    );
+    anyhow::ensure!(
+        rows >= r.rows,
+        "the index has {rows} rows, fewer than the {} the record of rewrite {id} is of",
+        r.rows
     );
     Ok(Some(r))
 }
@@ -202,12 +248,18 @@ impl Covered {
     }
 }
 
-/// What the records in `dir` say of the unmarked files among `files`, and whether one couldn't be used.
-pub(super) async fn covered(dir: &str, files: &Files, held: &HashSet<String>) -> (Covered, bool) {
-    let (mut out, mut unusable) = (Covered::default(), false);
+/// What the records in `dir` say of the unmarked files among `files` to a search with an index of `rows` rows, and why
+/// one couldn't be used.
+pub(super) async fn covered(
+    dir: &str,
+    files: &Files,
+    held: &HashSet<String>,
+    rows: usize,
+) -> (Covered, Option<anyhow::Error>) {
+    let (mut out, mut unusable) = (Covered::default(), None);
     for (id, of_id) in unmarked(files, held) {
         let read = async {
-            let Some(r) = of(dir, id, &of_id, held).await? else {
+            let Some(r) = of(dir, id, &of_id, held, rows).await? else {
                 return Ok(None);
             };
             anyhow::Ok(Some(r.rows()?))
@@ -216,8 +268,7 @@ pub(super) async fn covered(dir: &str, files: &Files, held: &HashSet<String>) ->
             Ok(Some(rows)) => rows,
             Ok(None) => continue,
             Err(e) => {
-                eprintln!("memstore: {dir}: searched without the record of a table rewrite: {e:#}");
-                unusable = true;
+                unusable = Some(e);
                 continue;
             }
         };
@@ -246,10 +297,7 @@ pub(super) async fn covered(dir: &str, files: &Files, held: &HashSet<String>) ->
                 out.rows.extend(c.rows);
                 out.rest.extend(c.rest);
             }
-            Err(e) => {
-                eprintln!("memstore: {dir}: searched without the record of a table rewrite: {e}");
-                unusable = true;
-            }
+            Err(e) => unusable = Some(e.into()),
         }
     }
     out.rows.sort_unstable();
@@ -260,8 +308,13 @@ pub(super) async fn covered(dir: &str, files: &Files, held: &HashSet<String>) ->
 /// Whether a record in `dir` tells of files among `files` that the index doesn't mark yet. One that isn't of them, or
 /// can't be read, tells of none.
 pub(crate) async fn in_force(dir: &str, files: &Files, held: &HashSet<String>) -> Result<bool> {
-    for (id, of_id) in unmarked(files, held) {
-        if matches!(of(dir, id, &of_id, held).await, Ok(Some(_))) {
+    let unmarked = unmarked(files, held);
+    if unmarked.is_empty() {
+        return Ok(false);
+    }
+    let rows = rows_in(dir).await?;
+    for (id, of_id) in unmarked {
+        if matches!(of(dir, id, &of_id, held, rows).await, Ok(Some(_))) {
             return Ok(true);
         }
     }
@@ -271,7 +324,7 @@ pub(crate) async fn in_force(dir: &str, files: &Files, held: &HashSet<String>) -
 /// Whether the index holds a row under a file.
 type Under<'a> = dyn Fn(&str, &Row) -> bool + Sync + 'a;
 
-/// Before an update of the index in `dir` deletes the rows it has under replaced files: the records of the unmarked
+/// Before an update of the index in `dir` deletes the rows it has under the files `gone`: the records of the unmarked
 /// files among `files` come to name every row the index doesn't hold under its new file. `under` is what it holds there,
 /// by file; none when those rows go too, and with them the records.
 ///
@@ -281,11 +334,17 @@ pub(super) async fn settle(
     dir: &str,
     files: &Files,
     held: &HashSet<String>,
+    gone: &[String],
     under: Option<&Under<'_>>,
 ) -> Result<bool> {
+    let unmarked = unmarked(files, held);
+    if unmarked.is_empty() {
+        return Ok(false);
+    }
+    let (rows, left) = (rows_in(dir).await?, rows_but(dir, gone).await?);
     let mut in_force = false;
-    for (id, of_id) in unmarked(files, held) {
-        let record = match of(dir, id, &of_id, held).await {
+    for (id, of_id) in unmarked {
+        let record = match of(dir, id, &of_id, held, rows).await {
             Ok(Some(r)) => r,
             Ok(None) => continue,
             Err(e) => {
@@ -311,6 +370,7 @@ pub(super) async fn settle(
             Some(missing) => {
                 let mut record = record;
                 record.leave(&missing);
+                record.rows = left;
                 save((store, scope), dir, id, &record).await?;
                 in_force = true;
             }

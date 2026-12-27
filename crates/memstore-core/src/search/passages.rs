@@ -713,18 +713,18 @@ async fn settle(
     files: &HashMap<String, Arc<Vec<RecordBatch>>>,
     held: &HashSet<String>,
     progress: &search::Progress,
-    rows: &str,
+    (rows, gone): (&str, &[String]),
 ) -> Result<bool> {
     let new: Vec<&String> = files.keys().filter(|k| !held.contains(*k)).collect();
     if !new.iter().any(|k| rewritten::id_of(k).is_some()) {
         return Ok(false);
     }
     if !progress.carried() {
-        return rewritten::settle(at, dir, files, held, None).await;
+        return rewritten::settle(at, dir, files, held, gone, None).await;
     }
     let there = present(open(rows).await?.as_ref(), &new).await?;
     let under = |f: &str, r: &Row| there.contains(&placed_in(f, r));
-    rewritten::settle(at, dir, files, held, Some(&under)).await
+    rewritten::settle(at, dir, files, held, gone, Some(&under)).await
 }
 
 /// Remember both sides of the carry until the update commits. A later chunk's rollback can
@@ -1336,7 +1336,15 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     let dir = dir_uri(store, scope);
     let mut recorded = false;
     if source.is_none() && !clear.is_empty() {
-        recorded = settle((store, scope), &dir, &files, &held, &progress, &p_uri).await?;
+        recorded = settle(
+            (store, scope),
+            &dir,
+            &files,
+            &held,
+            &progress,
+            (&p_uri, &clear),
+        )
+        .await?;
         let marks = (!recorded).then_some(f_uri.as_str());
         clear_files(&p_uri, marks, &clear).await?;
     }
@@ -1399,7 +1407,8 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         .await?;
         record_carry(&mut progress, &parts, &clear, c.written).await?;
         let under = |f: &str, r: &Row| c.rows.contains(&placed_in(f, r));
-        recorded = rewritten::settle((store, scope), &dir, &files, &held, Some(&under)).await?;
+        recorded =
+            rewritten::settle((store, scope), &dir, &files, &held, replaced, Some(&under)).await?;
         let marks = (!recorded).then_some(f_uri.as_str());
         clear_files(&p_uri, marks, replaced).await?;
         eprintln!(
@@ -1715,11 +1724,24 @@ struct OpenIndex {
     /// Whether an update of this process wrote a newer version since these handles were opened ([`supersede`]).
     superseded: std::sync::atomic::AtomicBool,
     /// What the records of table rewrites said of the files not `held` ([`OpenIndex::covered`]), for these handles.
-    records: Arc<tokio::sync::Mutex<Option<Recorded>>>,
+    records: Arc<tokio::sync::Mutex<Records>>,
 }
 
-/// The unmarked rewritten files, sorted, and what their records said ([`rewritten::covered`]).
-type Recorded = (Vec<String>, Arc<rewritten::Covered>);
+#[derive(Default)]
+struct Records {
+    /// The unmarked rewritten files, sorted, what their records said ([`rewritten::covered`]), and when one couldn't be
+    /// used.
+    read: Option<(
+        Vec<String>,
+        Arc<rewritten::Covered>,
+        Option<std::time::Instant>,
+    )>,
+    /// Whether it was logged that one couldn't be used.
+    said: bool,
+}
+
+/// How long searches go without a rewrite's record that couldn't be used before one looks again.
+const RECORD_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl OpenIndex {
     /// What this index holds of the rewritten files among `files` that it doesn't mark, and whether a record of one
@@ -1739,23 +1761,41 @@ impl OpenIndex {
             return Default::default();
         }
         of.sort_unstable();
-        let mut read = self.records.lock().await;
-        if let Some((files, covered)) = &*read
+        let mut records = self.records.lock().await;
+        if let Some((files, covered, unusable)) = &records.read
             && files.iter().eq(of.iter().copied())
+            && unusable.is_none_or(|at| at.elapsed() < RECORD_AGAIN)
         {
-            return (covered.clone(), false);
+            return (covered.clone(), unusable.is_some());
         }
-        let dir = match self.v2 {
-            true => v2::dir_uri(store, scope),
-            false => dir_uri(store, scope),
+        let (dir, rows) = match self.v2 {
+            true => (v2::dir_uri(store, scope), &self.occurrences),
+            false => (dir_uri(store, scope), &self.passages),
         };
-        let (covered, unusable) = rewritten::covered(&dir, files, &self.held).await;
-        let covered = Arc::new(covered);
-        // One that isn't there or can't be read is looked for again by the next search.
-        if of.iter().all(|f| covered.holds(f)) {
-            *read = Some((of.into_iter().cloned().collect(), covered.clone()));
+        // As these handles have it.
+        let rows = match rows {
+            Some(d) => d.count_rows(None).await.map_err(anyhow::Error::from),
+            None => Ok(0),
+        };
+        let (covered, unusable) = match rows {
+            Ok(rows) => rewritten::covered(&dir, files, &self.held, rows).await,
+            Err(e) => (Default::default(), Some(e)),
+        };
+        if let Some(e) = unusable.as_ref().filter(|_| !records.said) {
+            eprintln!(
+                "memstore: {dir}: searched without the record of a table rewrite, until it can be used or the index \
+                 has caught up: {e:#}"
+            );
+            records.said = true;
         }
-        (covered, unusable)
+        // One that isn't there never will be: a rewrite leaves its record before its files are the table's.
+        let (covered, partial) = (Arc::new(covered), unusable.is_some());
+        records.read = Some((
+            of.into_iter().cloned().collect(),
+            covered.clone(),
+            unusable.map(|_| std::time::Instant::now()),
+        ));
+        (covered, partial)
     }
 
     /// Whether a newer version may have landed: a read looks for one, in the background when it can
