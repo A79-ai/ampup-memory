@@ -1524,7 +1524,8 @@ pub const BATCH_MAX: usize = 100;
 /// The mirror is rolled over to `.1` past this size.
 pub const MIRROR_MAX_BYTES: u64 = 10 << 20;
 /// Longest a sender spends on a claimed batch before it gives up and puts the rest back: a batch is one request,
-/// or, refused as malformed, up to [`BATCH_MAX`] one by one, each cut off at 15 s, so it rarely nears this.
+/// or, refused as malformed or too large, up to [`BATCH_MAX`] one by one, each cut off at 15 s, so it rarely nears
+/// this.
 pub const CLAIM_SEND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// A claim this old, by the time in its name, was left by a sender that stopped (crashed, killed) and is put back
 /// in the spool. Six times [`CLAIM_SEND_DEADLINE`], so a live sender's claim is never taken from it (which would
@@ -1615,8 +1616,8 @@ impl Outbox {
     }
 
     /// Send `batch` now, without spooling it: into the mirror, then to the control plane, at most
-    /// [`BATCH_MAX`] a request. `Ok` once every payload was taken or refused as malformed (and dropped);
-    /// an error leaves the caller to send them again. What `usage` sends: its own book keeps each hour
+    /// [`BATCH_MAX`] a request. `Ok` once every payload was taken or refused as malformed or too large (and
+    /// dropped); an error leaves the caller to send them again. What `usage` sends: its own book keeps each hour
     /// until it is acknowledged, and only the latest counters of an hour are worth sending.
     pub async fn deliver(&self, batch: &[Envelope]) -> anyhow::Result<usize> {
         if batch.is_empty() {
@@ -1839,10 +1840,11 @@ impl Outbox {
         Ok(())
     }
 
-    /// Send `batch`; the number the control plane took. A batch refused as malformed (400) is sent again
-    /// one by one, so only the payloads it refuses are dropped; any other answer is an error, and
-    /// nothing is dropped. `settled` counts the payloads, from the first, the control plane took or refused as it
-    /// goes: on an error, the rest are still to send.
+    /// Send `batch`; the number the control plane took. A batch refused as malformed (400) or too large
+    /// (413) is sent again one by one, so only the payloads it refuses are dropped, and one it never takes can't
+    /// hold up the heartbeats behind it; any other answer is an error, and nothing is dropped. `settled` counts the
+    /// payloads, from the first, the control plane took or refused as it goes: on an error, the rest are still to
+    /// send.
     async fn send(
         &self,
         cred: &crate::deployment::Credential,
@@ -1860,8 +1862,8 @@ impl Outbox {
                 *settled = batch.len();
                 return Ok(batch.len());
             }
-            400 if batch.len() > 1 => {}
-            400 => {
+            400 | 413 if batch.len() > 1 => {}
+            400 | 413 => {
                 eprintln!(
                     "telemetry: the control plane refused a payload ({}); dropped",
                     body["error"]
@@ -1879,7 +1881,7 @@ impl Outbox {
                     self.answered(&body);
                     took += 1;
                 }
-                400 => eprintln!(
+                400 | 413 => eprintln!(
                     "telemetry: the control plane refused a payload ({}); dropped",
                     body["error"]
                 ),
@@ -1892,7 +1894,7 @@ impl Outbox {
 
     /// Send the spool, oldest first, in batches; the number sent. Each batch is claimed first (see [`Outbox`]), so
     /// another sender at the same time sends other payloads, never these. Anything but a payload the control plane
-    /// refuses as malformed stops the round, and what wasn't sent goes back where it was in the spool.
+    /// refuses as malformed or too large stops the round, and what wasn't sent goes back where it was in the spool.
     pub async fn flush(&self) -> anyhow::Result<usize> {
         let cred = crate::deployment::Credential::load(&self.credential)?;
         let mut sent = 0;
