@@ -6159,6 +6159,38 @@ pub async fn records_of(
     Ok((records, rows))
 }
 
+/// Once `person` forgot episode `id`: where it is some of a session's conversation, forgets what else a forget of it
+/// takes ([`overlapping`], [`records_of`]) that the tables hold as they are now and it didn't. A record committed later
+/// is checked against the forget ([`commit_checked`]). Until this is done the forget isn't.
+pub async fn forget_rest(store: &Store, scope: &Scope, id: &str, person: &str) -> Result<()> {
+    let known = store.visibility(scope, MAIN).await?;
+    if known.document_of(id).and_then(conversation_in).is_none() {
+        return Ok(());
+    }
+    // The ledger first: the episodes of each commit it names are written by then.
+    store.side_rows_now(crate::SYSTEM_NS, crate::LEDGER).await?;
+    let ns = scope.namespace();
+    store.side_rows_now(&ns, crate::EPISODES).await?;
+    crate::request_wrote_to(scope);
+    let vis = store.visibility(scope, MAIN).await?;
+    let mut left = overlapping(&vis, id, person);
+    let (records, rows) = records_of(store, scope, &vis, id, person).await?;
+    left.extend(records.iter().cloned());
+    let theirs = |s: &str| is_theirs(s, person) || is_their_record(s, person);
+    let mut gone = vec![];
+    // Each by itself: one whose rows aren't all theirs keeps none of the others.
+    for e in left {
+        if store.forget(scope, person, &e, theirs).await? {
+            if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", &e).await {
+                eprintln!("training log: not purged of an episode forgotten in {scope}: {e:#}");
+            }
+            gone.push(e);
+        }
+    }
+    gone.retain(|e| records.contains(e));
+    keep_without(store, scope, person, &rows, &gone).await
+}
+
 /// Whether `l` is a row of its session from before a forget that `now`, another row of it, comes after
 /// ([`SessionPart::replaces`]): it may say what was forgotten.
 fn from_before(l: &Logged, now: &Logged) -> bool {
