@@ -290,6 +290,11 @@ leave every listing and what is counted from them (the Usage page); what model c
 limit counts the sessions started in the last 24 hours, and stops counting one once a purge has deleted it. A forget is
 kept once it is answered: one that got no answer may not be, so send it again.
 
+A session goes by its `session_id`. Where a server opens one it doesn't know (`/sessions/end`, or a hook's `get_advice`),
+as after the server that held it stopped, `harness` and `thread`, as given to `/sessions`, say which of the caller's
+conversations it is of, so that what comes late of a forgotten one isn't kept. They are the caller's own: naming somebody
+else's conversation neither reads it nor adds to it.
+
 `found` says whether anything of the conversation was found. `{forgotten: true, found: false}` is final too: the
 conversation is forgotten from then on, so what another server still held of it is hidden as it is stored, and there is
 nothing to send again. The answer is the same for an id nobody has and for a conversation of somebody else's, which is

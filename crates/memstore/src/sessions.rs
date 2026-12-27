@@ -1216,6 +1216,7 @@ pub async fn open_named(
     backfill: bool,
 ) -> Result<(String, Read)> {
     let own = named_copy(id, who.user());
+    let thread = thread.map(str::trim).filter(|t| !t.is_empty());
     let ours = |l: &Logged| l.answer_id == id || l.answer_id == own;
     let (sessions, read) = read_where(store, scope, Some(&[id, &own]), ours, ours).await?;
     if let Some(base) = sessions.iter().find(|l| l.answer_id == id) {
@@ -1241,7 +1242,10 @@ pub async fn open_named(
     if !nameable(id) {
         return Err(refuse(format!("no session {id} that you started")));
     }
-    if sessions.iter().any(|l| l.answer_id == own) {
+    if let Some(copy) = sessions.iter().find(|l| l.answer_id == own) {
+        if let Some(t) = thread {
+            name_conversation(store, scope, who, copy, t);
+        }
         return Ok((own, read));
     }
     // Opened under the harness its caller says it is (a hook says, `claude-code:sdk` for a program), so a program's
@@ -1251,13 +1255,32 @@ pub async fn open_named(
         .filter(|h| !h.is_empty())
         .map_or("named".to_string(), |h| head(h, 40));
     let mut opening = json!({"harness": harness, "context": context});
-    // The conversation it was opened in, where the harness names it ([`in_thread`]): its later calls find it there.
+    // The conversation it was opened in, where its caller names it: its later calls find it there ([`in_thread`]), and
+    // one the person forgot stays forgotten when the server that held the session is gone.
     if let Some(t) = thread {
         opening["thread"] = json!(t);
     }
     let l = start(store, scope, who, acl, &opening, Some(&own), backfill, None).await?;
     opened(store, scope, l, None).await?;
     Ok((own, read))
+}
+
+/// Says that `who`'s open session `copy`, opened by a call that named no conversation (the agent's own, which knows only
+/// the session's id), is of conversation `thread`, as a later call of its hooks says.
+fn name_conversation(store: &Store, scope: &Scope, who: &Principal, copy: &Logged, thread: &str) {
+    let mut buffer = BUFFER.lock();
+    let mut l = match buffer.get(&key(store, scope, &copy.answer_id)) {
+        Some(h) if !ended_final(copy) && !from_before(&h.l, copy) => h.l.clone(),
+        _ => copy.clone(),
+    };
+    if l.asker != who.user() {
+        return;
+    }
+    let Some(s) = l.session.as_mut().filter(|s| s.thread.is_none()) else {
+        return;
+    };
+    s.thread = Some(head(thread, MAX_THREAD).into());
+    hold(&mut buffer, store, scope, who.user(), l);
 }
 
 /// Whether `user`'s Codex runs AmpUp Memory's hooks: a session its hooks opened (harness `codex`, with its
@@ -3905,6 +3928,8 @@ pub async fn open_in_thread(
             ours(l)
                 && !discarded(l)
                 && !backfilled(l)
+                // Nor a copy of a session no longer seen here ([`open_named`]), which may have ended or been cut.
+                && copy_of(l).is_none_or(|id| id == thread)
                 && l.session.as_ref().is_some_and(|s| s.ended_at.is_none())
                 && after != Some(l.answer_id.as_str())
                 && cut_at.is_none_or(|c| l.asked_at > c)
