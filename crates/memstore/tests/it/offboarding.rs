@@ -8776,9 +8776,17 @@ async fn a_deleted_org_leaves_no_text_of_a_write_under_way() {
         assert_eq!(left(tag), Vec::<PathBuf>::new(), "{tag}");
     }
 
+    // A server that still has the deleted org's tables asks for its first save to the new one again.
+    let resent = async |tag: &str| {
+        if let Err(e) = save(&writer, &acme, tag).await {
+            assert!(format!("{e:#}").contains("Send it again"), "{e:#}");
+            save(&writer, &acme, tag).await.unwrap();
+        }
+    };
+
     // Made again while a write is held: refused, and the new org keeps its own copy of the same text.
     change(make("acme")).await.unwrap();
-    save(&writer, &acme, "xqsecond").await.unwrap();
+    resent("xqsecond").await;
     let write = begin(&["xqshared", "xqalone"]);
     held(&write).await;
     change(delete("acme")).await.unwrap();
@@ -8804,7 +8812,7 @@ async fn a_deleted_org_leaves_no_text_of_a_write_under_way() {
     // Made again just as a write that failed asks whether the tables are gone, the second time, which is for its text:
     // the new org's copy of it stays.
     change(make("acme")).await.unwrap();
-    save(&writer, &acme, "xqthird").await.unwrap();
+    resent("xqthird").await;
     change(delete("acme")).await.unwrap();
     let (at, go) = looks(&behind);
     let (w, scope) = (writer.clone(), acme.clone());
