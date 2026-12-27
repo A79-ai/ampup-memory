@@ -8510,6 +8510,80 @@ async fn a_body_written_back_goes_with_its_erased_record() {
     }
 }
 
+/// A commit whose memory is deleted and made again between its rows and its ledger row isn't answered as saved, and
+/// the new memory's ledger holds no row of it: a save's, and one that is checked on its own. Sent again, it is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_under_way_is_refused_once_its_memory_is_made_again() {
+    use futures::TryStreamExt as _;
+    for (case, checked) in [("saved", false), ("checked", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::local_store(dir.path()).await;
+        let acme = Scope::org("acme").unwrap();
+        for scope in [&Scope::Org, &acme] {
+            store.ensure_scope(scope).await.unwrap();
+        }
+        let served = sends_again(&store.catalog(), &store);
+        let writer = Store::new(served.clone());
+        let note = |tag: &str| Episode::new(&format!("note:{tag}"), tag.as_bytes(), &["*"]);
+        writer
+            .commit(&acme, "test", &[note("xqfirst")], &[])
+            .await
+            .unwrap();
+        let (reached, at) = tokio::sync::oneshot::channel();
+        let (go, held) = tokio::sync::oneshot::channel();
+        let hold = Held {
+            ns: NamespaceIdent::new("memory_system".into()),
+            reached,
+            go: held,
+        };
+        *served.late.lock().unwrap() = Some((memstore::LEDGER, 1, hold));
+        let save = {
+            let (w, scope, record) = (writer.clone(), acme.clone(), note("xqlate"));
+            async move {
+                match checked {
+                    false => w.commit(&scope, "test", &[record], &[]).await.map(drop),
+                    true => {
+                        let id = w.write_pending(&scope, &[record], &[]).await?;
+                        w.append_ledger(&id, &scope, memstore::MAIN, "test", &|l| {
+                            Ok(l.heads(memstore::MAIN))
+                        })
+                        .await
+                    }
+                }
+            }
+        };
+        let write = tokio::spawn(save);
+        tokio::time::timeout(Duration::from_secs(20), at)
+            .await
+            .expect("the commit never got to the ledger")
+            .unwrap();
+        memstore::offboard::purge_memory(&store, "acme")
+            .await
+            .unwrap();
+        store.forget_ledger("acme").await.unwrap();
+        store.ensure_scope(&acme).await.unwrap();
+        go.send(()).unwrap();
+        let refused = write.await.unwrap();
+        let rows = async || {
+            let system = NamespaceIdent::new("memory_system".into());
+            let ledger = TableIdent::new(system, memstore::LEDGER.into());
+            let ledger = store.catalog().load_table(&ledger).await.unwrap();
+            let read = ledger.scan().build().unwrap().to_arrow().await.unwrap();
+            let read: Vec<arrow_array::RecordBatch> = read.try_collect().await.unwrap();
+            let scopes = read.iter().flat_map(|b| memstore::strings(b, "scope"));
+            scopes.filter(|s| *s == acme.namespace()).count()
+        };
+        assert_eq!(rows().await, 0, "{case}: a row in the new org's ledger");
+        let why = refused.expect_err(case).to_string();
+        assert!(why.contains("Send it again"), "{case}: {why}");
+        writer
+            .commit(&acme, "test", &[note("xqlate")], &[])
+            .await
+            .unwrap();
+        assert_eq!(rows().await, 1, "{case}");
+    }
+}
+
 /// A commit held up between putting its bodies and landing puts them again once they are old, though they are there, and
 /// leaves them alone while they are fresh.
 #[tokio::test(flavor = "multi_thread")]

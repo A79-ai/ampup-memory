@@ -10073,6 +10073,10 @@ impl Store {
             e.2.extend(p.extractions.iter().map(|x| (id.as_str(), x)));
             e.3.extend(p.closures.iter().map(|x| (id.as_str(), x)));
         }
+        for (p, id) in batch.iter().zip(ids) {
+            self.written_to(&p.scope.namespace(), &[id.as_str()])
+                .await?;
+        }
         // Each table's append, timed: the slowest of the scopes' for each table.
         let slowest = std::sync::Mutex::new([Duration::ZERO; 4]);
         let at = Instant::now();
@@ -10121,6 +10125,7 @@ impl Store {
             })
             .collect();
         let r = self.append_ledger_rows(&entries, &arrived).await;
+        WRITTEN_TO.lock().unwrap().retain(|c, _| !ids.contains(c));
         took.ledger = at.elapsed();
         r
     }
@@ -10292,6 +10297,9 @@ impl Store {
                         }
                     }
                     checked?;
+                }
+                if *branch == MAIN {
+                    self.same_memory(ns, id)?;
                 }
                 // Later rows in this atomic batch are checked against its earlier rows too: on a copy of the scope's
                 // ledger of its own, when a later one is in the same scope.
@@ -10806,6 +10814,50 @@ impl Store {
         Ok(commit_id)
     }
 
+    /// Before the rows of `commits` are written: which memory of the name `ns` they go to ([`WRITTEN_TO`]), as this
+    /// server holds it.
+    async fn written_to(&self, ns: &str, commits: &[&str]) -> Result<()> {
+        let known = |c: &&str| WRITTEN_TO.lock().unwrap().contains_key(*c);
+        if commits.iter().all(known) {
+            return Ok(());
+        }
+        self.side_rows(ns, governance::TABLE).await?;
+        let Some(memory) = self.memory_of(ns) else {
+            return Ok(());
+        };
+        let mut to = WRITTEN_TO.lock().unwrap();
+        if to.len() >= WRITTEN_TO_MAX {
+            to.clear();
+        }
+        for c in commits {
+            to.entry(c.to_string()).or_insert(memory);
+        }
+        Ok(())
+    }
+
+    /// The memory `ns` names, by its governance table as last read here.
+    fn memory_of(&self, ns: &str) -> Option<uuid::Uuid> {
+        let entries = self.cache.entries.lock().unwrap();
+        let e = entries.get(&format!("{ns}.{}", governance::TABLE))?;
+        Some(e.snap.table.metadata().uuid())
+    }
+
+    /// An error if the memory the rows of `commit` were written to is another now, deleted and made again under its
+    /// name: its rows went with it, and nothing of it is the new one's. Asked once the commit's owner check has read the
+    /// governance table as it is now, on the ledger the commit is appended to: a delete takes the org's rows out of the
+    /// ledger, so one that comes later is a lost compare-and-set, and this is asked again. It can't tell for the first
+    /// commit an org ever makes, which has no row there yet.
+    fn same_memory(&self, ns: &str, commit: &str) -> Result<()> {
+        let to = WRITTEN_TO.lock().unwrap().get(commit).copied();
+        if let (Some(to), Some(now)) = (to, self.memory_of(ns))
+            && to != now
+        {
+            MADE_AGAIN.lock().unwrap().insert(ns.into(), Instant::now());
+            anyhow::bail!(retry::MADE_AGAIN);
+        }
+        Ok(())
+    }
+
     async fn write_episodes(&self, ns: &str, rows: &[(&str, &Episode)]) -> Result<()> {
         self.write_episodes_but(ns, rows, 0).await
     }
@@ -10820,6 +10872,8 @@ impl Store {
     ) -> Result<()> {
         let episodes: Vec<&Episode> = rows.iter().map(|(_, e)| *e).collect();
         if !episodes.is_empty() {
+            let ids: Vec<&str> = rows.iter().map(|(c, _)| *c).collect();
+            self.written_to(ns, &ids).await?;
             let table = self.write_target(ns, EPISODES).await?;
             let own = episodes.len() - stored;
             let put = std::time::SystemTime::now();
@@ -11263,6 +11317,7 @@ impl Store {
             if branch == MAIN {
                 self.authorize_publication(scope, commit_id, &parents, &ledger)
                     .await?;
+                self.same_memory(&ns, commit_id)?;
             }
             let latest_parent = parents
                 .iter()
@@ -11285,6 +11340,7 @@ impl Store {
             {
                 Ok(()) => {
                     note_ledger_wait(started);
+                    WRITTEN_TO.lock().unwrap().remove(commit_id);
                     return Ok(());
                 }
                 // A lost race, or the ledger renamed aside by a rewrite under this commit.
@@ -18035,6 +18091,14 @@ impl Written {
 /// one of their tables cached before then is no base to append to ([`Store::write_target`]).
 static MADE_AGAIN: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(Default::default);
+
+/// The memory each commit under way here writes its rows to ([`Store::same_memory`]), by the uuid of its governance
+/// table, which every commit to main reads again before its ledger row.
+static WRITTEN_TO: std::sync::LazyLock<Mutex<HashMap<String, uuid::Uuid>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Most commits [`WRITTEN_TO`] remembers; past it, it starts again.
+const WRITTEN_TO_MAX: usize = 10_000;
 
 fn made_again_since(ns: &str, at: Instant) -> bool {
     MADE_AGAIN.lock().unwrap().get(ns).is_some_and(|m| *m >= at)
