@@ -174,7 +174,7 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
     };
     let config_at = || changed_at("config.json");
     let sign_in_at = || (config_at(), changed_at("credentials.json"));
-    let mut seen = config_at();
+    let mut seen = sign_in_at();
     // The agent may start its MCP server before its session's start hook runs: where the memory is the local server
     // by default, the bridge starts it too, and its first answer (`initialize`) waits for a start under way, so the
     // agent doesn't find the memory down for the whole session.
@@ -201,7 +201,7 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
                 let now = sign_in_at();
                 if now != told {
                     told = now;
-                    seen = config_at();
+                    seen = now;
                     client = std::sync::Arc::new(
                         Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
                     );
@@ -236,7 +236,7 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
         };
         let id = msg.get("id").filter(|id| !id.is_null()).cloned();
         let tool_call = msg["method"] == "tools/call";
-        let now = config_at();
+        let now = sign_in_at();
         // Nobody signed in to the server it would call: every call would be refused, so it looks again (a sign-in,
         // or a local server started since: [`crate::local::found`]).
         if now != seen || client.unsigned_remote() {
@@ -4328,12 +4328,14 @@ fn say(harness: Harness, input: &Value, event: &str, parts: &[Option<String>]) -
     Ok(())
 }
 
-/// The line that says a newer plugin is out ([`crate::plugin_update`]), where a person starts a session and sees it.
+/// The line that a newer plugin is out, or that Gateway needs a sign-in ([`crate::plugin_update`]), where a person
+/// starts a session and sees it.
 fn plugin_notice(input: &Value, harness: Harness) -> Option<String> {
     let seen = harness == Harness::ClaudeCode
         && !harness.session_name().ends_with(":sdk")
         && field(input, &["source"]) == Some("startup");
-    seen.then(crate::plugin_update::notice).flatten()
+    seen.then(|| crate::plugin_update::notice().or_else(crate::plugin_update::gateway_notice))
+        .flatten()
 }
 
 /// [`say`] at Claude Code's session start, with `line` shown to the person and kept from Claude.

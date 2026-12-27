@@ -2810,12 +2810,13 @@ async fn auth(to: &Target<'_>, a: &AuthCmd) -> Result<()> {
             if config.get("org").is_none() {
                 println!("Choose your memory: ampup-memory use <org> (or <org>/<team>)");
             }
+            creds.login_gateway(None).await;
         }
         AuthCmd::Logout => {
             let server = Config::load()?
                 .get("server")
                 .context("no server in this context")?;
-            let out = if Credentials::remove(&server)? {
+            let out = if Credentials::remove(&server).await? {
                 "Signed out"
             } else {
                 "Not signed in"

@@ -86,7 +86,7 @@ tells Claude to say once that memory is on from the next session. The other hook
 never waits on a download. The MCP server and the commands install it first and then run.
 
 `/ampup-memory:login` signs in through the browser once (`ampup-memory-client join`) as you, with Google or a password, and
-the CLI renews the sign-in. The server then says which orgs hold you: one, and you're in it; several, and
+the CLI renews the sign-in. If your org uses AmpUp Gateway and its plugin is installed and has started here, the same browser sign-in covers Gateway too. The server then says which orgs hold you: one, and you're in it; several, and
 `/ampup-memory:login --org <org>` names one; none yet, and `/ampup-memory:login --org <org>` asks to join that org: its admins
 are emailed a link that approves you (or they run `ampup-memory requests` and `ampup-memory invite`), and the next
 `/ampup-memory:login` gets in. Or, in none yet on a server that offers sign-up, make your own org:
