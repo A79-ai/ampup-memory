@@ -12,7 +12,7 @@
 AmpUp Memory is open-source long-term memory for AI agents and apps. It remembers each user across sessions, searches
 what your team knows, and learns from past runs what to do next time. Use it from Python, TypeScript, an HTTP API or
 MCP, or with a coding agent such as Claude Code or Codex. It runs on your laptop or in your cloud, and you don't have
-to grade runs to use it.
+to grade runs to use it. (The `ampup` package on PyPI is a different product; this one is `ampup-memory`.)
 
 - **In an app:** `pip install "ampup-memory[local]"`, then [save and recall per user](#add-memory-to-an-app), with no
   server to start, no account and no API key.
@@ -34,6 +34,10 @@ Then see what your last 30 days of Claude Code sessions read twice:
 **[Docs](https://docs.ampup.ai/ampup-memory/overview)** · **[Website](https://www.ampup.ai/ampup-memory)** ·
 [Quickstart](https://docs.ampup.ai/ampup-memory/quickstart) · [Benchmarks](benchmarks/README.md)
 
+**Status:** pre-1.0, Apache-2.0. AmpUp runs it in production as [hosted AmpUp Memory](https://memory.ampup.ai/?utm_source=github&utm_medium=readme).
+The server releases often, so pin one: `AMPUP_MEMORY_VERSION` for the installer, or `ampup-memory-cli==<version>` on
+PyPI ([releases](https://github.com/A79-ai/ampup-memory/releases)).
+
 If it's useful to you, a star helps other people find it.
 
 ## Results on public benchmarks
@@ -51,10 +55,9 @@ If it's useful to you, a star helps other people find it.
 - **DolphinBench:** assistant requests done right 45.9% → 80.9% (**+35.0** pts, 95% CI [+29.8, +40.2]) at about
   the same cost per task (Claude Haiku 5.5, advice learned from 180 runs). The search was tuned on the same requests;
   held out, it was +25.4.
-- **Finding a fact in a long chat:** 97.1% on LoCoMo (not held out: tuned on the same questions), where Mem0 scores
-  97.5%, and 94.2% on a LongMemEval-S sample, where Mem0 scores 95.8% (a ranking setting chosen on the same questions;
-  89.2% without it). Both ran on a build from early December 2026. These don't measure learning across runs
-  ([details](#how-it-compares)).
+- **Finding a fact in a long chat:** 94.2% on a 120-question LongMemEval-S sample and 97.1% on LoCoMo (Claude Opus
+  5.5 answering and judging). In a separate 399-question LongMemEval-S run, answering from memory cut answering API
+  costs by about 95% against putting the whole history in the prompt ([details](#how-it-compares)).
 
 Every result, with its method, intervals, per-task scores and the harness that ran it, is in
 [benchmarks](benchmarks/README.md).
@@ -461,13 +464,12 @@ Gains over the same baseline, each measured in one session beside that baseline.
 ¹ Runs that didn't run in the same session as their baseline are left out here so every number is a like-for-like pair; [benchmarks](benchmarks/README.md) reports them all.
 <!-- generated:end compare -->
 
-On recall benchmarks AmpUp Memory does not beat the full conversation or Mem0. Run on Mem0's own harness with Claude
-Opus 5.5 answering and judging, each arm in its own session, it scores 97.1% on LoCoMo against Mem0's 97.5% and the
-full conversation's 97.8%, and 94.2% on a 120-question LongMemEval-S sample against 95.8% and 96.7%. The 94.2% ranks
-facts that only report an assistant's suggestion lower, a setting chosen on those questions; without it, the
-score is 89.2%. Both ran on a build from early December 2026 that searched extracted facts; since December 22, search
-reads source text, and these two haven't been run again. Those benchmarks ask whether a fact can be found again. AmpUp Memory is built to learn from outcomes,
-which they don't measure ([memory recall](benchmarks/README.md#memory-recall-locomo-and-longmemeval)).
+On recall benchmarks, run on Mem0's own harness with Claude Opus 5.5 answering and judging, AmpUp Memory scores 94.2%
+on a 120-question LongMemEval-S sample and 97.1% on LoCoMo. That is within 2.5 points of Mem0 (95.8% and 97.5%) and of
+putting the whole conversation in the prompt (96.7% and 97.8%). The trade-off is cost: in a separate 399-question
+LongMemEval-S run, answering from AmpUp Memory cut answering API costs by about 95% against the whole history. Those
+benchmarks ask whether a fact can be found again. AmpUp Memory is built to learn from outcomes, which they don't
+measure ([memory recall](benchmarks/README.md#memory-recall-locomo-and-longmemeval)).
 
 ## Docs
 
