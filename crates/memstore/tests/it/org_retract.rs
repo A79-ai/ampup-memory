@@ -2830,6 +2830,112 @@ async fn a_forgotten_sentence_leaves_passage_search() {
     }
 }
 
+/// What a rewrite of the episodes leaves for their index to go on from ([`passages::rewritten`]) shows no reader a
+/// note taken from them before the index caught up, and none of it is left once a purge erased one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_rewrite_s_record_shows_and_keeps_nothing_taken_away() {
+    if !crate::own_process(
+        "org_retract::a_table_rewrite_s_record_shows_and_keeps_nothing_taken_away",
+    ) {
+        return;
+    }
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "index_turn_wait_ms=500") };
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    let alice = Principal::new("alice@acme.com", &["all"]);
+    let bob = Principal::new("bob@acme.com", &["all"]);
+    let notes: Vec<Episode> = ["narrowed", "deleted", "stays", "late"]
+        .iter()
+        .map(|n| {
+            let text = format!("the {n} note says the xqslips launch moves to the spring");
+            Episode::new(&format!("note:{n}"), text.as_bytes(), &["group:all"])
+        })
+        .collect();
+    let sources = |found: Vec<(String, String)>| -> Vec<String> {
+        found.into_iter().map(|(source, _)| source).collect()
+    };
+    store
+        .commit(&scope, "test", &notes[..3], &[])
+        .await
+        .unwrap();
+    passages::update(&store, &scope).await.unwrap();
+    // One the index doesn't hold: the record names it.
+    store
+        .commit(&scope, "test", &notes[3..], &[])
+        .await
+        .unwrap();
+    let wait = Some(Duration::from_secs(60));
+    store
+        .rewrite_told(
+            Some(&scope),
+            memstore::EPISODES,
+            true,
+            None,
+            wait,
+            &memstore::offboard::quiet,
+        )
+        .await
+        .unwrap()
+        .expect("rewritten");
+    assert_eq!(records(dir.path()).len(), 1, "no record was left");
+    passages::forget_open("");
+    let all = ["note:deleted", "note:late", "note:narrowed", "note:stays"];
+    assert_eq!(sources(passages_found(&store, &scope, &bob).await), all);
+
+    let delete = |i: usize| memstore::AclTarget::Episode(notes[i].episode_id.clone());
+    let only_alice = ["user:alice@acme.com".to_string()];
+    store
+        .change_acl(&scope, "test", &delete(0), &only_alice)
+        .await
+        .unwrap();
+    for i in [1, 3] {
+        store
+            .retract_episodes(&scope, "test", &delete(i))
+            .await
+            .unwrap();
+    }
+    // With the rows still in memory, then read from the index again.
+    for _ in 0..2 {
+        assert_eq!(
+            sources(passages_found(&store, &scope, &bob).await),
+            ["note:stays"]
+        );
+        assert_eq!(
+            sources(passages_found(&store, &scope, &alice).await),
+            ["note:narrowed", "note:stays"]
+        );
+        passages::forget_open("");
+    }
+
+    // A purge that finds the index being written erases the note from the tables and leaves the index to the next index
+    // round, but not the record.
+    let turn = memstore::writer::Turn::acquire(
+        &store,
+        &format!("index:{scope}"),
+        chrono::Utc::now() + chrono::Duration::seconds(60),
+    )
+    .await
+    .unwrap();
+    store
+        .purge_retracted_in(&scope.namespace())
+        .await
+        .expect_err("the index was to be left");
+    assert_eq!(
+        records(dir.path()),
+        Vec::<PathBuf>::new(),
+        "a record of a purged note is left"
+    );
+    turn.finish(&store).await;
+}
+
+/// The records rewrites left in the indexes under `dir`.
+fn records(dir: &Path) -> Vec<PathBuf> {
+    files_with(dir, "\u{0}", "\"unindexed\"")
+}
+
 /// An imported skill is deleted by whoever imported it or an admin, nobody else: deleted, no reader is served it, and
 /// the same SKILL.md imported again later is a skill again (a delete doesn't hold for good against its text).
 #[tokio::test(flavor = "multi_thread")]

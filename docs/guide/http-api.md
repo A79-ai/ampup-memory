@@ -482,6 +482,11 @@ as if it didn't exist.
   `POST /tenants/{id}/users/{user}/forget`, answer 409 `{error, "code": "written_again", "finished": false, left_for_later}` where that many
   records were still being written again as they ran: run it again to finish it. A 200 is a finished one, with
   `left_for_later` from a purge too (above).
+- Those and the other deletes answer 503 `{error, "code": "index_left"}` where what they found to delete is erased from
+  the tables and only the old search index is left, because an update of it was still running or a file of it couldn't be
+  deleted. Its files may hold some of the text until they are deleted too. No search reads it. A server deletes it at its
+  next index round (every 5 minutes) and builds it again; until then searches read the tables and may be partial. Nothing
+  has to be run again unless no server is running, and running it again is safe.
 
 ## Admin and operations
 

@@ -8051,6 +8051,43 @@ async fn entries(dir: &str) -> Result<Vec<(String, bool)>> {
         .collect())
 }
 
+/// Write the small file at `uri` whole: a reader finds it as it was or as it is now.
+async fn write_whole(uri: &str, bytes: Vec<u8>) -> Result<()> {
+    let local = uri.strip_prefix("file://").unwrap_or(uri);
+    if !local.contains("://") {
+        let path = std::path::Path::new(local);
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let new = path.with_extension(format!("{}.new", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&new, bytes).with_context(|| format!("write {}", new.display()))?;
+        return std::fs::rename(&new, path).with_context(|| format!("write {local}"));
+    }
+    let (os, path) = lance::io::ObjectStore::from_uri(uri).await?;
+    os.put(&path, &bytes)
+        .await
+        .with_context(|| format!("write {uri}"))?;
+    Ok(())
+}
+
+/// The small file at `uri`; none when it isn't there.
+async fn read_whole(uri: &str) -> Result<Option<Vec<u8>>> {
+    let local = uri.strip_prefix("file://").unwrap_or(uri);
+    if !local.contains("://") {
+        return match std::fs::read(local) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            r => r.map(Some).with_context(|| format!("read {local}")),
+        };
+    }
+    let (os, path) = lance::io::ObjectStore::from_uri(uri).await?;
+    match os.read_one_all(&path).await {
+        Ok(b) => Ok(Some(b.to_vec())),
+        Err(lance::Error::NotFound { .. }) => Ok(None),
+        Err(e) if e.to_string().to_lowercase().contains("not found") => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {uri}")),
+    }
+}
+
 /// Delete the file at `uri`; none there is fine.
 async fn delete_file(uri: &str) -> Result<()> {
     let local = uri.strip_prefix("file://").unwrap_or(uri);

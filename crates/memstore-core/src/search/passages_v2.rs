@@ -109,9 +109,9 @@ pub(super) fn key_list(keys: &[String]) -> String {
     format!("`key` IN ({})", list.join(", "))
 }
 
-/// One occurrence of a text, as reads decode it: its data file, its text's key, and the passage without its text.
+/// One occurrence of a text, as reads decode it: its place, its text's key, and the passage without its text.
 pub(super) struct Occ {
-    pub file: String,
+    pub at: Place,
     pub key: String,
     pub passage: Passage,
 }
@@ -120,6 +120,7 @@ pub(super) struct Occ {
 /// kept for filters, isn't read beside it.
 pub(super) const OCC_COLUMNS: &[&str] = &[
     "data_file",
+    "commit_id",
     "episode_id",
     "source",
     "chunk",
@@ -134,7 +135,7 @@ static OCC_ROWS: std::sync::LazyLock<search::rows::RowCache<Occ>> =
     std::sync::LazyLock::new(|| {
         let (rows, bytes) = search::rows_cap(200_000, 512, 0.01);
         search::rows::RowCache::new(rows, bytes, |o| {
-            o.file.len() + o.key.len() + passage_bytes(&o.passage)
+            o.at.file.len() + o.key.len() + passage_bytes(&o.passage)
         })
     });
 
@@ -159,6 +160,7 @@ static TEXT_ROWS: std::sync::LazyLock<search::rows::RowCache<(String, String)>> 
 pub(super) fn decode_occ(b: &RecordBatch) -> Vec<Occ> {
     let s = |n: &str| crate::strings(b, n);
     let (file, id, source, key) = (s("data_file"), s("episode_id"), s("source"), s("key"));
+    let commit = s("commit_id");
     let chunk = b
         .column_by_name("chunk")
         .unwrap()
@@ -178,7 +180,10 @@ pub(super) fn decode_occ(b: &RecordBatch) -> Vec<Occ> {
                 (0..v.len()).map(|j| v.value(j).to_string()).collect()
             };
             Occ {
-                file: file[i].clone(),
+                at: Place {
+                    file: file[i].clone(),
+                    row: super::identity("", &id[i], &commit[i]),
+                },
                 key: key[i].clone(),
                 passage: Passage {
                     episode_id: id[i].clone(),
@@ -627,6 +632,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     // the carry and all new writes are orphans.
     let mut gone = HashSet::new();
     let mut before = None;
+    // Whether the marks of the replaced files stay until the new ones land, for a rewrite's record.
+    let mut recorded = false;
     if !clear.is_empty()
         && let Some(o) = open(&o_uri).await?
     {
@@ -639,7 +646,12 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         } else {
             &clear[..]
         };
-        clear_files(&o_uri, &f_uri, now).await?;
+        if !now.is_empty() {
+            recorded =
+                super::settle((store, scope), &dir, &files, &held, &progress, &o_uri).await?;
+        }
+        let marks = (!recorded).then_some(f_uri.as_str());
+        clear_files(&o_uri, marks, now).await?;
     }
     static CHECKED: std::sync::LazyLock<Mutex<HashSet<String>>> =
         std::sync::LazyLock::new(Default::default);
@@ -709,7 +721,11 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         )
         .await?;
         record_carry(&mut progress, &parts, &clear, c.written).await?;
-        clear_files(&o_uri, &f_uri, replaced).await?;
+        let under = |f: &str, r: &super::Row| c.rows.contains(&super::placed_in(f, r));
+        recorded =
+            super::rewritten::settle((store, scope), &dir, &files, &held, Some(&under)).await?;
+        let marks = (!recorded).then_some(f_uri.as_str());
+        clear_files(&o_uri, marks, replaced).await?;
         eprintln!(
             "memstore: deduplicated passage index of {}: carried {} occurrences of {} episodes from {} replaced files \
              to {} new ones",
@@ -925,6 +941,9 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     )?;
     search::dropping::may_write(store, scope).await?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
+    if recorded {
+        super::clear_keys(&f_uri, true, replaced).await?;
+    }
     progress.clear().await?;
     super::supersede(store, scope);
     record_coverage(store, scope, heads).await?;
