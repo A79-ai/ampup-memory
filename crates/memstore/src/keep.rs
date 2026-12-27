@@ -9,9 +9,10 @@
 //! correction ("no, production is read-only", "use the deploy script for that") reads as one. But a session's
 //! requests are graded once it ends (`crate::sessions::grade_tasks`), and the grader, in the same call, words as a
 //! `rule` what a request asked always to be done, or a correction that holds beyond its task. Each such rule is kept
-//! for the person as a note too ([`from_rules`]): no model call more, filed in their map by its words, and not kept
-//! again where their notes already say it or they forgot it. What else a session's work taught (a step that went
-//! wrong, how a kind of task is done) is advice's to learn from its graded requests, not a note.
+//! for the person as a note too ([`from_rules`]): filed in their map by its words, and not kept again where their notes
+//! already say it (a decisions model hears one said in other words: [`unsaid`]) or they forgot it. What else a
+//! session's work taught (a step that went wrong, how a kind of task is done) is advice's to learn from its graded
+//! requests, not a note.
 //!
 //! **A map, as advice has.** Each note is filed under a category and a topic in it (`keep:<category>:<topic>`
 //! after the person's signature), chosen from the person's own map so far and grown when nothing fits, so a
@@ -645,6 +646,8 @@ struct SoFar {
     map: Vec<(String, String)>,
     already: Vec<String>,
     forgotten: Vec<String>,
+    /// Whether every one of those texts was read: one that can't be is left out of them.
+    whole: bool,
     /// When what is read was said (micros), where that isn't now: the notes written of it are dated then ([`write`]).
     said: Option<i64>,
 }
@@ -688,20 +691,20 @@ impl SoFar {
         let texts = async |ids: Vec<String>| -> Result<Vec<String>> {
             let mut out = vec![];
             for chunk in ids.chunks(64) {
-                out.extend(
-                    store
-                        .episode_bodies(scope, chunk.to_vec())
-                        .await?
-                        .into_values()
-                        .map(|b| String::from_utf8_lossy(&b).trim().to_string()),
-                );
+                let bodies = store.episode_bodies(scope, chunk.to_vec()).await?;
+                // In the order asked, newest first.
+                let bodies = chunk.iter().filter_map(|id| bodies.get(id));
+                out.extend(bodies.map(|b| String::from_utf8_lossy(b).trim().to_string()));
             }
             Ok(out)
         };
+        let n = ids.len() + forgotten_ids.len();
+        let (already, forgotten) = (texts(ids).await?, texts(forgotten_ids).await?);
         Ok(SoFar {
             map: map.into_iter().collect(),
-            already: texts(ids).await?,
-            forgotten: texts(forgotten_ids).await?,
+            whole: already.len() + forgotten.len() == n,
+            already,
+            forgotten,
             said: None,
         })
     }
@@ -826,14 +829,117 @@ fn filed_rule(rule: &str, map: &[(String, String)]) -> Option<(String, String)> 
     Some((RULES.to_string(), slug(&words.join(" "))?))
 }
 
+/// What the decisions model is asked of each of a person's notes ([`unsaid`]), the note after it.
+const COVERS: &str = "The state is a standing rule a person gave their AI agent. The note below is one the agent \
+    already keeps for them. Would an agent that follows the note already do what the rule asks, so that keeping the \
+    rule too would only say it again in other words? Not where the rule asks for something the note doesn't, is \
+    about another tool, project, place or case, is stricter or looser, or says the opposite. The note:";
+
+/// How likely the decisions model must find that a note covers a rule ([`COVERS`]) for the rule not to be kept. On 20
+/// made-up pairs, asked twice each, it gave the 8 that say the same 0.84 or more and the 12 that differ 0.35 or less.
+const COVERS_AT: f64 = 0.6;
+
+/// The longest a session's rules wait for the decisions model ([`unsaid`]), which answers in well under a second: the
+/// scope's other notes wait their turn behind them.
+const COVERS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Of `rules` a session of `asker`'s set, those none of their notes says in other words, which [`same`] doesn't hear:
+/// a preference is often read as it is typed ([`from_user`]) and worded again by the grader. Asked of a decisions
+/// model on the route extraction takes, about the newest notes that share a word of the rule's topic, before
+/// [`from_rules`] keeps what is left: its caller checks after this what may be kept, as the person may forget some of it
+/// while the model answers. A rule [`same`] hears in a note of theirs or in one they forgot is left to [`from_rules`]
+/// and sent to no model, nor is any note they forgot; a rule is sent redacted where the scope's notes are. All of
+/// `rules` where nothing can be asked: `still_theirs` doesn't hold, a note of theirs can't be read (it may be one they
+/// forgot), the scope keeps notes off the model ([`judges`]), there is none, or it failed.
+pub(crate) async fn unsaid(
+    store: &crate::Store,
+    scope: &crate::Scope,
+    asker: &str,
+    signed: &str,
+    rules: Vec<String>,
+    still_theirs: impl Fn(&crate::people::directory::Directory) -> bool,
+) -> Result<Vec<String>> {
+    if rules.is_empty() || !judges(store, scope).await {
+        return Ok(rules);
+    }
+    let d = match crate::decide::Decider::on_extraction_route() {
+        Ok(Some(d)) => d,
+        Ok(None) => return Ok(rules),
+        Err(e) => {
+            eprintln!("keep: {scope}: no decisions model ({e:#}), rules matched by shared words");
+            return Ok(rules);
+        }
+    };
+    let dir = store.directory().await?;
+    if !still_theirs(&dir.dir) {
+        return Ok(rules);
+    }
+    let pii = dir.dir.redacts_pii(scope);
+    let so_far = SoFar::read(store, scope, asker, signed, &HashSet::new(), true).await?;
+    if !so_far.whole {
+        return Ok(rules);
+    }
+    let asked = futures::future::try_join_all(rules.iter().map(async |rule| {
+        // As it would be kept, and as their notes are.
+        let rule = &rule.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = match pii {
+            true => crate::pii::redact(rule).0,
+            false => rule.clone(),
+        };
+        let mut known = so_far.already.iter().chain(&so_far.forgotten);
+        if known.any(|a| same(rule, a) || same(&body, a)) {
+            return anyhow::Ok(false);
+        }
+        let about = topic(&body);
+        let near = so_far.already.iter();
+        let questions: Vec<_> = near
+            .filter(|a| !about.is_disjoint(&topic(a)))
+            .take(crate::decide::QUESTIONS_PER_REQUEST)
+            .enumerate()
+            .map(|(i, n)| {
+                let ask = format!("{COVERS} {}", n.replace('\n', " "));
+                (format!("note{i}"), crate::decide::Question::Likely(ask))
+            })
+            .collect();
+        if questions.is_empty() {
+            return Ok(false);
+        }
+        let answers = d.decide(&serde_json::json!(body), questions).await?;
+        Ok(answers.values().any(|a| a.likely() >= COVERS_AT))
+    }));
+    // Each question is COVERS and a note: its fixed text is COVERS.
+    let asked = with_prompt(Prompt::of("decide.keep_covers", &[COVERS]), asked);
+    let covered = match tokio::time::timeout(COVERS_WAIT, asked).await {
+        Ok(Ok(covered)) => covered,
+        Ok(Err(e)) => {
+            eprintln!(
+                "keep: {scope}: the decisions model failed, rules matched by shared words: {e:#}"
+            );
+            return Ok(rules);
+        }
+        Err(_) => {
+            eprintln!("keep: {scope}: no decisions in time, rules matched by shared words");
+            return Ok(rules);
+        }
+    };
+    let said = covered.iter().filter(|c| **c).count();
+    if said > 0 {
+        eprintln!(
+            "keep: {scope}: {said} standing rules a session set are notes already, in other words"
+        );
+    }
+    let rules = rules.into_iter().zip(covered);
+    Ok(rules.filter(|(_, c)| !c).map(|(r, _)| r).collect())
+}
+
 /// Keeps for `asker` (an ACL id) the standing rules their sessions set, as their grader worded them
 /// (`crate::sessions::grade_tasks`: a request that says how such work is always to be done, or corrects the agent in
 /// a way that holds beyond its task): each a note of theirs alone, as [`from_user`] keeps what they type, so the
-/// share pass ([`share`]) counts it with the rest of their notes. No model is asked: each is filed in their map by its
-/// words ([`filed_rule`]), and one their notes already say ([`same`]), or say of a note they forgot, isn't kept again,
-/// so a session graded again keeps nothing twice and nothing they took back. Nothing is written where `still_theirs`
-/// no longer holds once read. Answers the ids of the notes it kept; none where keeping is off or the asker can't be
-/// named in an ACL.
+/// share pass ([`share`]) counts it with the rest of their notes. Each is filed in their map by its words
+/// ([`filed_rule`]), and one their notes already say ([`same`]; [`unsaid`] hears other words first), or say of a note
+/// they forgot, isn't kept again, so a session graded again keeps nothing twice and nothing they took back. Nothing is
+/// written where `still_theirs` no longer holds once read. Answers the ids of the notes it kept; none where keeping is
+/// off or the asker can't be named in an ACL.
 pub async fn from_rules(
     store: &crate::Store,
     scope: &crate::Scope,

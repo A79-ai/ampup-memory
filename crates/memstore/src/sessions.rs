@@ -9646,8 +9646,8 @@ async fn mark_rules(store: &Store, scope: &Scope, l: &Logged, to: Option<Value>)
 
 /// Keeps, in the background, the standing rules graded session `l`'s requests set (each request's `rule`, [`moves`])
 /// as notes of the person's, signed `signed` ([`crate::keep::from_rules`]), so the share pass counts them with what
-/// they typed. No model is asked. Never from a recorder key's session or a program's (whose requests aren't a
-/// person's words), nor for an org past its limits, as [`keep_later`] reads none; it takes the scope's turn at
+/// they typed, but those a decisions model finds their notes say already ([`crate::keep::unsaid`]). Never from a
+/// recorder key's session or a program's (whose requests aren't a person's words), nor for an org past its limits, as [`keep_later`] reads none; it takes the scope's turn at
 /// keeping as [`keep_later`]'s readings do, since each reads the scope's kept notes whole. A rule a session graded
 /// again sets again is a note the person has already, and isn't kept twice. Nothing is kept once some of what
 /// the session was read from is forgotten, nor of a session a call of which asked that nothing be ([`keep_none`]).
@@ -9685,10 +9685,18 @@ fn keep_rules_later(store: &Store, scope: &Scope, l: &Logged, signed: &str) -> b
         let keeping = async {
             // Read at once, not with the sweep's shared reads: a rule waiting here holds up the scope's other notes.
             let now = store.reads_apart(Duration::ZERO);
-            if now.forgotten_now(&scope, &read).await?.is_empty()
-                && !none_kept(&store, &scope, &l).await?
-            {
-                let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
+            let may = async || -> Result<bool> {
+                Ok(now.forgotten_now(&scope, &read).await?.is_empty()
+                    && !none_kept(&store, &scope, &l).await?)
+            };
+            if !may().await? {
+                return Ok(());
+            }
+            let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
+            let rules =
+                crate::keep::unsaid(&now, &scope, &l.asker, &signed, rules, &theirs).await?;
+            // Asked again: a model may have been waited on since.
+            if may().await? {
                 // Dated by the session, however long after it was graded they are kept.
                 let said = l.session.as_ref().and_then(|s| s.ended_at);
                 crate::keep::from_rules(&store, &scope, &l.asker, &signed, rules, said, theirs)

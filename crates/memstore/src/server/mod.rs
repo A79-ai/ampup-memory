@@ -6364,7 +6364,8 @@ const DREAM_HELD: Duration = Duration::from_secs(600);
 /// directory that holds memory, so an org nobody has selected since still gets its new episodes read.
 /// Workspaces past their time to live and orgs being purged are left out. A server that identifies no one
 /// takes nothing from the directory (it serves its own scope), except its live workspaces with
-/// `--workspaces`. Each round starts one scope further along, so no org is always last.
+/// `--workspaces`. The first round goes over the scopes last written to first; each after it starts one scope
+/// further along, so no org is always last.
 ///
 /// Only scopes with something to go over: one nothing was ever committed to (in the ledger, which every server
 /// reads anyway) is left out without a catalog read, and so is one this loop went over and found nothing left
@@ -6713,6 +6714,12 @@ impl ScopeWalk {
         // Forgotten once gone from the directory, or changed: a new org of a deleted one's name starts over.
         self.quiet
             .retain(|s, (v, _)| handed.get(s).is_some_and(|(now, _)| now == v));
+        if self.seen.is_empty() {
+            // The first round after a start goes over every scope, which takes tens of minutes where there are many:
+            // the ones last written to first, as that is where people wait for what a session taught.
+            scopes.sort_by_key(|s| std::cmp::Reverse(versions.get(&s.namespace()).map(|v| v.1)));
+            self.round = 0;
+        }
         self.seen = handed;
         self.left_out = before - scopes.len();
         WALKS.lock().unwrap().insert(
