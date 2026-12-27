@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.A79-ai/ampup-memory",
   "title": "AmpUp Memory",
-  "description": "Team memory for coding agents: advice learned from past runs, and what your team said and decided.",
-  "version": "0.2.41",
+  "description": "Shared memory for coding agents: one local entry with no account, or hosted for a team.",
+  "version": "0.3.39",
   "websiteUrl": "https://docs.ampup.ai/ampup-memory/quickstart",
   "repository": {
     "url": "https://github.com/A79-ai/ampup-memory",
@@ -13,6 +13,27 @@
     {
       "src": "https://raw.githubusercontent.com/A79-ai/ampup-memory/main/clients/plugins/ampup-memory/assets/logo.svg",
       "mimeType": "image/svg+xml"
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "ampup-memory",
+      "version": "0.3.39",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "named",
+          "name": "--local"
+        }
+      ]
     }
   ],
   "remotes": [
