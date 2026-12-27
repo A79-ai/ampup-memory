@@ -253,7 +253,8 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
 - A forget, a purge or a delete waits up to 75 seconds for an index update of that memory to stop, rewrites the tables,
   waits as long again if it has to, then deletes its search indexes until none of their files are left. Where the update
   is still running, only the index is left: the caller is told, the audit says unfinished, searches read the tables, and
-  the server deletes the index at its next index round (every 5 minutes). A caller that hangs up doesn't stop any of
+  the server deletes the index at its next index round (every 5 minutes) and builds it again at the round after: about 8
+  minutes until searches are complete, longer for a large memory. A caller that hangs up doesn't stop any of
   them.
 - **Delete** deletes the files of every table of the org's namespaces and drops the tables, then its rows in the ledger, audit and key-usage
   tables.
