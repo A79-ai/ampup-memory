@@ -2524,6 +2524,255 @@ async fn a_dream_decision_left_waiting_applies_on_its_own() {
     assert!(body.contains("\"undone\""), "{body}");
 }
 
+/// An ending of acme for each of `things` that waits for a person: of what an older note says of `thing-<i>` by a newer
+/// one. A decision's record and what it ends land in one commit, as a pass writes them. The fifth ends what the fourth
+/// does too, which its record doesn't name. The facts of each, the older first.
+pub(crate) async fn endings_waiting(store: &Store, things: std::ops::Range<usize>) -> Vec<Fact> {
+    let acme = Scope::org("acme").unwrap();
+    let everyone = format!("group:{}", auth::acl::org_wide("acme"));
+    let (mut notes, mut records, mut ends) = (vec![], vec![], vec![]);
+    let mut facts: Vec<Fact> = vec![];
+    for i in things {
+        let [old, by] = [1, 2].map(|v| {
+            let text = format!("thing-{i} runs on cluster-{v}");
+            let mut ep = Episode::new(&format!("note:{i}-{v}"), text.as_bytes(), &[&everyone]);
+            ep.occurred_at = v * 1_000_000;
+            let mut f = Fact::new(&format!("thing-{i}"), "runs_on", &format!("cluster-{v}"))
+                .from_episodes(&[&ep]);
+            f.valid_from = ep.occurred_at;
+            notes.push(ep);
+            f
+        });
+        let body = json!({"old": old.fact_id.to_string(), "by": by.fact_id.to_string(),
+                          "audience": everyone, "waiting": true, "pass": 1});
+        let record = Episode::sourced(
+            "dream:stand-in@s2",
+            body.to_string().as_bytes(),
+            &[memstore::dream::WAITING_ACL],
+        )
+        .without_text_index()
+        .version_of(&format!("{}{}", memstore::dream::ENDS, old.fact_id));
+        let also = (i == 4).then(|| facts[6].fact_id.clone());
+        for fact_id in also.into_iter().chain([old.fact_id.clone()]) {
+            ends.push(memstore::Closure {
+                fact_id,
+                valid_to: 2_000_000,
+                episode_id: record.episode_id.clone(),
+            });
+        }
+        records.push(record);
+        facts.extend([old, by]);
+    }
+    store.commit(&acme, "writer", &notes, &facts).await.unwrap();
+    store
+        .commit_derived(&acme, "dream:stand-in@s2", &records, &[], &[], &ends)
+        .await
+        .unwrap();
+    facts
+}
+
+/// The reviews acme holds of each decision, by the decision's record.
+async fn reviews(store: &Store) -> std::collections::HashMap<String, usize> {
+    let acme = Scope::org("acme").unwrap();
+    let mut n = std::collections::HashMap::new();
+    store.invalidate(&acme.namespace(), memstore::EPISODES);
+    for e in store.current_episodes(&acme).await.unwrap().into_values() {
+        if e.source == memstore::dream::REVIEW_SOURCE {
+            *n.entry(e.document.unwrap()).or_default() += 1;
+        }
+    }
+    n
+}
+
+/// Decisions that waited are applied many to a commit, each with a review of its own: once each, also when the server
+/// stops partway and another goes on. One an owner must approve, one whose facts were forgotten and one a person
+/// dismissed meanwhile stay as they are and take no other with them, and each may be undone by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn decisions_that_waited_apply_together_each_once_and_none_with_another() {
+    if !crate::own_process(
+        "access_flow::decisions_that_waited_apply_together_each_once_and_none_with_another",
+    ) {
+        return;
+    }
+    use memstore::server::dream_review::{AUTO_BY, apply_waited, apply_waited_by};
+    let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    let acme = Scope::org("acme").unwrap();
+    let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
+    let ask = |req: Value| {
+        let (s, alice) = (s.clone(), alice.clone());
+        async move {
+            let (status, body) = crate::isolation::post(&format!("{s}/admin"), &alice, &req).await;
+            assert_eq!(status, 200, "{req}: {body}");
+            serde_json::from_str::<Value>(&body).unwrap()["result"].clone()
+        }
+    };
+    let facts = endings_waiting(&store, 0..12).await;
+    // What each of the 12 things' decision reads as now, its review beside it.
+    let listed = || async {
+        let l = ask(json!({"op": "dream_decisions", "org": "acme", "view": "org"})).await;
+        let mut by_thing = std::collections::BTreeMap::new();
+        for d in l["decisions"].as_array().unwrap() {
+            let text = d.to_string();
+            let i = (0..12).find(|i| text.contains(&format!("\"thing-{i}\"")));
+            by_thing.insert(i, d.clone());
+        }
+        by_thing
+    };
+    let up = Instant::now();
+    let before = loop {
+        let l = listed().await;
+        if (0..12).all(|i| l.contains_key(&Some(i))) {
+            break l;
+        }
+        assert!(up.elapsed() < Duration::from_secs(30), "{l:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let id = |i: usize| before[&Some(i)]["id"].as_str().unwrap().to_string();
+    // Thing 3 has an owner, who must approve what ends for everyone of it: thing 4's decision ends some of it too, which
+    // nothing tells before its commit. The note thing 5's newer fact rests on is deleted.
+    ask(json!({"op": "set_entity_owner", "org": "acme", "entity": "thing-3", "owner": "bob@acme.com"}))
+        .await;
+    let gone = memstore::AclTarget::Source("note:5-2".into());
+    store
+        .retract_episodes(&acme, "writer", &gone)
+        .await
+        .unwrap();
+
+    // The server stops once it applied some.
+    let first = tokio::spawn({
+        let (store, acme) = (store.clone(), acme.clone());
+        async move { apply_waited_by(&store, &acme, 0, 2).await }
+    });
+    let up = Instant::now();
+    while reviews(&store).await.is_empty() {
+        assert!(up.elapsed() < Duration::from_secs(60), "none applied");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    first.abort();
+    let _ = first.await;
+    store.commits_settled().await;
+    let some = reviews(&store).await;
+    assert!(some.len() < 9, "it wasn't stopped partway: {some:?}");
+
+    // Alice dismisses one that still waits; then another server goes on.
+    let review_of = |i: usize| {
+        let old = &facts[2 * i].fact_id;
+        format!("dream/reviewed/{}{old}", memstore::dream::ENDS)
+    };
+    let dismissed = (6..12)
+        .find(|i| !some.contains_key(&review_of(*i)))
+        .expect("one still waits");
+    ask(json!({"op": "dismiss_dream_decision", "org": "acme", "id": id(dismissed)})).await;
+    let other = Store::new(store.catalog());
+    let n = apply_waited_by(&other, &acme, 0, 3).await.unwrap();
+    assert_eq!(n + some.len(), 8, "each that may be is applied, once");
+    assert_eq!(apply_waited(&other, &acme, 0).await.unwrap(), 0, "twice");
+
+    // Each review ranks as the change it is of, whatever this server's clock says.
+    let now = other.current_episodes(&acme).await.unwrap();
+    for e in now
+        .values()
+        .filter(|e| e.source == memstore::dream::REVIEW_SOURCE)
+    {
+        let of = e
+            .document
+            .as_deref()
+            .unwrap()
+            .trim_start_matches("dream/reviewed/");
+        let record = now.values().find(|r| r.document.as_deref() == Some(of));
+        assert_eq!(e.recorded_at, record.unwrap().recorded_at);
+    }
+    let all = reviews(&other).await;
+    assert_eq!(all.len(), 9, "{all:?}");
+    assert!(all.values().all(|n| *n == 1), "reviewed twice: {all:?}");
+    // The list, once the server read what the other wrote: how many stand `applied`.
+    let once = |applied: usize| {
+        let ask = &ask;
+        async move {
+            let up = Instant::now();
+            loop {
+                let l = ask(json!({"op": "dream_decisions", "org": "acme", "view": "org"})).await;
+                let ds = l["decisions"].as_array().unwrap();
+                if ds.iter().filter(|d| d["status"] == "applied").count() == applied {
+                    break l;
+                }
+                assert!(up.elapsed() < Duration::from_secs(30), "{l}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let after = once(8).await;
+    let of = |i: usize| {
+        let ds = after["decisions"].as_array().unwrap();
+        ds.iter().find(|d| d["id"] == id(i)).cloned()
+    };
+    for i in 0..12 {
+        let d = of(i).unwrap_or_default();
+        match i {
+            3 | 4 => assert_eq!(d["status"], "waiting", "{d}"),
+            // Its facts can't be read any more, so no list shows it.
+            5 => assert!(d["status"] != "applied", "{d}"),
+            i if i == dismissed => assert_eq!(d["status"], "dismissed", "{d}"),
+            _ => {
+                assert_eq!(d["status"], "applied", "{d}");
+                assert_eq!(d["reviewed"]["by"], AUTO_BY, "{d}");
+                assert_eq!(d["reviewed"]["auto"], true, "{d}");
+                assert_eq!(d["can_undo"], true, "{d}");
+            }
+        }
+    }
+    // What an owner may have to approve was never put in a commit with another.
+    let written = rows_for(&other, "dream/reviewed/").await;
+    let tries: Vec<_> = written.iter().filter(|(_, k)| *k == review_of(3)).collect();
+    assert!(!tries.is_empty());
+    for (commit, _) in tries {
+        assert_eq!(written.iter().filter(|(c, _)| c == commit).count(), 1);
+    }
+
+    // One dismissed after the decisions were read, as they are applied: it stays dismissed, with no review of it.
+    let review = Episode::sourced(memstore::dream::REVIEW_SOURCE, b"{}", &["*"])
+        .version_of("dream/reviewed/late");
+    let late = [memstore::AclChange {
+        id: id(dismissed),
+        from: vec![memstore::dream::WAITING_ACL.to_string()],
+        to: vec!["*".to_string()],
+        record: review,
+    }];
+    let changed = other.change_acls_recorded(&acme, AUTO_BY, &late).await;
+    assert_eq!(changed.unwrap(), Vec::<String>::new());
+    assert_eq!(reviews(&other).await, all);
+
+    // One undone leaves the others applied.
+    let undone = (0..12).find(|i| of(*i).unwrap_or_default()["status"] == "applied");
+    let undone = id(undone.unwrap());
+    ask(json!({"op": "undo_dream_decision", "org": "acme", "id": undone})).await;
+    let l = once(7).await;
+    let ds = l["decisions"].as_array().unwrap();
+    assert_eq!(ds.iter().filter(|d| d["status"] == "undone").count(), 1);
+}
+
+/// Every row acme's episodes table holds of a document under `prefix`, seen by a reader or not: its commit and its key.
+async fn rows_for(store: &Store, prefix: &str) -> Vec<(String, String)> {
+    let ns = Scope::org("acme").unwrap().namespace();
+    store.invalidate(&ns, memstore::EPISODES);
+    let mut out = vec![];
+    for b in store
+        .rows(&ns, memstore::EPISODES)
+        .await
+        .unwrap()
+        .rows
+        .iter()
+    {
+        let [commit, key] = ["commit_id", "document"].map(|c| memstore::text(b, c).unwrap());
+        out.extend(
+            (0..b.num_rows())
+                .filter(|i| key.value(*i).starts_with(prefix))
+                .map(|i| (commit.value(i).to_string(), key.value(i).to_string())),
+        );
+    }
+    out
+}
+
 /// A decision still waiting behind more newer decisions than a list reads stays on Review, and applies once it has
 /// waited: neither the page nor the wait reads only the newest records.
 #[tokio::test(flavor = "multi_thread")]

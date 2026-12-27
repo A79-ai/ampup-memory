@@ -36,6 +36,7 @@ use super::*;
 use crate::dream::{
     self, ALIASES, ENDS, MERGES, REVIEW_SOURCE, REVIEWED, WAITING_ACL, WEIGHED_ACL,
 };
+use crate::{AclChange, ChangedSince};
 use crate::{AclTarget, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact, FactId};
 
 /// Decision records one list reads at most, the newest first, beside every one still waiting for review.
@@ -226,6 +227,8 @@ struct Decision {
     /// What keeps a pass from deciding it again ([`dream::block_of`]).
     block: Option<String>,
     review: Option<Value>,
+    /// How long its record's body is.
+    bytes: usize,
 }
 
 impl Decision {
@@ -780,6 +783,7 @@ async fn decisions(
                 _ => Value::Null,
             },
             review,
+            bytes: bodies.get(&e.episode_id).map_or(0, |b| b.len()),
         });
     }
     out.sort_by_key(|d| std::cmp::Reverse(d.at));
@@ -1348,7 +1352,7 @@ async fn review(
         ))
         .into());
     }
-    act(store, scope, who.user(), &read, d, action, None).await?;
+    act(store, scope, who.user(), &read, d, action).await?;
     let after = decisions(store, scope, reader, true, MAX_READ, None)
         .await?
         .decisions;
@@ -1361,38 +1365,32 @@ async fn review(
         .unwrap_or(json!({"id": id})))
 }
 
-/// Takes `action` on `d` as `by` (a person's sign-in, or [`AUTO_BY`]): the review recorded (who, what, when, and
-/// for one applied once it waited too long, `auto` and the days it waited) and the record's ACL changed: in one
-/// commit to apply it, in the order that leaves the decision as it was when one of them fails to take it back.
-async fn act(
-    store: &Store,
-    scope: &Scope,
-    by: &str,
-    read: &Read,
-    d: &Decision,
-    action: Action,
-    waited_days: Option<u64>,
-) -> Result<()> {
+/// Whether `d` can be applied: what it rests on is there, still readable by its audience.
+fn may_apply(vis: &crate::Vis, d: &Decision) -> Result<()> {
     use crate::people::directory::Refused;
-    // Applying one needs what it rests on, still readable by its audience.
-    if action == Action::Apply && d.kind != "share" {
-        let audience = crate::extract::audience(std::slice::from_ref(&d.audience))
-            .pop()
-            .ok_or_else(|| Refused("its audience is no longer one".into()))?;
-        let vis = &read.vis;
-        let shown = d.facts.iter().all(|(_, f, _)| {
-            f.source_episodes
-                .iter()
-                .filter(|e| **e != d.id)
-                .all(|e| vis.can_see_episode(e, &audience))
-        });
-        if !shown || d.facts.is_empty() {
-            return Err(Refused(
-                "what it rests on is gone for its audience: it can't be applied".into(),
-            )
-            .into());
-        }
+    if d.kind == "share" {
+        return Ok(());
     }
+    let audience = crate::extract::audience(std::slice::from_ref(&d.audience))
+        .pop()
+        .ok_or_else(|| Refused("its audience is no longer one".into()))?;
+    let shown = d.facts.iter().all(|(_, f, _)| {
+        f.source_episodes
+            .iter()
+            .filter(|e| **e != d.id)
+            .all(|e| vis.can_see_episode(e, &audience))
+    });
+    if !shown || d.facts.is_empty() {
+        return Err(Refused(
+            "what it rests on is gone for its audience: it can't be applied".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The record of `by` taking `action` on `d` ([`act`]).
+fn review_of(by: &str, d: &Decision, action: Action, waited_days: Option<u64>) -> Episode {
     let now = crate::now_micros();
     let mut body = json!({
         "action": action.word(), "decision": d.id, "key": d.key,
@@ -1407,98 +1405,127 @@ async fn act(
         .without_text_index()
         .version_of(&format!("{REVIEWED}{}", d.key));
     mark.occurred_at = now;
-    let acl = match action {
-        Action::Apply => vec![d.audience.clone()],
-        _ => vec![FORGOTTEN.to_string()],
-    };
-    // A record no one reads (waiting, or taken back) that its audience may read only once the owners of what it
-    // rests on approve stays as it is: taking it from no one would leave it under `FORGOTTEN` alone with no review
-    // to say why, which reads as `released`.
-    let unread = read.eps.get(&d.id).is_some_and(|e| {
-        !e.acl.is_empty() && e.acl.iter().all(|a| a == WAITING_ACL || a == FORGOTTEN)
-    });
-    let targets = [AclTarget::Episode(d.id.clone())];
-    let waits = || {
-        anyhow::Error::new(crate::governance::OwnerApprovalRequired).context(format!(
+    mark
+}
+
+/// `d`, as `read` found it, given to `acl` with its `review` ([`Store::change_acls_recorded`]).
+fn change_of(read: &Read, d: &Decision, acl: &str, review: Episode) -> AclChange {
+    AclChange {
+        id: d.id.clone(),
+        from: read
+            .eps
+            .get(&d.id)
+            .map(|e| e.acl.clone())
+            .unwrap_or_default(),
+        to: vec![acl.to_string()],
+        record: review,
+    }
+}
+
+/// How many times a dismissal is made again when something else changed the decision first.
+const DISMISS_TRIES: usize = 5;
+
+/// Takes `action` on `d` as `by`, a person's sign-in: the review recorded (who, what and when) and the record's ACL
+/// changed. In one commit to apply or dismiss it, which lands only on the decision as it was read, on whichever server
+/// something else changed it: one dismissed meanwhile isn't applied, and one applied meanwhile is dismissed all the
+/// same, a person's no being the last word. To undo it, in the order that leaves the decision as it was when one of
+/// them fails.
+async fn act(
+    store: &Store,
+    scope: &Scope,
+    by: &str,
+    read: &Read,
+    d: &Decision,
+    action: Action,
+) -> Result<()> {
+    use crate::people::directory::Refused;
+    // The owners of what it rests on must approve first: neither is written, and it stays as it was.
+    let waits = |e: anyhow::Error| match crate::governance::OwnerApprovalRequired::refused(&e) {
+        true => anyhow::Error::new(crate::governance::OwnerApprovalRequired).context(format!(
             "the owners of what it rests on must approve its audience reading it: it is still {}",
             d.status
-        ))
+        )),
+        false => e,
     };
-    if action == Action::Apply {
+    let mark = review_of(by, d, action, None);
+    match action {
         // The ACL and the review in one commit: a record its audience reads stands as `applied`, whatever its review.
         // Changed first, a list read between the two (another server's, or one behind the tables) found it applied
         // with no review, as if the pass had applied it at once; and had the review's commit failed it stayed so, no
-        // longer waiting, so never applied again and never shown as applied on its own. When the owners must approve
-        // first, neither is written: it stays as it was.
-        let (n, held) = store
-            .change_acl_or_hold_recorded(scope, by, &targets, &acl, &[mark])
-            .await?;
-        if !held.is_empty() {
-            if !unread {
-                store.revoke_held(scope, by, &held).await?;
+        // longer waiting, so never applied again and never shown as applied on its own.
+        Action::Apply => {
+            may_apply(&read.vis, d)?;
+            let change = change_of(read, d, &d.audience, mark);
+            let changed = store.change_acls_recorded(scope, by, &[change]).await;
+            let n = match changed {
+                Err(e) if e.is::<ChangedSince>() => 0,
+                n => n.map_err(waits)?.len(),
+            };
+            if n == 0 {
+                return Err(Refused(format!(
+                    "it is no longer {}: it was applied or dismissed meanwhile",
+                    d.status
+                ))
+                .into());
             }
-            return Err(waits());
         }
-        if n == 0 {
-            return Err(Refused(format!(
-                "it is no longer {}: it was applied meanwhile",
-                d.status
-            ))
-            .into());
+        Action::Dismiss => {
+            let mut change = change_of(read, d, FORGOTTEN, mark);
+            let mut tries = 1;
+            loop {
+                let changed = store
+                    .change_acls_recorded(scope, by, std::slice::from_ref(&change))
+                    .await;
+                match changed {
+                    Ok(ids) if !ids.is_empty() => break,
+                    Err(e) if !e.is::<ChangedSince>() => return Err(waits(e)),
+                    // Changed since: from what it is now, the review kept whatever that is.
+                    _ if tries < DISMISS_TRIES => {
+                        tries += 1;
+                        let now = store.current_episodes(scope).await?.remove(&d.id);
+                        change.from = now.context("the decision is gone")?.acl;
+                    }
+                    _ => anyhow::bail!("the decision keeps changing: dismiss it again"),
+                }
+            }
         }
-    } else {
         // Two commits, ordered so that one failing between them leaves the decision as it was, to be retried. A
         // record that applies to no one reads its status from its newest review (`undone`, `dismissed`, else
         // `released`), so taking one back records the review first: until its ACL changes the record still stands
-        // (`applied` or `waiting`), and the review's block only keeps a pass from deciding again what it is taking
-        // back.
-        store
-            .commit_derived(scope, by, &[mark], &[], &[], &[])
-            .await?;
-        // A prune undone brings its versions (or its passages) back before its record says so: one failing between
-        // them leaves the record standing, to be undone again (and the review keeps the next pass from pruning them
-        // again).
-        if d.kind == "prune" {
-            let record = store
-                .episode_bodies(scope, vec![d.id.clone()])
-                .await?
-                .remove(&d.id)
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .context("the prune's record couldn't be read: undo it again")?;
-            crate::prune::undo(store, scope, by, &record)
-                .await
-                .context("what it pruned is not back: undo it again")?;
-        }
-        let changed = async {
-            if !unread {
-                return store
-                    .change_acl_all(scope, by, &targets, &acl)
+        // as `applied`, and the review's block only keeps a pass from deciding again what it is taking back.
+        Action::Undo => {
+            store
+                .commit_derived(scope, by, &[mark], &[], &[], &[])
+                .await?;
+            // A prune undone brings its versions (or its passages) back before its record says so: one failing between
+            // them leaves the record standing, to be undone again (and the review keeps the next pass from pruning them
+            // again).
+            if d.kind == "prune" {
+                let record = store
+                    .episode_bodies(scope, vec![d.id.clone()])
+                    .await?
+                    .remove(&d.id)
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .context("the prune's record couldn't be read: undo it again")?;
+                crate::prune::undo(store, scope, by, &record)
                     .await
-                    .map(drop);
+                    .context("what it pruned is not back: undo it again")?;
             }
-            let (_, held) = store.change_acl_or_hold(scope, by, &targets, &acl).await?;
-            match held.is_empty() {
-                true => Ok(()),
-                false => Err(waits()),
-            }
-        };
-        changed.await.with_context(|| {
-            format!(
-                "the decision is still {}: {} it again",
-                d.status,
-                action.word()
-            )
-        })?;
+            let target = AclTarget::Episode(d.id.clone());
+            store
+                .change_acl(scope, by, &target, &[FORGOTTEN.to_string()])
+                .await
+                .with_context(|| format!("the decision is still {}: undo it again", d.status))?;
+        }
     }
     eprintln!(
-        "dream review: {by} {} a {} decision in {scope}{}",
+        "dream review: {by} {} a {} decision in {scope}",
         match action {
             Action::Undo => "undid",
             Action::Dismiss => "dismissed",
             Action::Apply => "applied",
         },
-        d.kind,
-        waited_days.map_or(String::new(), |n| format!(" after it waited {n} days"))
+        d.kind
     );
     Ok(())
 }
@@ -1519,28 +1546,135 @@ pub fn waited_days() -> Option<u64> {
 /// its audience may no longer read, or whose audience reads it only once the owners of what it rests on approve, is
 /// left waiting (the release, or those owners, settle it), as a person's Apply would be refused. Returns how many
 /// were applied.
+///
+/// Many go in one commit ([`WAITED_TOGETHER`]), since memory is read again after each. Each keeps a review of its own,
+/// and one refused or failing leaves the others to land ([`apply_together`]). The decisions are read again for each
+/// commit: one a person dismissed since the last, or whose facts were forgotten, isn't applied. A server that stops
+/// leaves each decision applied with its review, or waiting for the next look.
 pub async fn apply_waited(store: &Store, scope: &Scope, days: u64) -> Result<usize> {
+    apply_waited_by(store, scope, days, WAITED_TOGETHER).await
+}
+
+/// How many decisions that waited are applied in one commit, and of how many bytes of records at most.
+const WAITED_TOGETHER: usize = 200;
+const WAITED_BYTES: usize = 4 << 20;
+
+/// How many commits of one look are made again because another changed a decision of theirs first.
+const WAITED_AGAIN: usize = 20;
+
+/// [`apply_waited`], at most `most` in one commit.
+pub async fn apply_waited_by(
+    store: &Store,
+    scope: &Scope,
+    days: u64,
+    most: usize,
+) -> Result<usize> {
     let reader = Principal::new(AUTO_BY, &[]).reading_all();
-    let read = decisions(store, scope, &reader, true, MAX_READ, None).await?;
     let cutoff = crate::now_micros() - days as i64 * 86_400_000_000;
-    let mut applied = 0;
-    for d in read
-        .decisions
-        .iter()
-        .filter(|d| d.status == Status::Waiting && d.at <= cutoff && d.allows(Action::Apply))
-    {
-        match act(store, scope, AUTO_BY, &read, d, Action::Apply, Some(days)).await {
-            Ok(()) => applied += 1,
-            Err(e) => eprintln!(
-                "dream: a {} decision in {scope} waited {days} days and was left waiting: {e:#}",
-                d.kind
-            ),
+    let mut tried: HashSet<String> = HashSet::new();
+    let (mut applied, mut again) = (0, 0);
+    loop {
+        let read = decisions(store, scope, &reader, true, MAX_READ, None).await?;
+        let owners = store.entity_owners(scope).await?;
+        let owned: HashSet<&str> = owners.iter().map(|o| o.entity.as_str()).collect();
+        // What an owner may have to approve goes by itself: a commit refused leaves rows that memory is read again for.
+        let (mut together, mut alone) = (vec![], vec![]);
+        let mut size = 0;
+        for d in read
+            .decisions
+            .iter()
+            .filter(|d| d.status == Status::Waiting && d.at <= cutoff && d.allows(Action::Apply))
+            // One a person dismissed whose record still waits (what took it from them failed) is theirs to dismiss.
+            .filter(|d| !d.review.as_ref().is_some_and(|r| r["action"] == "dismiss"))
+        {
+            if tried.contains(&d.id) {
+                continue;
+            }
+            if together.len() + alone.len() == most || (size > 0 && size + d.bytes > WAITED_BYTES) {
+                break;
+            }
+            tried.insert(d.id.clone());
+            if let Err(e) = may_apply(&read.vis, d) {
+                left_waiting(scope, d, days, &e);
+                continue;
+            }
+            size += d.bytes;
+            let of_owner = |f: &Fact| owned.contains(&*f.entity) || owned.contains(&*f.value);
+            match d.facts.iter().any(|(_, f, _)| of_owner(f)) {
+                true => alone.push(vec![d]),
+                false => together.push(d),
+            }
+        }
+        if together.is_empty() && alone.is_empty() {
+            return Ok(applied);
+        }
+        if !together.is_empty() {
+            alone.push(together);
+        }
+        let (n, changed) = apply_together(store, scope, days, &read, alone).await;
+        // Another commit wrote one of them first: what still waits of them is decided again from what they are now.
+        if !changed.is_empty() && again < WAITED_AGAIN {
+            again += 1;
+            for id in &changed {
+                tried.remove(id);
+            }
+        }
+        if n > 0 {
+            crate::kept_answers::changed(
+                &scope.namespace(),
+                "dream decisions applied after waiting",
+            );
+        }
+        applied += n;
+        crate::priority::pause_for_reads().await;
+    }
+}
+
+/// Applies each of `todo`, decisions that each may be ([`may_apply`]), in one commit; where that is refused or fails,
+/// half of them and then the other, down to the one it is about, which is left waiting. Returns how many were applied, and
+/// those of a commit that didn't land because something else changed one of them since `read` ([`ChangedSince`]).
+async fn apply_together(
+    store: &Store,
+    scope: &Scope,
+    days: u64,
+    read: &Read,
+    mut todo: Vec<Vec<&Decision>>,
+) -> (usize, Vec<String>) {
+    let (mut applied, mut changed) = (0, vec![]);
+    while let Some(ds) = todo.pop() {
+        let changes: Vec<AclChange> = ds
+            .iter()
+            .map(|d| {
+                let review = review_of(AUTO_BY, d, Action::Apply, Some(days));
+                change_of(read, d, &d.audience, review)
+            })
+            .collect();
+        match store.change_acls_recorded(scope, AUTO_BY, &changes).await {
+            Ok(ids) => {
+                applied += ids.len();
+                for d in ds.iter().filter(|d| ids.contains(&d.id)) {
+                    eprintln!(
+                        "dream review: {AUTO_BY} applied a {} decision in {scope} after it waited {days} days",
+                        d.kind
+                    );
+                }
+            }
+            Err(e) if e.is::<ChangedSince>() => changed.extend(ds.iter().map(|d| d.id.clone())),
+            Err(_) if ds.len() > 1 => {
+                let (first, rest) = ds.split_at(ds.len() / 2);
+                todo.extend([rest.to_vec(), first.to_vec()]);
+            }
+            Err(e) => left_waiting(scope, ds[0], days, &e),
         }
     }
-    if applied > 0 {
-        crate::kept_answers::changed(&scope.namespace(), "dream decisions applied after waiting");
-    }
-    Ok(applied)
+    (applied, changed)
+}
+
+fn left_waiting(scope: &Scope, d: &Decision, days: u64, why: &anyhow::Error) {
+    eprintln!(
+        "dream: a {} decision in {scope} waited {days} days and was left waiting: {why:#}",
+        d.kind
+    );
 }
 
 /// A pass over `scope` now, in the background: within the dream's budget, under its scope lock (a pass already
