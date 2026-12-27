@@ -26058,6 +26058,15 @@ async fn forget(
         if let Some(id) = talk.into_inner().unwrap() {
             crate::sessions::unlog_session(scope, &id, me).await;
         }
+        if let Err(e) = crate::sessions::forget_rest(store, scope, episode_id, me).await {
+            eprintln!("forget in {scope}: not finished: {e:#}");
+            return Err(ToolError(format!(
+                "episode {episode_id} is forgotten, but the forget isn't finished: what else holds some of its \
+                 conversation couldn't be looked up. Forget it again: that is safe, and finishes it"
+            ))
+            .into());
+        }
+        crate::phases::mark("forget: the rest of its session");
         let more = forgot[..parts.len()].iter().filter(|f| **f).count();
         // The calls the training log kept that read it go with it, not at the next sweep.
         if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", episode_id).await {

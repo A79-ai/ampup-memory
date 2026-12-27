@@ -12622,7 +12622,8 @@ async fn what_is_checked_is_checked_on_the_ledger_it_lands_on() {
 /// and for the copy another server opened of it, nor is one the sweep writes as it judges the session; no server shows
 /// it; and what is said nothing of is written. Where the memory changes every time the records are checked, they are
 /// written at the next flush, and the session is listed until then with nothing it said; another server may have
-/// written one of its own by then, and a forget takes both. Nor is a record written of a conversation forgotten whole.
+/// written one of its own by then, and a forget takes both. A forget takes a record written while it is made, or says
+/// that it isn't finished. Nor is a record written of a conversation forgotten whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_checked_before_a_forget_is_not_written_after_it() {
     if !crate::own_process("offboarding::a_record_checked_before_a_forget_is_not_written_after_it")
@@ -12913,6 +12914,48 @@ async fn a_record_checked_before_a_forget_is_not_written_after_it() {
         "judged again, from what is left"
     );
     hidden(&id, "judged").await;
+
+    // The other order: a record another server checked and wrote once a forget had looked for what it takes, and before
+    // it was made. A forget that can't look again for what was written meanwhile isn't finished, and made again is.
+    let table = |ns: &str, t: &str| TableIdent::new(NamespaceIdent::new(ns.into()), t.into());
+    for (tag, fails) in [("late", false), ("latefails", true)] {
+        let id = begun(tag).await;
+        ask(0, "/sessions/end", ends(&id, tag)).await;
+        assert!(!says(&format!("xback{tag}")).await);
+        held[1].before(&ns, memstore::EPISODES, 1, || async {
+            memstore::sessions::flush().await.unwrap();
+        });
+        let back = part(&id, last).await;
+        let again = forget(1, back.clone());
+        if fails {
+            let (on, episodes) = (Arc::downgrade(&held[1]), table(&ns, memstore::EPISODES));
+            let flushes = held[1].before.lock().unwrap().take().unwrap().work;
+            held[1].before(&ns, memstore::EPISODES, 1, move || {
+                let (on, episodes, flushed) = (on.clone(), episodes.clone(), flushes());
+                async move {
+                    flushed.await;
+                    // From the commit on.
+                    let on = on.upgrade().unwrap();
+                    let fail = on.clone();
+                    on.before(memstore::SYSTEM_NS, memstore::LEDGER, 1, move || {
+                        *fail.fails.lock().unwrap() = Some(episodes.clone());
+                        async {}
+                    });
+                }
+            });
+            let at = format!("{}/forget?org=acme", urls[1]);
+            let (status, said) = post(&at, &alice, &json!({"episode_id": back})).await;
+            *held[1].fails.lock().unwrap() = None;
+            assert!(status != 200 && said.contains("Forget it again"), "{said}");
+            assert!(says(&format!("xback{tag}")).await, "the control");
+        }
+        again().await;
+        assert!(held[1].did(), "{tag}: nothing was written meanwhile");
+        flush().await.unwrap();
+        hidden(&id, tag).await;
+        let l = row(&id).await.expect("listed");
+        assert!(l.episodes.is_empty() && l.answer.is_none(), "{l:?}");
+    }
 
     // The memory changes each time the records are checked: another person's note, every time.
     let id = begun("busy").await;
