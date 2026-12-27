@@ -16705,6 +16705,22 @@ impl Store {
         Ok(last_deletes(&deletes, &ledger).get(source).copied())
     }
 
+    /// [`Store::source_deleted_at`] as the tables are now: a delete of `source` later than this one lands after what is
+    /// arriving as this is asked.
+    pub async fn source_deleted_now(&self, scope: &Scope, source: &str) -> Result<Option<i64>> {
+        Ok(match self.arrival(scope, |s| s == source).await?.0 {
+            Since::Deletes(at) => at.get(source).copied(),
+            Since::Check(_) => None,
+        })
+    }
+
+    /// The ledger's time of the newest commit to `scope` this server knows of. None: it knows of none.
+    pub async fn newest_commit_at(&self, scope: &Scope) -> Result<Option<i64>> {
+        let ledger = self.rows(SYSTEM_NS, LEDGER).await?;
+        let ledger = self.ledger_at(&scope.namespace(), &ledger.rows).await;
+        Ok(ledger.rows.iter().map(|r| r.recorded_at).max())
+    }
+
     /// The [`Arrival`] of what comes now under the sources `of` names, for [`Store::commit_arrived`]. To be made as it
     /// arrives, before it waits for anything.
     pub async fn arrival(&self, scope: &Scope, of: impl Fn(&str) -> bool) -> Result<Arrival> {
