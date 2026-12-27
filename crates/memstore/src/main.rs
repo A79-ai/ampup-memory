@@ -1649,7 +1649,12 @@ fn main() -> Result<()> {
         std::thread::Builder::new()
             .name("main".into())
             .stack_size(64 << 20)
-            .spawn_scoped(s, || rt.block_on(Box::pin(run(cli.command, cli.direct))))
+            .spawn_scoped(s, || {
+                rt.block_on(Box::pin(memstore::log_org::with(
+                    None,
+                    run(cli.command, cli.direct),
+                )))
+            })
             .map(|t| t.join())
     });
     let done = match done {
@@ -3423,6 +3428,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
     }
     let catalog = platform::catalog_from_env().await?;
     let store = Store::new(catalog.clone());
+    // What the command writes begins here, with the directory as it is now, so a forget can be told from it
+    // (`memstore::forgets`). A server has its own requests and rounds.
+    if !matches!(cmd, Cmd::Serve { .. }) && store.directory_loaded_after(None).await.is_ok() {
+        memstore::log_org::turn(None);
+    }
     match cmd {
         Cmd::DreamSchedule {
             scope,

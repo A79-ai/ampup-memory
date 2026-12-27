@@ -486,7 +486,7 @@ pub(super) fn start(
 ) -> Streamed {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let org = crate::log_org::current();
-    tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+    tokio::spawn(crate::log_org::on(org.as_deref(), async move {
         let (out, limit) = crate::limits::watching(crate::one_state_per_request(async {
             let mut run = Box::pin(run(&state, &reads, &who, &via, ask, Some(&tx)));
             let mut tick = tokio::time::interval(PING);

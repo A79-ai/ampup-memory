@@ -719,7 +719,7 @@ fn check_later(state: &Arc<State>, store: &Store, who: &Principal, via: &SignIn,
         via.clone(),
         item.clone(),
     );
-    tokio::spawn(async move {
+    crate::log_org::spawn(async move {
         let Some(q) = state.held.as_ref() else {
             return;
         };
@@ -764,7 +764,9 @@ pub(super) async fn sweep_every(state: Arc<State>) {
         // Named in a memory jump's line while it runs ([`crate::running`]).
         let _round = crate::running::running("held sweep round");
         let store = state.store.read().unwrap().clone();
-        let (approved, _flagged) = sweep(&state, &store, &who, &via).await;
+        let org = state.scope.org_name();
+        let (approved, _flagged) =
+            crate::log_org::with(org, sweep(&state, &store, &who, &via)).await;
         for id in approved {
             eprintln!("held: {id} approved automatically");
         }
@@ -778,7 +780,7 @@ fn sweep_later(state: &Arc<State>, store: &Store, who: &Principal, via: &SignIn)
         return;
     }
     let (state, store, who, via) = (state.clone(), store.clone(), who.clone(), via.clone());
-    tokio::spawn(async move {
+    crate::log_org::spawn(async move {
         sweep(&state, &store, &who, &via).await;
     });
 }

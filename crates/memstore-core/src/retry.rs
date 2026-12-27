@@ -61,6 +61,16 @@ pub(crate) const MADE_AGAIN: &str = "nothing was saved: this memory was deleted 
 /// rewritten ([`send_again`]).
 pub(crate) const OUTCOME_UNKNOWN: &str = "it isn't known whether this was saved. Send it again";
 
+/// A write in the name of someone forgotten since it began ([`crate::forgets`]), to them.
+pub const FORGOTTEN: &str = "nothing was saved: you were removed from this org while this was being saved. If you have been invited again, send it again";
+
+/// A write that holds something of someone forgotten since it began ([`crate::forgets`]), to whoever else sent it.
+pub(crate) const NAMES_FORGOTTEN: &str = "nothing was saved: someone this is from was removed from this org while it was being saved. Send it again";
+
+/// A write that couldn't be checked against the forgets of its org ([`crate::forgets`]).
+pub(crate) const NOT_CHECKED: &str =
+    "nothing was saved: who is in this org couldn't be read just now. Send it again";
+
 /// The seconds a sender is told to wait before it sends again ([`send_again`]).
 pub const SEND_AGAIN_SECS: u64 = 5;
 
@@ -72,7 +82,7 @@ pub fn send_again(e: &anyhow::Error) -> Option<&'static str> {
 
 /// [`send_again`] of an error's text.
 pub(crate) fn says_send_again(text: &str) -> Option<&'static str> {
-    [MADE_AGAIN, OUTCOME_UNKNOWN]
+    [MADE_AGAIN, OUTCOME_UNKNOWN, NAMES_FORGOTTEN, NOT_CHECKED]
         .into_iter()
         .find(|m| text.contains(m))
 }
@@ -84,14 +94,15 @@ tokio::task_local! {
 
 /// `e`, noted for the request it failed ([`watching`]) when only sending again settles it.
 pub fn heard(e: anyhow::Error) -> anyhow::Error {
-    if let Some(m) = send_again(&e) {
+    let refused = || format!("{e:#}").contains(FORGOTTEN).then_some(FORGOTTEN);
+    if let Some(m) = send_again(&e).or_else(refused) {
         let _ = HEARD.try_with(|h| h.set(Some(m)));
     }
     e
 }
 
 /// `fut` (a request's work), and what to tell its sender if a save of its failed so that it should be sent again
-/// ([`send_again`]): a handler that answers it as a failure (500) is answered that instead.
+/// ([`send_again`]), or was refused as [`FORGOTTEN`]: a handler that answers it as a failure (500) is answered that instead.
 pub async fn watching<F: std::future::Future>(fut: F) -> (F::Output, Option<&'static str>) {
     HEARD
         .scope(Default::default(), async {

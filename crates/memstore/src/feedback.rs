@@ -443,6 +443,8 @@ impl StoreFeedback for Store {
         self.ensure_scope(scope).await?;
         let ns = scope.namespace();
         let id = uuid::Uuid::new_v4().to_string();
+        #[cfg(debug_assertions)]
+        crate::pause_here("pause_before_bodies").await?;
         let table = self.write_target(&ns, FEEDBACK).await?;
         let one = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v.to_string()])) };
         append(
