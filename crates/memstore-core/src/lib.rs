@@ -33,6 +33,7 @@ pub mod crash;
 pub mod episode_types;
 pub mod fact_id;
 pub mod fact_rows;
+pub mod forgets;
 pub mod freshness;
 pub mod genai_trace;
 pub mod governance;
@@ -374,6 +375,22 @@ impl Scope {
         }
     }
 
+    /// The scope whose [`Scope::namespace`] is `ns`. None for any other namespace (the system tables').
+    pub(crate) fn of_namespace(ns: &str) -> Option<Self> {
+        let scope = match (ns, ns.strip_prefix("memory_org_")) {
+            ("memory_org", _) => Scope::Org,
+            (_, Some(org)) => match org.split_once("__team_") {
+                Some((org, team)) => Scope::Team(format!("{org}/{team}")),
+                None => Scope::NamedOrg(org.into()),
+            },
+            _ => match ns.strip_prefix("memory_team_") {
+                Some(team) => Scope::Team(team.into()),
+                None => Scope::User(ns.strip_prefix("memory_user_")?.into()),
+            },
+        };
+        (scope.namespace() == ns).then_some(scope)
+    }
+
     /// `org`, `org:<org>`, `team:<id>`, `team:<org>/<team>` or `user:<id>`.
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s.split_once(':') {
@@ -468,6 +485,26 @@ type SeenAt = (u64, Arc<roaring::RoaringBitmap>);
 
 /// The episodes of each type, by their ordinals in a state's ACL index ([`Vis::kind_ordinals`]).
 type KindOrdinals = BTreeMap<&'static str, roaring::RoaringBitmap>;
+
+/// The episodes their author forgot, by who said them ([`origin::sayer_id`]) and by the document each is a version of,
+/// as ordinals in a state's ACL index ([`Vis::forgotten_by`]).
+#[derive(Default)]
+struct ForgottenBy {
+    sayer: HashMap<u64, Vec<u32>>,
+    document: BTreeMap<String, Vec<u32>>,
+}
+
+/// [`ForgottenBy`] with each episode by its id.
+type ForgottenNamed<'a> = (
+    BTreeMap<u64, BTreeSet<&'a str>>,
+    BTreeMap<&'a str, BTreeSet<&'a str>>,
+);
+
+impl shared::HeapSize for ForgottenBy {
+    fn heap(&self) -> usize {
+        self.sayer.heap() + self.document.heap()
+    }
+}
 
 impl Principal {
     pub fn new(user: &str, groups: &[&str]) -> Self {
@@ -725,6 +762,11 @@ fn claims_note(f: &Fact) -> bool {
 /// domain), so no one reads it.
 pub const FORGOTTEN: &str = "user:forgotten@memstore.invalid";
 
+/// Whether `acl` is that of an episode its author forgot.
+fn only_forgotten(acl: &[String]) -> bool {
+    acl.iter().all(|a| a == FORGOTTEN)
+}
+
 /// The document keys the engine queues work for its own writer under (an admin's advice request): each record a
 /// version of a document under one of them, written under entries no reader holds ([`auth::no_reader`]), and read
 /// only by the engine, by its key, as it is now (never through a reader's ACL, nor by an answer kept past a loss).
@@ -774,6 +816,10 @@ pub struct Episode {
     /// one at a time: the newest they may read that occurred by the time asked (see
     /// [`Store::document`]); passage search hides the others.
     pub document: Option<String>,
+    /// The conversation of an agent's own that this is a record of (`transcripts/<app>/<its id for it>`), where neither
+    /// its document nor its source is of it: gone with the conversation when its author forgets that whole, however
+    /// late it lands ([`SESSION_FORGOTTEN`]).
+    pub conversation: Option<String>,
 }
 
 impl Episode {
@@ -792,6 +838,7 @@ impl Episode {
             body: body.to_vec(),
             recorded_at: None,
             document: None,
+            conversation: None,
         }
     }
 
@@ -818,6 +865,12 @@ impl Episode {
     /// The same episode, as a version of the document `key`.
     pub fn version_of(mut self, key: &str) -> Self {
         self.document = Some(key.into());
+        self
+    }
+
+    /// The same episode, a record of its author's conversation `of` ([`conversation_of`]).
+    pub fn in_conversation(mut self, of: Option<String>) -> Self {
+        self.conversation = of;
         self
     }
 
@@ -1868,6 +1921,9 @@ pub struct Vis {
     /// The episodes of each type, as ordinals of `index` ([`Vis::episode_type_counts`]): made the first time a
     /// reader's counts are asked of this state, and carried into the next one with its new episodes added.
     kind_ordinals: Arc<std::sync::OnceLock<KindOrdinals>>,
+    /// What was forgotten, made the first time it is asked of this state. The next one shares it, made or not, unless
+    /// a forgotten episode was added, written again or taken out.
+    forgotten_by: Arc<std::sync::OnceLock<shared::Counted<ForgottenBy>>>,
     /// The episodes that stated each fact again where reconcile kept no fact of theirs ([`corroboration::PREFIX`]),
     /// each with when it happened, whoever reads: a read counts one only for a reader who may read it.
     restated: shared::Shared<HashMap<FactId, Vec<(i64, String)>>>,
@@ -2541,15 +2597,98 @@ const RETRACTED: usize = 5;
 pub const SESSION_FORGOTTEN: &str = "/t0000000000";
 const SESSION_DOCUMENTS: &str = "transcripts/";
 
+/// The conversation logged session `id` ran in, as its records name it: `transcripts/<app>/<session>`, what the documents
+/// of its transcript start with. The app is its `harness` (an automated run's `claude-code:sdk` is `claude-code`'s),
+/// left empty where the session names none; the session is the `thread` the harness calls the conversation by, else the
+/// name the session was opened by (`<name>.<12 hex digits>`, `memstore::sessions`). None where neither says.
+pub fn conversation_of(harness: Option<&str>, thread: Option<&str>, id: &str) -> Option<String> {
+    let app = harness.and_then(|h| h.split(':').next());
+    let app = app.filter(|a| *a != "named").unwrap_or_default();
+    let session = thread
+        .filter(|t| !t.is_empty())
+        .or_else(|| named_session(id))?;
+    Some(format!("{SESSION_DOCUMENTS}{app}/{session}"))
+}
+
+/// The name session `id` was opened by, where its person named it (`<name>.<hash of who>`). None for one the server
+/// gave.
+pub fn named_session(id: &str) -> Option<&str> {
+    let (name, hash) = id.rsplit_once('.')?;
+    (hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(name)
+}
+
+/// Whether `author` forgot `conversation` ([`conversation_of`]) whole. One that names no app is any app's of that id.
+fn forgot(sessions: &ForgottenSessions, conversation: &str, author: &str) -> bool {
+    forgotten_as(sessions, conversation, author).is_some()
+}
+
+/// The forgotten conversation of `author`'s that `conversation` is ([`forgot`]), as `sessions` names it.
+fn forgotten_as<'a>(
+    sessions: &'a ForgottenSessions,
+    conversation: &str,
+    author: &str,
+) -> Option<&'a str> {
+    let theirs = |by: &HashSet<String>| by.contains(&directory::user_id(author));
+    let (app, session) = conversation.rsplit_once('/')?;
+    let of = sessions.get(session)?;
+    // Forgotten by someone else alone, it says nothing of theirs.
+    if let Some((of, by)) = of.get_key_value(conversation)
+        && theirs(by)
+    {
+        return Some(of);
+    }
+    if app != SESSION_DOCUMENTS {
+        return None;
+    }
+    of.iter()
+        .find(|(_, by)| theirs(by))
+        .map(|(k, _)| k.as_str())
+}
+
 /// Row `i`'s document.
 fn document(b: &RecordBatch, i: usize) -> Option<&str> {
     let c = text_of(b, "document")?;
     (!c.is_null(i)).then(|| c.value(i))
 }
 
+/// The conversation row `i` is a record of: the one it names, else the one its document is a transcript of. None for
+/// what says one was forgotten, which no one reads anyway.
+fn conversation(b: &RecordBatch, i: usize) -> Option<&str> {
+    let named = text_of(b, "conversation").filter(|c| !c.is_null(i));
+    match named {
+        Some(c) => Some(c.value(i)),
+        None => {
+            let d = document(b, i)?;
+            let of_transcript = d.starts_with(SESSION_DOCUMENTS) && !d.ends_with(SESSION_FORGOTTEN);
+            Some(d.rsplit_once('/').filter(|_| of_transcript)?.0)
+        }
+    }
+}
+
 /// Whether `document` says a session was forgotten ([`SESSION_FORGOTTEN`]).
 fn forgets_session(document: &str) -> bool {
     document.starts_with(SESSION_DOCUMENTS) && document.ends_with(SESSION_FORGOTTEN)
+}
+
+/// How the id ends of the log entry that says a session's person asked that nothing they said be kept: after the
+/// session's own, which has no colon.
+pub const SAYS_NONE_KEPT: &str = ":none-kept";
+
+/// Whether a row of `document` from `source` says `author` forgot `conversation` ([`conversation_of`]) whole.
+pub fn forgets_conversation(
+    document: &str,
+    source: &str,
+    conversation: &str,
+    author: &str,
+) -> bool {
+    let of = document.strip_suffix(SESSION_FORGOTTEN);
+    let by = transcript_source(source).map(|(by, _)| by);
+    let (Some(of), Some(by)) = (of.filter(|_| forgets_session(document)), by) else {
+        return false;
+    };
+    let mut said = ForgottenSessions::new();
+    forget_session(&mut said, of, directory::user_id(by));
+    forgot(&said, conversation, author)
 }
 
 /// Of `b`'s rows, those that say a session was forgotten: they outlive a purge, whatever it was asked to take and
@@ -2568,8 +2707,29 @@ fn marks_forgotten(document: Option<&str>, source: &str) -> bool {
     document.is_some_and(forgets_session) && transcript_source(source).is_some()
 }
 
-/// The sessions their authors forgot whole ([`SESSION_FORGOTTEN`]): under each (`transcripts/<app>/<session>`), who did.
-type ForgottenSessions = HashMap<String, HashSet<String>>;
+/// The sessions their authors forgot whole ([`SESSION_FORGOTTEN`]): by the session's own id, under each name it has
+/// (`transcripts/<app>/<session>`), who did. A record that names no app is looked for by the id alone, so however many
+/// were forgotten, each record costs one look.
+type ForgottenSessions = HashMap<String, BTreeMap<String, HashSet<String>>>;
+
+/// Keep in `sessions` that `author` (an id) forgot `session` (`transcripts/<app>/<session>`).
+fn forget_session(sessions: &mut ForgottenSessions, session: &str, author: String) {
+    let id = session.rsplit_once('/').map_or(session, |(_, id)| id);
+    let of = sessions.entry(id.to_string()).or_default();
+    of.entry(session.to_string()).or_default().insert(author);
+}
+
+/// Each of `sessions` with each who forgot it.
+fn each_forgotten(sessions: &ForgottenSessions) -> impl Iterator<Item = (&str, &str)> {
+    (sessions.values().flatten()).flat_map(|(s, by)| by.iter().map(move |a| (&**s, &**a)))
+}
+
+/// Whether `sessions` hold that `author` (an id) forgot just `session`.
+fn holds_forgotten(sessions: &ForgottenSessions, session: &str, author: &str) -> bool {
+    let id = session.rsplit_once('/').map_or(session, |(_, id)| id);
+    let by = sessions.get(id).and_then(|of| of.get(session));
+    by.is_some_and(|by| by.contains(author))
+}
 
 /// The sessions `episodes` say were forgotten, by the rows of the commits `committed` passes (with their batch).
 fn forgotten_sessions<'a>(
@@ -2589,24 +2749,20 @@ fn forgotten_sessions<'a>(
                 && let Some((session, _)) = d.rsplit_once('/')
                 && let Some((author, _)) = transcript_source(source.value(i))
             {
-                let by = out.entry(session.to_string()).or_default();
-                by.insert(directory::user_id(author));
+                forget_session(&mut out, session, directory::user_id(author));
             }
         }
     }
     out
 }
 
-/// Whether an episode of `document` from `source` is of a session its author forgot, and so hidden whenever it landed.
-/// What says so isn't: no one reads it anyway.
-fn in_forgotten(sessions: &ForgottenSessions, document: Option<&str>, source: &str) -> bool {
+/// Whether an episode from `source`, a record of `conversation` ([`conversation`]), is of one its author forgot, and so
+/// hidden whenever it landed.
+fn in_forgotten(sessions: &ForgottenSessions, conversation: Option<&str>, source: &str) -> bool {
     !sessions.is_empty()
-        && document
-            .filter(|d| d.starts_with(SESSION_DOCUMENTS) && !d.ends_with(SESSION_FORGOTTEN))
-            .and_then(|d| sessions.get(d.rsplit_once('/')?.0))
-            .is_some_and(|by| {
-                transcript_source(source).is_some_and(|(a, _)| by.contains(&directory::user_id(a)))
-            })
+        && conversation.is_some_and(|c| {
+            own_source(source).is_some_and(|(author, _)| forgot(sessions, c, author))
+        })
 }
 
 /// The episodes of `sessions` ([`in_forgotten`]).
@@ -2616,12 +2772,9 @@ fn of_sessions(episodes: &[RecordBatch], sessions: &ForgottenSessions) -> HashSe
         return out;
     }
     for b in episodes {
-        let Some(documents) = text_of(b, "document") else {
-            continue;
-        };
         let (id, source) = (string_column(b, "episode_id"), string_column(b, "source"));
         for i in 0..b.num_rows() {
-            if in_forgotten(sessions, Some(documents.value(i)), source.value(i)) {
+            if in_forgotten(sessions, conversation(b, i), source.value(i)) {
                 out.insert(id.value(i).to_string());
             }
         }
@@ -2638,6 +2791,43 @@ pub(crate) fn in_forgotten_sessions(
         episodes,
         &forgotten_sessions(episodes, &|_, c| committed(c)),
     )
+}
+
+/// Every stored version of what a purge takes of sessions forgotten whole: the episodes `forgotten` of them, all of the
+/// same sources, and every record of the logged `sessions` (id and asker). A version from before episodes named their
+/// conversation is known by its source alone. What a note's writer was served is of no one conversation.
+pub(crate) fn forgotten_versions(
+    episodes: &[RecordBatch],
+    forgotten: &HashSet<String>,
+    sessions: &HashSet<(String, String)>,
+) -> HashSet<String> {
+    let rows = || {
+        episodes.iter().flat_map(|b| {
+            let (id, source) = (string_column(b, "episode_id"), string_column(b, "source"));
+            (0..b.num_rows()).map(move |i| (id.value(i), source.value(i)))
+        })
+    };
+    let sources: HashSet<&str> = rows()
+        .filter(|(id, source)| forgotten.contains(*id) && !is_served_source(source))
+        .map(|(_, source)| source)
+        .collect();
+    let sessions: HashSet<(&str, String)> = (sessions.iter())
+        .map(|(id, asker)| (id.as_str(), directory::user_id(asker)))
+        .collect();
+    let of_session = |source: &str| {
+        own_source(source).is_some_and(|(author, own)| {
+            let id = own.strip_prefix(SESSION_SOURCE);
+            let id = id.or_else(|| own.strip_prefix("session:"));
+            let id = id.map(|s| s.strip_suffix(":conversation").unwrap_or(s));
+            id.is_some_and(|id| sessions.contains(&(id, directory::user_id(author))))
+        })
+    };
+    rows()
+        .filter(|(_, source)| {
+            sources.contains(source) || (!sessions.is_empty() && of_session(source))
+        })
+        .map(|(id, _)| id.to_string())
+        .collect()
 }
 
 /// Whether all that the side table `now` holds past `was` is rows of commits the ledger `ledger` holds none of yet:
@@ -3137,15 +3327,15 @@ impl Vis {
         }
         // The sessions forgotten since, by a new commit or by a row read after its commit: what is held of them goes.
         let files: HashSet<usize> = episodes.iter().map(|b| batch_id(b)).collect();
-        let mut sessions = forgotten_sessions(now[1].iter(), &|b, c| {
+        let now_forgotten = forgotten_sessions(now[1].iter(), &|b, c| {
             commits.contains(c) || (files.contains(&batch_id(b)) && self.committed.contains(c))
         });
-        for (session, by) in self.forgotten_sessions.iter() {
-            if let Some(new) = sessions.get_mut(session) {
-                new.retain(|a| !by.contains(a));
+        let mut sessions = ForgottenSessions::new();
+        for (session, by) in each_forgotten(&now_forgotten) {
+            if !holds_forgotten(&self.forgotten_sessions, session, by) {
+                forget_session(&mut sessions, session, by.to_string());
             }
         }
-        sessions.retain(|_, by| !by.is_empty());
         if !sessions.is_empty() && !reacl {
             return Err(SESSION_GONE);
         }
@@ -3154,9 +3344,9 @@ impl Vis {
             if none_forgotten {
                 return false;
             }
-            let (d, source) = (document(b, i), string_column(b, "source"));
-            in_forgotten(&self.forgotten_sessions, d, source.value(i))
-                || in_forgotten(&sessions, d, source.value(i))
+            let (c, source) = (conversation(b, i), string_column(b, "source"));
+            in_forgotten(&self.forgotten_sessions, c, source.value(i))
+                || in_forgotten(&sessions, c, source.value(i))
         };
         // An episode readers have written again: a forget, a narrowed ACL or a new version, which its commit may
         // take away. Rows of a new commit are looked for in every file: one written before its commit lands
@@ -3208,6 +3398,14 @@ impl Vis {
             // ([`Vis::source_acls`]), so a version's readers changed is built for.
             let replaced: HashSet<&String> = self.superseded.values().collect();
             for ((b, i), e) in again.iter().zip(&ids) {
+                // A record this state serves, its rows naming no conversation (a server from before they did wrote it),
+                // and a row since that names one forgotten before: a build hides it.
+                let source = string_column(b, "source").value(*i);
+                if self.acls.contains_key(e)
+                    && in_forgotten(&self.forgotten_sessions, conversation(b, *i), source)
+                {
+                    return Err(SESSION_GONE);
+                }
                 let says = RowSays::at(b, *i);
                 let held_at = held.get(e).map(|(at, _)| *at);
                 match held.get(e).and_then(|(_, h)| h.as_ref()) {
@@ -3345,7 +3543,7 @@ impl Vis {
             }
         }
         for (id, acl) in latest_acls(rows) {
-            if !hidden.contains(id.as_str()) && !acl.iter().all(|a| a == FORGOTTEN) {
+            if !hidden.contains(id.as_str()) && !only_forgotten(&acl) {
                 added.episodes.insert(id, acl);
             }
         }
@@ -3688,9 +3886,8 @@ impl Vis {
                 if deleted_sources.contains(s) && (!of_new_commit || conversation_source(s)) {
                     return Err(UNDER_DELETED_SOURCE);
                 }
-                let d = document.filter(|d| !d.is_null(i)).map(|d| d.value(i));
                 // Of a session forgotten before it landed; one forgotten since is looked for below, all of it.
-                if in_forgotten(&self.forgotten_sessions, d, s) {
+                if in_forgotten(&self.forgotten_sessions, conversation(b, i), s) {
                     hidden.insert(e.to_string());
                 }
                 if let Some(age) = self.retention.max_age_us(s) {
@@ -3733,9 +3930,8 @@ impl Vis {
         let mut forgotten_sessions = self.forgotten_sessions.clone();
         if !added.sessions.is_empty() {
             shared::edit(&mut forgotten_sessions, |f| {
-                for (session, by) in &added.sessions {
-                    let to = f.entry(session.clone()).or_default();
-                    to.extend(by.iter().cloned());
+                for (session, by) in each_forgotten(&added.sessions) {
+                    forget_session(f, session, by.to_string());
                 }
             });
         }
@@ -3883,6 +4079,14 @@ impl Vis {
                 Arc::new(std::sync::OnceLock::from(next))
             }
         };
+        // Whose each forgotten episode is and which document's: as this state has them, where no row is of one.
+        let of_forgotten = rows.iter().map(|r| &r.0).chain(&added.rewritten);
+        let forgotten_by = match of_forgotten.into_iter().any(|e| self.is_forgotten(e))
+            || new_acls.values().any(|acl| only_forgotten(acl))
+        {
+            true => Arc::default(),
+            false => self.forgotten_by.clone(),
+        };
         let acls = self.acls.with(new_acls);
         step("acls");
         let mut retracted = self.retracted.clone();
@@ -3909,6 +4113,7 @@ impl Vis {
             documents,
             kinds,
             kind_ordinals,
+            forgotten_by,
             retracted,
             superseded: self.superseded.clone(),
             revived: self.revived.clone(),
@@ -3934,11 +4139,14 @@ impl Vis {
         };
         if !gone.is_empty() {
             next.let_go(&gone);
+            if !next.source_acls.is_empty() {
+                next.source_acls = shared::shared(next.source_acls_in(&now[1]));
+            }
         }
         next.counted();
         // An episode read under a new ACL: a reader it no longer grants loses it, a loss a build counts
         // ([`Vis::lost_since`]), which drops every answer kept as of this state. So is one of a session forgotten.
-        if !(added.reacled.is_empty() && gone.is_empty())
+        if !(added.reacled.is_empty() && gone.is_empty() && added.sessions.is_empty())
             && let Some(why) = next.lost_since(self)
         {
             eprintln!("memstore: {ns} lost something ({why}): its kept metric answers go");
@@ -4168,36 +4376,7 @@ impl Vis {
                 r.insert((*e).clone(), self.acls[e.as_str()].clone());
             }
         });
-        // The ACLs readers see now of each source with a replaced version, counted as a build counts them: one per
-        // current version, under the first such source a row of it names, in table order.
-        let source_acls = {
-            let replaced: HashSet<&str> = next.superseded.values().map(String::as_str).collect();
-            let mut counted: HashSet<&str> = HashSet::new();
-            let mut out: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-            for b in now[1].iter() {
-                let (commit, id, source) = (
-                    string_column(b, "commit_id"),
-                    string_column(b, "episode_id"),
-                    string_column(b, "source"),
-                );
-                for i in 0..b.num_rows() {
-                    let (e, s) = (id.value(i), source.value(i));
-                    if !replaced.contains(s) || counted.contains(e) {
-                        continue;
-                    }
-                    let Some(acl) = next.acls.get(e) else {
-                        continue;
-                    };
-                    if !next.committed.contains(commit.value(i)) {
-                        continue;
-                    }
-                    counted.insert(e);
-                    out.entry(s.to_string()).or_default().push(acl.clone());
-                }
-            }
-            out
-        };
-        next.source_acls = shared::shared(source_acls);
+        next.source_acls = shared::shared(next.source_acls_in(&now[1]));
         // A retirement that leaves a reader of the version without a newer one is a loss, which a build counts
         // ([`Vis::lost_since`]): built for, so the state served says so.
         for e in &gone {
@@ -4216,8 +4395,41 @@ impl Vis {
         Ok(next)
     }
 
+    /// [`Vis::source_acls`] of this state's `episodes`, counted as a build counts them: one per current version, under the
+    /// first source with a replaced version a row of it names, in table order.
+    fn source_acls_in(&self, episodes: &[RecordBatch]) -> HashMap<String, Vec<Vec<String>>> {
+        let replaced: HashSet<&str> = self.superseded.values().map(String::as_str).collect();
+        let mut counted: HashSet<&str> = HashSet::new();
+        let mut out: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+        for b in episodes {
+            let (commit, id, source) = (
+                string_column(b, "commit_id"),
+                string_column(b, "episode_id"),
+                string_column(b, "source"),
+            );
+            for i in 0..b.num_rows() {
+                let (e, s) = (id.value(i), source.value(i));
+                if !replaced.contains(s) || counted.contains(e) {
+                    continue;
+                }
+                let Some(acl) = self.acls.get(e) else {
+                    continue;
+                };
+                if !self.committed.contains(commit.value(i)) {
+                    continue;
+                }
+                counted.insert(e);
+                out.entry(s.to_string()).or_default().push(acl.clone());
+            }
+        }
+        out
+    }
+
     /// Takes episodes `gone`, which this state holds, out of what readers are served.
     fn let_go(&mut self, gone: &[&String]) {
+        if gone.iter().any(|e| self.is_forgotten(e)) {
+            self.forgotten_by = Arc::default();
+        }
         // Their ordinals, before the index forgets them.
         let ordinals: Vec<u32> = gone.iter().filter_map(|e| self.index.ordinal(e)).collect();
         self.acls = self.acls.without(gone.iter().copied());
@@ -4450,6 +4662,12 @@ impl Vis {
             ),
             (self.replaced_acls != full.replaced_acls, "replaced acls"),
             (self.replaced_aged != full.replaced_aged, "replaced aged"),
+            // Made as it is first asked for: one this state took from the last is what must agree.
+            (
+                self.forgotten_by.get().is_some()
+                    && self.forgotten_named() != full.forgotten_named(),
+                "forgotten by",
+            ),
         ]
         .into_iter()
         .find_map(|(differs, what)| differs.then(|| what.to_string()))
@@ -4532,6 +4750,8 @@ impl Vis {
             documents,
             kinds,
             kind_ordinals,
+            // Numbered by the index, whichever it took: made again.
+            forgotten_by: Arc::default(),
             retracted: part!(retracted),
             superseded: part!(superseded),
             revived: part!(revived),
@@ -4598,6 +4818,12 @@ impl Vis {
         {
             return Some("an episode retracted, forgotten or aged out");
         }
+        // Whatever episodes of it there are: what is logged of it may cite none.
+        if each_forgotten(&self.forgotten_sessions)
+            .any(|(of, by)| !holds_forgotten(&prev.forgotten_sessions, of, by))
+        {
+            return Some("a conversation forgotten whole");
+        }
         if prev
             .superseded
             .keys()
@@ -4651,11 +4877,7 @@ impl Vis {
     /// Whether an episode is gone for everyone: retracted, erased, or forgotten by its author (re-ACLed to
     /// [`FORGOTTEN`]). What rests on it (a logged answer, a run, feedback) goes with it.
     pub fn is_gone(&self, episode: &str) -> bool {
-        self.is_retracted(episode)
-            || self
-                .acls
-                .get(episode)
-                .is_none_or(|acl| acl.iter().all(|a| a == FORGOTTEN))
+        self.is_retracted(episode) || self.acls.get(episode).is_none_or(|acl| only_forgotten(acl))
     }
 
     /// Whether something took the episode away, as opposed to it not being known yet: a delete or a release, its
@@ -4667,11 +4889,75 @@ impl Vis {
             || self.is_forgotten(episode)
     }
 
+    /// Whether `person` forgot their `conversation` ([`conversation_of`]) whole ([`SESSION_FORGOTTEN`]).
+    pub fn forgot_conversation(&self, conversation: &str, person: &str) -> bool {
+        forgot(&self.forgotten_sessions, conversation, person)
+    }
+
+    /// Whether `person` forgot any conversation whole ([`Vis::forgot_conversation`]).
+    pub fn forgot_a_conversation(&self, person: &str) -> bool {
+        let person = directory::user_id(person);
+        each_forgotten(&self.forgotten_sessions).any(|(_, by)| by == person)
+    }
+
+    /// Whether anyone's conversation was forgotten whole ([`Vis::forgot_conversation`]).
+    pub fn forgot_conversations(&self) -> bool {
+        !self.forgotten_sessions.is_empty()
+    }
+
     /// Whether its author forgot the episode (re-ACLed to [`FORGOTTEN`]).
     pub fn is_forgotten(&self, episode: &str) -> bool {
         self.acls
             .get(episode)
-            .is_some_and(|acl| acl.iter().all(|a| a == FORGOTTEN))
+            .is_some_and(|acl| only_forgotten(acl))
+    }
+
+    /// The episodes their author forgot ([`Vis::is_forgotten`]) that `sayer` ([`Vis::episode_sayer`]) said.
+    pub fn forgotten_by(&self, sayer: u64) -> impl Iterator<Item = &str> {
+        let of = self.forgotten_index().sayer.get(&sayer);
+        of.into_iter().flatten().filter_map(|&o| self.index.at(o))
+    }
+
+    /// The episodes their author forgot, whoever they are, that are versions of a document under `prefix`, each with
+    /// that document.
+    pub fn forgotten_under(&self, prefix: &str) -> impl Iterator<Item = (&str, &str)> {
+        let documents = self.forgotten_index().document.range(prefix.to_string()..);
+        documents
+            .take_while(move |(d, _)| d.starts_with(prefix))
+            .flat_map(|(d, of)| of.iter().map(move |&o| (d.as_str(), o)))
+            .filter_map(|(d, o)| Some((d, self.index.at(o)?)))
+    }
+
+    /// [`Vis::forgotten_index`], each episode by its id: ordinals are a state's own.
+    fn forgotten_named(&self) -> ForgottenNamed<'_> {
+        let by = self.forgotten_index();
+        let named = |of: &[u32]| of.iter().filter_map(|&o| self.index.at(o)).collect();
+        (
+            by.sayer.iter().map(|(s, of)| (*s, named(of))).collect(),
+            (by.document.iter())
+                .map(|(d, of)| (d.as_str(), named(of)))
+                .collect(),
+        )
+    }
+
+    fn forgotten_index(&self) -> &ForgottenBy {
+        self.forgotten_by.get_or_init(|| {
+            let mut by = ForgottenBy::default();
+            for (e, o) in self.index.granted(FORGOTTEN) {
+                if !self.is_forgotten(e) {
+                    continue;
+                }
+                if let Some(sayer) = self.episode_sayer(e) {
+                    by.sayer.entry(sayer).or_default().push(o);
+                }
+                if let Some(d) = self.document_of(e) {
+                    by.document.entry(d.to_string()).or_default().push(o);
+                }
+            }
+            let of = by.sayer.values_mut().chain(by.document.values_mut());
+            of.for_each(Vec::shrink_to_fit);
+            shared::Counted::new(by)
+        })
     }
 
     /// Whether this state holds the episode at all, readable or not: one it doesn't may be committed since.
@@ -6608,6 +6894,8 @@ struct PendingCommit {
     leave_if_gone: bool,
     /// When its episodes arrived, where a delete of their source since then takes them ([`Store::commit_arrived`]).
     arrived: Option<Arrival>,
+    /// When it began, as the forgets of its org are told from it ([`forgets`]).
+    began: Option<i64>,
     /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
     capped: Option<workspace::CapReservation>,
     /// Its room under its workspace's caps, held until it settles.
@@ -6618,6 +6906,18 @@ struct PendingCommit {
     queued_at: Instant,
     /// The request it is for, if any: its slow line says when the leader began its batch and appended its rows.
     marks: Option<crate::phases::For>,
+}
+
+impl PendingCommit {
+    /// What it holds of people ([`forgets`]).
+    fn names(&self) -> forgets::Names<'_> {
+        forgets::Names {
+            actor: &self.actor,
+            people: &[],
+            episodes: &self.episodes,
+            facts: &self.facts,
+        }
+    }
 }
 
 /// A commit of a batch that says when it arrived: its id, its namespace, its episodes' sources and when.
@@ -6848,6 +7148,13 @@ struct DirState {
     /// When the read of the load holding `folded` began, while one does: a caller that asked at or before then waits
     /// for it, and one that asked after reads the table's snapshot on its own ([`Store::directory_probe`]).
     loading: std::sync::Mutex<Option<Instant>>,
+    /// One read of the directory at a time for those who need a change it doesn't hold yet ([`forgets`]).
+    reaching: tokio::sync::Mutex<()>,
+    /// Where the log stood at each load of late that found it moved, and when that load was kept, oldest first
+    /// ([`Store::stood_at`]).
+    stood: std::sync::Mutex<std::collections::VecDeque<(Instant, i64)>>,
+    /// The marks forgets left in the ledger ([`forgets`]).
+    marks: forgets::Marks,
     /// The last load's transient failure, when, and how long until the catalog is read again
     /// ([`retry::cooldown`]): meanwhile a load returns it at once rather than each request spending the quota.
     failed: std::sync::Mutex<Option<(Instant, Duration, String)>>,
@@ -7969,7 +8276,8 @@ impl Store {
         self.check_closures(scope, branch, &ends, &[]).await?;
         let commit_id = uuid::Uuid::new_v4().to_string();
         let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
-        self.write_episodes(&ns, &eps).await?;
+        self.with_texts(&ns, &eps, self.write_episodes(&ns, &eps))
+            .await?;
         let rows: Vec<Closure> = closures
             .iter()
             .map(|(f, t, e)| Closure {
@@ -8322,7 +8630,8 @@ impl Store {
         validate_write(episodes, &[])?;
         validate_write(narrowed, &[])?;
         // Taking memory away goes on in an org that may take no more ([`Store::change_acl_all`]).
-        let adds = narrowed.is_empty();
+        let marks = |e: &Episode| marks_forgotten(e.document.as_deref(), &e.source);
+        let adds = narrowed.is_empty() && !episodes.iter().all(marks);
         if adds && let Some(l) = crate::limits::write_gate(scope.org_name()) {
             return Err(l.into());
         }
@@ -8379,16 +8688,20 @@ impl Store {
                     .collect();
                 let table = self.write_target(&ns, EPISODES).await?;
                 let put = std::time::SystemTime::now();
-                let mut there = self.put_again(&table, narrowed).await?;
-                self.write_episodes_but(&ns, &rows, narrowed.len()).await?;
-                if !narrowed.is_empty() {
+                let write = async {
+                    let mut there = self.put_again(&table, narrowed).await?;
+                    self.write_episodes_but(&ns, &rows, narrowed.len()).await?;
+                    if narrowed.is_empty() {
+                        return Ok(false);
+                    }
                     if bodies_old(put) {
                         there = self.put_again(&table, narrowed).await?;
                     }
                     // An erasure that took one meanwhile took its body before it was put again: that goes too. One that
                     // comes later takes this commit's row and the body with it.
-                    erased = self.take_back(&ns, &commit, &table, &there).await? > 0;
-                }
+                    Ok(self.take_back(&ns, &commit, &table, &there).await? > 0)
+                };
+                erased = self.with_texts(&ns, &rows, write).await?;
                 written = true;
                 #[cfg(debug_assertions)]
                 if adds {
@@ -8404,7 +8717,7 @@ impl Store {
                 break Checked::Changed;
             }
             let landed = self
-                .append_ledger(&commit, scope, MAIN, actor, &|l: &Ledger| {
+                .append_ledger_for(&commit, scope, MAIN, actor, &[], episodes, &|l: &Ledger| {
                     let mut now = l.heads(MAIN);
                     now.sort();
                     if now != heads || loads::out_of_time() {
@@ -9199,6 +9512,7 @@ impl Store {
                             body: vec![],
                             recorded_at: first,
                             document: docs[i].clone(),
+                            conversation: None,
                         });
                 }
             }
@@ -9370,6 +9684,7 @@ impl Store {
                 request: crate::loads::is_request(),
                 leave_if_gone,
                 arrived,
+                began: self.place(),
             });
             !std::mem::replace(&mut g.leading, true)
         };
@@ -9909,10 +10224,12 @@ impl Store {
             // landed of it is read by no one.
             let mut ids = ids;
             // One whose source was deleted since it arrived is left out of the ledger, and the others land.
-            let hear = |id: &String, late: &HashSet<String>| match late.contains(id) {
-                true => Err(DeletedSince.to_string()),
-                false => Ok(()),
+            // So is one a forget refuses.
+            let hear = |id: &String, late: &HashMap<String, &'static str>| match late.get(id) {
+                Some(why) => Err(why.to_string()),
+                None => Ok(()),
             };
+            let first = ids.clone();
             let results: Vec<std::result::Result<(), String>> = match &result {
                 Err(e)
                     if e.contains(retry::OUTCOME_UNKNOWN)
@@ -9956,13 +10273,24 @@ impl Store {
                     r.as_ref().is_err_and(|e| {
                         !governance::OwnerApprovalRequired::is_message(e)
                             && *e != DeletedSince.to_string()
+                            && !forgets::is_refusal(e)
                     })
                 })
                 .count();
             if failed > 0 {
                 crate::metrics::STORE_COMMIT_FAILURES.inc_by(failed as u64);
             }
-            for ((mut p, id), result) in batch.into_iter().zip(ids).zip(results) {
+            let mut refused: HashMap<String, Vec<_>> = HashMap::new();
+            for (((mut p, id), result), first) in batch.into_iter().zip(ids).zip(results).zip(first)
+            {
+                // Refused for a forget: what it wrote goes before its caller hears, and holds no other commit up.
+                if let Err(why) = &result
+                    && forgets::is_refusal(why)
+                {
+                    let all = refused.entry(p.scope.namespace()).or_default();
+                    all.push((p, why.clone(), [first, id]));
+                    continue;
+                }
                 if let (Ok(()), Some(r)) = (&result, p.capped.take()) {
                     r.landed();
                 }
@@ -9979,6 +10307,29 @@ impl Store {
                 drop(p._workspace.take());
                 let _ = p.done.send(result.map(|_| id));
             }
+            for (ns, refused) in refused {
+                let store = self.clone();
+                tokio::spawn(async move {
+                    let commits: Vec<_> = refused
+                        .iter()
+                        .flat_map(|(p, _, ids)| ids.clone().map(|id| (id, p.episodes.clone())))
+                        .collect();
+                    let wrote = |t: &str| {
+                        refused.iter().any(|(p, ..)| match t {
+                            EPISODES => !p.episodes.is_empty(),
+                            FACTS => !p.facts.is_empty(),
+                            EXTRACTIONS => !p.extractions.is_empty(),
+                            _ => !p.closures.is_empty(),
+                        })
+                    };
+                    let mut tables = vec![EPISODES, FACTS, EXTRACTIONS, CLOSURES];
+                    tables.retain(|t| wrote(t));
+                    store.take_back_commits(&ns, &commits, &tables).await;
+                    for (p, why, _) in refused {
+                        let _ = p.done.send(Err(why));
+                    }
+                });
+            }
         }
     }
 
@@ -9990,7 +10341,7 @@ impl Store {
         batch: &[PendingCommit],
         ids: &[String],
         took: &mut CommitTimes,
-    ) -> Result<HashSet<String>> {
+    ) -> Result<HashMap<String, &'static str>> {
         type Rows<'a> = (
             Vec<(&'a str, &'a Episode)>,
             Vec<(&'a str, &'a Fact)>,
@@ -10005,18 +10356,25 @@ impl Store {
             e.2.extend(p.extractions.iter().map(|x| (id.as_str(), x)));
             e.3.extend(p.closures.iter().map(|x| (id.as_str(), x)));
         }
+        for (p, id) in batch.iter().zip(ids) {
+            self.written_to(&p.scope.namespace(), &[id.as_str()])
+                .await?;
+        }
         // Each table's append, timed: the slowest of the scopes' for each table.
         let slowest = std::sync::Mutex::new([Duration::ZERO; 4]);
         let at = Instant::now();
         futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| {
             let slowest = &slowest;
             async move {
-                tokio::try_join!(
-                    timed(slowest, 0, self.write_episodes(ns, eps)),
-                    timed(slowest, 1, self.write_facts(ns, fs)),
-                    timed(slowest, 2, self.write_extractions(ns, xs)),
-                    timed(slowest, 3, self.write_closure_rows(ns, cs))
-                )
+                let write = async {
+                    tokio::try_join!(
+                        timed(slowest, 0, self.write_episodes(ns, eps)),
+                        timed(slowest, 1, self.write_facts(ns, fs)),
+                        timed(slowest, 2, self.write_extractions(ns, xs)),
+                        timed(slowest, 3, self.write_closure_rows(ns, cs))
+                    )
+                };
+                self.with_texts(ns, eps, write).await
             }
         }))
         .await?;
@@ -10052,7 +10410,9 @@ impl Store {
                 ))
             })
             .collect();
-        let r = self.append_ledger_rows(&entries, &arrived).await;
+        let named: Vec<_> = batch.iter().map(|p| (p.began, p.names())).collect();
+        let r = self.append_ledger_rows(&entries, &named, &arrived).await;
+        WRITTEN_TO.lock().unwrap().retain(|c, _| !ids.contains(c));
         took.ledger = at.elapsed();
         r
     }
@@ -10060,14 +10420,16 @@ impl Store {
     /// Append several commits' ledger rows in one compare-and-set. Within the batch, each
     /// (scope, branch)'s rows form a chain: the first names the current heads, each next one
     /// the previous row. Of those that say when they `arrived`, one whose source was deleted since is left out: no
-    /// ledger row names it, so no one reads its rows. Returns the ids of those.
+    /// ledger row names it, so no one reads its rows. So is one that a forget since it began refuses, by what it holds
+    /// of people (`named`, beside `entries`: [`forgets`]). Returns the ids of those, with why.
     async fn append_ledger_rows(
         &self,
         entries: &[(&str, String, &str, &str, &Scope)],
+        named: &[(Option<i64>, forgets::Names<'_>)],
         arrived: &[Arrived<'_>],
-    ) -> Result<HashSet<String>> {
+    ) -> Result<HashMap<String, &'static str>> {
         let started = Instant::now();
-        let (all, mut late) = (entries, HashSet::new());
+        let (all, mut late) = (entries, HashMap::new());
         // Per scope: its ledger when its deletes were last looked at below.
         let mut looked: HashMap<&str, [u8; 32]> = HashMap::new();
         // Where a slow append went ([`LedgerSteps`]), said once it lands or fails.
@@ -10109,14 +10471,22 @@ impl Store {
                 let last = last_deletes(&deletes_in(&rows, |s| of.contains(s)), &ledgers[ns]);
                 for (id, _, sources, at) in its() {
                     if sources.iter().any(|s| at.before(s, last.get(*s).copied())) {
-                        late.insert(id.to_string());
+                        late.insert(id.to_string(), DELETED_SINCE);
                     }
                 }
                 looked.insert(ns, ledgers[ns].fingerprint());
             }
+            let mut unread = false;
+            for ((id, _, _, _, scope), (began, names)) in all.iter().zip(named) {
+                let refused =
+                    self.refused_for_forgotten(scope, &snap.rows, *began, *names, &mut unread);
+                if let Some(why) = Box::pin(refused).await {
+                    late.insert(id.to_string(), why);
+                }
+            }
             let kept: Vec<_> = all
                 .iter()
-                .filter(|e| !late.contains(e.0))
+                .filter(|e| !late.contains_key(e.0))
                 .cloned()
                 .collect();
             let entries = kept.as_slice();
@@ -10225,6 +10595,9 @@ impl Store {
                     }
                     checked?;
                 }
+                if *branch == MAIN {
+                    self.same_memory(ns, id)?;
+                }
                 // Later rows in this atomic batch are checked against its earlier rows too: on a copy of the scope's
                 // ledger of its own, when a later one is in the same scope.
                 if entries[k + 1..].iter().any(|e| e.1 == *ns) {
@@ -10264,6 +10637,8 @@ impl Store {
             let passed_now: HashMap<String, [u8; 32]> =
                 prints.iter().map(|(ns, p)| (ns.to_string(), *p)).collect();
             let at = Instant::now();
+            #[cfg(debug_assertions)]
+            pause_here("pause_before_ledger").await?;
             let appended = self
                 .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
                 .await;
@@ -10703,7 +11078,9 @@ impl Store {
         )
         .without_text_index();
         record.occurred_at = now;
-        self.write_episodes(&ns, &[(id, &record)]).await?;
+        let row = [(id, &record)];
+        self.with_texts(&ns, &row, self.write_episodes(&ns, &row))
+            .await?;
         let rows: Vec<Closure> = ends
             .iter()
             .map(|(f, t)| Closure {
@@ -10734,8 +11111,123 @@ impl Store {
         let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
         let fs: Vec<(&str, &Fact)> = facts.iter().map(|f| (commit_id.as_str(), f)).collect();
         // Episodes and facts are independent until the ledger row, so write them concurrently.
-        tokio::try_join!(self.write_episodes(&ns, &eps), self.write_facts(&ns, &fs))?;
+        let write =
+            async { tokio::try_join!(self.write_episodes(&ns, &eps), self.write_facts(&ns, &fs)) };
+        self.with_texts(&ns, &eps, write).await?;
         Ok(commit_id)
+    }
+
+    /// Before the rows of `commits` are written: which memory of the name `ns` they go to ([`WRITTEN_TO`]), as this
+    /// server holds it.
+    async fn written_to(&self, ns: &str, commits: &[&str]) -> Result<()> {
+        let known = |c: &&str| WRITTEN_TO.lock().unwrap().contains_key(*c);
+        if commits.iter().all(known) {
+            return Ok(());
+        }
+        self.side_rows(ns, governance::TABLE).await?;
+        let Some(memory) = self.memory_of(ns) else {
+            return Ok(());
+        };
+        let mut to = WRITTEN_TO.lock().unwrap();
+        if to.len() >= WRITTEN_TO_MAX {
+            to.clear();
+        }
+        for c in commits {
+            to.entry(c.to_string()).or_insert(memory);
+        }
+        Ok(())
+    }
+
+    /// The memory `ns` names, by its governance table as last read here.
+    fn memory_of(&self, ns: &str) -> Option<uuid::Uuid> {
+        let entries = self.cache.entries.lock().unwrap();
+        let e = entries.get(&format!("{ns}.{}", governance::TABLE))?;
+        Some(e.snap.table.metadata().uuid())
+    }
+
+    /// An error if the memory the rows of `commit` were written to is another now, deleted and made again under its
+    /// name: its rows went with it, and nothing of it is the new one's. Asked once the commit's owner check has read the
+    /// governance table as it is now, on the ledger the commit is appended to: a delete takes the org's rows out of the
+    /// ledger, so one that comes later is a lost compare-and-set, and this is asked again. It can't tell for the first
+    /// commit an org ever makes, which has no row there yet.
+    fn same_memory(&self, ns: &str, commit: &str) -> Result<()> {
+        let to = WRITTEN_TO.lock().unwrap().get(commit).copied();
+        if let (Some(to), Some(now)) = (to, self.memory_of(ns))
+            && to != now
+        {
+            MADE_AGAIN.lock().unwrap().insert(ns.into(), Instant::now());
+            anyhow::bail!(retry::MADE_AGAIN);
+        }
+        Ok(())
+    }
+
+    /// `write`, which puts the texts of `rows` in the episodes of `ns`. Failed, and the namespace gone from the catalog
+    /// by then (a delete of the org or the team took it), those texts go too: no table names them. After any other
+    /// failure they stay, with only the table missing too: it may be renamed aside, and its records with it. They stay as
+    /// well where the memory was made again meanwhile: its own records may share them, and they go with its folder.
+    async fn with_texts<T>(
+        &self,
+        ns: &str,
+        rows: &[(&str, &Episode)],
+        write: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if rows.is_empty() {
+            return write.await;
+        }
+        let table = self.write_target(ns, EPISODES).await?;
+        let wrote = write.await;
+        if wrote.is_err()
+            && let Err(e) = self.texts_of_a_gone_memory(ns, &table, rows).await
+        {
+            eprintln!("the texts of a commit to {ns} that failed may stay in storage: {e:#}");
+        }
+        wrote
+    }
+
+    async fn texts_of_a_gone_memory(
+        &self,
+        ns: &str,
+        table: &Table,
+        rows: &[(&str, &Episode)],
+    ) -> Result<()> {
+        let catalog = self.catalog();
+        if !is_gone(&*catalog, table).await? {
+            if let Ok(now) = catalog.load_table(table.identifier()).await
+                && now.metadata().uuid() != table.metadata().uuid()
+            {
+                eprintln!(
+                    "{} texts of a commit to {ns}, made again meanwhile, stay in its folder until it is deleted",
+                    rows.len()
+                );
+            }
+            return Ok(());
+        }
+        let mut texts = vec![];
+        for (_, e) in rows {
+            let path = body_path(table, &e.episode_id);
+            // One stored before this commit comes without its text.
+            let text = match e.body.is_empty() && table.file_io().exists(&path).await? {
+                true => table.file_io().new_input(&path)?.read().await?,
+                false => Bytes::from(e.body.clone()),
+            };
+            bodies::forget(&path);
+            with_retries(|| async { Ok(table.file_io().delete(&path).await?) }).await?;
+            texts.push((path, text));
+        }
+        // Made again between the two, with the same record in it: its text is put back.
+        if !is_gone(&*catalog, table).await? {
+            for (path, text) in texts.into_iter().filter(|(_, t)| !t.is_empty()) {
+                with_retries(|| async {
+                    Ok(table
+                        .file_io()
+                        .new_output(&path)?
+                        .write(text.clone())
+                        .await?)
+                })
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn write_episodes(&self, ns: &str, rows: &[(&str, &Episode)]) -> Result<()> {
@@ -10752,9 +11244,13 @@ impl Store {
     ) -> Result<()> {
         let episodes: Vec<&Episode> = rows.iter().map(|(_, e)| *e).collect();
         if !episodes.is_empty() {
+            let ids: Vec<&str> = rows.iter().map(|(c, _)| *c).collect();
+            self.written_to(ns, &ids).await?;
             let table = self.write_target(ns, EPISODES).await?;
             let own = episodes.len() - stored;
             let put = std::time::SystemTime::now();
+            #[cfg(debug_assertions)]
+            pause_here("pause_before_bodies").await?;
             write_bodies(&table, &episodes[..own]).await?;
             let col = |f: fn(&Episode) -> String| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(episodes.iter().map(|e| f(e))))
@@ -10791,6 +11287,12 @@ impl Store {
                             .iter()
                             .map(|e| e.document.as_deref())
                             .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    "conversation",
+                    Arc::new(StringArray::from_iter(
+                        episodes.iter().map(|e| e.conversation.as_deref()),
                     )),
                 ),
             ];
@@ -11092,6 +11594,8 @@ impl Store {
     async fn write_facts(&self, ns: &str, rows: &[(&str, &Fact)]) -> Result<()> {
         let facts: Vec<&Fact> = rows.iter().map(|(_, f)| *f).collect();
         if !facts.is_empty() {
+            #[cfg(debug_assertions)]
+            pause_here("pause_before_bodies").await?;
             let table = self.write_target(ns, FACTS).await?;
             let n = facts.len();
             let col = |g: fn(&Fact) -> String| -> ArrayRef {
@@ -11185,16 +11689,57 @@ impl Store {
         actor: &str,
         parents_of: &(dyn Fn(&Ledger) -> Result<Vec<String>> + Send + Sync),
     ) -> Result<()> {
+        self.append_ledger_for(commit_id, scope, branch, actor, &[], &[], parents_of)
+            .await
+    }
+
+    /// [`Store::append_ledger`] of a commit that holds something of `people`, and `episodes`. One a forget since it began
+    /// refuses ([`forgets`]) takes its rows and texts back.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_ledger_for(
+        &self,
+        commit_id: &str,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        people: &[String],
+        episodes: &[Episode],
+        parents_of: &(dyn Fn(&Ledger) -> Result<Vec<String>> + Send + Sync),
+    ) -> Result<()> {
         let _writes = RequestWrites::to(scope);
+        let began = self.place();
+        let names = forgets::Names {
+            actor,
+            people,
+            episodes,
+            facts: &[],
+        };
         let ns = scope.namespace();
         let started = Instant::now();
         for attempt in 0u32.. {
             let snap = self.ledger_now().await?;
+            let mut unread = false;
+            let refused = self.refused_for_forgotten(scope, &snap.rows, began, names, &mut unread);
+            if let Some(why) = Box::pin(refused).await {
+                let (store, commits) = (
+                    self.clone(),
+                    [(commit_id.to_string(), Arc::<[Episode]>::from(episodes))],
+                );
+                let taken = tokio::spawn(async move {
+                    // Whatever is committed so writes rows in one of these.
+                    let tables = [EPISODES, QA_LOG, FEEDBACK, QUOTES, RETRACTIONS];
+                    let had = usize::from(commits[0].1.is_empty());
+                    Box::pin(store.take_back_commits(&ns, &commits, &tables[had..])).await;
+                });
+                let _ = taken.await;
+                return Err(retry::heard(anyhow::anyhow!(why)));
+            }
             let ledger = self.ledger_at(&ns, &snap.rows).await;
             let parents = parents_of(&ledger)?;
             if branch == MAIN {
                 self.authorize_publication(scope, commit_id, &parents, &ledger)
                     .await?;
+                self.same_memory(&ns, commit_id)?;
             }
             let latest_parent = parents
                 .iter()
@@ -11211,12 +11756,15 @@ impl Store {
                 ("recorded_at", ts([Some(recorded)])),
                 ("parents", s(&parents.join(","))),
             ];
+            #[cfg(debug_assertions)]
+            pause_here("pause_before_ledger").await?;
             match self
                 .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
                 .await
             {
                 Ok(()) => {
                     note_ledger_wait(started);
+                    WRITTEN_TO.lock().unwrap().remove(commit_id);
                     return Ok(());
                 }
                 // A lost race, or the ledger renamed aside by a rewrite under this commit.
@@ -12059,6 +12607,15 @@ impl Store {
     /// Keep `fold` as this server's directory (`folded` is held by the caller), and publish it to readers that
     /// don't take that lock.
     fn keep_directory(&self, held: &mut Option<HeldFold>, fold: HeldFold) {
+        {
+            let mut stood = self.dir.stood.lock().unwrap();
+            if stood.back().is_none_or(|(_, at)| *at < fold.2.last_at) {
+                stood.push_back((Instant::now(), fold.2.last_at));
+                if stood.len() > 256 {
+                    stood.pop_front();
+                }
+            }
+        }
         *self.dir.latest.lock().unwrap() = Some(fold.clone());
         *held = Some(fold);
     }
@@ -13937,6 +14494,7 @@ impl Store {
                 documents: shared::shared(documents),
                 kinds: kinds.into(),
                 kind_ordinals: Arc::default(),
+                forgotten_by: Arc::default(),
                 retracted: shared::shared(retracted),
                 superseded: shared::shared(superseded),
                 revived: shared::shared(revived),
@@ -14240,14 +14798,15 @@ impl Store {
         read
     }
 
-    /// The episodes of `scope` a forget wrote a row for, on whichever server, of those whose document `of` accepts:
-    /// one catalog read, and no visibility state built. A forget writes its rows before its commit, so an episode here
-    /// may not be forgotten (yet), and one not here isn't. `since`: a read begun by then or later will do.
+    /// The episodes of `scope` a forget wrote a row for, on whichever server, of those whose source and
+    /// document `of` accepts: one catalog read, and no visibility state built. A forget writes its rows before its
+    /// commit, so an episode here may not be forgotten (yet), and one not here isn't. `since`: a read begun by then or
+    /// later will do.
     pub async fn forget_rows_now(
         &self,
         scope: &Scope,
         since: Option<Instant>,
-        of: impl Fn(&str) -> bool,
+        of: impl Fn(&str, Option<&str>) -> bool,
     ) -> Result<HashSet<String>> {
         let ns = scope.namespace();
         let held = since.and_then(|since| {
@@ -14261,25 +14820,26 @@ impl Store {
         };
         let mut found = HashSet::new();
         for b in rows.iter() {
-            let (Some(id), Some(acl)) = (text_of(b, "episode_id"), text_of(b, "acl")) else {
-                anyhow::bail!("episodes have no episode_id or acl");
-            };
+            let of_row = |c: &str| text_of(b, c).with_context(|| format!("episodes have no {c}"));
+            let (id, acl, source) = (of_row("episode_id")?, of_row("acl")?, of_row("source")?);
             // None in a batch from before episodes had documents.
-            let Some(document) = text_of(b, "document") else {
-                continue;
+            let document = text_of(b, "document");
+            let document = |i: usize| {
+                let d = document.as_ref().filter(|d| !d.is_null(i));
+                d.map(|d| d.value(i))
             };
             found.extend(
                 (0..b.num_rows())
                     .filter(|&i| acl.value(i) == FORGOTTEN)
-                    .filter(|&i| !document.is_null(i) && of(document.value(i)))
+                    .filter(|&i| of(source.value(i), document(i)))
                     .map(|i| id.value(i).to_string()),
             );
         }
         Ok(found)
     }
 
-    /// Those of episodes `ids` their author has forgotten by now, on whichever server: read before what was made from
-    /// them is written. One catalog read, of the scope's episodes, where none was: a forget writes a row there before
+    /// Those of episodes `ids` their author has forgotten by now, on whichever server, each by itself or with all of its
+    /// session: read before what was made from them is written. One catalog read, of the scope's episodes, where none was: a forget writes a row there before
     /// it commits. A second, of the ledger, only where one of `ids` has such a row, to tell whether it was committed.
     pub async fn forgotten_now(&self, scope: &Scope, ids: &[String]) -> Result<HashSet<String>> {
         if ids.is_empty() {
@@ -14303,20 +14863,27 @@ impl Store {
         ids: &[String],
     ) -> Result<HashSet<String>> {
         let asked: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        // The sessions a forget wrote it takes whole: a record of one says no more of it itself.
+        let whole = forgotten_sessions(rows, &|_, _| true);
         let mut found = HashSet::new();
         for b in rows.iter() {
             let col = |c: &str| text(b, c).with_context(|| format!("episodes have no {c}"));
-            let (id, acl) = (col("episode_id")?, col("acl")?);
+            let (id, acl, source) = (col("episode_id")?, col("acl")?, col("source")?);
             found.extend(
                 (0..b.num_rows())
-                    .filter(|&i| acl.value(i) == FORGOTTEN && asked.contains(id.value(i)))
+                    .filter(|&i| asked.contains(id.value(i)))
+                    .filter(|&i| {
+                        acl.value(i) == FORGOTTEN
+                            || in_forgotten(&whole, conversation(b, i), source.value(i))
+                    })
                     .map(|i| id.value(i).to_string()),
             );
         }
         if !found.is_empty() {
             self.side_rows_now(SYSTEM_NS, LEDGER).await?;
             let vis = self.visibility(scope, MAIN).await?;
-            found.retain(|e| vis.is_forgotten(e));
+            let whole = of_sessions(rows, &vis.forgotten_sessions);
+            found.retain(|e| vis.is_forgotten(e) || whole.contains(e));
         }
         Ok(found)
     }
@@ -15186,7 +15753,8 @@ impl Store {
             .filter(|id| vis.superseded().contains_key(*id))
             .collect();
         let mut newest: HashMap<String, Episode> = HashMap::new();
-        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+        let rows = self.rows(&ns, EPISODES).await?.rows;
+        for b in rows.iter() {
             let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
             let rows: Vec<usize> = (0..b.num_rows())
                 .filter(|i| wanted.contains(&id[*i]) && vis.committed.contains(&commit[*i]))
@@ -15196,10 +15764,11 @@ impl Store {
             }
             let (source, have) = (strings(b, "source"), strings(b, "acl"));
             let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
-            let (about, indexed, document) = (
+            let (about, indexed, document, conversation) = (
                 optional_strings(b, "about"),
                 optional_bools(b, "index_text"),
                 optional_strings(b, "document"),
+                optional_strings(b, "conversation"),
             );
             for i in rows {
                 let at = at[i].unwrap_or(i64::MIN);
@@ -15221,11 +15790,12 @@ impl Store {
                         body: vec![],
                         recorded_at: Some(at),
                         document: document[i].clone(),
+                        conversation: conversation[i].clone(),
                     },
                 );
             }
         }
-        Ok(newest)
+        Ok(naming_conversations(newest, &rows, &vis))
     }
 
     /// Each committed, unretracted episode's newest row on main (its current source, time, subjects and
@@ -15299,10 +15869,11 @@ impl Store {
                 strings(b, "acl"),
             );
             let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
-            let (about, indexed, document) = (
+            let (about, indexed, document, conversation) = (
                 optional_strings(b, "about"),
                 optional_bools(b, "index_text"),
                 optional_strings(b, "document"),
+                optional_strings(b, "conversation"),
             );
             for i in rows {
                 let at = at[i].unwrap_or(i64::MIN);
@@ -15319,6 +15890,7 @@ impl Store {
                     body: vec![],
                     recorded_at: Some(at),
                     document: document[i].clone(),
+                    conversation: conversation[i].clone(),
                 };
                 match newest.get_mut(&id[i]) {
                     Some((seen, _)) if *seen > at => {}
@@ -15335,11 +15907,11 @@ impl Store {
                 }
             }
         }
-        Ok(newest
-            .into_iter()
+        let newest = (newest.into_iter())
             .map(|(id, (_, e))| (id, e))
             .filter(|(_, e)| keep(&e.source, e.document.as_deref()))
-            .collect())
+            .collect();
+        Ok(naming_conversations(newest, &snap.rows, vis))
     }
 
     /// What of `held` (stored episodes under a new ACL, refused as letting others read what an entity's owners
@@ -17152,6 +17724,8 @@ fn episodes_schema() -> Result<Schema> {
         ("index_text", false, PrimitiveType::Boolean),
         // The document this episode is a version of; null for records without versions.
         ("document", false, PrimitiveType::String),
+        // The agent's conversation it is a record of; null where its document says it, or it is of none.
+        ("conversation", false, PrimitiveType::String),
     ])
 }
 
@@ -17243,9 +17817,11 @@ impl Arrival {
 #[derive(Debug)]
 struct DeletedSince;
 
+const DELETED_SINCE: &str = "its source was deleted after it arrived: not committed";
+
 impl std::fmt::Display for DeletedSince {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("its source was deleted after it arrived: not committed")
+        f.write_str(DELETED_SINCE)
     }
 }
 
@@ -17965,6 +18541,14 @@ impl Written {
 static MADE_AGAIN: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// The memory each commit under way here writes its rows to ([`Store::same_memory`]), by the uuid of its governance
+/// table, which every commit to main reads again before its ledger row.
+static WRITTEN_TO: std::sync::LazyLock<Mutex<HashMap<String, uuid::Uuid>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Most commits [`WRITTEN_TO`] remembers; past it, it starts again.
+const WRITTEN_TO_MAX: usize = 10_000;
+
 fn made_again_since(ns: &str, at: Instant) -> bool {
     MADE_AGAIN.lock().unwrap().get(ns).is_some_and(|m| *m >= at)
 }
@@ -17972,37 +18556,62 @@ fn made_again_since(ns: &str, at: Instant) -> bool {
 /// Commit `parts`, written for `table`, as one append ([`appended`]'s commit and its retries). One that fails with every
 /// try refused for sure deletes its files: nothing names them, and a forget or a purge can't reach them. They stay when
 /// a try may have landed: after a lost answer, or refused when the table can't tell ([`shows_all_since`], [`named_since`]).
+/// With the namespace gone from the catalog they go whatever the tries say, and every try's manifest with them.
 async fn commit_files(
     catalog: &dyn Catalog,
     table: &Table,
     mut parts: Vec<Written>,
     on_conflict: OnConflict,
 ) -> Result<Table> {
-    let mut unsure = false;
-    let done = commit_tries(catalog, table, &mut parts, on_conflict, &mut unsure).await;
-    if done.is_err() && !unsure {
-        for p in &parts {
-            p.delete(table).await;
+    let (mut unsure, mut manifests) = (false, vec![]);
+    let done = commit_tries(
+        catalog,
+        table,
+        &mut parts,
+        on_conflict,
+        &mut unsure,
+        &mut manifests,
+    )
+    .await;
+    if done.is_err() {
+        let gone = is_gone(catalog, table).await.unwrap_or(false);
+        if gone || !unsure {
+            for p in &parts {
+                p.delete(table).await;
+            }
+        }
+        if gone {
+            for m in &manifests {
+                let _ = table.file_io().delete(m).await;
+            }
         }
     }
     done.map_err(retry::heard)
 }
 
-/// [`commit_files`]' tries. `unsure`: whether one may have landed.
+/// Whether the memory `table` is of was deleted: the catalog, asked now, says it has no such namespace. A table missing
+/// from a namespace that is there proves nothing: one renamed aside is put back. An error where the catalog can't say.
+async fn is_gone(catalog: &dyn Catalog, table: &Table) -> Result<bool> {
+    Ok(!catalog
+        .namespace_exists(table.identifier().namespace())
+        .await?)
+}
+
+/// [`commit_files`]' tries. `unsure`: whether one may have landed. `manifests`: the one each try wrote; one the table
+/// names shows that the append landed.
 async fn commit_tries(
     catalog: &dyn Catalog,
     table: &Table,
     parts: &mut [Written],
     on_conflict: OnConflict,
     unsure: &mut bool,
+    manifests: &mut Vec<String>,
 ) -> Result<Table> {
     // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
     // the table still has (not only the current one: a rewrite may have replaced it since).
     let append_id = uuid::Uuid::new_v4().to_string();
     let props = HashMap::from([(APPEND_ID_PROP.to_string(), append_id.clone())]);
     let uuid = table.metadata().uuid();
-    // The manifest each try wrote: one the table names shows that the append landed.
-    let mut manifests: Vec<String> = vec![];
     // Whether a try that was sent may have landed, or land yet.
     let mut open = false;
     let load = || async { Ok(catalog.load_table(table.identifier()).await?) };
@@ -18102,7 +18711,7 @@ async fn commit_tries(
         }
         let landed = match shows_all_since(&fresh, &table) {
             true => Some(false),
-            false => named_since(&fresh, &table, &manifests).await,
+            false => named_since(&fresh, &table, manifests).await,
         };
         if landed == Some(true) {
             return Ok(fresh);
@@ -20015,7 +20624,7 @@ pub(crate) mod bodies {
 
 /// Tests: waits here while the file that `AMPUP_MEMORY_TEST` gives `key` is there, having said so in one beside it.
 #[cfg(debug_assertions)]
-pub(crate) async fn pause_here(key: &str) -> Result<()> {
+pub async fn pause_here(key: &str) -> Result<()> {
     if let Some(f) = settings::test(key).map(std::path::PathBuf::from)
         && f.exists()
     {
@@ -20089,10 +20698,11 @@ fn newest_episodes(rows: &[RecordBatch], vis: &Vis) -> HashMap<String, Episode> 
             strings(b, "acl"),
         );
         let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
-        let (about, indexed, document) = (
+        let (about, indexed, document, conversation) = (
             optional_strings(b, "about"),
             optional_bools(b, "index_text"),
             optional_strings(b, "document"),
+            optional_strings(b, "conversation"),
         );
         for i in 0..b.num_rows() {
             let at = at[i].unwrap_or(i64::MIN);
@@ -20110,6 +20720,7 @@ fn newest_episodes(rows: &[RecordBatch], vis: &Vis) -> HashMap<String, Episode> 
                 body: vec![],
                 recorded_at: Some(at),
                 document: document[i].clone(),
+                conversation: conversation[i].clone(),
             };
             match newest.get_mut(&id[i]) {
                 Some((seen, _)) if *seen > at => {}
@@ -20127,7 +20738,35 @@ fn newest_episodes(rows: &[RecordBatch], vis: &Vis) -> HashMap<String, Episode> 
             }
         }
     }
-    newest.into_iter().map(|(id, (_, e))| (id, e)).collect()
+    let newest = newest.into_iter().map(|(id, (_, e))| (id, e)).collect();
+    naming_conversations(newest, rows, vis)
+}
+
+/// `newest` (each episode's newest row among `rows`), each with the conversation any committed row of it names: a server
+/// from before the column wrote its newest without it, and what is written from that row keeps it.
+fn naming_conversations(
+    mut newest: HashMap<String, Episode>,
+    rows: &[RecordBatch],
+    vis: &Vis,
+) -> HashMap<String, Episode> {
+    for b in rows {
+        let Some(of) = text_of(b, "conversation") else {
+            continue;
+        };
+        let (commit, id) = (
+            string_column(b, "commit_id"),
+            string_column(b, "episode_id"),
+        );
+        for i in (0..b.num_rows()).filter(|&i| !of.is_null(i)) {
+            if let Some(e) = newest.get_mut(id.value(i))
+                && e.conversation.is_none()
+                && vis.committed.contains(commit.value(i))
+            {
+                e.conversation = Some(of.value(i).to_string());
+            }
+        }
+    }
+    newest
 }
 
 /// Facts rows of a batch as (commit id, fact). `sources` names the source-episodes column,

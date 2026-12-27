@@ -314,7 +314,7 @@ struct LogOrg(Option<String>);
 impl LogOrg {
     fn of(scope: &Scope) -> LogOrg {
         let was = crate::log_org::current();
-        crate::log_org::set(scope.org_name());
+        crate::log_org::turn(scope.org_name());
         LogOrg(was)
     }
 }
@@ -2888,7 +2888,7 @@ async fn listen(
         let state = state.clone();
         let answering = answering.clone();
         let mut closing = state.closing.subscribe();
-        tokio::spawn(async move {
+        crate::log_org::spawn(async move {
             let _held = held;
             let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
                 let state = state.clone();
@@ -3019,6 +3019,14 @@ async fn listen(
                                                         "ampup.trace.route",
                                                         route,
                                                     );
+                                                    let store =
+                                                        state.store.read().unwrap().clone();
+                                                    // Read before it is signed in, so never newer than what lets it in.
+                                                    if !probe
+                                                        && let Ok(f) = store.directory_behind().await
+                                                    {
+                                                        crate::log_org::asked(f.last_at);
+                                                    }
                                                     crate::one_state_per_request(
                                                         crate::lagging_past_endings(
                                                             false,
@@ -3048,7 +3056,13 @@ async fn listen(
                                             }
                                             // So is a save that only sending it again settles.
                                             (Ok(r), None) if r.status().is_server_error() => {
-                                                Ok(again.map_or(r, send_again_reply))
+                                                Ok(match again {
+                                                    None => r,
+                                                    Some(why) if why == crate::retry::FORGOTTEN => {
+                                                        Response::builder().status(StatusCode::FORBIDDEN).header("content-type", "application/json").body(Full::new(Bytes::from(json!({"error": why}).to_string()))).unwrap()
+                                                    }
+                                                    Some(why) => send_again_reply(why),
+                                                })
                                             }
                                             (r, _) => r,
                                         }
@@ -6364,7 +6378,8 @@ const DREAM_HELD: Duration = Duration::from_secs(600);
 /// directory that holds memory, so an org nobody has selected since still gets its new episodes read.
 /// Workspaces past their time to live and orgs being purged are left out. A server that identifies no one
 /// takes nothing from the directory (it serves its own scope), except its live workspaces with
-/// `--workspaces`. Each round starts one scope further along, so no org is always last.
+/// `--workspaces`. The first round goes over the scopes last written to first; each after it starts one scope
+/// further along, so no org is always last.
 ///
 /// Only scopes with something to go over: one nothing was ever committed to (in the ledger, which every server
 /// reads anyway) is left out without a catalog read, and so is one this loop went over and found nothing left
@@ -6713,6 +6728,12 @@ impl ScopeWalk {
         // Forgotten once gone from the directory, or changed: a new org of a deleted one's name starts over.
         self.quiet
             .retain(|s, (v, _)| handed.get(s).is_some_and(|(now, _)| now == v));
+        if self.seen.is_empty() {
+            // The first round after a start goes over every scope, which takes tens of minutes where there are many:
+            // the ones last written to first, as that is where people wait for what a session taught.
+            scopes.sort_by_key(|s| std::cmp::Reverse(versions.get(&s.namespace()).map(|v| v.1)));
+            self.round = 0;
+        }
         self.seen = handed;
         self.left_out = before - scopes.len();
         WALKS.lock().unwrap().insert(
@@ -7141,6 +7162,19 @@ async fn ingest_traces(
     let sessions = {
         let store = state.store.read().unwrap().clone();
         let vis = store.visibility(scope, crate::MAIN).await?;
+        // Of a conversation its person forgot whole, nothing more: theirs is what its spans name them in, or what their own
+        // key (or they themselves) sent, as the forget takes them ([`crate::otel::session_copies`]).
+        if vis.forgot_conversations() {
+            let sender = key.map_or(Some(actor), |k| k.owner.as_deref());
+            decoded.without_forgotten(|session, named| {
+                let of = memstore_core::conversation_of(Some("claude-code"), Some(session), "");
+                let of = of.unwrap_or_default();
+                [named, sender]
+                    .iter()
+                    .flatten()
+                    .any(|who| vis.forgot_conversation(&of, who))
+            });
+        }
         let readers: HashSet<&String> = meta.readers.iter().collect();
         // Each session's episodes under its prefix, oldest first, still read by exactly these readers.
         let candidates: Vec<(String, Vec<String>)> = decoded
@@ -9110,10 +9144,9 @@ async fn handle(
                 let head = (method.clone(), uri.clone(), headers.clone());
                 let (state, who, via, req) = (state.clone(), who.clone(), via.clone(), req.clone());
                 // In a task of its own: a caller that hangs up leaves no org out.
-                let everywhere =
-                    tokio::spawn(
-                        async move { forget_everywhere(&state, &who, &via, &req, head).await },
-                    );
+                let everywhere = crate::log_org::spawn(async move {
+                    forget_everywhere(&state, &who, &via, &req, head).await
+                });
                 return Ok(everywhere.await.unwrap_or_else(|e| {
                     eprintln!("forget in every org: stopped: {e}");
                     json_reply(
@@ -10524,6 +10557,14 @@ async fn handle(
             Writes::Inbox => remember(&state, &who, &args)
                 .await
                 .map(|m| json!({"queued": true, "message": m})),
+            // A hook's note of a conversation its person forgot whole is not kept, and not sent again.
+            _ if forgotten_note(&store, &scope, &who, &args)
+                .await
+                .unwrap_or_default() =>
+            {
+                Ok(json!({"episode_id": null, "forgotten": true, "scope": scope.to_string(),
+                          "why": crate::sessions::FORGOTTEN_WHOLE}))
+            }
             _ => commit_note_counted(&state, &store, &scope, &who, &args, false, None, vec![])
                 .await
                 .map(|(id, readers, redacted)| {
@@ -11838,7 +11879,8 @@ async fn handle(
                         without_unkept(&store, &scope, &who, Some(id), &args, (came, None)).await;
                     if unkept {
                         served["forgotten"] = json!(true);
-                        served["why"] = json!(crate::sessions::NOT_KEPT);
+                        let why = crate::sessions::unkept_why(&store, &scope, &who, Some(id));
+                        served["why"] = json!(why.await);
                     }
                     let suggestions =
                         public_suggestions(&store, &scope, &who, Some(id), &args).await;
@@ -13556,20 +13598,22 @@ async fn select_scope(
     let lagging = store
         .directory_age()
         .is_none_or(|a| a >= store.max_staleness());
-    let mut dir = crate::people::directory::Directory::behind(&store).await?;
+    let mut read = store.directory_behind().await?;
     // A team the caller's org reads (its `reads` setting) opens to them too, read only (`reads_only`, below in
     // `handle`): what they find of it through the org is theirs to open where it lives.
-    let scope = match dir.resolve_reading(who.user(), via, org, team) {
+    let scope = match read.dir.resolve_reading(who.user(), via, org, team) {
         Ok(s) => s,
         Err(_) if lagging => {
-            dir = crate::people::directory::Directory::load(&store).await?;
-            dir.resolve_reading(who.user(), via, org, team)?
+            read = store.directory().await?;
+            read.dir.resolve_reading(who.user(), via, org, team)?
         }
         Err(e) => return Err(e),
     };
+    // What it writes began with the directory that let it in: one invited again since the request came may write.
+    crate::log_org::asked(read.last_at);
     if let Some(ws) = scope
         .org_name()
-        .and_then(|o| crate::workspace::spec_of(&dir, o))
+        .and_then(|o| crate::workspace::spec_of(&read.dir, o))
     {
         anyhow::ensure!(
             !ws.expired(crate::now_micros()),
@@ -16779,7 +16823,7 @@ async fn directory_change(
         }
         let state = state.clone();
         // Detached, as a clear is: a caller that stops waiting never stops it halfway.
-        let purging = tokio::spawn(async move {
+        let purging = crate::log_org::spawn(async move {
             let confirm = confirm.as_deref();
             let done = match finish {
                 true => {
@@ -16851,7 +16895,7 @@ async fn directory_change(
         let state = state.clone();
         // A clear takes minutes on a busy catalog: it runs on its own, so a caller that stops waiting (a client's
         // timeout, a closed connection) never stops it halfway. The caller hears how it ended when it waits that long.
-        let clearing = tokio::spawn(async move {
+        let clearing = crate::log_org::spawn(async move {
             // Sessions held here are written first, so none is left to write into the empty memory after (one
             // written later anyway is older than the clear, and dropped: `sessions::still_theirs`).
             if superuser {
@@ -16908,7 +16952,7 @@ async fn directory_change(
         // A delete of thousands of sources rewrites the scope's tables, minutes on a large one: it runs on its own,
         // as a clear does, so a caller that stops waiting never leaves it without this server's caches renewed. Its
         // outcome is logged here, as the caller may be gone by then.
-        let deleting = tokio::spawn(async move {
+        let deleting = crate::log_org::spawn(async move {
             let (started, began) = (std::time::Instant::now(), chrono::Utc::now());
             let mut done = crate::offboard::forget_sources(
                 &store,
@@ -17233,7 +17277,7 @@ async fn directory_change(
             change.clone(),
             org.clone(),
         );
-        tokio::spawn(async move {
+        crate::log_org::spawn(async move {
             let _held = held;
             let done = apply(&store, &actor, &change).await;
             after_org_delete(&st, &org).await;
@@ -17292,6 +17336,9 @@ async fn directory_change(
     }
     let changes: Vec<String> = events.iter().map(|e| e.describe()).collect();
     let mut said = json!({"changes": changes, "dry_run": dry_run});
+    if let Some(why) = events.iter().find_map(crate::offboard::folder_not_checked) {
+        said[crate::offboard::FOLDER_NOT_CHECKED] = json!(why);
+    }
     if !left.is_empty() {
         let why = crate::team_purge::left_out_why(&store).await;
         said["left_out"] = left
@@ -17418,7 +17465,7 @@ fn rewrote_tables(e: &anyhow::Error) -> bool {
 async fn whole<T: Send + 'static>(
     delete: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
-    tokio::spawn(delete)
+    crate::log_org::spawn(delete)
         .await
         .unwrap_or_else(|e| Err(anyhow::anyhow!("the delete stopped: {e}")))
 }
@@ -20755,6 +20802,10 @@ async fn mcp(
                     answer["_meta"] = json!({"retry_after_secs": crate::retry::SEND_AGAIN_SECS, "send_again": true});
                     ok(answer)
                 }
+                Err(e) if format!("{e:#}").contains(crate::retry::FORGOTTEN) => {
+                    eprintln!("mcp tool failed: {e:#}");
+                    ok(text(crate::retry::FORGOTTEN.into(), true))
+                }
                 Err(e) => {
                     eprintln!("mcp tool failed: {e:#}");
                     // Only messages written for the caller (bad arguments) are shown; the rest stay in the log.
@@ -21792,7 +21843,7 @@ async fn advice(
     // best is served (`crate::advice::get_across`).
     measure!(
         "team",
-        crate::advice::get_across(
+        crate::extract::train_log::asked(crate::advice::get_across(
             session,
             store,
             who,
@@ -21802,7 +21853,7 @@ async fn advice(
             notes.as_ref(),
             &others,
             own_notes,
-        )
+        ))
         .await
     )
 }
@@ -22314,7 +22365,7 @@ async fn open_session(
         );
         let job = async move {
             let asked = (crate::advice::Format::default(), None, procedures);
-            let routed = Box::pin(advice(
+            let routed = advice(
                 &session,
                 &store,
                 &who,
@@ -22323,6 +22374,12 @@ async fn open_session(
                 true,
                 &also,
                 Some(crate::advice_route::Asked::opening()),
+            );
+            let routed = Box::pin(crate::extract::train_log::said_in(
+                &store,
+                session.scope(),
+                &opening,
+                routed,
             ));
             let found = routed.await.unwrap_or_else(|e| {
                 eprintln!("advice: a session's opening routed nothing: {e:#}");
@@ -22346,7 +22403,7 @@ async fn open_session(
         let max_chars = args["max_chars"].as_u64().map(|n| n.max(500) as usize);
         let procedures = advice_procedures(args).unwrap_or_default();
         // Boxed, as the other routes to `advice` here are: inline, it is a third of a megabyte of this frame.
-        match Box::pin(advice(
+        let routed = advice(
             session,
             store,
             who,
@@ -22355,6 +22412,12 @@ async fn open_session(
             true,
             &also,
             Some(crate::advice_route::Asked::opening()),
+        );
+        match Box::pin(crate::extract::train_log::said_in(
+            store,
+            session.scope(),
+            &l,
+            routed,
         ))
         .await
         {
@@ -22737,7 +22800,7 @@ async fn session_advice(
     if !agent {
         let arm = l.session.as_ref().map(|s| s.arm.clone());
         let served = async {
-            let found = advice(
+            let routed = advice(
                 session,
                 store,
                 who,
@@ -22746,7 +22809,13 @@ async fn session_advice(
                 true,
                 &also,
                 Some(place),
-            )
+            );
+            let found = Box::pin(crate::extract::train_log::said_in(
+                store,
+                session.scope(),
+                &l,
+                routed,
+            ))
             .await?;
             // A hook's step hands on what it routed only if the decisions model finds it useful now, and only
             // then is it recorded as served: one withheld here is no note of the session's, so no later step
@@ -22824,7 +22893,7 @@ async fn session_advice(
     let id = id.to_string();
     let job = async move {
         let served = async {
-            let routed = Box::pin(advice(
+            let routed = advice(
                 &session,
                 &store,
                 &who,
@@ -22833,8 +22902,14 @@ async fn session_advice(
                 true,
                 &also,
                 Some(place),
-            ));
-            let found = routed.await?;
+            );
+            let found = Box::pin(crate::extract::train_log::said_in(
+                &store,
+                session.scope(),
+                &l,
+                routed,
+            ))
+            .await?;
             crate::sessions::advise(
                 &store,
                 session.scope(),
@@ -23137,6 +23212,7 @@ async fn late_or(
             situation: Some(late.situation),
             text: late.text,
             kept_to: None,
+            forgotten: false,
         })
         .unwrap_or(text),
         None => text,
@@ -23173,6 +23249,7 @@ fn nothing_yet(args: &Value) -> String {
             situation: None,
             text: String::new(),
             kept_to: None,
+            forgotten: false,
         })
         .unwrap_or_default(),
     }
@@ -23742,7 +23819,9 @@ async fn advise_tool(
     let mut text = crate::public_capabilities::append_text(text, &suggestions, args);
     // An event's answer says so itself ([`session_fire`]); a hook's step sends its conversation to be read, not kept.
     if unkept && asks {
-        text = format!("{text}\n\n{}", crate::sessions::NOT_KEPT);
+        let of = resolved.as_deref().or(id);
+        let why = crate::sessions::unkept_why(store, scope, who, of).await;
+        text = format!("{text}\n\n{why}");
     }
     // A session this call opened (the agent skipped start_session) named its task: none are owed in it.
     if id.is_none()
@@ -23923,9 +24002,8 @@ async fn get_advice_step(
                 i,
                 question,
                 args["harness"].as_str(),
-                // A session opened by the conversation's own id is that conversation's; a copy of another session
-                // (one this server can't see yet) isn't, or a start after a cut could hand it back.
-                thread.filter(|t| *t == i),
+                // The conversation its hooks say they are in, else its own where it is opened by the conversation's id.
+                args["thread"].as_str().or(thread.filter(|t| *t == i)),
                 false,
             )
             .await
@@ -24269,7 +24347,7 @@ async fn session_fire(
     }
     // The conversation so far, with the event (a harness's Stop sends it every few minutes): kept, with no model
     // call, and the row read again so steps that landed while it was kept aren't lost.
-    let mut kept_to = None;
+    let (mut kept_to, mut forgotten) = (None, false);
     if let Some(c) = conversation
         .map(str::trim)
         .filter(|c| !c.is_empty() || unkept)
@@ -24287,10 +24365,10 @@ async fn session_fire(
             usage,
         ))
         .await?;
-        kept_to = took.kept_to;
+        (kept_to, forgotten) = (took.kept_to, took.forgotten);
         l = Box::pin(crate::sessions::find(store, session.scope(), who, id)).await?;
         // The person's messages in it: the preferences in them are kept ([`crate::keep`]).
-        if keep {
+        if keep && !forgotten {
             let said = took.said.as_deref().unwrap_or(c);
             crate::sessions::keep_later(store, session.scope(), &l, &signed, said, true);
         } else {
@@ -24299,10 +24377,16 @@ async fn session_fire(
     }
     if event.kind == "stop" {
         return crate::sessions::stopped(&l).map(|mut f| {
-            if unkept {
+            if forgotten {
+                f.text = crate::sessions::FORGOTTEN_WHOLE.into();
+            } else if unkept {
                 f.text = crate::sessions::NOT_KEPT.into();
             }
-            json!(crate::sessions::Fired { kept_to, ..f })
+            json!(crate::sessions::Fired {
+                kept_to,
+                forgotten,
+                ..f
+            })
         });
     }
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
@@ -24371,7 +24455,7 @@ async fn end_session(
         id,
         task,
         args["harness"].as_str(),
-        None,
+        args["thread"].as_str(),
         backfill,
     )
     .await?;
@@ -24411,7 +24495,12 @@ async fn end_session(
     let mut v = json!({"session_id": id, "ended": true, "served": served});
     if unkept {
         v["forgotten"] = json!(true);
-        v["why"] = json!(crate::sessions::NOT_KEPT);
+        v["why"] = json!(match l.episodes.is_empty()
+            && crate::sessions::forgot_whole_here(store, scope, &l).await?
+        {
+            true => crate::sessions::FORGOTTEN_WHOLE,
+            false => crate::sessions::NOT_KEPT,
+        });
     }
     Ok(v)
 }
@@ -25851,6 +25940,8 @@ async fn forget(
     // Whether it is a note (not a record AmpUp Memory keeps of a session): records of their sessions may quote it.
     let note = std::sync::Mutex::new(false);
     let named = (!state.fixed()).then_some(me);
+    // The session it is the conversation or a record of.
+    let talk = std::sync::Mutex::new(None);
     let (parts, records, (copies, mixed), overlapping, (ended, sessions), episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
@@ -25872,6 +25963,7 @@ async fn forget(
                 ToolError(format!("no episode {asked} remembered by {me} in {scope}")).into(),
             );
         }
+        *talk.lock().unwrap() = crate::sessions::session_of(session.vis(), &episode_id);
         let of = std::sync::Mutex::new(None);
         session
             .sourced_by(store, &[episode_id.as_str()], |source| {
@@ -25880,6 +25972,9 @@ async fn forget(
                 }
                 if crate::own_source(source).is_some_and(|(_, own)| crate::profile::is_note(own)) {
                     *note.lock().unwrap() = true;
+                }
+                if let Some(s) = crate::sessions::record_session(source, me) {
+                    *talk.lock().unwrap() = Some(s.to_string());
                 }
                 false
             })
@@ -25951,9 +26046,10 @@ async fn forget(
         if let Err(e) = crate::sessions::keep_without(store, scope, me, &sessions, &gone).await {
             eprintln!("sessions {scope}: one whose record was forgotten is listed no more: {e:#}");
         }
-        // Listed still, so the training log's sweep would keep the calls that read it ([`crate::sessions::unlog`]).
-        for l in &sessions {
-            crate::sessions::unlog(scope, &l.answer_id).await;
+        // Listed still, ended or not, so the training log's sweep would keep the calls that read it
+        // ([`crate::sessions::unlog`]).
+        if let Some(id) = talk.into_inner().unwrap() {
+            crate::sessions::unlog_session(scope, &id, me).await;
         }
         let more = forgot[..parts.len()].iter().filter(|f| **f).count();
         // The calls the training log kept that read it go with it, not at the next sweep.
@@ -26434,6 +26530,32 @@ async fn commit_note(
     Ok((id, readers))
 }
 
+/// The conversation a hook's note is of (`<harness>:<repo>:<session>`, sent as the caller's alone). None for any other note:
+/// what someone asked to be remembered is of none, wherever they asked.
+fn note_conversation(args: &Value) -> Option<String> {
+    let source = args["source"].as_str()?.trim();
+    let mine = args["mine"].as_bool() == Some(true);
+    let (app, session) = crate::keep::conversation_noted(source).filter(|_| mine)?;
+    memstore_core::conversation_of(Some(app), Some(session), "")
+}
+
+/// Whether `args` is a hook's note of a conversation `who` forgot whole.
+async fn forgotten_note(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<bool> {
+    match note_conversation(args) {
+        // One forgotten on another server a moment ago is hidden as the note lands.
+        Some(of) => Ok(store
+            .lagging_visibility(scope, MAIN)
+            .await?
+            .forgot_conversation(&of, who.user())),
+        None => Ok(false),
+    }
+}
+
 /// [`commit_note`], and how many credentials or personal identifiers were replaced in the body before it was
 /// stored ([`redacted_for`]), so a writer can be told the stored text isn't what they sent.
 #[allow(clippy::too_many_arguments)]
@@ -26489,6 +26611,7 @@ async fn commit_note_counted(
         ep.occurred_at = at;
     }
     ep.about = about;
+    ep.conversation = note_conversation(args);
     crate::episode_types::check(&ep).map_err(|e| ToolError(format!("{e:#}")))?;
     let readers = note_readers(state, scope, &acl);
     // `document`: the text is a new version of that document. The same text as the version the caller
@@ -26542,7 +26665,8 @@ async fn commit_note_counted(
     let served = crate::echo::before(scope, who.user());
     let mut eps = vec![ep];
     if !served.is_empty() {
-        eps.push(crate::echo::record(&eps[0], who.user(), &served));
+        let of = eps[0].conversation.clone();
+        eps.push(crate::echo::record(&eps[0], who.user(), &served).in_conversation(of));
     }
     // The same note sent again (a hook's write retried after it timed out, an agent remembering the same text twice)
     // is the same episode with a new time: where main holds it already but for that time, it isn't written again,

@@ -5125,9 +5125,7 @@ async fn open_session_from(
     let mut args = json!({"harness": harness.session_name(), "context": redact(context), "max_chars": MAX_ADVICE});
     // The harness's own id for this conversation: each session it is split into (at a compaction, or once the
     // last one went idle) carries it, so they read as one conversation.
-    if !session_of(input).is_empty() {
-        args["thread"] = json!(session_of(input));
-    }
+    in_conversation(&mut args, input);
     // `AMPUP_MEMORY_SPLIT=train|test`, for an eval harness that runs its agent through the plugin: a test session
     // reads advice and teaches nothing, so held-out tasks stay held out.
     if let Some(split) = crate::settings::SPLIT.given() {
@@ -5824,6 +5822,7 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
     if let Some(n) = title_of(&entries) {
         args["name"] = json!(redact(&n));
     }
+    in_conversation(&mut args, input);
     let call = tool_call("get_advice", &args);
     let kept = in_session(client, input, args).await;
     // Kept as a part: the next Stop sends what comes after it. Waiting in the outbox, it isn't taken yet, and the
@@ -5868,6 +5867,7 @@ const HOOK_MCP: &str = "/mcp/hook";
 /// this caller's, is dropped: its markers go, so the next hook opens a new one instead of asking a dead id.
 async fn in_session(client: &Client, input: &Value, mut args: Value) -> Result<String> {
     with_repo(&mut args, input);
+    in_conversation(&mut args, input);
     let asked = args["session_id"].as_str().map(String::from);
     let answered = client.hook_advice(kept_unless_off(args)).await;
     // Only while the session refused is still this harness session's: a hook that read its id before a cut
@@ -5886,6 +5886,14 @@ async fn in_session(client: &Client, input: &Value, mut args: Value) -> Result<S
 fn with_repo(args: &mut Value, input: &Value) {
     if let Some(repo) = git_repo(input) {
         args["repo"] = json!(repo);
+    }
+}
+
+/// `args` with the harness's own id for the conversation (`thread`), as the session was opened with: a server that
+/// doesn't have the session opens it in the conversation it is of.
+fn in_conversation(args: &mut Value, input: &Value) {
+    if !session_of(input).is_empty() {
+        args["thread"] = json!(session_of(input));
     }
 }
 
@@ -6110,6 +6118,7 @@ fn to_successor(msg: &mut Value) {
 /// repository.
 fn end_args(input: &Value, harness: Harness, id: &str, seg: Option<Segment>) -> Value {
     let mut args = json!({"session_id": id, "harness": harness.session_name()});
+    in_conversation(&mut args, input);
     // The repository it ran in, so what is learned from it lands on that repository's entity.
     if let Some(repo) = github_slug(input) {
         args["repo"] = json!(repo);

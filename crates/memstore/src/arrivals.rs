@@ -151,6 +151,7 @@ fn arrival(session: &Session, source: &str, records: bool) -> bool {
         body: vec![],
         recorded_at: None,
         document: None,
+        conversation: None,
     };
     crate::extract::typed(session.scope(), &ep)
 }

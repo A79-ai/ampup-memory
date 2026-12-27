@@ -25,14 +25,17 @@
 //!   per episode (`kind` `episode`, holding the ACL it had) or run (`run`) a call read, so a forgotten episode's
 //!   calls are found without reading the log: [`purge_ref`] removes them, and the sweep in `crate::train_data` finds
 //!   the ones whose episode or run is gone by another path (offboarding, retention, a retraction).
-//!   A call that read nothing the memory can forget (the router's question) is marked `untracked` with the day it was
-//!   made, and the sweep removes it after 30 days. A record is written only
-//!   once all its markers are.
+//!   A call that read no episode or run is marked `untracked` with the day it was made, and the sweep removes it after
+//!   30 days. One that shows what a session's person said ([`said_in`]: the question routed, a run read at a moment of
+//!   it) is marked with that session too, as a run of the session's scope, so what is forgotten of the session takes
+//!   it; a question a server is asked outside any session isn't logged ([`asked`]). A record is written only once all
+//!   its markers are.
 //! - **Per org.** An org's records sit under its own prefix, so one tenant's data is one prefix to read, hand over or
 //!   delete ([`purge_org`]). A call that names no scope, or an org whose name isn't a plain one (lower-case letters,
 //!   digits and `_`, as every org's is), isn't kept: it has no tenant's prefix to go under.
-//! - **Advice routing.** A server queues routing records and their verdicts together. Offline tools, learning and
-//!   extraction still finish their writes inline so replay and deletion see the records immediately.
+//! - **Advice routing.** A server queues routing records and their verdicts together, each with its session: once it is
+//!   marked, and before it is written, what was forgotten of the session since is looked up. Offline tools, learning
+//!   and extraction still finish their writes inline so replay and deletion see the records immediately.
 //!
 //! The location is a directory or an object-store URI, as `AMPUP_MEMORY_MODEL_CACHE`'s is.
 
@@ -145,6 +148,113 @@ fn keeps(scope: &Scope) -> bool {
 tokio::task_local! {
     /// What the model calls made inside it are for.
     static CTX: Ctx;
+    /// The session whose person's words the work made inside it shows ([`said_in`]): none where there is none, or it
+    /// couldn't be told what of it was forgotten, and the work isn't logged.
+    static SAID: Option<Said>;
+}
+
+/// A session whose words a call shows, and what of its conversation was forgotten before they were said.
+#[derive(Clone)]
+struct Said {
+    store: crate::Store,
+    scope: Scope,
+    asker: String,
+    id: String,
+    /// The conversation it ran in ([`crate::qa_log::conversation_of`]).
+    of: Option<String>,
+    had: std::collections::BTreeSet<String>,
+}
+
+impl Said {
+    /// Whether more of the session's conversation is forgotten now, on any server.
+    async fn forgot(&self) -> Result<bool> {
+        let (store, scope) = (&self.store, &self.scope);
+        let of = (self.asker.as_str(), self.id.as_str(), self.of.as_deref());
+        let now = crate::sessions::forgotten_of(store, scope, of, true).await?;
+        Ok(!now.is_subset(&self.had))
+    }
+
+    /// The marker of call `id` (`<role>.<call>`) under this session, and what it says.
+    fn marker(&self, org: &str, role: &str, id: &str) -> (String, Vec<u8>) {
+        let scope = self.scope.to_string();
+        let body = json!({"scope": scope, "at": crate::now_micros()});
+        (
+            marker(org, &scope, "run", &self.id, role, id),
+            body.to_string().into_bytes(),
+        )
+    }
+}
+
+/// Runs `f`, whose model calls show what session `l`'s person said (`l` in `scope`): each is logged with the session,
+/// and goes with what is forgotten of it.
+pub(crate) async fn said_in<F: Future>(
+    store: &crate::Store,
+    scope: &Scope,
+    l: &crate::qa_log::Logged,
+    f: F,
+) -> F::Output {
+    if !enabled() {
+        return f.await;
+    }
+    // Nothing is read for an org that keeps no log, and nothing logged should it turn one on meanwhile.
+    if org_of(scope).is_none() || !keeps(scope) {
+        return SAID.scope(None, f).await;
+    }
+    // Nothing said on in a conversation forgotten whole is kept: what was forgotten "before" is all of it.
+    match crate::sessions::forgot_whole_here(store, scope, l).await {
+        Ok(false) => {}
+        Ok(true) => return SAID.scope(None, f).await,
+        Err(e) => {
+            eprintln!(
+                "training log: calls of a session not kept, its forgets can't be read: {e:#}"
+            );
+            return SAID.scope(None, f).await;
+        }
+    }
+    let of = crate::qa_log::conversation_of(l);
+    let ran = (l.asker.as_str(), l.answer_id.as_str(), of.as_deref());
+    let had = crate::sessions::forgotten_of(store, scope, ran, false).await;
+    let said = match had {
+        Ok(had) => Some(Said {
+            store: store.clone(),
+            scope: scope.clone(),
+            asker: l.asker.clone(),
+            id: l.answer_id.to_string(),
+            of,
+            had,
+        }),
+        Err(e) => {
+            eprintln!(
+                "training log: calls of a session not kept, its forgets can't be read: {e:#}"
+            );
+            None
+        }
+    };
+    SAID.scope(said, f).await
+}
+
+/// Runs `f`, a question a server was asked: outside any session ([`said_in`]) its model calls aren't logged, as nothing
+/// leads a forget back to what they show.
+pub(crate) async fn asked<F: Future>(f: F) -> F::Output {
+    match SAID.try_with(|_| ()) {
+        Ok(()) => f.await,
+        Err(_) => SAID.scope(None, f).await,
+    }
+}
+
+/// The session the calls made here show the words of ([`said_in`]), with `refs` naming it, and the org to log them
+/// under: none where it can't be told what was forgotten of the session, it is of another scope, or a server was asked
+/// outside any ([`asked`]).
+fn said_here(scope: &Scope, mut refs: Value) -> (Option<Said>, Value, Option<String>) {
+    let org = org_of(scope).filter(|_| keeps(scope));
+    let Ok(said) = SAID.try_with(Option::clone) else {
+        return (None, refs, org);
+    };
+    let Some(s) = said.filter(|s| s.scope == *scope) else {
+        return (None, refs, None);
+    };
+    refs["session_id"] = json!(s.id);
+    (Some(s), refs, org)
 }
 
 struct Inner {
@@ -156,6 +266,8 @@ struct Inner {
     /// The ids of the calls made inside it, for the outcome to name.
     calls: Mutex<Vec<String>>,
     queued: Option<queue::Ticket>,
+    /// The session whose words the calls show ([`said_in`]).
+    said: Option<Said>,
     /// Episodes the work found out it reads beyond `refs` (what a prompt shows of other episodes).
     also: Mutex<Vec<String>>,
     /// The lines a routing call asks about, by key ([`Ctx::routing`]).
@@ -195,13 +307,15 @@ fn scope_dir(scope: &str) -> String {
 impl Ctx {
     /// Work in `scope` for `role`, reading `refs` (a JSON object).
     pub fn new(role: &'static str, scope: &Scope, refs: Value) -> Ctx {
+        let (said, refs, org) = said_here(scope, refs);
         Ctx(Arc::new(Inner {
             role,
             scope: scope.to_string(),
-            org: org_of(scope).filter(|_| keeps(scope)),
+            org,
             refs,
             calls: Mutex::new(vec![]),
             queued: queue::ticket(role, scope),
+            said,
             also: Mutex::new(vec![]),
             lines: None,
             replay: false,
@@ -228,13 +342,15 @@ impl Ctx {
         ask: &str,
         keys: Vec<String>,
     ) -> Ctx {
+        let (said, refs, org) = said_here(scope, refs);
         Ctx(Arc::new(Inner {
             role,
             scope: scope.to_string(),
-            org: org_of(scope).filter(|_| keeps(scope)),
+            org,
             refs,
             calls: Mutex::new(vec![]),
             queued: queue::ticket(role, scope),
+            said,
             also: Mutex::new(vec![]),
             lines: Some(Lines {
                 ask: ask.to_string(),
@@ -520,13 +636,20 @@ pub(crate) async fn record(call: Call<'_>) {
             json!({"scope": scope, "acl": refs["acl"]}),
         ));
     }
+    // Each names the session whose words the call shows: a call whose marker under that session is gone goes, and a
+    // server that stopped before it removed one leaves it to the sweep ([`SessionMarks`]).
+    let session = ctx.0.said.as_ref().map(|s| s.id.clone());
+    for (_, _, body) in &mut reads {
+        body["session"] = json!(session);
+    }
     // A call that read nothing the memory can forget (a router's question, a link of situations) is kept for a
     // while only: it is marked with the day it was made, and the sweep removes it once that day is old enough.
     if reads.is_empty() {
         let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        let body = json!({"scope": scope});
+        let body = json!({"scope": scope, "session": session});
         // Only the untracked case can be queued. Calls tied to a forgettable
-        // episode or run must be discoverable by purge_ref immediately.
+        // episode or run must be discoverable by purge_ref immediately, but
+        // for a session's, whose forgets the queue looks up as it writes.
         if let Some(queue) = &ctx.0.queued {
             let at = marker(org, scope, "untracked", &day, role, &id);
             queue.submit(
@@ -535,6 +658,7 @@ pub(crate) async fn record(call: Call<'_>) {
                 id,
                 (at, body.to_string().into_bytes()),
                 record.to_string().into_bytes(),
+                ctx.0.said.clone(),
             );
             return;
         }
@@ -545,6 +669,12 @@ pub(crate) async fn record(call: Call<'_>) {
     #[cfg(debug_assertions)]
     held("call").await;
     let mut marked = vec![];
+    if let Some(said) = &ctx.0.said {
+        match said_marked(sink, said, org, role, &id).await {
+            Ok(Some(at)) => marked.push(at),
+            _ => return,
+        }
+    }
     for (kind, rid, body) in reads {
         let at = marker(org, scope, kind, &rid, role, &id);
         if !plain(&rid) || !sink.put(&at, body.to_string().into_bytes()).await {
@@ -562,17 +692,47 @@ pub(crate) async fn record(call: Call<'_>) {
     // A purge that came between a marker and the record found the marker alone: it took that, and the record goes too
     // ([`purge_call`] looks for the record again once the marker is gone, for one put after it first looked). So does
     // one whose marker can't be looked up.
-    for at in &marked {
+    still_marked(sink, &marked, org, role, &id).await;
+}
+
+/// Marks call `id` with the session whose words it shows, before it is written: the marker's path, or none (and no
+/// marker) where more of the session was forgotten since they were said. A forget that lands after this look finds the
+/// marker.
+async fn said_marked(
+    sink: &Sink,
+    said: &Said,
+    org: &str,
+    role: &str,
+    id: &str,
+) -> Result<Option<String>> {
+    let (at, body) = said.marker(org, role, id);
+    if !plain(&said.id) || !sink.put(&at, body).await {
+        anyhow::bail!("not marked");
+    }
+    let forgot = said.forgot().await;
+    if matches!(forgot, Ok(false)) {
+        return Ok(Some(at));
+    }
+    if let Err(e) = sink.op.delete(&at).await {
+        eprintln!("training log: the marker of a call that isn't kept was not removed: {e:#}");
+    }
+    forgot.map(|_| None)
+}
+
+/// Whether the markers of call `id`, written since, are all there still: the call is removed where one isn't.
+async fn still_marked(sink: &Sink, marked: &[String], org: &str, role: &str, id: &str) -> bool {
+    for at in marked {
         if !matches!(sink.op.exists(at).await, Ok(true)) {
-            let dir = key(org, role, &id, "");
+            let dir = key(org, role, id, "");
             if let Err(e) = sink.op.delete_with(&dir).recursive(true).await {
                 eprintln!(
                     "training log: a call whose marker is gone, or can't be looked up, was not removed: {e:#}"
                 );
             }
-            return;
+            return false;
         }
     }
+    true
 }
 
 /// What a marker says: a call (`role`, `call`) of `org` read `kind` `id` in `scope`.
@@ -586,6 +746,10 @@ pub struct Marker {
     pub call: String,
     /// The ACL an episode had when the call read it.
     pub acl: Vec<String>,
+    /// The session whose words the call shows, where another marker says what else it read ([`SessionMarks`]).
+    pub session: Option<String>,
+    /// When it was made (micros), where it names a session whose own row may not be written yet ([`said_in`]).
+    pub at: Option<i64>,
 }
 
 fn sink() -> Result<&'static Sink> {
@@ -713,6 +877,8 @@ impl Markers {
                     .flatten()
                     .filter_map(|a| a.as_str().map(String::from))
                     .collect(),
+                session: body["session"].as_str().map(String::from),
+                at: body["at"].as_i64(),
             }));
         }
     }
@@ -760,6 +926,39 @@ pub async fn call_exists(m: &Marker) -> Result<bool> {
     Ok(sink.op.exists(&rec).await?)
 }
 
+/// The calls marked under each session whose words they show ([`said_in`]), listed once a session, for a pass over many
+/// calls (a sweep, an export).
+#[derive(Default)]
+pub struct SessionMarks(std::collections::HashMap<(Scope, String), std::collections::HashSet<u64>>);
+
+impl SessionMarks {
+    /// Whether call `call` of `role` is still marked under session `id` of `scope`. That marker is written before the
+    /// call's others and its record, and goes first: with it gone, some of the session was forgotten, and the call is
+    /// no one's to read.
+    pub async fn holds(&mut self, scope: &Scope, id: &str, role: &str, call: &str) -> Result<bool> {
+        let Some(org) = org_of(scope) else {
+            return Ok(false);
+        };
+        let sink = sink()?;
+        let at = marker(&org, &scope.to_string(), "run", id, role, call);
+        let hash = |path: &str| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::hash::DefaultHasher::new();
+            path.hash(&mut h);
+            h.finish()
+        };
+        let key = (scope.clone(), id.to_string());
+        if !self.0.contains_key(&key) {
+            let under = &at[..=at.rfind('/').expect("a marker is in a directory")];
+            let listed = list(sink, under).await?;
+            let marked = listed.iter().map(|p| hash(p)).collect();
+            self.0.insert(key.clone(), marked);
+        }
+        // One not listed may have been marked since.
+        Ok(self.0[&key].contains(&hash(&at)) || sink.op.exists(&at).await?)
+    }
+}
+
 /// Removes every call that read `kind` `id` (an `episode` or a `run`) in `scope`, as soon as the memory forgets
 /// it. Returns how many calls went. Without a log, nothing.
 pub async fn purge_ref(scope: &Scope, kind: &str, id: &str) -> Result<usize> {
@@ -787,6 +986,8 @@ pub async fn purge_ref(scope: &Scope, kind: &str, id: &str) -> Result<usize> {
             role: role.into(),
             call: call.into(),
             acl: vec![],
+            session: None,
+            at: None,
         };
         purge_call(&m).await?;
         n += 1;
@@ -824,6 +1025,8 @@ pub async fn purge_scope(scope: &Scope) -> Result<usize> {
             role: role.into(),
             call: call.into(),
             acl: vec![],
+            session: None,
+            at: None,
         };
         purge_call(&m).await?;
         n += 1;

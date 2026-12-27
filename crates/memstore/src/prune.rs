@@ -1439,7 +1439,7 @@ pub fn sweep(store: &Store, scope: &Scope) {
     }
     let (store, scope) = (store.clone(), scope.clone());
     let org = scope.org_name().map(str::to_string);
-    tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+    tokio::spawn(crate::log_org::on(org.as_deref(), async move {
         // The time the next look counts from: this one's, unless it read a later plan, deferred, or planned.
         let mut next_from = looked_at;
         let recheck = || crate::now_micros() - micros(PLAN_EVERY - BUILD_RECHECK);

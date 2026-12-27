@@ -4,6 +4,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 import { InfoTip } from "../memory/InfoTip";
 import { count, money } from "./traceStats";
 import { amount, RATE_MIN, sideOf, sum, useOf, type Book, type Filter, type Person, type Side, type Unit } from "./usageData";
+import { METRICS, MONEY, type Fact, type Metric } from "./usageMetrics";
 
 export const usd = (v: number) => (v === 0 ? "$0" : money(v));
 export const show = (u: Unit) => (u === "spend" ? usd : count);
@@ -295,87 +296,37 @@ export function Ranked({ rows, say, two, most = 6 }: { rows: Bar[]; say: (v: num
 
 /* ---------- The spider chart ---------- */
 
-export type Axis = {
-  id: "well" | "kept" | "green" | "rounds" | "perPr" | "errors" | "stepped" | "again";
-  name: string;
-  say: (v: number) => string;
-  /** The figure at the centre, and at the rim. */
-  lo: number;
-  hi: number;
-};
-/** Every axis reads outward as better, on fixed scales, so a shape never moves because a teammate did. */
-export const ALL_AXES: Axis[] = [
-  { id: "well", name: "Goes well", say: pc, lo: 0.4, hi: 1 },
-  { id: "kept", name: "Work that lands", say: pc, lo: 0.3, hi: 1 },
-  { id: "green", name: "Right first time", say: pc, lo: 0.2, hi: 1 },
-  { id: "rounds", name: "Easy to review", say: (v) => `${v.toFixed(1)} rounds`, lo: 3.2, hi: 0 },
-  { id: "perPr", name: "Good value", say: (v) => `${usd(v)} a PR`, lo: 230, hi: 10 },
-  { id: "errors", name: "Clean runs", say: (v) => `${pc1(v)} fail`, lo: 0.115, hi: 0 },
-  { id: "stepped", name: "Runs unaided", say: (v) => `${v.toFixed(2)} fixes`, lo: 4, hi: 0 },
-  { id: "again", name: "Remembers", say: (v) => `${pc(v)} repeated`, lo: 0.25, hi: 0 },
-];
 export const n0 = (v: number) => Math.round(v).toLocaleString();
-/** What each figure means, how it is worked out, and what it counts ("31 of 32 sessions"). */
-export const HOW: Record<Axis["id"], { what: string; how: string; of: (n: number, all: number) => string }> = {
-  well: {
-    what: "How often a session's work went well.",
-    how: "Sessions that went well, out of those with an outcome. Its pull requests decide: merged is good, undone later is bad. With none, the person's rating decides, then whether they accepted at least as many of its requests as they corrected.",
-    of: (n, all) => `${n0(n)} of ${n0(all)} sessions`,
-  },
-  kept: {
-    what: "How much finished work was merged and stayed.",
-    how: "Pull requests merged and not undone, out of those merged or closed. One that was reverted, or that broke something a later one fixed, counts as undone. Open ones are left out.",
-    of: (n, all) => `${n0(n)} of ${n0(all)} PRs`,
-  },
-  green: {
-    what: "How often a change passed its checks the first time.",
-    how: "Merged pull requests whose CI passed on the first push, out of those GitHub reported CI for.",
-    of: (n, all) => `${n0(n)} of ${n0(all)} PRs`,
-  },
-  rounds: {
-    what: "How much back and forth a pull request took.",
-    how: "Reviews by people that asked for changes, divided by the merged pull requests GitHub reported reviews for.",
-    of: (n, all) => `${n0(n)} reviews over ${n0(all)} PRs`,
-  },
-  perPr: {
-    what: "What the tokens behind each merged pull request would cost at public prices.",
-    how: "The list price of all tokens in the period, divided by the pull requests merged. Work that led to no pull request is in it. It isn't a bill.",
-    of: (n, all) => `${usd(n)} over ${n0(all)} PRs`,
-  },
-  errors: {
-    what: "How often a tool the agent called failed, such as a command that ended in an error.",
-    how: "Failed calls, out of all calls in the sessions that report failures.",
-    of: (n, all) => `${n0(n)} of ${n0(all)} calls`,
-  },
-  stepped: {
-    what: "How often the person had to step in on the agent.",
-    how: "Requests they corrected, times they stopped it and messages sent while it was working, divided by the sessions that record these.",
-    of: (n, all) => `${n0(n)} times over ${n0(all)} sessions`,
-  },
-  again: {
-    what: "How often the agent looked up something it had already looked up.",
-    how: "File reads and searches made with exactly the same input earlier in the same session, out of all of them.",
-    of: (n, all) => `${n0(n)} of ${n0(all)} lookups`,
-  },
+/** A figure as its metric writes it. */
+export const say = (m: Metric, v: number): string => {
+  const [kind, places] = m.format.split(".");
+  if (kind === "percent") return places ? pc1(v) : pc(v);
+  if (kind === "dollars") return usd(v);
+  if (kind === "count") return count(v);
+  return places ? v.toFixed(Number(places)) : n0(v);
 };
+/** The same on the spider chart, with its unit. */
+export const sayUnit = (m: Metric, v: number) => [say(m, v), m.corner?.unit].filter(Boolean).join(" ");
+/** What a figure was worked out from: "31 of 32 sessions". */
+const counted = (m: Metric, facts: Record<Fact, number>) =>
+  m.counts.replace(/\{(count|of)\}/g, (_, k: "count" | "of") => (MONEY.includes(m[k]) ? usd : n0)(facts[m[k]]));
+export const metric = (id: string): Metric => METRICS.find((m) => m.id === id)!;
 /** A figure's info button: what it means, how it is worked out, and the counts behind each side's. */
-export function HowTip({ id, name, sides = [], median }: { id: Axis["id"]; name: string; sides?: Side[]; median?: boolean }) {
+export function HowTip({ m, name = m.name, sides = [], median }: { m: Metric; name?: string; sides?: Side[]; median?: boolean }) {
   const { axes } = useContext(CornersOf);
-  const h = HOW[id];
-  const corner = axes.find((x) => x.id === id);
-  const told = sides.filter((s) => s[id] != null && s.from[id]);
+  const told = sides.filter((s) => s.figures[m.id] != null && s.facts);
   return (
     <InfoTip label={`About ${name}`}>
       <span className="tu-how">
-        <b>{h.what}</b>
-        <span>{h.how}</span>
+        <b>{m.what}</b>
+        <span>{m.how}</span>
         {told.map((s) => (
           <span key={s.name} className="tu-how-n">
-            {s.name}: {h.of(...s.from[id]!)}
+            {s.name}: {counted(m, s.facts!)}
           </span>
         ))}
         {median && <span>The team median is the middle one of everyone&apos;s own figures.</span>}
-        {corner && <span>On the chart: {corner.name}</span>}
+        {axes.includes(m) && <span>On the chart: {m.corner!.name}</span>}
       </span>
     </InfoTip>
   );
@@ -389,38 +340,40 @@ const CORNERS = 6;
  * and one everyone has alike makes everyone look good. One person alone is read on what they have. */
 export function cornersOf(b: Book): Corners {
   const sides = b.people.map((p) => sideOf(p.name, [p], {}, b)).filter((s) => s.sessions >= RATE_MIN);
-  const of = (x: Axis) => sides.flatMap((s) => s[x.id] ?? []);
-  const telling = ALL_AXES.filter((x) => of(x).length > 0 && (of(x).length === 1 || of(x).some((n) => n !== of(x)[0])));
-  const told = telling.filter((x) => of(x).length >= sides.length / 2);
-  // Too many: how a session went is said beside the shape anyway, then what it looked up again.
-  const axes = (["well", "again"] as const).reduce((xs, id) => (xs.length > CORNERS ? xs.filter((x) => x.id !== id) : xs), told);
+  const of = (x: Metric) => sides.flatMap((s) => s.figures[x.id] ?? []);
+  const telling = METRICS.filter((x) => of(x).length > 0 && (of(x).length === 1 || of(x).some((n) => n !== of(x)[0])));
+  const told = telling.filter((x) => x.corner && of(x).length >= sides.length / 2);
+  // Too many: those that give way go, in their order, until the rest fit.
+  const spare = told.filter((x) => x.corner!.gives_way).sort((x, y) => x.corner!.gives_way! - y.corner!.gives_way!);
+  const out = spare.slice(0, Math.max(0, told.length - CORNERS));
+  const axes = told.filter((x) => !out.includes(x)).slice(0, CORNERS);
   return { axes, telling };
 }
 /** The shape's axes, and every figure that tells anyone apart. */
-export type Corners = { axes: Axis[]; telling: Axis[] };
+export type Corners = { axes: Metric[]; telling: Metric[] };
 export const CornersOf = createContext<Corners>({ axes: [], telling: [] });
 /** Where a side is on an axis, from the centre (a sliver out, so it is seen) to the rim. */
-export const along = (a: Axis, s: Side) => {
-  const v = s[a.id];
-  return v == null ? null : Math.max(0.06, Math.min(1, (v - a.lo) / (a.hi - a.lo)));
+export const along = (a: Metric, s: Side) => {
+  const v = s.figures[a.id];
+  return v == null ? null : Math.max(0.06, Math.min(1, (v - a.worst) / (a.best - a.worst)));
 };
 /** Why a side has no figure on an axis. */
-const missing = (a: Axis, s: Side) => (a.id === "perPr" && s.noPrice ? "Cost not known" : "Too few yet");
+const missing = (a: Metric, s: Side) => (a.missing && s.facts && s.facts[a.missing.fact] >= a.at_least ? a.missing.say : "Too few yet");
 const point = (of: number, i: number, r: number, R: number, cx: number, cy: number) => {
   const t = (Math.PI * 2 * i) / of - Math.PI / 2;
   return [cx + Math.cos(t) * r * R, cy + Math.sin(t) * r * R] as const;
 };
 /** A side has a shape once most of its axes have a figure: under that, an outline would say more than is known. */
-export const shaped = (s: Side, axes: Axis[]) =>
-  axes.length >= 3 && s.sessions >= SHAPE_MIN && axes.filter((x) => s[x.id] != null).length >= Math.max(3, Math.ceil((axes.length * 2) / 3));
+export const shaped = (s: Side, axes: Metric[]) =>
+  axes.length >= 3 && s.sessions >= SHAPE_MIN && axes.filter((x) => s.figures[x.id] != null).length >= Math.max(3, Math.ceil((axes.length * 2) / 3));
 /** The outline through the axes a side has a figure for. One it lacks is left out, never drawn at the centre as a
  * weakness. */
-const outline = (axes: Axis[], s: Side, R: number, cx: number, cy: number) =>
+const outline = (axes: Metric[], s: Side, R: number, cx: number, cy: number) =>
   axes.map((a, i) => ({ v: along(a, s), i }))
     .filter((x) => x.v != null)
     .map((x) => point(axes.length, x.i, x.v!, R, cx, cy).map((v) => v.toFixed(1)).join(","))
     .join(" ");
-const ring = (axes: Axis[], r: number, R: number, cx: number, cy: number) =>
+const ring = (axes: Metric[], r: number, R: number, cx: number, cy: number) =>
   axes.map((_, i) => point(axes.length, i, r, R, cx, cy).join(",")).join(" ");
 
 /** A side's shape alone, in a row. */
@@ -463,8 +416,8 @@ export function Spider({
   // Narrow, the chart is drawn smaller in a smaller box, so its labels stay a readable size and inside it.
   const [W, H, R, cx, cy] = slim ? [400, 322, 78, 200, 158] : [520, 372, 132, 260, 186];
   const sides = [a, b ?? ghost].filter((s) => !!s);
-  const told = (x: Axis, s: Side) => (s[x.id] == null ? missing(x, s) : x.say(s[x.id]!));
-  const label = axes.map((x) => `${x.name}: ${sides.map((s) => `${s.name} ${told(x, s)}`).join(", ")}`).join(". ");
+  const told = (x: Metric, s: Side) => (s.figures[x.id] == null ? missing(x, s) : sayUnit(x, s.figures[x.id]!));
+  const label = axes.map((x) => `${x.corner!.name}: ${sides.map((s) => `${s.name} ${told(x, s)}`).join(", ")}`).join(". ");
   return (
     <svg ref={ref} className={`tu-spider${slim ? " tu-slim" : ""}`} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={label}>
       {[0.25, 0.5, 0.75, 1].map((r) => (
@@ -492,16 +445,16 @@ export function Spider({
         const [px, py] = point(axes.length, i, slim ? 1.16 : 1.13, R, cx, cy);
         const anchor = Math.abs(px - cx) < 8 ? "middle" : px > cx ? "start" : "end";
         const up = i === 0 ? -14 : py > cy + R * 0.6 ? 10 : -3;
-        const [v, w] = [a[x.id], b?.[x.id]];
-        const short = (n: number) => x.say(n).split(" ")[0];
+        const [v, w] = [a.figures[x.id], b?.figures[x.id]];
+        const short = (n: number) => say(x, n);
         return (
           <g key={x.id} className={`tu-axis${on === x.id ? " tu-on" : ""}`} onMouseEnter={() => setOn(x.id)} onMouseLeave={() => setOn(null)}>
-            <title>{HOW[x.id].what}</title>
+            <title>{x.what}</title>
             <text x={px} y={py + up} textAnchor={anchor} className="tu-axis-n">
-              {x.name}
+              {x.corner!.name}
             </text>
             <text x={px} y={py + up + 17} textAnchor={anchor} className="tu-axis-v">
-              {v == null ? missing(x, a) : w == null ? x.say(v) : `${slim ? short(v) : x.say(v)} vs ${short(w)}`}
+              {v == null ? missing(x, a) : w == null ? sayUnit(x, v) : `${slim ? short(v) : sayUnit(x, v)} vs ${short(w)}`}
             </text>
           </g>
         );

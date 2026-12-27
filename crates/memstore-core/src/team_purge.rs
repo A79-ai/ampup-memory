@@ -314,24 +314,26 @@ impl TeamPurge {
     }
 
     /// Delete the team's memory ([`crate::offboard::purge_team_memory`]). How many tables went, and the index left to
-    /// the next index round, if one is: the tables are gone then, and the index's own mark finishes it.
+    /// the next index round, if one is: the tables are gone then, and the index's own mark finishes it. And why the
+    /// team's folder wasn't looked in, if it wasn't.
     ///
     /// And the files in the team's folder ([`Store::clear_folder`]): only under the lease, and while the directory says
     /// the claim on the name is this one's.
-    pub async fn delete(&self) -> Result<(usize, Option<anyhow::Error>)> {
-        let deleted =
+    pub async fn delete(&self) -> Result<(usize, Option<anyhow::Error>, Option<&'static str>)> {
+        let (tables, index) =
             match crate::offboard::purge_team_memory(&self.store, &self.org, &self.team).await {
                 Ok(n) => (n, None),
                 Err(e) if e.is::<Unfinished>() => (0, Some(e)),
                 Err(e) => return Err(e),
             };
-        if self.turn.is_some() {
-            let dir = Directory::fresh(&self.store).await?;
-            self.is_ours(&dir)?;
-            let ns = Scope::team(&self.org, &self.team)?.namespace();
-            while_held(&self.store, self.store.clear_folder(&ns)).await?;
+        if self.turn.is_none() {
+            return Ok((tables, index, Some("this catalog keeps no lease")));
         }
-        Ok(deleted)
+        let ns = Scope::team(&self.org, &self.team)?.namespace();
+        let still = |dir: &Directory| self.is_ours(dir);
+        still(&Directory::fresh(&self.store).await?)?;
+        let unread = while_held(&self.store, self.store.clear_folder(&ns, &still)).await?;
+        Ok((tables, index, unread))
     }
 
     /// An error unless `dir` holds this purge's claim open.
@@ -509,8 +511,8 @@ async fn again(store: &Store, org: &str, team: &str, claim: Option<&str>) -> Res
         }
     };
     let said = match purge.delete().await {
-        Ok((tables, None)) => format!("{tables} tables purged"),
-        Ok((_, Some(_))) => {
+        Ok((tables, None, _)) => format!("{tables} tables purged"),
+        Ok((_, Some(_), _)) => {
             "its tables purged, its search index goes at the next index round".into()
         }
         Err(e) => {

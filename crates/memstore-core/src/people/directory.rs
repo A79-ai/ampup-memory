@@ -359,7 +359,12 @@ impl Event {
         match self.op.as_str() {
             "org.create" => format!("create org {org}"),
             "org.delete" => format!("delete org {org}"),
-            "org.purged" => format!("purge the memory of org {org}"),
+            "org.purged" => match crate::offboard::folder_not_checked(self) {
+                None => format!("purge the memory of org {org}"),
+                Some(why) => format!(
+                    "purge the memory of org {org}, but its folders were not looked in for files no table names: {why}"
+                ),
+            },
             "org.cleared" => format!("clear the memory of org {org}"),
             "team.purged" => match crate::team_purge::Step::of(self) {
                 Some(crate::team_purge::Step::Done(_)) => {
@@ -686,6 +691,10 @@ pub struct Org {
     /// new member name ([`crate::people::tenants::current_member`]).
     #[serde(skip)]
     pub forgotten: BTreeSet<String>,
+    /// The last forget of each user forgotten here ([`crate::forgets`]). Kept when they are invited again: a write begun
+    /// before it is still refused.
+    #[serde(skip)]
+    pub forgot: BTreeMap<String, crate::forgets::Forgot>,
     /// Which org of this name it is: the time (µs) the directory's log stamped on its `org.create` (0: the
     /// default org, or one created before the log). A name taken again after a delete is another org, with
     /// another incarnation; audit rows carry the one they were recorded for ([`crate::audit`]).
@@ -2138,6 +2147,8 @@ struct SnapOrg {
     attrs: BTreeMap<String, MemberAttrs>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     forgotten: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    forgot: BTreeMap<String, crate::forgets::Forgot>,
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -2236,7 +2247,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 23;
+pub const SNAPSHOT_FORMAT: i64 = 24;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -2648,6 +2659,9 @@ impl Directory {
                             admins.remove(&u);
                         }
                     }
+                    if let Some(f) = org.forgot.get_mut(&u) {
+                        f.done.get_or_insert(e.at);
+                    }
                     org.members.insert(u, role.unwrap_or_default());
                 }
                 ("member.request", _, Some(u)) => {
@@ -2684,6 +2698,13 @@ impl Directory {
                     org.signin_declined.insert(u, e.at);
                 }
                 ("member.remove", _, Some(u)) => {
+                    if e.detail.as_deref() == Some(FORGET) {
+                        let forgot = crate::forgets::Forgot {
+                            at: e.at,
+                            done: None,
+                        };
+                        org.forgot.insert(u.clone(), forgot);
+                    }
                     org.members.remove(&u);
                     org.pending.remove(&u);
                     // Approved again from scratch if they come back: whoever invites them vouches anew.
@@ -2728,6 +2749,12 @@ impl Directory {
                     }
                 }
                 ("member.forget", _, Some(u)) => {
+                    // A forget by an engine that left no removal of someone who was no member.
+                    let unsaid = crate::forgets::Forgot {
+                        at: e.at,
+                        done: None,
+                    };
+                    org.forgot.entry(u.clone()).or_insert(unsaid).done = Some(e.at);
                     org.forgotten.insert(u);
                 }
                 ("member.attrs", _, Some(u)) if org.members.contains_key(&u) => {
@@ -2947,6 +2974,7 @@ impl Directory {
                     tenant: o.tenant.clone(),
                     attrs: o.attrs.clone(),
                     forgotten: o.forgotten.clone(),
+                    forgot: o.forgot.clone(),
                 };
                 (name, org)
             })
@@ -3041,6 +3069,7 @@ impl Directory {
                     tenant: o.tenant,
                     attrs: o.attrs,
                     forgotten: o.forgotten,
+                    forgot: o.forgot,
                 };
                 org.inherit(&templates);
                 (name, org)
@@ -5272,6 +5301,11 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
         if !dir.orgs.contains_key(org_name) && dir.purging.contains(org_name) {
             return Ok(vec![]);
         }
+        // Purged, its name not taken since: deleted again, for what was written to it as it was. The name is taken by
+        // nobody until that is done.
+        if !dir.orgs.contains_key(org_name) && dir.purged.contains(org_name) {
+            return Ok(vec![org_delete(me, org_name)]);
+        }
     }
     // Anyone signed in may ask to join. An org that isn't there and one nobody joins (a workspace) get one
     // answer: that a name is taken is told (as `/.well-known/oauth-protected-resource?org=` tells it), what
@@ -5305,11 +5339,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
     };
     Ok(match change {
         Change::CreateOrg { .. } | Change::CreateWorkspace { .. } => unreachable!(),
-        Change::DeleteOrg { .. } => {
-            let mut e = ev("org.delete");
-            e.version = PURGE_VERSION;
-            vec![e]
-        }
+        Change::DeleteOrg { .. } => vec![org_delete(me, org_name)],
         Change::CreateTeam { team, .. } => {
             team_ok(team)?;
             if org.teams.contains_key(team) {
@@ -6449,6 +6479,12 @@ async fn purge_names_taken(
     Ok(held)
 }
 
+fn org_delete(by: &str, org: &str) -> Event {
+    let mut e = Event::new(by, "org.delete", org);
+    e.version = PURGE_VERSION;
+    e
+}
+
 /// Make `change` as `actor`: check it, write its events, and create the memory of any org or team it
 /// creates. Returns what changed (empty: nothing to do).
 pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
@@ -6560,19 +6596,7 @@ pub async fn apply_or_leave(
     // provider and member, so what follows only removes what nobody can read any more. Run again, it
     // picks up where a delete that stopped halfway left off.
     if let Change::DeleteOrg { org, .. } = change {
-        crate::offboard::purge_org(store, &actor.user, org).await?;
-        let me = actor.user.clone();
-        events.extend(
-            store
-                .append_directory_with(|dir| {
-                    let pending = dir.purging.contains(org) && !dir.orgs.contains_key(org);
-                    Ok(match pending {
-                        true => vec![Event::new(&me, "org.purged", org)],
-                        false => vec![],
-                    })
-                })
-                .await?,
-        );
+        events.extend(crate::offboard::finish_org_delete(store, &actor.user, org).await?);
     }
     for e in &events {
         match (e.op.as_str(), &e.team) {

@@ -1177,8 +1177,8 @@ async fn whole(
 
     let log = crate::sessions::list(store, scope).await?;
     // The reader's own parts of this agent's sessions (everyone's, of every agent unless one is named), by
-    // conversation.
-    let mut by: BTreeMap<String, Vec<&Logged>> = BTreeMap::new();
+    // conversation, which is its person's: another's that names the same one is a row of its own.
+    let mut by: BTreeMap<(&str, &str), Vec<&Logged>> = BTreeMap::new();
     for l in log.iter().map(|l| &**l) {
         let theirs = match among {
             Some(people) => people.contains(&crate::people::directory::user_id(&l.asker)),
@@ -1190,9 +1190,9 @@ async fn whole(
         let key = l
             .session
             .as_ref()
-            .and_then(|s| s.thread.as_deref().map(String::from))
-            .unwrap_or_else(|| l.answer_id.clone());
-        by.entry(key).or_default().push(l);
+            .and_then(|s| s.thread.as_deref())
+            .unwrap_or(&l.answer_id);
+        by.entry((l.asker.as_str(), key)).or_default().push(l);
     }
     let mut rows: Vec<Row> = by
         .into_values()

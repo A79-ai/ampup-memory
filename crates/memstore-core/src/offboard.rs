@@ -26,7 +26,7 @@
 pub mod texts;
 pub mod unnamed;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -42,11 +42,11 @@ use crate::people::directory::{
 use crate::search::dropping::{self, Dropping, Unfinished};
 use crate::stored_bodies::StoredBodies;
 use crate::team_purge::{For, TeamPurge, while_held};
-use crate::writer::Turn;
+use crate::writer::{Turn, Unavailable};
 use crate::{
     AGG_REQUESTS, AGGREGATES, CLOSURES, DEFAULT_ORG, DIRECTORY, DIRECTORY_SNAPSHOT, EPISODES,
-    EXTRACTIONS, FACTS, FEEDBACK, INSTALLATIONS, KEY_USAGE, LEDGER, Ledger, MAIN, QA_LOG, QUOTES,
-    RETENTION, RETRACTIONS, SCHEMAS, SYSTEM_NS, Scope, Store, USAGE_HOURS, body_path,
+    EXTRACTIONS, FACTS, FEEDBACK, Fenced, INSTALLATIONS, KEY_USAGE, LEDGER, Ledger, MAIN, QA_LOG,
+    QUOTES, RETENTION, RETRACTIONS, SCHEMAS, SYSTEM_NS, Scope, Store, USAGE_HOURS, body_path,
     optional_strings, read_files, strings, timestamps,
 };
 
@@ -606,15 +606,21 @@ impl Store {
     }
 
     /// Deletes the files in namespace `ns`'s folder, where this catalog keeps one ([`namespace_folder`]), and lists it
-    /// again: an error unless nothing is left. Only for a namespace the catalog doesn't have, by a caller that keeps
-    /// anyone from making it meanwhile. Where the folder isn't known, or the catalog's credentials don't reach it,
-    /// that is logged, and nothing is deleted.
-    pub(crate) async fn clear_folder(&self, ns: &str) -> Result<()> {
+    /// again: an error unless nothing is left. Only for a namespace the catalog, asked before the files are listed and
+    /// again just before they are deleted, says it doesn't have, by a caller that keeps anyone from making it meanwhile:
+    /// `still` is asked of the directory before the delete too. Where the folder isn't known, or the catalog's credentials don't reach
+    /// it, nothing is deleted, and the answer is why.
+    pub(crate) async fn clear_folder(
+        &self,
+        ns: &str,
+        still: StillGone<'_>,
+    ) -> Result<Option<&'static str>> {
+        self.not_in_catalog(ns).await?;
         let system = self.system_storage().await?;
-        let unread = |why: &str| {
+        let unread = |why: &'static str| {
             let org = crate::cell::org_of_namespace(ns).unwrap_or(DEFAULT_ORG);
             eprintln!("a purge in org {org} didn't look in its namespace's folder: {why}");
-            Ok(())
+            Ok(Some(why))
         };
         let Some(folder) = namespace_folder(&system.ledger, ns) else {
             return unread("this catalog's layout isn't known");
@@ -633,23 +639,25 @@ impl Store {
             Err(e) => return Err(e),
         };
         if left.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        anyhow::ensure!(
-            !self
-                .catalog()
-                .namespace_exists(&NamespaceIdent::new(ns.into()))
-                .await?,
-            "{ns} is in the catalog again"
-        );
-        self.table(SYSTEM_NS, LEDGER)
-            .await?
+        let ledger = self.table(SYSTEM_NS, LEDGER).await?;
+        still(&Directory::fresh(self).await?)?;
+        self.not_in_catalog(ns).await?;
+        ledger
             .file_io()
             .delete_prefix(format!("{folder}/"))
             .await
             .with_context(|| format!("delete what is left in {folder}"))?;
         let left = files_in(&folder, &system.props).await?.len();
         anyhow::ensure!(left == 0, "{folder} still holds {left} files");
+        Ok(None)
+    }
+
+    async fn not_in_catalog(&self, ns: &str) -> Result<()> {
+        let ident = NamespaceIdent::new(ns.into());
+        let there = self.catalog().namespace_exists(&ident).await?;
+        anyhow::ensure!(!there, "{ns} is in the catalog again");
         Ok(())
     }
 
@@ -667,6 +675,19 @@ impl Store {
         };
         self.rewrite_table(SYSTEM_NS, crate::LEDGER, &mut keep)
             .await
+    }
+
+    /// Remove the marks of `org`'s forgets from the system ledger ([`crate::forgets`]), once the org is deleted.
+    async fn forget_marks(&self, org: &str) -> Result<()> {
+        let marks = crate::forgets::mark_scope(org);
+        self.rewrite_table(SYSTEM_NS, LEDGER, &mut |b| {
+            Ok(strings(b, "scope")
+                .iter()
+                .map(|s| Some(*s != marks))
+                .collect())
+        })
+        .await?;
+        Ok(())
     }
 
     /// Compact the system ledger ([`Store::compact_table`]): every ledger commit appends a data file and a
@@ -1724,7 +1745,7 @@ impl Store {
         let deadline = chrono::Utc::now() + chrono::Duration::from_std(wait)?;
         match Turn::acquire(self, &format!("index:{scope}"), deadline).await {
             Ok(t) => Ok(Some(t)),
-            Err(e) if e.is::<crate::writer::Unavailable>() => Ok(None),
+            Err(e) if e.is::<Unavailable>() => Ok(None),
             Err(e) => {
                 self.check_fence()?;
                 Err(PutOff(format!("the index of {scope} is being written: {e:#}")).into())
@@ -3016,14 +3037,17 @@ impl Store {
         self.sweep_rewrites(ns).await?;
         let Picked {
             gone,
+            sessions,
+            names,
             released,
             left,
         } = self.picked_in(ns, std::time::Duration::ZERO).await?;
+        self.mark_names(ns, names).await?;
         let waiting = released.waiting(&left);
         let facts = self
             .purgeable_lens_facts(ns, std::time::Duration::ZERO)
             .await?;
-        if gone.is_empty() && facts.is_empty() {
+        if gone.is_empty() && facts.is_empty() && sessions.is_empty() {
             // An earlier purge's rows went and its indexes didn't.
             dropping::finish_one(self, ns).await?;
             return Ok(waiting);
@@ -3031,7 +3055,10 @@ impl Store {
         let mut out = self
             .erase_in(
                 ns,
-                Erasure::of(gone).with_facts(facts).releasing(released),
+                Erasure::of(gone)
+                    .with_facts(facts)
+                    .with_sessions(sessions)
+                    .releasing(released),
                 &quiet,
             )
             .await?;
@@ -3154,9 +3181,10 @@ impl Store {
         }
         // What reached a session after its author forgot it is hidden by that alone, and goes with the rest of it. What
         // says it was forgotten stays.
-        let forgotten: HashSet<String> = crate::in_forgotten_sessions(&episodes, &settled)
-            .into_iter()
-            .collect();
+        let whole = crate::forgotten_sessions(&episodes, &|_, c| settled(c));
+        let (sessions, names) = self.forgotten_rows(ns, whole).await?;
+        let forgotten = crate::in_forgotten_sessions(&episodes, &settled);
+        let forgotten = crate::forgotten_versions(&episodes, &forgotten, &sessions);
         gone.extend(forgotten.iter().cloned());
         let retention = read(RETENTION).await?;
         let (now_policy, then_policy) = (
@@ -3195,6 +3223,8 @@ impl Store {
         again.retain(|id| stored.contains(id));
         Ok(Picked {
             gone: stored,
+            sessions,
+            names,
             released: Released {
                 ids: again,
                 landed,
@@ -3222,6 +3252,92 @@ impl Store {
             );
         }
         Ok(there.into_keys().collect())
+    }
+
+    /// The logged sessions of `ns` that ran in one of the conversations `forgotten` whole by their askers: each by its id
+    /// and asker, whichever of its rows names the conversation. And [`Picked::names`].
+    #[allow(clippy::type_complexity)]
+    async fn forgotten_rows(
+        &self,
+        ns: &str,
+        forgotten: crate::ForgottenSessions,
+    ) -> Result<(HashSet<(String, String)>, HashSet<(String, String)>)> {
+        let mut out = (HashSet::new(), HashSet::new());
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), QA_LOG.into());
+        if forgotten.is_empty() || !self.has_table(&ident).await? {
+            return Ok(out);
+        }
+        // A log from before sessions named their conversations has none of them.
+        let log = self.table(ns, QA_LOG).await?;
+        let columns = ["answer_id", "asker", "harness", "thread"];
+        let schema = log.metadata().current_schema();
+        if columns.iter().any(|c| schema.field_by_name(c).is_none()) {
+            return Ok(out);
+        }
+        // What says that a session's person asked that nothing be kept, by the session's id, its app and its asker.
+        let mut beside = vec![];
+        for b in self.rows_now(ns, QA_LOG, Some(&columns)).await? {
+            let (ids, askers) = (strings(&b, "answer_id"), strings(&b, "asker"));
+            let (apps, of) = (
+                optional_strings(&b, "harness"),
+                optional_strings(&b, "thread"),
+            );
+            for (i, (id, asker)) in ids.into_iter().zip(askers).enumerate() {
+                if let Some(session) = id.strip_suffix(crate::SAYS_NONE_KEPT) {
+                    beside.push((session.to_string(), apps[i].clone(), asker));
+                    continue;
+                }
+                let of = crate::conversation_of(apps[i].as_deref(), of[i].as_deref(), &id);
+                let whole = of.and_then(|c| crate::forgotten_as(&forgotten, &c, &asker));
+                let Some((app, _)) = whole.and_then(|of| of.rsplit_once('/')) else {
+                    continue;
+                };
+                let name = format!("{app}/{}", crate::named_session(&id).unwrap_or(&id));
+                if !crate::forgot(&forgotten, &name, &asker) {
+                    out.1.insert((name, asker.clone()));
+                }
+                out.0.insert((id, asker));
+            }
+        }
+        // It names no conversation: it goes with its session's row, or by the session's own mark once that is gone.
+        for (id, app, asker) in beside {
+            let session = (id, asker);
+            let (id, asker) = (&session.0, &session.1);
+            let name = crate::named_session(id).unwrap_or(id);
+            let name = format!("transcripts/{}/{name}", app.unwrap_or_default());
+            if out.0.contains(&session) || crate::forgot(&forgotten, &name, asker) {
+                out.0
+                    .insert((format!("{id}{}", crate::SAYS_NONE_KEPT), asker.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Forgets each of `names` ([`Picked::names`]) as the conversation it ran in was, committed before its rows go: a
+    /// step sent later by its id opens a session under that name, and nothing of it is kept.
+    async fn mark_names(&self, ns: &str, names: HashSet<(String, String)>) -> Result<()> {
+        let Some(scope) = crate::Scope::of_namespace(ns).filter(|_| !names.is_empty()) else {
+            return Ok(());
+        };
+        let marks: Vec<crate::Episode> = names
+            .iter()
+            .filter_map(|(name, asker)| {
+                let (app, id) = name.strip_prefix("transcripts/")?.split_once('/')?;
+                let source = format!(
+                    "mcp:remember_memory:{asker}:{}{app}::{id}",
+                    crate::TRANSCRIPT_SOURCE
+                );
+                let mark = crate::Episode::sourced(
+                    &source,
+                    b"Its author forgot this session.",
+                    &[crate::FORGOTTEN],
+                );
+                let doc = format!("{name}{}", crate::SESSION_FORGOTTEN);
+                Some(mark.version_of(&doc).without_text_index())
+            })
+            .collect();
+        self.commit(&scope, "memstore:purge", &marks, &[]).await?;
+        Ok(())
     }
 
     /// The data files the tables whose rows aren't commits of the ledger hold now ([`Released::files`]).
@@ -3439,15 +3555,21 @@ impl Store {
         let ns = scope.namespace();
         let Picked {
             gone,
+            sessions,
+            names,
             released,
             left,
         } = self.picked_in(&ns, grace).await?;
+        self.mark_names(&ns, names).await?;
         let waiting = released.waiting(&left);
         let facts = self.purgeable_lens_facts(&ns, grace).await?;
-        if gone.is_empty() && facts.is_empty() && left.is_empty() {
+        if gone.is_empty() && facts.is_empty() && left.is_empty() && sessions.is_empty() {
             return Ok(None);
         }
-        let mut erasure = Erasure::of(gone).with_facts(facts).releasing(released);
+        let mut erasure = Erasure::of(gone)
+            .with_facts(facts)
+            .with_sessions(sessions)
+            .releasing(released);
         erasure.counts.add(&waiting);
         Ok(Some(erasure))
     }
@@ -4087,6 +4209,11 @@ impl Store {
 #[derive(Default)]
 struct Picked {
     gone: HashSet<String>,
+    /// The logged sessions of conversations their askers forgot whole, by id and asker: every row of each goes.
+    sessions: HashSet<(String, String)>,
+    /// Those sessions as conversations of their own (`transcripts/<app>/<id>`), and whose: what a client that still
+    /// holds the id calls them by once the row that says which conversation it is of has gone ([`Store::mark_names`]).
+    names: HashSet<(String, String)>,
     released: Released,
     /// Those that stay whole for a later purge, their text put lately.
     left: HashSet<String>,
@@ -4255,6 +4382,8 @@ pub struct Erasure<'a> {
     /// Facts that go whatever they cite: a team lens's facts retracted with their team
     /// ([`Store::purgeable_lens_facts`]), whose episodes are the org's and stay.
     facts: HashSet<String>,
+    /// The logged sessions that go whatever they cite ([`Picked::sessions`]).
+    sessions: HashSet<(String, String)>,
     rows: Option<&'a RowsGone<'a>>,
     /// Those of `gone` that may be written again meanwhile.
     released: Released,
@@ -4307,6 +4436,7 @@ impl<'a> Erasure<'a> {
         Erasure {
             gone,
             facts: HashSet::new(),
+            sessions: HashSet::new(),
             rows: None,
             released: Released::default(),
             released_naming: HashSet::new(),
@@ -4356,7 +4486,7 @@ impl<'a> Erasure<'a> {
 
     /// Whether all it found waits for a later purge.
     pub fn takes_nothing(&self) -> bool {
-        self.gone.is_empty() && self.facts.is_empty()
+        self.gone.is_empty() && self.facts.is_empty() && self.sessions.is_empty()
     }
 
     /// A table was not rewritten: the episodes stay.
@@ -4380,6 +4510,12 @@ impl<'a> Erasure<'a> {
     /// And the facts `facts` names, whatever they cite.
     pub fn with_facts(mut self, facts: HashSet<String>) -> Self {
         self.facts = facts;
+        self
+    }
+
+    /// And every row of the logged sessions `sessions` names.
+    fn with_sessions(mut self, sessions: HashSet<(String, String)>) -> Self {
+        self.sessions = sessions;
         self
     }
 
@@ -4491,6 +4627,7 @@ impl<'a> Erasure<'a> {
             // quotes the code of the transcripts it was drawn from.
             QA_LOG => {
                 let (answers, again) = (&self.gone_answers, &self.released_answers);
+                let sessions = &self.sessions;
                 Some(Box::new(move |b, file| {
                     let before = old_file(QA_LOG, file);
                     let (ids, askers) = (strings(b, "answer_id"), strings(b, "asker"));
@@ -4502,8 +4639,12 @@ impl<'a> Erasure<'a> {
                                 .is_none_or(|g| g.replaced_by(&askers[i], &eps[i], by))
                         };
                         // One logged since the log was read may cite what goes too.
-                        let keep =
-                            !goes(&eps[i], before) && stands(answers) && (!before || stands(again));
+                        let forgotten = !sessions.is_empty()
+                            && sessions.contains(&(ids[i].clone(), askers[i].clone()));
+                        let keep = !forgotten
+                            && !goes(&eps[i], before)
+                            && stands(answers)
+                            && (!before || stands(again));
                         if keep {
                             stays(QA_LOG, file, i, &eps[i]);
                         }
@@ -5904,8 +6045,10 @@ async fn purge_team_if(
         crate::people::directory::plan(dir, actor, &change)
     })
     .await?;
+    let mut unread = None;
     let purged = match purge.delete().await {
-        Ok((tables, index)) => {
+        Ok((tables, index, why)) => {
+            unread = why;
             let ended = purge.finish(&actor.user).await;
             ended.and_then(|()| index.map_or(Ok(tables), Err))
         }
@@ -5931,15 +6074,22 @@ async fn purge_team_if(
     let row = delete_row(&actor.user, Some(org), None);
     let tables = unfinished(store, row, &format!("purge team {org}/{team}"), purged).await?;
     let detail = format!(
-        "purge team {org}/{team}: {tables} tables purged; its ledger rows go at the ledger's next compaction{}",
+        "purge team {org}/{team}: {tables} tables purged; its ledger rows go at the ledger's next compaction{}{}",
         if had_team {
             ""
         } else {
             " (the team was already gone from the directory)"
-        }
+        },
+        unread.map_or(String::new(), |why| format!(
+            "; its folder was not looked in ({why})"
+        ))
     );
     audit_team_purge(store, &actor.user, org, detail).await?;
-    Ok(json!({"org": org, "team": team, "purged": true, "tables": tables}))
+    let mut said = json!({"org": org, "team": team, "purged": true, "tables": tables});
+    if let Some(why) = unread {
+        said[FOLDER_NOT_CHECKED] = json!(why);
+    }
+    Ok(said)
 }
 
 /// A team's purge in its org's audit, as `by`'s.
@@ -5967,6 +6117,7 @@ pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
     let what = format!("delete org {org}");
     let (namespaces, tables, left) = unfinished(store, row.clone(), &what, purged).await?;
     let ledger_rows = store.forget_ledger(org).await?;
+    store.forget_marks(org).await?;
     // The org's rows in the system tables: removed, not anonymised (an org's audit is the org's).
     let mut not_org = |b: &RecordBatch| -> Result<BooleanArray> {
         Ok(optional_strings(b, "org")
@@ -6001,6 +6152,116 @@ pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
     ));
     store.append_audit(&[e]).await?;
     unfinished(store, row, &what, left.map_or(Ok(tables), Err)).await
+}
+
+/// The end of `delete_org`, its org out of the directory: its memory purged ([`purge_org`]), then the folders of its
+/// namespaces emptied of what no table named ([`clear_org_folders`]), then the name free again (`org.purged`). One at a
+/// time, under a lease: until it ends nobody can make an org of the name ([`Directory::purging`]), and one that waited
+/// for another's to end deletes nothing. Can be run again, and by `delete_org` of a name purged before.
+///
+/// On a catalog no lease can be kept on the folders aren't looked in. Where they weren't, `org.purged` says why.
+///
+/// [`Directory::purging`]: crate::people::directory::Directory::purging
+pub(crate) async fn finish_org_delete(store: &Store, actor: &str, org: &str) -> Result<Vec<Event>> {
+    let deadline = chrono::Utc::now() + crate::team_purge::ASKED_WAIT;
+    let turn = match Turn::acquire(store, &format!("purge:{}", Scope::org(org)?), deadline).await {
+        Ok(t) => Some(t),
+        Err(e) if e.is::<Unavailable>() => None,
+        Err(e) if e.is::<Fenced>() => return Err(e),
+        Err(e) => {
+            return Err(e.context(Busy(format!(
+                "the memory of org {org} is still being deleted: try again in a minute"
+            ))));
+        }
+    };
+    let held = turn
+        .as_ref()
+        .map_or_else(|| store.clone(), |t| t.store(store));
+    let pending = |dir: &Directory| dir.purging.contains(org) && !dir.orgs.contains_key(org);
+    let done = async {
+        if !pending(&Directory::fresh(&held).await?) {
+            return Ok(vec![]);
+        }
+        purge_org(&held, actor, org).await?;
+        let looked = match turn {
+            Some(_) => {
+                let still = |dir: &Directory| {
+                    anyhow::ensure!(
+                        pending(dir),
+                        "the delete of org {org} is over: another run ended it"
+                    );
+                    Ok(())
+                };
+                clear_org_folders(&held, org, &still).await
+            }
+            None => Ok(Some("this catalog keeps no lease")),
+        };
+        let what = format!("delete org {org}");
+        let unread = unfinished(&held, delete_row(actor, None, None), &what, looked).await?;
+        if let Some(why) = unread {
+            let detail = format!("{what}: its folders were not looked in ({why})");
+            let row = crate::audit::Entry {
+                detail: Some(detail),
+                ..delete_row(actor, None, None)
+            };
+            held.append_audit(&[row]).await?;
+        }
+        held.append_directory_with(|dir| {
+            Ok(match pending(dir) {
+                true => {
+                    let mut e = Event::new(actor, "org.purged", org);
+                    if let Some(why) = unread {
+                        e = e.detail(&json!({FOLDER_NOT_CHECKED: why}).to_string());
+                    }
+                    vec![e]
+                }
+                false => vec![],
+            })
+        })
+        .await
+    }
+    .await;
+    if let Some(t) = turn {
+        t.finish(store).await;
+    }
+    done
+}
+
+/// Whether the directory still says what is being deleted is gone, and this delete's to end: an error if not.
+pub(crate) type StillGone<'a> = &'a (dyn Fn(&Directory) -> Result<()> + Sync);
+
+/// What an org's or a team's delete answers where it couldn't look for files no table names: why.
+pub const FOLDER_NOT_CHECKED: &str = "folder_not_checked";
+
+/// Why the delete `e` ends (`org.purged`) didn't look in the org's folders, if it didn't.
+pub fn folder_not_checked(e: &Event) -> Option<String> {
+    let detail: Value = serde_json::from_str(e.detail.as_deref()?).ok()?;
+    let why = (e.op == "org.purged").then(|| detail[FOLDER_NOT_CHECKED].as_str())??;
+    Some(why.to_string())
+}
+
+/// Empties the folder of each namespace `org` has had, its own and those of every team the directory's log names
+/// ([`Store::clear_folder`]): what a write under way as the tables went left there, which no catalog lists. By the exact
+/// names, never by what a folder's name begins with. Why it couldn't look, if it couldn't.
+async fn clear_org_folders(
+    store: &Store,
+    org: &str,
+    still: StillGone<'_>,
+) -> Result<Option<&'static str>> {
+    let events = store.directory_events().await?;
+    let mut names = BTreeSet::from([Scope::org(org)?.namespace()]);
+    for t in events.iter().filter(|e| e.org == org) {
+        if let Some(Ok(team)) = t.team.as_deref().map(|t| Scope::team(org, t)) {
+            names.insert(team.namespace());
+        }
+    }
+    for ns in &names {
+        let looked = while_held(store, store.clear_folder(ns, still)).await?;
+        if looked.is_some() {
+            return Ok(looked);
+        }
+    }
+    Ok(None)
 }
 
 /// Remove from the directory's log every `org.settings` change made before its org's newest `org.delete`: the
@@ -6135,13 +6396,9 @@ pub async fn forget_user(
         let removal = store
             .append_directory_with(|dir| {
                 may_manage(dir, actor, o, &format!("forget {user}"))?;
-                let Some(org) = dir.orgs.get(o) else {
+                if !dir.orgs.contains_key(o) {
                     return Err(refused(format!("no org {o}")));
-                };
-                let joins = user
-                    .rsplit_once('@')
-                    .is_some_and(|(_, d)| org.domains.contains_key(d))
-                    || !org.groups.is_empty();
+                }
                 let remove = Event::new(&me, "member.remove", o)
                     .user(&user)
                     .detail(FORGET);
@@ -6152,18 +6409,27 @@ pub async fn forget_user(
                     &me,
                     std::slice::from_ref(&remove),
                 );
-                // One an admin removed before is said to be forgotten all the same: a server holding what they wrote for
-                // its next commit drops it by this alone.
-                let left = org.removed(&user);
-                let mut out = match org.members.contains_key(&user) || joins || left {
-                    true => vec![remove],
-                    false => vec![],
-                };
+                // Whether they are a member or not: a server holding what they wrote, or what a connector writes for them,
+                // drops it by this alone.
+                let mut out = vec![remove];
                 out.extend(revokes);
                 Ok(out)
             })
             .await?;
         changes.extend(removal.iter().map(|e| e.describe()));
+        // From here on nothing begun before it is saved in their name ([`crate::forgets`]), so what is read below is all
+        // there is of theirs.
+        #[cfg(debug_assertions)]
+        if crate::settings::test("stop_forget").is_some_and(|w| w == "before") {
+            anyhow::bail!("stopped before the mark (stop_forget)");
+        }
+        if let Some(began) = removal.first() {
+            Box::pin(store.mark_forget(o, began.at)).await?;
+        }
+        #[cfg(debug_assertions)]
+        if crate::settings::test("stop_forget").is_some_and(|w| w == "after") {
+            anyhow::bail!("stopped after the mark (stop_forget)");
+        }
         // The rights again before each step that follows, against the directory as it is then: an admin
         // demoted after the removal deletes nothing more and leaves no tombstone. What is left is safe (the
         // person is out of the org, nothing of theirs is half-deleted in a scope: each scope's forget is whole)

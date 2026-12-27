@@ -234,7 +234,7 @@ pub(super) async fn part(
         kept.size, kept.ext
     );
     // Working for the request's org: its model tokens counted, its limits held to (`crate::limits`).
-    tokio::spawn(crate::log_org::with(
+    tokio::spawn(crate::log_org::on(
         scope.org_name(),
         transcribe(
             state.clone(),

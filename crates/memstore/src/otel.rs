@@ -253,6 +253,15 @@ impl Decoded {
         before - self.spans.len()
     }
 
+    /// Leaves out the spans of Claude Code sessions their person forgot whole, as `forgot` says of a session and who a
+    /// span names in `user.email`: none of them is kept, and the export is answered as any other.
+    pub fn without_forgotten(&mut self, forgot: impl Fn(&str, Option<&str>) -> bool) {
+        self.spans.retain(|s| {
+            let of = s.conversation().filter(|_| s.service == CLAUDE_CODE);
+            !of.is_some_and(|of| forgot(&of, s.attr("user.email").as_deref()))
+        });
+    }
+
     /// The Claude Code sessions its spans are of: each session's spans from one sender are read through one
     /// episode, the first its spans came in ([`build`]), found again by [`session_documents`].
     pub fn sessions(&self) -> Vec<String> {

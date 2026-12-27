@@ -216,6 +216,8 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
 - **Forget** removes the person from the org and its teams, then deletes every episode they authored, every fact
   citing one, and their quotes and closures, by rewriting each table so nothing is left in any snapshot, or in any file
   a snapshot named.
+  A note, message, question, session or vote of theirs still being saved is refused, and its sender told that nothing
+  was saved, also if they are invited again before it ends. What they save once they are back is kept.
   The search indexes are dropped and rebuilt. A tombstone records who forgot whom and how much went, never what.
   What their machines sent of their agents' usage goes too, and so do the traces and logs their own personal keys sent
   over OpenTelemetry, by a key revoked before as well.
@@ -257,7 +259,12 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   minutes until searches are complete, longer for a large memory. A caller that hangs up doesn't stop any of
   them.
 - **Delete** deletes the files of every table of the org's namespaces and drops the tables, then its rows in the ledger, audit and key-usage
-  tables.
+  tables, then whatever is left in the folders of its namespaces, its teams' too. Nobody can make an org of that name
+  until it is done. A write still under way then fails and takes back the text it had stored. A server stopped in the
+  middle of such a write can leave that text behind: run the delete again, which an org already deleted allows while its
+  name is free. Where the server can't look in the folders (a catalog with a layout it doesn't know, credentials lent for
+  one table at a time, or no lease), the answer and the audit say so, with why (`folder_not_checked`): delete what is
+  under the org's folders in the bucket by hand. A team's purge answers the same.
 - Every step skips what is done, so a stopped forget or delete is finished by running it again.
 - A record written again while a forget, a purge or a delete by source runs goes too: the tables are rewritten again
   for it, a few times at most (a purge keeps one deleted with `"hold": false`, which is current again). One still being

@@ -1098,6 +1098,7 @@ fn to_episode(e: &GenEpisode) -> crate::Episode {
         body: e.body.clone().into_bytes(),
         recorded_at: None,
         document: e.document.clone(),
+        conversation: None,
     }
 }
 

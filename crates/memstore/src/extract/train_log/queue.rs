@@ -1,6 +1,6 @@
 //! Bounded queue for advice routing. A slot covers the whole call, including
 //! its verdict, so overload cannot leave a verdict without its record.
-use super::{FOLLOW, SINK, key};
+use super::{FOLLOW, SINK, Said, key, said_marked, still_marked};
 use crate::Scope;
 use prometheus::{IntCounterVec, Opts};
 use std::collections::HashMap;
@@ -69,7 +69,7 @@ fn generation(scope: &Scope) -> Option<i64> {
 }
 
 pub(super) fn ticket(role: &str, scope: &Scope) -> Option<Ticket> {
-    if !matches!(role, "advice_decide" | "advice_route")
+    if !matches!(role, "advice_decide" | "advice_route" | "advice_moment")
         || !super::enabled()
         || FOLLOW.read().unwrap().is_none()
     {
@@ -108,6 +108,7 @@ impl Ticket {
         id: String,
         marker: (String, Vec<u8>),
         record: Vec<u8>,
+        said: Option<Said>,
     ) {
         if record.len() + marker.1.len() > MAX_BYTES {
             count("oversize");
@@ -139,6 +140,18 @@ impl Ticket {
                 return;
             }
             let sink = SINK.as_ref().expect("submitted to an enabled training log");
+            #[cfg(debug_assertions)]
+            super::held("queued").await;
+            let mut marked = vec![];
+            if let Some(said) = &said {
+                match said_marked(sink, said, &org, role, &id).await {
+                    Ok(Some(at)) => marked.push(at),
+                    Ok(None) => return count("forgotten"),
+                    Err(_) => return count("failed"),
+                }
+            }
+            #[cfg(debug_assertions)]
+            super::held("queued_record").await;
             if !sink.put(&marker.0, marker.1).await
                 || !sink.put(&key(&org, role, &id, "record.json"), record).await
             {
@@ -155,7 +168,13 @@ impl Ticket {
                     return;
                 }
             }
-            count("written");
+            #[cfg(debug_assertions)]
+            super::held("queued_written").await;
+            // A forget since took the marker, and the record goes too.
+            count(match still_marked(sink, &marked, &org, role, &id).await {
+                true => "written",
+                false => "forgotten",
+            });
         });
     }
 }
