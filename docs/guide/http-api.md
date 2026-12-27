@@ -293,7 +293,8 @@ kept once it is answered: one that got no answer may not be, so send it again.
 What was learned from the conversation stays: advice, and the notes its author asked to be remembered or the memory took
 from their messages. A fact that cites only its records goes with them, and so does one that cites anything else too, since
 a fact is read only by who may read all it cites. `forget_memory` forgets a note or a fact. The next purge
-(`purge_retracted`, or the nightly one) deletes the forgotten text and the sessions' rows from storage.
+(`purge_retracted`, or the nightly one) deletes the text of a conversation forgotten whole and its sessions' rows from
+storage.
 
 ### What it learned: `/lessons`
 
