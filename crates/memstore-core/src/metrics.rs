@@ -341,6 +341,25 @@ pub static STORE_COMMIT_FAILURES: std::sync::LazyLock<IntCounter> =
         .unwrap()
     });
 
+/// Session records a write-out kept for the next one because they could not be checked. Served
+/// as `memstore_session_records_kept_back_total`.
+pub static RECORDS_KEPT_BACK: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(|| {
+    IntCounter::new(
+        "memstore_session_records_kept_back_total",
+        "Session records kept for the next write-out, not checked",
+    )
+    .unwrap()
+});
+
+/// Session records a stopping server hadn't written. Served as `memstore_session_records_unwritten_at_stop_total`.
+pub static RECORDS_UNWRITTEN: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(|| {
+    IntCounter::new(
+        "memstore_session_records_unwritten_at_stop_total",
+        "Session records a stopping server had not written",
+    )
+    .unwrap()
+});
+
 /// Requests whose API key matched one past its expiry. A person's expired sign-in isn't one: it refreshes,
 /// where a service still sending an expired key is failing every request. Served as
 /// `memstore_expired_key_refusals_total`; the `key_expiry` alert reads it.

@@ -50,7 +50,7 @@ use crate::extract::Extractor;
 use crate::people::directory::Directory;
 use crate::qa_log::{Ended, Logged, SessionPart};
 use crate::runs::Refused;
-use crate::{Episode, MAIN, Principal, Scope, Store, now_micros};
+use crate::{Episode, MAIN, NotChecked, Principal, Scope, Store, now_micros};
 use sha2::Digest as _;
 
 /// The answer log's kind for a session.
@@ -1515,6 +1515,10 @@ struct HeldTranscript {
     forgot: BTreeSet<String>,
     /// When the end that holds it began ([`crate::forgets`]).
     began: Option<crate::forgets::Begun>,
+    /// When it was held: a delete of its source since then takes it ([`deleted_since`]).
+    held_at: i64,
+    /// How many flushes left it for the next, not checked ([`NotChecked`]).
+    rounds: u32,
 }
 
 impl HeldTranscript {
@@ -1595,6 +1599,8 @@ async fn hold_record(
         session: session.to_string(),
         forgot,
         began: crate::log_org::begun(),
+        held_at: now_micros(),
+        rounds: 0,
     };
     let (size, budget) = (t.size(), TRANSCRIPT_BUDGET);
     let until = tokio::time::Instant::now() + ROOM_WAIT;
@@ -2231,9 +2237,35 @@ type Groups = BTreeMap<(usize, String, String), (Store, Scope, Vec<Logged>, Vec<
 ///
 /// The held transcripts are committed first ([`flush_transcripts`]), and a row naming one still held (it failed, or
 /// its session ended after they were read) stays for the next flush: a committed row never names a transcript that
-/// isn't committed.
+/// isn't committed. Where one was first left for the next because it couldn't be checked ([`NotChecked`]), the row
+/// is committed without what may be read from it ([`without_its_words`]), and stays held whole.
 pub async fn flush() -> Result<usize> {
     flush_where(None).await
+}
+
+/// [`flush`] by a server that stops, whose held rows and records go with it: again for as long as a record couldn't be
+/// checked ([`NotChecked`]). It is never written unchecked, so its caller bounds this.
+pub async fn flush_last() -> Result<usize> {
+    let mut written = 0;
+    loop {
+        let flushed = flush().await;
+        let waits = TRANSCRIPTS.lock().by_id.values().any(|t| t.rounds > 0);
+        match flushed {
+            Ok(n) => written += n,
+            // What fails the check may fail a row's commit too.
+            Err(_) if waits => {}
+            Err(e) => return Err(e),
+        }
+        if !waits {
+            return Ok(written);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// How many session records are held for the next [`flush`].
+pub fn records_held() -> usize {
+    TRANSCRIPTS.lock().by_id.len()
 }
 
 /// How soon a session's row is committed once it opens ([`commit_soon`]).
@@ -2297,12 +2329,28 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
         .filter(|(k, _)| only.is_none_or(|o| o.contains(*k)))
         .map(|(k, h)| (k.clone(), h.clone()))
         .collect();
-    let pending: std::collections::HashSet<Key> =
-        TRANSCRIPTS.lock().by_id.keys().cloned().collect();
-    let held: Vec<(Key, Held)> = held
+    let pending: std::collections::HashMap<Key, u32> = {
+        let held = TRANSCRIPTS.lock();
+        held.by_id
+            .iter()
+            .map(|(k, t)| (k.clone(), t.rounds))
+            .collect()
+    };
+    // Each with whether it is written bare, and stays held.
+    let held: Vec<(Key, Held, bool)> = held
         .into_iter()
-        .filter(|((server, ns, _), h)| {
-            !names_held(&h.l).any(|e| pending.contains(&(*server, ns.clone(), e.to_string())))
+        .filter_map(|(k, mut h)| {
+            let of = |e: &str| pending.get(&(k.0, k.1.clone(), e.to_string()));
+            let waits: Vec<u32> = names_held(&h.l).filter_map(of).copied().collect();
+            if waits.is_empty() {
+                return Some((k, h, false));
+            }
+            let s = h.l.session.as_ref()?;
+            if only.is_some() || !waits.contains(&1) {
+                return None;
+            }
+            h.l = without_its_words(&h.l, s, String::new(), s.replaces.to_vec());
+            Some((k, h, true))
         })
         .collect();
     if held.is_empty() {
@@ -2313,7 +2361,7 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     }
     let mut groups = Groups::new();
     let mut dropped = vec![];
-    for (key, h) in held {
+    for (key, h, still_held) in held {
         let at = directory_of(&mut catalogs, &h.store, &mut failed).await;
         match stays(
             &mut catalogs,
@@ -2336,7 +2384,9 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
             .entry((at, key.1.clone(), h.actor))
             .or_insert_with(|| (h.store, h.scope, vec![], vec![]));
         g.2.push(h.l);
-        g.3.push((key, h.version));
+        if !still_held {
+            g.3.push((key, h.version));
+        }
     }
     if !dropped.is_empty() {
         eprintln!(
@@ -2544,7 +2594,17 @@ async fn flush_transcripts(
                 .entry((at, k.1.clone(), t.asker.clone()))
                 .or_default()
                 .push((k, t)),
-            Some(false) => gone.push((k, t)),
+            // Dropped with what an earlier flush may have stored of it, or kept until that can be.
+            Some(false) => match t.store.drop_left_out(&t.scope, &[&*t.ep]).await {
+                Ok(()) => gone.push((k, t)),
+                Err(e) => {
+                    eprintln!(
+                        "memstore: session {}'s transcript in {} not dropped yet (kept): {e:#}",
+                        t.session, t.scope
+                    );
+                    *failed = Some(e);
+                }
+            },
         }
     }
     if !gone.is_empty() {
@@ -2587,6 +2647,11 @@ async fn flush_transcripts(
                     let of = (t.store.clone(), t.scope.clone(), Arc::new(vec![t.row()]));
                     RECHECK.lock().push(of);
                 }
+                if e.is::<NotChecked>()
+                    && let Some(h) = TRANSCRIPTS.lock().by_id.get_mut(&k)
+                {
+                    h.rounds += 1;
+                }
                 *failed = Some(e);
             }
         }
@@ -2607,16 +2672,25 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
         let of = of.unwrap_or_default();
         crate::rounds::tried("session_flush", of, commit_together(held)).await
     };
+    let went = |u: &Unwritten, k: &Key| -> Result<()> {
+        // A row stops naming one whose source was deleted, as it does one some of which was forgotten.
+        match u.forgotten.contains(&k.2) || u.deleted.contains(&k.2) {
+            true => Err(ForgottenSince.into()),
+            false => Ok(()),
+        }
+    };
     match commit(&group).await {
-        Ok(outdated) => group
+        Ok(u) => group
             .into_iter()
             .map(|(k, t)| {
-                let r = match outdated.contains(&k.2) {
-                    true => Err(ForgottenSince.into()),
-                    false => Ok(()),
-                };
+                let r = went(&u, &k);
                 (k, t, r)
             })
+            .collect(),
+        // Not one of them the store refuses: each on its own would be checked as often again.
+        Err(e) if e.is::<NotChecked>() => group
+            .into_iter()
+            .map(|(k, t)| (k, t, Err(NotChecked.into())))
             .collect(),
         Err(e) if group.len() == 1 => {
             let (k, t) = group.into_iter().next().expect("one");
@@ -2631,8 +2705,7 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
             let mut done = vec![];
             for one in group {
                 let r = match commit(std::slice::from_ref(&one)).await {
-                    Ok(outdated) if outdated.is_empty() => Ok(()),
-                    Ok(_) => Err(ForgottenSince.into()),
+                    Ok(u) => went(&u, &one.0),
                     Err(e) => Err(e),
                 };
                 done.push((one.0, one.1, r));
@@ -2642,18 +2715,14 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
     }
 }
 
-/// Commits `group` in one commit, each under its [`one_write`] turn, but those main holds already but for their time
-/// ([`Store::held_but_time`], as [`commit_unless_held`] checks one) and those no longer held once their turn comes:
-/// a delete naming one wrote it first ([`commit_named`]) and may have deleted it since, so it isn't written again.
-/// Answers the ids of those it didn't write because of what was forgotten since they were made ([`outdated`]).
-async fn commit_together(
-    group: &[(Key, HeldTranscript)],
-) -> Result<std::collections::HashSet<String>> {
-    let mut unwritten = std::collections::HashSet::new();
+/// Commits `group` as [`commit_checked`] does, each under its [`one_write`] turn, but those no longer held once their
+/// turn comes: a delete naming one wrote it first ([`commit_named`]) and may have deleted it since, so it isn't written
+/// again.
+async fn commit_together(group: &[(Key, HeldTranscript)]) -> Result<Unwritten> {
     let Some((_, first)) = group.first() else {
-        return Ok(unwritten);
+        return Ok(Unwritten::default());
     };
-    let (store, scope) = (&first.store, &first.scope);
+    let scope = &first.scope;
     let mut ids: Vec<&str> = group.iter().map(|(k, _)| k.2.as_str()).collect();
     ids.sort();
     let mut turns = vec![];
@@ -2665,35 +2734,107 @@ async fn commit_together(
         let still = group.iter().filter(|(k, _)| held.by_id.contains_key(k));
         still.map(|(_, t)| t).collect()
     };
-    if still.is_empty() {
-        return Ok(unwritten);
+    commit_checked(&still).await
+}
+
+/// What [`commit_checked`] wrote nothing of.
+#[derive(Clone, Default)]
+struct Unwritten {
+    /// The ids of the records that something of their conversation was forgotten of since they were made
+    /// ([`says_forgotten`]).
+    forgotten: std::collections::HashSet<String>,
+    /// The ids of those whose source was deleted since they were held.
+    deleted: std::collections::HashSet<String>,
+    /// The ids of those something took away on main ([`taken_there`]).
+    taken: std::collections::HashSet<String>,
+}
+
+impl Unwritten {
+    fn ids(&self) -> std::collections::HashSet<String> {
+        let all = [&self.forgotten, &self.deleted, &self.taken];
+        all.into_iter().flatten().cloned().collect()
     }
-    let all: Vec<Episode> = still.iter().map(|t| (*t.ep).clone()).collect();
+}
+
+/// Commits `records`, of one catalog, scope and asker, in one commit, but those main holds already but for their time
+/// and those that aren't to be written now: what was forgotten and deleted is asked of the tables as they are once the
+/// commit's turn comes, and again of the ledger it lands on ([`crate::Arrival::checked`]). [`NotChecked`] where that
+/// couldn't be told, with none of them written.
+async fn commit_checked(records: &[&HeldTranscript]) -> Result<Unwritten> {
+    let Some(first) = records.first() else {
+        return Ok(Unwritten::default());
+    };
+    let (store, scope) = (&first.store, &first.scope);
+    let all: Vec<Episode> = records.iter().map(|t| (*t.ep).clone()).collect();
     let held = store.held_but_time(scope, &all).await?;
-    let made = still
-        .iter()
-        .map(|t| (&*t.ep, t.session.as_str(), t.asker.as_str(), &t.forgot));
-    // First: it reads every forget committed by now, on whichever server, so the state [`taken`] is served holds them.
-    unwritten = outdated(store, scope, made).await?;
-    let taken = taken(store, scope, &all).await?;
-    let rest: Vec<Episode> = all
-        .into_iter()
-        .filter(|e| {
-            let id = &e.episode_id;
-            !held.contains(id) && !taken.contains(id) && !unwritten.contains(id)
-        })
-        .collect();
     if !held.is_empty() {
         eprintln!(
             "sessions {scope}: {} held transcripts on main already, not written again",
             held.len()
         );
     }
-    if !rest.is_empty() {
-        store.commit_record(scope, &first.asker, &rest).await?;
-        note_landed(store, scope, &rest);
+    let unwritten = Arc::new(std::sync::Mutex::new(Unwritten::default()));
+    let check = crate::Arrival::checked({
+        let records: Vec<HeldTranscript> = records.iter().map(|t| (*t).clone()).collect();
+        let unwritten = unwritten.clone();
+        move |vis, deletes| {
+            let mut u = unwritten.lock().unwrap();
+            for t in &records {
+                let id = || t.ep.episode_id.clone();
+                if says_forgotten(vis, t) {
+                    u.forgotten.insert(id());
+                }
+                // A delete by source takes what had arrived by then, though another server took it.
+                if deletes.get(&t.ep.source).is_some_and(|at| *at >= t.held_at) {
+                    u.deleted.insert(id());
+                }
+                if taken_there(vis, &t.ep) {
+                    u.taken.insert(id());
+                }
+            }
+            u.ids()
+        }
+    });
+    loop {
+        let refused = unwritten.lock().unwrap().ids();
+        let left = |e: &&Episode| !refused.contains(&e.episode_id);
+        let rest: Vec<Episode> = (all.iter().filter(left))
+            .filter(|e| !held.contains(&e.episode_id))
+            .cloned()
+            .collect();
+        let landed = match rest.is_empty() {
+            true => None,
+            false => {
+                let landed = store.commit_arrived(scope, &first.asker, &rest, &check);
+                let landed = landed.await.inspect_err(|e| {
+                    if e.is::<NotChecked>() {
+                        crate::metrics::RECORDS_KEPT_BACK.inc_by(rest.len() as u64);
+                    }
+                });
+                landed?
+            }
+        };
+        let u = unwritten.lock().unwrap().clone();
+        // Refused once written: the others are sent again without it.
+        if landed.is_none() && rest.iter().any(|e| !u.ids().contains(&e.episode_id)) {
+            continue;
+        }
+        let gone = |e: &&Episode| u.ids().contains(&e.episode_id);
+        if landed.is_some() {
+            let landed: Vec<Episode> = rest.iter().filter(|e| !gone(e)).cloned().collect();
+            note_landed(store, scope, &landed);
+        }
+        if !u.taken.is_empty() {
+            eprintln!(
+                "sessions {scope}: {} records taken away on main, not written back",
+                u.taken.len()
+            );
+        }
+        // Those never to be written leave no text behind of an earlier try. A failure keeps them for the next flush.
+        let gone: Vec<&Episode> = all.iter().filter(gone).collect();
+        store.drop_left_out(scope, &gone).await?;
+        return Ok(u);
     }
-    Ok(unwritten)
 }
 
 /// The episodes session row `l` names that a flush may hold back ([`TRANSCRIPTS`]): those its entry cites (its end's
@@ -3620,6 +3761,8 @@ struct AsKept {
     l: Logged,
     /// What was forgotten of its conversation by then ([`forgotten`]).
     forgot: BTreeSet<String>,
+    /// Before it was read.
+    read_at: i64,
     /// The person's next message after it ([`next_message`]) within [`next_within`], and within
     /// [`NEXT_SESSION_WITHIN`] in the same client: the session it opened and how long after. None where that session's
     /// opening ask was forgotten.
@@ -3665,6 +3808,7 @@ async fn as_kept(
     l: &Logged,
     all: &Arc<Vec<Arc<Logged>>>,
 ) -> Result<Option<AsKept>> {
+    let read_at = now_micros();
     let vis = store.visibility(scope, MAIN).await?;
     let mine = |n: &Logged| n.asker == l.asker && n.kind.as_deref() == Some(KIND);
     let now = list_ids_where(store, scope, &[&l.answer_id], mine).await?;
@@ -3697,6 +3841,7 @@ async fn as_kept(
     }
     Ok(Some(AsKept {
         forgot: forgotten(&vis, &l.answer_id, &l.asker),
+        read_at,
         next,
         next_same_client,
         read,
@@ -4964,31 +5109,15 @@ async fn taken(
     episodes: &[Episode],
 ) -> Result<std::collections::HashSet<String>> {
     let view = store.lagging_view(scope, MAIN).await?;
-    let part = |e: &Episode| {
-        let (session, part) = session_part(e.document.as_deref()?)?;
-        Some((session.to_string(), part))
-    };
-    let vis = match episodes.iter().any(|e| part(e).is_some()) {
+    let vis = match episodes
+        .iter()
+        .any(|e| e.document.as_deref().and_then(session_part).is_some())
+    {
         true => Some(store.lagging_visibility(scope, MAIN).await?),
         false => None,
     };
-    // A part holding some of one its person forgot since ([`placed`]).
-    let over_gone = |e: &Episode| {
-        let (Some(vis), Some((session, p))) = (&vis, part(e)) else {
-            return false;
-        };
-        parts_in(vis, &session)
-            .iter()
-            .any(|k| k.gone && k.part.overlaps(&p))
-    };
-    // Of a conversation its author forgot whole.
-    let whole = |e: &Episode| {
-        let author = crate::own_source(&e.source).map(|(a, _)| a);
-        e.conversation
-            .as_deref()
-            .zip(author)
-            .is_some_and(|(c, a)| view.vis.forgot_conversation(c, a))
-    };
+    let over_gone = |e: &Episode| vis.as_ref().is_some_and(|vis| over_forgotten(vis, e));
+    let whole = |e: &Episode| of_forgotten(&view.vis, e);
     let taken: std::collections::HashSet<String> = episodes
         .iter()
         .filter(|e| view.is_taken(&e.episode_id) || over_gone(e) || whole(e))
@@ -5001,6 +5130,29 @@ async fn taken(
         );
     }
     Ok(taken)
+}
+
+/// [`taken`] of one record, by the state `vis`, which holds every commit there is.
+fn taken_there(vis: &crate::Vis, e: &Episode) -> bool {
+    vis.is_taken(&e.episode_id) || over_forgotten(vis, e) || of_forgotten(vis, e)
+}
+
+/// Whether `e` is of a conversation its author forgot whole.
+fn of_forgotten(vis: &crate::Vis, e: &Episode) -> bool {
+    let author = crate::own_source(&e.source).map(|(a, _)| a);
+    e.conversation
+        .as_deref()
+        .zip(author)
+        .is_some_and(|(c, a)| vis.forgot_conversation(c, a))
+}
+
+/// Whether `e` is a part of a session's conversation holding some of one its person forgot since ([`placed`]).
+fn over_forgotten(vis: &crate::Vis, e: &Episode) -> bool {
+    let Some((session, p)) = e.document.as_deref().and_then(session_part) else {
+        return false;
+    };
+    let parts = parts_in(vis, session);
+    parts.iter().any(|k| k.gone && k.part.overlaps(&p))
 }
 
 /// The id session `id` of `asker`'s was opened under, where `id` is the copy another server opened of it
@@ -5206,35 +5358,14 @@ pub async fn unkept_why(
     NOT_KEPT
 }
 
-/// Those of `records` (each with its session, that session's asker, and what was forgotten of the session's
-/// conversation when the record was made, [`forgotten`]) made before something more of it was forgotten: they may say
-/// it. A part of the conversation is told from another by its entries ([`taken`]), so of it, only what was forgotten
-/// of the conversation kept whole counts.
-///
-/// Read from the ledger and the episodes as they are now, the two tables a forget writes, since another server may have
-/// taken it. Never left out for what a state that may lag shows ([`Store::lagging_visibility`]): one from before a
-/// text was kept has neither that text nor its forget.
-async fn outdated<'a>(
-    store: &Store,
-    scope: &Scope,
-    records: impl Iterator<Item = (&'a Episode, &'a str, &'a str, &'a BTreeSet<String>)>,
-) -> Result<std::collections::HashSet<String>> {
-    let part = |e: &Episode| e.document.as_deref().and_then(session_part).is_some();
-    // The ledger first: the episodes of each commit it names are written by then.
-    store.side_rows_now(crate::SYSTEM_NS, crate::LEDGER).await?;
-    store
-        .side_rows_now(&scope.namespace(), crate::EPISODES)
-        .await?;
-    crate::request_wrote_to(scope);
-    let vis = store.visibility(scope, MAIN).await?;
-    Ok(records
-        .filter(|(e, session, asker, knew)| {
-            said_in(&vis, session, asker).iter().any(|(p, v)| {
-                vis.is_forgotten(v) && !knew.contains(*v) && (p.is_none() || !part(e))
-            })
-        })
-        .map(|(e, ..)| e.episode_id.clone())
-        .collect())
+/// Whether record `t` was made before something more of its session's conversation was forgotten, as `vis` has it: it
+/// may say it. A part of the conversation is told from another by its entries ([`taken_there`]), so of it, only what
+/// was forgotten of the conversation kept whole counts.
+fn says_forgotten(vis: &crate::Vis, t: &HeldTranscript) -> bool {
+    let part = t.ep.document.as_deref().and_then(session_part).is_some();
+    said_in(vis, &t.session, &t.asker)
+        .iter()
+        .any(|(p, v)| vis.is_forgotten(v) && !t.forgot.contains(*v) && (p.is_none() || !part))
 }
 
 /// Whether part `p` of session `id`'s conversation may say what was forgotten of the conversation kept whole, which
@@ -6037,6 +6168,38 @@ fn from_before(l: &Logged, now: &Logged) -> bool {
     now.replaces.iter().any(|e| !s.replaces.contains(e))
 }
 
+/// Session `l`'s row with nothing read from its conversation, but its opening ask as `asked` has it: what it was served,
+/// when and how it ended and what it used. It `replaces` those records.
+fn without_its_words(l: &Logged, s: &SessionPart, asked: String, replaces: Vec<String>) -> Logged {
+    Logged {
+        answer_id: l.answer_id.clone(),
+        asker: l.asker.clone(),
+        question: asked.into(),
+        asked_at: l.asked_at,
+        kind: l.kind.clone(),
+        session: Some(SessionPart {
+            harness: s.harness.clone(),
+            arm: s.arm.clone(),
+            served: s.served.clone(),
+            withheld: s.withheld.clone(),
+            served_versions: s.served_versions.clone(),
+            arm_version: s.arm_version,
+            acl: s.acl.clone(),
+            ended_at: s.ended_at,
+            ended_by: s.ended_by.clone(),
+            branch: s.branch.clone(),
+            thread: s.thread.clone(),
+            split: s.split.clone(),
+            repo: s.repo.clone(),
+            span: s.span.clone(),
+            usage: s.usage.clone(),
+            replaces: Arc::new(replaces),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 /// Holds the rows that stand for sessions `rows` ([`records_of`]) of `person` once their records `gone` were forgotten
 /// with some of their conversation: each names them ([`SessionPart::replaces`]), so the log lists the session by this
 /// row and what is made from it, never by one from before. Written after the forget: a server that stops between the
@@ -6078,33 +6241,7 @@ pub async fn keep_without(
             };
             let mut replaces = s.replaces.to_vec();
             replaces.extend(gone.iter().filter(|e| !s.replaces.contains(e)).cloned());
-            let kept = Logged {
-                answer_id: l.answer_id.clone(),
-                asker: l.asker.clone(),
-                question: asked.into(),
-                asked_at: l.asked_at,
-                kind: l.kind.clone(),
-                session: Some(SessionPart {
-                    harness: s.harness.clone(),
-                    arm: s.arm.clone(),
-                    served: s.served.clone(),
-                    withheld: s.withheld.clone(),
-                    served_versions: s.served_versions.clone(),
-                    arm_version: s.arm_version,
-                    acl: s.acl.clone(),
-                    ended_at: s.ended_at,
-                    ended_by: s.ended_by.clone(),
-                    branch: s.branch.clone(),
-                    thread: s.thread.clone(),
-                    split: s.split.clone(),
-                    repo: s.repo.clone(),
-                    span: s.span.clone(),
-                    usage: s.usage.clone(),
-                    replaces: Arc::new(replaces),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let kept = without_its_words(l, s, asked, replaces);
             hold(&mut buffer, store, scope, person, kept);
         }
         commit_soon(k);
@@ -8977,16 +9114,52 @@ async fn judge(
         return Ok(fresh);
     }
     if let Some((ep, task, c)) = recovered {
-        // Some of it forgotten while the judge read it: judged again, from what is left.
-        let made = (&ep, l.answer_id.as_str(), l.asker.as_str(), forgot);
-        if !outdated(store, scope, std::iter::once(made))
-            .await?
-            .is_empty()
-        {
-            return Ok(fresh);
+        let turn = one_write(scope, &ep.episode_id).await;
+        let t = HeldTranscript {
+            ep: Arc::new(ep),
+            store: store.clone(),
+            scope: scope.clone(),
+            asker: l.asker.clone(),
+            asked_at: l.asked_at,
+            session: l.answer_id.clone(),
+            forgot: forgot.clone(),
+            began: crate::log_org::begun(),
+            held_at: kept.read_at,
+            rounds: 0,
+        };
+        let id = t.ep.episode_id.clone();
+        let written = landed(scope, turn, async move {
+            let u = match commit_checked(&[&t]).await {
+                Err(e) if e.is::<NotChecked>() => {
+                    // Held nowhere: what the tries stored goes now, and the next judging makes it again.
+                    t.store.drop_left_out(&t.scope, &[&*t.ep]).await?;
+                    return Err(e);
+                }
+                u => u?,
+            };
+            if u.forgotten.is_empty() && u.deleted.is_empty() {
+                // As a flush's records are ([`recheck`]).
+                let of = (t.store.clone(), t.scope.clone(), Arc::new(vec![t.row()]));
+                RECHECK.lock().push(of);
+                return Ok(true);
+            }
+            Ok(false)
+        });
+        match written.await {
+            Ok(true) => {}
+            // Some of it forgotten while the judge read it, or it couldn't be checked: judged again, from what is
+            // left.
+            Ok(false) => return Ok(fresh),
+            Err(e) if e.is::<NotChecked>() => {
+                eprintln!(
+                    "sessions {scope}: {}'s record not written yet: {e:#}",
+                    l.answer_id
+                );
+                return Ok(fresh);
+            }
+            Err(e) => return Err(e),
         }
-        commit_unless_held(store, scope, &fresh.asker, &ep).await?;
-        Arc::make_mut(&mut fresh.episodes).push(ep.episode_id);
+        Arc::make_mut(&mut fresh.episodes).push(id);
         crate::session_prs::merge(Arc::make_mut(&mut fs.prs), crate::session_prs::links_in(&c));
         if fresh.question.trim().is_empty() {
             fresh.question = task.into();
