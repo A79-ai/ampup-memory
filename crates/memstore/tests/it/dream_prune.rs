@@ -1293,7 +1293,8 @@ async fn an_older_versions_pruned_passage_stays_hidden_from_everyone_and_goes_wi
 /// retired version afterwards: not its body, a fact only it supports, a passage of it, nor a count of it. Random
 /// rounds of versions written by this store or by another on the same catalog (whose new version and retirement
 /// land in one step here), retirements that leave a reader without a newer version, versions written again,
-/// deletes, releases and unrelated notes, each checked against a model of what every reader may read. The debug
+/// deletes, releases, unrelated notes and readers changed (some read once their rows are written and before their
+/// commit lands), each checked against a model of what every reader may read. The debug
 /// build's visibility oracle compares every state made from the last one with a full build of the same tables and
 /// fails the read on any difference; the rounds that must be made so are checked to be, and those that must be
 /// built in full to be. `AMPUP_MEMORY_TEST_SEED` replays a seed the failure printed.
@@ -1426,6 +1427,60 @@ mod retired_states {
         }
     }
 
+    /// Changes the readers of `target` from `from` to `to` on `late`, and reads on `store` once the rows are written and
+    /// before their commit lands: no reader sees them yet, and they are no reason to build in full. The state read then,
+    /// and what the change answered.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_ahead(
+        store: &Store,
+        (late, hold): (&Store, &impl Fn() -> crate::offboarding::Pause),
+        scope: &Scope,
+        target: AclTarget,
+        from: &[String],
+        to: &[String],
+        readers: &[(&str, Principal)],
+        at: &str,
+    ) -> (std::sync::Arc<memstore::Vis>, anyhow::Result<usize>) {
+        let AclTarget::Episode(id) = target.clone() else {
+            panic!("{at}: one episode")
+        };
+        // Whatever the last round left unread is read first.
+        store.fresh_visibility(scope, MAIN).await.unwrap();
+        let before = store.fresh_visibility(scope, MAIN).await.unwrap();
+        let (there, land) = hold();
+        let mut sent = tokio::spawn({
+            let (late, scope, to) = (late.clone(), scope.clone(), to.to_vec());
+            async move { late.change_acl(&scope, "connector", &target, &to).await }
+        });
+        // One refused for its facts' owners leaves its rows with no commit.
+        let refused = tokio::select! {
+            _ = there => None,
+            r = &mut sent => Some(r.unwrap()),
+        };
+        store.invalidate(&scope.namespace(), memstore::EPISODES);
+        let vis = store.fresh_visibility(scope, MAIN).await.unwrap();
+        assert!(
+            vis.full_build_at() == before.full_build_at() && vis.removals == before.removals,
+            "{at}: built in full for a row whose commit hasn't landed"
+        );
+        let session = store.pin(scope, MAIN).await.unwrap();
+        for (name, who) in readers {
+            assert_eq!(
+                session.can_read_episode(&id, who),
+                grants(from, name),
+                "{at}: {name} reads a row whose commit hasn't landed"
+            );
+        }
+        let answered = match refused {
+            Some(r) => r,
+            None => {
+                land.send(()).unwrap();
+                sent.await.unwrap()
+            }
+        };
+        (vis, answered)
+    }
+
     /// Forty random rounds from `seed`.
     async fn rounds(seed: u64) {
         eprintln!("retired versions seed {seed} (AMPUP_MEMORY_TEST_SEED replays it)");
@@ -1435,7 +1490,9 @@ mod retired_states {
         let store = Store::new(catalog.clone())
             .with_index_base(dir.path().join("index").display().to_string());
         // Another server on the same catalog: what it writes reaches this store's state in one step.
-        let other = Store::new(catalog);
+        let other = Store::new(catalog.clone());
+        // A third, whose commits wait between their rows and their ledger row.
+        let (late, hold) = crate::offboarding::commits_late(&catalog);
         let scope = Scope::org("xqretire").unwrap();
         store.ensure_scope(&scope).await.unwrap();
         let readers: Vec<(&str, Principal)> = vec![
@@ -1467,7 +1524,7 @@ mod retired_states {
         // op went unread: the state read next is made over it and the next op at once.
         let mut told = memstore::losses_told(&scope.namespace());
         let mut unread = false;
-        let (mut made, mut lost, mut reacled) = (0, 0, 0);
+        let (mut made, mut lost, mut reacled, mut ahead) = (0, 0, 0, 0);
         for round in 0..40 {
             let k = rng.gen_range(0..3);
             let source = format!("slack:thread:xq{k}");
@@ -1621,17 +1678,33 @@ mod retired_states {
                         k if k == ACLS.len() => vec![memstore::FORGOTTEN.to_string()],
                         k => ACLS[k].iter().map(|a| a.to_string()).collect(),
                     };
-                    let changed = writer
-                        .change_acl(
-                            &scope,
-                            "connector",
-                            &AclTarget::Episode(notes[i].0.clone()),
-                            &acl,
-                        )
-                        .await
-                        .unwrap();
                     let was: BTreeSet<&String> = notes[i].1.iter().collect();
                     let differs = was != acl.iter().collect();
+                    let target = AclTarget::Episode(notes[i].0.clone());
+                    let changed = match differs && rng.gen_bool(0.5) {
+                        true => {
+                            ahead += 1;
+                            let at = format!("seed {seed} round {round}");
+                            let late = (&late, &hold);
+                            let (vis, changed) = read_ahead(
+                                &store,
+                                late,
+                                &scope,
+                                target,
+                                &notes[i].1,
+                                &acl,
+                                &readers,
+                                &at,
+                            )
+                            .await;
+                            (full_at, removals) = (vis.full_build_at(), vis.removals);
+                            told = memstore::losses_told(&scope.namespace());
+                            unread = false;
+                            changed
+                        }
+                        false => writer.change_acl(&scope, "connector", &target, &acl).await,
+                    }
+                    .unwrap();
                     assert_eq!(changed > 0, differs, "round {round}: a note's ACL changed");
                     expect = differs.then_some(Expect::MadeLost);
                     what = format!("{} from {:?} to {acl:?}", notes[i].0, notes[i].1);
@@ -1649,11 +1722,33 @@ mod retired_states {
                         .iter()
                         .map(|a| a.to_string())
                         .collect();
-                    let id = versions[i].episode.episode_id.clone();
-                    match writer
-                        .change_acl(&scope, "connector", &AclTarget::Episode(id), &acl)
-                        .await
-                    {
+                    let target = AclTarget::Episode(versions[i].episode.episode_id.clone());
+                    let differs =
+                        versions[i].acl.iter().collect::<BTreeSet<_>>() != acl.iter().collect();
+                    let changed = match differs && rng.gen_bool(0.5) {
+                        true => {
+                            ahead += 1;
+                            let at = format!("seed {seed} round {round}");
+                            let late = (&late, &hold);
+                            let (vis, changed) = read_ahead(
+                                &store,
+                                late,
+                                &scope,
+                                target,
+                                &versions[i].acl,
+                                &acl,
+                                &readers,
+                                &at,
+                            )
+                            .await;
+                            (full_at, removals) = (vis.full_build_at(), vis.removals);
+                            told = memstore::losses_told(&scope.namespace());
+                            unread = false;
+                            changed
+                        }
+                        false => writer.change_acl(&scope, "connector", &target, &acl).await,
+                    };
+                    match changed {
                         Ok(_) => {
                             versions[i].episode.acl = acl.clone();
                             versions[i].acl = acl;
@@ -1814,7 +1909,7 @@ mod retired_states {
             });
         eprintln!(
             "retired versions seed {seed}: {made} retirements made from the last state, {lost} losses built in full, \
-             {reacled} ACL changes made from the last state; versions {by_state:?}"
+             {reacled} ACL changes made from the last state, {ahead} of them read ahead of their commit; versions {by_state:?}"
         );
     }
 }
