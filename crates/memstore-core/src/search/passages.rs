@@ -501,10 +501,10 @@ fn row_of(batches: &[RecordBatch], mut at: usize) -> Option<EpisodeRow> {
     None
 }
 
-/// The data files the index in `dir` marks; none where there is no index.
-pub(crate) async fn marked(dir: &str) -> Result<Option<HashSet<String>>> {
+/// The data files the index in `dir` marks, and which version of it; none where there is no index.
+pub(crate) async fn marked(dir: &str) -> Result<Option<(HashSet<String>, rewritten::At)>> {
     match open(&format!("{dir}/files.lance")).await? {
-        Some(f) => Ok(Some(search::covered(&f).await?)),
+        Some(f) => Ok(Some((search::covered(&f).await?, rewritten::at(&f)))),
         None => Ok(None),
     }
 }
@@ -1759,7 +1759,7 @@ impl OpenIndex {
             .keys()
             .filter(|k| rewritten::id_of(k).is_some() && !self.held.contains(*k))
             .collect();
-        if of.is_empty() || self.passages.is_none() {
+        if of.is_empty() || self.passages.is_none() || self.marks.is_empty() {
             return Default::default();
         }
         of.sort_unstable();
@@ -1780,7 +1780,10 @@ impl OpenIndex {
             None => Ok(0),
         };
         let (covered, unusable) = match rows {
-            Ok(rows) => rewritten::covered(&dir, files, &self.held, &self.marks, rows).await,
+            Ok(rows) => {
+                let at = self.files.as_ref().map(rewritten::at).unwrap_or_default();
+                rewritten::covered(&dir, files, &self.held, &self.marks, (&at, rows)).await
+            }
             Err(e) => (Default::default(), Some(e)),
         };
         if let Some(e) = unusable.as_ref().filter(|_| !records.said) {

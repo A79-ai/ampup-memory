@@ -25,6 +25,20 @@ use crate::{Scope, Store, search};
 /// The most unindexed rows a record names. Past it the index is too far behind for the rewrite to be worth it now.
 pub(crate) const MOST_UNINDEXED: usize = 20_000;
 
+/// Which version of an index's `files` it is: the id of the index ([`search::build_of`]), as one built again starts
+/// counting anew, and the number.
+pub(crate) type At = (Option<String>, u64);
+
+pub(super) fn at(files: &Dataset) -> At {
+    (search::build_of(files), files.version().version)
+}
+
+/// Which one the index in `dir` is at now.
+async fn now(dir: &str) -> Result<At> {
+    let files = super::open(&format!("{dir}/files.lance")).await?;
+    Ok(files.as_ref().map(at).unwrap_or_default())
+}
+
 /// A record's shape: one of another is not read.
 const FORMAT: u32 = 1;
 
@@ -38,6 +52,9 @@ pub(crate) struct Record {
     pub marked: String,
     /// The rows ([`Row`], in hex) the index didn't hold.
     pub unindexed: Vec<String>,
+    /// The index's `files` then. Rows opened before it, or of another index, may lack some that are not `unindexed`; an
+    /// update since only adds names to those.
+    pub at: At,
     /// How many rows the index had, or has once what the update that left this deletes is gone. With fewer, a server
     /// from before these records took rows out that it says nothing of.
     pub rows: usize,
@@ -46,7 +63,7 @@ pub(crate) struct Record {
 impl Record {
     pub(crate) fn new(
         files: Vec<String>,
-        marked: String,
+        (marked, at): (String, At),
         unindexed: &HashSet<Row>,
         rows: usize,
     ) -> Record {
@@ -54,6 +71,7 @@ impl Record {
             format: FORMAT,
             files,
             marked,
+            at,
             unindexed: vec![],
             rows,
         };
@@ -184,13 +202,13 @@ async fn rows_but(dir: &str, gone: &[String]) -> Result<usize> {
 }
 
 /// The record of the rewrite `id` when it is of these: `files` are the table's of that rewrite, `marks` what the index
-/// marks and `rows` how many rows it has.
+/// marks, `at` its `files` its rows were opened after and `rows` how many of them it has.
 async fn of(
     dir: &str,
     id: &str,
     files: &HashSet<&str>,
     marks: &HashSet<String>,
-    rows: usize,
+    (at, rows): (&At, usize),
 ) -> Result<Option<Record>> {
     let Some(r) = load(dir, id).await? else {
         return Ok(None);
@@ -202,6 +220,10 @@ async fn of(
     anyhow::ensure!(
         marks.contains(&r.marked),
         "the record of rewrite {id} is of an index since built again"
+    );
+    anyhow::ensure!(
+        at.0 == r.at.0 && at.1 >= r.at.1,
+        "the record of rewrite {id} is of another index or a later version of it"
     );
     anyhow::ensure!(
         rows >= r.rows,
@@ -248,21 +270,21 @@ impl Covered {
     }
 }
 
-/// What the records in `dir` say of the unmarked files among `files` to a search with an index of `rows` rows, and why
-/// one couldn't be used. `held` is what the index marked before those rows were opened, `marks` after: an update from
-/// before these records lets go of the replaced files' marks between the rows it takes out and those it writes, so
-/// `held` doesn't tell rows of before from rows written since.
+/// What the records in `dir` say of the unmarked files among `files` to a search with an index of `rows` rows, opened
+/// after `at` of its `files`, and why one couldn't be used. `held` is what the index marked before those rows were
+/// opened, `marks` after: an update from before these records lets go of the replaced files' marks between the rows it
+/// takes out and those it writes, so `held` doesn't tell rows of before from rows written since.
 pub(super) async fn covered(
     dir: &str,
     files: &Files,
     held: &HashSet<String>,
     marks: &HashSet<String>,
-    rows: usize,
+    (at, rows): (&At, usize),
 ) -> (Covered, Option<anyhow::Error>) {
     let (mut out, mut unusable) = (Covered::default(), None);
     for (id, of_id) in unmarked(files, held) {
         let read = async {
-            let Some(r) = of(dir, id, &of_id, marks, rows).await? else {
+            let Some(r) = of(dir, id, &of_id, marks, (at, rows)).await? else {
                 return Ok(None);
             };
             anyhow::Ok(Some(r.rows()?))
@@ -315,9 +337,9 @@ pub(crate) async fn in_force(dir: &str, files: &Files, held: &HashSet<String>) -
     if unmarked.is_empty() {
         return Ok(false);
     }
-    let rows = rows_in(dir).await?;
+    let (at, rows) = (now(dir).await?, rows_in(dir).await?);
     for (id, of_id) in unmarked {
-        if matches!(of(dir, id, &of_id, held, rows).await, Ok(Some(_))) {
+        if matches!(of(dir, id, &of_id, held, (&at, rows)).await, Ok(Some(_))) {
             return Ok(true);
         }
     }
@@ -344,10 +366,14 @@ pub(super) async fn settle(
     if unmarked.is_empty() {
         return Ok(false);
     }
-    let (rows, left) = (rows_in(dir).await?, rows_but(dir, gone).await?);
+    let (at, rows, left) = (
+        now(dir).await?,
+        rows_in(dir).await?,
+        rows_but(dir, gone).await?,
+    );
     let mut in_force = false;
     for (id, of_id) in unmarked {
-        let record = match of(dir, id, &of_id, held, rows).await {
+        let record = match of(dir, id, &of_id, held, (&at, rows)).await {
             Ok(Some(r)) => r,
             Ok(None) => continue,
             Err(e) => {
@@ -356,6 +382,8 @@ pub(super) async fn settle(
                 continue;
             }
         };
+        // What it named stays named: one that opened the index before may lack those an update has written since.
+        let named = record.rows()?;
         let missing: Option<HashSet<Row>> = under.map(|under| {
             of_id
                 .iter()
@@ -367,6 +395,7 @@ pub(super) async fn settle(
                         .map(|(row, _)| row)
                         .collect::<Vec<_>>()
                 })
+                .chain(named)
                 .collect()
         });
         match missing.filter(|m| m.len() <= MOST_UNINDEXED) {

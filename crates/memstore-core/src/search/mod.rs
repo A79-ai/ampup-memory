@@ -1744,6 +1744,11 @@ const BUILD: &str = "memstore:build";
 /// one ([`identified`]). None on one written with its id.
 const GIVEN_OVER: &str = "memstore:given-over";
 
+/// The id ([`BUILD`]) of the index `files` is of, if it has one.
+pub(crate) fn build_of(files: &Dataset) -> Option<String> {
+    files.schema().metadata.get(BUILD).cloned()
+}
+
 fn written_as(ds: &Dataset) -> String {
     let (version, by) = written(ds);
     format!("{version} {}", by.unwrap_or_default())
@@ -1778,8 +1783,7 @@ pub(crate) async fn deleted_since(held: &Dataset, now: &Option<Dataset>) -> Resu
     if now.uri() != held.uri() || written(now) == written(held) {
         return Ok(false);
     }
-    let build = |d: &Dataset| d.schema().metadata.get(BUILD).cloned();
-    match (build(held), build(now)) {
+    match (build_of(held), build_of(now)) {
         (None, None) => {}
         (None, Some(_)) => match now.schema().metadata.get(GIVEN_OVER) {
             // Written with its id, so not the index `held` is of.

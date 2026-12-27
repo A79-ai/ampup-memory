@@ -1754,21 +1754,27 @@ impl Store {
     }
 
     /// What a rewrite of the data files `read` of the episodes (`files`, by key) would leave in its record: the index's
-    /// directory, a file of them the index marks, and their rows it lacks. None where there is no index to tell;
-    /// [`PutOff`] when this rewrite can't be told to it.
+    /// directory, a file of them the index marks (and the version that says so), and their rows it lacks. None where
+    /// there is no index to tell; [`PutOff`] when this rewrite can't be told to it.
     async fn to_record(
         &self,
         ident: &TableIdent,
         scope: &Scope,
         read: &HashSet<String>,
         files: &HashMap<String, Arc<Vec<RecordBatch>>>,
-    ) -> Result<Option<(String, String, HashSet<crate::search::passages::Row>)>> {
+    ) -> Result<
+        Option<(
+            String,
+            (String, crate::search::passages::rewritten::At),
+            HashSet<crate::search::passages::Row>,
+        )>,
+    > {
         use crate::search::passages::{self, rewritten};
         if crate::search::dropping::pending(self, &scope.namespace()).await? {
             return Ok(None);
         }
         let dir = passages::read_dir_uri(self, scope).await?;
-        let Some(held) = passages::marked(&dir).await? else {
+        let Some((held, at)) = passages::marked(&dir).await? else {
             return Ok(None);
         };
         // Nor while the last one's record is all that finds its rows in the index: a new one would lose them.
@@ -1797,7 +1803,7 @@ impl Store {
                 .into());
             }
         }
-        Ok(Some((dir, marked, unindexed)))
+        Ok(Some((dir, (marked, at), unindexed)))
     }
 
     /// Before the commit of the rewrite `id` of the episodes, from the data files `read` (by key) to `written`: the
