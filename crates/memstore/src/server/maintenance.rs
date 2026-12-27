@@ -62,8 +62,8 @@
 //! "dream":{...},"rewrites":{"facts":{"result":"ok","data_files_before":...,"data_files_after":...,"rows":...},
 //! "episodes":{"result":"not_due","data_files":12},...},"reindex":{...},"index_tidy":{...},"sweep":{"tables":13,
 //! "snapshots_before":...,"snapshots_after":...},"unnamed":{"tables":13,"files":{"manifest":2},"bytes":...,
-//! "younger":0,"over_a_quarter":0,"would_delete":{"files":2,"bytes":...},"left_over_a_quarter":{"files":0,"bytes":0,
-//! "tables":[]},...},"duration_ms":...}`, a scope the night didn't reach
+//! "younger":0,"over_a_quarter":0,"would_delete":{"files":2,"bytes":...,"tables":{"ledger":{"files":2,"bytes":...}}},
+//! "left_over_a_quarter":{"files":0,"bytes":0,"tables":[]},...},"duration_ms":...}`, a scope the night didn't reach
 //! `{"result":"skipped_for_budget"}`, and the night one more (`maintenance night: {...}`). The day's maintenance round
 //! (`AMPUP_MEMORY_MAINTAIN_SECS`) still expires snapshots of busy tables, which every write needs, and keeps the
 //! ledger's metrics; it rewrites nothing.
