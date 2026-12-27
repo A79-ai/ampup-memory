@@ -8037,7 +8037,8 @@ impl Store {
         self.check_closures(scope, branch, &ends, &[]).await?;
         let commit_id = uuid::Uuid::new_v4().to_string();
         let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
-        self.write_episodes(&ns, &eps).await?;
+        self.with_texts(&ns, &eps, self.write_episodes(&ns, &eps))
+            .await?;
         let rows: Vec<Closure> = closures
             .iter()
             .map(|(f, t, e)| Closure {
@@ -8447,16 +8448,20 @@ impl Store {
                     .collect();
                 let table = self.write_target(&ns, EPISODES).await?;
                 let put = std::time::SystemTime::now();
-                let mut there = self.put_again(&table, narrowed).await?;
-                self.write_episodes_but(&ns, &rows, narrowed.len()).await?;
-                if !narrowed.is_empty() {
+                let write = async {
+                    let mut there = self.put_again(&table, narrowed).await?;
+                    self.write_episodes_but(&ns, &rows, narrowed.len()).await?;
+                    if narrowed.is_empty() {
+                        return Ok(false);
+                    }
                     if bodies_old(put) {
                         there = self.put_again(&table, narrowed).await?;
                     }
                     // An erasure that took one meanwhile took its body before it was put again: that goes too. One that
                     // comes later takes this commit's row and the body with it.
-                    erased = self.take_back(&ns, &commit, &table, &there).await? > 0;
-                }
+                    Ok(self.take_back(&ns, &commit, &table, &there).await? > 0)
+                };
+                erased = self.with_texts(&ns, &rows, write).await?;
                 written = true;
                 #[cfg(debug_assertions)]
                 if adds {
@@ -10083,12 +10088,15 @@ impl Store {
         futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| {
             let slowest = &slowest;
             async move {
-                tokio::try_join!(
-                    timed(slowest, 0, self.write_episodes(ns, eps)),
-                    timed(slowest, 1, self.write_facts(ns, fs)),
-                    timed(slowest, 2, self.write_extractions(ns, xs)),
-                    timed(slowest, 3, self.write_closure_rows(ns, cs))
-                )
+                let write = async {
+                    tokio::try_join!(
+                        timed(slowest, 0, self.write_episodes(ns, eps)),
+                        timed(slowest, 1, self.write_facts(ns, fs)),
+                        timed(slowest, 2, self.write_extractions(ns, xs)),
+                        timed(slowest, 3, self.write_closure_rows(ns, cs))
+                    )
+                };
+                self.with_texts(ns, eps, write).await
             }
         }))
         .await?;
@@ -10779,7 +10787,9 @@ impl Store {
         )
         .without_text_index();
         record.occurred_at = now;
-        self.write_episodes(&ns, &[(id, &record)]).await?;
+        let row = [(id, &record)];
+        self.with_texts(&ns, &row, self.write_episodes(&ns, &row))
+            .await?;
         let rows: Vec<Closure> = ends
             .iter()
             .map(|(f, t)| Closure {
@@ -10810,7 +10820,9 @@ impl Store {
         let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
         let fs: Vec<(&str, &Fact)> = facts.iter().map(|f| (commit_id.as_str(), f)).collect();
         // Episodes and facts are independent until the ledger row, so write them concurrently.
-        tokio::try_join!(self.write_episodes(&ns, &eps), self.write_facts(&ns, &fs))?;
+        let write =
+            async { tokio::try_join!(self.write_episodes(&ns, &eps), self.write_facts(&ns, &fs)) };
+        self.with_texts(&ns, &eps, write).await?;
         Ok(commit_id)
     }
 
@@ -10858,6 +10870,75 @@ impl Store {
         Ok(())
     }
 
+    /// `write`, which puts the texts of `rows` in the episodes of `ns`. Failed, and the namespace gone from the catalog
+    /// by then (a delete of the org or the team took it), those texts go too: no table names them. After any other
+    /// failure they stay, with only the table missing too: it may be renamed aside, and its records with it. They stay as
+    /// well where the memory was made again meanwhile: its own records may share them, and they go with its folder.
+    async fn with_texts<T>(
+        &self,
+        ns: &str,
+        rows: &[(&str, &Episode)],
+        write: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if rows.is_empty() {
+            return write.await;
+        }
+        let table = self.write_target(ns, EPISODES).await?;
+        let wrote = write.await;
+        if wrote.is_err()
+            && let Err(e) = self.texts_of_a_gone_memory(ns, &table, rows).await
+        {
+            eprintln!("the texts of a commit to {ns} that failed may stay in storage: {e:#}");
+        }
+        wrote
+    }
+
+    async fn texts_of_a_gone_memory(
+        &self,
+        ns: &str,
+        table: &Table,
+        rows: &[(&str, &Episode)],
+    ) -> Result<()> {
+        let catalog = self.catalog();
+        if !is_gone(&*catalog, table).await? {
+            if let Ok(now) = catalog.load_table(table.identifier()).await
+                && now.metadata().uuid() != table.metadata().uuid()
+            {
+                eprintln!(
+                    "{} texts of a commit to {ns}, made again meanwhile, stay in its folder until it is deleted",
+                    rows.len()
+                );
+            }
+            return Ok(());
+        }
+        let mut texts = vec![];
+        for (_, e) in rows {
+            let path = body_path(table, &e.episode_id);
+            // One stored before this commit comes without its text.
+            let text = match e.body.is_empty() && table.file_io().exists(&path).await? {
+                true => table.file_io().new_input(&path)?.read().await?,
+                false => Bytes::from(e.body.clone()),
+            };
+            bodies::forget(&path);
+            with_retries(|| async { Ok(table.file_io().delete(&path).await?) }).await?;
+            texts.push((path, text));
+        }
+        // Made again between the two, with the same record in it: its text is put back.
+        if !is_gone(&*catalog, table).await? {
+            for (path, text) in texts.into_iter().filter(|(_, t)| !t.is_empty()) {
+                with_retries(|| async {
+                    Ok(table
+                        .file_io()
+                        .new_output(&path)?
+                        .write(text.clone())
+                        .await?)
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn write_episodes(&self, ns: &str, rows: &[(&str, &Episode)]) -> Result<()> {
         self.write_episodes_but(ns, rows, 0).await
     }
@@ -10877,6 +10958,8 @@ impl Store {
             let table = self.write_target(ns, EPISODES).await?;
             let own = episodes.len() - stored;
             let put = std::time::SystemTime::now();
+            #[cfg(debug_assertions)]
+            pause_here("pause_before_bodies").await?;
             write_bodies(&table, &episodes[..own]).await?;
             let col = |f: fn(&Episode) -> String| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(episodes.iter().map(|e| f(e))))
@@ -18107,37 +18190,62 @@ fn made_again_since(ns: &str, at: Instant) -> bool {
 /// Commit `parts`, written for `table`, as one append ([`appended`]'s commit and its retries). One that fails with every
 /// try refused for sure deletes its files: nothing names them, and a forget or a purge can't reach them. They stay when
 /// a try may have landed: after a lost answer, or refused when the table can't tell ([`shows_all_since`], [`named_since`]).
+/// With the namespace gone from the catalog they go whatever the tries say, and every try's manifest with them.
 async fn commit_files(
     catalog: &dyn Catalog,
     table: &Table,
     mut parts: Vec<Written>,
     on_conflict: OnConflict,
 ) -> Result<Table> {
-    let mut unsure = false;
-    let done = commit_tries(catalog, table, &mut parts, on_conflict, &mut unsure).await;
-    if done.is_err() && !unsure {
-        for p in &parts {
-            p.delete(table).await;
+    let (mut unsure, mut manifests) = (false, vec![]);
+    let done = commit_tries(
+        catalog,
+        table,
+        &mut parts,
+        on_conflict,
+        &mut unsure,
+        &mut manifests,
+    )
+    .await;
+    if done.is_err() {
+        let gone = is_gone(catalog, table).await.unwrap_or(false);
+        if gone || !unsure {
+            for p in &parts {
+                p.delete(table).await;
+            }
+        }
+        if gone {
+            for m in &manifests {
+                let _ = table.file_io().delete(m).await;
+            }
         }
     }
     done.map_err(retry::heard)
 }
 
-/// [`commit_files`]' tries. `unsure`: whether one may have landed.
+/// Whether the memory `table` is of was deleted: the catalog, asked now, says it has no such namespace. A table missing
+/// from a namespace that is there proves nothing: one renamed aside is put back. An error where the catalog can't say.
+async fn is_gone(catalog: &dyn Catalog, table: &Table) -> Result<bool> {
+    Ok(!catalog
+        .namespace_exists(table.identifier().namespace())
+        .await?)
+}
+
+/// [`commit_files`]' tries. `unsure`: whether one may have landed. `manifests`: the one each try wrote; one the table
+/// names shows that the append landed.
 async fn commit_tries(
     catalog: &dyn Catalog,
     table: &Table,
     parts: &mut [Written],
     on_conflict: OnConflict,
     unsure: &mut bool,
+    manifests: &mut Vec<String>,
 ) -> Result<Table> {
     // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
     // the table still has (not only the current one: a rewrite may have replaced it since).
     let append_id = uuid::Uuid::new_v4().to_string();
     let props = HashMap::from([(APPEND_ID_PROP.to_string(), append_id.clone())]);
     let uuid = table.metadata().uuid();
-    // The manifest each try wrote: one the table names shows that the append landed.
-    let mut manifests: Vec<String> = vec![];
     // Whether a try that was sent may have landed, or land yet.
     let mut open = false;
     let load = || async { Ok(catalog.load_table(table.identifier()).await?) };
@@ -18237,7 +18345,7 @@ async fn commit_tries(
         }
         let landed = match shows_all_since(&fresh, &table) {
             true => Some(false),
-            false => named_since(&fresh, &table, &manifests).await,
+            false => named_since(&fresh, &table, manifests).await,
         };
         if landed == Some(true) {
             return Ok(fresh);

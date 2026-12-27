@@ -100,9 +100,16 @@ struct DemoteMidForget {
     after: std::sync::Mutex<Option<(NamespaceIdent, After)>>,
     waits: std::sync::Mutex<Option<(&'static str, Said, Told)>>,
     loses: std::sync::Mutex<Option<Scope>>,
+    /// The table whose next update lands and is answered as unavailable, with the table renamed aside by then.
+    aside: std::sync::Mutex<Option<TableIdent>>,
 }
 
 type After = Box<dyn FnOnce() + Send>;
+
+/// Where a rewrite by renaming keeps table `t` while it writes the new one.
+fn set_aside(t: &TableIdent) -> TableIdent {
+    TableIdent::new(t.namespace().clone(), format!("{}__old", t.name()))
+}
 
 /// What waits on namespace `ns`: `reached` as it starts to, until `go`.
 struct Held {
@@ -380,6 +387,14 @@ impl Catalog for DemoteMidForget {
             false => None,
         };
         let table = self.inner.update_table(commit).await?;
+        let aside = self.aside.lock().unwrap().take_if(|t| *t == id);
+        if let Some(t) = aside {
+            self.inner.rename_table(&t, &set_aside(&t)).await?;
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                "the answer was lost, status: 503 Service Unavailable",
+            ));
+        }
         let loses = match id.name() == "ledger" {
             true => self.loses.lock().unwrap().take(),
             false => None,
@@ -890,6 +905,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let demote_mid_forget = Arc::new(AtomicBool::new(false));
     let write_late = Arc::new(std::sync::Mutex::new(None));
     let served: Arc<dyn Catalog> = Arc::new(DemoteMidForget {
+        aside: Default::default(),
         inner: catalog.clone(),
         store: Store::new(catalog.clone()),
         armed: demote_mid_forget.clone(),
@@ -5178,6 +5194,7 @@ async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
         .unwrap();
     let plain = Store::new(catalog.clone());
     let served = Arc::new(DemoteMidForget {
+        aside: Default::default(),
         inner: catalog.clone(),
         store: Store::new(catalog),
         armed: Default::default(),
@@ -6562,6 +6579,7 @@ async fn a_review_under_way_shows_no_model_what_was_forgotten() {
                        "user": "svc:platform", "admin": true}]);
     let catalog = platform::local_dir(dir.path()).await.unwrap();
     let held = Arc::new(DemoteMidForget {
+        aside: Default::default(),
         inner: catalog.clone(),
         store: Store::new(catalog.clone()),
         armed: Default::default(),
@@ -8241,6 +8259,7 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         .unwrap();
     let plain = Store::new(catalog.clone());
     let served = Arc::new(DemoteMidForget {
+        aside: Default::default(),
         inner: catalog.clone(),
         store: Store::new(catalog),
         armed: Default::default(),
@@ -8584,6 +8603,339 @@ async fn a_commit_under_way_is_refused_once_its_memory_is_made_again() {
     }
 }
 
+/// Nothing written to an org as it was deleted outlives it: a write held before its text is stored, one begun after the
+/// delete by a server that holds the org's tables, and what a writer that was killed left, which the delete run again
+/// takes, the org's and its teams' alike. Names that begin like the org's keep every file. While a delete looks at the
+/// folders nobody can make the org again; a memory that a server a few seconds behind makes there meanwhile stays, and
+/// the delete says it isn't finished. A write refused as the org was made again leaves its text, which the new org may
+/// share, and which goes when that is deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_org_leaves_no_text_of_a_write_under_way() {
+    use memstore::people::directory::{Change, apply};
+    if !crate::own_process("offboarding::a_deleted_org_leaves_no_text_of_a_write_under_way") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let hold = dir.path().join("before");
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        let set = format!("pause_before_bodies={}", hold.display());
+        std::env::set_var("AMPUP_MEMORY_TEST", set);
+    }
+    let store = crate::local_store(dir.path()).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let served = sends_again(&store.catalog(), &store);
+    let behind = sends_again(&store.catalog(), &store);
+    let (deletes, writer) = (Store::new(served.clone()), Store::new(behind.clone()));
+    let operator = Actor {
+        user: "svc:platform".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    let change = async |c: Value| {
+        let c: Change = serde_json::from_value(c).unwrap();
+        apply(&deletes, &operator, &c).await
+    };
+    let make = |org: &str| json!({"op": "create_org", "org": org});
+    let delete = |org: &str| json!({"op": "delete_org", "org": org, "confirm": org});
+    let note = |tag: &str| Episode::new(&format!("note:{tag}"), tag.as_bytes(), &["*"]);
+    let save = async |s: &Store, scope: &Scope, tag: &str| {
+        s.commit(scope, "test", &[note(tag)], &[]).await
+    };
+    let left = |tag: &str| files_with(dir.path(), tag);
+    let (acme, core) = (
+        Scope::org("acme").unwrap(),
+        Scope::team("acme", "core").unwrap(),
+    );
+    let folder = |ns: String| {
+        let ledger = dir.path().join("warehouse").join("memory_system");
+        assert!(ledger.join("ledger").is_dir(), "the folders are elsewhere");
+        ledger.with_file_name(ns)
+    };
+    let killed = |scope: &Scope, tag: &str| {
+        let bodies = folder(scope.namespace()).join("episodes/bodies");
+        std::fs::create_dir_all(&bodies).unwrap();
+        std::fs::write(bodies.join(tag), tag).unwrap();
+    };
+
+    // Orgs and teams whose names begin like acme's, and a file of each that no table names.
+    for org in ["acme", "acme2", "acme_x"] {
+        change(make(org)).await.unwrap();
+        for team in ["core", "core2"] {
+            change(json!({"op": "create_team", "org": org, "team": team}))
+                .await
+                .unwrap();
+        }
+    }
+    let near = [
+        Scope::org("acme2").unwrap(),
+        Scope::team("acme2", "core").unwrap(),
+        Scope::org("acme_x").unwrap(),
+        Scope::team("acme_x", "core").unwrap(),
+    ];
+    for scope in &near {
+        save(&store, scope, "xqnear").await.unwrap();
+        killed(scope, "xqnearfile");
+    }
+    let nearby = || (left("xqnear").len(), left("xqnearfile").len());
+    let all = nearby();
+    assert_eq!(all.1, near.len());
+    // A team deleted from the directory before the org is, its memory kept.
+    save(&store, &core, "xqcore").await.unwrap();
+    change(json!({"op": "delete_team", "org": "acme", "team": "core"}))
+        .await
+        .unwrap();
+
+    // Held before its text is stored, and one begun after.
+    save(&writer, &acme, "xqfirst").await.unwrap();
+    let begin = |tags: &[&str]| {
+        let _ = std::fs::remove_file(hold.with_extension("reached"));
+        std::fs::write(&hold, "").unwrap();
+        let records: Vec<Episode> = tags.iter().map(|t| note(t)).collect();
+        let (w, scope) = (writer.clone(), acme.clone());
+        tokio::spawn(async move { w.commit(&scope, "test", &records, &[]).await })
+    };
+    let held = async |write: &tokio::task::JoinHandle<_>| {
+        let began = Instant::now();
+        while !hold.with_extension("reached").exists() {
+            assert!(
+                !write.is_finished() && began.elapsed() < Duration::from_secs(10),
+                "a write never got to its text"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let write = begin(&["xqheld"]);
+    held(&write).await;
+    change(delete("acme")).await.unwrap();
+    std::fs::remove_file(&hold).unwrap();
+    assert!(write.await.unwrap().is_err(), "saved to a deleted org");
+    let refused = save(&writer, &acme, "xqafter").await;
+    assert!(refused.is_err(), "saved to a deleted org");
+    for tag in ["xqfirst", "xqcore", "xqheld", "xqafter"] {
+        assert_eq!(left(tag), Vec::<PathBuf>::new(), "{tag}");
+    }
+
+    // What killed writers left, in a deleted team's folder too: the delete run again takes it, and until it is done
+    // the name is nobody's.
+    for (scope, tag) in [(&acme, "xqkilled"), (&core, "xqkilledcore")] {
+        killed(scope, tag);
+    }
+    let looks = |catalog: &DemoteMidForget| {
+        let (reached, at) = tokio::sync::oneshot::channel();
+        let (go, held) = tokio::sync::oneshot::channel();
+        let ns = NamespaceIdent::new(acme.namespace());
+        *catalog.absent.lock().unwrap() = Some(Held {
+            ns,
+            reached,
+            go: held,
+        });
+        (at, go)
+    };
+    let looked = async |at: tokio::sync::oneshot::Receiver<()>| {
+        let at = tokio::time::timeout(Duration::from_secs(20), at).await;
+        at.expect("the catalog was never asked").unwrap();
+    };
+    let again = || {
+        let (s, by) = (deletes.clone(), operator.clone());
+        let c: Change = serde_json::from_value(delete("acme")).unwrap();
+        tokio::spawn(async move { apply(&s, &by, &c).await })
+    };
+    let (at, go) = looks(&served);
+    let run = again();
+    looked(at).await;
+    for c in [
+        make("acme"),
+        json!({"op": "create_workspace", "org": "acme"}),
+    ] {
+        let e = change(c).await.expect_err("made while it is deleted");
+        assert!(format!("{e:#}").contains("isn't purged yet"), "{e:#}");
+    }
+    go.send(()).unwrap();
+    let said = run.await.unwrap().unwrap();
+    assert!(said.iter().any(|e| e.op == "org.purged"), "{said:?}");
+    for tag in ["xqkilled", "xqkilledcore"] {
+        assert_eq!(left(tag), Vec::<PathBuf>::new(), "{tag}");
+    }
+    assert_eq!(nearby(), all, "another org's or team's files went");
+
+    // A memory there again between the look and the delete.
+    killed(&acme, "xqkilledtoo");
+    let (at, go) = looks(&served);
+    let run = again();
+    looked(at).await;
+    let lagging = Store::new(store.catalog());
+    lagging.ensure_scope(&acme).await.unwrap();
+    save(&lagging, &acme, "xqbehind").await.unwrap();
+    let there = left("xqbehind").len();
+    go.send(()).unwrap();
+    assert!(run.await.unwrap().is_err(), "said it was finished");
+    assert_eq!(left("xqbehind").len(), there, "a memory in use was emptied");
+    change(delete("acme")).await.unwrap();
+    for tag in ["xqkilledtoo", "xqbehind"] {
+        assert_eq!(left(tag), Vec::<PathBuf>::new(), "{tag}");
+    }
+
+    // Made again while a write is held: refused, and the new org keeps its own copy of the same text.
+    change(make("acme")).await.unwrap();
+    save(&writer, &acme, "xqsecond").await.unwrap();
+    let write = begin(&["xqshared", "xqalone"]);
+    held(&write).await;
+    change(delete("acme")).await.unwrap();
+    change(make("acme")).await.unwrap();
+    std::fs::rename(&hold, hold.with_extension("off")).unwrap();
+    save(&store, &acme, "xqshared").await.unwrap();
+    let refused = write.await.unwrap();
+    assert!(refused.is_err(), "saved to the org made since");
+    let id = note("xqshared").episode_id;
+    let text = store.stored_body(&acme, &id).await.unwrap();
+    assert_eq!(text.as_deref(), Some(&b"xqshared"[..]));
+    let read = Store::new(store.catalog())
+        .current_episodes(&acme)
+        .await
+        .unwrap();
+    assert_eq!(read.len(), 1, "the old org's record is the new one's");
+    assert_eq!(left("xqalone").len(), 1);
+    change(delete("acme")).await.unwrap();
+    for tag in ["xqsecond", "xqshared", "xqalone"] {
+        assert_eq!(left(tag), Vec::<PathBuf>::new(), "{tag}");
+    }
+
+    // Made again just as a write that failed asks whether the tables are gone, the second time, which is for its text:
+    // the new org's copy of it stays.
+    change(make("acme")).await.unwrap();
+    save(&writer, &acme, "xqthird").await.unwrap();
+    change(delete("acme")).await.unwrap();
+    let (at, go) = looks(&behind);
+    let (w, scope) = (writer.clone(), acme.clone());
+    let write =
+        tokio::spawn(async move { w.commit(&scope, "test", &[note("xqraced")], &[]).await });
+    looked(at).await;
+    let (again, last) = looks(&behind);
+    go.send(()).unwrap();
+    looked(again).await;
+    change(make("acme")).await.unwrap();
+    save(&store, &acme, "xqraced").await.unwrap();
+    last.send(()).unwrap();
+    assert!(write.await.unwrap().is_err(), "saved to a deleted org");
+    let id = note("xqraced").episode_id;
+    let text = store.stored_body(&acme, &id).await.unwrap();
+    assert_eq!(text.as_deref(), Some(&b"xqraced"[..]));
+    assert_eq!(nearby(), all, "another org's or team's files went");
+}
+
+/// A table renamed aside while a commit fails is no deleted memory: put back, it has every record it had, a record the
+/// commit was to narrow and one of an append that landed and lost its answer among them, each with its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_renamed_aside_keeps_what_a_failed_commit_wrote() {
+    use futures::TryStreamExt as _;
+    if !crate::own_process("offboarding::a_table_renamed_aside_keeps_what_a_failed_commit_wrote") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let hold = dir.path().join("before");
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        let set = format!("pause_before_bodies={}", hold.display());
+        std::env::set_var("AMPUP_MEMORY_TEST", set);
+    }
+    let store = crate::local_store(dir.path()).await;
+    let acme = Scope::org("acme").unwrap();
+    for scope in [&Scope::Org, &acme] {
+        store.ensure_scope(scope).await.unwrap();
+    }
+    let note = |tag: &str| Episode::new(&format!("note:{tag}"), tag.as_bytes(), &["*"]);
+    let ns = NamespaceIdent::new(acme.namespace());
+    let table = TableIdent::new(ns, memstore::EPISODES.into());
+    let put_back = async || {
+        let catalog = store.catalog();
+        catalog
+            .rename_table(&set_aside(&table), &table)
+            .await
+            .unwrap();
+    };
+
+    let kept = note("xqkept");
+    store
+        .commit(&acme, "test", std::slice::from_ref(&kept), &[])
+        .await
+        .unwrap();
+    let writer = Store::new(store.catalog());
+    let stored = writer.current_episodes(&acme).await.unwrap()[&kept.episode_id].clone();
+    let narrowed = Episode {
+        acl: vec!["user:bea@acme.com".into()],
+        recorded_at: stored.recorded_at.map(|t| t + 1),
+        body: vec![],
+        ..stored
+    };
+    std::fs::write(&hold, "").unwrap();
+    let (w, scope, new) = (writer.clone(), acme.clone(), note("xqnew"));
+    let write = tokio::spawn(async move {
+        w.commit_checked(
+            &scope,
+            "test",
+            &[new],
+            &[narrowed],
+            &|_| true,
+            None,
+            &|_| true,
+        )
+        .await
+    });
+    let began = Instant::now();
+    while !hold.with_extension("reached").exists() {
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "it never got to its text"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let catalog = store.catalog();
+    catalog
+        .rename_table(&table, &set_aside(&table))
+        .await
+        .unwrap();
+    std::fs::rename(&hold, hold.with_extension("off")).unwrap();
+    assert!(
+        write.await.unwrap().is_err(),
+        "committed to a table that isn't there"
+    );
+    put_back().await;
+    let text = store.stored_body(&acme, &kept.episode_id).await.unwrap();
+    assert_eq!(
+        text.as_deref(),
+        Some(&b"xqkept"[..]),
+        "a stored record lost its text"
+    );
+
+    let served = sends_again(&store.catalog(), &store);
+    *served.aside.lock().unwrap() = Some(table.clone());
+    let landed = note("xqlanded");
+    let late = Store::new(served.clone());
+    late.commit(&acme, "test", std::slice::from_ref(&landed), &[])
+        .await
+        .expect_err("the table isn't there");
+    assert!(served.aside.lock().unwrap().is_none(), "no answer was lost");
+    put_back().await;
+    let read = store.catalog().load_table(&table).await.unwrap();
+    let read = read.scan().build().unwrap().to_arrow().await.unwrap();
+    let read: Vec<arrow_array::RecordBatch> = read
+        .try_collect()
+        .await
+        .expect("a file the table names is gone");
+    let ids: Vec<String> = read
+        .iter()
+        .flat_map(|b| memstore::strings(b, "episode_id"))
+        .collect();
+    assert!(ids.contains(&kept.episode_id) && ids.contains(&landed.episode_id));
+    let text = store.stored_body(&acme, &landed.episode_id).await.unwrap();
+    assert_eq!(
+        text.as_deref(),
+        Some(&b"xqlanded"[..]),
+        "a landed record lost its text"
+    );
+}
+
 /// A commit held up between putting its bodies and landing puts them again once they are old, though they are there, and
 /// leaves them alone while they are fresh.
 #[tokio::test(flavor = "multi_thread")]
@@ -8698,6 +9050,7 @@ async fn an_import_empties_a_purged_name_before_it_makes_the_team() {
         Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
     store.ensure_scope(&Scope::Org).await.unwrap();
     let served = Arc::new(DemoteMidForget {
+        aside: Default::default(),
         inner: catalog.clone(),
         store: store.clone(),
         armed: Default::default(),
@@ -9037,6 +9390,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
     store.ensure_scope(&Scope::Org).await.unwrap();
     let through = || {
         Arc::new(DemoteMidForget {
+            aside: Default::default(),
             inner: catalog.clone(),
             store: store.clone(),
             armed: Default::default(),
@@ -9376,6 +9730,7 @@ async fn a_delete_by_source_leaves_no_record_without_its_text() {
         plain.append_directory(&[org]).await.unwrap();
         let wrapped = || {
             Arc::new(DemoteMidForget {
+                aside: Default::default(),
                 inner: plain.catalog(),
                 store: plain.clone(),
                 armed: Default::default(),
@@ -9528,6 +9883,7 @@ fn sends_again(catalog: &Arc<dyn Catalog>, store: &Store) -> Arc<DemoteMidForget
         resends: Default::default(),
         waits: Default::default(),
         loses: Default::default(),
+        aside: Default::default(),
         made: Default::default(),
     })
 }
@@ -10020,6 +10376,7 @@ async fn a_purge_that_ends_a_stopped_rewrite_keeps_every_other_fact() {
         .unwrap();
     let plain = Store::new(catalog.clone());
     let served = Arc::new(DemoteMidForget {
+        aside: Default::default(),
         inner: catalog.clone(),
         store: plain.clone(),
         armed: Default::default(),
@@ -10149,6 +10506,7 @@ async fn a_team_purge_ends_only_once_its_folder_is_empty() {
         Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
     store.ensure_scope(&Scope::Org).await.unwrap();
     let served = Arc::new(DemoteMidForget {
+        aside: Default::default(),
         inner: catalog.clone(),
         store: store.clone(),
         armed: Default::default(),
@@ -10467,6 +10825,7 @@ async fn a_save_held_while_a_local_table_is_swept_leaves_it_readable() {
         let catalog = platform::local_dir(dir.path()).await.unwrap();
         let plain = Store::new(catalog.clone());
         let served = Arc::new(DemoteMidForget {
+            aside: Default::default(),
             inner: catalog.clone(),
             store: plain.clone(),
             armed: Default::default(),
@@ -10767,6 +11126,7 @@ async fn what_no_table_names_is_deleted_and_nothing_a_save_or_a_table_needs() {
         .unwrap();
     let plain = Store::new(catalog.clone());
     let served = Arc::new(DemoteMidForget {
+        aside: Default::default(),
         inner: catalog.clone(),
         store: plain.clone(),
         armed: Default::default(),
@@ -11007,6 +11367,7 @@ async fn a_checked_commit_whose_answer_was_lost_keeps_its_text() {
         plain.ensure_scope(scope).await.unwrap();
     }
     let loses = Arc::new(DemoteMidForget {
+        aside: Default::default(),
         inner: plain.catalog(),
         store: plain.clone(),
         armed: Default::default(),
