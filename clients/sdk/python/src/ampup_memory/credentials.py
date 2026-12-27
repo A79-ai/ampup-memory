@@ -113,7 +113,10 @@ def endpoint() -> Endpoint:
        mode a server on this machine (`loopback()`) gets no org or team, since it serves its one org.
     2. In personal mode, the local server (`local_url()`), with no sign-in; with `AMPUP_MEMORY_TOKEN` where it is
        set, so an engine's keyed port (`serve --local --keyed-port`, at `AMPUP_MEMORY_LOCAL_PORT`) takes its key.
-    3. The CLI's current context and its sign-in (`load_profile`): it raises when there is none.
+       `AMPUP_MEMORY_LOCAL_PORT` set on its own also means the local server.
+    3. The CLI's current context and its sign-in (`load_profile`).
+    4. With no context, a local server (`serve --local`) if one answers on `local_url()`; else it raises, naming
+       what to set.
     """
     url = _env("URL")
     if url:
@@ -135,8 +138,27 @@ def endpoint() -> Endpoint:
     settings = personal()
     if settings is not None:
         return Endpoint(local_url(settings), _env("TOKEN"), personal=True)
-    p = load_profile()
+    if _env("LOCAL_PORT"):
+        return Endpoint(local_url(), _env("TOKEN"))
+    try:
+        p = load_profile()
+    except RuntimeError as e:
+        url = local_url()
+        if _answers(url):
+            return Endpoint(url, _env("TOKEN"))
+        raise RuntimeError(
+            f"{e}; or start a local server with `ampup-memory serve --local` (it answers on {url}; "
+            "AMPUP_MEMORY_LOCAL_PORT for another port), or set AMPUP_MEMORY_URL to your server"
+        ) from None
     return Endpoint(p.server, p.token, p.org, p.team)
+
+
+def _answers(url: str) -> bool:
+    """Whether a server answers its health check at `url`, within half a second."""
+    try:
+        return httpx.get(f"{url}/healthz", timeout=0.5).status_code < 500
+    except httpx.HTTPError:
+        return False
 
 
 def _read(name: str) -> dict[str, Any]:

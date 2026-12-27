@@ -134,8 +134,31 @@ export async function endpoint(): Promise<Endpoint> {
   }
   const settings = personal();
   if (settings !== undefined) return { server: localUrl(settings), token: env("TOKEN") ?? null, personal: true };
-  const p = await loadProfile();
+  // AMPUP_MEMORY_LOCAL_PORT on its own means the local server.
+  if (env("LOCAL_PORT")) return { server: localUrl(), token: env("TOKEN") ?? null };
+  let p: Awaited<ReturnType<typeof loadProfile>>;
+  try {
+    p = await loadProfile();
+  } catch (e) {
+    // No context: a local server (`serve --local`), if one answers.
+    const local = localUrl();
+    if (await answers(local)) return { server: local, token: env("TOKEN") ?? null };
+    throw new Error(
+      `${(e as Error).message}; or start a local server with \`ampup-memory serve --local\` (it answers on ${local}; ` +
+        "AMPUP_MEMORY_LOCAL_PORT for another port), or set AMPUP_MEMORY_URL to your server",
+    );
+  }
   return { server: p.server, token: p.token, org: p.org, team: p.team };
+}
+
+/** Whether a server answers its health check at `url`, within half a second. */
+async function answers(url: string): Promise<boolean> {
+  try {
+    const r = await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(500) });
+    return r.status < 500;
+  } catch {
+    return false;
+  }
 }
 
 function read<T>(name: string): T | undefined {
