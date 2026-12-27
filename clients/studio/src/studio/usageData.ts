@@ -8,6 +8,7 @@ import { harnessName, NAMES } from "./harness";
 import { versionOf } from "./modelMark";
 import { personLabel } from "./sessionTable";
 import type { Named } from "./traceStats";
+import { figureOf, METRICS, type Fact } from "./usageMetrics";
 
 /** `[day, model, repo, harness, tokens, cost_usd, calls]`. */
 type UseCell = [number, number, number, number, number, number | null, number];
@@ -359,15 +360,12 @@ export const namesOf = (p: Person, d: "repo" | "harness", b: Book) =>
 
 /* ---------- Figures ---------- */
 
-/** The fewest sessions or pull requests behind a rate, and the fewest tool calls behind one of theirs. */
+/** The fewest sessions or pull requests behind a rate, */
 export const RATE_MIN = 5;
-export const CALLS_MIN = 50;
 /** The most of the tokens that may have no price before a cost for each pull request says too little. */
 const UNPRICED_MAX = 0.05;
 /** The least of someone's sessions whose use is known, for the same. */
 const KNOWN_MIN = 0.9;
-/** The least of the merged pull requests whose CI or reviews are known, for a rate to speak for the rest. */
-const HEARD_MIN = 0.2;
 /** The least of a period's sessions whose use is known for it to be compared with another, and how far apart the two
  * periods' shares may be: past that, a change in the count is mostly a change in the counting. */
 const COMPARE_MIN = 0.5;
@@ -403,20 +401,12 @@ export type Side = {
   name: string;
   sessions: number;
   merged: number;
-  well: number | null;
-  kept: number | null;
-  green: number | null;
-  rounds: number | null;
-  stepped: number | null;
-  perPr: number | null;
-  again: number | null;
-  errors: number | null;
-  /** How many people `perPr` is over: those whose cost is known. */
+  /** Each metric's figure, by its id (usageMetrics.json). */
+  figures: Record<string, number | null>;
+  /** What the figures are worked out from. The team's middle has none: it is no one's work. */
+  facts?: Record<Fact, number>;
+  /** How many people's cost is known. */
   costed: number;
-  /** The sessions `stepped` is over. */
-  graded: number;
-  /** What each figure was worked out from: this many, of that many. */
-  from: Partial<Record<(typeof FIGURES)[number], [number, number]>>;
   /** Enough merged, but too much of the use has no price, or was never counted, for a cost each. */
   noPrice?: boolean;
 };
@@ -429,7 +419,6 @@ export function sideOf(name: string, ps: Person[], f: Filter, b: Book): Side {
     ...new Map(xs.flatMap((p) => p.prs.filter((r) => kept(r, all)).map((r) => [r.id, r] as const))).values(),
   ];
   const prs = prsOf(ps);
-  const rate = (a: number, of: number, min = RATE_MIN) => (of >= min ? a / of : null);
   const merged = prs.filter((p) => p.merged).length;
   const settled = prs.filter((p) => p.state !== "open");
   const ci = prs.filter((p) => p.ci_green != null);
@@ -441,50 +430,55 @@ export function sideOf(name: string, ps: Person[], f: Filter, b: Book): Side {
       return c.known >= c.sessions * KNOWN_MIN && unpriced([p], all) <= UNPRICED_MAX && total([p], all, "spend") > 0;
     },
   );
-  const heard = (n: number) => n >= merged * HEARD_MIN;
-  const graded = sum(runs, (r) => r.graded);
   const pricedMerged = prsOf(priced).filter((r) => r.merged).length;
-  const from: Side["from"] = {
-    well: [sum(runs, (r) => r.wentWell), sum(runs, (r) => r.withOutcome)],
-    kept: [settled.filter((p) => p.state === "merged").length, settled.length],
-    green: [ci.filter((p) => p.ci_green).length, ci.length],
-    rounds: [sum(reviewed, (p) => p.rounds!), reviewed.length],
-    stepped: [sum(runs, (r) => r.steppedIn), graded],
-    perPr: [total(priced, all, "spend"), pricedMerged],
-    again: [sum(runs, (r) => r.again), sum(runs, (r) => r.lookups)],
-    errors: [sum(runs, (r) => r.errors), sum(runs, (r) => r.checked)],
+  const facts: Record<Fact, number> = {
+    sessions: sum(runs, (r) => r.sessions),
+    sessions_with_outcome: sum(runs, (r) => r.withOutcome),
+    sessions_went_well: sum(runs, (r) => r.wentWell),
+    sessions_heard: sum(runs, (r) => r.graded),
+    times_stepped_in: sum(runs, (r) => r.steppedIn),
+    lookups: sum(runs, (r) => r.lookups),
+    lookups_repeated: sum(runs, (r) => r.again),
+    tool_calls: sum(runs, (r) => r.checked),
+    tool_calls_failed: sum(runs, (r) => r.errors),
+    prs_merged: merged,
+    prs_finished: settled.length,
+    prs_kept: settled.filter((p) => p.state === "merged").length,
+    prs_ci_known: ci.length,
+    prs_ci_green: ci.filter((p) => p.ci_green).length,
+    prs_reviews_known: reviewed.length,
+    change_requests: sum(reviewed, (p) => p.rounds!),
+    tokens: total(ps, all, "tokens"),
+    spend_known: total(priced, all, "spend"),
+    prs_merged_spend_known: pricedMerged,
   };
   return {
     name,
-    sessions: sum(runs, (r) => r.sessions),
+    sessions: facts.sessions,
     merged,
-    from,
-    well: rate(...from.well!),
-    kept: rate(...from.kept!),
-    green: heard(ci.length) ? rate(...from.green!) : null,
-    rounds: heard(reviewed.length) ? rate(...from.rounds!) : null,
-    stepped: rate(...from.stepped!),
-    graded,
+    facts,
+    figures: Object.fromEntries(METRICS.map((m) => [m.id, figureOf(m, facts)])),
     costed: priced.length,
-    perPr: rate(...from.perPr!),
     noPrice: pricedMerged < RATE_MIN && merged >= RATE_MIN,
-    again: rate(...from.again!, CALLS_MIN),
-    errors: rate(...from.errors!, CALLS_MIN),
   };
 }
-const FIGURES = ["well", "kept", "green", "rounds", "stepped", "perPr", "again", "errors"] as const;
 
 /** The team's middle person on each figure: none where fewer than three have it, so a "median" is never one
  * teammate's own. */
 export function medianOf(sides: Side[]): Side {
   // Its sessions are everyone's: it stands on all of them.
-  const out = { name: "Team median", sessions: sum(sides, (s) => s.sessions), merged: 0, graded: 0, costed: 0 } as Side;
-  for (const k of FIGURES) {
-    const v = sides.map((s) => s[k]).filter((x) => x != null).sort((a, b) => a - b);
+  const middle = (id: string) => {
+    const v = sides.flatMap((s) => s.figures[id] ?? []).sort((a, b) => a - b);
     const m = v.length >> 1;
-    out[k] = v.length < 3 ? null : v.length % 2 ? v[m]! : (v[m - 1]! + v[m]!) / 2;
-  }
-  return out;
+    return v.length < 3 ? null : v.length % 2 ? v[m]! : (v[m - 1]! + v[m]!) / 2;
+  };
+  return {
+    name: "Team median",
+    sessions: sum(sides, (s) => s.sessions),
+    merged: 0,
+    costed: 0,
+    figures: Object.fromEntries(METRICS.map((m) => [m.id, middle(m.id)])),
+  };
 }
 
 /* ---------- Reading it, and what the link holds ---------- */
