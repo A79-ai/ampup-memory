@@ -2778,6 +2778,33 @@ pub fn on_loss(f: OnLoss) {
     }
 }
 
+/// A function told of main's states ([`on_state`]): the namespace, and the state, or none where nothing of the
+/// namespace, or of any under it, is held any more.
+type OnState = fn(&str, Option<&Vis>);
+
+/// What else is told of main's states ([`on_state`]).
+static ON_STATE: Mutex<Vec<OnState>> = Mutex::new(Vec::new());
+
+/// Have `f` told, from now on, of each state of main put in that no longer holds something the one before it held (or
+/// that follows none here), and of each namespace this process lets go of. For what keeps copies of episodes by id
+/// outside this crate: it lets go of those a state has no more, where [`on_loss`] can only say that some went. Told
+/// once the state is served, so a copy checked against [`Store::main_held`] as it is put in is never left behind.
+/// Each `f` once: a second call with the same one is ignored.
+pub fn on_state(f: OnState) {
+    let mut told = ON_STATE.lock().unwrap();
+    if !told.iter().any(|g| std::ptr::fn_addr_eq(*g, f)) {
+        told.push(f);
+    }
+}
+
+/// Tell [`on_state`]'s functions.
+fn tell_state(ns: &str, vis: Option<&Vis>) {
+    let told = ON_STATE.lock().unwrap().clone();
+    for f in told {
+        f(ns, vis);
+    }
+}
+
 /// `ns` lost something: and so did every namespace under it (`<ns>__…`, an org's teams), when `under`.
 fn lost(ns: &str, under: bool) {
     count_loss(ns, under, true)
@@ -2814,6 +2841,9 @@ fn count_loss(ns: &str, under: bool, tell: bool) {
         for f in told {
             f(ns, under);
         }
+    }
+    if under {
+        tell_state(ns, None);
     }
 }
 
@@ -7396,6 +7426,7 @@ impl Store {
             .unwrap()
             .retain(|k, _| !k.starts_with(&prefix));
         self.cache.used.lock().unwrap().remove(ns);
+        tell_state(ns, None);
     }
 
     /// A table's cached rows, if fresh enough to serve without blocking; past the staleness window
@@ -13470,7 +13501,8 @@ impl Store {
         };
         // It found a loss the state held missed: what was kept past it goes, as after any build that finds one,
         // before the state is served.
-        if key.1 == MAIN && next.removals != held.removals {
+        let lost = key.1 == MAIN && next.removals != held.removals;
+        if lost {
             query::drop_lasting(&key.0, next.removals);
             count_loss(&key.0, false, true);
         }
@@ -13478,6 +13510,9 @@ impl Store {
             .lock()
             .unwrap()
             .insert(key.clone(), (stamp, next.clone()));
+        if lost {
+            tell_state(&key.0, Some(&next));
+        }
         drop((building, gate));
         // What was found of the state this one replaces holds it no longer.
         if let Some(r) = self.vis_refresh.lock().unwrap().get_mut(key) {
@@ -14043,7 +14078,8 @@ impl Store {
             );
         }
         // Main's memory lost something: what was kept past new writes from before goes.
-        if key.1 == MAIN && prev_removals != Some(vis.removals) {
+        let lost = key.1 == MAIN && prev_removals != Some(vis.removals);
+        if lost {
             query::drop_lasting(&scope_ns, vis.removals);
             // A first build (none before it here: a process just started, or its state let go) can't tell a loss
             // from none: counted, so nothing this process kept is answered past it, but not told ([`on_loss`]),
@@ -14091,6 +14127,9 @@ impl Store {
         }
         cached.insert(key.clone(), (stamp, vis.clone()));
         drop(cached);
+        if lost {
+            tell_state(&key.0, Some(&vis));
+        }
         if key.1 == MAIN {
             stage_timing::served(&key.0, read_at);
         }
@@ -16423,6 +16462,12 @@ impl Store {
     fn held_vis(&self, key: &(String, String)) -> Option<CachedVis> {
         let held = self.vis.lock().unwrap().get(key).cloned()?;
         (held.1.since == self.own_since(&key.0)).then_some(held)
+    }
+
+    /// Main's state of `scope` as this server serves it, when it holds one.
+    pub fn main_held(&self, scope: &Scope) -> Option<Arc<Vis>> {
+        let held = self.held_vis(&(scope.namespace(), MAIN.to_string()));
+        held.map(|(_, vis)| vis)
     }
 
     /// [`Store::ledger`], read once per snapshot of the ledger table as this store holds it, for the pages that read

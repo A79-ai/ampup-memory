@@ -25,6 +25,7 @@ use arrow_array::types::{Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, RecordBatch};
 use futures::StreamExt;
 
+use crate::held_titles::RECORDS;
 use crate::{EPISODES, EXTRACTIONS, Episode, FAILED_TRY, Principal, Session, Store};
 
 /// What to count: the episodes that occurred (or, on the [`Clock::Received`] clock, reached the store) from `from`
@@ -432,10 +433,6 @@ impl Titled {
     }
 }
 
-/// Titles read once per server, by episode id: an episode's id is its text's hash, so its title never changes.
-static TITLES: LazyLock<Mutex<HashMap<String, Titled>>> = LazyLock::new(Default::default);
-/// Titles held at most: past it, some are let go at random ([`hold`]) and read again when next asked for.
-const MAX_TITLES: usize = 30_000;
 /// More bodies than this at once (the largest page's) wait their turn at [`WHOLE_READS`].
 const PAGE_BODIES: usize = 1_000;
 /// Reads of more bodies than a page's, by a filter on what records say, worked out at once: apart from the listings'
@@ -464,21 +461,6 @@ pub async fn titles(
     Ok(())
 }
 
-/// Hold what was read, at most [`MAX_TITLES`]. Any are let go, not the oldest: a scope with more records than are held
-/// asks for all of them each time, and would find each one just gone.
-fn hold(held: &mut HashMap<String, Titled>, read: Vec<(String, Titled)>) {
-    use std::hash::BuildHasher;
-    held.extend(read);
-    let n = held.len();
-    if n > MAX_TITLES {
-        // A tenth more than is over, so the next few don't each pass over them all.
-        let over = (n - MAX_TITLES / 10 * 9) as u64;
-        let salt = std::hash::RandomState::new();
-        held.retain(|id, _| salt.hash_one(id) % n as u64 >= over);
-        held.shrink_to(MAX_TITLES);
-    }
-}
-
 /// What each of these episodes (id, source) is called, for those the reader may read in `session`'s scope: held
 /// once per server, so only an episode not read before has its body read.
 pub async fn titled(
@@ -494,16 +476,10 @@ pub async fn titled(
     let mut out: HashMap<String, Titled> = HashMap::new();
     // Those not held, by id: the rest are taken into `out`.
     let missing = |out: &mut HashMap<String, Titled>| -> HashMap<&str, &str> {
-        let held = TITLES.lock().unwrap();
+        out.extend(RECORDS.of(session.scope(), readable.iter().map(|(id, _)| id.as_str())));
         readable
             .iter()
-            .filter(|(id, _)| match held.get(id) {
-                Some(t) => {
-                    out.insert(id.clone(), t.clone());
-                    false
-                }
-                None => true,
-            })
+            .filter(|(id, _)| !out.contains_key(id))
             .map(|(id, source)| (id.as_str(), source.as_str()))
             .collect()
     };
@@ -534,7 +510,7 @@ pub async fn titled(
             .collect()
             .await;
         out.extend(read.iter().cloned());
-        hold(&mut TITLES.lock().unwrap(), read);
+        RECORDS.hold(store, session.scope(), read);
     }
     Ok(out)
 }

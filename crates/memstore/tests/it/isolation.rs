@@ -4433,10 +4433,14 @@ async fn open_traces_reach_only_members(
     assert!(!tool_text(&raw).1, "{raw}");
     let (_, body) = browse("?org=acme", &bob, list.clone()).await;
     assert!(body.contains(asked), "the trace has no title: {body}");
+    let first_id = first.as_str().unwrap();
+    let held = || memstore::held_titles::holds(&Scope::org("acme").unwrap(), first_id);
+    assert!(held(), "the trace's title isn't held");
     let (status, body) = post(&forget_url, carol, &json!({"episode_id": first})).await;
     assert_eq!(status, 200, "{body}");
     let (status, body) = browse("?org=acme", &bob, list.clone()).await;
     assert!(status == 200 && body.contains(named), "{body}");
+    assert!(!held(), "a forgotten part's title is held");
     assert!(
         !body.contains(asked),
         "a forgotten prompt is the trace's title: {body}"

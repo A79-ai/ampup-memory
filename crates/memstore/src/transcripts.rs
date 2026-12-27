@@ -50,6 +50,7 @@ use std::collections::HashSet;
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use crate::held_titles::TRACES;
 use crate::{Episode, MAIN, Principal, Scope, Store};
 
 /// What a transcript's source holds after its signature, before the session note's own source.
@@ -735,9 +736,6 @@ const OPEN_PAGE_MAX: usize = 200;
 /// The longest title an open trace is listed with, in characters.
 const OPEN_TITLE: usize = 200;
 
-/// The most titles held ([`titles`]).
-const OPEN_TITLES: usize = 20_000;
-
 /// A trace of an org whose members read each other's: a transcript the hooks sent, or (`sent`) a Claude Code session
 /// its person's own trace key sent over OpenTelemetry, its parts the episodes its exports made.
 struct Open {
@@ -905,23 +903,14 @@ async fn open(store: &Store, scope: &Scope) -> Result<Vec<Open>> {
 
 /// What each of `traces` is listed under: the first thing its person asked in the first part still kept, masked as its
 /// text is. Never from the session's record, which keeps what was asked after the part that says it is forgotten or
-/// aged out. None where that part asks nothing. Held by the part's episode, whose text never changes.
+/// aged out. None where that part asks nothing. Held by the part's episode ([`TRACES`]), whose text never changes.
 async fn titles(store: &Store, scope: &Scope, traces: &[&Open]) -> Result<Vec<Option<String>>> {
-    static HELD: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
-    > = std::sync::LazyLock::new(Default::default);
     let firsts: Vec<&str> = traces
         .iter()
         .filter(|o| !o.sent)
         .filter_map(|o| o.kept.parts.first().map(|p| p.1.as_str()))
         .collect();
-    let mut out: std::collections::HashMap<String, Option<String>> = {
-        let held = HELD.lock().unwrap();
-        firsts
-            .iter()
-            .filter_map(|id| Some((id.to_string(), held.get(*id)?.clone())))
-            .collect()
-    };
+    let mut out = TRACES.of(scope, firsts.iter().copied());
     let missing: Vec<String> = firsts
         .iter()
         .filter(|id| !out.contains_key(**id))
@@ -935,11 +924,7 @@ async fn titles(store: &Store, scope: &Scope, traces: &[&Open]) -> Result<Vec<Op
             .into_iter()
             .map(|(id, body)| (id, asked_first(&String::from_utf8_lossy(&body))))
             .collect();
-        let mut held = HELD.lock().unwrap();
-        if held.len() + read.len() > OPEN_TITLES {
-            held.clear();
-        }
-        held.extend(read.iter().cloned());
+        TRACES.hold(store, scope, read.clone());
         out.extend(read);
     }
     // One sent over OpenTelemetry: by the episodes it has now, as a later export's may hold its first prompt.
@@ -948,13 +933,13 @@ async fn titles(store: &Store, scope: &Scope, traces: &[&Open]) -> Result<Vec<Op
         if out.contains_key(&key) {
             continue;
         }
-        let held = HELD.lock().unwrap().get(&key).cloned();
+        let held = TRACES.of(scope, std::iter::once(key.as_str())).remove(&key);
         let title = match held {
             Some(t) => t,
             None => {
                 let t = asked_first(&sent_text(store, scope, o).await?.join("\n\n"));
                 if t.is_some() {
-                    HELD.lock().unwrap().insert(key.clone(), t.clone());
+                    TRACES.hold(store, scope, vec![(key.clone(), t.clone())]);
                 }
                 t
             }
