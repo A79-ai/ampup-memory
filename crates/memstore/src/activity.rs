@@ -747,9 +747,11 @@ pub async fn transcript(
     if !thread.is_empty() {
         v["thread_sessions"] = json!(thread);
     }
-    // An open session whose hook sent its conversation in parts: its row points at the last alone.
+    // A session whose hook sent its conversation in parts, where no record holds it whole: an open one's row points at
+    // the last part alone, and an ended one's at nothing once its record went with some of its conversation, until one
+    // is written from what is left (`sessions::keep_without`), which only a judge does.
     let open = l.session.as_ref().is_some_and(|s| s.ended_at.is_none());
-    let parted = match open {
+    let parted = match open || (l.session.is_some() && transcript_of(l).is_none()) {
         true => crate::sessions::stitched(store, scope, None, &l.answer_id).await?,
         false => None,
     };

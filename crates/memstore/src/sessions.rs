@@ -6152,6 +6152,9 @@ pub async fn records_of(
     let rows = match records.is_empty() {
         true => vec![],
         false => {
+            // As the log is now: another server may have written them with the records.
+            let ns = scope.namespace();
+            store.side_rows_now(&ns, crate::QA_LOG).await?;
             let theirs = |l: &Logged| l.asker == person && l.kind.as_deref() == Some(KIND);
             list_ids_where(store, scope, &[&ids[0], &ids[1]], theirs).await?
         }
