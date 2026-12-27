@@ -82,6 +82,8 @@ const ENDED_PROP: &str = "memstore.passes-ended";
 const PENDING_STALE_MS: i64 = 60 * 60 * 1000;
 /// How often a pass tries its commit again before it gives up.
 const MAX_SWAP_RETRIES: u32 = 200;
+/// How many nights in a row the episodes' rewrite was put off ([`PutOff`]), and the last of them: `<n>/<night>`.
+const PUT_OFF_PROP: &str = "memstore.rewrite-put-off";
 /// A table rewritten in place carries this property: when its last rewrite committed (ms since the epoch). Set by
 /// the commit that swaps the files, so `serve`'s ledger compaction knows how long ago the last one was.
 pub const COMPACTED_AT_PROP: &str = "memstore.compacted-at";
@@ -160,6 +162,44 @@ impl std::fmt::Display for RewrittenMeanwhile {
 
 impl std::error::Error for RewrittenMeanwhile {}
 
+/// Nothing was rewritten: the index couldn't be told of it in time ([`Cover`]), and searches would have lost what it
+/// holds of the rows until it caught up.
+#[derive(Debug)]
+pub struct PutOff(String);
+
+impl std::fmt::Display for PutOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "put off: {}", self.0)
+    }
+}
+
+impl std::error::Error for PutOff {}
+
+/// How a rewrite of the episodes that drops nothing keeps them found by searches: before its commit, under the
+/// scope's index turn, it leaves the index a record of what it did ([`crate::search::passages::rewritten`]).
+struct Cover {
+    /// How long it waits for the turn.
+    wait: std::time::Duration,
+    /// The turn, once the record is left, and since when: let go as soon as the commit is settled.
+    held: Option<(Turn, std::time::Instant)>,
+}
+
+/// The longest a rewrite holds the index turn before it sends its commit: well within what a forget or a purge
+/// waits for it.
+const COVER_HOLD: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl Cover {
+    async fn let_go(&mut self, store: &Store) {
+        if let Some((turn, since)) = self.held.take() {
+            turn.finish(store).await;
+            eprintln!(
+                "memstore: the index turn was held {} ms for a table rewrite's commit",
+                since.elapsed().as_millis()
+            );
+        }
+    }
+}
+
 /// Where a rewrite's progress goes: `compact-ledger` prints it, everything else drops it.
 pub type Progress<'a> = &'a (dyn Fn(&str) + Send + Sync);
 
@@ -229,6 +269,16 @@ struct SweepFile {
     manifests: Vec<String>,
     #[serde(default)]
     data: Vec<String>,
+}
+
+/// How many nights in a row [`PUT_OFF_PROP`] says, and the last of them.
+fn put_off(props: &HashMap<String, String>) -> (u32, Option<i64>) {
+    props
+        .get(PUT_OFF_PROP)
+        .and_then(|v| v.split_once('/'))
+        .map_or((0, None), |(n, night)| {
+            (n.parse().unwrap_or(0), night.parse().ok())
+        })
 }
 
 /// Where the rewrite pass `id` of `table` writes its data files.
@@ -908,7 +958,7 @@ impl Store {
         keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
     ) -> Result<usize> {
         Ok(self
-            .rewrite(ns, name, &mut |b, _| keep(b), false, None, &quiet)
+            .rewrite(ns, name, &mut |b, _| keep(b), false, None, None, &quiet)
             .await?
             .map_or(0, |r| r.removed))
     }
@@ -954,6 +1004,7 @@ impl Store {
                 &mut |b, _| keep_all(b),
                 true,
                 Some(tail),
+                None,
                 &quiet,
             )
             .await?;
@@ -995,7 +1046,7 @@ impl Store {
         progress: Progress<'_>,
     ) -> Result<Option<Compacted>> {
         let Some(r) = self
-            .rewrite(ns, name, &mut |b, _| keep(b), true, None, progress)
+            .rewrite(ns, name, &mut |b, _| keep(b), true, None, None, progress)
             .await?
         else {
             return Ok(None);
@@ -1057,6 +1108,7 @@ impl Store {
 
     /// [`Store::rewrite_table`] (`compact`: also when no row is removed; `tail`: only the tail,
     /// [`Store::compact_tail`]). None when there was nothing to do.
+    #[allow(clippy::too_many_arguments)]
     async fn rewrite(
         &self,
         ns: &str,
@@ -1064,6 +1116,7 @@ impl Store {
         keep: &mut Keep<'_>,
         compact: bool,
         tail: Option<Tail>,
+        mut cover: Option<Cover>,
         progress: Progress<'_>,
     ) -> Result<Option<Rewritten>> {
         let nsi = NamespaceIdent::new(ns.into());
@@ -1092,10 +1145,20 @@ impl Store {
             let r = loop {
                 // A rewrite stopped after its commit, before its old files were deleted.
                 self.sweep_rewrite(&ident).await?;
-                match self
-                    .rewrite_pass(&ident, keep, compact && pass == 0, tail, &step)
-                    .await
-                {
+                let done = self
+                    .rewrite_pass(
+                        &ident,
+                        keep,
+                        compact && pass == 0,
+                        tail,
+                        cover.as_mut(),
+                        &step,
+                    )
+                    .await;
+                if let Some(c) = cover.as_mut() {
+                    c.let_go(self).await;
+                }
+                match done {
                     Err(e) if e.is::<RewrittenMeanwhile>() && restarts + 1 < MEANWHILE_TRIES => {
                         restarts += 1;
                         step(&format!(
@@ -1173,6 +1236,7 @@ impl Store {
         keep: &mut Keep<'_>,
         compact: bool,
         tail: Option<Tail>,
+        mut cover: Option<&mut Cover>,
         step: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<Option<Rewritten>> {
         use iceberg::spec::{ManifestContentType, ManifestStatus};
@@ -1236,7 +1300,10 @@ impl Store {
             .collect();
         // Rows a delete file took aren't counted in `removed`: such a pass records no kept-since.
         let read_deletes = keys.iter().any(|k| k.contains('|'));
-        drop(keys);
+        let read_keys = cover.is_some().then_some(keys);
+        if let (Some(c), Some(keys)) = (cover.as_ref(), &read_keys) {
+            self.may_cover(ident, keys, c.wait).await?;
+        }
         // Which rows of each file `keep` marks, worked out on the first read and reused by any later one.
         let mut masks: Vec<Option<BooleanArray>> = vec![None; tasks.len()];
         // Not a compaction: whether anything goes is found out first, by a read that writes nothing.
@@ -1312,6 +1379,19 @@ impl Store {
             ))
             .await);
         }
+        // From here to the commit, the turn: whatever else writes the index, or deletes it, does so before the record
+        // is left or after the commit.
+        let turned = match (cover.as_mut(), &read_keys) {
+            (Some(c), Some(keys)) => match self
+                .cover_index(ident, keys, &written, &rewrite_id, c)
+                .await
+            {
+                Ok(store) => store,
+                Err(e) => return Err(abandon(e).await),
+            },
+            _ => None,
+        };
+        let swap = turned.as_ref().unwrap_or(self);
         let mut now = table;
         // Whether a try's answer was lost (it may land later): then this pass's files are never deleted here.
         let mut unsure = false;
@@ -1420,7 +1500,18 @@ impl Store {
             );
             // A server that lost the writer lease sends nothing; unless an earlier try may still land, this pass's
             // files and name go now rather than with a sweep an hour later.
-            if let Err(e) = self.check_fence() {
+            let long = cover
+                .as_ref()
+                .and_then(|c| c.held.as_ref())
+                .is_some_and(|(_, since)| since.elapsed() > COVER_HOLD);
+            let may = match long && !unsure {
+                true => Err(PutOff(format!(
+                    "{ident}: its commit took too long to land while it held the index turn"
+                ))
+                .into()),
+                false => swap.check_fence(),
+            };
+            if let Err(e) = may {
                 return Err(match unsure {
                     true => e,
                     false => abandon(e).await,
@@ -1428,7 +1519,7 @@ impl Store {
             }
             let kept_since = (removed == 0 && !read_deletes)
                 .then(|| kept_since_at_commit(&now, read_at.sequence_number()));
-            let outcome = self
+            let outcome = swap
                 .replace_files(
                     &now,
                     &carry,
@@ -1477,6 +1568,9 @@ impl Store {
                 ));
             }
             now = fresh;
+        }
+        if let Some(c) = cover.as_mut() {
+            c.let_go(self).await;
         }
         // The rows carried over, as they are: counted, and checked against `keep`.
         let late: Vec<iceberg::spec::DataFile> = carried
@@ -1622,6 +1716,153 @@ impl Store {
             base_files: split.as_ref().map_or(0, |s| s.base.len()),
             base_rows: split.as_ref().map_or(0, |s| s.totals.0),
         }))
+    }
+
+    /// Before a rewrite of the episodes reads anything: [`PutOff`] when it would be at its commit, going by the index as
+    /// it is now, so that a night it can't land costs no read and no write. [`Store::cover_index`] decides.
+    async fn may_cover(
+        &self,
+        ident: &TableIdent,
+        read: &HashSet<String>,
+        wait: std::time::Duration,
+    ) -> Result<()> {
+        let ns = ident.namespace().to_url_string();
+        let Some(scope) = crate::search::dropping::scope_of(&ns) else {
+            return Ok(());
+        };
+        self.invalidate(&ns, EPISODES);
+        let files = self.episode_files(&scope).await?;
+        self.to_record(ident, &scope, read, &files).await?;
+        // And whether an update is under way now: let go of at once, as the rewrite itself needs no turn.
+        if let Some(turn) = self.index_turn(&scope, wait).await? {
+            turn.finish(self).await;
+        }
+        Ok(())
+    }
+
+    /// The scope's index turn, waited for up to `wait`, else [`PutOff`]; none where no lease can be kept.
+    async fn index_turn(&self, scope: &Scope, wait: std::time::Duration) -> Result<Option<Turn>> {
+        let deadline = chrono::Utc::now() + chrono::Duration::from_std(wait)?;
+        match Turn::acquire(self, &format!("index:{scope}"), deadline).await {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.is::<Unavailable>() => Ok(None),
+            Err(e) => {
+                self.check_fence()?;
+                Err(PutOff(format!("the index of {scope} is being written: {e:#}")).into())
+            }
+        }
+    }
+
+    /// What a rewrite of the data files `read` of the episodes (`files`, by key) would leave in its record: the index's
+    /// directory, a file of them the index marks (and the version that says so), and their rows it lacks. None where
+    /// there is no index to tell; [`PutOff`] when this rewrite can't be told to it.
+    async fn to_record(
+        &self,
+        ident: &TableIdent,
+        scope: &Scope,
+        read: &HashSet<String>,
+        files: &HashMap<String, Arc<Vec<RecordBatch>>>,
+    ) -> Result<
+        Option<(
+            String,
+            (String, crate::search::passages::rewritten::At),
+            HashSet<crate::search::passages::Row>,
+        )>,
+    > {
+        use crate::search::passages::{self, rewritten};
+        if crate::search::dropping::pending(self, &scope.namespace()).await? {
+            return Ok(None);
+        }
+        let dir = passages::read_dir_uri(self, scope).await?;
+        let Some((held, at)) = passages::marked(&dir).await? else {
+            return Ok(None);
+        };
+        // Nor while the last one's record is all that finds its rows in the index: a new one would lose them.
+        if rewritten::in_force(&dir, files, &held).await? {
+            return Err(PutOff(format!(
+                "the index of {scope} hasn't caught up with the last rewrite"
+            ))
+            .into());
+        }
+        let Some(marked) = read.iter().find(|k| held.contains(*k)).cloned() else {
+            return Ok(None);
+        };
+        let mut unindexed = HashSet::new();
+        for k in read.iter().filter(|k| !held.contains(*k)) {
+            let Some(batches) = files.get(k) else {
+                return Err(
+                    PutOff(format!("a file of {ident} the index lacks was not read")).into(),
+                );
+            };
+            unindexed.extend(passages::indexed_rows(batches));
+            if unindexed.len() > rewritten::MOST_UNINDEXED {
+                return Err(PutOff(format!(
+                    "the index of {scope} lacks over {} rows",
+                    rewritten::MOST_UNINDEXED
+                ))
+                .into());
+            }
+        }
+        Ok(Some((dir, (marked, at), unindexed)))
+    }
+
+    /// Before the commit of the rewrite `id` of the episodes, from the data files `read` (by key) to `written`: the
+    /// record of it for the scope's passage index ([`crate::search::passages::rewritten`]), left under the index turn, which
+    /// `cover` then holds. The store to commit with, refused once the turn is lost; none where there is no index to tell.
+    async fn cover_index(
+        &self,
+        ident: &TableIdent,
+        read: &HashSet<String>,
+        written: &[iceberg::spec::DataFile],
+        id: &str,
+        cover: &mut Cover,
+    ) -> Result<Option<Store>> {
+        use crate::search::passages::rewritten;
+        let ns = ident.namespace().to_url_string();
+        let Some(scope) = crate::search::dropping::scope_of(&ns) else {
+            return Ok(None);
+        };
+        // Read before the turn is taken, so it isn't held for it, and as the table is now.
+        self.invalidate(&ns, EPISODES);
+        let files = self.episode_files(&scope).await?;
+        let Some(turn) = self.index_turn(&scope, cover.wait).await? else {
+            return Ok(None);
+        };
+        let store = turn.store(self);
+        cover.held = Some((turn, std::time::Instant::now()));
+        let Some((dir, marked, unindexed)) = store.to_record(ident, &scope, read, &files).await?
+        else {
+            return Ok(None);
+        };
+        let new = written.iter().map(|f| f.file_path().to_string()).collect();
+        let live = files.keys().filter_map(|k| rewritten::id_of(k)).collect();
+        rewritten::tidy(&dir, &live).await?;
+        let rows = rewritten::rows_in(&dir).await?;
+        let record = rewritten::Record::new(new, marked, &unindexed, rows);
+        rewritten::save((&store, &scope), &dir, id, &record).await?;
+        Ok(Some(store))
+    }
+
+    /// How many nights in a row the rewrite of `scope`'s episodes was put off ([`PutOff`]).
+    pub async fn nights_put_off(&self, scope: &Scope) -> Result<u32> {
+        let ident = TableIdent::new(NamespaceIdent::new(scope.namespace()), EPISODES.into());
+        Ok(put_off(&self.props_of(&ident).await?).0)
+    }
+
+    /// Record that it was put off in the night `night` (once a night), or with none that it no longer is.
+    pub async fn set_put_off(&self, scope: &Scope, night: Option<i64>) -> Result<()> {
+        let ident = TableIdent::new(NamespaceIdent::new(scope.namespace()), EPISODES.into());
+        let Some(night) = night else {
+            return self
+                .update_props(&ident, &[], &[PUT_OFF_PROP.to_string()])
+                .await;
+        };
+        let (n, last) = put_off(&self.props_of(&ident).await?);
+        if last == Some(night) {
+            return Ok(());
+        }
+        let now = (PUT_OFF_PROP.to_string(), format!("{}/{night}", n + 1));
+        self.update_props(&ident, &[now], &[]).await
     }
 
     /// Commit one snapshot of `table` that holds exactly `files` plus the manifests `carried` (whose data files add
@@ -3526,12 +3767,33 @@ impl Store {
         erasure: Option<&mut Erasure<'_>>,
         progress: Progress<'_>,
     ) -> Result<Option<Compacted>> {
+        self.rewrite_told(scope, name, compact, erasure, None, progress)
+            .await
+    }
+
+    /// [`Store::rewrite_in`] of a table that searches read with an index: with `cover`, a rewrite of the episodes that
+    /// drops nothing tells their passage index of itself as it commits, waiting up to that long for the index to be
+    /// free, else nothing is rewritten and the error is [`PutOff`].
+    pub async fn rewrite_told(
+        &self,
+        scope: Option<&Scope>,
+        name: &str,
+        compact: bool,
+        erasure: Option<&mut Erasure<'_>>,
+        cover: Option<std::time::Duration>,
+        progress: Progress<'_>,
+    ) -> Result<Option<Compacted>> {
         let _losing = erasure
             .is_some()
             .then(|| crate::Losing::of(scope.map_or(SYSTEM_NS.to_string(), Scope::namespace)));
         let ns = scope.map_or(SYSTEM_NS.to_string(), Scope::namespace);
         let Some(erasure) = erasure else {
-            return self.rewrite_ns(&ns, name, compact, None, progress).await;
+            let cover = cover
+                .filter(|_| name == EPISODES)
+                .map(|wait| Cover { wait, held: None });
+            return self
+                .rewrite_ns_with(&ns, name, compact, None, cover, progress, None)
+                .await;
         };
         self.rewrite_ns(&ns, name, compact, Some(erasure), progress)
             .await
@@ -3661,7 +3923,7 @@ impl Store {
     ) -> Result<Option<Compacted>> {
         let Some(erasure) = erasure else {
             return self
-                .rewrite_ns_with(ns, name, compact, None, progress, None)
+                .rewrite_ns_with(ns, name, compact, None, None, progress, None)
                 .await;
         };
         if erasure.seen.is_none() {
@@ -3671,7 +3933,7 @@ impl Store {
         }
         if name != EPISODES {
             let done = self
-                .rewrite_ns_with(ns, name, compact, Some(&mut *erasure), progress, None)
+                .rewrite_ns_with(ns, name, compact, Some(&mut *erasure), None, progress, None)
                 .await;
             erasure.stopped |= done.is_err();
             return done;
@@ -3690,6 +3952,7 @@ impl Store {
                 name,
                 compact,
                 Some(&mut *erasure),
+                None,
                 progress,
                 Some(&mut dropping),
             )
@@ -3711,6 +3974,7 @@ impl Store {
                             name,
                             false,
                             Some(&mut *erasure),
+                            None,
                             progress,
                             Some(&mut dropping),
                         )
@@ -3763,6 +4027,7 @@ impl Store {
         name: &str,
         compact: bool,
         mut erasure: Option<&mut Erasure<'_>>,
+        cover: Option<Cover>,
         progress: Progress<'_>,
         mut dropping: Option<&mut Dropping>,
     ) -> Result<Option<Compacted>> {
@@ -3901,7 +4166,7 @@ impl Store {
             Ok(k)
         };
         let r = self
-            .rewrite(ns, name, &mut keep, compact, None, progress)
+            .rewrite(ns, name, &mut keep, compact, None, cover, progress)
             .await?;
         drop(erased);
         if let Some(dropping) = dropping {
@@ -5538,7 +5803,10 @@ async fn unfinished<T>(
                 w.0
             ),
             None if e.is::<Unfinished>() => {
-                "a search index is not all deleted yet, a server finishes it at its next index round".into()
+                "what it found to delete is erased from the tables; the old search index is not deleted yet, as an \
+                 update of it was still running or a file couldn't be deleted, and a server deletes it at its next \
+                 index round"
+                    .into()
             }
             None => "stopped partway, run it again to finish it".into(),
         };

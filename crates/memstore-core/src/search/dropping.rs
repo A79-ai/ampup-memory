@@ -8,9 +8,11 @@
 //! - an update of the scope stops before its next write ([`may_write`]), so it lets go of the turn soon;
 //! - a search reads the tables, not the index ([`pending`]).
 //!
+//! The records of table rewrites the indexes go by ([`super::passages`]) go first, before the tables are rewritten.
+//!
 //! So a delete stopped anywhere (a crash, a file that can't be deleted) leaves the mark, and a server's next index
 //! round, whoever uses the org, finishes it ([`finish_pending`]) once the turn is free: held by a delete still
-//! running, kept from one that died until its lease lapses. An update that doesn't stop in time ([`TURN_WAIT`]) keeps no
+//! running, kept from one that died until its lease lapses. An update that doesn't stop in time ([`turn_wait`]) keeps no
 //! text in the tables: they are rewritten all the same, and only the index is left to that round. The mark names the namespace, and says whether the vectors kept for
 //! the next update stay.
 
@@ -24,14 +26,17 @@ use crate::{Scope, Store};
 
 /// How long a delete waits for an index update under way to stop, before the tables are rewritten and again after:
 /// longer than a holder that died keeps the turn.
-const TURN_WAIT: chrono::Duration = chrono::Duration::seconds(75);
+fn turn_wait() -> chrono::Duration {
+    chrono::Duration::milliseconds(crate::settings::fixed("index_turn_wait_ms", 75_000))
+}
 /// How long an index round waits for the turn of a delete to finish. Short, as a delete still running holds it and
 /// the round has other scopes: what a round saw of a holder that died counts at the next ([`Turn::acquire`]).
 const ROUND_WAIT: chrono::Duration = chrono::Duration::seconds(15);
 /// Times the files are listed and deleted before a delete is left to the next index round.
 const TRIES: u32 = 6;
 
-/// The indexes of a namespace are still being deleted: a server's next index round finishes it.
+/// The indexes of a namespace are still being deleted, and all else a delete takes is gone: a server's next index round
+/// finishes it. Its text is what the caller of the delete is told.
 #[derive(Debug)]
 pub struct Unfinished(pub String);
 
@@ -39,7 +44,9 @@ impl std::fmt::Display for Unfinished {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the search index of {} is not all deleted yet: a server finishes it at its next index round",
+            "The text is erased from the tables. The old search index of {} is not deleted yet and may still hold some \
+             of it; no search reads it. A running server deletes it within a few minutes, and searches may be partial \
+             until it is built again. It is safe to run this again",
             self.0
         )
     }
@@ -116,7 +123,7 @@ pub(crate) async fn may_write(store: &Store, scope: &Scope) -> Result<()> {
 }
 
 /// The scope a namespace is of; none for a system one.
-fn scope_of(ns: &str) -> Option<Scope> {
+pub(crate) fn scope_of(ns: &str) -> Option<Scope> {
     let scope = match ns.strip_prefix("memory_org_") {
         Some(org) => match org.split_once("__team_") {
             Some((org, team)) => Scope::Team(format!("{org}/{team}")),
@@ -169,7 +176,7 @@ impl Dropping {
         // Before the turn, so that an update holding it stops; and again once the wait is over, as the delete that
         // held it meanwhile took the mark away.
         mark(&self.store, &self.ns, self.keep_vectors).await?;
-        match Self::turn(&self.store, &self.ns, TURN_WAIT).await {
+        match Self::turn(&self.store, &self.ns, turn_wait()).await {
             Ok(turn) => {
                 if let Some(t) = &turn {
                     self.store = t.store(&self.store);
@@ -181,7 +188,10 @@ impl Dropping {
                 self.ns
             ),
         }
-        mark(&self.store, &self.ns, self.keep_vectors).await
+        mark(&self.store, &self.ns, self.keep_vectors).await?;
+        // Before a table is rewritten, not with the indexes: a delete stopped between the two leaves none that names
+        // a row it erased. No update writes one past the mark.
+        super::passages::rewritten::remove_all(&self.store, &self.ns).await
     }
 
     async fn turn(store: &Store, ns: &str, wait: chrono::Duration) -> Result<Option<Turn>> {
@@ -287,7 +297,7 @@ pub(crate) async fn all_pending(store: &Store) -> Result<Vec<String>> {
 
 /// Finish the delete of the indexes of `ns` if one stopped partway; false when there is none.
 pub(crate) async fn finish_one(store: &Store, ns: &str) -> Result<bool> {
-    finish(store, ns, TURN_WAIT).await
+    finish(store, ns, turn_wait()).await
 }
 
 async fn finish(store: &Store, ns: &str, wait: chrono::Duration) -> Result<bool> {

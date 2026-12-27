@@ -728,7 +728,7 @@ pub(super) async fn run(
             Plan::Compact(trigger) if c.on => trigger,
             _ => "purge",
         };
-        return compact(store, t, trigger, &status, due, Some(e)).await;
+        return compact(store, t, trigger, &status, due, Some(e), as_of_ms).await;
     }
     // Not a sweep: the files a rewrite cut short left may hold what a delete took, compacted or not.
     if !c.on && plan != Plan::Sweep {
@@ -745,7 +745,7 @@ pub(super) async fn run(
             Ok(line)
         }
         Plan::Sweep => sweep(store, t, &status).await,
-        Plan::Compact(trigger) => compact(store, t, trigger, &status, true, None).await,
+        Plan::Compact(trigger) => compact(store, t, trigger, &status, true, None, as_of_ms).await,
     }
 }
 
@@ -779,6 +779,12 @@ async fn sweep(store: &Store, t: Target<'_>, before: &LedgerStatus) -> Result<Va
     result.map(|_| line)
 }
 
+/// How long the episodes' rewrite waits for the turn to write their index before it is put off to the next night.
+const INDEX_WAIT: Duration = Duration::from_secs(120);
+
+/// How many nights in a row the episodes' rewrite is put off for a busy index.
+const NIGHTS_PUT_OFF: u32 = 3;
+
 /// A rewrite of the table: compacted when `due`, and leaving out what `erasure` deletes from it.
 async fn compact(
     store: &Store,
@@ -787,15 +793,66 @@ async fn compact(
     before: &LedgerStatus,
     due: bool,
     erasure: Option<&mut Erasure<'_>>,
+    night: i64,
 ) -> Result<Value> {
+    // The episodes' rewrite is told to their index before it lands, or put off to the next night when the index is
+    // busy: at most [`NIGHTS_PUT_OFF`] in a row, then it goes ahead and searches read what they can until the index
+    // has caught up. A purge is never put off: it deletes the index with the rows.
+    let episodes = t
+        .scope
+        .filter(|_| t.table == crate::EPISODES && erasure.is_none());
+    let put_off = match episodes {
+        Some(scope) => store.nights_put_off(scope).await?,
+        None => 0,
+    };
+    let cover = episodes
+        .filter(|_| put_off < NIGHTS_PUT_OFF)
+        .map(|_| INDEX_WAIT);
+    if let Some(scope) = episodes.filter(|_| cover.is_none()) {
+        eprintln!(
+            "ALERT compaction: the episodes of {scope} are rewritten though their index couldn't be told, put off \
+             {put_off} nights in a row: searches may be partial until it has caught up"
+        );
+    }
     let started = Instant::now();
     if t.is_ledger() {
         crate::take_ledger_wait();
     }
     let purging = erasure.is_some();
     let result = store
-        .rewrite_in(t.scope, t.table, due, erasure, &crate::offboard::quiet)
+        .rewrite_told(
+            t.scope,
+            t.table,
+            due,
+            erasure,
+            cover,
+            &crate::offboard::quiet,
+        )
         .await;
+    if let Some(scope) = episodes {
+        let kept = match &result {
+            Err(e) if e.is::<crate::offboard::PutOff>() => {
+                store.set_put_off(scope, Some(night)).await
+            }
+            Ok(Some(_)) if put_off > 0 => store.set_put_off(scope, None).await,
+            _ => Ok(()),
+        };
+        if let Err(e) = kept {
+            eprintln!(
+                "compaction: {scope}: whether its rewrite was put off isn't recorded: {}",
+                super::writer::redacted(&e)
+            );
+        }
+    }
+    if let Err(e) = &result
+        && e.is::<crate::offboard::PutOff>()
+    {
+        let mut line = json!({"result": "put_off", "nights": put_off + 1, "why": format!("{e:#}"),
+                              "data_files": before.data_files});
+        t.label(&mut line);
+        eprintln!("{}: {line}", t.kind().0);
+        return Ok(line);
+    }
     // A purge that found nothing of its own here, with no compaction due: nothing was written.
     if !due && matches!(result, Ok(None)) {
         return Ok(json!({"result": "not_due", "data_files": before.data_files}));

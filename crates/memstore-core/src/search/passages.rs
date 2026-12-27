@@ -30,6 +30,8 @@ use crate::search::{self, informative, terms};
 use crate::stage_timing::{SEARCH_ROWS_READ, SEARCHES_OF_OLDER_INDEX, Search as Stage};
 use crate::{Principal, Scope, Store, Vis};
 
+#[path = "rewritten.rs"]
+pub(crate) mod rewritten;
 #[path = "passages_v2.rs"]
 pub mod v2;
 
@@ -461,7 +463,69 @@ async fn append(
     search::append_rows(uri, batches, schema).await
 }
 
+/// A table row's identity ([`identity`]) in whichever file holds it: its episode and the commit that wrote it.
+pub(crate) type Row = [u8; 16];
+
+/// The rows of a data file (its batches) that its passages are written from, as [`passage_rows`], by identity, each with
+/// its position among all the file's rows: without a decoded row for each, for a file holding a whole scope.
+fn kept_rows(batches: &[RecordBatch]) -> Vec<(Row, usize)> {
+    let mut newest: HashMap<[u8; 16], (i64, usize, Row)> = HashMap::new();
+    let mut start = 0;
+    for b in batches {
+        let (id, commit) = (
+            crate::strings(b, "episode_id"),
+            crate::strings(b, "commit_id"),
+        );
+        let recorded = crate::timestamps(b, "recorded_at");
+        let indexed = crate::optional_bools(b, "index_text");
+        for i in (0..b.num_rows()).filter(|i| indexed[*i] != Some(false)) {
+            let at = (recorded[i].unwrap_or(i64::MIN), start + i);
+            let e = newest.entry(search::text_hash(&id[i])).or_default();
+            if e.2 == Row::default() || (e.0, e.1) <= at {
+                *e = (at.0, at.1, identity("", &id[i], &commit[i]));
+            }
+        }
+        start += b.num_rows();
+    }
+    newest.into_values().map(|(_, at, r)| (r, at)).collect()
+}
+
+/// The row at position `at` among the rows of `batches`.
+fn row_of(batches: &[RecordBatch], mut at: usize) -> Option<EpisodeRow> {
+    for b in batches {
+        if at < b.num_rows() {
+            return rows_of(&b.slice(at, 1), true).pop();
+        }
+        at -= b.num_rows();
+    }
+    None
+}
+
+/// The data files the index in `dir` marks, and which version of it; none where there is no index.
+pub(crate) async fn marked(dir: &str) -> Result<Option<(HashSet<String>, rewritten::At)>> {
+    match open(&format!("{dir}/files.lance")).await? {
+        Some(f) => Ok(Some((search::covered(&f).await?, rewritten::at(&f)))),
+        None => Ok(None),
+    }
+}
+
+/// The rows of a data file (its batches) that passage search indexes, by identity.
+pub(crate) fn indexed_rows(batches: &[RecordBatch]) -> Vec<Row> {
+    batches
+        .iter()
+        .flat_map(episode_rows)
+        .map(|r| identity("", &r.id, &r.commit))
+        .collect()
+}
+
+/// Where the index has a passage: under which data file, and of which of its rows.
+struct Place {
+    file: String,
+    row: Row,
+}
+
 /// An episodes table row, as the index needs it.
+#[derive(Clone)]
 struct EpisodeRow {
     commit: String,
     id: String,
@@ -533,7 +597,16 @@ fn passage_rows(batches: &[RecordBatch]) -> HashSet<usize> {
 /// `file` (empty: in whichever file holds it). A rewrite (a compaction) copies rows as they are into new files, so
 /// the same row has the same identity there.
 fn identity(file: &str, episode: &str, commit: &str) -> [u8; 16] {
-    search::text_hash(&format!("{file}\n{episode}\n{commit}"))
+    let row = search::text_hash(&format!("{episode}\n{commit}"));
+    match file.is_empty() {
+        true => row,
+        false => placed_in(file, &row),
+    }
+}
+
+/// The identity, in the data file `file`, of the row `row` ([`identity`] in whichever file).
+fn placed_in(file: &str, row: &Row) -> [u8; 16] {
+    search::text_hash(&format!("{file}\n{}", crate::auth::hex(row)))
 }
 
 /// The rows of the files the index doesn't hold (`fresh`) that their passages would be written from (`keep`, by
@@ -597,29 +670,61 @@ pub async fn index_segments(store: &Store, scope: &Scope) -> Result<BTreeSet<(St
 
 /// Clear rows before their marks. During a carry, clear only unrecorded output first: the
 /// replaced files and their marks are the retry source until the carry is recorded.
-async fn clear_files(rows: &str, marks: &str, files: &[String]) -> Result<()> {
+///
+/// `marks` is none where they stay for now: a table rewrite's record holds only while the files it replaced are marked
+/// ([`rewritten`]), so those marks go after the new files' land.
+async fn clear_files(rows: &str, marks: Option<&str>, files: &[String]) -> Result<()> {
+    clear_keys(rows, false, files).await?;
+    match marks {
+        Some(marks) => clear_keys(marks, true, files).await,
+        None => Ok(()),
+    }
+}
+
+/// Delete the rows of the part `u`, the index's `marks` or rows of texts, under the data files `files`.
+async fn clear_keys(u: &str, marks: bool, files: &[String]) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    for u in [rows, marks] {
-        if let Some(d) = open(u).await? {
-            for keys in files.chunks(500) {
-                search::retrying(&format!("clear {u}"), || {
-                    let d = d.clone();
-                    let filter = search::in_list(keys);
-                    async move {
-                        let mut d = search::at_newest(d).await?;
-                        if u == marks {
-                            d = search::identified(d).await?;
-                        }
-                        Ok(d.delete(&filter).await?)
+    if let Some(d) = open(u).await? {
+        for keys in files.chunks(500) {
+            search::retrying(&format!("clear {u}"), || {
+                let d = d.clone();
+                let filter = search::in_list(keys);
+                async move {
+                    let mut d = search::at_newest(d).await?;
+                    if marks {
+                        d = search::identified(d).await?;
                     }
-                })
-                .await?;
-            }
+                    Ok(d.delete(&filter).await?)
+                }
+            })
+            .await?;
         }
     }
     Ok(())
+}
+
+/// [`rewritten::settle`] before an update that carries nothing clears rows: what an earlier one carried stays where it
+/// is, and otherwise every row goes.
+async fn settle(
+    at: (&Store, &Scope),
+    dir: &str,
+    files: &HashMap<String, Arc<Vec<RecordBatch>>>,
+    held: &HashSet<String>,
+    progress: &search::Progress,
+    (rows, gone): (&str, &[String]),
+) -> Result<bool> {
+    let new: Vec<&String> = files.keys().filter(|k| !held.contains(*k)).collect();
+    if !new.iter().any(|k| rewritten::id_of(k).is_some()) {
+        return Ok(false);
+    }
+    if !progress.carried() {
+        return rewritten::settle(at, dir, files, held, gone, None).await;
+    }
+    let there = present(open(rows).await?.as_ref(), &new).await?;
+    let under = |f: &str, r: &Row| there.contains(&placed_in(f, r));
+    rewritten::settle(at, dir, files, held, gone, Some(&under)).await
 }
 
 /// Remember both sides of the carry until the update commits. A later chunk's rollback can
@@ -951,6 +1056,7 @@ fn to_batch(rows: &[(String, String, Passage)], vecs: Vec<Vec<f32>>) -> Result<R
 /// ([`source_kind`]).
 const COLUMNS: &[&str] = &[
     "data_file",
+    "commit_id",
     "episode_id",
     "source",
     "chunk",
@@ -966,10 +1072,10 @@ fn passage_rows_cap() -> (usize, usize) {
 }
 
 /// Rows of the first layout without their text (empty here): a quarter of the room, [`TEXTS`] having the rest.
-static ROWS: std::sync::LazyLock<search::rows::RowCache<(String, Passage)>> =
+static ROWS: std::sync::LazyLock<search::rows::RowCache<(Place, Passage)>> =
     std::sync::LazyLock::new(|| {
         let (rows, bytes) = passage_rows_cap();
-        search::rows::RowCache::new(rows, bytes / 4, |(file, p)| file.len() + passage_bytes(p))
+        search::rows::RowCache::new(rows, bytes / 4, |(at, p)| at.file.len() + passage_bytes(p))
     });
 
 /// The texts of the first layout's rows, by row id: those of the hits returned, and those that decide whether a row
@@ -1000,10 +1106,11 @@ pub(super) fn passage_bytes(p: &Passage) -> usize {
         + 64
 }
 
-/// Index rows as (data file, passage), with the text when `b` has it, else an empty one.
-fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
+/// Index rows as (their place, passage), with the text when `b` has it, else an empty one.
+fn decode(b: &RecordBatch) -> Vec<(Place, Passage)> {
     let s = |n: &str| crate::strings(b, n);
     let (file, id, source) = (s("data_file"), s("episode_id"), s("source"));
+    let commit = s("commit_id");
     let text = b.column_by_name("text").map(|_| s("text"));
     let chunk = b
         .column_by_name("chunk")
@@ -1024,7 +1131,10 @@ fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
                 (0..v.len()).map(|j| v.value(j).to_string()).collect()
             };
             (
-                file[i].clone(),
+                Place {
+                    file: file[i].clone(),
+                    row: identity("", &id[i], &commit[i]),
+                },
                 Passage {
                     episode_id: id[i].clone(),
                     chunk: chunk.value(i),
@@ -1223,7 +1333,21 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         None => Some(search::Reuse::of(before.clone(), &clear).await?),
     };
     // A carry clears the rows of the files about to be added itself, or carries them where they are ([`carry`]).
-    clear_files(&p_uri, &f_uri, if source.is_some() { &[] } else { &clear }).await?;
+    let dir = dir_uri(store, scope);
+    let mut recorded = false;
+    if source.is_none() && !clear.is_empty() {
+        recorded = settle(
+            (store, scope),
+            &dir,
+            &files,
+            &held,
+            &progress,
+            (&p_uri, &clear),
+        )
+        .await?;
+        let marks = (!recorded).then_some(f_uri.as_str());
+        clear_files(&p_uri, marks, &clear).await?;
+    }
     // Rows written twice (two updates that once ran at once both wrote a file) are looked for once a process
     // and each night (`tidy_night`): the table counts no passages to tell a surplus by, as the facts index's
     // update does.
@@ -1282,7 +1406,11 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         )
         .await?;
         record_carry(&mut progress, &parts, &clear, c.written).await?;
-        clear_files(&p_uri, &f_uri, replaced).await?;
+        let under = |f: &str, r: &Row| c.rows.contains(&placed_in(f, r));
+        recorded =
+            rewritten::settle((store, scope), &dir, &files, &held, replaced, Some(&under)).await?;
+        let marks = (!recorded).then_some(f_uri.as_str());
+        clear_files(&p_uri, marks, replaced).await?;
         eprintln!(
             "memstore: passage index of {}: carried {} passages of {} episodes from {} replaced files to {} new ones",
             scope.namespace(),
@@ -1407,6 +1535,9 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     )?;
     search::dropping::may_write(store, scope).await?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
+    if recorded {
+        clear_keys(&f_uri, true, replaced).await?;
+    }
     progress.clear().await?;
     supersede(store, scope);
     record_coverage(store, scope, heads).await?;
@@ -1590,11 +1721,88 @@ struct OpenIndex {
     /// Whether this is the deduplicated layout.
     v2: bool,
     held: Arc<HashSet<String>>,
+    /// What it marked once its rows were open: `held`, unless an update went on meanwhile.
+    marks: Arc<HashSet<String>>,
     /// Whether an update of this process wrote a newer version since these handles were opened ([`supersede`]).
     superseded: std::sync::atomic::AtomicBool,
+    /// What the records of table rewrites said of the files not `held` ([`OpenIndex::covered`]), for these handles.
+    records: Arc<tokio::sync::Mutex<Records>>,
 }
 
+#[derive(Default)]
+struct Records {
+    /// The unmarked rewritten files, sorted, what their records said ([`rewritten::covered`]), and when one couldn't be
+    /// used.
+    read: Option<(
+        Vec<String>,
+        Arc<rewritten::Covered>,
+        Option<std::time::Instant>,
+    )>,
+    /// Whether it was logged that one couldn't be used.
+    said: bool,
+}
+
+/// How long searches go without a rewrite's record that couldn't be used before one looks again.
+const RECORD_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl OpenIndex {
+    /// What this index holds of the rewritten files among `files` that it doesn't mark, and whether a record of one
+    /// couldn't be used. Read once for the same files and handles, by one search for all that ask, and after the handles
+    /// were opened: a record names every row an update had taken from them by then.
+    async fn covered(
+        &self,
+        store: &Store,
+        scope: &Scope,
+        files: &HashMap<String, Arc<Vec<RecordBatch>>>,
+    ) -> (Arc<rewritten::Covered>, bool) {
+        let mut of: Vec<&String> = files
+            .keys()
+            .filter(|k| rewritten::id_of(k).is_some() && !self.held.contains(*k))
+            .collect();
+        if of.is_empty() || self.passages.is_none() || self.marks.is_empty() {
+            return Default::default();
+        }
+        of.sort_unstable();
+        let mut records = self.records.lock().await;
+        if let Some((files, covered, unusable)) = &records.read
+            && files.iter().eq(of.iter().copied())
+            && unusable.is_none_or(|at| at.elapsed() < RECORD_AGAIN)
+        {
+            return (covered.clone(), unusable.is_some());
+        }
+        let (dir, rows) = match self.v2 {
+            true => (v2::dir_uri(store, scope), &self.occurrences),
+            false => (dir_uri(store, scope), &self.passages),
+        };
+        // As these handles have it.
+        let rows = match rows {
+            Some(d) => d.count_rows(None).await.map_err(anyhow::Error::from),
+            None => Ok(0),
+        };
+        let (covered, unusable) = match rows {
+            Ok(rows) => {
+                let at = self.files.as_ref().map(rewritten::at).unwrap_or_default();
+                rewritten::covered(&dir, files, &self.held, &self.marks, (&at, rows)).await
+            }
+            Err(e) => (Default::default(), Some(e)),
+        };
+        if let Some(e) = unusable.as_ref().filter(|_| !records.said) {
+            eprintln!(
+                "memstore: {dir}: searched without the record of a table rewrite, until it can be used or the index \
+                 has caught up: {e:#}"
+            );
+            records.said = true;
+        }
+        // One that isn't there never will be: a rewrite leaves its record before its files are the table's.
+        let (covered, partial) = (Arc::new(covered), unusable.is_some());
+        records.read = Some((
+            of.into_iter().cloned().collect(),
+            covered.clone(),
+            unusable.map(|_| std::time::Instant::now()),
+        ));
+        (covered, partial)
+    }
+
     /// Whether a newer version may have landed: a read looks for one, in the background when it can
     /// ([`open_cached`]).
     fn due(&self, store: &Store) -> bool {
@@ -1620,13 +1828,14 @@ pub(crate) fn supersede(store: &Store, scope: &Scope) {
 /// [`search::TAIL_EMBED_MAX`] episodes, past which a search leaves their meaning out. A compaction renames the files
 /// an older index holds, so all of them would be read beside it.
 async fn covers_most(store: &Store, scope: &Scope, index: &OpenIndex) -> Result<bool> {
-    let behind: usize = store
-        .episode_files(scope)
-        .await?
+    let files = store.episode_files(scope).await?;
+    let (covered, _) = index.covered(store, scope, &files).await;
+    let behind = files
         .iter()
-        .filter(|(f, _)| !index.held.contains(*f))
+        .filter(|(f, _)| !index.held.contains(*f) && !covered.holds(f))
         .flat_map(|(_, bs)| bs.iter().map(RecordBatch::num_rows))
-        .sum();
+        .sum::<usize>()
+        + covered.rest.len();
     Ok(behind <= search::TAIL_EMBED_MAX)
 }
 
@@ -1732,6 +1941,16 @@ static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static TURNS: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// What the index marks now that its rows are open, when that changed since `files` was opened.
+async fn marks_since(files: &Option<Dataset>, uri: &str) -> Result<Option<HashSet<String>>> {
+    let now = open(uri).await?;
+    match &now {
+        _ if search::same_version(files, &now) => Ok(None),
+        Some(f) => Ok(Some(search::covered(f).await?)),
+        None => Ok(Some(Default::default())),
+    }
+}
+
 /// The passage index as it is now: `cached`'s handles when neither `files` nor `passages` has changed (the latter
 /// looked at when the index manifest moved, as for the facts index: `search::recheck`), else opened again. One at a
 /// time per index, as for the facts index (`search::recheck`): one that waited for its turn takes what the one
@@ -1833,20 +2052,23 @@ async fn recheck(
             occurrences: o.occurrences.clone(),
             v2,
             held: o.held.clone(),
+            marks: o.marks.clone(),
             superseded: Default::default(),
+            records: o.records.clone(),
         },
         _ => {
             // The parts, once `files` is read (they are written before it), opened together with its coverage.
-            let (passages, occurrences, held) = tokio::try_join!(
+            let ((passages, marks), (occurrences, marks_v2), held) = tokio::try_join!(
                 // `files` is written last, so without it the first build (of a new scope, or after a forget or a
                 // purge dropped the index) is still under way: `passages` may exist with no full-text index yet, and
                 // a keyword query on it fails. Nothing is trusted from it until `files` lands; episodes are read
                 // directly.
                 async {
                     let Some(_) = &files else {
-                        return anyhow::Ok(None);
+                        return anyhow::Ok((None, None));
                     };
                     let ds = open(&r_uri).await?;
+                    let mut marks = Ok(None);
                     // Its keyword postings first, as for the facts index (`search::warm_keywords`): left to the
                     // searches, a cold keyword list read them a term at a time from object storage, 0.6 s at the
                     // median and up to 5.7 s for a trimmed prompt on a production deployment's passages, against 25
@@ -1865,6 +2087,11 @@ async fn recheck(
                                     )
                                     .await
                                 }
+                            },
+                            async {
+                                if o_uri.is_none() {
+                                    marks = marks_since(&files, &f_uri).await
+                                }
                             }
                         );
                         if t0.elapsed() > std::time::Duration::from_secs(1) {
@@ -1874,12 +2101,15 @@ async fn recheck(
                             );
                         }
                     }
-                    Ok(ds)
+                    Ok((ds, marks?))
                 },
                 async {
                     match (&files, &o_uri) {
-                        (Some(_), Some(u)) => open(u).await,
-                        _ => Ok(None),
+                        (Some(_), Some(u)) => {
+                            let ds = open(u).await?;
+                            Ok((ds, marks_since(&files, &f_uri).await?))
+                        }
+                        _ => Ok((None, None)),
                     }
                 },
                 async {
@@ -1890,6 +2120,8 @@ async fn recheck(
                 },
             )?;
             crate::phases::mark("passage index: opened");
+            let held = Arc::new(held);
+            let marks = marks.or(marks_v2).map_or_else(|| held.clone(), Arc::new);
             OpenIndex {
                 checked: std::time::Instant::now(),
                 loaded: std::time::Instant::now(),
@@ -1898,8 +2130,10 @@ async fn recheck(
                 passages,
                 occurrences,
                 v2,
-                held: Arc::new(held),
+                held,
+                marks,
                 superseded: Default::default(),
+                records: Default::default(),
             }
         }
     };
@@ -1977,16 +2211,18 @@ pub(super) async fn warm_with(
         Some(_) => store.episode_files(scope).await?,
         None => HashMap::new(),
     };
-    let unindexed: usize = files
+    let (covered, _) = index.covered(store, scope, &files).await;
+    let unindexed = files
         .iter()
-        .filter(|(f, _)| !index.held.contains(*f))
+        .filter(|(f, _)| !index.held.contains(*f) && !covered.holds(f))
         .map(|(_, bs)| bs.iter().map(RecordBatch::num_rows).sum::<usize>())
-        .sum();
+        .sum::<usize>()
+        + covered.rest.len();
     if unindexed > 0 && unindexed <= search::TAIL_EMBED_MAX {
         running.step(format!(
             "warm {scope}: {unindexed} unindexed episodes' passages"
         ));
-        let texts: Vec<String> = tail(store, scope, &files, &index.held, &|_| true)
+        let texts: Vec<String> = tail(store, scope, &files, &index.held, &covered, &|_| true)
             .await?
             .0
             .into_iter()
@@ -2028,7 +2264,21 @@ pub async fn current_versions(
             out.insert(name.to_string(), d.version().version);
         }
     }
+    if let Some(d) = o.files.as_ref().filter(|_| o.marks == o.held) {
+        out.insert(LOOKED.to_string(), build_number(d));
+    }
     Ok(out)
+}
+
+/// Beside a pin's versions, that `files` still marked the same once the rows were open ([`OpenIndex::marks`]), as the
+/// [`build_number`] of their index. Only a pin that says so, of the index it opens, uses the records of table rewrites:
+/// versions alone don't tell an index an update was halfway through, nor one built again.
+const LOOKED: &str = "looked";
+
+/// The id of the index `files` is of ([`search::build_of`]), as a number.
+fn build_number(files: &Dataset) -> u64 {
+    let id = search::text_hash(&search::build_of(files).unwrap_or_default());
+    u64::from_be_bytes(*id.first_chunk().unwrap())
 }
 
 /// The passage index a read uses: the current one, or for a pinned read the version its snapshot recorded
@@ -2051,7 +2301,9 @@ async fn index_for(
             occurrences: None,
             v2: false,
             held: Arc::default(),
+            marks: Arc::default(),
             superseded: Default::default(),
+            records: Default::default(),
         }));
     };
     // Pinned to the layout its versions are of.
@@ -2089,6 +2341,13 @@ async fn index_for(
             }
         },
     )?;
+    let held = Arc::new(held);
+    // With none, no record is of these handles ([`OpenIndex::covered`]).
+    let looked = files.as_ref().map(build_number);
+    let marks = match looked.is_some() && c.versions.get(LOOKED) == looked.as_ref() {
+        true => held.clone(),
+        false => Arc::default(),
+    };
     let o = Arc::new(OpenIndex {
         checked: std::time::Instant::now(),
         loaded: std::time::Instant::now(),
@@ -2097,14 +2356,17 @@ async fn index_for(
         passages,
         occurrences,
         v2,
-        held: Arc::new(held),
+        held,
+        marks,
         superseded: Default::default(),
+        records: Default::default(),
     });
     OPEN.lock().unwrap().insert(key, o.clone());
     Ok(o)
 }
 
-/// Chunks of the episodes in files the index doesn't hold that `wanted` keeps (judged by the row alone, without its
+/// Chunks of the episodes in files the index doesn't hold (of those a rewrite's record covers, `covered`, the rows it
+/// says the index lacks) that `wanted` keeps (judged by the row alone, without its
 /// text), read from the table and the bodies: of the newest episodes, as many as [`TAIL_EPISODES`] and [`TAIL_BYTES`]
 /// allow. Bodies are read a few at a time, newest first, each chunked as it arrives and dropped; while the server sheds
 /// work for memory ([`crate::running::shed`]) none is read, and only chunks already cached are used. And whether any
@@ -2114,12 +2376,14 @@ async fn tail(
     scope: &Scope,
     files: &HashMap<String, Arc<Vec<RecordBatch>>>,
     held: &HashSet<String>,
+    covered: &rewritten::Covered,
     wanted: &(dyn Fn(&Passage) -> bool + Sync),
 ) -> Result<(Vec<Passage>, bool)> {
     let rows: Vec<EpisodeRow> = files
         .iter()
-        .filter(|(k, _)| !held.contains(*k))
+        .filter(|(k, _)| !held.contains(*k) && !covered.holds(k))
         .flat_map(|(_, bs)| bs.iter().flat_map(episode_rows).collect::<Vec<_>>())
+        .chain(covered.rest.iter().cloned())
         .filter(|r| wanted(&passage(r, 0, String::new())))
         .collect();
     if rows.is_empty() {
@@ -2355,7 +2619,12 @@ async fn search_once(
     let files = store.episode_files(scope).await?;
     // Index rows are used only for current files the index marks: an update in progress (or interrupted)
     // writes rows before it marks their files, and those files are read directly, in the tail.
-    let held = |file: &String| files.contains_key(file) && index.held.contains(file);
+    // Files a table rewrite wrote are read from the index before it marks them, as far as the rewrite's record says.
+    let (covered, unusable) = index.covered(store, scope, &files).await;
+    mark!("record");
+    let held = |at: &Place| {
+        (files.contains_key(&at.file) && index.held.contains(&at.file)) || covered.has(&at.row)
+    };
     // Of a document kept in versions, only the one current by the filter's end shows. Each check is of one
     // place a text occurs: its episode, source, time and subjects, with that text.
     // What the place says (who may read it, the filter, which version is current) is checked before its text: the
@@ -2368,15 +2637,14 @@ async fn search_once(
     let seen = |p: &Passage, text: &str| wanted(p) && !vis.holds_forgotten(&p.source, text);
     let visible = |p: &Passage| seen(p, &p.text);
     // An index row's place, every check but its text's own: its file current and held, and `wanted`.
-    let placed = |file: &str, p: &Passage| {
-        files.contains_key(file) && index.held.contains(file) && wanted(p)
-    };
+    let placed = |at: &Place, p: &Passage| held(at) && wanted(p);
     // An index row's place the reader sees: placed, and no sentence of its text forgotten by its source.
-    let shown = |file: &str, p: &Passage, text: &str| {
-        placed(file, p) && !vis.holds_forgotten(&p.source, text)
+    let shown = |at: &Place, p: &Passage, text: &str| {
+        placed(at, p) && !vis.holds_forgotten(&p.source, text)
     };
     let reading_tail = Stage::Tail.start();
-    let (tail, left_out) = tail(store, scope, &files, &index.held, &wanted).await?;
+    let (tail, left_out) = tail(store, scope, &files, &index.held, &covered, &wanted).await?;
+    let left_out = left_out || unusable;
     drop(reading_tail);
     mark!("tail");
     let tail_len = tail.len();
@@ -2481,8 +2749,8 @@ async fn search_once(
             scan.limit(Some(MAX_SCAN_ROWS as i64), None)?;
             let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
             for b in &batches {
-                for (file, p) in decode(b) {
-                    if held(&file) && visible(&p) {
+                for (at, p) in decode(b) {
+                    if held(&at) && visible(&p) {
                         out.insert((p.episode_id.clone(), p.chunk), p);
                     }
                 }
@@ -2910,9 +3178,9 @@ fn list_stage(by_vector: bool) -> Stage {
 /// What a row of the part searched by keyword and vector stands for: a passage of the first layout (its data
 /// file and the passage), or a text of the deduplicated one with every place it occurs, newest first.
 enum Cand {
-    One(Arc<(String, Passage)>, Arc<String>),
+    One(Arc<(Place, Passage)>, Arc<String>),
     /// A passage of the first layout, its text not read: its source's sayer forgot nothing, or another check hides it.
-    Bare(Arc<(String, Passage)>),
+    Bare(Arc<(Place, Passage)>),
     Many(Arc<(String, String)>, Arc<Vec<Arc<v2::Occ>>>),
     /// A text of the deduplicated layout with every place it occurs, its text not read: no
     /// place of the reader's is of a source whose text could keep it from them ([`Asked::text_decides`]).
@@ -2925,7 +3193,7 @@ enum Cand {
 impl Cand {
     /// The passage to show for it: the newest place it occurs that `shown` (data file, passage, text) keeps, with
     /// its text. Each place is checked alone; none stands in for another.
-    fn pick(&self, shown: &impl Fn(&str, &Passage, &str) -> bool) -> Option<Passage> {
+    fn pick(&self, shown: &impl Fn(&Place, &Passage, &str) -> bool) -> Option<Passage> {
         match self {
             Cand::One(r, text) => shown(&r.0, &r.1, text).then(|| Passage {
                 text: text.as_ref().clone(),
@@ -2933,18 +3201,17 @@ impl Cand {
             }),
             // As below: its text decides nothing here.
             Cand::Bare(r) => shown(&r.0, &r.1, "").then(|| r.1.clone()),
-            Cand::Many(t, occs) => {
-                occs.iter()
-                    .find(|o| shown(&o.file, &o.passage, &t.1))
-                    .map(|o| Passage {
-                        text: t.1.clone(),
-                        ..o.passage.clone()
-                    })
-            }
+            Cand::Many(t, occs) => occs
+                .iter()
+                .find(|o| shown(&o.at, &o.passage, &t.1))
+                .map(|o| Passage {
+                    text: t.1.clone(),
+                    ..o.passage.clone()
+                }),
             // Its text decides nothing here, so the empty one stands for it; the hits returned are given theirs.
             Cand::Placed(occs) => occs
                 .iter()
-                .find(|o| shown(&o.file, &o.passage, ""))
+                .find(|o| shown(&o.at, &o.passage, ""))
                 .map(|o| o.passage.clone()),
             Cand::Hidden => None,
         }
@@ -3010,7 +3277,7 @@ async fn candidates(
     index: &OpenIndex,
     ds: &Dataset,
     ids: &[u64],
-    keep: &impl Fn(&str, &Passage) -> bool,
+    keep: &impl Fn(&Place, &Passage) -> bool,
     asked: Asked<'_>,
 ) -> Result<(HashMap<u64, Cand>, Taken)> {
     if ids.is_empty() {
@@ -3032,7 +3299,7 @@ async fn candidates_read(
     index: &OpenIndex,
     ds: &Dataset,
     ids: &[u64],
-    keep: &impl Fn(&str, &Passage) -> bool,
+    keep: &impl Fn(&Place, &Passage) -> bool,
     asked: Asked<'_>,
 ) -> Result<(HashMap<u64, Cand>, Taken)> {
     if !index.v2 {
@@ -3111,10 +3378,10 @@ async fn candidates_read(
     let mut read: Vec<u64> = vec![];
     for (id, key) in unread.iter().zip(unread_keys) {
         if any(&key, &|o| {
-            keep(&o.file, &o.passage) && (asked.text_decides)(&o.passage)
+            keep(&o.at, &o.passage) && (asked.text_decides)(&o.passage)
         }) {
             read.push(*id);
-        } else if any(&key, &|o| keep(&o.file, &o.passage)) {
+        } else if any(&key, &|o| keep(&o.at, &o.passage)) {
             unread_places.insert(*id, key);
         }
     }
@@ -3156,7 +3423,7 @@ async fn newest_occurrences(
     occ: &Dataset,
     sql: Option<&str>,
     k: usize,
-    shown: &impl Fn(&str, &Passage, &str) -> bool,
+    shown: &impl Fn(&Place, &Passage, &str) -> bool,
     out: &mut HashMap<(String, i32), Passage>,
 ) -> Result<()> {
     let mut scan = occ.scan();
@@ -3170,7 +3437,7 @@ async fn newest_occurrences(
     let mut rows: Vec<v2::Occ> = batches
         .iter()
         .flat_map(v2::decode_occ)
-        .filter(|o| shown(&o.file, &o.passage, ""))
+        .filter(|o| shown(&o.at, &o.passage, ""))
         .collect();
     rows.sort_by(|a, b| {
         b.passage
@@ -3199,7 +3466,7 @@ async fn newest_occurrences(
             let Some(t) = text.get(&o.key) else {
                 continue;
             };
-            if shown(&o.file, &o.passage, t) {
+            if shown(&o.at, &o.passage, t) {
                 settled.insert(o.passage.episode_id.clone());
                 out.insert(
                     (o.passage.episode_id.clone(), o.passage.chunk),
@@ -3974,6 +4241,7 @@ pub async fn text_rows(store: &Store, scope: &Scope) -> Result<TextRows> {
     let mut scan = ds.scan();
     scan.project(&[
         "data_file",
+        "commit_id",
         "episode_id",
         "chunk",
         "source",
