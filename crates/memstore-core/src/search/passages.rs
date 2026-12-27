@@ -2264,7 +2264,21 @@ pub async fn current_versions(
             out.insert(name.to_string(), d.version().version);
         }
     }
+    if let Some(d) = o.files.as_ref().filter(|_| o.marks == o.held) {
+        out.insert(LOOKED.to_string(), build_number(d));
+    }
     Ok(out)
+}
+
+/// Beside a pin's versions, that `files` still marked the same once the rows were open ([`OpenIndex::marks`]), as the
+/// [`build_number`] of their index. Only a pin that says so, of the index it opens, uses the records of table rewrites:
+/// versions alone don't tell an index an update was halfway through, nor one built again.
+const LOOKED: &str = "looked";
+
+/// The id of the index `files` is of ([`search::build_of`]), as a number.
+fn build_number(files: &Dataset) -> u64 {
+    let id = search::text_hash(&search::build_of(files).unwrap_or_default());
+    u64::from_be_bytes(*id.first_chunk().unwrap())
 }
 
 /// The passage index a read uses: the current one, or for a pinned read the version its snapshot recorded
@@ -2328,6 +2342,12 @@ async fn index_for(
         },
     )?;
     let held = Arc::new(held);
+    // With none, no record is of these handles ([`OpenIndex::covered`]).
+    let looked = files.as_ref().map(build_number);
+    let marks = match looked.is_some() && c.versions.get(LOOKED) == looked.as_ref() {
+        true => held.clone(),
+        false => Arc::default(),
+    };
     let o = Arc::new(OpenIndex {
         checked: std::time::Instant::now(),
         loaded: std::time::Instant::now(),
@@ -2336,8 +2356,8 @@ async fn index_for(
         passages,
         occurrences,
         v2,
-        marks: held.clone(),
         held,
+        marks,
         superseded: Default::default(),
         records: Default::default(),
     });
