@@ -1417,13 +1417,17 @@ mod retired_states {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_retired_version_is_served_to_no_one_whether_its_state_was_made_or_built() {
-        // Fixed seeds, so a run is the same everywhere; `AMPUP_MEMORY_TEST_SEED` runs another.
-        let seeds: Vec<u64> = match std::env::var("AMPUP_MEMORY_TEST_SEED") {
-            Ok(s) => vec![s.parse().expect("AMPUP_MEMORY_TEST_SEED: a number")],
-            Err(_) => vec![1, 2, 3],
+        // Fixed seeds, so a run is the same everywhere; `AMPUP_MEMORY_TEST_SEED` runs another. Of every op, and then
+        // of those on notes and readers.
+        let seeds: Vec<(u64, usize)> = match std::env::var("AMPUP_MEMORY_TEST_SEED") {
+            Ok(s) => {
+                let seed = s.parse().expect("AMPUP_MEMORY_TEST_SEED: a number");
+                vec![(seed, 0), (seed, NOTES)]
+            }
+            Err(_) => vec![(1, 0), (2, 0), (6, 0), (4, NOTES), (5, NOTES)],
         };
-        for seed in seeds {
-            rounds(seed).await;
+        for (seed, from) in seeds {
+            rounds(seed, from).await;
         }
     }
 
@@ -1481,8 +1485,11 @@ mod retired_states {
         (vis, answered)
     }
 
-    /// Forty random rounds from `seed`.
-    async fn rounds(seed: u64) {
+    /// The first of the ops on notes and on readers alone: the others before it write, retire and delete versions.
+    const NOTES: usize = 9;
+
+    /// Forty random rounds from `seed`, of the ops from `from` on.
+    async fn rounds(seed: u64, from: usize) {
         eprintln!("retired versions seed {seed} (AMPUP_MEMORY_TEST_SEED replays it)");
         let mut rng = StdRng::seed_from_u64(seed);
         let dir = tempfile::tempdir().unwrap();
@@ -1501,7 +1508,7 @@ mod retired_states {
             ("carol", Principal::new("carol", &["team"])),
         ];
         let mut versions: Vec<Version> = vec![];
-        let mut notes: Vec<(String, Vec<String>)> = vec![];
+        let mut notes: Vec<(String, Vec<String>, Episode)> = vec![];
         let mut n = 0usize;
         // Three threads, each with a first version.
         for k in 0..3 {
@@ -1532,7 +1539,7 @@ mod retired_states {
                 true => &store,
                 false => &other,
             };
-            let op = rng.gen_range(0..13);
+            let op = rng.gen_range(from..14);
             // What this round's state must be: made from the last one with no full build since (`Made`), or built
             // in full and counting a loss (`Lost`); `None`: either.
             let expect: Option<Expect>;
@@ -1762,15 +1769,37 @@ mod retired_states {
                         versions[i].tag, versions[i].held, versions[i].acl
                     );
                 }
-                // A note of no document: only adds.
+                // A note sent again with a later time, under the readers it was first sent with: another place among its
+                // document's versions, and maybe other readers than it has now.
+                13 => {
+                    let there: Vec<usize> = (0..notes.len())
+                        .filter(|&i| notes[i].1 != [memstore::FORGOTTEN])
+                        .collect();
+                    let Some(&i) = there.choose(&mut rng) else {
+                        continue;
+                    };
+                    let (id, acl, e) = &mut notes[i];
+                    e.occurred_at += rng.gen_range(1..60_000_000);
+                    writer
+                        .commit(&scope, "agent", std::slice::from_ref(e), &[])
+                        .await
+                        .unwrap();
+                    expect = (*acl == e.acl).then_some(Expect::Made);
+                    acl.clone_from(&e.acl);
+                    what = format!("{id} sent again");
+                }
+                // A note, sometimes a version of a document: only adds.
                 _ => {
                     n += 1;
                     let acl = ACLS[rng.gen_range(0..ACLS.len())];
-                    let e = Episode::new(
+                    let mut e = Episode::new(
                         &format!("note:xq{n}"),
                         format!("xqnote{n} unrelated").as_bytes(),
                         acl,
                     );
+                    e.document = rng
+                        .gen_bool(0.6)
+                        .then(|| format!("doc:xq{}", rng.gen_range(0..2)));
                     writer
                         .commit(&scope, "agent", std::slice::from_ref(&e), &[])
                         .await
@@ -1778,6 +1807,7 @@ mod retired_states {
                     notes.push((
                         e.episode_id.clone(),
                         acl.iter().map(|a| a.to_string()).collect(),
+                        e,
                     ));
                     expect = None;
                     what = format!("note {n}");
@@ -1895,7 +1925,7 @@ mod retired_states {
                     .iter()
                     .filter(|v| v.held == Held::Current && grants(&v.acl, name))
                     .count()
-                    + notes.iter().filter(|(_, acl)| grants(acl, name)).count();
+                    + notes.iter().filter(|(_, acl, _)| grants(acl, name)).count();
                 assert_eq!(
                     counted, readable,
                     "seed {seed} round {round} ({what}): {name}'s episode counts"
