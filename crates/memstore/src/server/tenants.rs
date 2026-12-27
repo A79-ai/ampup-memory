@@ -958,12 +958,13 @@ async fn delete(state: &Arc<State>, platform: &str, tenant: &str) -> Reply {
     .map_err(crate::crash::stopped)
     .unwrap_or_else(|e| Err(anyhow::anyhow!("the delete stopped: {e}")));
     match done {
-        Ok(_) => {
+        Ok(events) => {
             eprintln!("platform {platform}: tenant {tenant:?} deleted (org {org} purged)");
-            json_reply(
-                StatusCode::OK,
-                json!({"tenant": tenant, "org": org, "deleted": true}),
-            )
+            let mut said = json!({"tenant": tenant, "org": org, "deleted": true});
+            if let Some(why) = events.iter().find_map(crate::offboard::folder_not_checked) {
+                said[crate::offboard::FOLDER_NOT_CHECKED] = json!(why);
+            }
+            json_reply(StatusCode::OK, said)
         }
         Err(e) => {
             eprintln!("platform {platform}: deleting tenant {tenant:?} (org {org}) stopped: {e:#}");

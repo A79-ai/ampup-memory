@@ -17292,6 +17292,9 @@ async fn directory_change(
     }
     let changes: Vec<String> = events.iter().map(|e| e.describe()).collect();
     let mut said = json!({"changes": changes, "dry_run": dry_run});
+    if let Some(why) = events.iter().find_map(crate::offboard::folder_not_checked) {
+        said[crate::offboard::FOLDER_NOT_CHECKED] = json!(why);
+    }
     if !left.is_empty() {
         let why = crate::team_purge::left_out_why(&store).await;
         said["left_out"] = left

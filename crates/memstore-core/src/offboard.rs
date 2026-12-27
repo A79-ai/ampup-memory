@@ -26,7 +26,7 @@
 pub mod texts;
 pub mod unnamed;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -42,10 +42,11 @@ use crate::people::directory::{
 use crate::search::dropping::{self, Dropping, Unfinished};
 use crate::stored_bodies::StoredBodies;
 use crate::team_purge::{For, TeamPurge, while_held};
+use crate::writer::{Turn, Unavailable};
 use crate::{
     AGG_REQUESTS, AGGREGATES, CLOSURES, DEFAULT_ORG, DIRECTORY, DIRECTORY_SNAPSHOT, EPISODES,
-    EXTRACTIONS, FACTS, FEEDBACK, INSTALLATIONS, KEY_USAGE, LEDGER, Ledger, MAIN, QA_LOG, QUOTES,
-    RETENTION, RETRACTIONS, SCHEMAS, SYSTEM_NS, Scope, Store, USAGE_HOURS, body_path,
+    EXTRACTIONS, FACTS, FEEDBACK, Fenced, INSTALLATIONS, KEY_USAGE, LEDGER, Ledger, MAIN, QA_LOG,
+    QUOTES, RETENTION, RETRACTIONS, SCHEMAS, SYSTEM_NS, Scope, Store, USAGE_HOURS, body_path,
     optional_strings, read_files, strings, timestamps,
 };
 
@@ -555,15 +556,21 @@ impl Store {
     }
 
     /// Deletes the files in namespace `ns`'s folder, where this catalog keeps one ([`namespace_folder`]), and lists it
-    /// again: an error unless nothing is left. Only for a namespace the catalog doesn't have, by a caller that keeps
-    /// anyone from making it meanwhile. Where the folder isn't known, or the catalog's credentials don't reach it,
-    /// that is logged, and nothing is deleted.
-    pub(crate) async fn clear_folder(&self, ns: &str) -> Result<()> {
+    /// again: an error unless nothing is left. Only for a namespace the catalog, asked before the files are listed and
+    /// again just before they are deleted, says it doesn't have, by a caller that keeps anyone from making it meanwhile:
+    /// `still` is asked of the directory before the delete too. Where the folder isn't known, or the catalog's credentials don't reach
+    /// it, nothing is deleted, and the answer is why.
+    pub(crate) async fn clear_folder(
+        &self,
+        ns: &str,
+        still: StillGone<'_>,
+    ) -> Result<Option<&'static str>> {
+        self.not_in_catalog(ns).await?;
         let system = self.system_storage().await?;
-        let unread = |why: &str| {
+        let unread = |why: &'static str| {
             let org = crate::cell::org_of_namespace(ns).unwrap_or(DEFAULT_ORG);
             eprintln!("a purge in org {org} didn't look in its namespace's folder: {why}");
-            Ok(())
+            Ok(Some(why))
         };
         let Some(folder) = namespace_folder(&system.ledger, ns) else {
             return unread("this catalog's layout isn't known");
@@ -582,23 +589,25 @@ impl Store {
             Err(e) => return Err(e),
         };
         if left.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        anyhow::ensure!(
-            !self
-                .catalog()
-                .namespace_exists(&NamespaceIdent::new(ns.into()))
-                .await?,
-            "{ns} is in the catalog again"
-        );
-        self.table(SYSTEM_NS, LEDGER)
-            .await?
+        let ledger = self.table(SYSTEM_NS, LEDGER).await?;
+        still(&Directory::fresh(self).await?)?;
+        self.not_in_catalog(ns).await?;
+        ledger
             .file_io()
             .delete_prefix(format!("{folder}/"))
             .await
             .with_context(|| format!("delete what is left in {folder}"))?;
         let left = files_in(&folder, &system.props).await?.len();
         anyhow::ensure!(left == 0, "{folder} still holds {left} files");
+        Ok(None)
+    }
+
+    async fn not_in_catalog(&self, ns: &str) -> Result<()> {
+        let ident = NamespaceIdent::new(ns.into());
+        let there = self.catalog().namespace_exists(&ident).await?;
+        anyhow::ensure!(!there, "{ns} is in the catalog again");
         Ok(())
     }
 
@@ -5641,8 +5650,10 @@ async fn purge_team_if(
         crate::people::directory::plan(dir, actor, &change)
     })
     .await?;
+    let mut unread = None;
     let purged = match purge.delete().await {
-        Ok((tables, index)) => {
+        Ok((tables, index, why)) => {
+            unread = why;
             let ended = purge.finish(&actor.user).await;
             ended.and_then(|()| index.map_or(Ok(tables), Err))
         }
@@ -5668,15 +5679,22 @@ async fn purge_team_if(
     let row = delete_row(&actor.user, Some(org), None);
     let tables = unfinished(store, row, &format!("purge team {org}/{team}"), purged).await?;
     let detail = format!(
-        "purge team {org}/{team}: {tables} tables purged; its ledger rows go at the ledger's next compaction{}",
+        "purge team {org}/{team}: {tables} tables purged; its ledger rows go at the ledger's next compaction{}{}",
         if had_team {
             ""
         } else {
             " (the team was already gone from the directory)"
-        }
+        },
+        unread.map_or(String::new(), |why| format!(
+            "; its folder was not looked in ({why})"
+        ))
     );
     audit_team_purge(store, &actor.user, org, detail).await?;
-    Ok(json!({"org": org, "team": team, "purged": true, "tables": tables}))
+    let mut said = json!({"org": org, "team": team, "purged": true, "tables": tables});
+    if let Some(why) = unread {
+        said[FOLDER_NOT_CHECKED] = json!(why);
+    }
+    Ok(said)
 }
 
 /// A team's purge in its org's audit, as `by`'s.
@@ -5738,6 +5756,116 @@ pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
     ));
     store.append_audit(&[e]).await?;
     unfinished(store, row, &what, left.map_or(Ok(tables), Err)).await
+}
+
+/// The end of `delete_org`, its org out of the directory: its memory purged ([`purge_org`]), then the folders of its
+/// namespaces emptied of what no table named ([`clear_org_folders`]), then the name free again (`org.purged`). One at a
+/// time, under a lease: until it ends nobody can make an org of the name ([`Directory::purging`]), and one that waited
+/// for another's to end deletes nothing. Can be run again, and by `delete_org` of a name purged before.
+///
+/// On a catalog no lease can be kept on the folders aren't looked in. Where they weren't, `org.purged` says why.
+///
+/// [`Directory::purging`]: crate::people::directory::Directory::purging
+pub(crate) async fn finish_org_delete(store: &Store, actor: &str, org: &str) -> Result<Vec<Event>> {
+    let deadline = chrono::Utc::now() + crate::team_purge::ASKED_WAIT;
+    let turn = match Turn::acquire(store, &format!("purge:{}", Scope::org(org)?), deadline).await {
+        Ok(t) => Some(t),
+        Err(e) if e.is::<Unavailable>() => None,
+        Err(e) if e.is::<Fenced>() => return Err(e),
+        Err(e) => {
+            return Err(e.context(Busy(format!(
+                "the memory of org {org} is still being deleted: try again in a minute"
+            ))));
+        }
+    };
+    let held = turn
+        .as_ref()
+        .map_or_else(|| store.clone(), |t| t.store(store));
+    let pending = |dir: &Directory| dir.purging.contains(org) && !dir.orgs.contains_key(org);
+    let done = async {
+        if !pending(&Directory::fresh(&held).await?) {
+            return Ok(vec![]);
+        }
+        purge_org(&held, actor, org).await?;
+        let looked = match turn {
+            Some(_) => {
+                let still = |dir: &Directory| {
+                    anyhow::ensure!(
+                        pending(dir),
+                        "the delete of org {org} is over: another run ended it"
+                    );
+                    Ok(())
+                };
+                clear_org_folders(&held, org, &still).await
+            }
+            None => Ok(Some("this catalog keeps no lease")),
+        };
+        let what = format!("delete org {org}");
+        let unread = unfinished(&held, delete_row(actor, None, None), &what, looked).await?;
+        if let Some(why) = unread {
+            let detail = format!("{what}: its folders were not looked in ({why})");
+            let row = crate::audit::Entry {
+                detail: Some(detail),
+                ..delete_row(actor, None, None)
+            };
+            held.append_audit(&[row]).await?;
+        }
+        held.append_directory_with(|dir| {
+            Ok(match pending(dir) {
+                true => {
+                    let mut e = Event::new(actor, "org.purged", org);
+                    if let Some(why) = unread {
+                        e = e.detail(&json!({FOLDER_NOT_CHECKED: why}).to_string());
+                    }
+                    vec![e]
+                }
+                false => vec![],
+            })
+        })
+        .await
+    }
+    .await;
+    if let Some(t) = turn {
+        t.finish(store).await;
+    }
+    done
+}
+
+/// Whether the directory still says what is being deleted is gone, and this delete's to end: an error if not.
+pub(crate) type StillGone<'a> = &'a (dyn Fn(&Directory) -> Result<()> + Sync);
+
+/// What an org's or a team's delete answers where it couldn't look for files no table names: why.
+pub const FOLDER_NOT_CHECKED: &str = "folder_not_checked";
+
+/// Why the delete `e` ends (`org.purged`) didn't look in the org's folders, if it didn't.
+pub fn folder_not_checked(e: &Event) -> Option<String> {
+    let detail: Value = serde_json::from_str(e.detail.as_deref()?).ok()?;
+    let why = (e.op == "org.purged").then(|| detail[FOLDER_NOT_CHECKED].as_str())??;
+    Some(why.to_string())
+}
+
+/// Empties the folder of each namespace `org` has had, its own and those of every team the directory's log names
+/// ([`Store::clear_folder`]): what a write under way as the tables went left there, which no catalog lists. By the exact
+/// names, never by what a folder's name begins with. Why it couldn't look, if it couldn't.
+async fn clear_org_folders(
+    store: &Store,
+    org: &str,
+    still: StillGone<'_>,
+) -> Result<Option<&'static str>> {
+    let events = store.directory_events().await?;
+    let mut names = BTreeSet::from([Scope::org(org)?.namespace()]);
+    for t in events.iter().filter(|e| e.org == org) {
+        if let Some(Ok(team)) = t.team.as_deref().map(|t| Scope::team(org, t)) {
+            names.insert(team.namespace());
+        }
+    }
+    for ns in &names {
+        let looked = while_held(store, store.clear_folder(ns, still)).await?;
+        if looked.is_some() {
+            return Ok(looked);
+        }
+    }
+    Ok(None)
 }
 
 /// Remove from the directory's log every `org.settings` change made before its org's newest `org.delete`: the

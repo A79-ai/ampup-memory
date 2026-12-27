@@ -31,7 +31,7 @@ change it can't read: a newer version, or an op not in `directory::OPS` at any v
 |---|---|---|---|
 | `org.create` | org, detail = `{created_by, tenant}` when a platform makes it (version 7) | Adds the org if absent, with `created_at = at` (its incarnation). Removes the name from `purged`. Not folded while the name is `purging`, whoever wrote it. A platform's records `(platform, tenant) → org` in `tenants` and applies the platform's template. | `CreateOrg`; `tenants::plan_tenant` (a tenant's first request, `PUT /tenants/{id}`) |
 | `org.delete` (version 2) | org | Removes the org. Adds the name to `purging`. Its verified-import keys go into `retired_keys`. | `DeleteOrg` |
-| `org.purged` | org | Moves the name from `purging` to `purged`, and removes any tenant mapped to it. | `directory::apply`, after `offboard::purge_org` |
+| `org.purged` | org | Moves the name from `purging` to `purged`, and removes any tenant mapped to it. Its detail says why the org's folders weren't looked in, if they weren't; the fold doesn't read it. | `offboard::finish_org_delete` |
 | `team.create` | org, team | Adds an empty team. | `CreateTeam`, `Sync` (for teams it names) |
 | `team.delete` | org, team | Removes the team and its keys. Verified imports among them are retired. | `DeleteTeam` |
 | `member.add` | org, user, role | Sets the role (`admin` or `member`; anything else counts as `member`). Clears `removed`. | `CreateOrg` (first admin), `AddMember`, `AddToTeam`, `Invite`, `Sync` |
@@ -142,7 +142,7 @@ directory as it is when the change commits. The fold does not re-check them.
 |---|---|---|
 | live | Normal operation. `created_at` names this incarnation. | `apply_events` |
 | purging | Nothing is served. Every key, provider and member is gone. `CreateOrg` is refused, and an `org.create` some other planner wrote is not folded. Running `DeleteOrg` again finishes the purge. An engine from before purging stops at the `org.delete` (version 2), so it can't plan the name again. | `plan` (`CreateOrg`, `DeleteOrg`); `apply_events` (`org.create`); `PURGE_VERSION`; `directory::apply` |
-| purged | The memory is gone. Its `org.settings` changes are gone from the log, and the snapshots that held them replaced. A lagging replica may still have written to it. `CreateOrg` purges the namespaces again before creating. | `directory::apply` (`purge_memory`, before `append_directory_with`) |
+| purged | The memory is gone. Its `org.settings` changes are gone from the log, and the snapshots that held them replaced. A lagging replica may still have written to it. `CreateOrg` purges the namespaces again before creating. `DeleteOrg` runs again, for what is left in the org's folders: it writes `org.delete`, so the name is in `purging` until that is done. | `plan` (`DeleteOrg`); `directory::apply` (`purge_memory`, before `append_directory_with`) |
 | re-created | This is a new org. Old audit rows and old changes are hidden from it. | `audit::collect` (the incarnation filter) |
 
 Making a purged team's name a team again, by `CreateTeam` or by an import (`Sync`), deletes what is under the name before
@@ -220,8 +220,11 @@ A purge ends, and its claim with it, only once nothing of the team's is left in 
    `<warehouse>/<prefix><ns>.db/<table>` on Glue.
 
 A catalog that puts tables elsewhere (Snowflake, Databricks), or lends credentials for one table at a time, has no
-folder the engine can look in, and a purge says so in the log. Step 4 is a team's purge only, under a lease: not an
-org's delete or clear, nor a catalog no lease can be kept on. Without it, step 3 failing can leave a dropped table's
+folder the engine can look in, and a purge says so in its answer, its audit row and the log. An org's delete does step 4
+too, for its own namespace and that of every team the log names, under a lease of its own (`purge:org:<org>`) and while
+the name is in `purging`, so no org of the name can be made meanwhile. A catalog no lease can be kept on has no step 4,
+nor has an org's clear, whose memory is there again at once: the text of a write that failed after the tables were
+dropped, but not while the namespace was gone, then stays until the org is cleared again or deleted. Without it, step 3 failing can leave a dropped table's
 metadata files with nothing to find them by. They hold no row's values: the table's columns,
 its properties, and its snapshots' ids, times and counts. They do hold its location, which can name the org and the
 team. The failure is logged, and counted in `memstore_purged_table_metadata_left_total`.

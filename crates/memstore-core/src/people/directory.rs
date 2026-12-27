@@ -359,7 +359,12 @@ impl Event {
         match self.op.as_str() {
             "org.create" => format!("create org {org}"),
             "org.delete" => format!("delete org {org}"),
-            "org.purged" => format!("purge the memory of org {org}"),
+            "org.purged" => match crate::offboard::folder_not_checked(self) {
+                None => format!("purge the memory of org {org}"),
+                Some(why) => format!(
+                    "purge the memory of org {org}, but its folders were not looked in for files no table names: {why}"
+                ),
+            },
             "org.cleared" => format!("clear the memory of org {org}"),
             "team.purged" => match crate::team_purge::Step::of(self) {
                 Some(crate::team_purge::Step::Done(_)) => {
@@ -5272,6 +5277,11 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
         if !dir.orgs.contains_key(org_name) && dir.purging.contains(org_name) {
             return Ok(vec![]);
         }
+        // Purged, its name not taken since: deleted again, for what was written to it as it was. The name is taken by
+        // nobody until that is done.
+        if !dir.orgs.contains_key(org_name) && dir.purged.contains(org_name) {
+            return Ok(vec![org_delete(me, org_name)]);
+        }
     }
     // Anyone signed in may ask to join. An org that isn't there and one nobody joins (a workspace) get one
     // answer: that a name is taken is told (as `/.well-known/oauth-protected-resource?org=` tells it), what
@@ -5305,11 +5315,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
     };
     Ok(match change {
         Change::CreateOrg { .. } | Change::CreateWorkspace { .. } => unreachable!(),
-        Change::DeleteOrg { .. } => {
-            let mut e = ev("org.delete");
-            e.version = PURGE_VERSION;
-            vec![e]
-        }
+        Change::DeleteOrg { .. } => vec![org_delete(me, org_name)],
         Change::CreateTeam { team, .. } => {
             team_ok(team)?;
             if org.teams.contains_key(team) {
@@ -6449,6 +6455,12 @@ async fn purge_names_taken(
     Ok(held)
 }
 
+fn org_delete(by: &str, org: &str) -> Event {
+    let mut e = Event::new(by, "org.delete", org);
+    e.version = PURGE_VERSION;
+    e
+}
+
 /// Make `change` as `actor`: check it, write its events, and create the memory of any org or team it
 /// creates. Returns what changed (empty: nothing to do).
 pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
@@ -6560,19 +6572,7 @@ pub async fn apply_or_leave(
     // provider and member, so what follows only removes what nobody can read any more. Run again, it
     // picks up where a delete that stopped halfway left off.
     if let Change::DeleteOrg { org, .. } = change {
-        crate::offboard::purge_org(store, &actor.user, org).await?;
-        let me = actor.user.clone();
-        events.extend(
-            store
-                .append_directory_with(|dir| {
-                    let pending = dir.purging.contains(org) && !dir.orgs.contains_key(org);
-                    Ok(match pending {
-                        true => vec![Event::new(&me, "org.purged", org)],
-                        false => vec![],
-                    })
-                })
-                .await?,
-        );
+        events.extend(crate::offboard::finish_org_delete(store, &actor.user, org).await?);
     }
     for e in &events {
         match (e.op.as_str(), &e.team) {

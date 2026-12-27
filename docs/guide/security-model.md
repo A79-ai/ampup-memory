@@ -256,7 +256,12 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   the server deletes the index at its next index round (every 5 minutes). A caller that hangs up doesn't stop any of
   them.
 - **Delete** deletes the files of every table of the org's namespaces and drops the tables, then its rows in the ledger, audit and key-usage
-  tables.
+  tables, then whatever is left in the folders of its namespaces, its teams' too. Nobody can make an org of that name
+  until it is done. A write still under way then fails and takes back the text it had stored. A server stopped in the
+  middle of such a write can leave that text behind: run the delete again, which an org already deleted allows while its
+  name is free. Where the server can't look in the folders (a catalog with a layout it doesn't know, credentials lent for
+  one table at a time, or no lease), the answer and the audit say so, with why (`folder_not_checked`): delete what is
+  under the org's folders in the bucket by hand. A team's purge answers the same.
 - Every step skips what is done, so a stopped forget or delete is finished by running it again.
 - A record written again while a forget, a purge or a delete by source runs goes too: the tables are rewritten again
   for it, a few times at most (a purge keeps one deleted with `"hold": false`, which is current again). One still being
