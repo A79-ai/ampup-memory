@@ -1526,7 +1526,8 @@ async fn nothing_is_kept_for_someone_forgotten_while_the_model_ran() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let kept = rig.kept().await;
         assert!(
-            kept.iter().all(|(_, _, t)| !t.contains("exact versions")),
+            kept.iter()
+                .all(|(_, _, t)| !t.contains("exact dependency versions")),
             "{kept:?}"
         );
     }
