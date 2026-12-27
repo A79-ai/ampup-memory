@@ -469,6 +469,20 @@ type SeenAt = (u64, Arc<roaring::RoaringBitmap>);
 /// The episodes of each type, by their ordinals in a state's ACL index ([`Vis::kind_ordinals`]).
 type KindOrdinals = BTreeMap<&'static str, roaring::RoaringBitmap>;
 
+/// The episodes their author forgot, by who said them ([`origin::sayer_id`]) and by the document each is a version of,
+/// as ordinals in a state's ACL index ([`Vis::forgotten_by`]).
+#[derive(Default)]
+struct ForgottenBy {
+    sayer: HashMap<u64, Vec<u32>>,
+    document: BTreeMap<String, Vec<u32>>,
+}
+
+impl shared::HeapSize for ForgottenBy {
+    fn heap(&self) -> usize {
+        self.sayer.heap() + self.document.heap()
+    }
+}
+
 impl Principal {
     pub fn new(user: &str, groups: &[&str]) -> Self {
         Self::from_parts(user.into(), groups.iter().map(|g| g.to_string()).collect())
@@ -724,6 +738,11 @@ fn claims_note(f: &Fact) -> bool {
 /// The ACL of a forgotten episode ([`Store::forget`]): an entry no one holds (`.invalid` is a reserved
 /// domain), so no one reads it.
 pub const FORGOTTEN: &str = "user:forgotten@memstore.invalid";
+
+/// Whether `acl` is that of an episode its author forgot.
+fn only_forgotten(acl: &[String]) -> bool {
+    acl.iter().all(|a| a == FORGOTTEN)
+}
 
 /// The document keys the engine queues work for its own writer under (an admin's advice request): each record a
 /// version of a document under one of them, written under entries no reader holds ([`auth::no_reader`]), and read
@@ -1868,6 +1887,9 @@ pub struct Vis {
     /// The episodes of each type, as ordinals of `index` ([`Vis::episode_type_counts`]): made the first time a
     /// reader's counts are asked of this state, and carried into the next one with its new episodes added.
     kind_ordinals: Arc<std::sync::OnceLock<KindOrdinals>>,
+    /// What was forgotten, made the first time it is asked of this state. The next one shares it, made or not, unless
+    /// a forgotten episode was added, written again or taken out.
+    forgotten_by: Arc<std::sync::OnceLock<shared::Counted<ForgottenBy>>>,
     /// The episodes that stated each fact again where reconcile kept no fact of theirs ([`corroboration::PREFIX`]),
     /// each with when it happened, whoever reads: a read counts one only for a reader who may read it.
     restated: shared::Shared<HashMap<FactId, Vec<(i64, String)>>>,
@@ -3315,7 +3337,7 @@ impl Vis {
             }
         }
         for (id, acl) in latest_acls(rows) {
-            if !hidden.contains(id.as_str()) && !acl.iter().all(|a| a == FORGOTTEN) {
+            if !hidden.contains(id.as_str()) && !only_forgotten(&acl) {
                 added.episodes.insert(id, acl);
             }
         }
@@ -3853,6 +3875,14 @@ impl Vis {
                 Arc::new(std::sync::OnceLock::from(next))
             }
         };
+        // Whose each forgotten episode is and which document's: as this state has them, where no row is of one.
+        let of_forgotten = rows.iter().map(|r| &r.0).chain(&added.rewritten);
+        let forgotten_by = match of_forgotten.into_iter().any(|e| self.is_forgotten(e))
+            || new_acls.values().any(|acl| only_forgotten(acl))
+        {
+            true => Arc::default(),
+            false => self.forgotten_by.clone(),
+        };
         let acls = self.acls.with(new_acls);
         step("acls");
         let mut retracted = self.retracted.clone();
@@ -3879,6 +3909,7 @@ impl Vis {
             documents,
             kinds,
             kind_ordinals,
+            forgotten_by,
             retracted,
             superseded: self.superseded.clone(),
             revived: self.revived.clone(),
@@ -4188,6 +4219,9 @@ impl Vis {
 
     /// Takes episodes `gone`, which this state holds, out of what readers are served.
     fn let_go(&mut self, gone: &[&String]) {
+        if gone.iter().any(|e| self.is_forgotten(e)) {
+            self.forgotten_by = Arc::default();
+        }
         // Their ordinals, before the index forgets them.
         let ordinals: Vec<u32> = gone.iter().filter_map(|e| self.index.ordinal(e)).collect();
         self.acls = self.acls.without(gone.iter().copied());
@@ -4502,6 +4536,8 @@ impl Vis {
             documents,
             kinds,
             kind_ordinals,
+            // Numbered by the index, whichever it took: made again.
+            forgotten_by: Arc::default(),
             retracted: part!(retracted),
             superseded: part!(superseded),
             revived: part!(revived),
@@ -4621,11 +4657,7 @@ impl Vis {
     /// Whether an episode is gone for everyone: retracted, erased, or forgotten by its author (re-ACLed to
     /// [`FORGOTTEN`]). What rests on it (a logged answer, a run, feedback) goes with it.
     pub fn is_gone(&self, episode: &str) -> bool {
-        self.is_retracted(episode)
-            || self
-                .acls
-                .get(episode)
-                .is_none_or(|acl| acl.iter().all(|a| a == FORGOTTEN))
+        self.is_retracted(episode) || self.acls.get(episode).is_none_or(|acl| only_forgotten(acl))
     }
 
     /// Whether something took the episode away, as opposed to it not being known yet: a delete or a release, its
@@ -4641,14 +4673,43 @@ impl Vis {
     pub fn is_forgotten(&self, episode: &str) -> bool {
         self.acls
             .get(episode)
-            .is_some_and(|acl| acl.iter().all(|a| a == FORGOTTEN))
+            .is_some_and(|acl| only_forgotten(acl))
     }
 
-    /// The episodes their author forgot ([`Vis::is_forgotten`]), from the ACLs' index: no other is looked at.
-    pub fn forgotten_episodes(&self) -> impl Iterator<Item = &str> {
-        self.index
-            .granted(FORGOTTEN)
-            .filter(|e| self.is_forgotten(e))
+    /// The episodes their author forgot ([`Vis::is_forgotten`]) that `sayer` ([`Vis::episode_sayer`]) said.
+    pub fn forgotten_by(&self, sayer: u64) -> impl Iterator<Item = &str> {
+        let of = self.forgotten_index().sayer.get(&sayer);
+        of.into_iter().flatten().filter_map(|&o| self.index.at(o))
+    }
+
+    /// The episodes their author forgot, whoever they are, that are versions of a document under `prefix`, each with
+    /// that document.
+    pub fn forgotten_under(&self, prefix: &str) -> impl Iterator<Item = (&str, &str)> {
+        let documents = self.forgotten_index().document.range(prefix.to_string()..);
+        documents
+            .take_while(move |(d, _)| d.starts_with(prefix))
+            .flat_map(|(d, of)| of.iter().map(move |&o| (d.as_str(), o)))
+            .filter_map(|(d, o)| Some((d, self.index.at(o)?)))
+    }
+
+    fn forgotten_index(&self) -> &ForgottenBy {
+        self.forgotten_by.get_or_init(|| {
+            let mut by = ForgottenBy::default();
+            for (e, o) in self.index.granted(FORGOTTEN) {
+                if !self.is_forgotten(e) {
+                    continue;
+                }
+                if let Some(sayer) = self.episode_sayer(e) {
+                    by.sayer.entry(sayer).or_default().push(o);
+                }
+                if let Some(d) = self.document_of(e) {
+                    by.document.entry(d.to_string()).or_default().push(o);
+                }
+            }
+            let of = by.sayer.values_mut().chain(by.document.values_mut());
+            of.for_each(Vec::shrink_to_fit);
+            shared::Counted::new(by)
+        })
     }
 
     /// Whether this state holds the episode at all, readable or not: one it doesn't may be committed since.
@@ -13909,6 +13970,7 @@ impl Store {
                 documents: shared::shared(documents),
                 kinds: kinds.into(),
                 kind_ordinals: Arc::default(),
+                forgotten_by: Arc::default(),
                 retracted: shared::shared(retracted),
                 superseded: shared::shared(superseded),
                 revived: shared::shared(revived),

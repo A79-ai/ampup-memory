@@ -4761,15 +4761,11 @@ pub(crate) async fn forgotten_of(
     let ids = ids_of(id, asker);
     if !now {
         let vis = store.lagging_visibility(scope, MAIN).await?;
-        let me = Some(crate::origin::sayer_id(&format!(
-            "{}:{asker}:",
-            crate::REMEMBER_SOURCE
-        )));
-        let theirs = |e: &&str| {
-            vis.episode_sayer(e) == me
-                || vis.document_of(e).is_some_and(|d| of_conversation(d, &ids))
-        };
-        let forgot = vis.forgotten_episodes().filter(theirs);
+        let me = crate::origin::sayer_id(&format!("{}:{asker}:", crate::REMEMBER_SOURCE));
+        let keys = ids.each_ref().map(|id| conversation_key(id));
+        let said = keys.iter().flat_map(|key| vis.forgotten_under(key));
+        let said = said.filter(|(d, _)| of_conversation(d, &ids));
+        let forgot = vis.forgotten_by(me).chain(said.map(|(_, e)| e));
         return Ok(forgot.map(String::from).collect());
     }
     let theirs = |source: &str, d: Option<&str>| {
