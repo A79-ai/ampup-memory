@@ -3017,6 +3017,8 @@ impl Store {
         if columns.iter().any(|c| schema.field_by_name(c).is_none()) {
             return Ok(out);
         }
+        // What says that a session's person asked that nothing be kept, by the session's id, its app and its asker.
+        let mut beside = vec![];
         for b in self.rows_now(ns, QA_LOG, Some(&columns)).await? {
             let (ids, askers) = (strings(&b, "answer_id"), strings(&b, "asker"));
             let (apps, of) = (
@@ -3024,6 +3026,10 @@ impl Store {
                 optional_strings(&b, "thread"),
             );
             for (i, (id, asker)) in ids.into_iter().zip(askers).enumerate() {
+                if let Some(session) = id.strip_suffix(crate::SAYS_NONE_KEPT) {
+                    beside.push((session.to_string(), apps[i].clone(), asker));
+                    continue;
+                }
                 let of = crate::conversation_of(apps[i].as_deref(), of[i].as_deref(), &id);
                 let whole = of.and_then(|c| crate::forgotten_as(&forgotten, &c, &asker));
                 let Some((app, _)) = whole.and_then(|of| of.rsplit_once('/')) else {
@@ -3034,6 +3040,17 @@ impl Store {
                     out.1.insert((name, asker.clone()));
                 }
                 out.0.insert((id, asker));
+            }
+        }
+        // It names no conversation: it goes with its session's row, or by the session's own mark once that is gone.
+        for (id, app, asker) in beside {
+            let session = (id, asker);
+            let (id, asker) = (&session.0, &session.1);
+            let name = crate::named_session(id).unwrap_or(id);
+            let name = format!("transcripts/{}/{name}", app.unwrap_or_default());
+            if out.0.contains(&session) || crate::forgot(&forgotten, &name, asker) {
+                out.0
+                    .insert((format!("{id}{}", crate::SAYS_NONE_KEPT), asker.clone()));
             }
         }
         Ok(out)

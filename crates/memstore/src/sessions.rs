@@ -3181,7 +3181,11 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
         // Before it waits its turn. What the call that sent them has read is what this reads.
-        let had = forgotten_of(&store, &scope, &l.asker, &l.answer_id, false).await;
+        let had = {
+            let of = crate::qa_log::conversation_of(&l);
+            let of = (l.asker.as_str(), l.answer_id.as_str(), of.as_deref());
+            forgotten_of(&store, &scope, of, false).await
+        };
         let Some(_turn) = waiting.turn().await else {
             return;
         };
@@ -3247,18 +3251,15 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     }));
 }
 
-/// How the id of a record that nothing is to be kept of a session ends ([`keep_none`]). No session's own id has a colon.
-const SAYS_NONE_KEPT: &str = ":none-kept";
-
 /// The id of the record that nothing is to be kept of what session `id`'s person said ([`keep_none`]).
 fn none_kept_id(id: &str) -> String {
-    format!("{id}{SAYS_NONE_KEPT}")
+    format!("{id}{}", crate::SAYS_NONE_KEPT)
 }
 
 /// Whether log entry `id` of kind `kind` is such a record and no session: no listing of the log has one, nor a count of
 /// its entries. By its kind too, as a run's id is its caller's.
 pub(crate) fn says_none_kept(id: &str, kind: Option<&str>) -> bool {
-    kind == Some(KIND) && id.ends_with(SAYS_NONE_KEPT)
+    kind == Some(KIND) && id.ends_with(crate::SAYS_NONE_KEPT)
 }
 
 /// The records of [`keep_none`] this process wrote, each once, with when its session opened: one opened under the same
@@ -3270,7 +3271,8 @@ static NONE_KEPT: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashS
 /// its conversation for that ([`read_again`]), whatever else was said in it. A record of its own, which
 /// no listing or count has ([`says_none_kept`]), and not a mark on the session's row: that row is written whole, by
 /// any server, from a copy that may have been read before this. It cites no episode, so it stays when the session's
-/// conversation is forgotten, and goes, as every row of its asker's does, with the person or the org.
+/// conversation is forgotten, and goes, as every row of its asker's does, with the person or the org, and with its
+/// session's row where the conversation was forgotten whole and is purged.
 pub fn keep_none(store: &Store, scope: &Scope, l: &Logged) {
     let Some(s) = l.session.as_ref().filter(|_| !recorded(l) && !automated(l)) else {
         return;
@@ -5023,12 +5025,14 @@ async fn forgotten_now(
 /// forgot, whichever session it is of, and all of the session's conversation, whoever's name that was kept under, so
 /// that nothing is in what `now` gives alone but what was forgotten since.
 ///
+/// Where it was forgotten whole, what says so is one of them: `of` is the conversation the session ran in
+/// ([`crate::qa_log::conversation_of`]).
+///
 /// The one place that says so: another way to forget a session is one more thing it answers with, both ways.
 pub(crate) async fn forgotten_of(
     store: &Store,
     scope: &Scope,
-    asker: &str,
-    id: &str,
+    (asker, id, of): (&str, &str, Option<&str>),
     now: bool,
 ) -> Result<BTreeSet<String>> {
     let ids = ids_of(id, asker);
@@ -5042,8 +5046,10 @@ pub(crate) async fn forgotten_of(
         return Ok(forgot.map(String::from).collect());
     }
     let theirs = |source: &str, d: Option<&str>| {
-        d.is_some_and(|d| of_conversation(d, &ids))
-            || record_session(source, asker).is_some_and(|s| ids.iter().any(|id| id == s))
+        d.is_some_and(|d| {
+            of_conversation(d, &ids)
+                || of.is_some_and(|of| memstore_core::forgets_conversation(d, source, of, asker))
+        }) || record_session(source, asker).is_some_and(|s| ids.iter().any(|id| id == s))
     };
     let rows = store.forget_rows_now(scope, None, theirs).await?;
     let vis = holding(store, scope, &rows).await?;

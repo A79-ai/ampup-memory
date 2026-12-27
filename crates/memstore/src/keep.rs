@@ -602,12 +602,13 @@ pub async fn from_user_but(
         if !found.is_empty() && !now.forgotten_now(scope, from.read).await?.is_empty() {
             return Ok(eps);
         }
-        if let Some((l, had)) = from.came.filter(|_| !found.is_empty())
-            && !crate::sessions::forgotten_of(store, scope, &l.asker, &l.answer_id, true)
-                .await?
-                .is_subset(had)
-        {
-            return Ok(eps);
+        if let Some((l, had)) = from.came.filter(|_| !found.is_empty()) {
+            let of = crate::qa_log::conversation_of(l);
+            let of = (l.asker.as_str(), l.answer_id.as_str(), of.as_deref());
+            let gone = crate::sessions::forgotten_of(store, scope, of, true).await?;
+            if !gone.is_subset(had) {
+                return Ok(eps);
+            }
         }
         if let Some(l) = from.session.filter(|_| !found.is_empty())
             && crate::sessions::none_kept(store, scope, l).await?
