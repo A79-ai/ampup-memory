@@ -501,7 +501,7 @@ fn replayable(req: &Value) -> Option<Value> {
                 }}),
             );
         }
-        "advice_usage" => only(&["days"], &[]),
+        "advice_usage" => only(&["days", "light"], &[]),
         // Get started's checklist: what the reader's own sessions taught as they landed (`crate::landing`), by how
         // many it lists alone. Never one from a time (`since`).
         "landing" => only(&["limit"], &[]),

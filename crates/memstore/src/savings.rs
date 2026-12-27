@@ -158,6 +158,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
     // Rules told and repeated, by session (an earlier teller may be before the window), and the routed sessions'
     // figures beyond cost and turns, per arm ([`Matched`]).
     let told = crate::repeat_rules::of(&all);
+    crate::phases::mark("savings rules told");
     let mut matched = [Matched::default(); 2];
     for l in &all {
         let (arm, kind, s) = match read(l, since, &apart) {
@@ -220,6 +221,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         }
     }
     let people_n = people.len();
+    crate::phases::mark("savings sessions read");
     // The resamples are seconds of work on a large org's sessions: off the async workers.
     let figures = tokio::task::spawn_blocking(move || {
         let has_cost = |s: &Sess| s.cost.is_some();
@@ -232,7 +234,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
                 json!({"advice": pooled(0), "holdout": pooled(1)})
             };
             let figure = |f: &dyn Fn(&Sess) -> Option<f64>| {
-                let mid = saved_of(&cost, f);
+                let mid = saved_of(&mut cost.values(), f);
                 let range = range_of(&routed_by, has_cost, |k| Some(saved_of(k, f)));
                 spread(mid, range)
             };
@@ -263,7 +265,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
                 (wins > 0).then(|| spent / wins as f64)
             };
             let n = |a: usize| quality.values().map(|k| k[a].len()).sum::<usize>();
-            let diff = success_of(&quality)
+            let diff = success_of(&mut quality.values())
                 .map(|mid| spread(mid, range_of(&routed_by, has_ok, success_of)));
             json!({
                 "compares": "routed_only",
@@ -316,6 +318,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         )
     })
     .await.map_err(crate::crash::stopped)?;
+    crate::phases::mark("savings compared");
     let (
         saved,
         quality_answer,
@@ -826,9 +829,11 @@ fn median(v: impl Iterator<Item = f64>) -> Option<f64> {
 }
 
 /// Σ over kinds of (holdout's median − advice's median) × advice sessions, of `f`.
-fn saved_of(kinds: &Kinds, f: &dyn Fn(&Sess) -> Option<f64>) -> f64 {
+fn saved_of(
+    kinds: &mut dyn Iterator<Item = &[Vec<Sess>; 2]>,
+    f: &dyn Fn(&Sess) -> Option<f64>,
+) -> f64 {
     kinds
-        .values()
         .map(|[a, h]| {
             let (ma, mh) = (
                 median(a.iter().filter_map(f)),
@@ -843,13 +848,13 @@ fn saved_of(kinds: &Kinds, f: &dyn Fn(&Sess) -> Option<f64>) -> f64 {
 }
 
 /// Σ over kinds of (advice's success rate − holdout's) × advice sessions, ÷ advice sessions.
-fn success_of(kinds: &Kinds) -> Option<f64> {
+fn success_of(kinds: &mut dyn Iterator<Item = &[Vec<Sess>; 2]>) -> Option<f64> {
     let rate = |v: &[Sess]| {
         let ok: Vec<bool> = v.iter().filter_map(|s| s.ok).collect();
         (!ok.is_empty()).then(|| ok.iter().filter(|b| **b).count() as f64 / ok.len() as f64)
     };
     let (mut sum, mut n) = (0.0, 0usize);
-    for [a, h] in kinds.values() {
+    for [a, h] in kinds {
         if let (Some(ra), Some(rh)) = (rate(a), rate(h)) {
             sum += (ra - rh) * a.len() as f64;
             n += a.len();
@@ -863,30 +868,39 @@ fn success_of(kinds: &Kinds) -> Option<f64> {
 fn range_of(
     by: &[Vec<(String, usize, Sess)>],
     has: impl Fn(&Sess) -> bool + Copy,
-    f: impl Fn(&Kinds) -> Option<f64>,
+    f: impl Fn(&mut dyn Iterator<Item = &[Vec<Sess>; 2]>) -> Option<f64>,
 ) -> Option<(f64, f64)> {
-    let by: Vec<&Vec<(String, usize, Sess)>> = by.iter().filter(|p| !p.is_empty()).collect();
+    // Each kind by its place among them, in the order [`Kinds`] has them, and only the sessions `has` keeps: a
+    // resample fills the same lists again, and copies no kind's name.
+    let names: BTreeSet<&str> = by.iter().flatten().map(|(k, ..)| k.as_str()).collect();
+    let at: HashMap<&str, usize> = names.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+    let by: Vec<Vec<(usize, usize, Sess)>> = by
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            (p.iter().filter(|(.., s)| has(s)))
+                .map(|(k, arm, s)| (at[k.as_str()], *arm, *s))
+                .collect()
+        })
+        .collect();
     if by.len() < MIN_PEOPLE {
         return None;
     }
     let mut rng = StdRng::seed_from_u64(SEED);
+    let mut kinds: Vec<[Vec<Sess>; 2]> = vec![Default::default(); names.len()];
     let v: Vec<f64> = (0..RESAMPLES)
         .filter_map(|_| {
-            let mut kinds = Kinds::new();
+            kinds.iter_mut().flatten().for_each(Vec::clear);
             for _ in 0..by.len() {
-                for (k, arm, s) in by[rng.gen_range(0..by.len())] {
-                    match kinds.get_mut(k) {
-                        Some(e) => e[*arm].push(*s),
-                        None => {
-                            let mut e: [Vec<Sess>; 2] = Default::default();
-                            e[*arm].push(*s);
-                            kinds.insert(k.clone(), e);
-                        }
-                    }
+                for (k, arm, s) in &by[rng.gen_range(0..by.len())] {
+                    kinds[*k][*arm].push(*s);
                 }
             }
-            let kinds = compare(&kinds, has);
-            (!kinds.is_empty()).then(|| f(&kinds)).flatten()
+            let mut both = (kinds.iter())
+                .filter(|[a, h]| !a.is_empty() && !h.is_empty())
+                .peekable();
+            both.peek()?;
+            f(&mut both)
         })
         .collect();
     interval(v)

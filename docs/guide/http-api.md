@@ -187,13 +187,15 @@ most 200) rows from `cursor`, each with its `title`, first `line`, `about`, how 
 `says` of it (`title`, `customer`, `people`, `state`, `priority`, `minutes`, `amount`, each where it does; with `"grouped":
 true`, a pull request once, its reviews and review threads as its `parts`: their ids, and `about` whom they name), beside the
 `count` matched, the `week`'s, the `latest`, the week's `busiest` accounts, and how many there are of each of the `kinds`
-and in the `groups` of sources holding the most), `branches`, `schema`, `facts`, `advice`, `scopes`, and `home` (what Studio's Home shows, in one request:
+and in the `groups` of sources holding the most; with `"people": true`, also `people`: each person, contact, account and
+deal those records are about, as `{id, name, count, latest}`, most records first and 5,000 at most, and whom the newest
+200 pull requests, tickets and Slack threads name in their text alone, by that name), `branches`, `schema`, `facts`, `advice`, `scopes`, and `home` (what Studio's Home shows, in one request:
 the root's counts, the week's facts, lessons and advice served, the reviews waiting and the dream's last pass, as
 counts and short lists, each part null where the caller may not read it; parts not worked out within a second are
 named in `pending`, to ask for again with `"parts": [...]`). The root's folders carry a `count` once the
 caller's counts are worked out, in the background: a first listing may show every folder without one, and after the
 memory moves on a listing answers the last counts while newer ones are counted. `advice_usage` (the Advice page)
-lists each advice note the caller may read with how often it was used and how those sessions went, over the last
+lists each advice note the caller may read (without its `text` and `when` for `"light": true`) with how often it was used and how those sessions went, over the last
 `days` (all when absent) and with `person`'s own notes in place of the caller's (as `/lessons` below); the list
 carries each note's counts and `sessions_count`, not its sessions. `"person": "*"` lists every person's own notes
 beside the team's, each with its `owner`, and answers `"everyone": true`: only for a caller who reads all of the org's

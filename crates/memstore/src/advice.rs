@@ -3144,6 +3144,10 @@ pub async fn usage(
         l.session.is_some() && l.asked_at >= since && !crate::sessions::automated(l)
     })
     .await?;
+    // Which of them used each note, and how those went, worked out once: reading every session again for each note
+    // was seconds of work in a large org.
+    let used_in = crate::running::cpu(log.len() >= USAGE_CPU, || uses(&log, note));
+    crate::phases::mark("advice uses read");
     let everyone = person == Some(EVERYONE);
     // Whose own notes are read beside the team's, each as its `owner` is said: the reader's, the person's named, or
     // every person's whose own space the scope holds ([`own_spaces`]).
@@ -3199,26 +3203,14 @@ pub async fn usage(
                 let mut listed = 0usize;
                 let mut people: BTreeSet<&str> = BTreeSet::new();
                 let mut sessions = vec![];
-                for l in &log {
-                    let Some(part) = l.session.as_ref() else {
-                        continue;
-                    };
+                for (l, served, (went, by)) in used_in.get(k.as_str()).into_iter().flatten() {
                     // A person's own note is used in their own sessions only.
-                    if l.asked_at < since
-                        || crate::sessions::automated(l)
-                        || (mine && crate::auth::acl::norm_id(&l.asker) != me)
-                    {
-                        continue;
-                    }
-                    let served = part.served.contains(&k);
-                    let handed = crate::advice_lookups::recalled(part).contains(k.as_str());
-                    if !served && !handed {
+                    if mine && crate::auth::acl::norm_id(&l.asker) != me {
                         continue;
                     }
                     if !served {
                         recalled += 1;
                     }
-                    let (went, by) = session_outcome(l);
                     used += 1;
                     people.insert(&l.asker);
                     // When others last used it is theirs: a member hears only when they did.
@@ -3293,6 +3285,41 @@ pub async fn usage(
         v["everyone"] = json!(true);
     }
     Ok(v)
+}
+
+/// The sessions [`usage`] reads from which their work is taken off the async workers.
+const USAGE_CPU: usize = 500;
+
+/// A session a note was used in: whether it was served it (else handed its preferences), and how it went
+/// ([`session_outcome`]).
+type Use<'a> = (
+    &'a crate::qa_log::Logged,
+    bool,
+    (Option<bool>, Option<&'static str>),
+);
+
+/// The sessions of `log`, in its order, that each note (or only `note`) was used in, by the note's key.
+fn uses<'a>(
+    log: &'a [Arc<crate::qa_log::Logged>],
+    note: Option<&str>,
+) -> HashMap<&'a str, Vec<Use<'a>>> {
+    let mut by: HashMap<&str, Vec<Use>> = HashMap::new();
+    for l in log {
+        let Some(part) = l.session.as_ref() else {
+            continue;
+        };
+        let served: BTreeSet<&str> = part.served.iter().map(|k| k.as_str()).collect();
+        let handed = crate::advice_lookups::recalled(part);
+        let mut went = None;
+        for k in served
+            .union(&handed)
+            .filter(|k| note.is_none_or(|n| n == **k))
+        {
+            let went = *went.get_or_insert_with(|| session_outcome(l));
+            by.entry(k).or_default().push((l, served.contains(k), went));
+        }
+    }
+    by
 }
 
 /// [`usage`]'s rows for the compiled skills advice handed sessions in `log` in full, with no note of their own

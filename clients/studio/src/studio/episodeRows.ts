@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { browse, keptBrowse } from "../memory/api";
 import { displayName, humanize, named, opaqueKey, personName, plain, sourceKind, sourceTitle } from "../memory/format";
 import { groupOf } from "../memory/sourceLinks";
-import type { EpisodeList, EpisodeRow, Selection } from "../memory/types";
+import type { EpisodeList, EpisodeRow, Named, Selection } from "../memory/types";
 
 /** A tab: the kinds of source it holds, as the memory names them (what a source starts with), and what they are called. */
 type Tab = { id: string; label: string; what: string; kinds: string[] };
@@ -129,6 +129,19 @@ type Record = Pick<EpisodeRow, "episode_id" | "source" | "occurred_at" | "about"
 export const isWith = (r: Record, about: string) =>
   !about ||
   about.split("\n").some((a) => r.about.includes(a) || r.says?.people?.some((p) => p.name.toLowerCase() === a.toLowerCase()));
+
+/** Someone the server lists to filter by, as a row says them; none where their id says nothing to a person. */
+export function whoOf({ id, name, company }: Named, known: Known): Who | undefined {
+  if (id.includes(":") && !name && !readable(id)) return;
+  const org = company || /^(account|deal):/.test(id);
+  const said = id !== name && org ? companyName(id) : name || displayName(id);
+  const at = id.split("@")[1]?.toLowerCase();
+  return {
+    id,
+    name: said.includes("@") ? personName(`_:${said}`) : /^dependabot(\[bot\])?$/i.test(said) ? "Dependabot" : said,
+    outside: org || (!!at && !id.startsWith("rep:") && !known.domains.has(at)),
+  };
+}
 
 export function thingOf(r: Record, known: Known): Thing {
   const { source, about } = r;

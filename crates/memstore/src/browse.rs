@@ -84,6 +84,7 @@ pub(crate) fn bad(msg: impl Into<String>) -> anyhow::Error {
 }
 
 /// One visible episode, without its text.
+#[derive(Clone)]
 pub(crate) struct Ep {
     pub(crate) id: String,
     pub(crate) source: String,
@@ -220,7 +221,13 @@ pub async fn run(
                         .to_string(),
                 ),
             };
-            usage_kept(store, session.scope(), reader, days, person, note).await
+            // Without each note's `text` and `when`, for a page that shows neither (Home): most of the answer's size.
+            let light = match &req["light"] {
+                Value::Null => false,
+                Value::Bool(b) => *b,
+                _ => return Err(bad("light is true or false")),
+            };
+            usage_kept(store, session.scope(), reader, days, person, note, light).await
         }
         // About what memory changed for its agents' cost and outcomes, advice against the holdout (`crate::savings`):
         // every person's sessions, so the memory's admins alone.
@@ -632,7 +639,8 @@ static USAGE: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
 /// answer log ([`crate::kept_answers`]): it reads every note the reader may read and every session logged. Kept by
 /// the reader (who, every group they read as, and whether they read everyone's sessions), the note and the days asked
 /// for. A window of days ends when the answer was worked out ([`crate::kept_answers::At::windowed`]): one answered
-/// while the next is worked out ends its window then, and the next read's ends it now.
+/// while the next is worked out ends its window then, and the next read's ends it now. `light` leaves each note's
+/// `text` and `when` out of the copy answered: one answer is kept for both.
 async fn usage_kept(
     store: &Store,
     scope: &crate::Scope,
@@ -640,6 +648,7 @@ async fn usage_kept(
     days: Option<u64>,
     person: Option<String>,
     note: Option<String>,
+    light: bool,
 ) -> Result<Value> {
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let now = store.lagging_visibility(scope, crate::MAIN).await?;
@@ -679,7 +688,23 @@ async fn usage_kept(
             .await
         })
         .await?;
-    Ok((*usage).clone())
+    if !light {
+        return Ok((*usage).clone());
+    }
+    let bare = |note: &Value| -> Value {
+        (note.as_object().into_iter().flatten())
+            .filter(|(k, _)| !["text", "when"].contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    Ok((usage.as_object().into_iter().flatten())
+        .map(|(k, v)| match (k.as_str(), v) {
+            ("advice", Value::Array(notes)) => (k.clone(), notes.iter().map(bare).collect()),
+            _ => (k.clone(), v.clone()),
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into())
 }
 
 /// Each reader's listing of the entity types, of one type's entities, of their sessions, of the sources, of the notes
@@ -1888,20 +1913,30 @@ async fn engine_path(
     Ok(vec![])
 }
 
-/// Counts the root's folders: the episodes, the facts and the advice read side by side.
+/// Counts the root's folders: the episodes and the facts read side by side, in a turn, and the advice beside them.
+///
+/// The advice is read without a turn ([`WHOLE_LISTINGS`]): it reads neither every fact nor every episode, but its
+/// evidence is counted from the answer log at main's state now, so past a loss it waits for main to be built in full,
+/// 10-25 s on a large org. Read in the turn, as it was, the counts of three readers held every turn for that long, and
+/// each listing and Episodes page beside them waited for a build none of them needed.
 async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result<Counts> {
-    // It reads every fact and every episode, as the listings do ([`Pass`], [`WHOLE_LISTINGS`]).
-    let pass = Pass::join(session, who);
-    let _turn = whole_listing_turn().await?;
-    let read_eps = async {
-        let eps = pass.episodes(store, session, who).await?;
-        crate::phases::mark("ls episodes");
-        anyhow::Ok(eps)
-    };
-    let read_facts = async {
-        let n = by_entity(&pass.facts(store, session, who).await?).len();
-        crate::phases::mark("ls facts");
-        anyhow::Ok(n)
+    let read_whole = async {
+        // It reads every fact and every episode, as the listings do ([`Pass`], [`WHOLE_LISTINGS`]): both the pass
+        // and the turn end with these reads.
+        let pass = Pass::join(session, who);
+        let _turn = whole_listing_turn().await?;
+        let read_eps = async {
+            let eps = pass.episodes(store, session, who).await?;
+            crate::phases::mark("ls episodes");
+            let sources = eps.iter().filter(|e| listed_source(&e.source)).count();
+            anyhow::Ok((filed(&eps, who).len(), sources))
+        };
+        let read_facts = async {
+            let n = by_entity(&pass.facts(store, session, who).await?).len();
+            crate::phases::mark("ls facts");
+            anyhow::Ok(n)
+        };
+        tokio::try_join!(read_eps, read_facts)
     };
     let read_advice = async {
         let req = json!({"op": "advice", "limit": 1});
@@ -1909,16 +1944,13 @@ async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result
         crate::phases::mark("ls advice");
         anyhow::Ok(listed["count"].as_u64().unwrap_or_default() as usize)
     };
-    let (eps, entities, advice) = tokio::try_join!(read_eps, read_facts, read_advice)?;
+    let (((sessions, sources), entities), advice) = tokio::try_join!(read_whole, read_advice)?;
     Ok(vec![
         ("advice", advice),
         ("entities", entities),
-        ("sessions", filed(&eps, who).len()),
+        ("sessions", sessions),
         ("skills", skill_keys(session, who).len()),
-        (
-            "sources",
-            eps.iter().filter(|e| listed_source(&e.source)).count(),
-        ),
+        ("sources", sources),
     ])
 }
 

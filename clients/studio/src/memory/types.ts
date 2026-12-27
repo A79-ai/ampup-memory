@@ -181,7 +181,12 @@ export type EpisodeList = {
   cursor: string | null;
   /** The accounts most of the last seven days' records are about, most first. */
   busiest?: { about: string[] } | null;
+  /** Asked for with `people: true`: whom these records are about, most first. An older server leaves it out. */
+  people?: Named[] | null;
 };
+
+/** A person or company to list records by: `id` is what `about` takes, a name where a record's text gives no id. */
+export type Named = { id: string; name?: string; company?: boolean; count: number; latest: number };
 
 export type Me = {
   user: string;
