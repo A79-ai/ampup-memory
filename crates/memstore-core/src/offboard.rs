@@ -627,6 +627,19 @@ impl Store {
             .await
     }
 
+    /// Remove the marks of `org`'s forgets from the system ledger ([`crate::forgets`]), once the org is deleted.
+    async fn forget_marks(&self, org: &str) -> Result<()> {
+        let marks = crate::forgets::mark_scope(org);
+        self.rewrite_table(SYSTEM_NS, LEDGER, &mut |b| {
+            Ok(strings(b, "scope")
+                .iter()
+                .map(|s| Some(*s != marks))
+                .collect())
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Compact the system ledger ([`Store::compact_table`]): every ledger commit appends a data file and a
     /// manifest, and a cold read (each server's first, at boot) reads them all. One commit swaps the files, so
     /// writers and readers never wait: a ledger commit landing meanwhile is carried over (the compaction's
@@ -5842,6 +5855,7 @@ pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
     let what = format!("delete org {org}");
     let (namespaces, tables, left) = unfinished(store, row.clone(), &what, purged).await?;
     let ledger_rows = store.forget_ledger(org).await?;
+    store.forget_marks(org).await?;
     // The org's rows in the system tables: removed, not anonymised (an org's audit is the org's).
     let mut not_org = |b: &RecordBatch| -> Result<BooleanArray> {
         Ok(optional_strings(b, "org")
@@ -6120,13 +6134,9 @@ pub async fn forget_user(
         let removal = store
             .append_directory_with(|dir| {
                 may_manage(dir, actor, o, &format!("forget {user}"))?;
-                let Some(org) = dir.orgs.get(o) else {
+                if !dir.orgs.contains_key(o) {
                     return Err(refused(format!("no org {o}")));
-                };
-                let joins = user
-                    .rsplit_once('@')
-                    .is_some_and(|(_, d)| org.domains.contains_key(d))
-                    || !org.groups.is_empty();
+                }
                 let remove = Event::new(&me, "member.remove", o)
                     .user(&user)
                     .detail(FORGET);
@@ -6137,18 +6147,27 @@ pub async fn forget_user(
                     &me,
                     std::slice::from_ref(&remove),
                 );
-                // One an admin removed before is said to be forgotten all the same: a server holding what they wrote for
-                // its next commit drops it by this alone.
-                let left = org.removed(&user);
-                let mut out = match org.members.contains_key(&user) || joins || left {
-                    true => vec![remove],
-                    false => vec![],
-                };
+                // Whether they are a member or not: a server holding what they wrote, or what a connector writes for them,
+                // drops it by this alone.
+                let mut out = vec![remove];
                 out.extend(revokes);
                 Ok(out)
             })
             .await?;
         changes.extend(removal.iter().map(|e| e.describe()));
+        // From here on nothing begun before it is saved in their name ([`crate::forgets`]), so what is read below is all
+        // there is of theirs.
+        #[cfg(debug_assertions)]
+        if crate::settings::test("stop_forget").is_some_and(|w| w == "before") {
+            anyhow::bail!("stopped before the mark (stop_forget)");
+        }
+        if let Some(began) = removal.first() {
+            Box::pin(store.mark_forget(o, began.at)).await?;
+        }
+        #[cfg(debug_assertions)]
+        if crate::settings::test("stop_forget").is_some_and(|w| w == "after") {
+            anyhow::bail!("stopped after the mark (stop_forget)");
+        }
         // The rights again before each step that follows, against the directory as it is then: an admin
         // demoted after the removal deletes nothing more and leaves no tombstone. What is left is safe (the
         // person is out of the org, nothing of theirs is half-deleted in a scope: each scope's forget is whole)

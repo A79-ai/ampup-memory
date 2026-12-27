@@ -216,6 +216,8 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
 - **Forget** removes the person from the org and its teams, then deletes every episode they authored, every fact
   citing one, and their quotes and closures, by rewriting each table so nothing is left in any snapshot, or in any file
   a snapshot named.
+  A save of theirs still under way is refused, and its sender told that nothing was saved, also if they are invited
+  again before it ends. What they save once they are back is kept.
   The search indexes are dropped and rebuilt. A tombstone records who forgot whom and how much went, never what.
   What their machines sent of their agents' usage goes too, and so do the traces and logs their own personal keys sent
   over OpenTelemetry, by a key revoked before as well.

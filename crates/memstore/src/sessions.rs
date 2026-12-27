@@ -1478,6 +1478,8 @@ struct Held {
     scope: Scope,
     actor: String,
     version: u64,
+    /// When the work it is from began ([`crate::forgets`]): its first step's held here since the last flush.
+    began: Option<crate::forgets::Begun>,
 }
 
 /// A held row's key: the server it is held for ([`Store::server_id`]), its namespace and its session's id.
@@ -1511,6 +1513,8 @@ struct HeldTranscript {
     session: String,
     /// What was forgotten of the session's conversation when this was made ([`forgotten`]).
     forgot: BTreeSet<String>,
+    /// When the end that holds it began ([`crate::forgets`]).
+    began: Option<crate::forgets::Begun>,
 }
 
 impl HeldTranscript {
@@ -1590,6 +1594,7 @@ async fn hold_record(
         asked_at,
         session: session.to_string(),
         forgot,
+        began: crate::log_org::begun(),
     };
     let (size, budget) = (t.size(), TRANSCRIPT_BUDGET);
     let until = tokio::time::Instant::now() + ROOM_WAIT;
@@ -1836,6 +1841,8 @@ fn hold(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: L
 fn hold_marked(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: Logged) {
     l.updated_at = now_micros();
     let version = VERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let was = buffer.get(&key(store, scope, &l.answer_id));
+    let began = was.map_or_else(crate::log_org::begun, |h| h.began);
     buffer.insert(
         key(store, scope, &l.answer_id),
         Held {
@@ -1844,6 +1851,7 @@ fn hold_marked(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, m
             scope: scope.clone(),
             actor: actor.to_string(),
             version,
+            began,
         },
     );
     if buffer.len() >= FLUSH_ROWS {
@@ -2267,10 +2275,18 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     let _one = FLUSHING.lock().await;
     let began = std::time::Instant::now();
     recheck().await;
+    // Each row is asked of its own beginning ([`goes`]), by the directory read next; its commit, of this one.
+    let round = Some(crate::forgets::Begun::Round(std::time::Instant::now()));
     let mut catalogs = Catalogs::new();
     let mut failed = None;
     let transcripts = match only {
-        None => flush_transcripts(&mut catalogs, &mut failed, &|_, _| true).await,
+        None => {
+            crate::log_org::since(
+                round,
+                flush_transcripts(&mut catalogs, &mut failed, &|_, _| true),
+            )
+            .await
+        }
         Some(_) => 0,
     };
     // The rows, then the transcripts still held: a row read here whose session's end held its transcript was held
@@ -2299,7 +2315,16 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     let mut dropped = vec![];
     for (key, h) in held {
         let at = directory_of(&mut catalogs, &h.store, &mut failed).await;
-        match stays(&mut catalogs, at, &h.store, &h.scope, &h.l, &mut failed).await {
+        match stays(
+            &mut catalogs,
+            at,
+            &h.store,
+            &h.scope,
+            (&h.l, h.began),
+            &mut failed,
+        )
+        .await
+        {
             None => continue,
             Some(false) => {
                 dropped.push((key, h.version));
@@ -2330,10 +2355,10 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     let mut written = 0;
     for ((_, ns, actor), (store, scope, rows, keys)) in groups {
         // One org's commit failing, a panic included, leaves the others' to land.
-        let write = async {
+        let write = crate::log_org::since(round, async {
             let rows = as_flushed(&store, &scope, &rows, began).await?;
             store.write_qa_rows(&scope, &actor, &rows).await
-        };
+        });
         match crate::rounds::tried("session_flush", &scope, write).await {
             Ok(()) => {
                 written += rows.len();
@@ -2380,11 +2405,11 @@ async fn stays(
     at: usize,
     store: &Store,
     scope: &Scope,
-    l: &Logged,
+    held: (&Logged, Option<crate::forgets::Begun>),
     failed: &mut Option<anyhow::Error>,
 ) -> Option<bool> {
     let (_, dir, log) = &mut catalogs[at];
-    match goes(store, dir.as_ref()?, log, scope, l).await {
+    match goes(store, dir.as_ref()?, log, scope, held).await {
         Ok(goes) => Some(!goes),
         Err(e) => {
             eprintln!(
@@ -2404,8 +2429,14 @@ async fn goes(
     dir: &Directory,
     log: &mut Option<Vec<crate::people::directory::Event>>,
     scope: &Scope,
-    l: &Logged,
+    (l, began): (&Logged, Option<crate::forgets::Begun>),
 ) -> Result<bool> {
+    // Forgotten since, and maybe invited again: none of what they did before is theirs any more.
+    if let Some(org) = scope.org_name().and_then(|o| dir.orgs.get(o))
+        && store.begun_before_forget(org, &l.asker, began)
+    {
+        return Ok(true);
+    }
     if still_theirs(dir, scope, l) {
         return Ok(false);
     }
@@ -2498,7 +2529,16 @@ async fn flush_transcripts(
     let mut gone = vec![];
     for (k, t) in held {
         let at = directory_of(catalogs, &t.store, failed).await;
-        match stays(catalogs, at, &t.store, &t.scope, &t.row(), failed).await {
+        match stays(
+            catalogs,
+            at,
+            &t.store,
+            &t.scope,
+            (&t.row(), t.began),
+            failed,
+        )
+        .await
+        {
             None => {}
             Some(true) => groups
                 .entry((at, k.1.clone(), t.asker.clone()))
@@ -2765,7 +2805,9 @@ async fn forget_departed(store: &Store, scope: &Scope, rows: &[Logged]) -> Vec<L
     let mut left = std::collections::BTreeSet::new();
     let mut log = None;
     for l in rows {
-        match goes(store, &now, &mut log, scope, l).await {
+        // Its commit was asked when it began ([`crate::forgets`]).
+        let landed = Some(crate::forgets::Begun::At(i64::MAX));
+        match goes(store, &now, &mut log, scope, (l, landed)).await {
             Ok(true) => {
                 left.insert(l.asker.clone());
             }
@@ -3202,7 +3244,7 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     });
     let (store, scope, l, signed) = (store.clone(), scope.clone(), l.clone(), signed.to_string());
     let org = scope.org_name().map(str::to_string);
-    tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+    tokio::spawn(crate::log_org::on(org.as_deref(), async move {
         // Before it waits its turn. What the call that sent them has read is what this reads.
         let had = {
             let of = crate::qa_log::conversation_of(&l);
@@ -3367,7 +3409,7 @@ fn read_again(store: &Store, scope: &Scope, l: &Logged, signed: &str, was: Value
     let one = Again::new(one);
     let (store, scope, l, signed) = (store.clone(), scope.clone(), l.clone(), signed.to_string());
     let org = scope.org_name().map(str::to_string);
-    tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+    tokio::spawn(crate::log_org::on(org.as_deref(), async move {
         let _one = one;
         let Some(_turn) = waiting.turn().await else {
             return;
@@ -10067,7 +10109,7 @@ fn keep_rules_later(store: &Store, scope: &Scope, l: &Logged, signed: &str) -> b
     let (turn, _) = keep_turn(scope);
     let (store, scope, l, signed) = (store.clone(), scope.clone(), l.clone(), signed.to_string());
     let org = scope.org_name().map(str::to_string);
-    tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+    tokio::spawn(crate::log_org::on(org.as_deref(), async move {
         let _one = one;
         let Ok(_turn) = turn.acquire_owned().await else {
             return;

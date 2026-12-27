@@ -2707,6 +2707,8 @@ impl StoreQaLog for Store {
         self.ensure_scope(scope).await?;
         let ns = scope.namespace();
         let id = uuid::Uuid::new_v4().to_string();
+        #[cfg(debug_assertions)]
+        crate::pause_here("pause_before_bodies").await?;
         let table = self.write_target(&ns, QA_LOG).await?;
         let at = now_micros();
         let col = |f: &dyn Fn(&Logged) -> String| -> ArrayRef {
@@ -2930,11 +2932,14 @@ impl StoreQaLog for Store {
                 "kept answers of {ns} kept: {unseen} session(s) ended that don't count, never logged as counting before"
             );
         }
-        self.append_ledger(
+        let askers: Vec<String> = rows.iter().map(|l| l.asker.clone()).collect();
+        self.append_ledger_for(
             &id,
             scope,
             MAIN,
             &format!("log_answer:{actor}"),
+            &askers,
+            &[],
             &|l: &Ledger| Ok(l.heads(MAIN)),
         )
         .await?;

@@ -950,7 +950,7 @@ async fn delete(state: &Arc<State>, platform: &str, tenant: &str) -> Reply {
     let deleting = Deleting(key);
     // In a task of its own: a caller that hangs up doesn't stop the purge halfway, or leave the tenant marked.
     let (st, p, o) = (state.clone(), platform.to_string(), org.clone());
-    let done = tokio::spawn(async move {
+    let done = crate::log_org::spawn(async move {
         let _deleting = deleting;
         super::delete_org_for_good(&st, &actor(&p), &o).await
     })

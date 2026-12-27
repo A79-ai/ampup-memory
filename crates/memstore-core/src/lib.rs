@@ -33,6 +33,7 @@ pub mod crash;
 pub mod episode_types;
 pub mod fact_id;
 pub mod fact_rows;
+pub mod forgets;
 pub mod freshness;
 pub mod genai_trace;
 pub mod governance;
@@ -6893,6 +6894,8 @@ struct PendingCommit {
     leave_if_gone: bool,
     /// When its episodes arrived, where a delete of their source since then takes them ([`Store::commit_arrived`]).
     arrived: Option<Arrival>,
+    /// When it began, as the forgets of its org are told from it ([`forgets`]).
+    began: Option<i64>,
     /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
     capped: Option<workspace::CapReservation>,
     /// Its room under its workspace's caps, held until it settles.
@@ -6903,6 +6906,18 @@ struct PendingCommit {
     queued_at: Instant,
     /// The request it is for, if any: its slow line says when the leader began its batch and appended its rows.
     marks: Option<crate::phases::For>,
+}
+
+impl PendingCommit {
+    /// What it holds of people ([`forgets`]).
+    fn names(&self) -> forgets::Names<'_> {
+        forgets::Names {
+            actor: &self.actor,
+            people: &[],
+            episodes: &self.episodes,
+            facts: &self.facts,
+        }
+    }
 }
 
 /// A commit of a batch that says when it arrived: its id, its namespace, its episodes' sources and when.
@@ -7133,6 +7148,13 @@ struct DirState {
     /// When the read of the load holding `folded` began, while one does: a caller that asked at or before then waits
     /// for it, and one that asked after reads the table's snapshot on its own ([`Store::directory_probe`]).
     loading: std::sync::Mutex<Option<Instant>>,
+    /// One read of the directory at a time for those who need a change it doesn't hold yet ([`forgets`]).
+    reaching: tokio::sync::Mutex<()>,
+    /// Where the log stood at each load of late that found it moved, and when that load was kept, oldest first
+    /// ([`Store::stood_at`]).
+    stood: std::sync::Mutex<std::collections::VecDeque<(Instant, i64)>>,
+    /// The marks forgets left in the ledger ([`forgets`]).
+    marks: forgets::Marks,
     /// The last load's transient failure, when, and how long until the catalog is read again
     /// ([`retry::cooldown`]): meanwhile a load returns it at once rather than each request spending the quota.
     failed: std::sync::Mutex<Option<(Instant, Duration, String)>>,
@@ -8695,7 +8717,7 @@ impl Store {
                 break Checked::Changed;
             }
             let landed = self
-                .append_ledger(&commit, scope, MAIN, actor, &|l: &Ledger| {
+                .append_ledger_for(&commit, scope, MAIN, actor, &[], episodes, &|l: &Ledger| {
                     let mut now = l.heads(MAIN);
                     now.sort();
                     if now != heads || loads::out_of_time() {
@@ -9662,6 +9684,7 @@ impl Store {
                 request: crate::loads::is_request(),
                 leave_if_gone,
                 arrived,
+                began: self.place(),
             });
             !std::mem::replace(&mut g.leading, true)
         };
@@ -10201,10 +10224,12 @@ impl Store {
             // landed of it is read by no one.
             let mut ids = ids;
             // One whose source was deleted since it arrived is left out of the ledger, and the others land.
-            let hear = |id: &String, late: &HashSet<String>| match late.contains(id) {
-                true => Err(DeletedSince.to_string()),
-                false => Ok(()),
+            // So is one a forget refuses.
+            let hear = |id: &String, late: &HashMap<String, &'static str>| match late.get(id) {
+                Some(why) => Err(why.to_string()),
+                None => Ok(()),
             };
+            let first = ids.clone();
             let results: Vec<std::result::Result<(), String>> = match &result {
                 Err(e)
                     if e.contains(retry::OUTCOME_UNKNOWN)
@@ -10248,13 +10273,24 @@ impl Store {
                     r.as_ref().is_err_and(|e| {
                         !governance::OwnerApprovalRequired::is_message(e)
                             && *e != DeletedSince.to_string()
+                            && !forgets::is_refusal(e)
                     })
                 })
                 .count();
             if failed > 0 {
                 crate::metrics::STORE_COMMIT_FAILURES.inc_by(failed as u64);
             }
-            for ((mut p, id), result) in batch.into_iter().zip(ids).zip(results) {
+            let mut refused: HashMap<String, Vec<_>> = HashMap::new();
+            for (((mut p, id), result), first) in batch.into_iter().zip(ids).zip(results).zip(first)
+            {
+                // Refused for a forget: what it wrote goes before its caller hears, and holds no other commit up.
+                if let Err(why) = &result
+                    && forgets::is_refusal(why)
+                {
+                    let all = refused.entry(p.scope.namespace()).or_default();
+                    all.push((p, why.clone(), [first, id]));
+                    continue;
+                }
                 if let (Ok(()), Some(r)) = (&result, p.capped.take()) {
                     r.landed();
                 }
@@ -10271,6 +10307,29 @@ impl Store {
                 drop(p._workspace.take());
                 let _ = p.done.send(result.map(|_| id));
             }
+            for (ns, refused) in refused {
+                let store = self.clone();
+                tokio::spawn(async move {
+                    let commits: Vec<_> = refused
+                        .iter()
+                        .flat_map(|(p, _, ids)| ids.clone().map(|id| (id, p.episodes.clone())))
+                        .collect();
+                    let wrote = |t: &str| {
+                        refused.iter().any(|(p, ..)| match t {
+                            EPISODES => !p.episodes.is_empty(),
+                            FACTS => !p.facts.is_empty(),
+                            EXTRACTIONS => !p.extractions.is_empty(),
+                            _ => !p.closures.is_empty(),
+                        })
+                    };
+                    let mut tables = vec![EPISODES, FACTS, EXTRACTIONS, CLOSURES];
+                    tables.retain(|t| wrote(t));
+                    store.take_back_commits(&ns, &commits, &tables).await;
+                    for (p, why, _) in refused {
+                        let _ = p.done.send(Err(why));
+                    }
+                });
+            }
         }
     }
 
@@ -10282,7 +10341,7 @@ impl Store {
         batch: &[PendingCommit],
         ids: &[String],
         took: &mut CommitTimes,
-    ) -> Result<HashSet<String>> {
+    ) -> Result<HashMap<String, &'static str>> {
         type Rows<'a> = (
             Vec<(&'a str, &'a Episode)>,
             Vec<(&'a str, &'a Fact)>,
@@ -10351,7 +10410,8 @@ impl Store {
                 ))
             })
             .collect();
-        let r = self.append_ledger_rows(&entries, &arrived).await;
+        let named: Vec<_> = batch.iter().map(|p| (p.began, p.names())).collect();
+        let r = self.append_ledger_rows(&entries, &named, &arrived).await;
         WRITTEN_TO.lock().unwrap().retain(|c, _| !ids.contains(c));
         took.ledger = at.elapsed();
         r
@@ -10360,14 +10420,16 @@ impl Store {
     /// Append several commits' ledger rows in one compare-and-set. Within the batch, each
     /// (scope, branch)'s rows form a chain: the first names the current heads, each next one
     /// the previous row. Of those that say when they `arrived`, one whose source was deleted since is left out: no
-    /// ledger row names it, so no one reads its rows. Returns the ids of those.
+    /// ledger row names it, so no one reads its rows. So is one that a forget since it began refuses, by what it holds
+    /// of people (`named`, beside `entries`: [`forgets`]). Returns the ids of those, with why.
     async fn append_ledger_rows(
         &self,
         entries: &[(&str, String, &str, &str, &Scope)],
+        named: &[(Option<i64>, forgets::Names<'_>)],
         arrived: &[Arrived<'_>],
-    ) -> Result<HashSet<String>> {
+    ) -> Result<HashMap<String, &'static str>> {
         let started = Instant::now();
-        let (all, mut late) = (entries, HashSet::new());
+        let (all, mut late) = (entries, HashMap::new());
         // Per scope: its ledger when its deletes were last looked at below.
         let mut looked: HashMap<&str, [u8; 32]> = HashMap::new();
         // Where a slow append went ([`LedgerSteps`]), said once it lands or fails.
@@ -10409,14 +10471,22 @@ impl Store {
                 let last = last_deletes(&deletes_in(&rows, |s| of.contains(s)), &ledgers[ns]);
                 for (id, _, sources, at) in its() {
                     if sources.iter().any(|s| at.before(s, last.get(*s).copied())) {
-                        late.insert(id.to_string());
+                        late.insert(id.to_string(), DELETED_SINCE);
                     }
                 }
                 looked.insert(ns, ledgers[ns].fingerprint());
             }
+            let mut unread = false;
+            for ((id, _, _, _, scope), (began, names)) in all.iter().zip(named) {
+                let refused =
+                    self.refused_for_forgotten(scope, &snap.rows, *began, *names, &mut unread);
+                if let Some(why) = Box::pin(refused).await {
+                    late.insert(id.to_string(), why);
+                }
+            }
             let kept: Vec<_> = all
                 .iter()
-                .filter(|e| !late.contains(e.0))
+                .filter(|e| !late.contains_key(e.0))
                 .cloned()
                 .collect();
             let entries = kept.as_slice();
@@ -10567,6 +10637,8 @@ impl Store {
             let passed_now: HashMap<String, [u8; 32]> =
                 prints.iter().map(|(ns, p)| (ns.to_string(), *p)).collect();
             let at = Instant::now();
+            #[cfg(debug_assertions)]
+            pause_here("pause_before_ledger").await?;
             let appended = self
                 .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
                 .await;
@@ -11522,6 +11594,8 @@ impl Store {
     async fn write_facts(&self, ns: &str, rows: &[(&str, &Fact)]) -> Result<()> {
         let facts: Vec<&Fact> = rows.iter().map(|(_, f)| *f).collect();
         if !facts.is_empty() {
+            #[cfg(debug_assertions)]
+            pause_here("pause_before_bodies").await?;
             let table = self.write_target(ns, FACTS).await?;
             let n = facts.len();
             let col = |g: fn(&Fact) -> String| -> ArrayRef {
@@ -11615,11 +11689,51 @@ impl Store {
         actor: &str,
         parents_of: &(dyn Fn(&Ledger) -> Result<Vec<String>> + Send + Sync),
     ) -> Result<()> {
+        self.append_ledger_for(commit_id, scope, branch, actor, &[], &[], parents_of)
+            .await
+    }
+
+    /// [`Store::append_ledger`] of a commit that holds something of `people`, and `episodes`. One a forget since it began
+    /// refuses ([`forgets`]) takes its rows and texts back.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_ledger_for(
+        &self,
+        commit_id: &str,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        people: &[String],
+        episodes: &[Episode],
+        parents_of: &(dyn Fn(&Ledger) -> Result<Vec<String>> + Send + Sync),
+    ) -> Result<()> {
         let _writes = RequestWrites::to(scope);
+        let began = self.place();
+        let names = forgets::Names {
+            actor,
+            people,
+            episodes,
+            facts: &[],
+        };
         let ns = scope.namespace();
         let started = Instant::now();
         for attempt in 0u32.. {
             let snap = self.ledger_now().await?;
+            let mut unread = false;
+            let refused = self.refused_for_forgotten(scope, &snap.rows, began, names, &mut unread);
+            if let Some(why) = Box::pin(refused).await {
+                let (store, commits) = (
+                    self.clone(),
+                    [(commit_id.to_string(), Arc::<[Episode]>::from(episodes))],
+                );
+                let taken = tokio::spawn(async move {
+                    // Whatever is committed so writes rows in one of these.
+                    let tables = [EPISODES, QA_LOG, FEEDBACK, QUOTES, RETRACTIONS];
+                    let had = usize::from(commits[0].1.is_empty());
+                    Box::pin(store.take_back_commits(&ns, &commits, &tables[had..])).await;
+                });
+                let _ = taken.await;
+                return Err(retry::heard(anyhow::anyhow!(why)));
+            }
             let ledger = self.ledger_at(&ns, &snap.rows).await;
             let parents = parents_of(&ledger)?;
             if branch == MAIN {
@@ -11642,6 +11756,8 @@ impl Store {
                 ("recorded_at", ts([Some(recorded)])),
                 ("parents", s(&parents.join(","))),
             ];
+            #[cfg(debug_assertions)]
+            pause_here("pause_before_ledger").await?;
             match self
                 .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
                 .await
@@ -12491,6 +12607,15 @@ impl Store {
     /// Keep `fold` as this server's directory (`folded` is held by the caller), and publish it to readers that
     /// don't take that lock.
     fn keep_directory(&self, held: &mut Option<HeldFold>, fold: HeldFold) {
+        {
+            let mut stood = self.dir.stood.lock().unwrap();
+            if stood.back().is_none_or(|(_, at)| *at < fold.2.last_at) {
+                stood.push_back((Instant::now(), fold.2.last_at));
+                if stood.len() > 256 {
+                    stood.pop_front();
+                }
+            }
+        }
         *self.dir.latest.lock().unwrap() = Some(fold.clone());
         *held = Some(fold);
     }
@@ -17692,9 +17817,11 @@ impl Arrival {
 #[derive(Debug)]
 struct DeletedSince;
 
+const DELETED_SINCE: &str = "its source was deleted after it arrived: not committed";
+
 impl std::fmt::Display for DeletedSince {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("its source was deleted after it arrived: not committed")
+        f.write_str(DELETED_SINCE)
     }
 }
 
@@ -20497,7 +20624,7 @@ pub(crate) mod bodies {
 
 /// Tests: waits here while the file that `AMPUP_MEMORY_TEST` gives `key` is there, having said so in one beside it.
 #[cfg(debug_assertions)]
-pub(crate) async fn pause_here(key: &str) -> Result<()> {
+pub async fn pause_here(key: &str) -> Result<()> {
     if let Some(f) = settings::test(key).map(std::path::PathBuf::from)
         && f.exists()
     {

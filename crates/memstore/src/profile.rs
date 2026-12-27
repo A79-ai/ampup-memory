@@ -870,7 +870,7 @@ async fn standing(
 /// after the write answers (a moment later, so the note is in what the store reads), never failing it.
 pub fn noted(store: Store, scope: Scope, author: String, one_caller: bool) {
     let org = scope.org_name().map(str::to_string);
-    tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+    tokio::spawn(crate::log_org::on(org.as_deref(), async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
         if !on(&store, &scope).await {
             return;

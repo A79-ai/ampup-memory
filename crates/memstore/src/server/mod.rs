@@ -314,7 +314,7 @@ struct LogOrg(Option<String>);
 impl LogOrg {
     fn of(scope: &Scope) -> LogOrg {
         let was = crate::log_org::current();
-        crate::log_org::set(scope.org_name());
+        crate::log_org::turn(scope.org_name());
         LogOrg(was)
     }
 }
@@ -2888,7 +2888,7 @@ async fn listen(
         let state = state.clone();
         let answering = answering.clone();
         let mut closing = state.closing.subscribe();
-        tokio::spawn(async move {
+        crate::log_org::spawn(async move {
             let _held = held;
             let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
                 let state = state.clone();
@@ -3019,6 +3019,14 @@ async fn listen(
                                                         "ampup.trace.route",
                                                         route,
                                                     );
+                                                    let store =
+                                                        state.store.read().unwrap().clone();
+                                                    // Read before it is signed in, so never newer than what lets it in.
+                                                    if !probe
+                                                        && let Ok(f) = store.directory_behind().await
+                                                    {
+                                                        crate::log_org::asked(f.last_at);
+                                                    }
                                                     crate::one_state_per_request(
                                                         crate::lagging_past_endings(
                                                             false,
@@ -3048,7 +3056,13 @@ async fn listen(
                                             }
                                             // So is a save that only sending it again settles.
                                             (Ok(r), None) if r.status().is_server_error() => {
-                                                Ok(again.map_or(r, send_again_reply))
+                                                Ok(match again {
+                                                    None => r,
+                                                    Some(why) if why == crate::retry::FORGOTTEN => {
+                                                        Response::builder().status(StatusCode::FORBIDDEN).header("content-type", "application/json").body(Full::new(Bytes::from(json!({"error": why}).to_string()))).unwrap()
+                                                    }
+                                                    Some(why) => send_again_reply(why),
+                                                })
                                             }
                                             (r, _) => r,
                                         }
@@ -9130,10 +9144,9 @@ async fn handle(
                 let head = (method.clone(), uri.clone(), headers.clone());
                 let (state, who, via, req) = (state.clone(), who.clone(), via.clone(), req.clone());
                 // In a task of its own: a caller that hangs up leaves no org out.
-                let everywhere =
-                    tokio::spawn(
-                        async move { forget_everywhere(&state, &who, &via, &req, head).await },
-                    );
+                let everywhere = crate::log_org::spawn(async move {
+                    forget_everywhere(&state, &who, &via, &req, head).await
+                });
                 return Ok(everywhere.await.unwrap_or_else(|e| {
                     eprintln!("forget in every org: stopped: {e}");
                     json_reply(
@@ -13585,20 +13598,22 @@ async fn select_scope(
     let lagging = store
         .directory_age()
         .is_none_or(|a| a >= store.max_staleness());
-    let mut dir = crate::people::directory::Directory::behind(&store).await?;
+    let mut read = store.directory_behind().await?;
     // A team the caller's org reads (its `reads` setting) opens to them too, read only (`reads_only`, below in
     // `handle`): what they find of it through the org is theirs to open where it lives.
-    let scope = match dir.resolve_reading(who.user(), via, org, team) {
+    let scope = match read.dir.resolve_reading(who.user(), via, org, team) {
         Ok(s) => s,
         Err(_) if lagging => {
-            dir = crate::people::directory::Directory::load(&store).await?;
-            dir.resolve_reading(who.user(), via, org, team)?
+            read = store.directory().await?;
+            read.dir.resolve_reading(who.user(), via, org, team)?
         }
         Err(e) => return Err(e),
     };
+    // What it writes began with the directory that let it in: one invited again since the request came may write.
+    crate::log_org::asked(read.last_at);
     if let Some(ws) = scope
         .org_name()
-        .and_then(|o| crate::workspace::spec_of(&dir, o))
+        .and_then(|o| crate::workspace::spec_of(&read.dir, o))
     {
         anyhow::ensure!(
             !ws.expired(crate::now_micros()),
@@ -16808,7 +16823,7 @@ async fn directory_change(
         }
         let state = state.clone();
         // Detached, as a clear is: a caller that stops waiting never stops it halfway.
-        let purging = tokio::spawn(async move {
+        let purging = crate::log_org::spawn(async move {
             let confirm = confirm.as_deref();
             let done = match finish {
                 true => {
@@ -16880,7 +16895,7 @@ async fn directory_change(
         let state = state.clone();
         // A clear takes minutes on a busy catalog: it runs on its own, so a caller that stops waiting (a client's
         // timeout, a closed connection) never stops it halfway. The caller hears how it ended when it waits that long.
-        let clearing = tokio::spawn(async move {
+        let clearing = crate::log_org::spawn(async move {
             // Sessions held here are written first, so none is left to write into the empty memory after (one
             // written later anyway is older than the clear, and dropped: `sessions::still_theirs`).
             if superuser {
@@ -16937,7 +16952,7 @@ async fn directory_change(
         // A delete of thousands of sources rewrites the scope's tables, minutes on a large one: it runs on its own,
         // as a clear does, so a caller that stops waiting never leaves it without this server's caches renewed. Its
         // outcome is logged here, as the caller may be gone by then.
-        let deleting = tokio::spawn(async move {
+        let deleting = crate::log_org::spawn(async move {
             let (started, began) = (std::time::Instant::now(), chrono::Utc::now());
             let mut done = crate::offboard::forget_sources(
                 &store,
@@ -17262,7 +17277,7 @@ async fn directory_change(
             change.clone(),
             org.clone(),
         );
-        tokio::spawn(async move {
+        crate::log_org::spawn(async move {
             let _held = held;
             let done = apply(&store, &actor, &change).await;
             after_org_delete(&st, &org).await;
@@ -17450,7 +17465,7 @@ fn rewrote_tables(e: &anyhow::Error) -> bool {
 async fn whole<T: Send + 'static>(
     delete: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
-    tokio::spawn(delete)
+    crate::log_org::spawn(delete)
         .await
         .unwrap_or_else(|e| Err(anyhow::anyhow!("the delete stopped: {e}")))
 }
@@ -20786,6 +20801,10 @@ async fn mcp(
                     let mut answer = text(why.into(), true);
                     answer["_meta"] = json!({"retry_after_secs": crate::retry::SEND_AGAIN_SECS, "send_again": true});
                     ok(answer)
+                }
+                Err(e) if format!("{e:#}").contains(crate::retry::FORGOTTEN) => {
+                    eprintln!("mcp tool failed: {e:#}");
+                    ok(text(crate::retry::FORGOTTEN.into(), true))
                 }
                 Err(e) => {
                     eprintln!("mcp tool failed: {e:#}");

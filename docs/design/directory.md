@@ -35,9 +35,9 @@ change it can't read: a newer version, or an op not in `directory::OPS` at any v
 | `team.create` | org, team | Adds an empty team. | `CreateTeam`, `Sync` (for teams it names) |
 | `team.delete` | org, team | Removes the team and its keys. Verified imports among them are retired. | `DeleteTeam` |
 | `member.add` | org, user, role | Sets the role (`admin` or `member`; anything else counts as `member`). Clears `removed`. | `CreateOrg` (first admin), `AddMember`, `AddToTeam`, `Invite`, `Sync` |
-| `member.remove` | org, user | Removes the membership and every team membership. Adds the user to `removed`, so a domain or a group won't bring them back. Clears the member's attributes. The planner writes a `key.revoke` with it for every key imported in the user's name there (`directory::import_revokes`). A forget writes it with the detail `forget` before it deletes anything (for someone removed before too), so a server holding what they wrote for its next commit knows to drop it (`directory::forgotten`); a plain removal has none, and what they wrote is kept. | `RemoveMember`, `Sync`, `offboard::forget_user` |
+| `member.remove` | org, user | Removes the membership and every team membership. Adds the user to `removed`, so a domain or a group won't bring them back. Clears the member's attributes. The planner writes a `key.revoke` with it for every key imported in the user's name there (`directory::import_revokes`). A forget writes it with the detail `forget` before it deletes anything (whether they are a member or not), so a server holding what they wrote for its next commit knows to drop it (`directory::forgotten`), and it sets their `forgot`, which an invitation doesn't clear; a plain removal has none, and what they wrote is kept. | `RemoveMember`, `Sync`, `offboard::forget_user` |
 | `member.attrs` (version 7) | org, user, detail = `{email?, name?}` | Sets the fields given on the member's attributes. Skipped if they aren't a member. | `tenants::enroll` (a platform's request naming the user, when an attribute header differs) |
-| `member.forget` | org, user, detail = `Forgotten` counts | Adds the user to the org's `forgotten`: a tombstone, used by `describe` and the audit, and by a tenant's member naming (a user forgotten there is another member if named again). | `offboard::forget_user` |
+| `member.forget` | org, user, detail = `Forgotten` counts | Adds the user to the org's `forgotten`: a tombstone, used by `describe` and the audit, and by a tenant's member naming (a user forgotten there is another member if named again). Ends their `forgot`. | `offboard::forget_user` |
 | `member.request` | org, user | Adds the user to `pending` (with `at`), unless they are a member. Grants nothing: `access` never reads `pending`. `member.add` and `member.remove` clear it. | `RequestJoin` (the person themselves, through `/admin` op `request_join`: `ampup-memory join`) |
 | `member.decline` | org, user | Removes the user from `pending`. | `Decline` |
 | `team.add` | org, team, user | Adds the user to the team, but only if they are a member and the team exists. | `AddToTeam`, `Invite`, `Sync` |
@@ -56,7 +56,7 @@ change it can't read: a newer version, or an op not in `directory::OPS` at any v
 The fold also keeps state that belongs to no single org: `retired_keys`, `purging`, `purged`, and each
 org's `removed`, `forgotten` and `created_at`, and for each team name when it was last purged (`team_purged`) and first
 made again since (`team_since_purge`, which `team.delete` keeps and `team.purged` clears), and the claims of team purges not ended (`team_purges`). Snapshots keep all of it (`SnapOrg`, `SnapKey`,
-`Directory::snapshot_json`). `SNAPSHOT_FORMAT` is 23 (an imported key's user is kept since 9; since 10 an `org.create` while the name is purging isn't folded, and an unknown op stops the fold; since 15 it keeps the platforms' `templates`, the `tenants` mapping, each org's `tenant`, its members' `attrs` and its `forgotten`, and each org's own settings and limits apart from what it inherits; since 22 it keeps `team_since_purge`; since 23, `team_purges`).
+`Directory::snapshot_json`). `SNAPSHOT_FORMAT` is 24 (an imported key's user is kept since 9; since 10 an `org.create` while the name is purging isn't folded, and an unknown op stops the fold; since 15 it keeps the platforms' `templates`, the `tenants` mapping, each org's `tenant`, its members' `attrs` and its `forgotten`, and each org's own settings and limits apart from what it inherits; since 22 it keeps `team_since_purge`; since 23, `team_purges`; since 24, each org's `forgot`).
 
 ### Tenants
 
@@ -381,6 +381,37 @@ There is no key rotation: to rotate, change the key everywhere, then run `auth s
 | A server's first load | The newest snapshot plus the log after it, if this server's key sealed it; else the whole log, with the snapshot checked against it | The log; a snapshot only under its seal |
 | `check_directory`, `identity check` | A replay of the whole log, compared with the snapshot | The log |
 
+### A forget and the writes under way
+
+A person's forget and a save in their name can run on two servers. The save is refused if it began before the forget,
+though they are invited again before it lands; one begun once they are back is saved.
+
+- **Order of a forget:** the `member.remove` with the detail `forget`; the mark, a row in `memory_system.ledger` under
+  the scope `forgets_<org>` holding that event's `at`, and no person; what they wrote, read and deleted; the
+  `member.forget`. It can be run again from any point.
+- **Order of a write:** where the directory's log stood when it began (`Begun`), for a request in the directory that let
+  it into its scope; carried through the group commit, its tries and the tasks it starts; its rows; then, at each try of its ledger row, the
+  org's newest mark in the snapshot the row goes on. With a mark newer than the directory held, the directory is read
+  first, once for all that wait. It is refused if it began before the forget of a person it names was over, and so is
+  one that doesn't say when it began. A forget is over with its `member.forget`, or once the person is invited again.
+- **Why no order slips through:** the ledger takes a row only on the snapshot it was checked against. A mark that lands
+  between the two moves the ledger, and the write is checked again. A write that lands before the mark is in the ledger
+  as the forget starts to read.
+- **What a write names of a person:** whoever makes it, the askers of the log rows, the author of its records, the one
+  reader of a record a platform sent, and the authors of the records its facts cite. A cited record that is gone counts
+  as theirs.
+- **A server that has read neither the forget nor the new invitation** (`Store::directory_lag`) lets the person in by
+  the older directory, so a save sent after both may be refused there once. Sent again, it lands.
+- **A directory that can't be read:** the write fails, to be sent again. It is never let through unchecked. Writes to
+  orgs without a newer mark go on.
+- **A refused write** takes back its rows and texts before its sender is answered. A server stopped before that leaves
+  them, as any save it stops in the middle of does; no reader sees them.
+- **The place in the log** never goes back and is never given twice: each change's `at` is later than the last one's, by
+  the compare-and-set it lands on. A snapshot keeps the `at` it was folded to. The one rewrite of the log drops
+  `org.settings` rows of deleted orgs, whose later `org.delete` stays.
+- **The mark is no scope's commit.** It moves no heads. An org's clear, a team's purge and every compaction keep it; the
+  org's delete takes it.
+
 ## 4. Deploy and upgrade rules
 
 | Rule | Why | Enforced by |
@@ -397,6 +428,7 @@ There is no key rotation: to rotate, change the key everywhere, then run `auth s
 | `AMPUP_MEMORY_PUBLIC_URL` is set on every server with token auth that listens beyond loopback | Sign-in discovery names it; without it the only other source would be the request's `Host`, which the caller sets | `public_url` (`serve` refuses to start) |
 | `AMPUP_MEMORY_API_KEYS` is the same on every replica | Each server serves its own file's keys, and an import through it takes its rows from that file. A key one file lacks works only where a file has it; a bearer a directory key holds is that key everywhere | Nothing; each server reads its file again when it changes |
 | A non-admin file key is for a server that serves its own scope (a single self-hosted server, an `AMPUP_MEMORY_TEAM_CSV` team): there it reads that scope, never an org's. A server with `AMPUP_MEMORY_DIRECTORY=required` takes none: it imports those it can (§1), and `ampup-memory identity check` and the server's `ALERT` lines (and `memstore_file_keys{id, user, state}`) name the rest, with what to do (`ampup-memory apikey import --org <org> [--team <team>] --from <file> --only <id>`, or a new key from `ampup-memory apikey create`). Admin keys stay in the file. | One key system for orgs: a bearer is one caller everywhere, revocable in the directory with no restart | `file_keys::pass`; `identity check` |
+| Upgrade every server before relying on a forget to refuse what is under way (`SNAPSHOT_FORMAT` 24, `crate::forgets`). An older server neither leaves marks nor looks for them, so this holds once every server runs this release. An older server keeps the marks in every rewrite of the ledger: it takes no row whose scope it doesn't know. Deleting an org on one leaves its marks, which name an org and no person. | A save under way as a person is forgotten may need the forget run again | Run the forget again once every server is upgraded |
 | Upgrade every server before importing keys (by the server or `apikey import`) once the fleet runs the release that bound file keys to no org (`SNAPSHOT_FORMAT` 11). An older server reads a new import (no `verified` mark) as a directory key that isn't the file key's own, and refuses the bearer where its keys file holds it: it fails closed. A request selecting an org with a non-admin file key, or an org change made with one, is refused from this release on, on every server: move each such key into the directory first. | No key reads more on a mixed fleet; a key may be refused on an old server until it is upgraded | `identity check` (`warn file key`) |
 | **Upgrade every server before adding a platform row to the keys file.** A server from before tenants doesn't know `platform`. A row without `user` doesn't parse there: the keys file is refused (on a reload its previous keys stay), so the platform reaches nothing. A row **with** a `user` parses as a plain non-admin file key in that user's name that ignores the tenant headers: bound to no org, it reads and writes that server's own served scope. Only an older server that runs with `AMPUP_MEMORY_DIRECTORY=required` (`MEMSTORE_DIRECTORY=required`, as releases from before the rename call it) refuses such a key, and even it imports one whose user is a member of exactly one org, as that member's key there. So write platform rows without `user`. The tenant events are at `TENANTS_VERSION` (7), so an older server stops its fold at the first one (fails closed) instead of folding a tenant's org without its platform. **Before rolling back** to a release from before tenants, take the platform rows out of the keys file, or the older server refuses the whole file (giving a row a `user` instead makes it a file key over the served scope, as above, unless the directory is required); and never roll back once a tenant exists, since the older fold stops at the tenant events. | A mixed fleet must never serve a platform key as anything but a platform, or as a key over a served scope | `parse_keys`, `Folded::apply` |
 | Never roll back past the release that added the event version gate | Binaries before the version gate fold any row. Binaries before `retired_keys` and `purging` don't know them. | — |

@@ -606,7 +606,7 @@ pub async fn renote(
     );
     let (store, scope, actor) = (store.clone(), scope.clone(), actor.to_string());
     let org = scope.org_name().map(str::to_string);
-    tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+    tokio::spawn(crate::log_org::on(org.as_deref(), async move {
         use futures::StreamExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let total = answer.sessions;

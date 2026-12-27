@@ -691,6 +691,10 @@ pub struct Org {
     /// new member name ([`crate::people::tenants::current_member`]).
     #[serde(skip)]
     pub forgotten: BTreeSet<String>,
+    /// The last forget of each user forgotten here ([`crate::forgets`]). Kept when they are invited again: a write begun
+    /// before it is still refused.
+    #[serde(skip)]
+    pub forgot: BTreeMap<String, crate::forgets::Forgot>,
     /// Which org of this name it is: the time (µs) the directory's log stamped on its `org.create` (0: the
     /// default org, or one created before the log). A name taken again after a delete is another org, with
     /// another incarnation; audit rows carry the one they were recorded for ([`crate::audit`]).
@@ -2143,6 +2147,8 @@ struct SnapOrg {
     attrs: BTreeMap<String, MemberAttrs>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     forgotten: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    forgot: BTreeMap<String, crate::forgets::Forgot>,
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -2241,7 +2247,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 23;
+pub const SNAPSHOT_FORMAT: i64 = 24;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -2653,6 +2659,9 @@ impl Directory {
                             admins.remove(&u);
                         }
                     }
+                    if let Some(f) = org.forgot.get_mut(&u) {
+                        f.done.get_or_insert(e.at);
+                    }
                     org.members.insert(u, role.unwrap_or_default());
                 }
                 ("member.request", _, Some(u)) => {
@@ -2689,6 +2698,13 @@ impl Directory {
                     org.signin_declined.insert(u, e.at);
                 }
                 ("member.remove", _, Some(u)) => {
+                    if e.detail.as_deref() == Some(FORGET) {
+                        let forgot = crate::forgets::Forgot {
+                            at: e.at,
+                            done: None,
+                        };
+                        org.forgot.insert(u.clone(), forgot);
+                    }
                     org.members.remove(&u);
                     org.pending.remove(&u);
                     // Approved again from scratch if they come back: whoever invites them vouches anew.
@@ -2733,6 +2749,12 @@ impl Directory {
                     }
                 }
                 ("member.forget", _, Some(u)) => {
+                    // A forget by an engine that left no removal of someone who was no member.
+                    let unsaid = crate::forgets::Forgot {
+                        at: e.at,
+                        done: None,
+                    };
+                    org.forgot.entry(u.clone()).or_insert(unsaid).done = Some(e.at);
                     org.forgotten.insert(u);
                 }
                 ("member.attrs", _, Some(u)) if org.members.contains_key(&u) => {
@@ -2952,6 +2974,7 @@ impl Directory {
                     tenant: o.tenant.clone(),
                     attrs: o.attrs.clone(),
                     forgotten: o.forgotten.clone(),
+                    forgot: o.forgot.clone(),
                 };
                 (name, org)
             })
@@ -3046,6 +3069,7 @@ impl Directory {
                     tenant: o.tenant,
                     attrs: o.attrs,
                     forgotten: o.forgotten,
+                    forgot: o.forgot,
                 };
                 org.inherit(&templates);
                 (name, org)
