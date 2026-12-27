@@ -1548,9 +1548,10 @@ pub fn waited_days() -> Option<u64> {
 /// were applied.
 ///
 /// Many go in one commit ([`WAITED_TOGETHER`]), since memory is read again after each. Each keeps a review of its own,
-/// and one refused or failing leaves the others to land ([`apply_together`]). The decisions are read again for each
-/// commit: one a person dismissed since the last, or whose facts were forgotten, isn't applied. A server that stops
-/// leaves each decision applied with its review, or waiting for the next look.
+/// and one refused leaves the others to land ([`apply_together`]). The decisions are read again for each commit: one a
+/// person dismissed since the last, or whose facts were forgotten, isn't applied. A look ends where the store fails,
+/// with that error. That, or a server that stops, leaves each decision applied with its review, or waiting for the next
+/// look.
 pub async fn apply_waited(store: &Store, scope: &Scope, days: u64) -> Result<usize> {
     apply_waited_by(store, scope, days, WAITED_TOGETHER).await
 }
@@ -1611,7 +1612,7 @@ pub async fn apply_waited_by(
         if !together.is_empty() {
             alone.push(together);
         }
-        let (n, changed) = apply_together(store, scope, days, &read, alone).await;
+        let (n, changed, failed) = apply_together(store, scope, days, &read, alone).await;
         // Another commit wrote one of them first: what still waits of them is decided again from what they are now.
         if !changed.is_empty() && again < WAITED_AGAIN {
             again += 1;
@@ -1626,20 +1627,27 @@ pub async fn apply_waited_by(
             );
         }
         applied += n;
+        if let Some(e) = failed {
+            return Err(e.context(format!(
+                "{applied} applied, the rest left for the next look"
+            )));
+        }
         crate::priority::pause_for_reads().await;
     }
 }
 
-/// Applies each of `todo`, decisions that each may be ([`may_apply`]), in one commit; where that is refused or fails,
-/// half of them and then the other, down to the one it is about, which is left waiting. Returns how many were applied, and
-/// those of a commit that didn't land because something else changed one of them since `read` ([`ChangedSince`]).
+/// Applies each of `todo`, decisions that each may be ([`may_apply`]), in one commit; where that is refused for what is
+/// in it ([`crate::refused_for_content`]), half of them and then the other, down to the one it is about, which is left
+/// waiting. Any other error ends it: it is the store that fails, and fewer in a commit would only be more commits.
+/// Returns how many were applied, those of a commit that didn't land because something else changed one of them since
+/// `read` ([`ChangedSince`]), and the error that ended it.
 async fn apply_together(
     store: &Store,
     scope: &Scope,
     days: u64,
     read: &Read,
     mut todo: Vec<Vec<&Decision>>,
-) -> (usize, Vec<String>) {
+) -> (usize, Vec<String>, Option<anyhow::Error>) {
     let (mut applied, mut changed) = (0, vec![]);
     while let Some(ds) = todo.pop() {
         let changes: Vec<AclChange> = ds
@@ -1660,6 +1668,7 @@ async fn apply_together(
                 }
             }
             Err(e) if e.is::<ChangedSince>() => changed.extend(ds.iter().map(|d| d.id.clone())),
+            Err(e) if !crate::refused_for_content(&e) => return (applied, changed, Some(e)),
             Err(_) if ds.len() > 1 => {
                 let (first, rest) = ds.split_at(ds.len() / 2);
                 todo.extend([rest.to_vec(), first.to_vec()]);
@@ -1667,7 +1676,7 @@ async fn apply_together(
             Err(e) => left_waiting(scope, ds[0], days, &e),
         }
     }
-    (applied, changed)
+    (applied, changed, None)
 }
 
 fn left_waiting(scope: &Scope, d: &Decision, days: u64, why: &anyhow::Error) {

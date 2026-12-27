@@ -16402,8 +16402,8 @@ impl Store {
     /// those whose ACL is still what the caller read ([`AclChange::from`]) change: any other stays as it is, its record
     /// unwritten. Nothing written meanwhile is written over: when what it changes, or the document a record is a version
     /// of, is written by another commit first, on any server, none of this lands ([`ChangedSince`]), to be read and
-    /// decided again. Nor does any when one of them waits for owners ([`governance::OwnerApprovalRequired`]). The ids of
-    /// those it changed. At most a commit's worth of episodes (500).
+    /// decided again. Nor does any when what is in it is refused ([`refused_for_content`]): the caller sends fewer to tell
+    /// which. The ids of those it changed. At most a commit's worth of episodes (500).
     pub async fn change_acls_recorded(
         &self,
         scope: &Scope,
@@ -16420,8 +16420,10 @@ impl Store {
             }
         }
         let vis = self.fresh_visibility(scope, MAIN).await?;
-        let episodes = self.rows(&ns, EPISODES).await?;
-        let (rows, seen) = (episodes.rows.clone(), vis.clone());
+        // Read from the catalog once the state is made, so they hold every commit it does. The rows held here may be of
+        // an earlier snapshot: what a commit the state holds wrote would then be neither read nor, as the state holds
+        // it, found when this one lands.
+        let (rows, seen) = (self.side_rows_now(&ns, EPISODES).await?, vis.clone());
         let mut now = crate::cpu::run(move || newest_episodes(&rows, &seen)).await;
         let (mut todo, mut records) = (vec![], vec![]);
         for c in changes {
@@ -16441,8 +16443,14 @@ impl Store {
             return Ok(vec![]);
         }
         let ids = todo.iter().map(|e| e.episode_id.clone()).collect();
-        let mut eps = with_bodies(&episodes.table, &todo).await?;
+        let table = self.rows(&ns, EPISODES).await?.table;
+        let bodies = with_bodies(&table, &todo).await;
+        let mut eps = bodies.map_err(|e| match retry::is_swept(&e) {
+            true => e.context(Unwritable),
+            false => e,
+        })?;
         eps.extend(records);
+        validate_write(&eps, &[]).context(Unwritable)?;
         let arrived = Some(Arrival(Since::Unchanged(vis)));
         self.commit_shared_full(
             scope,
@@ -18319,6 +18327,24 @@ impl std::fmt::Display for ChangedSince {
 }
 
 impl std::error::Error for ChangedSince {}
+
+/// An episode of a commit can't be written: its body is gone, or an entry of its ACL isn't one.
+#[derive(Debug)]
+struct Unwritable;
+
+impl std::fmt::Display for Unwritable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an episode of it can't be written")
+    }
+}
+
+/// Whether [`Store::change_acls_recorded`] was refused for what is in the commit, so that one without it may land: an
+/// owner must approve some of it, one of its episodes can't be written, or is about what the scope's schema has no type
+/// for. Any other error (the catalog or the storage failing, a writer lease lost, a commit that may have landed) says
+/// nothing of it.
+pub fn refused_for_content(e: &anyhow::Error) -> bool {
+    governance::OwnerApprovalRequired::refused(e) || e.is::<Unwritable>() || e.is::<AboutRefused>()
+}
 
 /// One episode [`Store::change_acls_recorded`] gives another ACL.
 #[derive(Clone, Debug)]
