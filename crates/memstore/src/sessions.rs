@@ -88,7 +88,7 @@ fn relay(e: anyhow::Error) -> anyhow::Error {
 }
 
 /// Most sessions one person may start in a scope in a day: `AMPUP_MEMORY_SESSIONS_PER_DAY`, default 10,000.
-fn max_per_day() -> usize {
+pub(crate) fn max_per_day() -> usize {
     crate::settings::SESSIONS_PER_DAY.get()
 }
 
@@ -5114,6 +5114,10 @@ async fn forgot_whole_of(
 /// What a client is told of a conversation its person forgot whole.
 pub const FORGOTTEN_WHOLE: &str = "This conversation was forgotten, so nothing more of it is kept. A new conversation \
                                   is kept as usual.";
+
+/// The same of one nothing was found of: another server may hold it still, or it is no conversation of theirs.
+pub const FORGOTTEN_AHEAD: &str = "Nothing stored of this conversation was found. It is forgotten from now on: nothing \
+                                  more of it is kept. A new conversation is kept as usual.";
 
 /// What a client is told whose text wasn't kept ([`forgot_some`]).
 pub const NOT_KEPT: &str = "The conversation sent with this call was not kept: part of this session was forgotten, \

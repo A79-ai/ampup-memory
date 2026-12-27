@@ -485,7 +485,8 @@ export class Sessions {
   /**
    * Forget one message, or with no `seq` every message and transcript kept of the session: sent again, neither is
    * kept. What a coding agent's hooks keep of the session elsewhere (its conversation, its end, its note) and notes
-   * saved from it stay. False where the user has no such message or session.
+   * saved from it stay. False where the user has no such message; a session is forgotten from then on whether or not
+   * anything of it was found.
    */
   async forget(app: string, sessionId: string, seq?: number): Promise<boolean> {
     return (await this.post("/turns/forget", { app, session_id: sessionId, seq }, "forgotten")).forgotten;

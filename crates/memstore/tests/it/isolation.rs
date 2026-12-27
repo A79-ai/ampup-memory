@@ -14239,6 +14239,7 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
             ("AMPUP_MEMORY_LLM", "off"),
             // What is held is written when this says so.
             ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600"),
+            ("AMPUP_MEMORY_SESSIONS_PER_DAY", "60"),
             (
                 "AMPUP_MEMORY_TEST",
                 &format!("train_log_hold={}", hold.path().display()),
@@ -14283,7 +14284,7 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
     let (one, two) = (servers[0].as_str(), servers[1].as_str());
     for change in [
         json!({"op": "create_org", "org": "acme", "admin": "amy@acme.com"}),
-        json!({"op": "invite", "org": "acme", "members": [{"user": "carol@acme.com"}]}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "carol@acme.com"}, {"user": "dan@acme.com"}]}),
     ] {
         admin(one, change).await;
     }
@@ -14362,6 +14363,7 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
                 }
             }
         }
+        out.sort();
         out
     };
     // Nothing of `tag`, once each server has read the forget.
@@ -14475,6 +14477,152 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
     flush().await;
     nowhere("its row held elsewhere", "xallheld", &[]).await;
     assert_eq!(logged("xallheld").await, 0, "written once forgotten");
+
+    // Held by the other server alone, and forgotten through this one, which finds nothing of it: hidden as it lands.
+    let of = |thread: &str| json!({"app": "claude-code", "session_id": thread});
+    let ahead = start(two, &carol, "t-ahead", "xallahead launch plan").await;
+    stop(two, &carol, &ahead, Some((0, 2)), "xallahead is said").await;
+    let v = ask(one, &carol, "/turns/forget", of("t-ahead")).await;
+    assert!(v["forgotten"] == true && v["found"] == false, "{v}");
+    flush().await;
+    nowhere("held by another alone", "xallahead", &[&ahead]).await;
+    let v = stop(two, &carol, &ahead, Some((2, 4)), "xallahead goes on").await;
+    assert_eq!(v["forgotten"], true, "{v}");
+    flush().await;
+    nowhere("held by another, gone on", "xallahead", &[&ahead]).await;
+    assert_eq!(logged("xallahead").await, 0, "written once forgotten");
+
+    // An id that is somebody else's conversation is answered as one nobody has, and theirs stays as it is; one of
+    // the caller's own under it is forgotten.
+    for (n, (who, whose, user)) in [(&carol, &amy, "amy"), (&amy, &carol, "carol")]
+        .into_iter()
+        .enumerate()
+    {
+        let (theirs, nobodys) = (format!("t-of-{user}"), format!("t-nobody{n}"));
+        let id = start(one, whose, &theirs, &format!("xkept{user} plan")).await;
+        stop(
+            one,
+            whose,
+            &id,
+            Some((0, 2)),
+            &format!("xkept{user} is said"),
+        )
+        .await;
+        note(whose, &theirs, &format!("Asked: xkept{user} is noted")).await;
+        flush().await;
+        let part = json!({"harness": "claude-code", "repo": "shop", "session_id": theirs, "from": 0,
+                          "text": format!("User: xkept{user} is said in a part")});
+        ask(one, whose, "/transcripts", part).await;
+        // Its conversation, its note, its transcript, and two pages of each server.
+        let up = Instant::now();
+        let mut before = vec![];
+        while before.len() < 7 {
+            assert!(up.elapsed() < Duration::from_secs(20), "{before:?}");
+            before = read(whose, &format!("xkept{user}"), &[&id]).await;
+        }
+        let said = async |thread: &str| {
+            let mut v = ask(two, who, "/turns/forget", of(thread)).await;
+            assert_eq!(v["session_id"], thread, "{v}");
+            v["session_id"] = Value::Null;
+            v
+        };
+        let v = said(&theirs).await;
+        assert_eq!(v, said(&nobodys).await);
+        assert!(v["forgotten"] == true && v["found"] == false, "{v}");
+        // Each server has read the mark once it refuses the caller's own.
+        let own = format!("xall{n}own");
+        for s in [one, two] {
+            let id = start(s, who, &theirs, &format!("{own} plan")).await;
+            stop(s, who, &id, Some((0, 2)), &format!("{own} is said")).await;
+        }
+        flush().await;
+        nowhere("its id forgotten before", &own, &[]).await;
+        assert_eq!(read(whose, &format!("xkept{user}"), &[&id]).await, before);
+    }
+
+    // Marked once, however often it is forgotten, at once too; and each person as often a day as they may start
+    // sessions, but for one something is found of.
+    let marks = async |user: &str, thread: &str| -> usize {
+        let ledger = store()
+            .side_rows_now(memstore::SYSTEM_NS, memstore::LEDGER)
+            .await
+            .unwrap();
+        let committed: Vec<String> = (ledger.iter())
+            .flat_map(|b| memstore::strings(b, "commit_id"))
+            .collect();
+        let rows = store()
+            .side_rows_now(&scope.namespace(), memstore::EPISODES)
+            .await
+            .unwrap();
+        let (by, of) = (
+            format!("mcp:remember_memory:{user}@acme.com:"),
+            format!("/{thread}/t0000000000"),
+        );
+        rows.iter()
+            .map(|b| {
+                let (commit, source, document) = (
+                    memstore::strings(b, "commit_id"),
+                    memstore::strings(b, "source"),
+                    memstore::optional_strings(b, "document"),
+                );
+                (0..b.num_rows())
+                    .filter(|&i| {
+                        committed.contains(&commit[i])
+                            && source[i].starts_with(&by)
+                            && document[i].as_ref().is_some_and(|d| d.ends_with(&of))
+                    })
+                    .count()
+            })
+            .sum()
+    };
+    // The same id under another app is another conversation.
+    let codex = json!({"app": "codex", "session_id": "t-once",
+                       "messages": [{"id": "a", "role": "user", "content": "xkeptcodex is said"}]});
+    ask(one, &carol, "/turns", codex).await;
+    let at_once = (0..8).map(|n| ask([one, two][n % 2], &carol, "/turns/forget", of("t-once")));
+    futures::future::join_all(at_once).await;
+    let v = ask(two, &carol, "/turns/forget", of("t-once")).await;
+    assert_eq!(v["forgotten"], true, "{v}");
+    assert_eq!(marks("carol", "t-once").await, 1);
+    let codex = json!({"app": "codex", "session_id": "t-once"});
+    let said = ask(one, &carol, "/turns/read", codex).await.to_string();
+    assert!(said.contains("xkeptcodex"), "{said}");
+    let dan = id_token(&issuer, "dan@acme.com");
+    let many: Vec<Episode> = (0..60)
+        .map(|n| {
+            Episode::sourced(
+                "mcp:remember_memory:dan@acme.com:memstore:transcript:claude-code::many",
+                format!("Forgotten {n}.").as_bytes(),
+                &[memstore::FORGOTTEN],
+            )
+            .version_of(&format!("transcripts/claude-code/t-many{n}/t0000000000"))
+            .without_text_index()
+        })
+        .collect();
+    store()
+        .commit(&scope, "dan@acme.com", &many, &[])
+        .await
+        .unwrap();
+    start(one, &dan, "t-dans", "xalldans plan").await;
+    flush().await;
+    let forgets = async |who: &str, thread: &str| {
+        let body = json!({"app": "claude-code", "session_id": thread});
+        post(&format!("{one}/turns/forget?org=acme"), who, &body).await
+    };
+    let (status, said) = forgets(&dan, "t-one-more").await;
+    assert!(
+        status == 403 && said.contains("the most a day"),
+        "{status} {said}"
+    );
+    assert_eq!(marks("dan", "t-one-more").await, 0);
+    let (status, said) = forgets(&dan, "t-many7").await;
+    assert_eq!(status, 200, "one marked before: {said}");
+    let (status, said) = forgets(&dan, "t-dans").await;
+    assert_eq!(status, 200, "one that is there: {said}");
+    nowhere("forgotten past the most", "xalldans", &[]).await;
+    for bad in ["", "a/b", "a:b", &"x".repeat(129)] {
+        assert_eq!(forgets(&carol, bad).await.0, 400, "{bad:?}");
+    }
 
     // Its row in the log and its note stored, and more of it held by the other server, which the forget doesn't reach.
     // Each said once that nothing be kept, which the log says in a row of its own.
@@ -14780,6 +14928,13 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
     assert_eq!(logged("xallwindow").await, 0, "a purge left the late row");
     assert!(!stored("xallwindow is said"), "a purge left the late text");
 
+    for user in ["amy", "carol"] {
+        assert!(
+            stored(&format!("xkept{user} is said")),
+            "a purge took {user}'s"
+        );
+    }
+
     // The rows gone, its client goes on under the ids it holds, through either server or one that never saw it: they
     // are of it still.
     let three = another().await;
@@ -14826,4 +14981,26 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
         let said = ask(&three, who, "/browse", listing).await.to_string();
         assert!(!said.contains("xall"), "{said}");
     }
+
+    // An org that takes no more still forgets.
+    admin(
+        one,
+        json!({"op": "set_limits", "org": "acme", "max_episodes": 1}),
+    )
+    .await;
+    let up = Instant::now();
+    let more = json!({"source": "note:full", "body": "one more", "mine": true});
+    while post(&format!("{one}/remember?org=acme"), &carol, &more)
+        .await
+        .0
+        == 200
+    {
+        assert!(
+            up.elapsed() < Duration::from_secs(20),
+            "the org is never full"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (status, said) = forgets(&carol, "t-full").await;
+    assert_eq!(status, 200, "{said}");
 }
