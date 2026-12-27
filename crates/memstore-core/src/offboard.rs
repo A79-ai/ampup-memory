@@ -2806,13 +2806,14 @@ impl Store {
             names,
             released,
             left,
+            unwritten,
         } = self.picked_in(ns, std::time::Duration::ZERO).await?;
         self.mark_names(ns, names).await?;
         let waiting = released.waiting(&left);
         let facts = self
             .purgeable_lens_facts(ns, std::time::Duration::ZERO)
             .await?;
-        if gone.is_empty() && facts.is_empty() && sessions.is_empty() {
+        if gone.is_empty() && facts.is_empty() && sessions.is_empty() && !unwritten {
             // An earlier purge's rows went and its indexes didn't.
             dropping::finish_one(self, ns).await?;
             return Ok(waiting);
@@ -2823,6 +2824,7 @@ impl Store {
                 Erasure::of(gone)
                     .with_facts(facts)
                     .with_sessions(sessions)
+                    .with_unwritten(unwritten)
                     .releasing(released),
                 &quiet,
             )
@@ -2985,6 +2987,8 @@ impl Store {
             .flat_map(|b| strings(b, "episode_id"))
             .filter(|id| gone.contains(id))
             .collect();
+        gone.retain(|id| !stored.contains(id) && !left.contains(id));
+        let unwritten = self.logged_citing(ns, &gone).await?;
         again.retain(|id| stored.contains(id));
         Ok(Picked {
             gone: stored,
@@ -2997,7 +3001,19 @@ impl Store {
                 due,
             },
             left,
+            unwritten,
         })
+    }
+
+    /// Whether a logged answer of `ns` cites any of the episodes `ids`.
+    async fn logged_citing(&self, ns: &str, ids: &HashSet<String>) -> Result<bool> {
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), QA_LOG.into());
+        if ids.is_empty() || !self.has_table(&ident).await? {
+            return Ok(false);
+        }
+        let rows = self.rows_now(ns, QA_LOG, Some(&["episodes"])).await?;
+        let mut cited = rows.iter().flat_map(|b| strings(b, "episodes"));
+        Ok(cited.any(|e| ids_in(&e).any(|e| ids.contains(e))))
     }
 
     /// Those of the episodes `ids` of `ns` whose body was put less than an hour ago.
@@ -3324,16 +3340,19 @@ impl Store {
             names,
             released,
             left,
+            unwritten,
         } = self.picked_in(&ns, grace).await?;
         self.mark_names(&ns, names).await?;
         let waiting = released.waiting(&left);
         let facts = self.purgeable_lens_facts(&ns, grace).await?;
-        if gone.is_empty() && facts.is_empty() && left.is_empty() && sessions.is_empty() {
+        let nothing = gone.is_empty() && facts.is_empty() && sessions.is_empty() && !unwritten;
+        if nothing && left.is_empty() {
             return Ok(None);
         }
         let mut erasure = Erasure::of(gone)
             .with_facts(facts)
             .with_sessions(sessions)
+            .with_unwritten(unwritten)
             .releasing(released);
         erasure.counts.add(&waiting);
         Ok(Some(erasure))
@@ -3958,6 +3977,9 @@ struct Picked {
     released: Released,
     /// Those that stay whole for a later purge, their text put lately.
     left: HashSet<String>,
+    /// Whether a logged answer cites a deleted episode that isn't stored: one deleted before it was written, or an
+    /// answer logged as an earlier purge ran.
+    unwritten: bool,
 }
 
 /// Since when a purge may take each of `ids` still stored: when it was released, or was past its retention.
@@ -4125,6 +4147,8 @@ pub struct Erasure<'a> {
     facts: HashSet<String>,
     /// The logged sessions that go whatever they cite ([`Picked::sessions`]).
     sessions: HashSet<(String, String)>,
+    /// Whether there are logged answers citing a deleted episode that isn't stored ([`Picked::unwritten`]).
+    unwritten: bool,
     rows: Option<&'a RowsGone<'a>>,
     /// Those of `gone` that may be written again meanwhile.
     released: Released,
@@ -4178,6 +4202,7 @@ impl<'a> Erasure<'a> {
             gone,
             facts: HashSet::new(),
             sessions: HashSet::new(),
+            unwritten: false,
             rows: None,
             released: Released::default(),
             released_naming: HashSet::new(),
@@ -4227,7 +4252,15 @@ impl<'a> Erasure<'a> {
 
     /// Whether all it found waits for a later purge.
     pub fn takes_nothing(&self) -> bool {
-        self.gone.is_empty() && self.facts.is_empty() && self.sessions.is_empty()
+        let picked = !self.gone.is_empty() || !self.facts.is_empty() || !self.sessions.is_empty();
+        !picked && !self.unwritten
+    }
+
+    /// And the logged answers citing a deleted episode that isn't stored, where there are any: an erasure takes those
+    /// with the rest ([`gone_answers`]).
+    fn with_unwritten(mut self, any: bool) -> Self {
+        self.unwritten = any;
+        self
     }
 
     /// A table was not rewritten: the episodes stay.

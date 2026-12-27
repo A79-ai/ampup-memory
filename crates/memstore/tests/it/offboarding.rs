@@ -6362,6 +6362,13 @@ async fn a_delete_by_source_is_told_from_what_came_after_by_the_ledger() {
         let after = ["xwholeafter"];
         read("a later conversation", &after, &after).await;
 
+        let same = start().await;
+        stop(&same, None, "User: xsameagain").await;
+        delete(format!("{same}:conversation")).await;
+        read("one sent twice", &["xsameagain"], &[]).await;
+        stop(&same, None, "User: xsameagain").await;
+        read("the same, later", &["xsameagain"], &["xsameagain"]).await;
+
         let parts = start().await;
         stop(&parts, Some((0, 2)), "User: xpartbefore").await;
         delete(format!("{parts}:conversation")).await;
@@ -6400,6 +6407,209 @@ async fn a_delete_by_source_is_told_from_what_came_after_by_the_ledger() {
         }
     }
     assert_eq!(found, wanted);
+}
+
+/// A session whose record is deleted by its source while a server holds it reads as one whose record had been written:
+/// it is listed nowhere and judged no more, and a purge with nothing else to take erases what its rows say. What the
+/// session is sent after the delete stays, and what deletes the record is the engine, by the record's own id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_goes_with_its_record_deleted_while_it_was_held() {
+    if !crate::own_process("offboarding::a_session_goes_with_its_record_deleted_while_it_was_held")
+    {
+        return;
+    }
+    let url = crate::advice_versions::model(Default::default()).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", url.as_str()),
+            ("AMPUP_MEMORY_LLM_KEY", "stand-in"),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let judge = memstore::extract::Extractor::from_env().unwrap().unwrap();
+    // SAFETY: as above.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_LLM", "off"),
+            ("AMPUP_MEMORY_DECIDE", "off"),
+            ("AMPUP_MEMORY_GRADE", "off"),
+            ("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0"),
+            ("AMPUP_MEMORY_SESSION_SWEEP_SECS", "36000"),
+            // What is held is written when this says so.
+            ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let issuer = start_idp().await;
+    let held = DemoteMidForget::on(store.catalog());
+    let urls = servers(&store, &issuer, vec![held.clone() as Arc<dyn Catalog>]).await;
+    let create = json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"});
+    admin(&urls[0], create).await;
+    let scope = Scope::org("acme").unwrap();
+    let ns = scope.namespace();
+    store.ensure_scope(&scope).await.unwrap();
+    let alice = id_token(&issuer, "alice@acme.com");
+    let ask = async |path: &str, body: Value| -> Value {
+        let (status, said) = post(&format!("{}{path}?org=acme", urls[0]), &alice, &body).await;
+        assert_eq!(status, 200, "{path} {body}: {said}");
+        serde_json::from_str(&said).unwrap()
+    };
+    let flush = async || {
+        memstore::sessions::flush().await.unwrap();
+    };
+    let now = || Store::new(store.catalog());
+    // A session opened with `xask<tag>`, a part of its conversation written.
+    let begun = async |tag: &str| -> String {
+        let v = ask(
+            "/sessions",
+            json!({"context": format!("xask{tag} renewal")}),
+        )
+        .await;
+        let id = v["session_id"].as_str().unwrap().to_string();
+        let part = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": 0,
+                          "conversation_to": 2, "conversation_so_far": format!("User: xpart{tag}")});
+        ask("/advice", part).await;
+        flush().await;
+        id
+    };
+    let end = async |id: &str, tag: &str| {
+        let end = json!({"session_id": id, "outcome": format!("xoutcome{tag}"), "reward": 0.5,
+                         "reason": format!("xwhy{tag}"), "transcript": format!("User: xsaid{tag}")});
+        ask("/sessions/end", end).await;
+    };
+    let source = |id: &str| format!("mcp:remember_memory:alice@acme.com:memstore:session:{id}");
+    let other = now();
+    let delete = async |id: &str| {
+        let target = AclTarget::Source(source(id));
+        let gone = other.retract_episodes(&scope, "test", &target).await;
+        gone.unwrap().len()
+    };
+    let row = async |id: &str| {
+        let log = memstore::qa_log::list_ids(&now(), &scope, &[id]).await;
+        log.unwrap().into_iter().next()
+    };
+    let records = async |id: &str| {
+        let all = now().current_episodes(&scope).await.unwrap();
+        all.values().filter(|e| e.source == source(id)).count()
+    };
+    let words = |tag: &str| {
+        ["xask", "xoutcome", "xwhy", "xsaid"]
+            .into_iter()
+            .filter(|w| !files_with(dir.path(), &format!("{w}{tag}")).is_empty())
+            .collect::<Vec<_>>()
+    };
+    // No admin is shown any of session `id`, once their server reads what was committed by now.
+    let unseen = async |id: &str, tag: &str| {
+        for op in ["activity", "conversation"] {
+            let up = Instant::now();
+            loop {
+                let q = json!({"op": op, "org": "acme", "id": id, "full": true});
+                let (_, said) = post(&format!("{}/admin", urls[0]), ADMIN_KEY, &q).await;
+                if !["xask", "xoutcome", "xwhy", "xsaid"]
+                    .iter()
+                    .any(|w| said.contains(&format!("{w}{tag}")))
+                {
+                    break;
+                }
+                assert!(
+                    up.elapsed() < Duration::from_secs(30),
+                    "{tag}, {op}: {said}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+
+    let (gone, stays) = (begun("gone").await, begun("stays").await);
+    end(&gone, "gone").await;
+    end(&stays, "stays").await;
+    assert_eq!(delete(&gone).await, 0, "it was written before the delete");
+    // As its record is deleted by its id, it is held still, and its session's row not written.
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    held.before(&ns, memstore::RETRACTIONS, 1, {
+        let (seen, catalog, scope, gone) =
+            (seen.clone(), store.catalog(), scope.clone(), gone.clone());
+        move || {
+            let (seen, store) = (seen.clone(), Store::new(catalog.clone()));
+            let (scope, gone) = (scope.clone(), gone.clone());
+            async move {
+                let l = memstore::qa_log::list_ids(&store, &scope, &[&gone]).await;
+                let open = l.unwrap()[0].answer.is_none();
+                let held = memstore::sessions::records_held();
+                seen.lock().unwrap().push((open, held));
+            }
+        }
+    });
+    flush().await;
+    assert_eq!(*seen.lock().unwrap(), [(true, 2)]);
+    assert!(row(&gone).await.is_none(), "listed");
+    assert_eq!(records(&gone).await, 0);
+    unseen(&gone, "gone").await;
+    let vis = now()
+        .fresh_visibility(&scope, memstore::MAIN)
+        .await
+        .unwrap();
+    let last = now().ledger_rows(&scope).await.unwrap().into_iter();
+    let by = last.filter(|r| vis.actor(&r.0) == Some("memstore:sessions"));
+    assert_eq!(by.count(), 1, "deleted by the engine");
+    let l = row(&stays).await.expect("the control");
+    assert_eq!((l.episodes.len(), records(&stays).await), (1, 1));
+
+    // The sweep makes no record of it again from its conversation.
+    let hour = Duration::from_secs(3600);
+    let signed = |a: &str| format!("mcp:remember_memory:{a}:");
+    let by = now();
+    let swept = memstore::sessions::sweep(&by, &scope, Some(&judge), true, hour, signed);
+    swept.await.unwrap();
+    flush().await;
+    assert!(row(&gone).await.is_none(), "listed once swept");
+    assert_eq!(records(&gone).await, 0, "written again by the sweep");
+    let judged = |l: &memstore::qa_log::Logged| l.session.as_ref().unwrap().verdicts.is_some();
+    assert!(judged(&row(&stays).await.unwrap()), "the control");
+
+    assert_eq!(
+        words("gone"),
+        ["xask", "xoutcome", "xwhy"],
+        "before a purge"
+    );
+    let purge = async || {
+        let done = now().purge_retracted_in(&ns).await.unwrap();
+        (done.episodes, done.answers > 0)
+    };
+    assert_eq!(purge().await, (0, true));
+    assert_eq!(words("gone"), [""; 0], "after it");
+    assert_eq!(purge().await, (0, false), "purged again");
+    assert_eq!(words("stays").len(), 4, "the control");
+    assert!(row(&stays).await.is_some(), "the control");
+
+    // One that ended idle before the delete and went on after it, before the first record was written.
+    let id = begun("more").await;
+    let who = memstore::Principal::from_parts("alice@acme.com".into(), vec![]);
+    let ends = async |with: Value| {
+        let l = memstore::sessions::find(&store, &scope, &who, &id).await;
+        let (l, me) = (l.unwrap(), "alice@acme.com");
+        memstore::sessions::end(&store, &scope, me, &signed(me), l, &with, None)
+            .await
+            .unwrap();
+    };
+    ends(Value::Null).await;
+    assert_eq!(delete(&id).await, 0);
+    ends(json!({"outcome": "xoutcomemore", "transcript": "User: xsaidmore"})).await;
+    assert_eq!(memstore::sessions::records_held(), 2);
+    flush().await;
+    let l = row(&id)
+        .await
+        .expect("listed by what came after the delete");
+    assert_eq!(l.answer.as_deref(), Some("xoutcomemore"));
+    assert_eq!((l.episodes.len(), records(&id).await), (1, 1));
 }
 
 /// A stand-in for the model at `url`, whose calls each wait until the sender given for it says to go on.
@@ -6732,19 +6942,18 @@ async fn a_skills_revision_never_says_what_was_forgotten() {
         std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600");
     }
     let dir = tempfile::tempdir().unwrap();
-    let (servers, store) = platform_servers(dir.path(), 2).await;
+    let (servers, store) = platform_servers(dir.path(), 1).await;
     let s = servers[0].as_str();
     let user = [
         ("x-memstore-tenant", "t_revised"),
         ("x-memstore-user", "u1"),
     ];
-    let ask_of = async |s: &str, path: &str, body: Value| -> Value {
+    let ask = async |path: &str, body: Value| -> Value {
         let (status, said) =
             platform_call(s, Method::POST, path, ACME_KEY, &user, Some(&body)).await;
         assert_eq!(status, 200, "{path}: {said}");
         serde_json::from_str(&said).unwrap()
     };
-    let ask = async |path: &str, body: Value| ask_of(s, path, body).await;
     // A session opened with `task`, that loaded the skill, then says `xback<name>`.
     let begun = async |name: &str, task: &str| -> String {
         let v = ask("/sessions", json!({"task": task})).await;
@@ -6783,14 +6992,13 @@ async fn a_skills_revision_never_says_what_was_forgotten() {
     let doc = crate::advice_versions::doc(key, text);
     let skill = rs::Skill::of_document(key, doc.episode_id.clone(), 1, text.as_bytes()).unwrap();
     now().commit(&scope, "test", &[doc], &[]).await.unwrap();
-    let forget_on = async |s: &str, id: &str, part: &str| {
+    let forget = async |id: &str, part: &str| {
         let all = now().current_episodes(&scope).await.unwrap();
         let of = format!("sessions/{id}/conversation/{part}");
         let part = all.values().find(|e| e.document.as_deref() == Some(&of));
         let part = part.expect("a part").episode_id.clone();
-        ask_of(s, "/forget", json!({"episode_id": part})).await;
+        ask("/forget", json!({"episode_id": part})).await;
     };
-    let forget = async |id: &str, part: &str| forget_on(s, id, part).await;
     let revise = async || {
         let (store, who) = (now(), memstore::skill_dream::engine());
         memstore::skill_dream::revise(&store, &scope, &who, &reviser, &skill, true, false).await
@@ -6841,16 +7049,31 @@ async fn a_skills_revision_never_says_what_was_forgotten() {
         "{said}"
     );
 
-    // One whose record isn't kept, some of it forgotten on another server as it ended here: its revision rests on each
-    // part that is left.
+    // One whose record isn't kept, its org taking no more as it is written: its revision rests on each part of it.
     let bare = begun("bare", "xbackfour").await;
     ask(
         "/sessions/end",
         json!({"session_id": bare, "outcome": "sent"}),
     )
     .await;
-    forget_on(&servers[1], &bare, second).await;
+    let most = async |most: Value| {
+        let (limits, up) = (
+            json!({"op": "set_limits", "org": org, "max_episodes": most}),
+            Instant::now(),
+        );
+        let (status, said) =
+            post(&format!("{s}/admin"), crate::isolation::ADMIN_KEY, &limits).await;
+        assert_eq!(status, 200, "{said}");
+        let full = !most.is_null();
+        let note = || Episode::new("note:full", uuid::Uuid::new_v4().as_bytes(), &["*"]);
+        while now().commit(&scope, "test", &[note()], &[]).await.is_err() != full {
+            assert!(up.elapsed() < Duration::from_secs(30), "limits not read");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    most(json!(1)).await;
     memstore::sessions::flush().await.unwrap();
+    most(Value::Null).await;
     let all = memstore::sessions::list(&now(), &scope).await.unwrap();
     let row = all.iter().find(|l| l.answer_id == bare).expect("listed");
     assert!(row.episodes.is_empty(), "{:?}", row.episodes);
@@ -6861,7 +7084,7 @@ async fn a_skills_revision_never_says_what_was_forgotten() {
     let said = read().await.expect("a revision");
     assert!(said.contains("xlearnedfour"), "the control: {said}");
     forget(&bare, first).await;
-    assert_eq!(read().await, None, "an earlier part of it was forgotten");
+    assert_eq!(read().await, None, "a part of it was forgotten");
 }
 
 /// What the reviser was asked since a test last cleared it ([`shown_and_learned`]).
@@ -13105,6 +13328,13 @@ async fn a_record_checked_before_a_forget_is_not_written_after_it() {
         assert!(says(&format!("xbacknear{n}")).await, "the control");
         hidden(&shown, &tag).await;
         hidden(&id, &tag).await;
+        // Its row says nothing its record did.
+        let l = row(&shown).await.expect("listed");
+        assert!(l.episodes.is_empty() && l.answer.is_none(), "{l:?}");
+        if !copied {
+            let l = row(&near).await.expect("the control");
+            assert!(l.episodes.len() == 1 && l.answer.is_some(), "{l:?}");
+        }
         assert_eq!(stored(&id), none, "{tag}");
         assert_eq!(stored(&shown), none, "{tag}");
         assert_ne!(stored(&near), none, "the control");
@@ -13217,6 +13447,11 @@ async fn a_record_checked_before_a_forget_is_not_written_after_it() {
     assert!(held[0].did(), "the sweep wrote no record");
     assert!(!says("xstayssourced").await, "written after its delete");
     assert_eq!(stored(&id), before);
+    // Its session goes with the record it was given.
+    assert!(row(&id).await.is_none(), "listed without its record");
+    swept().await;
+    assert!(!says("xstayssourced").await, "written at the next sweep");
+    assert!(row(&id).await.is_none(), "listed again by the next sweep");
 
     // The other order: a record another server checked and wrote once a forget had looked for what it takes, and before
     // it was made. A forget that can't look again for what was written meanwhile isn't finished, and made again is.
