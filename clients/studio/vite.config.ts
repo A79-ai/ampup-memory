@@ -1,5 +1,7 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
+// Read here too, so a usage metric that isn't one stops the build.
+import "./src/studio/usageMetrics";
 
 // The app `ampup-memory serve --local` serves at /studio (built into dist/). Its links are hashes
 // (`/studio/#/f/...`), so the server answers one page and the pages route themselves.

@@ -10,7 +10,6 @@ import type { Selection } from "../memory/types";
 import { EmptyState, ErrorState, Skeleton } from "../memory/ui";
 import { Seg } from "./listKit";
 import {
-  ALL_AXES,
   cornersOf,
   CornersOf,
   Choice,
@@ -24,16 +23,17 @@ import {
   Ranked,
   Spider,
   along,
+  metric,
+  say as sayOf,
+  sayUnit,
   colour,
   dayName,
   n0,
   pc,
-  pc1,
   seriesOf,
   shaped,
   show,
   usd,
-  type Axis,
   type Bar as Row,
   type By,
 } from "./usageCharts";
@@ -69,6 +69,7 @@ import {
   type Unit,
   type View,
 } from "./usageData";
+import { METRICS, type Metric } from "./usageMetrics";
 import { count } from "./traceStats";
 import "./learned.css";
 import "./usage.css";
@@ -481,32 +482,23 @@ const useCorners = (b?: Book) => useMemo(() => (b ? cornersOf(b) : { axes: [], t
 
 /* ---------- Team usage ---------- */
 
-function Meter({ s, id, was, label, say, up = true, bar = true }: {
-  s: Side;
-  id: Axis["id"];
-  was?: number | null;
-  label: string;
-  say: (v: number) => string;
-  /** Whether more is better. */
-  up?: boolean;
-  /** Draws it as a share of the whole. */
-  bar?: boolean;
-}) {
-  const v = s[id];
-  const moved = v != null && was != null && say(v) !== say(was);
+function Meter({ s, id, was }: { s: Side; id: string; was?: Side }) {
+  const m = metric(id);
+  const say = (v: number) => sayOf(m, v);
+  const [v, v0] = [s.figures[id], was?.figures[id]];
+  const up = m.best > m.worst;
+  const moved = v != null && v0 != null && say(v) !== say(v0);
   return (
     <div className="tu-meter">
       <span className="tu-named">
-        {label}
-        <HowTip id={id} name={label} sides={[{ ...s, name: "Here" }]} />
+        {m.name}
+        <HowTip m={m} sides={[{ ...s, name: "Here" }]} />
       </span>
       <b>{v == null ? "—" : say(v)}</b>
-      {moved && <em className={v > was === up ? "tu-up" : "tu-down"}>was {say(was)}</em>}
-      {bar && (
-        <span className="tu-meter-bar">
-          <i style={{ width: `${Math.min(1, v ?? 0) * 100}%` }} />
-        </span>
-      )}
+      {moved && <em className={v > v0 === up ? "tu-up" : "tu-down"}>was {say(v0)}</em>}
+      <span className="tu-meter-bar">
+        <i style={{ width: `${Math.min(1, v ?? 0) * 100}%` }} />
+      </span>
     </div>
   );
 }
@@ -519,15 +511,19 @@ const LOOK_PRS = 10;
 const LOOK_SESSIONS = 20;
 const LOOK_STEPPED = 2;
 const stepsInMore = (s: Side, mid: Side) =>
-  s.stepped != null && mid.stepped != null && s.graded >= LOOK_SESSIONS && s.stepped > 1 && s.stepped > mid.stepped * LOOK_STEPPED;
+  s.figures.stepped != null &&
+  mid.figures.stepped != null &&
+  (s.facts?.sessions_heard ?? 0) >= LOOK_SESSIONS &&
+  s.figures.stepped > 1 &&
+  s.figures.stepped > mid.figures.stepped * LOOK_STEPPED;
 /** What stands out over the whole period, at most three, each about someone else. */
 function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): Look[] {
   const open = (p: Person, vs?: Person) => () => goTo(usageLink(p.user, vs?.user, true));
   const worst = (k: "green" | "kept" | "errors" | "stepped" | "again", past: number, low: boolean) =>
     sides
       .filter((x) => (k !== "green" && k !== "kept") || x.p.prs.filter((r) => r.state !== "open").length >= LOOK_PRS)
-      .filter((x) => x.s[k] != null && (low ? x.s[k]! < past : x.s[k]! > past))
-      .sort((x, y) => (low ? 1 : -1) * (x.s[k]! - y.s[k]!));
+      .filter((x) => x.s.figures[k] != null && (low ? x.s.figures[k]! < past : x.s.figures[k]! > past))
+      .sort((x, y) => (low ? 1 : -1) * (x.s.figures[k]! - y.s.figures[k]!));
   const out: (Look & { who: Person[] })[] = [];
   const add = (l: Look & { who: Person[] }) => {
     if (!out.some((o) => o.who.some((p) => l.who.includes(p)))) out.push(l);
@@ -535,13 +531,13 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
   for (const { p, s } of worst("green", 0.5, true).slice(0, 1)) {
     const mine = namesOf(p, "repo", b);
     const [peer] = sides
-      .filter((x) => x.p !== p && (x.s.green ?? 0) > s.green! + 0.2 && namesOf(x.p, "repo", b).some((r) => mine.includes(r)))
-      .sort((x, y) => y.s.green! - x.s.green!);
+      .filter((x) => x.p !== p && (x.s.figures.green ?? 0) > s.figures.green! + 0.2 && namesOf(x.p, "repo", b).some((r) => mine.includes(r)))
+      .sort((x, y) => y.s.figures.green! - x.s.figures.green!);
     add({
       tone: "warn",
-      big: pc(s.green!),
+      big: pc(s.figures.green!),
       title: `${p.name}'s PRs rarely pass CI first time`,
-      text: peer ? `${peer.p.name} works in the same repo and passes ${pc(peer.s.green!)}.` : "Running the tests before the PR opens would save a round.",
+      text: peer ? `${peer.p.name} works in the same repo and passes ${pc(peer.s.figures.green!)}.` : "Running the tests before the PR opens would save a round.",
       act: peer ? "Compare the two" : `Open ${p.name}`,
       go: open(p, peer?.p),
       who: [p],
@@ -550,7 +546,7 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
   for (const { p, s } of worst("kept", 0.6, true).slice(0, 2))
     add({
       tone: "bad",
-      big: pc(1 - s.kept!),
+      big: pc(1 - s.figures.kept!),
       title: `Much of ${p.name}'s work doesn't land`,
       text: "The share of their finished PRs that were closed unmerged, or undone after merging.",
       act: `Open ${p.name}`,
@@ -572,7 +568,7 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
   for (const { p, s } of worst("errors", 0.1, false).slice(0, 2))
     add({
       tone: "warn",
-      big: pc(s.errors!),
+      big: pc(s.figures.errors!),
       title: `Many of ${p.name}'s tool calls fail`,
       text: "Often a missing setup step or permission that the agent works around each time.",
       act: `Open ${p.name}`,
@@ -583,9 +579,9 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
   for (const { p, s } of worst("stepped", 1, false).filter((x) => stepsInMore(x.s, mid)).slice(0, 2))
     add({
       tone: "warn",
-      big: s.stepped!.toFixed(1),
+      big: s.figures.stepped!.toFixed(1),
       title: `${p.name} steps in more than most`,
-      text: `Corrections and interruptions a session, where the team's middle is ${mid.stepped!.toFixed(1)}. A clearer first request, or a plan agreed first, usually brings it down.`,
+      text: `Corrections and interruptions a session, where the team's middle is ${mid.figures.stepped!.toFixed(1)}. A clearer first request, or a plan agreed first, usually brings it down.`,
       act: `Open ${p.name}`,
       go: open(p),
       who: [p],
@@ -593,7 +589,7 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
   return out.slice(0, 3);
 }
 
-const COLS: { id: string; name: string; tip?: string; how?: Axis["id"]; num?: boolean }[] = [
+const COLS: { id: string; name: string; tip?: string; how?: string; num?: boolean }[] = [
   { id: "name", name: "Person" },
   { id: "spend", name: "List price", num: true, tip: TIPS.spend },
   { id: "sessions", name: "Sessions", num: true, tip: TIPS.sessions },
@@ -627,14 +623,14 @@ function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: Vi
     };
   });
   const key = ({ p, s, v }: (typeof rows)[number]): number | string | null =>
-    by === "name" ? p.name : by === "spend" ? v : by === "plan" ? (planOf(p, view.on.harness)?.used ?? null) : by === "last" ? p.lastAt : s[by as "sessions" | "merged" | "kept" | "green" | "stepped"];
+    by === "name" ? p.name : by === "spend" ? v : by === "plan" ? (planOf(p, view.on.harness)?.used ?? null) : by === "last" ? p.lastAt : by === "sessions" || by === "merged" ? s[by] : (s.figures[by] ?? null);
   // Someone with no figure comes last, whichever way it is sorted.
   const sorted = [...rows].sort((x, y) => {
     const [a, z] = [key(x), key(y)];
     if (a == null || z == null) return a === z ? 0 : a == null ? 1 : -1;
     return (a < z ? -1 : a > z ? 1 : 0) * (down ? -1 : 1);
   });
-  const rate = (x: number | null, say: (v: number) => string, weak: boolean) => (
+  const rate = (x: number | null | undefined, say: (v: number) => string, weak: boolean) => (
     <td className={`tu-n${x != null && weak ? " tu-weak" : ""}`}>{x == null ? <i className="tu-few">too few</i> : say(x)}</td>
   );
   return (
@@ -658,7 +654,7 @@ function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: Vi
                       {on && (down ? " ↓" : " ↑")}
                     </button>
                     {c.how ? (
-                      <HowTip id={c.how} name={c.name} />
+                      <HowTip m={metric(c.how)} name={c.name} />
                     ) : (
                       c.tip && <InfoTip label={`About ${c.name}`}>{c.id === "spend" && unit === "tokens" ? TIPS.tokens : c.tip}</InfoTip>
                     )}
@@ -711,9 +707,9 @@ function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: Vi
                   </td>
                   <td className="tu-n">{n0(s.sessions)}</td>
                   <td className="tu-n">{n0(s.merged)}</td>
-                  {rate(s.kept, pc, (s.kept ?? 1) < 0.6)}
-                  {cols.some((c) => c.id === "green") && rate(s.green, pc, (s.green ?? 1) < 0.5)}
-                  {rate(s.stepped, (x) => x.toFixed(2), stepsInMore(s, mid))}
+                  {rate(s.figures.kept, pc, (s.figures.kept ?? 1) < 0.6)}
+                  {cols.some((c) => c.id === "green") && rate(s.figures.green, pc, (s.figures.green ?? 1) < 0.5)}
+                  {rate(s.figures.stepped, (x) => x.toFixed(2), stepsInMore(s, mid))}
                   {cols.some((c) => c.id === "plan") && (
                     <td className="tu-n tu-c-plan">
                       {p.plans
@@ -825,16 +821,16 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
               </span>
             </div>
             <div>
-              <b className="tu-big">{t.perPr == null ? "—" : usd(t.perPr)}</b>
+              <b className="tu-big">{t.figures.perPr == null ? "—" : usd(t.figures.perPr)}</b>
               <span className="tu-named">
                 {t.noPrice ? "cost not fully known" : t.costed < active ? `each at list price, for the ${t.costed} people fully counted` : "each, at list price"}
-                <HowTip id="perPr" name="list price per merged PR" sides={[{ ...t, name: "Here" }]} />
+                <HowTip m={metric("perPr")} name="list price per merged PR" sides={[{ ...t, name: "Here" }]} />
               </span>
             </div>
           </div>
-          <Meter label="Went well" s={t} id="well" was={t0?.well} say={pc} />
-          <Meter label="Kept, not undone" s={t} id="kept" was={t0?.kept} say={pc} />
-          {t.green != null && <Meter label="CI green first time" s={t} id="green" was={t0?.green} say={pc} />}
+          <Meter s={t} id="well" was={t0} />
+          <Meter s={t} id="kept" was={t0} />
+          {t.figures.green != null && <Meter s={t} id="green" was={t0} />}
         </div>
         {b.people.some((p) => p.plans.length) ? (
           <Plans b={b} agent={v.on.harness} />
@@ -850,15 +846,15 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
               </span>
             </div>
             <div>
-              <b className="tu-big">{t.stepped == null ? "—" : t.stepped.toFixed(2)}</b>
+              <b className="tu-big">{t.figures.stepped == null ? "—" : t.figures.stepped.toFixed(2)}</b>
               <span className="tu-named">
                 times stepped in, each
-                <HowTip id="stepped" name="stepping in" sides={[{ ...t, name: "Here" }]} />
+                <HowTip m={metric("stepped")} name="stepping in" sides={[{ ...t, name: "Here" }]} />
               </span>
             </div>
           </div>
-          <Meter label="Failed tool calls" s={t} id="errors" was={t0?.errors} say={pc1} up={false} />
-          <Meter label="Repeated lookups" s={t} id="again" was={t0?.again} say={pc} up={false} />
+          <Meter s={t} id="errors" was={t0} />
+          <Meter s={t} id="again" was={t0} />
           {f.model != null && <p className="tu-small">A session can use several models, so how it went isn&apos;t split by one.</p>}
         </div>
         )}
@@ -972,32 +968,14 @@ export function TeamUsage({ sel }: { sel: Selection }) {
 
 /* ---------- A person ---------- */
 
-type Figure = { id: keyof Side; name: string; say: (v: number) => string; up: boolean; axis: Axis };
-const FIGURE_NAMES: Record<Axis["id"], [string, (v: number) => string]> = {
-  well: ["Went well", pc],
-  kept: ["Kept, not undone", pc],
-  green: ["CI green first time", pc],
-  rounds: ["Review rounds per PR", (v) => v.toFixed(1)],
-  perPr: ["List price per merged PR", usd],
-  errors: ["Failed tool calls", pc1],
-  stepped: ["Stepped in per session", (v) => v.toFixed(2)],
-  again: ["Repeated lookups", pc],
-};
-const FIGURES: Figure[] = ALL_AXES.map((x) => ({
-  id: x.id,
-  name: FIGURE_NAMES[x.id][0],
-  say: FIGURE_NAMES[x.id][1],
-  up: x.hi > x.lo,
-  axis: x,
-}));
 /** How long a figure's bar is: longer is better, on the spider chart's scale. */
-const barOf = (m: Figure, s: Side) => along(m.axis, s) ?? 0;
+const barOf = (m: Metric, s: Side) => along(m, s) ?? 0;
 
 /** A person's figures beside another's, or the team's middle; alone where there is neither. */
 function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you: string; vs: boolean; on: string | null; setOn: (id: string | null) => void }) {
   // One nobody here has, or that everyone has alike, says nothing.
   const { telling } = useContext(CornersOf);
-  const rows = FIGURES.filter((m) => telling.includes(m.axis) && (a[m.id] != null || other?.[m.id] != null));
+  const rows = METRICS.filter((m) => telling.includes(m) && (a.figures[m.id] != null || other?.figures[m.id] != null));
   return (
     <div className={`tu-hh${other ? "" : " tu-hh-solo"}`} role="table" aria-label={vs ? "Head to head" : other ? "Against the team median" : "Your figures"}>
       <div className="tu-hh-h" role="row">
@@ -1008,18 +986,18 @@ function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you:
         {other && <span role="columnheader">{other.name}</span>}
       </div>
       {rows.map((m) => {
-        const x = a[m.id] as number | null;
-        const y = (other?.[m.id] ?? null) as number | null;
-        const win = x == null || y == null || m.say(x) === m.say(y) ? 0 : x > y === m.up ? 1 : 2;
+        const x = a.figures[m.id] ?? null;
+        const y = other?.figures[m.id] ?? null;
+        const win = x == null || y == null || sayOf(m, x) === sayOf(m, y) ? 0 : x > y === m.best > m.worst ? 1 : 2;
         return (
           <div key={m.id} role="row" className={`tu-hh-r${on === m.id ? " tu-on" : ""}`} onMouseEnter={() => setOn(m.id)} onMouseLeave={() => setOn(null)}>
             <span role="cell" className={win === 1 ? "tu-win" : ""}>
-              {x == null ? "—" : m.say(x)}
+              {x == null ? "—" : sayOf(m, x)}
             </span>
             <span role="cell" className="tu-hh-m">
               <span className="tu-named">
                 {m.name}
-                <HowTip id={m.axis.id} name={m.name} sides={other && vs ? [a, other] : [a]} median={!!other && !vs} />
+                <HowTip m={m} sides={other && vs ? [a, other] : [a]} median={!!other && !vs} />
               </span>
               <span className="tu-hh-b">
                 <span>
@@ -1034,7 +1012,7 @@ function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you:
             </span>
             {other && (
               <span role="cell" className={win === 2 ? "tu-win" : ""}>
-                {y == null ? "—" : m.say(y)}
+                {y == null ? "—" : sayOf(m, y)}
               </span>
             )}
           </div>
@@ -1066,20 +1044,20 @@ function Summary({ a, mid, own, v }: { a: Side; mid?: Side; own?: boolean; v: Vi
     return mine == null || theirs == null ? [] : [{ x, gap: mine - theirs }];
   }).sort((p, q) => q.gap - p.gap);
   const [best, worst] = [gaps[0], gaps[gaps.length - 1]];
-  const against = (x: Axis) => `(${x.say(a[x.id]!)}, team ${x.say(mid[x.id]!)})`;
+  const against = (x: Metric) => `(${sayUnit(x, a.figures[x.id]!)}, team ${sayUnit(x, mid.figures[x.id]!)})`;
   if (!best || !worst) return <p className="tu-sum">Too few teammates have enough work for a team median.</p>;
   return (
     <p className="tu-sum">
       {best.gap > 0.02 ? (
         <>
-          {own ? "You're" : `${a.name} is`} furthest ahead of the team median on <b>{best.x.name}</b> {against(best.x)}.
+          {own ? "You're" : `${a.name} is`} furthest ahead of the team median on <b>{best.x.corner!.name}</b> {against(best.x)}.
         </>
       ) : (
         <>{own ? "You're" : `${a.name} is`} close to or under the team median throughout.</>
       )}{" "}
       {worst.gap < -0.02 ? (
         <>
-          Furthest behind on <b>{worst.x.name}</b> {against(worst.x)}.
+          Furthest behind on <b>{worst.x.corner!.name}</b> {against(worst.x)}.
         </>
       ) : (
         "Nowhere clearly behind it."
@@ -1157,7 +1135,7 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
   const other = vs && sideOf(vs.name, [vs], f, b);
   // Only an admin is answered with others to be measured against.
   const mid = useMemo(() => (b.of !== "you" ? medianOf(b.people.map((x) => sideOf(x.name, [x], f, b))) : undefined), [b, f]);
-  const known = mid && FIGURES.some((m) => mid[m.id] != null) ? mid : undefined;
+  const known = mid && METRICS.some((m) => mid.figures[m.id] != null) ? mid : undefined;
   const whole = (x: Person): number[] => {
     const d = new Array<number>(b.days).fill(0);
     for (const s of seriesOf([x], "person", f, unit, b)) s.days.forEach((n, k) => (d[k]! += n));
