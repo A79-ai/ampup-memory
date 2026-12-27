@@ -26,6 +26,13 @@ export function refOf(source: string): { ref: string; url?: string } {
           ? `https://gitlab.com/${gh[2]}/-/merge_requests/${gh[3]}`
           : `https://github.com/${gh[2]}/pull/${gh[3]}`,
     };
+  // A git commit read from a GitHub remote (`git:OWNER/REPO@SHA`); local-only repos (`git:DIRNAME@SHA`) get no link.
+  const commit = /^git:([^/@\s]+\/[^/@\s]+)@([0-9a-f]{7,40})$/i.exec(source);
+  if (commit)
+    return {
+      ref: `${commit[1]}@${commit[2]!.slice(0, 7)}`,
+      url: `https://github.com/${commit[1]}/commit/${commit[2]}`,
+    };
   // A Linear ticket, as its reader names it (`linear:<workspace url key>/<KEY-N>`).
   const lin = /^linear:([A-Za-z0-9_-]+)\/([A-Za-z][A-Za-z0-9]*-\d+)$/.exec(
     source,
