@@ -6486,6 +6486,10 @@ pub async fn forget_user(
             // them gone: `local_usage` checks the directory again once it has written).
             store.forget_usage_days(&ns, &user).await?;
         }
+        #[cfg(debug_assertions)]
+        if crate::settings::test("stop_forget").is_some_and(|w| w == "last") {
+            anyhow::bail!("stopped before the tombstone (stop_forget)");
+        }
         let detail = serde_json::to_string(&total)?;
         let tomb = store
             .append_directory_with(|dir| {

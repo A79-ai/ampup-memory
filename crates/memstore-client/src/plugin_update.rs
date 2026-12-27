@@ -177,6 +177,36 @@ pub fn notice() -> Option<String> {
     })
 }
 
+/// Once a week, to a person signed in to memory whose AmpUp Gateway plugin isn't signed in: the same sign-in covers it.
+pub fn gateway_notice() -> Option<String> {
+    let me = crate::client::Credentials::load(None).ok()??;
+    // A key, or an org's own provider, can't sign in to Gateway.
+    if crate::local::personal() || me.api_key.is_some() || me.org().is_some() {
+        return None;
+    }
+    let age = |p: &PathBuf| p.metadata().ok()?.modified().ok()?.elapsed().ok();
+    let file = crate::naming::home_dir()?.join(".ampup/gateway/session.json");
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok()?;
+    let busy = s["device_code"].is_string() && s["expires"].as_u64()? > now();
+    // Gateway empties the file while it renews, which it often does as a session starts.
+    if busy
+        || s["access_token"].is_string()
+        || s["refresh_token"].is_string()
+        || age(&file)? < Duration::from_secs(60)
+    {
+        return None;
+    }
+    let told = crate::client::config_dir().join("gateway-notice");
+    if age(&told).is_some_and(|a| a.as_secs() < 7 * DAY) {
+        return None;
+    }
+    std::fs::write(told, "").ok()?;
+    Some(
+        "AmpUp Gateway is installed but not signed in. Run /ampup-memory:login once to use your team's connectors."
+            .into(),
+    )
+}
+
 /// For the status report: the version waiting, and when it installs.
 pub fn pending() -> Option<String> {
     let (latest, told) = waiting()?;

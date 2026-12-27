@@ -31,7 +31,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Sign in to a server as yourself and add a context for an org (and team) there: the one you're in, or
-    /// one you choose; in none yet, name the org to ask to join (its admins are emailed to approve)
+    /// one you choose; in none yet, name the org to ask to join (its admins are emailed to approve).
+    ///
+    /// Browser sign-in also signs you in to AmpUp Gateway if its plugin has started here and your org uses it.
     Join {
         /// The memory's server, or an org's page on its console (`…/o/<org>`, which names the org too). Unnamed:
         /// AMPUP_MEMORY_URL, else the plugin's own

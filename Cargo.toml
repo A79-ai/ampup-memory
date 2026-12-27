@@ -82,6 +82,7 @@ hyper-util = { version = "0.1.21", features = ["tokio", "client-legacy", "http1"
 # from ACME or its own local CA, and the LAN addresses that CA's leaf names.
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query"] }
 hex = "0.4.3"
+hostname = "0.4"
 # OTLP/HTTP protobuf traces (crates/memstore/src/otel.rs): the prost lance already builds, its messages declared there.
 prost = "0.14.4"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
