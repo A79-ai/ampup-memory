@@ -2622,8 +2622,11 @@ fn forgotten_as<'a>(
     author: &str,
 ) -> Option<&'a str> {
     let theirs = |by: &HashSet<String>| by.contains(&directory::user_id(author));
-    if let Some((of, by)) = sessions.get_key_value(conversation) {
-        return theirs(by).then_some(of);
+    // Forgotten by someone else alone, it says nothing of theirs.
+    if let Some((of, by)) = sessions.get_key_value(conversation)
+        && theirs(by)
+    {
+        return Some(of);
     }
     let session = conversation
         .strip_prefix(SESSION_DOCUMENTS)
