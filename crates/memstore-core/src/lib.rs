@@ -3403,6 +3403,7 @@ impl Vis {
             // The sources of versions a newer one replaced: what their readers lose is told apart from the rest
             // ([`Vis::source_acls`]), so a version's readers changed is built for.
             let replaced: HashSet<&String> = self.superseded.values().collect();
+            let mut redated: HashSet<&String> = HashSet::new();
             for ((b, i), e) in again.iter().zip(&ids) {
                 // A record this state serves, its rows naming no conversation (a server from before they did wrote it),
                 // and a row since, its commit on main or not yet, that names one forgotten before: a build hides it.
@@ -3437,20 +3438,22 @@ impl Vis {
                     Some(h)
                         if h.but_time() == says.but_time()
                             && !says.source.starts_with(conflicts::SOURCE)
-                            && !self.revived.contains_key(e) => {}
+                            && !self.revived.contains_key(e) =>
+                    {
+                        redated.insert(e);
+                    }
                     // The same record sent with other readers, after every row of it this state holds: a build
-                    // reads it under the new ACL, and nothing else of it. Only a current episode of no document,
-                    // merge, record of a conflict or replaced source: what each of those holds of its readers
-                    // apart from its ACL is built for.
+                    // reads it under the new ACL, and nothing else of it. A document's version stays where it is
+                    // among the document's versions, its time and document being what they were. Only a current
+                    // episode, and no merge, record of a conflict or version of a replaced source: what each of
+                    // those holds of its readers apart from its ACL is built for.
                     Some(h)
                         if reacl
                             && h.but_acl() == says.but_acl()
                             && held_at.is_some_and(|at| recorded_at(b, *i) > at)
-                            && says.document.is_none()
                             && !says.source.starts_with(conflicts::SOURCE)
                             && !says.source.starts_with(MERGE_SOURCE)
                             && !replaced.contains(&says.source)
-                            && !self.documents.of.contains_key(e)
                             && !self.revived.contains_key(e)
                             && !self.superseded.contains_key(e)
                             && !self.released.contains_key(e)
@@ -3460,6 +3463,11 @@ impl Vis {
                     }
                     _ => return Err(WRITTEN_AGAIN),
                 }
+            }
+            // Both at once: which row is newest says a document's version's time.
+            if (redated.iter()).any(|e| reacled.contains(*e) && self.documents.of.contains_key(*e))
+            {
+                return Err(WRITTEN_AGAIN);
             }
             rewritten.extend(ids.into_iter().filter(|e| !reacled.contains(e)));
         }
@@ -3952,9 +3960,10 @@ impl Vis {
                 .collect(),
         );
         new_acls.retain(|e, _| !hidden.contains(e));
-        // Documents hold every committed version, hidden or not; the last row naming one says its document.
+        // Documents hold every committed version, hidden or not; the last row naming one says its document. One read
+        // under a new ACL is held already, and only its readers changed.
         let (mut versions, mut newest) = (HashMap::new(), HashMap::new());
-        for r in &rows {
+        for r in rows.iter().filter(|r| !added.reacled.contains(&r.0)) {
             if let Some(d) = &r.2 {
                 Documents::keep(
                     &mut versions,
