@@ -85,7 +85,7 @@ pub struct Unnamed {
     pub over_a_quarter: usize,
     /// The files [`Store::delete_unnamed`] would take, whether or not it is on: at most these, as it looks at each
     /// table and its catalog again first.
-    pub would_delete: Share,
+    pub would_delete: WouldDelete,
     /// Those it would take but for the tables with too many unnamed ([`FEW`]), which it leaves whole.
     pub left_over_a_quarter: LeftWhole,
 }
@@ -104,6 +104,15 @@ impl Share {
             self.bytes += f.bytes;
         }
     }
+}
+
+/// The files the delete would take, in all and by table.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct WouldDelete {
+    #[serde(flatten)]
+    pub share: Share,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tables: BTreeMap<String, Share>,
 }
 
 /// The files of tables left whole, and which tables.
@@ -355,7 +364,15 @@ impl Unnamed {
             }
             Ok(Ok((t, left))) => {
                 match left.left_whole() {
-                    None => self.would_delete.add(&left),
+                    None => {
+                        self.would_delete.share.add(&left);
+                        let mut of = Share::default();
+                        of.add(&left);
+                        if of.files > 0 {
+                            let name = ident.name().to_string();
+                            self.would_delete.tables.insert(name, of);
+                        }
+                    }
                     Some(TOO_MANY) => {
                         self.left_over_a_quarter.share.add(&left);
                         let name = ident.name().to_string();
