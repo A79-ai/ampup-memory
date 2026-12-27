@@ -1,5 +1,5 @@
 //! Messages appended to a person's own session, for any app: `POST /turns` numbers and keeps them, `POST /turns/forget`
-//! forgets one, or all of a session's with its transcript.
+//! forgets one, or everything kept of the conversation.
 //!
 //! **The record** is of the same kind as a transcript's parts ([`crate::transcripts`]): episodes of the author's own,
 //! under the same source, so what keeps, hides, ages out, exports and erases those does the same with these, and only
@@ -26,7 +26,10 @@
 //! that cites one of them goes with it. A whole session's forget is one commit that leaves a [`marker`] no one reads:
 //! by it no reader sees any message or part of the session, not even what lands after it
 //! ([`memstore_core::SESSION_FORGOTTEN`]), both this route and `/transcripts` refuse what is sent of it from then on,
-//! and a purge deletes its text.
+//! and a purge deletes its text. What the hooks keep of the same conversation goes by the marker too ([`Kept`]): the
+//! server's sessions in it ([`crate::sessions`]), their conversation, record and row, and the hook's note. They answer
+//! what is sent later as forgotten and keep none of it, and still advise. The marker is its author's: another person's
+//! session of the same id is as it was.
 //!
 //! **Where an append is stored** is [`Record::read`]'s and [`Record::land`]'s to say, and nothing else's here.
 
@@ -902,10 +905,10 @@ pub(crate) async fn forgotten_since(
     forgotten(store, &pinned, who, app, session).await
 }
 
-/// `POST /turns/forget`: forgets message `seq` of the caller's session, or with none all of its messages and transcript:
-/// the blocks appended here, the parts sent to `/transcripts` and a Claude Code session's OpenTelemetry copies. Not what
-/// the hooks keep of it as a session of the server's own ([`crate::sessions`]: its conversation, its end's record, its
-/// row) nor their note of it. Committed when it answers: no version of what held a forgotten message is read again, nor a
+/// `POST /turns/forget`: forgets message `seq` of the caller's session, or with none everything kept of the conversation:
+/// the blocks appended here, the parts sent to `/transcripts`, a Claude Code session's OpenTelemetry copies, and what the
+/// hooks keep of it as sessions of the server's own ([`crate::sessions`]: the conversation, the end's record, the row) with
+/// their note of it. What was learned from it stays, and what its author asked to be remembered. Committed when it answers: no version of what held a forgotten message is read again, nor a
 /// fact that cites one, and neither it nor any message or part of a forgotten session is kept again. `copies_of`: who
 /// the OpenTelemetry copies must name to be theirs (none: whoever, on a server with one caller). `{forgotten: false}`
 /// where the caller has no such session or message.
@@ -929,8 +932,10 @@ pub async fn forget(
     let what = seq.map_or(What::Session(signed), What::Message);
     let forgotten = take(store, scope, who, copies_of, (&app, &session), what).await?;
     let mut v = json!({"app": app, "session_id": session, "forgotten": forgotten});
-    if let Some(seq) = seq {
-        v["seq"] = json!(seq);
+    match seq {
+        Some(seq) => v["seq"] = json!(seq),
+        None if forgotten => v["why"] = json!(crate::sessions::FORGOTTEN_WHOLE),
+        None => {}
     }
     Ok(v)
 }
@@ -983,7 +988,11 @@ async fn take(
     };
     for _ in 0..FORGET_TRIES {
         let record = Record::read(store, scope, who, app, session).await?;
-        if record.docs.is_empty() {
+        let kept = match what {
+            What::Session(_) => Kept::read(store, scope, &record.pinned, who, app, session).await?,
+            _ => Kept::default(),
+        };
+        if record.docs.is_empty() && kept.sessions.is_empty() && kept.rows.is_empty() {
             return Ok(false);
         }
         let now = crate::now_micros();
@@ -997,13 +1006,21 @@ async fn take(
             What::Session(signed) => {
                 // Whatever lands meanwhile goes too, by what says the session was forgotten.
                 same = Same::Nothing;
-                let source = record.source(signed, app, session, None);
-                let mut e =
-                    Episode::sourced(&source, b"Its author forgot this session.", &[FORGOTTEN])
-                        .version_of(&marker(app, session))
-                        .without_text_index();
-                e.occurred_at = now;
-                (vec![e], record.narrowed(|_| true))
+                let says = |name: &str| {
+                    let source = record.source(signed, app, name, None);
+                    let mut e =
+                        Episode::sourced(&source, b"Its author forgot this session.", &[FORGOTTEN])
+                            .version_of(&marker(app, name))
+                            .without_text_index();
+                    e.occurred_at = now;
+                    e
+                };
+                // A session whose row this server still holds is lost with it if it stops, and with the row, which
+                // conversation the session ran in: its own id says so too, and its next call opens nothing.
+                let held = kept.sessions.iter();
+                let held = held.filter_map(|id| crate::sessions::held_as(store, scope, id));
+                let write = held.chain([session]).map(says).collect();
+                (write, record.narrowed(|_| true))
             }
             What::Message(_) | What::Block(_) => {
                 let (first, seqs) = match what {
@@ -1059,17 +1076,115 @@ async fn take(
                     .filter_map(unread),
             );
         }
+        // Each says what conversation it is of from here on, where it was kept before records did: a purge goes by it.
+        let of = || Some(kept.of.clone());
+        let kept_rows = kept.rows.iter().filter_map(unread);
+        narrowed.extend(kept_rows.map(|e| e.in_conversation(of())));
         if write.is_empty() && narrowed.is_empty() {
+            // Asked again: what a server that stopped after the last one left to do.
+            kept.settle(store, scope, who, copies_of.is_none()).await?;
             return Ok(true);
         }
         match record
             .land(store, who, &write, &narrowed, same, None)
             .await?
         {
-            Checked::Committed => return Ok(true),
+            Checked::Committed => {
+                kept.settle(store, scope, who, copies_of.is_none()).await?;
+                return Ok(true);
+            }
             Checked::Refused => return Err(gone(who)),
             Checked::Changed => wait(0).await,
         }
     }
     Err(Busy.into())
+}
+
+/// What the hooks keep of a conversation beside its transcript.
+#[derive(Default)]
+struct Kept {
+    /// The conversation, as its records name it.
+    of: String,
+    /// The server's sessions of it, by id.
+    sessions: HashSet<String>,
+    /// The records of those sessions and the hook's notes of the conversation, with what each note's writer was served.
+    rows: Vec<Episode>,
+    notes: Vec<String>,
+}
+
+impl Kept {
+    /// `who`'s, of the conversation `session` in `app`, as `pinned` has it.
+    async fn read(
+        store: &Store,
+        scope: &Scope,
+        pinned: &Session,
+        who: &Principal,
+        app: &str,
+        session: &str,
+    ) -> Result<Kept> {
+        let of = format!("{PREFIX}{app}/{session}");
+        let sessions = crate::sessions::sessions_in(store, scope, who.user(), &of).await?;
+        let note = |s: &str| {
+            crate::own_source(s).is_some_and(|(a, own)| {
+                user_id(a) == user_id(who.user())
+                    && crate::keep::conversation_noted(own) == Some((app, session))
+            })
+        };
+        let vis = pinned.vis();
+        let found = store
+            .current_episodes_seen_where(scope, vis, |s, _| {
+                note(s) || crate::sessions::is_record_of(s, who.user(), &sessions)
+            })
+            .await?;
+        let notes: Vec<String> = found
+            .values()
+            .filter(|e| note(&e.source))
+            .map(|e| e.episode_id.clone())
+            .collect();
+        let served: HashSet<String> = notes
+            .iter()
+            .flat_map(|id| crate::echo::versions(vis, id))
+            .collect();
+        let mut rows: Vec<Episode> = found.into_values().collect();
+        if !served.is_empty() {
+            let of_note = |s: &str, _: Option<&str>| crate::echo::is_theirs(s, who.user());
+            let found = store
+                .current_episodes_seen_where(scope, vis, of_note)
+                .await?;
+            rows.extend(
+                found
+                    .into_values()
+                    .filter(|e| served.contains(&e.episode_id)),
+            );
+        }
+        Ok(Kept {
+            of,
+            sessions,
+            rows,
+            notes,
+        })
+    }
+
+    /// Once it is forgotten: the training log lets go of the calls that read it, and its author's profile of what its
+    /// notes gave it. What a server holds of it is written without it ([`crate::sessions`]).
+    async fn settle(&self, store: &Store, scope: &Scope, who: &Principal, one: bool) -> Result<()> {
+        if self.of.is_empty() {
+            return Ok(());
+        }
+        // An answer kept from a read that listed its sessions is never given again.
+        crate::count_lost(&scope.namespace());
+        for id in &self.sessions {
+            crate::sessions::unlog(scope, id).await;
+        }
+        for e in &self.rows {
+            let id = &e.episode_id;
+            if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", id).await {
+                eprintln!("training log: not purged of episode {id}: {e:#}");
+            }
+        }
+        for id in &self.notes {
+            crate::profile::forgotten(store, scope, who.user(), one, id).await?;
+        }
+        Ok(())
+    }
 }

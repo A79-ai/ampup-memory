@@ -2780,14 +2780,17 @@ impl Store {
         self.sweep_rewrites(ns).await?;
         let Picked {
             gone,
+            sessions,
+            names,
             released,
             left,
         } = self.picked_in(ns, std::time::Duration::ZERO).await?;
+        self.mark_names(ns, names).await?;
         let waiting = released.waiting(&left);
         let facts = self
             .purgeable_lens_facts(ns, std::time::Duration::ZERO)
             .await?;
-        if gone.is_empty() && facts.is_empty() {
+        if gone.is_empty() && facts.is_empty() && sessions.is_empty() {
             // An earlier purge's rows went and its indexes didn't.
             dropping::finish_one(self, ns).await?;
             return Ok(waiting);
@@ -2795,7 +2798,10 @@ impl Store {
         let mut out = self
             .erase_in(
                 ns,
-                Erasure::of(gone).with_facts(facts).releasing(released),
+                Erasure::of(gone)
+                    .with_facts(facts)
+                    .with_sessions(sessions)
+                    .releasing(released),
                 &quiet,
             )
             .await?;
@@ -2918,9 +2924,10 @@ impl Store {
         }
         // What reached a session after its author forgot it is hidden by that alone, and goes with the rest of it. What
         // says it was forgotten stays.
-        let forgotten: HashSet<String> = crate::in_forgotten_sessions(&episodes, &settled)
-            .into_iter()
-            .collect();
+        let whole = crate::forgotten_sessions(&episodes, &|_, c| settled(c));
+        let (sessions, names) = self.forgotten_rows(ns, whole).await?;
+        let forgotten = crate::in_forgotten_sessions(&episodes, &settled);
+        let forgotten = crate::forgotten_versions(&episodes, &forgotten, &sessions);
         gone.extend(forgotten.iter().cloned());
         let retention = read(RETENTION).await?;
         let (now_policy, then_policy) = (
@@ -2959,6 +2966,8 @@ impl Store {
         again.retain(|id| stored.contains(id));
         Ok(Picked {
             gone: stored,
+            sessions,
+            names,
             released: Released {
                 ids: again,
                 landed,
@@ -2986,6 +2995,75 @@ impl Store {
             );
         }
         Ok(there.into_keys().collect())
+    }
+
+    /// The logged sessions of `ns` that ran in one of the conversations `forgotten` whole by their askers: each by its id
+    /// and asker, whichever of its rows names the conversation. And [`Picked::names`].
+    #[allow(clippy::type_complexity)]
+    async fn forgotten_rows(
+        &self,
+        ns: &str,
+        forgotten: crate::ForgottenSessions,
+    ) -> Result<(HashSet<(String, String)>, HashSet<(String, String)>)> {
+        let mut out = (HashSet::new(), HashSet::new());
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), QA_LOG.into());
+        if forgotten.is_empty() || !self.has_table(&ident).await? {
+            return Ok(out);
+        }
+        // A log from before sessions named their conversations has none of them.
+        let log = self.table(ns, QA_LOG).await?;
+        let columns = ["answer_id", "asker", "harness", "thread"];
+        let schema = log.metadata().current_schema();
+        if columns.iter().any(|c| schema.field_by_name(c).is_none()) {
+            return Ok(out);
+        }
+        for b in self.rows_now(ns, QA_LOG, Some(&columns)).await? {
+            let (ids, askers) = (strings(&b, "answer_id"), strings(&b, "asker"));
+            let (apps, of) = (
+                optional_strings(&b, "harness"),
+                optional_strings(&b, "thread"),
+            );
+            for (i, (id, asker)) in ids.into_iter().zip(askers).enumerate() {
+                let of = crate::conversation_of(apps[i].as_deref(), of[i].as_deref(), &id);
+                let whole = of.and_then(|c| crate::forgotten_as(&forgotten, &c, &asker));
+                let Some((app, _)) = whole.and_then(|of| of.rsplit_once('/')) else {
+                    continue;
+                };
+                let name = format!("{app}/{}", crate::named_session(&id).unwrap_or(&id));
+                if !crate::forgot(&forgotten, &name, &asker) {
+                    out.1.insert((name, asker.clone()));
+                }
+                out.0.insert((id, asker));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Forgets each of `names` ([`Picked::names`]) as the conversation it ran in was, committed before its rows go: a
+    /// step sent later by its id opens a session under that name, and nothing of it is kept.
+    async fn mark_names(&self, ns: &str, names: HashSet<(String, String)>) -> Result<()> {
+        let Some(scope) = crate::Scope::of_namespace(ns).filter(|_| !names.is_empty()) else {
+            return Ok(());
+        };
+        let marks: Vec<crate::Episode> = names
+            .iter()
+            .filter_map(|(name, asker)| {
+                let (app, id) = name.strip_prefix("transcripts/")?.split_once('/')?;
+                let source = format!(
+                    "mcp:remember_memory:{asker}:{}{app}::{id}",
+                    crate::TRANSCRIPT_SOURCE
+                );
+                let mark = crate::Episode::sourced(
+                    &source,
+                    b"Its author forgot this session.",
+                    &[crate::FORGOTTEN],
+                );
+                let doc = format!("{name}{}", crate::SESSION_FORGOTTEN);
+                Some(mark.version_of(&doc).without_text_index())
+            })
+            .collect();
+        self.commit(&scope, "memstore:purge", &marks, &[]).await?;
+        Ok(())
     }
 
     /// The data files the tables whose rows aren't commits of the ledger hold now ([`Released::files`]).
@@ -3203,15 +3281,21 @@ impl Store {
         let ns = scope.namespace();
         let Picked {
             gone,
+            sessions,
+            names,
             released,
             left,
         } = self.picked_in(&ns, grace).await?;
+        self.mark_names(&ns, names).await?;
         let waiting = released.waiting(&left);
         let facts = self.purgeable_lens_facts(&ns, grace).await?;
-        if gone.is_empty() && facts.is_empty() && left.is_empty() {
+        if gone.is_empty() && facts.is_empty() && left.is_empty() && sessions.is_empty() {
             return Ok(None);
         }
-        let mut erasure = Erasure::of(gone).with_facts(facts).releasing(released);
+        let mut erasure = Erasure::of(gone)
+            .with_facts(facts)
+            .with_sessions(sessions)
+            .releasing(released);
         erasure.counts.add(&waiting);
         Ok(Some(erasure))
     }
@@ -3827,6 +3911,11 @@ impl Store {
 #[derive(Default)]
 struct Picked {
     gone: HashSet<String>,
+    /// The logged sessions of conversations their askers forgot whole, by id and asker: every row of each goes.
+    sessions: HashSet<(String, String)>,
+    /// Those sessions as conversations of their own (`transcripts/<app>/<id>`), and whose: what a client that still
+    /// holds the id calls them by once the row that says which conversation it is of has gone ([`Store::mark_names`]).
+    names: HashSet<(String, String)>,
     released: Released,
     /// Those that stay whole for a later purge, their text put lately.
     left: HashSet<String>,
@@ -3995,6 +4084,8 @@ pub struct Erasure<'a> {
     /// Facts that go whatever they cite: a team lens's facts retracted with their team
     /// ([`Store::purgeable_lens_facts`]), whose episodes are the org's and stay.
     facts: HashSet<String>,
+    /// The logged sessions that go whatever they cite ([`Picked::sessions`]).
+    sessions: HashSet<(String, String)>,
     rows: Option<&'a RowsGone<'a>>,
     /// Those of `gone` that may be written again meanwhile.
     released: Released,
@@ -4047,6 +4138,7 @@ impl<'a> Erasure<'a> {
         Erasure {
             gone,
             facts: HashSet::new(),
+            sessions: HashSet::new(),
             rows: None,
             released: Released::default(),
             released_naming: HashSet::new(),
@@ -4096,7 +4188,7 @@ impl<'a> Erasure<'a> {
 
     /// Whether all it found waits for a later purge.
     pub fn takes_nothing(&self) -> bool {
-        self.gone.is_empty() && self.facts.is_empty()
+        self.gone.is_empty() && self.facts.is_empty() && self.sessions.is_empty()
     }
 
     /// A table was not rewritten: the episodes stay.
@@ -4120,6 +4212,12 @@ impl<'a> Erasure<'a> {
     /// And the facts `facts` names, whatever they cite.
     pub fn with_facts(mut self, facts: HashSet<String>) -> Self {
         self.facts = facts;
+        self
+    }
+
+    /// And every row of the logged sessions `sessions` names.
+    fn with_sessions(mut self, sessions: HashSet<(String, String)>) -> Self {
+        self.sessions = sessions;
         self
     }
 
@@ -4231,6 +4329,7 @@ impl<'a> Erasure<'a> {
             // quotes the code of the transcripts it was drawn from.
             QA_LOG => {
                 let (answers, again) = (&self.gone_answers, &self.released_answers);
+                let sessions = &self.sessions;
                 Some(Box::new(move |b, file| {
                     let before = old_file(QA_LOG, file);
                     let (ids, askers) = (strings(b, "answer_id"), strings(b, "asker"));
@@ -4242,8 +4341,12 @@ impl<'a> Erasure<'a> {
                                 .is_none_or(|g| g.replaced_by(&askers[i], &eps[i], by))
                         };
                         // One logged since the log was read may cite what goes too.
-                        let keep =
-                            !goes(&eps[i], before) && stands(answers) && (!before || stands(again));
+                        let forgotten = !sessions.is_empty()
+                            && sessions.contains(&(ids[i].clone(), askers[i].clone()));
+                        let keep = !forgotten
+                            && !goes(&eps[i], before)
+                            && stands(answers)
+                            && (!before || stands(again));
                         if keep {
                             stays(QA_LOG, file, i, &eps[i]);
                         }
