@@ -11834,7 +11834,7 @@ async fn nothing_begun_before_a_forget_is_saved_in_their_name_after_it() {
     for org in orgs
         .iter()
         .map(String::as_str)
-        .chain(["before", "after", "session", "kept"])
+        .chain(["before", "after", "last", "session", "kept"])
     {
         admin(
             a,
@@ -12078,10 +12078,12 @@ async fn nothing_begun_before_a_forget_is_saved_in_their_name_after_it() {
         assert_eq!(got.0, 200, "{}", got.1);
     }
 
-    // Stopped on either side of its mark, with a write of theirs held: nothing is left once it is run again.
+    // Stopped on either side of its mark, or before its last step, with a write of theirs held: nothing is left once it is
+    // run again.
     for (org, at) in [
         ("before", ";stop_forget=before"),
         ("after", ";stop_forget=after"),
+        ("last", ";stop_forget=last"),
     ] {
         make(org).await;
         std::fs::write(&rows, "").unwrap();
@@ -12090,6 +12092,12 @@ async fn nothing_begun_before_a_forget_is_saved_in_their_name_after_it() {
         stop(at);
         assert!(admin_as(a, ADMIN_KEY, forget(org)).await.0 >= 400, "{org}");
         stop("");
+        // Not forgotten until it is finished: a platform's user would be another member by then.
+        let forgotten = async || {
+            let dir = Directory::fresh(&Store::new(store.catalog())).await;
+            dir.unwrap().orgs[org].forgotten.contains("bea@acme.com")
+        };
+        assert!(!forgotten().await, "{org}: forgotten before it is finished");
         std::fs::remove_file(&rows).unwrap();
         if org == "after" {
             // Until it is over, what another begins to write of them is refused too.
@@ -12106,9 +12114,10 @@ async fn nothing_begun_before_a_forget_is_saved_in_their_name_after_it() {
         let (status, said) = held.await.unwrap();
         assert_eq!(status == 200, org == "before", "{org}: {status} {said}");
         admin(a, forget(org)).await;
+        assert!(forgotten().await, "{org}");
         for word in ["xqheld", "xqfirst"]
             .iter()
-            .filter(|w| **w == "xqheld" || org == "after")
+            .filter(|w| **w == "xqheld" || org != "before")
         {
             let left = files_with(dir.path(), word);
             assert!(
