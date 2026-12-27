@@ -219,7 +219,7 @@ async fn of(
     );
     anyhow::ensure!(
         marks.contains(&r.marked),
-        "the record of rewrite {id} is of an index since built again"
+        "the record of rewrite {id} is of another index or a later version of it (its mark is missing)"
     );
     anyhow::ensure!(
         at.0 == r.at.0 && at.1 >= r.at.1,
