@@ -1576,7 +1576,7 @@ pub async fn serve_with(
                             Ok(n) => eprintln!(
                                 "dream: {n} decisions in {scope} waited {days} days for review and applied"
                             ),
-                            Err(e) => eprintln!("dream: waited decisions in {scope} not looked at: {e:#}"),
+                            Err(e) => eprintln!("dream: a look at the waited decisions in {scope} ended: {e:#}"),
                         }
                     }
                 }
