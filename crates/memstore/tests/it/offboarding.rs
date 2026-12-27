@@ -13986,3 +13986,160 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
         assert_eq!(without(&id, tag).await, (false, None));
     }
 }
+
+/// A person's dismissal of a decision wins over its being applied, by a person or for having waited, on another server:
+/// whichever of the two is held once it read the decision, before what it writes lands, while the other lands, or both
+/// wait on one server to be committed together. What is applied beside it is applied all the same. A dismissal of which
+/// only the review landed, as a server of before writes it first, keeps it from being applied too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_dismissed_as_another_server_applies_it_stays_dismissed() {
+    if !crate::own_process(
+        "offboarding::a_decision_dismissed_as_another_server_applies_it_stays_dismissed",
+    ) {
+        return;
+    }
+    let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    let acme = Scope::org("acme").unwrap();
+    let alice = id_token(&issuer, "alice@acme.com");
+    let catalog = store.catalog();
+    let slow = sends_again(&catalog, &store);
+    let held = servers(&store, &issuer, vec![slow.clone()]).await.remove(0);
+    let ask = |server: &str, op: &'static str, id: &str| {
+        let (url, alice) = (format!("{server}/admin"), alice.clone());
+        let req = json!({"op": op, "org": "acme", "view": "org", "id": id});
+        async move { crate::isolation::post(&url, &alice, &req).await }
+    };
+    let decisions = || async {
+        let (status, body) = ask(&s, "dream_decisions", "").await;
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["result"]["decisions"].as_array().unwrap().clone()
+    };
+    let mut seen = vec![];
+    for (n, (who, held_is)) in [
+        ("person", "apply"),
+        ("person", "dismiss"),
+        ("wait", "apply"),
+        ("wait", "dismiss"),
+        ("person", "both"),
+        ("person", "apply, a review"),
+        ("wait", "apply, a review"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Two decisions wait: the first is dismissed.
+        let things = 10 * n + 10..10 * n + 12;
+        crate::access_flow::endings_waiting(&store, things.clone()).await;
+        let of = |i: usize, ds: &[Value]| {
+            let name = format!("\"thing-{i}\"");
+            ds.iter().find(|d| d.to_string().contains(&name)).cloned()
+        };
+        let up = Instant::now();
+        let id = loop {
+            let ds = decisions().await;
+            if let (Some(d), Some(_)) = (of(things.start, &ds), of(things.start + 1, &ds)) {
+                break d["id"].as_str().unwrap().to_string();
+            }
+            assert!(up.elapsed() < Duration::from_secs(30), "{ds:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let (reached, at) = tokio::sync::oneshot::channel();
+        let (go, wait) = tokio::sync::oneshot::channel();
+        let ns = NamespaceIdent::new(acme.namespace());
+        let hold = Held {
+            ns,
+            reached,
+            go: wait,
+        };
+        *slow.late.lock().unwrap() = Some((memstore::EPISODES, 1, hold));
+        let apply = |server: String, catalog: Arc<dyn Catalog>| {
+            let (acme, req) = (acme.clone(), ask(&server, "apply_dream_decision", &id));
+            async move {
+                match who {
+                    "person" => drop(req.await),
+                    _ => {
+                        use memstore::server::dream_review::apply_waited;
+                        let n = apply_waited(&Store::new(catalog), &acme, 0).await;
+                        n.unwrap();
+                    }
+                }
+            }
+        };
+        let dismiss = |server: &str, id: &str| {
+            let req = ask(server, "dismiss_dream_decision", id);
+            async move {
+                let (status, body) = req.await;
+                assert_eq!(status, 200, "{body}");
+            }
+        };
+        let other = things.start + 1;
+        let first = match held_is {
+            "dismiss" => tokio::spawn(dismiss(&held, &id)),
+            // What both wait behind.
+            "both" => {
+                let id = of(other, &decisions().await).unwrap()["id"].clone();
+                tokio::spawn(dismiss(&held, id.as_str().unwrap()))
+            }
+            _ => tokio::spawn(apply(held.clone(), slow.clone())),
+        };
+        tokio::time::timeout(Duration::from_secs(60), at)
+            .await
+            .expect("the first is written")
+            .unwrap();
+        let mut both = vec![];
+        match held_is {
+            "apply" => dismiss(&s, &id).await,
+            "dismiss" => apply(s.clone(), catalog.clone()).await,
+            "both" => {
+                both.push(tokio::spawn(dismiss(&held, &id)));
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                both.push(tokio::spawn(apply(held.clone(), slow.clone())));
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+            _ => {
+                use memstore::dream::{REVIEW_SOURCE, REVIEWED};
+                let record = store.current_episodes(&acme).await.unwrap()[&id].clone();
+                let review = Episode::sourced(REVIEW_SOURCE, br#"{"action":"dismiss"}"#, &["*"])
+                    .version_of(&format!("{REVIEWED}{}", record.document.unwrap()));
+                store
+                    .commit_derived(&acme, "alice@acme.com", &[review], &[], &[], &[])
+                    .await
+                    .unwrap();
+            }
+        }
+        go.send(()).unwrap();
+        first.await.unwrap();
+        for t in both {
+            t.await.unwrap();
+        }
+        // As the server lists them, once it read what the other wrote.
+        let should = match (who, held_is) {
+            (_, "both") => ("dismissed", "dismissed"),
+            ("wait", "apply, a review") => ("waiting", "applied"),
+            (_, "apply, a review") => ("waiting", "waiting"),
+            ("wait", _) => ("dismissed", "applied"),
+            _ => ("dismissed", "waiting"),
+        };
+        let up = Instant::now();
+        let (one, two) = loop {
+            let ds = decisions().await;
+            let status = |i| of(i, &ds).map(|d| d["status"].as_str().unwrap().to_string());
+            let now = (status(things.start).unwrap(), status(other).unwrap());
+            if (now.0.as_str(), now.1.as_str()) == should || up.elapsed() > Duration::from_secs(10)
+            {
+                break now;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        store.invalidate(&acme.namespace(), memstore::EPISODES);
+        let read = store.current_episodes(&acme).await.unwrap()[&id]
+            .acl
+            .clone();
+        let everyone = read == [format!("group:{}", auth::acl::org_wide("acme"))];
+        if (one.as_str(), two.as_str(), everyone) != (should.0, should.1, false) {
+            seen.push((who, held_is, one, two, everyone));
+        }
+    }
+    assert!(seen.is_empty(), "not as they should be: {seen:?}");
+}
