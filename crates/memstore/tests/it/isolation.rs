@@ -1699,7 +1699,8 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     let sent = |skill: &str| {
         json!({"machine": "m-1", "days": [{"day": today,
             "use": [{"agent": "antigravity", "model": "gemini-3.1-pro", "input": 9, "output": 1, "calls": 1}],
-            "work": [{"kind": "coding", "turns": 1, "tokens": 10}], "skills": [{"name": skill, "turns": 1}]}],
+            "work": [{"agent": "antigravity", "kind": "coding", "turns": 1, "tokens": 10}],
+            "skills": [{"agent": "antigravity", "name": skill, "turns": 1}]}],
             "plans": [{"agent": "codex", "plan": "Pro", "at": 1,
                        "windows": [{"minutes": 10080, "used_percent": 20.0}]}]})
     };

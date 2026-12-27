@@ -11167,7 +11167,8 @@ async fn handle(
             };
             return Ok(reply(
                 StatusCode::OK,
-                json!({"local_usage": true, "repos": repos.of(&who)}),
+                // `by_agent`: a kind of work and a skill may name the agent they were in.
+                json!({"local_usage": true, "repos": repos.of(&who), "by_agent": true}),
             ));
         }
         return Ok(

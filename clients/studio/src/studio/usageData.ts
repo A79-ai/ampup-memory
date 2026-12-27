@@ -50,9 +50,10 @@ export type Answer = {
     kinds: (Named & { sessions: number })[];
     prs: PrCell[];
     /** What the person's own machine sent, where the org takes it (crates/memstore/src/local_usage.rs):
-     * `[day, kind of work, turns, tokens]`, `[day, skill, turns]`, and each agent's plan. */
-    work?: [number, string, number, number][];
-    skills?: [number, string, number][];
+     * `[day, kind of work, turns, tokens, harness]`, `[day, skill, turns, harness]` (no harness from an older client or
+     * server), and each agent's plan. */
+    work?: [number, string, number, number, (number | null)?][];
+    skills?: [number, string, number, (number | null)?][];
     plans?: PlanSent[];
   }[];
 };
@@ -101,9 +102,9 @@ export type Person = {
   /** How many the answer listed, those left out here too. */
   allTools: number;
   kinds: (Named & { sessions: number })[];
-  /** By type of work: turns, and the tokens in them. */
-  work: { name: string; turns: number; tokens: number }[];
-  skills: { name: string; turns: number }[];
+  /** By type of work, turns and the tokens in them, and by skill, turns: in each agent (null: not said). */
+  work: { name: string; harness: number | null; turns: number; tokens: number }[];
+  skills: { name: string; harness: number | null; turns: number }[];
   plans: Plan[];
 };
 /** An agent's plan: how much of its longest limit (a week's, for most) is used, where the agent says. */
@@ -223,17 +224,6 @@ function planOf(p: PlanSent): Plan {
   };
 }
 
-/** Rows of one name made one. */
-function byName<T extends { name: string }>(rows: T[], add: (to: T, r: T) => void): T[] {
-  const out = new Map<string, T>();
-  for (const r of rows) {
-    const e = out.get(r.name);
-    if (e) add(e, r);
-    else out.set(r.name, { ...r });
-  }
-  return [...out.values()];
-}
-
 export function bookOf(all: Answer): Book {
   const scripts = scriptsOf(all);
   const a: Answer = {
@@ -322,17 +312,8 @@ export function bookOf(all: Answer): Book {
       tools: p.tools.filter((t) => !HOUSEKEEPING.test(t.name)),
       allTools: p.tools.length,
       kinds: p.kinds,
-      work: byName(
-        (p.work ?? []).map(([, k, turns, tokens]) => ({ name: WORK[k] ?? k, turns, tokens })),
-        (to, r) => {
-          to.turns += r.turns;
-          to.tokens += r.tokens;
-        },
-      ),
-      skills: byName(
-        (p.skills ?? []).map(([, name, turns]) => ({ name, turns })),
-        (to, r) => (to.turns += r.turns),
-      ),
+      work: (p.work ?? []).map(([, k, turns, tokens, h]) => ({ name: WORK[k] ?? k, harness: h == null ? null : harness.to[h]!, turns, tokens })),
+      skills: (p.skills ?? []).map(([, name, turns, h]) => ({ name, harness: h == null ? null : harness.to[h]!, turns })),
       plans: (p.plans ?? []).map(planOf),
     })),
   };
@@ -434,6 +415,8 @@ export type Side = {
   costed: number;
   /** The sessions `stepped` is over. */
   graded: number;
+  /** What each figure was worked out from: this many, of that many. */
+  from: Partial<Record<(typeof FIGURES)[number], [number, number]>>;
   /** Enough merged, but too much of the use has no price, or was never counted, for a cost each. */
   noPrice?: boolean;
 };
@@ -461,21 +444,32 @@ export function sideOf(name: string, ps: Person[], f: Filter, b: Book): Side {
   const heard = (n: number) => n >= merged * HEARD_MIN;
   const graded = sum(runs, (r) => r.graded);
   const pricedMerged = prsOf(priced).filter((r) => r.merged).length;
+  const from: Side["from"] = {
+    well: [sum(runs, (r) => r.wentWell), sum(runs, (r) => r.withOutcome)],
+    kept: [settled.filter((p) => p.state === "merged").length, settled.length],
+    green: [ci.filter((p) => p.ci_green).length, ci.length],
+    rounds: [sum(reviewed, (p) => p.rounds!), reviewed.length],
+    stepped: [sum(runs, (r) => r.steppedIn), graded],
+    perPr: [total(priced, all, "spend"), pricedMerged],
+    again: [sum(runs, (r) => r.again), sum(runs, (r) => r.lookups)],
+    errors: [sum(runs, (r) => r.errors), sum(runs, (r) => r.checked)],
+  };
   return {
     name,
     sessions: sum(runs, (r) => r.sessions),
     merged,
-    well: rate(sum(runs, (r) => r.wentWell), sum(runs, (r) => r.withOutcome)),
-    kept: rate(settled.filter((p) => p.state === "merged").length, settled.length),
-    green: heard(ci.length) ? rate(ci.filter((p) => p.ci_green).length, ci.length) : null,
-    rounds: heard(reviewed.length) ? rate(sum(reviewed, (p) => p.rounds!), reviewed.length) : null,
-    stepped: rate(sum(runs, (r) => r.steppedIn), graded),
+    from,
+    well: rate(...from.well!),
+    kept: rate(...from.kept!),
+    green: heard(ci.length) ? rate(...from.green!) : null,
+    rounds: heard(reviewed.length) ? rate(...from.rounds!) : null,
+    stepped: rate(...from.stepped!),
     graded,
     costed: priced.length,
-    perPr: rate(total(priced, all, "spend"), pricedMerged),
+    perPr: rate(...from.perPr!),
     noPrice: pricedMerged < RATE_MIN && merged >= RATE_MIN,
-    again: rate(sum(runs, (r) => r.again), sum(runs, (r) => r.lookups), CALLS_MIN),
-    errors: rate(sum(runs, (r) => r.errors), sum(runs, (r) => r.checked), CALLS_MIN),
+    again: rate(...from.again!, CALLS_MIN),
+    errors: rate(...from.errors!, CALLS_MIN),
   };
 }
 const FIGURES = ["well", "kept", "green", "rounds", "stepped", "perPr", "again", "errors"] as const;
