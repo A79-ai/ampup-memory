@@ -1955,10 +1955,7 @@ impl Store {
             .remove(format!("{PENDING_PREFIX}{rewrite_id}"))
             .apply(tx)?;
         let catalog = self.catalog();
-        let pinned = crate::PinnedCatalog {
-            inner: &*catalog,
-            pinned: bare.clone(),
-        };
+        let pinned = crate::PinnedCatalog::of(&*catalog, bare.clone());
         let result = tx.commit(&pinned).await;
         // Never referenced by any commit (the copy's snapshot isn't sent): it goes whatever happened.
         let _ = io.delete(&list).await;
@@ -2146,10 +2143,7 @@ impl Store {
                 action = action.set(ended(k), at.clone()).remove(k.clone());
             }
             let catalog = self.catalog();
-            let pinned = crate::PinnedCatalog {
-                inner: &*catalog,
-                pinned: table.clone(),
-            };
+            let pinned = crate::PinnedCatalog::of(&*catalog, table.clone());
             match action.apply(tx)?.commit(&pinned).await {
                 Ok(_) => return Ok(n),
                 Err(e) => {
@@ -2651,10 +2645,10 @@ impl Store {
     /// snapshot before: an error unless the first is taken and the second refused.
     async fn probe_ending(&self, table: &iceberg::table::Table) -> Result<()> {
         let catalog = self.catalog();
-        let pinned = crate::PinnedCatalog {
-            inner: &*catalog,
-            pinned: without_retries(table, serde_json::to_value(table.metadata())?)?,
-        };
+        let pinned = crate::PinnedCatalog::of(
+            &*catalog,
+            without_retries(table, serde_json::to_value(table.metadata())?)?,
+        );
         let nothing_new = async || {
             let tx = Transaction::new(&pinned.pinned);
             tx.fast_append()
