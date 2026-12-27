@@ -670,6 +670,7 @@ pub fn vec_field() -> Field {
 const SEP: char = '\u{1f}';
 
 /// A fact key, as stored in the `ekey` / `vkey` columns.
+#[derive(Clone, Copy)]
 pub enum Key<'a> {
     /// (entity, predicate): "what is X's role".
     Entity(&'a str, &'a str),
@@ -1888,6 +1889,20 @@ pub(crate) fn reload_if_missing(store: &Store, scope: &Scope, e: &anyhow::Error)
     let uri = base_uri(store.index_base(), scope);
     drop_stale(&format!("{scope}: {}", e.root_cause()), |k, _| k == uri);
     !OPEN.lock().unwrap().contains_key(&uri)
+}
+
+/// Whether a read of `index`, the scope's current index as this process held it, that failed with `e` is worth trying
+/// again: a file it read is no longer there, and the index is opened again ([`reload_if_missing`]), or was since by
+/// another read that met the same.
+fn worth_again(store: &Store, scope: &Scope, index: &Arc<OpenIndex>, e: &anyhow::Error) -> bool {
+    let uri = base_uri(store.index_base(), scope);
+    reload_if_missing(store, scope, e)
+        || missing_file(e)
+            && !OPEN
+                .lock()
+                .unwrap()
+                .get(&uri)
+                .is_some_and(|o| Arc::ptr_eq(o, index))
 }
 
 /// [`reload_if_missing`] for a read of the part `ds` that failed and that a search did without (its keyword
@@ -5205,24 +5220,48 @@ pub async fn scan(
     filter: &Filter,
     history: bool,
 ) -> Result<Vec<(String, Fact)>> {
-    let mut out = vec![];
-    scan_each(store, scope, filter, history, |commit, f| {
-        out.push((commit, f))
-    })
-    .await?;
-    Ok(out)
+    scan_into(
+        store,
+        scope,
+        filter,
+        history,
+        |out: &mut Vec<_>, commit, f| out.push((commit, f)),
+    )
+    .await
 }
 
-/// [`scan`], handing each row to `each` as it is read instead of collecting them all: a reader that keeps a little
-/// of each row holds one batch of rows at a time, not every row the filter matches.
-pub async fn scan_each(
+/// [`scan`], adding each row with `add` as it is read instead of collecting them all: a reader that keeps a little
+/// of each row holds one batch of rows at a time, not every row the filter matches. All the rows or an error: a read
+/// that met an index file no longer there starts over, once, with the index opened again ([`worth_again`]).
+pub async fn scan_into<T: Default>(
     store: &Store,
     scope: &Scope,
     filter: &Filter,
     history: bool,
+    mut add: impl FnMut(&mut T, String, Fact),
+) -> Result<T> {
+    let mut out = T::default();
+    let index = open_cached(store, scope).await?;
+    let each = |commit, f| add(&mut out, commit, f);
+    match scan_in(store, scope, &index, filter, history, each).await {
+        Err(e) if worth_again(store, scope, &index, &e) => {}
+        r => return r.map(|()| out),
+    }
+    let mut out = T::default();
+    let index = open_cached(store, scope).await?;
+    let each = |commit, f| add(&mut out, commit, f);
+    scan_in(store, scope, &index, filter, history, each).await?;
+    Ok(out)
+}
+
+async fn scan_in(
+    store: &Store,
+    scope: &Scope,
+    index: &OpenIndex,
+    filter: &Filter,
+    history: bool,
     mut each: impl FnMut(String, Fact),
 ) -> Result<()> {
-    let index = open_cached(store, scope).await?;
     crate::phases::mark("fact index open");
     let (current, tail) = store.fact_files(scope, &index.held).await?;
     let current = index.trusted(current);
@@ -5392,8 +5431,14 @@ pub async fn newest_versions(
     const CHUNK: usize = 500;
     // Only keys with another version can have a newer one: more than one row in the index, or rows it
     // doesn't hold yet. The rest have one version, which nothing supersedes.
-    let index = open_cached(store, scope).await?;
-    let multi = index.multi_keys().await?;
+    let mut index = open_cached(store, scope).await?;
+    let multi = match index.multi_keys().await {
+        Err(e) if worth_again(store, scope, &index, &e) => {
+            index = open_cached(store, scope).await?;
+            index.multi_keys().await?
+        }
+        r => r?,
+    };
     let (_, tail) = store.fact_files(scope, &index.held).await?;
     // Of the keys asked, those with rows the index doesn't hold, found off the async workers ([`each_step`]): the
     // tail is every fact while the index is missing.
@@ -7765,6 +7810,21 @@ fn misses_of(scored: Vec<Hit>, shown: &[Hit], mut cut: HashMap<FactId, Cut>) -> 
 /// unindexed tail for the rest.
 pub async fn key_lookup(store: &Store, scope: &Scope, key: Key<'_>) -> Result<Vec<(String, Fact)>> {
     let index = open_cached(store, scope).await?;
+    match key_lookup_in(store, scope, &index, key).await {
+        Err(e) if worth_again(store, scope, &index, &e) => {
+            let index = open_cached(store, scope).await?;
+            key_lookup_in(store, scope, &index, key).await
+        }
+        r => r,
+    }
+}
+
+async fn key_lookup_in(
+    store: &Store,
+    scope: &Scope,
+    index: &OpenIndex,
+    key: Key<'_>,
+) -> Result<Vec<(String, Fact)>> {
     let (current, tail) = store.fact_files(scope, &index.held).await?;
     let current = index.trusted(current);
     let mut out = vec![];

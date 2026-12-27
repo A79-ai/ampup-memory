@@ -1289,12 +1289,22 @@ impl Listing {
         // Each fact is read once, as the scan streams it, and only what `named_in` asks of it is kept: that it
         // names the subject, and, where some reader may be shown it at all, the episodes it cites (each set once).
         // What else `Vis::allows` asks of a fact at any time is the same for every reader, so it is asked here.
-        let mut counts: BTreeMap<String, (usize, Vec<u32>)> = BTreeMap::new();
-        let mut episodes: Vec<String> = vec![];
-        let mut places: HashMap<String, u32> = HashMap::new();
-        let mut cited: Vec<Box<[u32]>> = vec![];
-        let mut sets: HashMap<Box<[u32]>, u32> = HashMap::new();
-        crate::search::scan_each(store, scope, &filter, false, |commit, f| {
+        #[derive(Default)]
+        struct Read {
+            counts: BTreeMap<String, (usize, Vec<u32>)>,
+            episodes: Vec<String>,
+            places: HashMap<String, u32>,
+            cited: Vec<Box<[u32]>>,
+            sets: HashMap<Box<[u32]>, u32>,
+        }
+        let add = |read: &mut Read, commit: String, f: crate::Fact| {
+            let Read {
+                counts,
+                episodes,
+                places,
+                cited,
+                sets,
+            } = read;
             // A team lens's subjects are its team's reading: the org's extraction is never shown their names.
             if f.is_lens() {
                 return;
@@ -1346,8 +1356,13 @@ impl Listing {
                     readable.push(k);
                 }
             }
-        })
-        .await?;
+        };
+        let Read {
+            counts,
+            episodes,
+            cited,
+            ..
+        } = crate::search::scan_into(store, scope, &filter, false, add).await?;
         let subjects = counts
             .into_iter()
             .map(|(id, (facts, mut readable))| {
