@@ -696,6 +696,8 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::NOTES_LEFT_OUT.clone()));
     metrics.register(Box::new(crate::metrics::SESSIONS_READ_LATER.clone()));
     metrics.register(Box::new(crate::metrics::PURGED_TABLE_METADATA_LEFT.clone()));
+    metrics.register(Box::new(crate::metrics::RECORDS_KEPT_BACK.clone()));
+    metrics.register(Box::new(crate::metrics::RECORDS_UNWRITTEN.clone()));
     metrics.register(Box::new(crate::rounds::PANICS.clone()));
     metrics.register(Box::new(crate::metrics::EXPIRED_KEY_REFUSALS.clone()));
     // This server's own keys file, whichever other servers share the process (tests run many in one).
@@ -2678,7 +2680,7 @@ pub async fn serve_with(
         // Session rows still held (an end, a judge's verdict) are written while this server still holds the lease,
         // the background work that makes them stopped: once the lease is stopped its fenced store refuses a write,
         // and they would be lost with the process.
-        match tokio::time::timeout(Duration::from_secs(15), crate::sessions::flush()).await {
+        match tokio::time::timeout(Duration::from_secs(15), crate::sessions::flush_last()).await {
             Ok(Ok(n)) => eprintln!("sessions: wrote {n} held rows"),
             Ok(Err(e)) => eprintln!("sessions: held rows not written before the handover: {e:#}"),
             Err(_) => eprintln!("sessions: held rows not written before the handover: over 15s"),
@@ -2786,10 +2788,15 @@ async fn flush_buffers(state: &State) {
         Ok(Err(e)) => eprintln!("audit: buffered events lost at shutdown: {e:#}"),
         Err(_) => eprintln!("audit: buffered events lost at shutdown: the catalog took over 10s"),
     }
-    match tokio::time::timeout(Duration::from_secs(20), crate::sessions::flush()).await {
+    match tokio::time::timeout(Duration::from_secs(20), crate::sessions::flush_last()).await {
         Ok(Ok(n)) => eprintln!("sessions: wrote {n} held rows"),
         Ok(Err(e)) => eprintln!("sessions: held rows lost at shutdown: {e:#}"),
         Err(_) => eprintln!("sessions: held rows lost at shutdown: the catalog took over 20s"),
+    }
+    let left = crate::sessions::records_held();
+    if left > 0 {
+        crate::metrics::RECORDS_UNWRITTEN.inc_by(left as u64);
+        eprintln!("sessions: {left} session records not written at shutdown");
     }
 }
 

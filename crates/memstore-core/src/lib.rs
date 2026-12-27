@@ -6918,7 +6918,75 @@ impl PendingCommit {
             facts: &self.facts,
         }
     }
+
+    fn check(&self) -> Option<&Check> {
+        match &self.arrived.as_ref()?.0 {
+            Since::Check(c) => Some(c),
+            Since::Deletes(_) => None,
+        }
+    }
 }
+
+/// Why a commit was left out of its batch.
+#[derive(Clone, Copy)]
+enum Out {
+    /// A delete of its source took it, or its [`Check`] refused it, or one more of its episodes than it did before.
+    Taken,
+    /// Its [`Check`] couldn't be asked ([`NotChecked`]).
+    NotChecked,
+    /// A person's forget refuses it, for this reason ([`forgets`]).
+    Refused(&'static str),
+}
+
+/// A batch's commits that come with a [`Check`], by namespace.
+#[derive(Default)]
+struct Checks<'a> {
+    scopes: BTreeMap<String, ScopeChecks<'a>>,
+}
+
+struct ScopeChecks<'a> {
+    scope: &'a Scope,
+    commits: Vec<CheckedCommit<'a>>,
+    /// The scope's ledger they were last checked on ([`Ledger::fingerprint`]).
+    checked_at: Option<[u8; 32]>,
+}
+
+struct CheckedCommit<'a> {
+    id: &'a str,
+    episodes: &'a [Episode],
+    check: &'a Check,
+    /// The ids of the episodes its check refused so far.
+    refused: HashSet<String>,
+    /// The ids of those that may have been written.
+    wrote: HashSet<String>,
+}
+
+impl<'a> ScopeChecks<'a> {
+    fn of(scope: &'a Scope) -> ScopeChecks<'a> {
+        ScopeChecks {
+            scope,
+            commits: vec![],
+            checked_at: None,
+        }
+    }
+
+    fn refuses(&self, id: &str, episode: &str) -> bool {
+        (self.commits.iter()).any(|c| c.id == id && c.refused.contains(episode))
+    }
+
+    /// The commits with no episode left.
+    fn all_refused(&self) -> impl Iterator<Item = String> {
+        let none = |c: &&CheckedCommit| {
+            let left = |e: &Episode| !c.refused.contains(&e.episode_id);
+            !c.episodes.iter().any(left)
+        };
+        self.commits.iter().filter(none).map(|c| c.id.to_string())
+    }
+}
+
+/// How often a batch's ledger append asks its [`Check`]s again before what they are of is left for later: every commit
+/// of the batch waits for them.
+const CHECKS: u32 = 5;
 
 /// A commit of a batch that says when it arrived: its id, its namespace, its episodes' sources and when.
 type Arrived<'a> = (&'a str, String, Vec<&'a str>, &'a Arrival);
@@ -7072,6 +7140,9 @@ pub struct Store {
     written: Arc<Mutex<HashMap<String, Instant>>>,
     /// The episodes this store committed to main lately ([`SentHere`]).
     sent_here: Arc<Mutex<SentHere>>,
+    /// The commits of what is checked ([`Check`]) that it wrote and didn't list, by the episode each wrote
+    /// ([`Store::drop_left_out`]).
+    left_out: Arc<Mutex<LeftOut>>,
     /// Per side table (`<ns>.<name>`: schemas, closures): when it was last found missing (a scope
     /// created before the table existed, not yet evolved by `ensure_scope`), so reads don't ask
     /// the catalog every time.
@@ -7215,6 +7286,7 @@ impl Store {
             vis_refresh: Arc::default(),
             written: Arc::default(),
             sent_here: Arc::default(),
+            left_out: Arc::default(),
             no_side_table: Arc::default(),
             clock_offset_us: 0,
             index_base: search::default_index_base(),
@@ -7308,6 +7380,7 @@ impl Store {
         self.vis_refresh = other.vis_refresh.clone();
         self.written = other.written.clone();
         self.sent_here = other.sent_here.clone();
+        self.left_out = other.left_out.clone();
         self.no_side_table = other.no_side_table.clone();
         self
     }
@@ -8851,9 +8924,13 @@ impl Store {
 
     /// Commits `episodes` on main as [`Store::commit_record`] does, in one group commit with whatever else waits, unless
     /// one of their sources was deleted after they `arrived`: then none of them is committed, and the answer is None.
-    /// That is asked of the ledger the commit lands on, so no delete slips in between. What was written of a commit left
+    /// That is asked of the ledger the commit lands on, so nothing slips in between. What was written of a commit left
     /// out stays in the tables with no ledger row naming it, which no reader sees. Fails, with nothing committed, when
     /// the deletes can't be read.
+    ///
+    /// Where they come with a [`Check`], those it refuses once the commit's turn comes are not written, and the others
+    /// are. It is asked again of the ledger the commit lands on, where that is another by then: where it refuses one
+    /// more, none is committed, and the answer is None. [`NotChecked`] where it couldn't be asked.
     pub async fn commit_arrived(
         &self,
         scope: &Scope,
@@ -9707,6 +9784,8 @@ impl Store {
                     governance::OwnerApprovalRequired.into()
                 } else if e == DeletedSince.to_string() {
                     DeletedSince.into()
+                } else if e == NotChecked.to_string() {
+                    NotChecked.into()
                 } else {
                     retry::heard(anyhow::anyhow!(e))
                 }
@@ -10187,6 +10266,22 @@ impl Store {
             if batch.is_empty() {
                 continue;
             }
+            // What is checked is checked against the ledger, which doesn't name a forget of its own batch: it goes with
+            // the next one.
+            let forgets: HashSet<String> = batch
+                .iter()
+                .filter(|p| p.check().is_none())
+                .filter(|p| {
+                    p.episodes
+                        .iter()
+                        .any(|e| e.acl.iter().any(|a| a == FORGOTTEN))
+                })
+                .map(|p| p.scope.namespace())
+                .collect();
+            let (batch, next): (Vec<_>, Vec<_>) = batch
+                .into_iter()
+                .partition(|p| p.check().is_none() || !forgets.contains(&p.scope.namespace()));
+            self.group.lock().unwrap().queue.splice(0..0, next);
             // Its loads count as its callers' (a request's when any of them is one), and never wait out the pacing
             // or a pause meant for background loops: every commit queued meanwhile waits on this one.
             let caller = match batch.iter().any(|p| p.request) {
@@ -10223,10 +10318,12 @@ impl Store {
             // ledger row names. So one that may have landed is made again too, though alone in its batch: whatever
             // landed of it is read by no one.
             let mut ids = ids;
-            // One whose source was deleted since it arrived is left out of the ledger, and the others land.
-            // So is one a forget refuses.
-            let hear = |id: &String, late: &HashMap<String, &'static str>| match late.get(id) {
-                Some(why) => Err(why.to_string()),
+            // One whose source was deleted since it arrived is left out of the ledger, as is one a check or a forget
+            // refused or a check couldn't be made of, and the others land.
+            let hear = |id: &String, out: &HashMap<String, Out>| match out.get(id) {
+                Some(Out::Taken) => Err(DeletedSince.to_string()),
+                Some(Out::NotChecked) => Err(NotChecked.to_string()),
+                Some(Out::Refused(why)) => Err(why.to_string()),
                 None => Ok(()),
             };
             let first = ids.clone();
@@ -10256,16 +10353,17 @@ impl Store {
                             )
                             .await
                             .map_err(|e| format!("{e:#}"))
-                            .and_then(|late| hear(id, &late)),
+                            .and_then(|out| hear(id, &out)),
                         );
                     }
                     each
                 }
-                Ok(late) => ids.iter().map(|id| hear(id, late)).collect(),
+                Ok(out) => ids.iter().map(|id| hear(id, out)).collect(),
                 Err(e) => vec![Err(e.clone()); batch.len()],
             };
             // A commit refused for its own content (it needs owner approval: extraction then holds it for the
-            // owners), or because its source was deleted since it arrived, isn't the store failing to commit: it isn't
+            // owners), or because its source was deleted since it arrived or it couldn't be checked, isn't the store
+            // failing to commit: it isn't
             // counted as a failure.
             let failed = results
                 .iter()
@@ -10274,6 +10372,7 @@ impl Store {
                         !governance::OwnerApprovalRequired::is_message(e)
                             && *e != DeletedSince.to_string()
                             && !forgets::is_refusal(e)
+                            && *e != NotChecked.to_string()
                     })
                 })
                 .count();
@@ -10341,7 +10440,57 @@ impl Store {
         batch: &[PendingCommit],
         ids: &[String],
         took: &mut CommitTimes,
-    ) -> Result<HashMap<String, &'static str>> {
+    ) -> Result<HashMap<String, Out>> {
+        let mut checks = Checks::default();
+        for (p, id) in batch.iter().zip(ids) {
+            if let Some(check) = p.check() {
+                let ns = p.scope.namespace();
+                let by = checks
+                    .scopes
+                    .entry(ns)
+                    .or_insert_with(|| ScopeChecks::of(&p.scope));
+                by.commits.push(CheckedCommit {
+                    id,
+                    episodes: &p.episodes,
+                    check,
+                    refused: HashSet::new(),
+                    wrote: HashSet::new(),
+                });
+            }
+        }
+        let r = self.write_batch(batch, ids, took, &mut checks).await;
+        // What was written of one that didn't land is known, for its bodies to go once it is refused. A failed append
+        // may have landed: [`Store::drop_left_out`] asks the ledger.
+        let mut left_out = self.left_out.lock().unwrap();
+        let all = checks.scopes.iter();
+        let all = all.flat_map(|(ns, s)| s.commits.iter().map(move |c| (ns, c)));
+        for (ns, c) in all {
+            let landed = r.as_ref().is_ok_and(|out| !out.contains_key(c.id));
+            for e in &c.wrote {
+                let of = (ns.clone(), e.clone());
+                match landed {
+                    // Its body is this commit's now.
+                    true => {
+                        left_out.remove(&of);
+                    }
+                    false => {
+                        left_out.entry(of).or_default().insert(c.id.to_string());
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    /// [`Store::commit_batch`], its `checks` made ([`Check`]): of a scope's as its episodes' turn to be written comes,
+    /// which its other rows and the other scopes' don't wait for, and again as the batch is listed.
+    async fn write_batch(
+        &self,
+        batch: &[PendingCommit],
+        ids: &[String],
+        took: &mut CommitTimes,
+        checks: &mut Checks<'_>,
+    ) -> Result<HashMap<String, Out>> {
         type Rows<'a> = (
             Vec<(&'a str, &'a Episode)>,
             Vec<(&'a str, &'a Fact)>,
@@ -10363,21 +10512,66 @@ impl Store {
         // Each table's append, timed: the slowest of the scopes' for each table.
         let slowest = std::sync::Mutex::new([Duration::ZERO; 4]);
         let at = Instant::now();
-        futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| {
-            let slowest = &slowest;
+        let mut out: HashMap<String, Out> = HashMap::new();
+        let mut of: HashMap<String, &mut ScopeChecks> = checks
+            .scopes
+            .iter_mut()
+            .map(|(ns, s)| (ns.clone(), s))
+            .collect();
+        // Read once for all of them, and only where one is to be checked.
+        let ledger = tokio::sync::OnceCell::new();
+        let refused = futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| {
+            let (slowest, ledger, mut mine) = (&slowest, &ledger, of.remove(ns));
             async move {
+                let mut out = vec![];
+                let episodes = async {
+                    let Some(s) = mine.as_deref_mut() else {
+                        return self.write_episodes(ns, eps).await;
+                    };
+                    let checked = async {
+                        let snap = ledger.get_or_try_init(|| self.ledger_now()).await?;
+                        let ledger = self.ledger_at(ns, &snap.rows).await;
+                        self.check_scope(s, &ledger).await
+                    };
+                    match checked.await {
+                        Ok(()) => out.extend(s.all_refused().map(|id| (id, Out::Taken))),
+                        Err(e) => {
+                            eprintln!(
+                                "group commit: records of {ns} not checked, left for later: {e:#}"
+                            );
+                            out.extend(
+                                s.commits
+                                    .iter()
+                                    .map(|c| (c.id.to_string(), Out::NotChecked)),
+                            );
+                        }
+                    }
+                    let left = |id: &str| out.iter().any(|(o, _)| o == id);
+                    let eps: Vec<_> = eps
+                        .iter()
+                        .filter(|(id, e)| !left(id) && !s.refuses(id, &e.episode_id))
+                        .copied()
+                        .collect();
+                    for c in &mut s.commits {
+                        let its = eps.iter().filter(|(id, _)| *id == c.id);
+                        c.wrote = its.map(|(_, e)| e.episode_id.clone()).collect();
+                    }
+                    self.write_episodes(ns, &eps).await
+                };
                 let write = async {
                     tokio::try_join!(
-                        timed(slowest, 0, self.write_episodes(ns, eps)),
+                        timed(slowest, 0, episodes),
                         timed(slowest, 1, self.write_facts(ns, fs)),
                         timed(slowest, 2, self.write_extractions(ns, xs)),
                         timed(slowest, 3, self.write_closure_rows(ns, cs))
                     )
                 };
-                self.with_texts(ns, eps, write).await
+                self.with_texts(ns, eps, write).await?;
+                Ok::<_, anyhow::Error>(out)
             }
         }))
         .await?;
+        out.extend(refused.into_iter().flatten());
         took.appends = at.elapsed();
         took.tables = *slowest.lock().unwrap();
         for p in batch {
@@ -10400,6 +10594,7 @@ impl Store {
         let arrived: Vec<Arrived> = batch
             .iter()
             .zip(ids)
+            .filter(|(p, _)| p.check().is_none())
             .filter_map(|(p, id)| {
                 let sources = p.episodes.iter().map(|e| e.source.as_str()).collect();
                 Some((
@@ -10411,25 +10606,54 @@ impl Store {
             })
             .collect();
         let named: Vec<_> = batch.iter().map(|p| (p.began, p.names())).collect();
-        let r = self.append_ledger_rows(&entries, &named, &arrived).await;
+        let r = self
+            .append_ledger_rows(&entries, &named, &arrived, checks, out)
+            .await;
         WRITTEN_TO.lock().unwrap().retain(|c, _| !ids.contains(c));
         took.ledger = at.elapsed();
         r
     }
 
+    /// Asks the [`Check`]s of `s`, a scope's, of its tables as they are now, for its `ledger`, read before this was
+    /// called: a forget's or a delete's rows are written before its ledger row, so what is read here holds every one
+    /// the ledger names. One that lands later moves the ledger.
+    async fn check_scope(&self, s: &mut ScopeChecks<'_>, ledger: &Arc<Ledger>) -> Result<()> {
+        let ns = s.scope.namespace();
+        let (_, retractions) = tokio::try_join!(
+            self.side_rows_now(&ns, EPISODES),
+            self.side_rows_now(&ns, RETRACTIONS)
+        )?;
+        let vis = self.visibility(s.scope, MAIN).await?;
+        anyhow::ensure!(
+            vis.ledger_print.0 >= ledger.rows.len(),
+            "the state read is older than the ledger"
+        );
+        for c in &mut s.commits {
+            let of: HashSet<&str> = c.episodes.iter().map(|e| e.source.as_str()).collect();
+            let deletes = last_deletes(&deletes_in(&retractions, |s| of.contains(s)), ledger);
+            let refused = (c.check.0)(&vis, &deletes);
+            c.refused.extend(refused);
+        }
+        s.checked_at = Some(ledger.fingerprint());
+        Ok(())
+    }
+
     /// Append several commits' ledger rows in one compare-and-set. Within the batch, each
     /// (scope, branch)'s rows form a chain: the first names the current heads, each next one
     /// the previous row. Of those that say when they `arrived`, one whose source was deleted since is left out: no
-    /// ledger row names it, so no one reads its rows. So is one that a forget since it began refuses, by what it holds
-    /// of people (`named`, beside `entries`: [`forgets`]). Returns the ids of those, with why.
+    /// ledger row names it, so no one reads its rows. So is one of `checks` where its [`Check`] refuses one more of its
+    /// episodes on the ledger appended to, or can't be asked, and one that a forget since it began refuses, by what it
+    /// holds of people (`named`, beside `entries`: [`forgets`]). Returns those, with the ones `out` already.
     async fn append_ledger_rows(
         &self,
         entries: &[(&str, String, &str, &str, &Scope)],
         named: &[(Option<i64>, forgets::Names<'_>)],
         arrived: &[Arrived<'_>],
-    ) -> Result<HashMap<String, &'static str>> {
+        checks: &mut Checks<'_>,
+        mut out: HashMap<String, Out>,
+    ) -> Result<HashMap<String, Out>> {
         let started = Instant::now();
-        let (all, mut late) = (entries, HashMap::new());
+        let all = entries;
         // Per scope: its ledger when its deletes were last looked at below.
         let mut looked: HashMap<&str, [u8; 32]> = HashMap::new();
         // Where a slow append went ([`LedgerSteps`]), said once it lands or fails.
@@ -10471,7 +10695,7 @@ impl Store {
                 let last = last_deletes(&deletes_in(&rows, |s| of.contains(s)), &ledgers[ns]);
                 for (id, _, sources, at) in its() {
                     if sources.iter().any(|s| at.before(s, last.get(*s).copied())) {
-                        late.insert(id.to_string(), DELETED_SINCE);
+                        out.insert(id.to_string(), Out::Taken);
                     }
                 }
                 looked.insert(ns, ledgers[ns].fingerprint());
@@ -10481,17 +10705,54 @@ impl Store {
                 let refused =
                     self.refused_for_forgotten(scope, &snap.rows, *began, *names, &mut unread);
                 if let Some(why) = Box::pin(refused).await {
-                    late.insert(id.to_string(), why);
+                    // Whatever else it was left out for: it is not to be sent again as it is.
+                    out.insert(id.to_string(), Out::Refused(why));
                 }
+            }
+            // What was checked on another ledger of its scope is checked again on this one, and appended to it alone:
+            // the append fails where any commit has landed since it was read.
+            let again: Vec<(&String, &mut ScopeChecks)> = checks
+                .scopes
+                .iter_mut()
+                .filter(|(_, s)| s.commits.iter().any(|c| !out.contains_key(c.id)))
+                .filter(|(ns, s)| s.checked_at != Some(ledgers[ns.as_str()].fingerprint()))
+                .collect();
+            if !again.is_empty() {
+                let at = Instant::now();
+                steps.checks += 1;
+                let may = steps.checks <= CHECKS;
+                let ledgers = &ledgers;
+                let checked = futures::future::join_all(again.into_iter().map(async |(ns, s)| {
+                    let had: Vec<usize> = s.commits.iter().map(|c| c.refused.len()).collect();
+                    let checked = match may {
+                        true => self.check_scope(s, &ledgers[ns.as_str()]).await,
+                        false => Err(anyhow::anyhow!("its ledger moved each of {CHECKS} times")),
+                    };
+                    if let Err(e) = &checked {
+                        eprintln!(
+                            "group commit: records of {ns} not checked, left for later: {e:#}"
+                        );
+                    }
+                    let now = s.commits.iter().zip(had);
+                    now.filter_map(|(c, had)| match &checked {
+                        Err(_) => Some((c.id.to_string(), Out::NotChecked)),
+                        Ok(()) => (c.refused.len() > had).then(|| (c.id.to_string(), Out::Taken)),
+                    })
+                    .collect::<Vec<_>>()
+                }));
+                for (id, why) in checked.await.into_iter().flatten() {
+                    out.entry(id).or_insert(why);
+                }
+                steps.checking += at.elapsed();
             }
             let kept: Vec<_> = all
                 .iter()
-                .filter(|e| !late.contains_key(e.0))
+                .filter(|e| !out.contains_key(e.0))
                 .cloned()
                 .collect();
             let entries = kept.as_slice();
             if entries.is_empty() {
-                return Ok(late);
+                return Ok(out);
             }
             // Each scope this batch commits to main in, its ledger's fingerprint.
             let at = Instant::now();
@@ -10647,7 +10908,7 @@ impl Store {
                 Ok(()) => {
                     note_ledger_wait(started);
                     steps.say(started.elapsed(), "landed");
-                    return Ok(late);
+                    return Ok(out);
                 }
                 // A lost race, or the ledger renamed aside by a rewrite under this commit. A rewrite may change
                 // what a scope holds without a ledger row of its own: every check is run again after one.
@@ -10655,6 +10916,9 @@ impl Store {
                     if attempt < 200 && {
                         let lost = is_commit_conflict(&e);
                         let aside = !lost && self.ledger_aside().await;
+                        if !lost {
+                            checks.scopes.values_mut().for_each(|s| s.checked_at = None);
+                        }
                         passed = match lost {
                             true => passed_now,
                             false => HashMap::new(),
@@ -11337,24 +11601,25 @@ impl Store {
     /// would a forget find their texts. Best effort: a failure is said.
     async fn take_back_texts(&self, ns: &str, commit: &str, episodes: &[Episode]) {
         LANDED_NOWHERE.lock().unwrap().insert(commit.to_string());
-        let took = async {
-            let table = self.write_target(ns, EPISODES).await?;
-            let own: Vec<String> = episodes.iter().map(|e| e.episode_id.clone()).collect();
-            if self.take_back(ns, commit, &table, &own).await? == 0 {
-                return anyhow::Ok(());
-            }
-            // Another server's commit of the same record may have looked for the text between the two: put back for it.
-            // One whose row isn't there yet looks after it is, and puts the text again itself.
-            let others = self.rows_of_others(ns, commit).await?;
-            let back: Vec<&Episode> = episodes
-                .iter()
-                .filter(|e| others.contains(&e.episode_id))
-                .collect();
-            write_bodies(&table, &back).await
-        };
-        if let Err(e) = took.await {
+        let texts: Vec<&Episode> = episodes.iter().collect();
+        if let Err(e) = self.take_back_unnamed(ns, commit, &texts).await {
             eprintln!("a text of {ns} no commit has stays in storage: {e:#}");
         }
+    }
+
+    /// Deletes the texts of `episodes` that no commit but `commit` has a row of ([`Store::take_back`]).
+    async fn take_back_unnamed(&self, ns: &str, commit: &str, episodes: &[&Episode]) -> Result<()> {
+        let table = self.write_target(ns, EPISODES).await?;
+        let own: Vec<String> = episodes.iter().map(|e| e.episode_id.clone()).collect();
+        if self.take_back(ns, commit, &table, &own).await? == 0 {
+            return Ok(());
+        }
+        // Another server's commit of the same record may have looked for the text between the two: put back for it.
+        // One whose row isn't there yet looks after it is, and puts the text again itself.
+        let others = self.rows_of_others(ns, commit).await?;
+        let others = |e: &&Episode| others.contains(&e.episode_id);
+        let back: Vec<&Episode> = episodes.iter().copied().filter(others).collect();
+        write_bodies(&table, &back).await
     }
 
     /// Delete the bodies `commit` put of the episodes `ids` no other commit has a row of; one that has shares it. Answers
@@ -11485,6 +11750,39 @@ impl Store {
             left == 0,
             "{left} of the records' bodies could not be kept: nothing was saved, send them again"
         );
+        Ok(())
+    }
+
+    /// Deletes the bodies this store stored of `episodes` in commits of theirs that didn't land ([`Check`]),
+    /// once they are not to be committed again: their text is in no file then. The body of one that a row of any other
+    /// commit names, listed or not, stays: the same record sent again shares it ([`Store::take_back_unnamed`]). One
+    /// whose commit landed after all, its answer lost, stays too. Nothing is read where every commit of theirs landed.
+    pub async fn drop_left_out(&self, scope: &Scope, episodes: &[&Episode]) -> Result<()> {
+        let ns = scope.namespace();
+        let of = |e: &Episode| (ns.clone(), e.episode_id.clone());
+        let ours: Vec<(&Episode, HashSet<String>)> = {
+            let left_out = self.left_out.lock().unwrap();
+            let ours = |e: &&Episode| left_out.get(&of(e)).cloned();
+            episodes
+                .iter()
+                .filter_map(|e| Some((*e, ours(e)?)))
+                .collect()
+        };
+        if ours.is_empty() {
+            return Ok(());
+        }
+        let snap = self.ledger_now().await?;
+        let ledger = self.ledger_at(&ns, &snap.rows).await;
+        let landed: HashSet<&str> = ledger.rows.iter().map(|r| r.commit_id.as_str()).collect();
+        let nowhere = ours.iter().flat_map(|(_, of)| of);
+        let nowhere = nowhere.filter(|c| !landed.contains(c.as_str())).cloned();
+        LANDED_NOWHERE.lock().unwrap().extend(nowhere);
+        let texts: Vec<&Episode> = ours.iter().map(|(e, _)| *e).collect();
+        self.take_back_unnamed(&ns, "", &texts).await?;
+        let mut left_out = self.left_out.lock().unwrap();
+        for (e, _) in &ours {
+            left_out.remove(&of(e));
+        }
         Ok(())
     }
 
@@ -16417,7 +16715,7 @@ impl Store {
         }
         let ledger = self.ledger_now().await?;
         let ledger = self.ledger_at(&scope.namespace(), &ledger.rows).await;
-        Ok(Arrival(last_deletes(&deletes, &ledger)))
+        Ok(Arrival(Since::Deletes(last_deletes(&deletes, &ledger))))
     }
 
     /// Retract one fact by id, or withdraw every commit an extractor (an actor prefix such as
@@ -17803,25 +18101,72 @@ pub struct Retracted {
 /// one isn't committed after it ([`Store::commit_arrived`]). The ledger says which deletes came later, not the clock of
 /// the server that took it. Only a delete naming the exact source counts: one by prefix, one that spares some episodes
 /// of the source and one that holds nothing back ([`Store::retract_released`]) take what is committed when they are made.
-#[derive(Clone, Debug, Default)]
-pub struct Arrival(HashMap<String, i64>);
+///
+/// Or what is committed comes with a [`Check`], asked as it is committed.
+#[derive(Clone)]
+pub struct Arrival(Since);
 
-impl Arrival {
-    /// Whether `last`, when `source` was last deleted, is a delete that landed after this.
-    pub fn before(&self, source: &str, last: Option<i64>) -> bool {
-        last > self.0.get(source).copied()
+#[derive(Clone)]
+enum Since {
+    Deletes(HashMap<String, i64>),
+    Check(Check),
+}
+
+/// Says which of a commit's episodes, by id, may not be written, given main's state as its tables now are and when each
+/// of their sources was last deleted. It reads nothing itself, and a commit's batch waits for it.
+#[derive(Clone)]
+struct Check(Arc<Refuses>);
+
+type Refuses = dyn Fn(&Vis, &HashMap<String, i64>) -> HashSet<String> + Send + Sync;
+
+impl Default for Arrival {
+    fn default() -> Self {
+        Arrival(Since::Deletes(HashMap::new()))
     }
 }
 
-/// What was to be committed had arrived before a delete of its source that has landed since ([`Arrival`]).
+impl Arrival {
+    /// For [`Store::commit_arrived`] of what `refuses` says of may be written: it is given main's state as the commit
+    /// lands, and when each source of its episodes was last deleted, and answers the ids of those not to be written.
+    pub fn checked(
+        refuses: impl Fn(&Vis, &HashMap<String, i64>) -> HashSet<String> + Send + Sync + 'static,
+    ) -> Arrival {
+        Arrival(Since::Check(Check(Arc::new(refuses))))
+    }
+
+    /// Whether `last`, when `source` was last deleted, is a delete that landed after this.
+    pub fn before(&self, source: &str, last: Option<i64>) -> bool {
+        match &self.0 {
+            Since::Deletes(at) => last > at.get(source).copied(),
+            Since::Check(_) => false,
+        }
+    }
+}
+
+/// The commits left out of the ledger, by namespace and by the episode each wrote.
+type LeftOut = HashMap<(String, String), HashSet<String>>;
+
+/// What was to be committed with a [`Check`] wasn't, nor refused: the check couldn't be made, or its scope's ledger
+/// moved each of the [`CHECKS`] times. It is to be sent again.
+#[derive(Debug)]
+pub struct NotChecked;
+
+impl std::fmt::Display for NotChecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("what may be written of it couldn't be checked: not committed")
+    }
+}
+
+impl std::error::Error for NotChecked {}
+
+/// What was to be committed had arrived before a delete of its source that has landed since, or its check
+/// refused it ([`Arrival`]).
 #[derive(Debug)]
 struct DeletedSince;
 
-const DELETED_SINCE: &str = "its source was deleted after it arrived: not committed";
-
 impl std::fmt::Display for DeletedSince {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(DELETED_SINCE)
+        f.write_str("it was deleted or forgotten after it arrived: not committed")
     }
 }
 
@@ -19456,6 +19801,9 @@ struct LedgerSteps {
     slept: Duration,
     owners: Duration,
     append: Duration,
+    /// How often what was checked was checked again, its scope's ledger moved ([`Check`]), and how long that took.
+    checks: u32,
+    checking: Duration,
     /// On the attempts after the first, the scopes whose owner checks were kept (their ledger unchanged) and those
     /// checked again (their ledger moved).
     kept: u32,
@@ -19486,6 +19834,7 @@ impl LedgerSteps {
                 + self.heads
                 + self.slept
                 + self.owners
+                + self.checking
                 + self.append,
         );
         let slowest = match &self.slowest {
@@ -19503,7 +19852,7 @@ impl LedgerSteps {
         };
         eprintln!(
             "ledger append {how} in {} ms over {} attempts: snapshot {} ms, scopes' ledgers {} ms, fingerprints {} ms, \
-             heads {} ms, owner checks {} ms, append {} ms, slept {} ms, the rest {} ms{retried}{slowest}",
+             heads {} ms, owner checks {} ms, {} checks again {} ms, append {} ms, slept {} ms, the rest {} ms{retried}{slowest}",
             took.as_millis(),
             self.attempts,
             self.snapshot.as_millis(),
@@ -19511,6 +19860,8 @@ impl LedgerSteps {
             self.prints.as_millis(),
             self.heads.as_millis(),
             self.owners.as_millis(),
+            self.checks,
+            self.checking.as_millis(),
             self.append.as_millis(),
             self.slept.as_millis(),
             rest.as_millis(),
