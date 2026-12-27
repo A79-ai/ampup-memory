@@ -16714,11 +16714,15 @@ impl Store {
         })
     }
 
-    /// The ledger's time of the newest commit to `scope` this server knows of. None: it knows of none.
+    /// The ledger's time of the newest commit main holds in `scope`, as this server's copy of the ledger has it: what
+    /// lands on main after that is later. Not of one on another branch, whose time is past its own parents' alone. None:
+    /// it knows of none.
     pub async fn newest_commit_at(&self, scope: &Scope) -> Result<Option<i64>> {
         let ledger = self.rows(SYSTEM_NS, LEDGER).await?;
         let ledger = self.ledger_at(&scope.namespace(), &ledger.rows).await;
-        Ok(ledger.rows.iter().map(|r| r.recorded_at).max())
+        let main = ledger.visible(MAIN);
+        let on_main = ledger.rows.iter().filter(|r| main.contains(&r.commit_id));
+        Ok(on_main.map(|r| r.recorded_at).max())
     }
 
     /// The [`Arrival`] of what comes now under the sources `of` names, for [`Store::commit_arrived`]. To be made as it
