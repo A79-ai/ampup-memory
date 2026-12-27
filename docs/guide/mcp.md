@@ -4,6 +4,42 @@
 and `ampup-memory-client mcp` bridge the same endpoint over stdio, signed in as the CLI is, for hosts that start a
 command.
 
+## One entry, nothing to install
+
+Put this in `.mcp.json` (Claude Code) and `.cursor/mcp.json` (Cursor). It needs Node 20 or later: no account, API key
+or database.
+
+```json
+{
+  "mcpServers": {
+    "ampup-memory": { "command": "npx", "args": ["-y", "ampup-memory", "mcp", "--local"] }
+  }
+}
+```
+
+Every agent on the machine with this entry shares one memory, kept in `~/.ampup-memory`. The first start downloads the
+server (70 to 90 MB) and runs it on 127.0.0.1; later ones find it running. It searches by meaning once an embedding
+model (about 130 MB) has downloaded in the background, and by keyword until then. With no model set, it learns no
+advice ([models.md](models.md)). The port is 8080, or 28080 where another program has that one;
+`AMPUP_MEMORY_LOCAL_PORT` sets it. The local server runs on macOS, and on Linux with glibc 2.39 or later. On Windows,
+use WSL or the hosted memory.
+
+**One memory across machines and teammates.** Use the hosted memory instead: there is no server to run. One person
+creates it at [memory.ampup.ai](https://memory.ampup.ai) (free for 30 days) and invites the others; someone who isn't
+invited gets a memory of their own. Then each person adds this entry and signs in from their agent the first time.
+
+```json
+{
+  "mcpServers": {
+    "ampup-memory": { "type": "http", "url": "https://memory-api.ampup.ai/mcp" }
+  }
+}
+```
+
+In Cursor, leave out `type`. Notes saved in a local memory aren't copied to the hosted one.
+
+## With a server you run
+
 ```bash
 ampup-memory serve --local
 claude mcp add --transport http ampup-memory http://localhost:8080/mcp    # Claude Code
