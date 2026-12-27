@@ -1739,12 +1739,37 @@ pub(crate) fn same_version(a: &Option<Dataset>, b: &Option<Dataset>) -> bool {
 /// ([`append_rows`]): every version of it since has the same one, and one built again after a delete another.
 const BUILD: &str = "memstore:build";
 
+/// The key, beside [`BUILD`], of the version ([`written_as`]) of a `files` first written without an id that was given
+/// one ([`identified`]). None on one written with its id.
+const GIVEN_OVER: &str = "memstore:given-over";
+
+fn written_as(ds: &Dataset) -> String {
+    let (version, by) = written(ds);
+    format!("{version} {}", by.unwrap_or_default())
+}
+
+/// `files` with an id ([`BUILD`]), given now if it was written without one, before anything is deleted from it:
+/// until then every version of it shares a data file with those before, so a server holding one can tell it is the
+/// same index's, and from then on the id does. The caller holds the scope's index turn.
+pub(crate) async fn identified(mut files: Dataset) -> Result<Dataset> {
+    if !files.schema().metadata.contains_key(BUILD) {
+        let over = written_as(&files);
+        let id = uuid::Uuid::new_v4().to_string();
+        files
+            .update_schema_metadata([(BUILD, id.as_str()), (GIVEN_OVER, over.as_str())])
+            .await?;
+    }
+    Ok(files)
+}
+
 /// Whether the part `held` was opened from (an index's `files`, or a person's turns) was deleted since, whether or not
-/// another (`now`) was written at its path.
+/// another (`now`) was written at its path. Said of one that wasn't only where nothing is left to tell by, never the
+/// other way round.
 ///
-/// Told by the index's id ([`BUILD`]). Without one on either side (built before indexes had one, or by an older server),
-/// a version no newer than `held`'s is another's, and a newer one that shares a data file with it is the same's; one
-/// that shares none is the same's only if `held`'s version is still there as it was, the only case that costs a read.
+/// Told by the index's id ([`BUILD`]). `held` may be from before its index was given one ([`identified`]): the version
+/// the id was given over says so. Otherwise a version no newer than `held`'s is another's, and a newer one that shares
+/// a data file with it is the same's; one that shares none is the same's only if `held`'s version is still there as it
+/// was, the only case that costs a read.
 pub(crate) async fn deleted_since(held: &Dataset, now: &Option<Dataset>) -> Result<bool> {
     let Some(now) = now else {
         return Ok(true);
@@ -1753,9 +1778,15 @@ pub(crate) async fn deleted_since(held: &Dataset, now: &Option<Dataset>) -> Resu
         return Ok(false);
     }
     let build = |d: &Dataset| d.schema().metadata.get(BUILD).cloned();
-    let (was, is) = (build(held), build(now));
-    if was.is_some() || is.is_some() {
-        return Ok(was != is);
+    match (build(held), build(now)) {
+        (None, None) => {}
+        (None, Some(_)) => match now.schema().metadata.get(GIVEN_OVER) {
+            // Written with its id, so not the index `held` is of.
+            None => return Ok(true),
+            Some(over) if *over == written_as(held) => return Ok(false),
+            Some(_) => {}
+        },
+        (was, is) => return Ok(was != is),
     }
     if now.version().version <= held.version().version {
         return Ok(true);
@@ -1779,6 +1810,9 @@ pub(crate) async fn deleted_since(held: &Dataset, now: &Option<Dataset>) -> Resu
 /// `held`'s parts are of one deleted since. As the process that deletes them does ([`drop_files`]); but the caches only
 /// once, not again for the scope's other index (`held` is then of a session since replaced).
 pub(crate) fn let_go_deleted(base: &str, ns: &str, held: &[&Option<Dataset>]) {
+    // One at a time: the re-checks of a scope's two indexes, which may find it at once.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let one = ONE.lock().unwrap();
     if in_current_session(held) {
         eprintln!(
             "memstore: an index held open was deleted by another process: every index is opened again"
@@ -1787,6 +1821,7 @@ pub(crate) fn let_go_deleted(base: &str, ns: &str, held: &[&Option<Dataset>]) {
         passages::forget_texts();
         forget_cached();
     }
+    drop(one);
     if let Err(e) = rerank::forget_under(&format!("{}/{ns}", base.trim_end_matches('/'))) {
         eprintln!("memstore: local vectors of a deleted index not removed: {e:#}");
     }
@@ -4177,7 +4212,13 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
                 retrying(&format!("clear {}", part.uri(base, scope)), || {
                     let d = d.clone();
                     let filter = in_list(&clear);
-                    async move { Ok(at_newest(d).await?.delete(&filter).await?) }
+                    async move {
+                        let mut d = at_newest(d).await?;
+                        if matches!(part, Part::Files) {
+                            d = identified(d).await?;
+                        }
+                        Ok(d.delete(&filter).await?)
+                    }
                 })
                 .await?;
             }
