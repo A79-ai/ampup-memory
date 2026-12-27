@@ -1442,6 +1442,23 @@ async fn nothing_is_kept_for_someone_forgotten_while_the_model_ran() {
     .await;
     let kept = rig.kept().await;
     assert_eq!(kept.len(), 1, "{kept:?}");
+    // What was forgotten before is told from what is since by the state held: one made from a state that was asked for
+    // it already says what was forgotten between the two.
+    let note = "mcp:remember_memory:carol@acme.com:xforgotten";
+    let note = Episode::sourced(note, b"xforgotten", &["user:carol@acme.com"]);
+    let (scope, store) = (acme(), &rig.store);
+    let added = store.commit(&scope, "test", std::slice::from_ref(&note), &[]);
+    added.await.unwrap();
+    for forgotten in [false, true] {
+        if forgotten {
+            let forget = store.forget(&scope, "carol@acme.com", &note.episode_id, |_: &str| true);
+            forget.await.unwrap();
+        }
+        let vis = store.visibility(&scope, memstore::MAIN).await.unwrap();
+        let hers = vis.episode_sayer(&note.episode_id).unwrap();
+        let said = vis.forgotten_by(hers).any(|e| e == note.episode_id);
+        assert_eq!(said, forgotten);
+    }
 
     open.send(false).unwrap();
     let asked = seen.keep_asks.load(Ordering::SeqCst);
