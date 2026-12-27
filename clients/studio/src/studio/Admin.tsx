@@ -1,7 +1,7 @@
 import "./studio.css";
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { ApiError, errorText, transport, type AreaOwner, type AreaOwnerKind } from "../transport";
-import { call } from "../memory/api";
+import { call, changed } from "../memory/api";
 import { day, when } from "../memory/format";
 import { useChoice, useOption } from "../memory/hashOptions";
 import { EPISODE_TYPES } from "../memory/inspector";
@@ -157,7 +157,7 @@ function useOwners(org: string) {
   }, [org, store]);
   const change = async (kind: OwnerKind, area: string, owner: string | null) => {
     if (!store) return;
-    setOwners(await store.set(org, kind, area, owner));
+    setOwners(await store.set(org, kind, area, owner).finally(changed));
   };
   return { owners, change, kept: Boolean(store) };
 }

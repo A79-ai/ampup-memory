@@ -1,7 +1,7 @@
 // What the Episodes page shows of a source record: its name as a person would say it, where it came from, who is in it,
 // and the records that are one thing (an email exchange, a run of dependency updates) as one row.
-import { useEffect, useState } from "react";
-import { browse } from "../memory/api";
+import { useEffect, useMemo, useState } from "react";
+import { browse, keptBrowse } from "../memory/api";
 import { displayName, humanize, named, opaqueKey, personName, plain, sourceKind, sourceTitle } from "../memory/format";
 import { groupOf } from "../memory/sourceLinks";
 import type { EpisodeList, EpisodeRow, Selection } from "../memory/types";
@@ -319,7 +319,7 @@ export type Got = { key: string; list?: EpisodeList; rows: EpisodeRow[]; more?: 
 
 /**
  * The records `req` asks for, a page at a time, read again when `key` changes (null, not read yet): null until they
- * are read. `held` is the answer where it is known already.
+ * are read, or what this page last read of them meanwhile (its next pages wait for the read). `held` is the answer where it is known already.
  */
 export function useEpisodeList(
   key: string | null,
@@ -347,9 +347,13 @@ export function useEpisodeList(
       live = false;
     };
   }, [key]);
-  const cur = got?.key === key ? got : null;
+  const last = useMemo<Got | null>(() => {
+    const list = key == null || held ? undefined : keptBrowse<EpisodeList>(req, sel);
+    return list ? { key: key!, list, rows: list.episodes ?? [] } : null;
+  }, [key]);
+  const cur = got?.key === key ? got : last;
   const showMore = (limit = PAGE) => {
-    if (!cur?.list?.cursor || cur.more) return;
+    if (!cur?.list?.cursor || cur.more || cur === last) return;
     const at = cur.list.cursor;
     setGot({ ...cur, more: true, stuck: false });
     browse<EpisodeList>({ ...req, limit, cursor: at }, sel).then(

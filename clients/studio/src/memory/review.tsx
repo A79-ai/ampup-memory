@@ -6,7 +6,7 @@
 // (the owner or an admin keeps one or writes the right value), and the owner panel an entity's page
 // shows. Modelled on an approvals inbox: requests, not rows; completed ones stay as the record.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ApiError, call } from "./api";
+import { ApiError, call, keep, keptAs } from "./api";
 import { setOptions, useChoice, useFlag } from "./hashOptions";
 import { usePoll } from "./poll";
 import { ago, entityName, humanize, when } from "./format";
@@ -50,14 +50,21 @@ const errorOf = (e: unknown) =>
       ? e.message
       : String(e);
 
-/** A read, done again on `reload`; `data` stays while a fresh read replaces it. */
-function useRead<T>(load: () => Promise<T>, deps: unknown[]) {
-  const [s, setS] = useState<{ data?: T; error?: string; loading: boolean }>({ loading: true });
+/**
+ * A read, done again on `reload`; `data` stays while a fresh read replaces it. With a `name`, what this page last read
+ * under it (and `deps`) shows until then, when it is opened again.
+ */
+function useRead<T>(load: () => Promise<T>, deps: unknown[], name?: string) {
+  const as = name && `review:${name}:${JSON.stringify(deps)}`;
+  const [s, setS] = useState<{ data?: T; error?: string; loading: boolean }>(() => ({
+    data: as ? keptAs<T>(as) : undefined,
+    loading: true,
+  }));
   const [n, setN] = useState(0);
   useEffect(() => {
     let live = true;
     setS((x) => ({ ...x, loading: true }));
-    load().then(
+    (as ? keep(as, load) : load()).then(
       (data) => live && setS({ data, loading: false }),
       (e: unknown) => live && setS((x) => ({ ...x, error: errorOf(e), loading: false })),
     );
@@ -215,11 +222,11 @@ function Inbox({
   onFocus: (f: Focus) => void;
 }) {
   const key = JSON.stringify([sel.org, sel.team]);
-  const ps = useRead(() => review.proposals(sel), [key]);
+  const ps = useRead(() => review.proposals(sel), [key], "proposals");
   // Every conflict the reader may see, for the tab: only how many.
-  const cs = useRead(() => review.conflictCount(sel), [key]);
+  const cs = useRead(() => review.conflictCount(sel), [key], "conflicts");
   // The conflicts on what the reader owns: Needs you lists a page of them as rows and counts them all, as Home does.
-  const own = useRead(() => review.conflictRows(sel, { mine: true, limit: CONFLICT_PAGE }), [key]);
+  const own = useRead(() => review.conflictRows(sel, { mine: true, limit: CONFLICT_PAGE }), [key], "own");
   // The dream's decisions are its builders' (an org admin's), who review the whole org's: counts and the last pass,
   // for the tabs and banner, and the first page of those waiting (Org review reads the rest a page at a time).
   const ds = useRead(
@@ -228,6 +235,7 @@ function Inbox({
         ? review.dream(sel, { status: "waiting", limit: WAITING_PAGE })
         : Promise.resolve(null),
     [key, admin],
+    "dream",
   );
   // The admin's own of them, for Your review: those resting only on what they read as a member.
   const dsMine = useRead(
@@ -236,12 +244,14 @@ function Inbox({
         ? review.dream(sel, { view: "mine", status: "waiting", limit: WAITING_PAGE })
         : Promise.resolve(null),
     [key, admin],
+    "mine",
   );
   // The skills the dream revised that wait on an admin, for Org review: a revision is the whole skill's, so it is
   // reviewed on the Skills page, with its changes and its diff; here, what waits and a way there.
   const sk = useRead(
     () => (admin ? skillsWaiting(sel) : Promise.resolve(null)),
     [key, admin],
+    "skills",
   );
   const [view, setView] = useChoice(
     "tab",
@@ -2417,7 +2427,7 @@ function OwnersCard({
   onFocus: (f: Focus) => void;
 }) {
   const key = JSON.stringify([sel.org, sel.team]);
-  const ow = useRead(() => review.owners(sel), [key]);
+  const ow = useRead(() => review.owners(sel), [key], "owners");
   const owners = ow.data ? [...ow.data].sort((a, b) => a.entity.localeCompare(b.entity)) : null;
   const pending = (o: Owner) =>
     (proposals ?? []).filter(
@@ -3199,7 +3209,7 @@ export function EntityOwnership({
   onFocus: (f: Focus) => void;
 }) {
   const key = JSON.stringify([sel.org, sel.team, entity]);
-  const ow = useRead(() => review.owners(sel), [key]);
+  const ow = useRead(() => review.owners(sel), [key], "owners");
   const ps = useRead(() => review.proposals(sel, entity), [key]);
   const [err, setErr] = useState<string | null>(null);
   const [assigning, setAssigning] = useState(false);

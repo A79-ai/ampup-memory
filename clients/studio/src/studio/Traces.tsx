@@ -12,7 +12,7 @@
 import "./traces.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
-import { browse } from "../memory/api";
+import { browse, keptBrowse } from "../memory/api";
 import { ago, humanize, when } from "../memory/format";
 import { optionsOf, setOptions, useChoice, useOption, useStickyOptions } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
@@ -188,7 +188,9 @@ function useOtel(sel: Selection, on: boolean, days: number) {
       live = false;
     };
   }, [key, on, beat]);
-  const a = got?.key === key ? got.a : undefined;
+  // Until read, what this page last read of them.
+  const last = useMemo(() => (on ? keptBrowse<OtelTracesAnswer>({ op: "otel_traces", days: d }, sel) : undefined), [key, on]);
+  const a = got?.key === key ? got.a : last;
   const at = got?.at ?? 0;
   const running = useMemo(() => new Set((a?.traces ?? []).filter((t) => isListedRunning(t, at)).map((t) => t.trace_id)), [a, at]);
   useEffect(() => {
@@ -219,6 +221,9 @@ function useOtelSearch(sel: Selection, on: boolean, days: number, q: string) {
   return on && q && got?.key === key ? got.traces : NONE;
 }
 const NONE: OtelListed[] = [];
+
+/** The agents under `sessions/`, the ended days aside. */
+const foldersOf = (l: Listing) => l.children.filter((c) => c.kind === "folder" && c.name !== "ended").map((c) => c.name);
 
 /** When an OpenTelemetry trace started (µs), as a session's `asked_at`. */
 const otelAt = (t: OtelListed) => Date.parse(t.started_at) * 1000;
@@ -314,7 +319,12 @@ function useSessions(
       live = false;
     };
   }, [key, n, on]);
-  const cur = got?.key === key ? got : null;
+  // Until read, what this page last read of it (the pages after its first wait for the read).
+  const last = useMemo(() => {
+    const data = on && (everyone || agent) ? keptBrowse<Answer>(req, sel) : undefined;
+    return data && (!everyone || data.of === "everyone") ? { key, data, last: true } : null;
+  }, [key, on]);
+  const cur: (typeof got & { last?: boolean }) | null = got?.key === key ? got : last;
   const data = cur?.data;
   const [more, setMore] = useState<{ key: string; rows: AgentRow[]; next: string | null } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -347,7 +357,7 @@ function useSessions(
       next: !!next,
       busy,
       load: async () => {
-        if (!next || busy) return;
+        if (!next || busy || cur?.last) return;
         setBusy(true);
         try {
           const page = await browse<Answer>({ ...req, after: next }, sel);
@@ -525,7 +535,7 @@ function TraceSessions({
         live &&
         setAgents({
           key: scope,
-          names: l.children.filter((c) => c.kind === "folder" && c.name !== "ended").map((c) => c.name),
+          names: foldersOf(l),
         }),
       () => live && setAgents({ key: scope, names: [] }),
     );
@@ -533,7 +543,11 @@ function TraceSessions({
       live = false;
     };
   }, [scope, mine]);
-  const names = agents?.key === scope ? agents.names : null;
+  const lastAgents = useMemo(() => {
+    const l = mine ? keptBrowse<Listing>({ op: "ls", path: ["sessions"] }, sel) : undefined;
+    return l ? foldersOf(l) : null;
+  }, [scope, mine]);
+  const names = agents?.key === scope ? agents.names : lastAgents;
   const agent = named || names?.[0] || "";
 
   // The Filter's choices are kept between visits: a link naming none of them opens on the reader's last.

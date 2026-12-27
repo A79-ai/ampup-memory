@@ -2,7 +2,7 @@ import "./advice-page.css";
 import "./learned.css";
 import { useEffect, useMemo, useState } from "react";
 import { ApiError, errorText } from "../transport";
-import { browse, call } from "../memory/api";
+import { browse, call, keep, keptAs } from "../memory/api";
 import { ago, when } from "../memory/format";
 import { Icon } from "../memory/ui";
 import { Modal } from "../memory/modal";
@@ -2232,7 +2232,10 @@ export function Learned({
     data?: Lessons;
     error?: unknown;
     done: boolean;
-  } | null>(null);
+  } | null>(() => {
+    const data = keptAs<Lessons>(`advice:${view}`);
+    return data ? { key, data, done: true } : null;
+  });
   useEffect(() => {
     let live = true;
     const ask = (after?: string) =>
@@ -2248,15 +2251,18 @@ export function Learned({
     (async () => {
       try {
         // An engine that pages anyway (`next`): every page is read before any is drawn, so the list shows once.
-        let data = await ask();
-        while (live && data.next) {
-          const page = await ask(data.next);
-          data = {
-            ...data,
-            lessons: [...data.lessons, ...page.lessons],
-            next: page.next,
-          };
-        }
+        const data = await keep(`advice:${view}`, async () => {
+          let data = await ask();
+          while (data.next) {
+            const page = await ask(data.next);
+            data = {
+              ...data,
+              lessons: [...data.lessons, ...page.lessons],
+              next: page.next,
+            };
+          }
+          return data;
+        });
         if (live) setGot({ key, data, done: true });
       } catch (error) {
         if (live)

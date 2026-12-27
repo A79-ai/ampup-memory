@@ -5,7 +5,7 @@ import "./episodes-page.css";
 import "./episodes-table.css";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { errorText } from "../transport";
-import { browse, searchAll } from "../memory/api";
+import { browse, keptBrowse, searchAll } from "../memory/api";
 import { day, displayName, plain, sourceKind, sourceTitle, when } from "../memory/format";
 import { optionsOf, setOptions, subscribe } from "../memory/hashOptions";
 import { initials, Inspector } from "../memory/inspector";
@@ -143,6 +143,8 @@ type Tile = Omit<Worth, "go" | "on"> & {
 };
 /** The tiles last read, by whose memory: shown at once on coming back, while they are read again. */
 const seenTiles = new Map<string, Tile[]>();
+/** The memory with nothing narrowing it: the list as the page opens, and what its tabs count. */
+const WHOLE = { op: "episodes", grouped: true, limit: PAGE };
 /** A choice in a heading's or a cell's list. */
 type Choice = { key: string; label: string; on: boolean; face?: boolean; outside?: boolean; square?: boolean; pick: () => void };
 /** `live`: a heading's people, deals or sources, more of them read while it is open. */
@@ -218,18 +220,15 @@ export function EpisodesPage({
   const who = [sel.org, sel.team, sel.branch].join("|");
   const [tiles, setTiles] = useState<Tile[] | null>(() => seenTiles.get(who) ?? null);
   // The memory with nothing narrowing it: the tabs' counts and what there is to filter by stay its own.
-  const [whole, setWhole] = useState<EpisodeList | null>(null);
+  const [whole, setWhole] = useState<EpisodeList | null>(() => keptBrowse<EpisodeList>(WHOLE, sel) ?? null);
   const kinds = useMemo(() => whole?.kinds ?? [], [whole]);
   const [channels, setChannels] = useState<Known["channels"]>(new Map());
   useEffect(() => {
     let live = true;
-    Promise.allSettled([
-      browse<EpisodeList>({ op: "episodes", grouped: true, limit: PAGE }, sel),
-      browse<EpisodeList>({ op: "episodes", ticket: { state: "Triage" }, limit: 200 }, sel),
-    ]).then(async ([all, triage]) => {
-      const read = all.status === "fulfilled" ? all.value : null;
-      if (live) setWhole((w) => w ?? read ?? NO_LIST);
-      const found = await tilesOf(read, triage.status === "fulfilled" ? triage.value : null, sel);
+    const all = browse<EpisodeList>(WHOLE, sel).catch(() => null);
+    // The tabs and filters wait on this read alone, not on the tiles' others.
+    void all.then((read) => live && setWhole((w) => read ?? w ?? NO_LIST));
+    void Promise.all([all, tilesOf(all, sel)]).then(([read, found]) => {
       if (read) seenTiles.set(who, found);
       if (live) setTiles(found);
     });
@@ -997,9 +996,21 @@ const HOLD: Worth[] = ["a", "b", "c"].map((key) => ({
 
 /**
  * What is worth a look in the whole memory: customers' reports nobody picked up, the company the week was about, a feed
- * that stopped. A tile's number is the rows a click on it shows.
+ * that stopped. A tile's number is the rows a click on it shows. Its reads start together: only the one of the week's
+ * busiest companies waits on `whole`, which names them.
  */
-async function tilesOf(all: EpisodeList | null, triage: EpisodeList | null, sel: Selection): Promise<Tile[]> {
+async function tilesOf(whole: Promise<EpisodeList | null>, sel: Selection): Promise<Tile[]> {
+  const read = (req: { [field: string]: unknown }) =>
+    browse<EpisodeList>({ op: "episodes", limit: 200, ...req }, sel).catch(() => null);
+  const occurred = { gte: (Date.now() - 7 * DAY_MS) * 1000 };
+  const tickets = TABS.find((t) => t.id === "tickets")!.kinds;
+  const [all, triage, met, filed] = await Promise.all([
+    whole,
+    read({ ticket: { state: "Triage" } }),
+    whole.then((w) => (w?.busiest?.about.length ? read({ occurred, grouped: true, about: w.busiest.about }) : null)),
+    // ponytail: the week's newest 200 tickets; read on by cursor if a week ever has more.
+    read({ occurred, kind: tickets }),
+  ]);
   const nothing: Known = { own: new Set(), domains: new Set(), channels: new Map() };
   const out: Tile[] = [];
   // A host that doesn't pass the ticket filter on answers with every kind: only what says it is in triage counts.
@@ -1027,14 +1038,7 @@ async function tilesOf(all: EpisodeList | null, triage: EpisodeList | null, sel:
 
   // The server counts records, an exchange's every email: of the few it names, the one with the most rows here.
   // A customer's report says whose it is in its title alone, so the week's tickets are read beside those.
-  // ponytail: the week's newest 200 tickets; read on by cursor if a week ever has more.
   const busy = all?.busiest?.about ?? [];
-  const week = { op: "episodes", occurred: { gte: (Date.now() - 7 * DAY_MS) * 1000 }, limit: 200 };
-  const tickets = TABS.find((t) => t.id === "tickets")!.kinds;
-  const [met, filed] = await Promise.all([
-    busy.length ? browse<EpisodeList>({ ...week, grouped: true, about: busy }, sel).catch(() => null) : null,
-    all?.kinds.some((k) => tickets.includes(k.kind)) ? browse<EpisodeList>({ ...week, kind: tickets }, sel).catch(() => null) : null,
-  ]);
   const companies = new Map<string, { name: string; rows: Map<string, EpisodeRow> }>();
   const add = (name: string | undefined, r: EpisodeRow) => {
     if (!name) return;

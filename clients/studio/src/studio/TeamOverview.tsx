@@ -5,7 +5,7 @@
 import "./traces.css";
 import { useEffect, useMemo, useState } from "react";
 import { ApiError, errorText } from "../transport";
-import { browse, call } from "../memory/api";
+import { browse, call, keep, keptAs } from "../memory/api";
 import { when } from "../memory/format";
 import type { Selection } from "../memory/types";
 import {
@@ -135,9 +135,12 @@ type Contributors = {
 function useRead<T>(key: string, read: () => Promise<T>) {
   const [got, setGot] = useState<{ key: string; data?: T; error?: unknown } | null>(null);
   const [n, setN] = useState(0);
+  // Until read, what this page last read as `key`.
+  const as = `overview:${key}`;
+  const last = keptAs<T>(as);
   useEffect(() => {
     let live = true;
-    read().then(
+    keep(as, read).then(
       (data) => live && setGot({ key, data }),
       (error: unknown) => live && setGot({ key, error }),
     );
@@ -145,7 +148,7 @@ function useRead<T>(key: string, read: () => Promise<T>) {
       live = false;
     };
   }, [key, n]);
-  const cur = got?.key === key ? got : null;
+  const cur = got?.key === key ? got : last ? { data: last, error: undefined } : null;
   return { data: cur?.data, error: cur?.error, ready: !!cur, retry: () => setN((x) => x + 1) };
 }
 

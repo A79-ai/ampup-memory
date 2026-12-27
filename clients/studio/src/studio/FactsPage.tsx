@@ -3,7 +3,7 @@ import "./learned.css";
 import "./facts-page.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../transport";
-import { browse } from "../memory/api";
+import { browse, keptBrowse } from "../memory/api";
 import { displayName, humanize } from "../memory/format";
 import { Inspector } from "../memory/inspector";
 import { Icon } from "../memory/ui";
@@ -174,31 +174,34 @@ export function FactsPage({
   };
   useEffect(() => {
     let live = true;
-    (async () => {
-      try {
-        const top = await browse<Listing>(
-          { op: "ls", path: ["entities"] },
-          sel,
-        );
-        const types = top.children
-          .filter((c) => c.kind === "folder")
-          .map((c) => {
-            const t = c as Child & { facts?: number; newest?: number; named_week?: number };
-            return {
-              name: t.name,
-              entities: t.count ?? 0,
-              facts: t.facts,
-              newest: t.newest,
-              week: t.named_week,
-            };
-          });
-        if (!live) return;
-        // Each type's entities are read once wanted (below), side by side; the list fills in as each comes.
-        setGot({ key, types, rows: [], read: [], failed: [], done: types.length === 0 });
-      } catch (error) {
-        if (live) setGot({ key, error, done: true });
-      }
-    })();
+    const req = { op: "ls", path: ["entities"] };
+    // What this page last read of the types shows until they are read again; the entities read meanwhile stay.
+    const show = (top: Listing) => {
+      const types = top.children
+        .filter((c) => c.kind === "folder")
+        .map((c) => {
+          const t = c as Child & { facts?: number; newest?: number; named_week?: number };
+          return {
+            name: t.name,
+            entities: t.count ?? 0,
+            facts: t.facts,
+            newest: t.newest,
+            week: t.named_week,
+          };
+        });
+      // Each type's entities are read once wanted (below), side by side; the list fills in as each comes.
+      setGot((g) =>
+        g?.key === key && g.types
+          ? settle({ ...g, types })
+          : { key, types, rows: [], read: [], failed: [], done: types.length === 0 },
+      );
+    };
+    const last = keptBrowse<Listing>(req, sel);
+    if (last) show(last);
+    browse<Listing>(req, sel).then(
+      (top) => live && show(top),
+      (error: unknown) => live && setGot({ key, error, done: true }),
+    );
     return () => {
       live = false;
     };

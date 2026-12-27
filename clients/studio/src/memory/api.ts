@@ -13,12 +13,37 @@ export function call<T>(
   area: Area,
   body: Record<string, unknown> = {},
 ): Promise<T> {
-  return transport()
+  const p = transport()
     .call<T>(sel, area, body)
     .then((answer) => {
       rememberNames(answer, JSON.stringify([sel.org, sel.team ?? "", sel.branch ?? "main"]));
       return answer;
     });
+  // One that failed may have done part of it.
+  return onlyReads(area, body) ? p : p.finally(changed);
+}
+
+/** The ops that only read, of the areas that also change the memory; every other op of theirs is taken as a change. */
+const READS: Partial<Record<Area, string[]>> = {
+  skills: ["list", "get", "imported"],
+  about: ["get"],
+  learn: ["status"],
+  trace_monitors: ["list", "firings"],
+  trace_replay: ["open"],
+  admin: ["activity", "advice_trail", "advice_status", "branch_diff", "contributors", "conversation", "user_facts", "held_list"],
+  review: ["entity_owners", "list_proposals", "get_proposal", "entity_graph", "list_conflicts", "dream_decisions"],
+};
+const onlyReads = (area: Area, body: Record<string, unknown>) =>
+  ["browse", "search", "me", "lessons"].includes(area) ||
+  (area === "mcp" && body.method === "tools/list") ||
+  !!READS[area]?.includes(body.op as string);
+
+/** How many changes this page has made: a read begun before one isn't kept after it. */
+let changes = 0;
+/** After a change nothing read before it is shown again: a page opened next waits for its own read. */
+export function changed() {
+  changes++;
+  kept.clear();
 }
 
 /**
@@ -32,7 +57,8 @@ export function streamRun<T>(
 ): Promise<T> {
   const t = transport();
   const run = t.stream ? t.stream<T>(sel, "agent", body, on) : t.call<T>(sel, "agent", body);
-  return run.then((answer) => {
+  // Its tools may write.
+  return run.finally(changed).then((answer) => {
     rememberNames(answer, JSON.stringify([sel.org, sel.team ?? "", sel.branch ?? "main"]));
     return answer;
   });
@@ -56,17 +82,35 @@ function read<T>(
   const k = keyOf(area, body, sel);
   const on = going.get(k);
   if (on) return on as Promise<T>;
-  const p = call<T>(sel, area, body)
-    .then((data) => {
-      kept.delete(k);
-      kept.set(k, data);
-      if (kept.size > KEEP) kept.delete(kept.keys().next().value!);
-      return data;
-    })
-    .finally(() => going.delete(k));
+  const p = keep(k, () => call<T>(sel, area, body)).finally(() => going.delete(k));
   going.set(k, p);
   return p;
 }
+
+/**
+ * `load`'s answer, kept as `name` for the next time a page opens on it (`keptAs`): that page shows it at once while
+ * it reads again. A read that is refused drops what was kept: the reader may no longer see it.
+ */
+export function keep<T>(name: string, load: () => Promise<T>): Promise<T> {
+  const at = changes;
+  return load().then(
+    (data) => {
+      if (at === changes) {
+        kept.delete(name);
+        kept.set(name, data);
+        if (kept.size > KEEP) kept.delete(kept.keys().next().value!);
+      }
+      return data;
+    },
+    (e: unknown) => {
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 429) kept.delete(name);
+      throw e;
+    },
+  );
+}
+
+/** What was last kept as `name` (`keep`), if anything. */
+export const keptAs = <T>(name: string) => kept.get(name) as T | undefined;
 
 /** What `browse(req, sel)` last answered on this page, if it has. */
 export const keptBrowse = <T>(req: Record<string, unknown>, sel: Selection) =>
