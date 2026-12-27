@@ -147,11 +147,16 @@ impl AclIndex {
         }
     }
 
-    /// The episodes whose ACL holds `entry`.
-    pub(crate) fn granted(&self, entry: &str) -> impl Iterator<Item = &str> {
+    /// The episodes whose ACL holds `entry`, with their ordinals.
+    pub(crate) fn granted(&self, entry: &str) -> impl Iterator<Item = (&str, u32)> {
         let of = self.by_entry.get(&norm_entry(entry));
         let ordinals = of.into_iter().flat_map(|b| b.iter());
-        ordinals.filter_map(|o| self.ids.get(o as usize).map(String::as_str))
+        ordinals.filter_map(|o| Some((self.at(o)?, o)))
+    }
+
+    /// The episode of ordinal `o`.
+    pub(crate) fn at(&self, o: u32) -> Option<&str> {
+        self.ids.get(o as usize).map(String::as_str)
     }
 
     /// This index with `added` episodes (none of them in it) appended: what [`AclIndex::build`] gives for the
