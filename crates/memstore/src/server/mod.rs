@@ -2406,6 +2406,10 @@ pub async fn serve_with(
                     keep_directory_fresh(of.clone())
                 }),
             ));
+            tokio::spawn(crate::rounds::restarted(
+                "held_titles",
+                crate::held_titles::let_idle_go,
+            ));
             let of = st.clone();
             tokio::spawn(crate::loads::by(
                 "keep_fresh",

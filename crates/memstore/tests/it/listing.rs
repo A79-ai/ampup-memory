@@ -12,6 +12,9 @@
 //!   never an agent's sessions, a person's own notes or the engine's documents, newest first, narrowed by kind,
 //!   source, who they are about and when they happened, paging without repeating or skipping one.
 //!
+//!   What a server holds of a record to list it by goes when the record is deleted, and isn't put back by a read begun
+//!   before.
+//!
 //! `isolation` drives the same two paths over HTTP for every caller and selection.
 
 use memstore::extract;
@@ -726,4 +729,59 @@ async fn episodes_list_the_source_records_a_caller_may_read() {
             "{bad}"
         );
     }
+}
+
+#[tokio::test]
+async fn what_a_record_is_listed_by_goes_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(&dir.path().join("store")).await;
+    // Its own org: other tests in this process hold titles too.
+    let org = Scope::org("listed_titles").unwrap();
+    store.ensure_scope(&org).await.unwrap();
+    let alice = Principal::new("alice", &[]);
+    let note = |n: u8, says: &str| {
+        Episode::sourced(
+            &format!("slack:acme:thread:{n}"),
+            says.as_bytes(),
+            &["user:alice"],
+        )
+    };
+    let (deleted, kept) = (note(1, "the plum launch"), note(2, "the fig launch"));
+    let ids = [deleted.episode_id.clone(), kept.episode_id.clone()];
+    store
+        .commit(&org, "test", &[deleted, kept], &[])
+        .await
+        .unwrap();
+    let list = async |session: &memstore::Session| {
+        memstore::listing::episodes(&store, session, &alice, &json!({}))
+            .await
+            .unwrap()
+            .to_string()
+    };
+    let held = || {
+        ids.each_ref()
+            .map(|id| memstore::held_titles::holds(&org, id))
+    };
+    let before = store.pin(&org, memstore::MAIN).await.unwrap();
+    let listed = list(&before).await;
+    assert!(
+        listed.contains("plum") && listed.contains("fig"),
+        "{listed}"
+    );
+    assert_eq!(held(), [true, true]);
+
+    store
+        .retract_episodes(&org, "test", &memstore::AclTarget::Episode(ids[0].clone()))
+        .await
+        .unwrap();
+    let after = store.pin(&org, memstore::MAIN).await.unwrap();
+    assert_eq!(held(), [false, true], "gone before anyone lists again");
+    // A read begun before the delete ends after it.
+    list(&before).await;
+    assert_eq!(held(), [false, true], "put back by an earlier read");
+    let listed = list(&after).await;
+    assert!(
+        !listed.contains("plum") && listed.contains("fig"),
+        "{listed}"
+    );
 }

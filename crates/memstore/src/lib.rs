@@ -79,6 +79,7 @@ pub mod facts_share;
 pub mod feedback;
 pub mod harness;
 pub mod held_cli;
+pub mod held_titles;
 pub mod import;
 pub mod landing;
 pub mod learned_from;
