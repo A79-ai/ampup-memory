@@ -183,13 +183,13 @@ async fn rows_but(dir: &str, gone: &[String]) -> Result<usize> {
     Ok(n)
 }
 
-/// The record of the rewrite `id` when it is of these: `files` are the table's of that rewrite, `held` what the index
+/// The record of the rewrite `id` when it is of these: `files` are the table's of that rewrite, `marks` what the index
 /// marks and `rows` how many rows it has.
 async fn of(
     dir: &str,
     id: &str,
     files: &HashSet<&str>,
-    held: &HashSet<String>,
+    marks: &HashSet<String>,
     rows: usize,
 ) -> Result<Option<Record>> {
     let Some(r) = load(dir, id).await? else {
@@ -200,7 +200,7 @@ async fn of(
         "the record of rewrite {id} is of other files than the table's"
     );
     anyhow::ensure!(
-        held.contains(&r.marked),
+        marks.contains(&r.marked),
         "the record of rewrite {id} is of an index since built again"
     );
     anyhow::ensure!(
@@ -249,17 +249,20 @@ impl Covered {
 }
 
 /// What the records in `dir` say of the unmarked files among `files` to a search with an index of `rows` rows, and why
-/// one couldn't be used.
+/// one couldn't be used. `held` is what the index marked before those rows were opened, `marks` after: an update from
+/// before these records lets go of the replaced files' marks between the rows it takes out and those it writes, so
+/// `held` doesn't tell rows of before from rows written since.
 pub(super) async fn covered(
     dir: &str,
     files: &Files,
     held: &HashSet<String>,
+    marks: &HashSet<String>,
     rows: usize,
 ) -> (Covered, Option<anyhow::Error>) {
     let (mut out, mut unusable) = (Covered::default(), None);
     for (id, of_id) in unmarked(files, held) {
         let read = async {
-            let Some(r) = of(dir, id, &of_id, held, rows).await? else {
+            let Some(r) = of(dir, id, &of_id, marks, rows).await? else {
                 return Ok(None);
             };
             anyhow::Ok(Some(r.rows()?))

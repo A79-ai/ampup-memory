@@ -1721,6 +1721,8 @@ struct OpenIndex {
     /// Whether this is the deduplicated layout.
     v2: bool,
     held: Arc<HashSet<String>>,
+    /// What it marked once its rows were open: `held`, unless an update went on meanwhile.
+    marks: Arc<HashSet<String>>,
     /// Whether an update of this process wrote a newer version since these handles were opened ([`supersede`]).
     superseded: std::sync::atomic::AtomicBool,
     /// What the records of table rewrites said of the files not `held` ([`OpenIndex::covered`]), for these handles.
@@ -1778,7 +1780,7 @@ impl OpenIndex {
             None => Ok(0),
         };
         let (covered, unusable) = match rows {
-            Ok(rows) => rewritten::covered(&dir, files, &self.held, rows).await,
+            Ok(rows) => rewritten::covered(&dir, files, &self.held, &self.marks, rows).await,
             Err(e) => (Default::default(), Some(e)),
         };
         if let Some(e) = unusable.as_ref().filter(|_| !records.said) {
@@ -1936,6 +1938,16 @@ static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static TURNS: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// What the index marks now that its rows are open, when that changed since `files` was opened.
+async fn marks_since(files: &Option<Dataset>, uri: &str) -> Result<Option<HashSet<String>>> {
+    let now = open(uri).await?;
+    match &now {
+        _ if search::same_version(files, &now) => Ok(None),
+        Some(f) => Ok(Some(search::covered(f).await?)),
+        None => Ok(Some(Default::default())),
+    }
+}
+
 /// The passage index as it is now: `cached`'s handles when neither `files` nor `passages` has changed (the latter
 /// looked at when the index manifest moved, as for the facts index: `search::recheck`), else opened again. One at a
 /// time per index, as for the facts index (`search::recheck`): one that waited for its turn takes what the one
@@ -2037,21 +2049,23 @@ async fn recheck(
             occurrences: o.occurrences.clone(),
             v2,
             held: o.held.clone(),
+            marks: o.marks.clone(),
             superseded: Default::default(),
             records: o.records.clone(),
         },
         _ => {
             // The parts, once `files` is read (they are written before it), opened together with its coverage.
-            let (passages, occurrences, held) = tokio::try_join!(
+            let ((passages, marks), (occurrences, marks_v2), held) = tokio::try_join!(
                 // `files` is written last, so without it the first build (of a new scope, or after a forget or a
                 // purge dropped the index) is still under way: `passages` may exist with no full-text index yet, and
                 // a keyword query on it fails. Nothing is trusted from it until `files` lands; episodes are read
                 // directly.
                 async {
                     let Some(_) = &files else {
-                        return anyhow::Ok(None);
+                        return anyhow::Ok((None, None));
                     };
                     let ds = open(&r_uri).await?;
+                    let mut marks = Ok(None);
                     // Its keyword postings first, as for the facts index (`search::warm_keywords`): left to the
                     // searches, a cold keyword list read them a term at a time from object storage, 0.6 s at the
                     // median and up to 5.7 s for a trimmed prompt on a production deployment's passages, against 25
@@ -2070,6 +2084,11 @@ async fn recheck(
                                     )
                                     .await
                                 }
+                            },
+                            async {
+                                if o_uri.is_none() {
+                                    marks = marks_since(&files, &f_uri).await
+                                }
                             }
                         );
                         if t0.elapsed() > std::time::Duration::from_secs(1) {
@@ -2079,12 +2098,15 @@ async fn recheck(
                             );
                         }
                     }
-                    Ok(ds)
+                    Ok((ds, marks?))
                 },
                 async {
                     match (&files, &o_uri) {
-                        (Some(_), Some(u)) => open(u).await,
-                        _ => Ok(None),
+                        (Some(_), Some(u)) => {
+                            let ds = open(u).await?;
+                            Ok((ds, marks_since(&files, &f_uri).await?))
+                        }
+                        _ => Ok((None, None)),
                     }
                 },
                 async {
@@ -2095,6 +2117,8 @@ async fn recheck(
                 },
             )?;
             crate::phases::mark("passage index: opened");
+            let held = Arc::new(held);
+            let marks = marks.or(marks_v2).map_or_else(|| held.clone(), Arc::new);
             OpenIndex {
                 checked: std::time::Instant::now(),
                 loaded: std::time::Instant::now(),
@@ -2103,7 +2127,8 @@ async fn recheck(
                 passages,
                 occurrences,
                 v2,
-                held: Arc::new(held),
+                held,
+                marks,
                 superseded: Default::default(),
                 records: Default::default(),
             }
@@ -2259,6 +2284,7 @@ async fn index_for(
             occurrences: None,
             v2: false,
             held: Arc::default(),
+            marks: Arc::default(),
             superseded: Default::default(),
             records: Default::default(),
         }));
@@ -2298,6 +2324,7 @@ async fn index_for(
             }
         },
     )?;
+    let held = Arc::new(held);
     let o = Arc::new(OpenIndex {
         checked: std::time::Instant::now(),
         loaded: std::time::Instant::now(),
@@ -2306,7 +2333,8 @@ async fn index_for(
         passages,
         occurrences,
         v2,
-        held: Arc::new(held),
+        marks: held.clone(),
+        held,
         superseded: Default::default(),
         records: Default::default(),
     });
