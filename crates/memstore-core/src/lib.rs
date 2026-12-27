@@ -19203,14 +19203,14 @@ fn made_again_since(ns: &str, at: Instant) -> bool {
 /// Commit `parts`, written for `table`, as one append ([`appended`]'s commit and its retries). One that fails with every
 /// try refused for sure deletes its files: nothing names them, and a forget or a purge can't reach them. They stay when
 /// a try may have landed: after a lost answer, or refused when the table can't tell ([`shows_all_since`], [`named_since`]).
-/// With the namespace gone from the catalog they go whatever the tries say, and every try's manifest with them.
+/// With the namespace gone from the catalog they go whatever the tries say, and every try's manifest and list with them.
 async fn commit_files(
     catalog: &dyn Catalog,
     table: &Table,
     mut parts: Vec<Written>,
     on_conflict: OnConflict,
 ) -> Result<Table> {
-    let (mut unsure, mut manifests) = (false, vec![]);
+    let (mut unsure, mut manifests, mut lists) = (false, vec![], vec![]);
     let done = commit_tries(
         catalog,
         table,
@@ -19218,6 +19218,7 @@ async fn commit_files(
         on_conflict,
         &mut unsure,
         &mut manifests,
+        &mut lists,
     )
     .await;
     if done.is_err() {
@@ -19228,7 +19229,7 @@ async fn commit_files(
             }
         }
         if gone {
-            for m in &manifests {
+            for m in manifests.iter().chain(&lists) {
                 let _ = table.file_io().delete(m).await;
             }
         }
@@ -19245,7 +19246,7 @@ async fn is_gone(catalog: &dyn Catalog, table: &Table) -> Result<bool> {
 }
 
 /// [`commit_files`]' tries. `unsure`: whether one may have landed. `manifests`: the one each try wrote; one the table
-/// names shows that the append landed.
+/// names shows that the append landed. `lists`: the manifest list each try sent.
 async fn commit_tries(
     catalog: &dyn Catalog,
     table: &Table,
@@ -19253,6 +19254,7 @@ async fn commit_tries(
     on_conflict: OnConflict,
     unsure: &mut bool,
     manifests: &mut Vec<String>,
+    lists: &mut Vec<String>,
 ) -> Result<Table> {
     // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
     // the table still has (not only the current one: a rewrite may have replaced it since).
@@ -19313,11 +19315,11 @@ async fn commit_tries(
             .add_data_files(files)
             .apply(tx)?;
         // On exactly this snapshot, once: the library's own retry would commit the files to a newer one unchecked.
-        let pinned = PinnedCatalog {
-            inner: catalog,
-            pinned: table.clone(),
-        };
-        let e = match tx.commit(&pinned).await {
+        let pinned = PinnedCatalog::of(catalog, table.clone());
+        let done = tx.commit(&pinned).await;
+        let list = pinned.sent();
+        lists.extend(list.clone());
+        let e = match done {
             Ok(after) => {
                 let landed = after.metadata().current_snapshot_id();
                 delete_refused(&after, &append_id, landed, &mut refused_tries).await;
@@ -19382,6 +19384,7 @@ async fn commit_tries(
                 false => refused_tries.push(Refused {
                     made_on: (uuid, table.metadata().current_snapshot_id()),
                     manifest,
+                    list,
                 }),
             }
             delete_refused(&fresh, &append_id, None, &mut refused_tries).await;
@@ -19528,6 +19531,8 @@ struct Refused {
     /// The table's uuid, and the snapshot the try was made on (none in a table without any).
     made_on: (uuid::Uuid, Option<i64>),
     manifest: String,
+    /// The list that names the manifest, for this try's snapshot alone: none when its name isn't known.
+    list: Option<String>,
 }
 
 impl Refused {
@@ -19557,7 +19562,9 @@ async fn delete_refused(
     refused: &mut Vec<Refused>,
 ) {
     for r in refused.extract_if(.., |r| r.never_lands(now, append_id, landed)) {
-        let _ = now.file_io().delete(&r.manifest).await;
+        for f in std::iter::once(&r.manifest).chain(&r.list) {
+            let _ = now.file_io().delete(f).await;
+        }
     }
 }
 
@@ -20101,10 +20108,7 @@ async fn close_table(catalog: &dyn Catalog, table: &Table, lists: usize) -> Resu
             lists.to_string(),
         )]))
         .apply(tx)?;
-    let pinned = PinnedCatalog {
-        inner: catalog,
-        pinned: table.clone(),
-    };
+    let pinned = PinnedCatalog::of(catalog, table.clone());
     tx.commit(&pinned).await?;
     Ok(())
 }
@@ -20572,6 +20576,33 @@ async fn plan_on(table: &Table, base: &Plan) -> Result<Option<Plan>> {
 pub(crate) struct PinnedCatalog<'a> {
     pub(crate) inner: &'a dyn Catalog,
     pub(crate) pinned: Table,
+    /// The manifest list of the snapshot last sent to the catalog.
+    sent: Mutex<Option<String>>,
+}
+
+impl<'a> PinnedCatalog<'a> {
+    pub(crate) fn of(inner: &'a dyn Catalog, pinned: Table) -> Self {
+        let sent = Mutex::default();
+        PinnedCatalog {
+            inner,
+            pinned,
+            sent,
+        }
+    }
+
+    /// The manifest list of the snapshot last sent to the catalog through this; none if nothing was sent.
+    fn sent(&self) -> Option<String> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+/// The manifest list of the snapshot `commit` adds, whose name has an id the library picks. The library shows a
+/// commit's updates only to one that takes them out of it, so it is read from how the commit prints; none if that
+/// ever changes, and the list then stays.
+fn list_of(commit: &iceberg::TableCommit) -> Option<String> {
+    let printed = format!("{commit:?}");
+    let list = |s: &&str| s.contains("/metadata/snap-") && s.ends_with(".avro");
+    printed.split('"').find(list).map(str::to_string)
 }
 
 #[async_trait::async_trait]
@@ -20638,6 +20669,7 @@ impl Catalog for PinnedCatalog<'_> {
     }
     /// Refused, it isn't retried by the library, which would send the same again: the caller loads the table and plans.
     async fn update_table(&self, commit: iceberg::TableCommit) -> iceberg::Result<Table> {
+        *self.sent.lock().unwrap() = list_of(&commit);
         let done = self.inner.update_table(commit).await;
         done.map_err(|e| e.with_retryable(false))
     }

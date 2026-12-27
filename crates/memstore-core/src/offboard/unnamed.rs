@@ -770,10 +770,7 @@ impl Store {
                 .apply(tx)?;
             let catalog = self.catalog();
             // On exactly this snapshot: committed to a newer one, the number would be another's.
-            let pinned = crate::PinnedCatalog {
-                inner: &*catalog,
-                pinned: now,
-            };
+            let pinned = crate::PinnedCatalog::of(&*catalog, now);
             match tx.commit(&pinned).await.map_err(anyhow::Error::from) {
                 Ok(_) => {
                     let after = load().await?;
