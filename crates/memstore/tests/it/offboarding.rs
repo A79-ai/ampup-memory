@@ -172,6 +172,8 @@ async fn with_fact_and_span(store: &Store, record: &Episode, tag: &str) {
     store.write_otel_spans(&acme, &[span]).await.unwrap();
 }
 
+/// Told once what waits is there, and what lets it go on.
+pub(crate) type Pause = (Told, Said);
 type Said = tokio::sync::oneshot::Sender<()>;
 type Told = tokio::sync::oneshot::Receiver<()>;
 
@@ -10516,6 +10518,22 @@ fn sends_again(catalog: &Arc<dyn Catalog>, store: &Store) -> Arc<DemoteMidForget
         fails: Default::default(),
         unheard: Default::default(),
     })
+}
+
+/// A store on `catalog` and what holds its next commit once its rows are written, before its ledger row: told when it is
+/// there, and it goes on once told to.
+pub(crate) fn commits_late(catalog: &Arc<dyn Catalog>) -> (Store, impl Fn() -> Pause) {
+    let late = sends_again(catalog, &Store::new(catalog.clone()));
+    let store = Store::new(late.clone());
+    let next = move || {
+        let (reached, there) = tokio::sync::oneshot::channel();
+        let (land, go) = tokio::sync::oneshot::channel();
+        let ns = NamespaceIdent::new("memory_system".into());
+        let held = Held { ns, reached, go };
+        *late.late.lock().unwrap() = Some((memstore::LEDGER, 1, held));
+        (there, land)
+    };
+    (store, next)
 }
 
 /// A record past its retention that is sent again while a purge or a night runs, at every point of it: with a time inside

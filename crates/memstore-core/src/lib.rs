@@ -3182,8 +3182,8 @@ impl Vis {
     /// `now` is served it; or, when what changed only adds memory, so the state may be served until the next is
     /// built, what was added ([`Added`]). Memory is taken away by a forget or a narrowed ACL (an episode written again), a delete, a
     /// closure, a retention or schema change (a side table), a merge (another branch's commits), or a table
-    /// rewritten; anything the state can't tell apart from those counts as one. A retraction written ahead of its
-    /// commit takes nothing away until the commit lands ([`only_uncommitted_rows`]).
+    /// rewritten; anything the state can't tell apart from those counts as one. A retraction or an episode's row written
+    /// ahead of its commit takes nothing away until the commit lands ([`only_uncommitted_rows`]).
     fn only_added(
         &self,
         ns: &str,
@@ -3353,7 +3353,9 @@ impl Vis {
         // counts with it. Such a row is let through only when its episode is current here and the row says what
         // the state's newest row of it says ([`RowSays`]: readers, time, document, source, subjects), or all of it
         // but the time: a writer sending again what it sent before. Any other difference can take memory away in
-        // ways the state alone can't rule out.
+        // ways the state alone can't rule out. A new file's row of a commit main doesn't hold (its ledger row comes
+        // after it, or never) changes only when its episode ages out ([`retimed`]): a build reads nothing else of it but
+        // the conversation it names, where that was forgotten.
         let known = |e: &str| {
             self.acls.contains_key(e)
                 || self.retracted.contains(e)
@@ -3388,7 +3390,11 @@ impl Vis {
                     .to_string()
             };
             let ids: Vec<String> = again.iter().map(|(b, i)| id_of(b, *i)).collect();
-            let mut unread = again.iter().zip(&ids);
+            let on_main = |b: &RecordBatch, i: usize| {
+                let c = string_column(b, "commit_id").value(i);
+                commits.contains(c) || self.committed.contains(c)
+            };
+            let mut unread = again.iter().zip(&ids).filter(|((b, i), _)| on_main(b, *i));
             if unread.any(|((b, i), e)| !self.acls.contains_key(e) && !hides(b, *i)) {
                 return Err(WRITTEN_AGAIN);
             }
@@ -3399,12 +3405,15 @@ impl Vis {
             let replaced: HashSet<&String> = self.superseded.values().collect();
             for ((b, i), e) in again.iter().zip(&ids) {
                 // A record this state serves, its rows naming no conversation (a server from before they did wrote it),
-                // and a row since that names one forgotten before: a build hides it.
+                // and a row since, its commit on main or not yet, that names one forgotten before: a build hides it.
                 let source = string_column(b, "source").value(*i);
                 if self.acls.contains_key(e)
                     && in_forgotten(&self.forgotten_sessions, conversation(b, *i), source)
                 {
                     return Err(SESSION_GONE);
+                }
+                if !on_main(b, *i) {
+                    continue;
                 }
                 let says = RowSays::at(b, *i);
                 let held_at = held.get(e).map(|(at, _)| *at);
