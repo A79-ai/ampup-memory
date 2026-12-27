@@ -17,6 +17,8 @@ to grade runs to use it.
 - **In an app:** `pip install "ampup-memory[local]"`, then [save and recall per user](#add-memory-to-an-app), with no
   server to start, no account and no API key.
 - **With a coding agent:** the installer below. With Claude Code there's no API key to set.
+- **Over MCP:** one entry, `npx -y ampup-memory mcp --local`, gives Claude Code and Cursor a memory they share on your
+  machine, with no account or API key. The hosted server shares it [across machines](docs/guide/mcp.md).
 - **In your own cloud:** memory is Apache Iceberg tables in your S3 bucket, Snowflake, Databricks or Google Cloud. Set
   `AMPUP_MEMORY_PLATFORM` and start the server ([self-hosting](docs/guide/self-hosting.md)).
 

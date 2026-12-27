@@ -250,6 +250,24 @@ doesn't answer in time throws it with status 0, the underlying error as its `cau
 
 The Python client with the same methods is [`ampup-memory`](https://github.com/A79-ai/ampup-memory/tree/main/clients/sdk/python) on PyPI.
 
+## As an MCP server: one entry
+
+Give Claude Code (`.mcp.json`) and Cursor (`.cursor/mcp.json`) one memory they share on your machine, with no account,
+API key or database:
+
+```json
+{
+  "mcpServers": {
+    "ampup-memory": { "command": "npx", "args": ["-y", "ampup-memory", "mcp", "--local"] }
+  }
+}
+```
+
+The first start downloads the server (70 to 90 MB; macOS, or Linux with glibc 2.39 or later), then an embedding model
+(about 130 MB) in the background. To share one memory across machines and teammates, create one at
+[memory.ampup.ai](https://memory.ampup.ai), invite them, and use `https://memory-api.ampup.ai/mcp`, which each person
+signs in to from their agent. More in [MCP](https://github.com/A79-ai/ampup-memory/blob/main/docs/guide/mcp.md).
+
 ## From a terminal: `npx ampup-memory`
 
 The package also runs AmpUp Memory's client from a terminal, with nothing to install or build:
