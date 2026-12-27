@@ -395,7 +395,9 @@ as if it didn't exist.
   or after `when` stays current (`still_current`), as does the same fact sent by someone else.
 - `/forget` re-ACLs the episode to an entry nobody holds; the ledger keeps the change. `episode_id` may be a passage id a
   search showed. A part of a session's conversation goes with the other parts that hold some of it, and a version of a
-  conversation kept whole with its other versions.
+  conversation kept whole with its other versions. The session stays listed without what was read from its conversation
+  (its name, outcome and pull requests, and its ask where that is in the part). A 503 with `retry_after_secs` says the
+  episode is forgotten but the forget isn't finished: send the same request again.
 - `/traces/feedback` is feedback on an application's traces (`/v1/traces`): `value` is `good`, `bad`, or a short
   label (the verdict a judge should have given, say), and `note` is masked as a span's text is. Each author has one
   say per span, trace or session: a later one replaces it, and `withdraw: true` takes it back. A trace the caller

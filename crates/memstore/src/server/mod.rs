@@ -10288,6 +10288,7 @@ async fn handle(
         return Ok(
             match about_op(&state, &store, &scope, &who, op, &args).await {
                 Ok(v) => reply(StatusCode::OK, v),
+                Err(e) if e.is::<NotFinished>() => send_again_reply(&e.to_string()),
                 Err(e) => match e.downcast_ref::<ToolError>() {
                     Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
                     None => {
@@ -10463,6 +10464,7 @@ async fn handle(
                 .await
                 {
                     Ok(()) => reply(StatusCode::OK, json!({"forgotten": eid})),
+                    Err(e) if e.is::<NotFinished>() => send_again_reply(&e.to_string()),
                     Err(e) => match e.downcast_ref::<ToolError>() {
                         Some(m) if eid.trim().is_empty() => {
                             reply(StatusCode::BAD_REQUEST, json!({"error": m.0}))
@@ -20505,7 +20507,14 @@ async fn mcp(
                         }
                         // Words, not an id: the caller's own notes that hold them, forgetting nothing yet.
                         (None, Some(m)) => Box::pin(forget_matching(&store, scope, who, m)).await,
-                        (None, None) => forget(state, &store, scope, who, eid).await,
+                        (None, None) => {
+                            (forget(state, &store, scope, who, eid).await).map_err(|e| {
+                                match e.downcast::<NotFinished>() {
+                                    Ok(n) => ToolError(n.0).into(),
+                                    Err(e) => e,
+                                }
+                            })
+                        }
                     }
                 }
                 "ask_memory" if answerer().is_some() => ask(session, &store, who, args).await,
@@ -20857,6 +20866,16 @@ impl std::fmt::Display for ToolError {
     }
 }
 impl std::error::Error for ToolError {}
+
+/// A forget that is made but not finished ([`forget`]): to be made again.
+#[derive(Debug)]
+struct NotFinished(String);
+impl std::fmt::Display for NotFinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NotFinished {}
 
 /// `AMPUP_MEMORY_WHOAMI_FUNCTION`: `project.dataset.function`, a BigQuery remote function (one STRING argument) on
 /// this service's `/whoami`.
@@ -25922,7 +25941,8 @@ async fn forget_fact(
 }
 
 /// `forget_memory` and `/forget`: forget an episode the caller remembered. The same answer for an episode
-/// that isn't theirs as for one that doesn't exist, so it says nothing of others' memories.
+/// that isn't theirs as for one that doesn't exist, so it says nothing of others' memories. [`NotFinished`] where some
+/// of it is left to do.
 async fn forget(
     state: &State,
     store: &Store,
@@ -25949,7 +25969,7 @@ async fn forget(
     let named = (!state.fixed()).then_some(me);
     // The session it is the conversation or a record of.
     let talk = std::sync::Mutex::new(None);
-    let (parts, records, (copies, mixed), overlapping, (ended, sessions), episode_id) = {
+    let (parts, records, (copies, mixed), overlapping, ended, episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
         let session = store.pin(scope, MAIN).await?;
@@ -26044,15 +26064,6 @@ async fn forget(
         .await?
     {
         crate::phases::mark("forget: committed");
-        // The session whose record went stays listed, without what the record said.
-        let gone: Vec<String> = (ended.iter())
-            .zip(&forgot[also.len() - ended.len()..])
-            .filter(|(_, f)| **f)
-            .map(|(id, _)| id.clone())
-            .collect();
-        if let Err(e) = crate::sessions::keep_without(store, scope, me, &sessions, &gone).await {
-            eprintln!("sessions {scope}: one whose record was forgotten is listed no more: {e:#}");
-        }
         // Listed still, ended or not, so the training log's sweep would keep the calls that read it
         // ([`crate::sessions::unlog`]).
         if let Some(id) = talk.into_inner().unwrap() {
@@ -26060,9 +26071,9 @@ async fn forget(
         }
         if let Err(e) = crate::sessions::forget_rest(store, scope, episode_id, me).await {
             eprintln!("forget in {scope}: not finished: {e:#}");
-            return Err(ToolError(format!(
-                "episode {episode_id} is forgotten, but the forget isn't finished: what else holds some of its \
-                 conversation couldn't be looked up. Forget it again: that is safe, and finishes it"
+            return Err(NotFinished(format!(
+                "episode {episode_id} is forgotten, but the forget isn't finished: what else goes with it isn't all \
+                 done yet. Forget it again: that is safe, and finishes it"
             ))
             .into());
         }

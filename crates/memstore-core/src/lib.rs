@@ -15136,6 +15136,55 @@ impl Store {
         Ok(found)
     }
 
+    /// Whether one of `people` forgot an episode in a commit to main of `scope` that `vis` doesn't know and the ledger,
+    /// as last read or written here, has: the next state built holds it. One catalog read, of the episodes, where those
+    /// held here don't have such a commit of theirs; none where there is none.
+    pub async fn forgot_since(
+        &self,
+        scope: &Scope,
+        vis: &Vis,
+        people: &HashSet<&str>,
+    ) -> Result<bool> {
+        if people.is_empty() {
+            return Ok(false);
+        }
+        let ns = scope.namespace();
+        let ledger = self.rows(SYSTEM_NS, LEDGER).await?.rows;
+        let mut unknown: HashSet<&str> = HashSet::new();
+        for b in ledger.iter() {
+            let col = |c: &str| text(b, c).with_context(|| format!("the ledger has no {c}"));
+            let (of, id) = (col("scope")?, col("commit_id")?);
+            let (branch, actor) = (col("branch")?, col("actor")?);
+            unknown.extend(
+                (0..b.num_rows())
+                    .filter(|&i| of.value(i) == ns && people.contains(actor.value(i)))
+                    .filter(|&i| branch.value(i) == MAIN && !vis.committed.contains(id.value(i)))
+                    .map(|i| id.value(i)),
+            );
+        }
+        if unknown.is_empty() {
+            return Ok(false);
+        }
+        // Whether one is a forget, and those of them the episodes have.
+        let look = |rows: &[RecordBatch]| -> Result<(bool, HashSet<String>)> {
+            let (mut forgot, mut found) = (false, HashSet::new());
+            for b in rows {
+                let col = |c: &str| text_of(b, c).with_context(|| format!("episodes have no {c}"));
+                let (commit, acl) = (col("commit_id")?, col("acl")?);
+                for i in (0..b.num_rows()).filter(|&i| unknown.contains(commit.value(i))) {
+                    forgot |= acl.value(i) == FORGOTTEN;
+                    found.insert(commit.value(i).to_string());
+                }
+            }
+            Ok((forgot, found))
+        };
+        let (forgot, found) = look(&self.rows(&ns, EPISODES).await?.rows)?;
+        if forgot || found.len() == unknown.len() {
+            return Ok(forgot);
+        }
+        Ok(look(&self.side_rows_now(&ns, EPISODES).await?)?.0)
+    }
+
     /// Those of episodes `ids` their author has forgotten by now, on whichever server, each by itself or with all of its
     /// session: read before what was made from them is written. One catalog read, of the scope's episodes, where none was: a forget writes a row there before
     /// it commits. A second, of the ledger, only where one of `ids` has such a row, to tell whether it was committed.
