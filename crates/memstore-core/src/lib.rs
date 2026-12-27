@@ -19261,6 +19261,8 @@ async fn commit_tries(
     let uuid = table.metadata().uuid();
     // Whether a try that was sent may have landed, or land yet.
     let mut open = false;
+    // The tries refused whose files are still there.
+    let mut refused_tries: Vec<Refused> = vec![];
     let load = || async { Ok(catalog.load_table(table.identifier()).await?) };
     let mut table = match on_conflict {
         // `table` may be a cached copy: as the catalog has it now.
@@ -19317,6 +19319,8 @@ async fn commit_tries(
         };
         let e = match tx.commit(&pinned).await {
             Ok(after) => {
+                let landed = after.metadata().current_snapshot_id();
+                delete_refused(&after, &append_id, landed, &mut refused_tries).await;
                 trim_history(catalog, &table, &after).await;
                 return Ok(after);
             }
@@ -19363,12 +19367,24 @@ async fn commit_tries(
         if landed == Some(true) {
             return Ok(fresh);
         }
+        // Refused for another's commit, and the table shows none: it was read as of before that commit, which may be
+        // this very one.
+        let moved =
+            fresh.metadata().last_sequence_number() > table.metadata().last_sequence_number();
+        let refused = unsent || refused && (moved || !conflict);
         if refused && landed == Some(false) {
             *unsure = unsure_before;
-            let _ = table
-                .file_io()
-                .delete(manifests.last().expect("this try's"))
-                .await;
+            let manifest = manifests.last().expect("this try's").clone();
+            match unsent {
+                true => {
+                    let _ = table.file_io().delete(&manifest).await;
+                }
+                false => refused_tries.push(Refused {
+                    made_on: (uuid, table.metadata().current_snapshot_id()),
+                    manifest,
+                }),
+            }
+            delete_refused(&fresh, &append_id, None, &mut refused_tries).await;
         }
         open |= !(unsent || refused && landed == Some(false));
         // Committed again, the rows could be there twice. (Made again: said above, with the table loaded.)
@@ -19505,6 +19521,44 @@ pub(crate) fn tagged(table: &Table, key: &str, id: &str) -> bool {
             .get(key)
             .is_some_and(|v| v == id)
     })
+}
+
+/// A try that was refused ([`commit_tries`]), and what it wrote.
+struct Refused {
+    /// The table's uuid, and the snapshot the try was made on (none in a table without any).
+    made_on: (uuid::Uuid, Option<i64>),
+    manifest: String,
+}
+
+impl Refused {
+    /// Whether `now` shows that the try didn't land and never will: a try lands only right after the snapshot it was
+    /// made on, `now`'s snapshots lead back to that one, parent by parent, with one or more since, and none in `now` is
+    /// of the append `append_id` but `landed`, a later try's. The one it was made on may itself be gone (a compaction
+    /// expires it at once): the next one names it as its parent. With another missing on the way, or `now` read as of
+    /// before a commit since, nothing tells.
+    fn never_lands(&self, now: &Table, append_id: &str, landed: Option<i64>) -> bool {
+        let meta = now.metadata();
+        let ours = |s: &iceberg::spec::SnapshotRef| {
+            let id = s.summary().additional_properties.get(APPEND_ID_PROP);
+            id.is_some_and(|id| id == append_id) && Some(s.snapshot_id()) != landed
+        };
+        let after_base = |s: &iceberg::spec::SnapshotRef| s.parent_snapshot_id() == self.made_on.1;
+        meta.uuid() == self.made_on.0
+            && line(now).iter().any(after_base)
+            && !meta.snapshots().any(ours)
+    }
+}
+
+/// Delete what those of `refused` wrote that never land, as `now` shows ([`Refused::never_lands`]). The others' stays.
+async fn delete_refused(
+    now: &Table,
+    append_id: &str,
+    landed: Option<i64>,
+    refused: &mut Vec<Refused>,
+) {
+    for r in refused.extract_if(.., |r| r.never_lands(now, append_id, landed)) {
+        let _ = now.file_io().delete(&r.manifest).await;
+    }
 }
 
 /// Whether `now` still has every snapshot made since `then`, so that a commit made on `then` that isn't among them
