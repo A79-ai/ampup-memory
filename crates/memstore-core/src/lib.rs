@@ -3349,6 +3349,14 @@ impl Vis {
             // ([`Vis::source_acls`]), so a version's readers changed is built for.
             let replaced: HashSet<&String> = self.superseded.values().collect();
             for ((b, i), e) in again.iter().zip(&ids) {
+                // A record this state serves, its rows naming no conversation (a server from before they did wrote it),
+                // and a row since that names one forgotten before: a build hides it.
+                let source = string_column(b, "source").value(*i);
+                if self.acls.contains_key(e)
+                    && in_forgotten(&self.forgotten_sessions, conversation(b, *i), source)
+                {
+                    return Err(SESSION_GONE);
+                }
                 let says = RowSays::at(b, *i);
                 let held_at = held.get(e).map(|(at, _)| *at);
                 match held.get(e).and_then(|(_, h)| h.as_ref()) {
@@ -15550,7 +15558,8 @@ impl Store {
             .filter(|id| vis.superseded().contains_key(*id))
             .collect();
         let mut newest: HashMap<String, Episode> = HashMap::new();
-        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+        let rows = self.rows(&ns, EPISODES).await?.rows;
+        for b in rows.iter() {
             let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
             let rows: Vec<usize> = (0..b.num_rows())
                 .filter(|i| wanted.contains(&id[*i]) && vis.committed.contains(&commit[*i]))
@@ -15591,7 +15600,7 @@ impl Store {
                 );
             }
         }
-        Ok(newest)
+        Ok(naming_conversations(newest, &rows, &vis))
     }
 
     /// Each committed, unretracted episode's newest row on main (its current source, time, subjects and
@@ -15703,11 +15712,11 @@ impl Store {
                 }
             }
         }
-        Ok(newest
-            .into_iter()
+        let newest = (newest.into_iter())
             .map(|(id, (_, e))| (id, e))
             .filter(|(_, e)| keep(&e.source, e.document.as_deref()))
-            .collect())
+            .collect();
+        Ok(naming_conversations(newest, &snap.rows, vis))
     }
 
     /// What of `held` (stored episodes under a new ACL, refused as letting others read what an entity's owners
@@ -20532,7 +20541,35 @@ fn newest_episodes(rows: &[RecordBatch], vis: &Vis) -> HashMap<String, Episode> 
             }
         }
     }
-    newest.into_iter().map(|(id, (_, e))| (id, e)).collect()
+    let newest = newest.into_iter().map(|(id, (_, e))| (id, e)).collect();
+    naming_conversations(newest, rows, vis)
+}
+
+/// `newest` (each episode's newest row among `rows`), each with the conversation any committed row of it names: a server
+/// from before the column wrote its newest without it, and what is written from that row keeps it.
+fn naming_conversations(
+    mut newest: HashMap<String, Episode>,
+    rows: &[RecordBatch],
+    vis: &Vis,
+) -> HashMap<String, Episode> {
+    for b in rows {
+        let Some(of) = text_of(b, "conversation") else {
+            continue;
+        };
+        let (commit, id) = (
+            string_column(b, "commit_id"),
+            string_column(b, "episode_id"),
+        );
+        for i in (0..b.num_rows()).filter(|&i| !of.is_null(i)) {
+            if let Some(e) = newest.get_mut(id.value(i))
+                && e.conversation.is_none()
+                && vis.committed.contains(commit.value(i))
+            {
+                e.conversation = Some(of.value(i).to_string());
+            }
+        }
+    }
+    newest
 }
 
 /// Facts rows of a batch as (commit id, fact). `sources` names the source-episodes column,

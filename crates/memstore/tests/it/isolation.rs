@@ -14518,6 +14518,39 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
         .await
         .unwrap();
     nowhere("landed late", "xallboth", &of).await;
+    // A note a server from before records named their conversation kept of it: gone from the state each server holds
+    // once the forget is sent again.
+    let older = Episode::sourced(
+        "mcp:remember_memory:carol@acme.com:claude-code:shop:t-both",
+        b"xallboth kept by an older server",
+        &["user:carol@acme.com"],
+    );
+    let id = older.episode_id.clone();
+    store()
+        .commit(&scope, "carol@acme.com", &[older], &[])
+        .await
+        .unwrap();
+    let reads = async |s: &str| -> bool {
+        let of = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "get_episode", "arguments": {"episode_id": id}}});
+        let v = ask(s, &carol, "/mcp", of).await;
+        v.to_string().contains("kept by an older server")
+    };
+    for (again, kept) in [(false, true), (true, false)] {
+        if again {
+            forget(one, "t-both").await;
+        }
+        for s in [one, two] {
+            let up = Instant::now();
+            while reads(s).await != kept {
+                assert!(
+                    up.elapsed() < Duration::from_secs(10),
+                    "its older note, forgotten again: {again}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
 
     // Its OpenTelemetry records sent late, by her own key, or by an org's naming her in them.
     let expires = std::time::SystemTime::now()
