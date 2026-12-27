@@ -1515,8 +1515,9 @@ struct HeldTranscript {
     forgot: BTreeSet<String>,
     /// When the end that holds it began ([`crate::forgets`]).
     began: Option<crate::forgets::Begun>,
-    /// When it was held: a delete of its source since then takes it ([`deleted_since`]).
-    held_at: i64,
+    /// The last delete of its source that had landed when it arrived ([`last_deleted`]): a later one takes it. Both
+    /// are the ledger's times, so no server's clock is compared with another's.
+    deleted: Option<i64>,
     /// How many flushes left it for the next, not checked ([`NotChecked`]).
     rounds: u32,
 }
@@ -1575,11 +1576,32 @@ async fn hold_transcript(
     ep: Episode,
     forgot: BTreeSet<String>,
 ) -> Result<()> {
-    hold_record(store, scope, asker, l.asked_at, &l.answer_id, ep, forgot).await
+    let deleted = last_deleted(store, scope, &ep.source).await;
+    let (asked_at, id) = (l.asked_at, &l.answer_id);
+    hold_record(store, scope, asker, asked_at, id, ep, forgot, deleted).await
 }
 
+/// When `source` was last deleted, asked of the tables as they are now, for what arrives now to be held
+/// ([`HeldTranscript`]). Where they aren't read within [`DELETES_WAIT`], as this server last read them: a delete landed
+/// since then takes it.
+async fn last_deleted(store: &Store, scope: &Scope, source: &str) -> Option<i64> {
+    let now = store.source_deleted_now(scope, source);
+    let why = match tokio::time::timeout(DELETES_WAIT, now).await {
+        Ok(Ok(at)) => return at,
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => "the catalog took too long".into(),
+    };
+    eprintln!("sessions {scope}: the deletes there are now weren't read: {why}");
+    let known = store.source_deleted_at(scope, source).await;
+    known.ok().flatten()
+}
+
+/// How long what arrives waits to be told which deletes there are now ([`last_deleted`]): a hook waits for its answer.
+const DELETES_WAIT: Duration = Duration::from_secs(2);
+
 /// Holds `ep`, a record of session `session` (its transcript, or its conversation so far), written by `asker`, for the
-/// next [`flush`], as [`hold_transcript`] does.
+/// next [`flush`], as [`hold_transcript`] does. `deleted`: the last delete of its source it arrived after.
+#[allow(clippy::too_many_arguments)]
 async fn hold_record(
     store: &Store,
     scope: &Scope,
@@ -1588,6 +1610,7 @@ async fn hold_record(
     session: &str,
     ep: Episode,
     forgot: BTreeSet<String>,
+    deleted: Option<i64>,
 ) -> Result<()> {
     let k = key(store, scope, &ep.episode_id);
     let t = HeldTranscript {
@@ -1599,7 +1622,7 @@ async fn hold_record(
         session: session.to_string(),
         forgot,
         began: crate::log_org::begun(),
-        held_at: now_micros(),
+        deleted,
         rounds: 0,
     };
     let (size, budget) = (t.size(), TRANSCRIPT_BUDGET);
@@ -1692,9 +1715,9 @@ fn held_conversation(
     scope: &Scope,
     who: Option<&Principal>,
     id: &str,
-) -> Vec<(String, std::sync::Arc<Episode>)> {
+) -> Vec<(String, HeldTranscript)> {
     let (server, ns, whole) = (store.server_id(), scope.namespace(), conversation_key(id));
-    let mut newest: BTreeMap<String, std::sync::Arc<Episode>> = BTreeMap::new();
+    let mut newest: BTreeMap<String, HeldTranscript> = BTreeMap::new();
     let held = TRANSCRIPTS.lock();
     for ((s, n, _), t) in &held.by_id {
         let Some(k) = t.ep.document.as_deref() else {
@@ -1710,9 +1733,9 @@ fn held_conversation(
         }
         if newest
             .get(k)
-            .is_none_or(|e| e.occurred_at < t.ep.occurred_at)
+            .is_none_or(|n| n.ep.occurred_at < t.ep.occurred_at)
         {
-            newest.insert(k.to_string(), t.ep.clone());
+            newest.insert(k.to_string(), t.clone());
         }
     }
     newest.into_iter().collect()
@@ -2785,7 +2808,7 @@ async fn commit_checked(records: &[&HeldTranscript]) -> Result<Unwritten> {
                     u.forgotten.insert(id());
                 }
                 // A delete by source takes what had arrived by then, though another server took it.
-                if deletes.get(&t.ep.source).is_some_and(|at| *at >= t.held_at) {
+                if deletes.get(&t.ep.source).copied() > t.deleted {
                     u.deleted.insert(id());
                 }
                 if taken_there(vis, &t.ep) {
@@ -3761,8 +3784,8 @@ struct AsKept {
     l: Logged,
     /// What was forgotten of its conversation by then ([`forgotten`]).
     forgot: BTreeSet<String>,
-    /// Before it was read.
-    read_at: i64,
+    /// The newest commit there was before it was read ([`Store::newest_commit_at`]).
+    read_at: Option<i64>,
     /// The person's next message after it ([`next_message`]) within [`next_within`], and within
     /// [`NEXT_SESSION_WITHIN`] in the same client: the session it opened and how long after. None where that session's
     /// opening ask was forgotten.
@@ -3808,7 +3831,7 @@ async fn as_kept(
     l: &Logged,
     all: &Arc<Vec<Arc<Logged>>>,
 ) -> Result<Option<AsKept>> {
-    let read_at = now_micros();
+    let read_at = store.newest_commit_at(scope).await?;
     let vis = store.visibility(scope, MAIN).await?;
     let mine = |n: &Logged| n.asker == l.asker && n.kind.as_deref() == Some(KIND);
     let now = list_ids_where(store, scope, &[&l.answer_id], mine).await?;
@@ -5024,9 +5047,10 @@ pub fn conversation_so_far(source: &str) -> bool {
 /// signed `signed`; whether there was one to keep. A hook's `part` of it (what its transcript gained between two
 /// entries) is kept as a document of its own ([`part_key`]), its start and its end where it runs long, and read
 /// stitched with the session's other parts ([`stitched`]); anything else is the whole conversation, its tail, a new
-/// version of [`conversation_key`]. It is dated by when it arrived, which a delete by its source goes by
-/// ([`crate::retracted`]): past any delete of it this server knows of, though the clock that delete was timed by is
-/// ahead of this one's; or, where it says some of what `arrived` before it, by that.
+/// version of [`conversation_key`]. A delete by its source takes it where that lands after it arrived ([`last_deleted`]),
+/// or, where it says some of what `arrived` before it, after that did. It is dated past the deletes there were, whose
+/// times may be of a clock ahead of this one's: a reader counts one dated before a delete as taken
+/// ([`crate::retracted`]).
 #[allow(clippy::too_many_arguments)]
 async fn keep_conversation(
     store: &Store,
@@ -5038,7 +5062,7 @@ async fn keep_conversation(
     asked_at: i64,
     conversation: Option<&str>,
     part: Option<Part>,
-    arrived: Option<i64>,
+    arrived: Option<Arrived>,
 ) -> Result<bool> {
     let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) else {
         return Ok(false);
@@ -5071,14 +5095,14 @@ async fn keep_conversation(
     // their org), and until then its readers read it from the buffer ([`held_conversation`]).
     if s.conversation.as_deref() != Some(ep.episode_id.as_str()) {
         let ep_id = ep.episode_id.clone();
-        ep.occurred_at = match arrived {
+        let last = last_deleted(store, scope, &ep.source).await;
+        ep.occurred_at = match &arrived {
             // Newer than the version it may replace.
-            Some(at) => at + 1,
-            None => {
-                let deleted = store.source_deleted_at(scope, &ep.source).await?;
-                ep.occurred_at.max(deleted.map_or(i64::MIN, |t| t + 1))
-            }
+            Some(a) => a.at + 1,
+            None => ep.occurred_at.max(last.map_or(i64::MIN, |t| t + 1)),
         };
+        let held = arrived.and_then(|a| a.held);
+        let deleted = held.map_or(last, |h| h.min(last));
         // Whole text comes here only where nothing of the conversation was forgotten ([`forgot_some`]).
         let forgot = match part {
             Some(_) => forgotten(
@@ -5088,7 +5112,7 @@ async fn keep_conversation(
             ),
             None => BTreeSet::new(),
         };
-        hold_record(store, scope, who.user(), asked_at, id, ep, forgot).await?;
+        hold_record(store, scope, who.user(), asked_at, id, ep, forgot, deleted).await?;
         s.conversation = Some(ep_id.into());
     }
     // The PRs it opened or pushed to so far, so what becomes of one finds the session while it is still open.
@@ -5837,9 +5861,19 @@ impl Part {
     }
 }
 
-/// A part to keep and its text, with when the first of the parts it says some of again arrived: a delete that takes
-/// that one takes this one too. None: it says nothing the memory has.
-type Piece = (Part, String, Option<i64>);
+/// When what a part says some of again arrived: the earliest time of those parts, and the earliest
+/// [`HeldTranscript::deleted`] of those still held (None: none is). A delete that takes one of those lands later than
+/// that, and takes this part too. One that takes a part on main leaves it there as gone, which the commit's check sees
+/// ([`over_forgotten`]).
+#[derive(Clone, Copy)]
+struct Arrived {
+    at: i64,
+    held: Option<Option<i64>>,
+}
+
+/// A part to keep and its text, with when the parts it says some of again arrived. None: it says nothing the memory
+/// has.
+type Piece = (Part, String, Option<Arrived>);
 
 /// Where a hook's part goes ([`placed`]).
 struct Placed {
@@ -5876,25 +5910,28 @@ async fn placed(
         .iter()
         .map(|k| ((k.part.from, k.part.to), (k.episode.clone(), k.gone)))
         .collect();
-    let mut arrived: Vec<(Part, i64)> = main
+    let mut arrived: Vec<(Part, i64, Option<Option<i64>>)> = main
         .iter()
         .filter(|k| !k.gone)
-        .map(|k| (k.part, k.at))
+        .map(|k| (k.part, k.at, None))
         .collect();
     let mut held = std::collections::HashSet::new();
-    for (k, ep) in held_conversation(store, scope, Some(who), id) {
+    for (k, t) in held_conversation(store, scope, Some(who), id) {
         if let Some(h) = part_of(id, &k) {
             held.insert((h.from, h.to));
-            arrived.push((h, ep.occurred_at));
+            arrived.push((h, t.ep.occurred_at, Some(t.deleted)));
             let e = have.entry((h.from, h.to)).or_default();
             if !e.1 {
-                e.0 = ep.episode_id.clone();
+                e.0 = t.ep.episode_id.clone();
             }
         }
     }
     let first_arrived = |p: Part| {
-        let over = arrived.iter().filter(|(a, _)| a.overlaps(&p));
-        over.map(|(_, at)| *at).min()
+        let over = || arrived.iter().filter(|(a, ..)| a.overlaps(&p));
+        Some(Arrived {
+            at: over().map(|(_, at, _)| *at).min()?,
+            held: over().filter_map(|(.., held)| *held).min(),
+        })
     };
     // Where the last forgotten part among the entries of `p` ends.
     let over_gone = |p: Part| {
@@ -6322,9 +6359,9 @@ pub async fn stitched(
         .map(|k| ((k.part.from, k.part.to), k.episode.clone()))
         .collect();
     // A part held for the next flush is newer than what main has of its key.
-    for (k, ep) in held_conversation(store, scope, who, id) {
+    for (k, t) in held_conversation(store, scope, who, id) {
         if let Some(p) = part_of(id, &k) {
-            by_key.insert((p.from, p.to), ep.episode_id.clone());
+            by_key.insert((p.from, p.to), t.ep.episode_id.clone());
         }
     }
     by_key.retain(|(from, to), _| {
@@ -6428,11 +6465,11 @@ async fn last_kept(
     }
     // A whole conversation held for the next flush is newer than main's.
     let whole = conversation_key(id);
-    if let Some((_, ep)) = held_conversation(store, scope, Some(&who), id)
+    if let Some((_, t)) = held_conversation(store, scope, Some(&who), id)
         .into_iter()
         .find(|(k, _)| *k == whole)
     {
-        return Ok(Some(String::from_utf8_lossy(&ep.body).into_owned()));
+        return Ok(Some(String::from_utf8_lossy(&t.ep.body).into_owned()));
     }
     Ok(store
         .document(scope, &who, &conversation_key(id), None)
@@ -9159,7 +9196,7 @@ async fn judge(
             session: l.answer_id.clone(),
             forgot: forgot.clone(),
             began: crate::log_org::begun(),
-            held_at: kept.read_at,
+            deleted: kept.read_at,
             rounds: 0,
         };
         let id = t.ep.episode_id.clone();

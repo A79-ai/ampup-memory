@@ -6187,7 +6187,8 @@ async fn a_delete_by_source_takes_what_another_server_holds() {
         "a part that says some of a deleted one again"
     );
     for t in ["xheldstart", "xheldmore"] {
-        assert!(!files_with(dir.path(), t).is_empty(), "{t} was never kept");
+        let left = files_with(dir.path(), t);
+        assert!(left.is_empty(), "{t} is stored: {left:?}");
     }
 
     // The record of a session's end, held as the other server deletes its source; and one of an end after the delete.
@@ -6241,6 +6242,164 @@ async fn a_delete_by_source_takes_what_another_server_holds() {
     delete(&whole).await;
     stop(&whole, None, "User: xwholenew").await;
     assert_eq!(read(&whole).await, ["User: xwholenew"], "a new version");
+}
+
+/// Which came first, a delete by source or what a server holds of a session, is told by the ledger: whether the server
+/// that deletes has its clock behind the holder's or ahead of it, what arrived before the delete isn't written, nor
+/// what says some of it again, and what arrives after it is kept. A session's record and its conversation alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_by_source_is_told_from_what_came_after_by_the_ledger() {
+    use crate::isolation::{ACME_KEY, platform_call, platform_servers};
+    use reqwest::Method;
+    if !crate::own_process(
+        "offboarding::a_delete_by_source_is_told_from_what_came_after_by_the_ledger",
+    ) {
+        return;
+    }
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_LLM", "off");
+        std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600");
+        // The holder doesn't read of another server's delete by itself.
+        std::env::set_var("AMPUP_MEMORY_MAX_STALENESS_MS", "60000");
+    }
+    let (mut found, mut wanted) = (vec![], vec![]);
+    for (clock, ahead) in [("behind", false), ("ahead", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (servers, store) = platform_servers(dir.path(), 1).await;
+        let user = [("x-memstore-tenant", "t_held"), ("x-memstore-user", "u1")];
+        let ask = async |path: &str, body: Value| -> Value {
+            let (status, said) = platform_call(
+                &servers[0],
+                Method::POST,
+                path,
+                ACME_KEY,
+                &user,
+                Some(&body),
+            )
+            .await;
+            assert_eq!(status, 200, "{path}: {said}");
+            serde_json::from_str(&said).unwrap()
+        };
+        let start = async || {
+            let v = ask("/sessions", json!({"task": "draft the renewal"})).await;
+            v["session_id"].as_str().unwrap().to_string()
+        };
+        let stop = async |id: &str, part: Option<(u64, u64)>, said: &str| {
+            let mut body =
+                json!({"session_id": id, "event": {"kind": "stop"}, "conversation_so_far": said});
+            if let Some((from, to)) = part {
+                body["conversation_from"] = json!(from);
+                body["conversation_to"] = json!(to);
+            }
+            ask("/advice", body).await;
+        };
+        let end = async |id: &str, said: &str| {
+            let end =
+                json!({"session_id": id, "transcript": format!("User: {said}"), "outcome": "sent"});
+            ask("/sessions/end", end).await;
+        };
+        let first = start().await;
+        let (_, body) = platform_call(
+            &servers[0],
+            Method::GET,
+            "/tenants/t_held",
+            ACME_KEY,
+            &[],
+            None,
+        )
+        .await;
+        let org = serde_json::from_str::<Value>(&body).unwrap()["org"].clone();
+        let scope = Scope::org(org.as_str().unwrap()).unwrap();
+        // How the sources of their sessions begin.
+        stop(&first, None, "User: xclockfirst").await;
+        memstore::sessions::flush().await.unwrap();
+        let written = store.current_episodes(&scope).await.unwrap();
+        let tail = format!("{first}:conversation");
+        let signed = written
+            .into_values()
+            .find_map(|e| e.source.strip_suffix(&tail).map(String::from));
+        let signed = signed.unwrap();
+        let other = Store::new(store.catalog()).with_clock_offset(Duration::from_secs(5), ahead);
+        let delete = async |rest: String| {
+            let target = AclTarget::Source(format!("{signed}{rest}"));
+            other
+                .retract_episodes(&scope, "test", &target)
+                .await
+                .unwrap();
+        };
+        // Which of `said` a reader finds once all that is held is written.
+        let mut read = async |case: &str, said: &[&str], want: &[&str]| {
+            memstore::sessions::flush().await.unwrap();
+            let now = Store::new(store.catalog());
+            let ids = now.current_episodes(&scope).await.unwrap();
+            let bodies = now.episode_bodies(&scope, ids.into_keys().collect()).await;
+            let all: Vec<String> = bodies
+                .unwrap()
+                .into_values()
+                .map(|b| String::from_utf8(b).unwrap())
+                .collect();
+            let there = said.iter().filter(|s| all.iter().any(|b| b.contains(**s)));
+            let there: Vec<String> = there.map(|s| s.to_string()).collect();
+            found.push(format!("{clock}, {case}: {there:?}"));
+            wanted.push(format!("{clock}, {case}: {want:?}"));
+        };
+
+        let (before, after) = (start().await, start().await);
+        end(&before, "xrecordbefore").await;
+        delete(before.clone()).await;
+        read("a record", &["xrecordbefore"], &[]).await;
+        delete(after.clone()).await;
+        end(&after, "xrecordafter").await;
+        read("a later record", &["xrecordafter"], &["xrecordafter"]).await;
+
+        let whole = start().await;
+        stop(&whole, None, "User: xwholebefore").await;
+        delete(format!("{whole}:conversation")).await;
+        read("a conversation", &["xwholebefore"], &[]).await;
+        delete(format!("{whole}:conversation")).await;
+        stop(&whole, None, "User: xwholeafter").await;
+        let after = ["xwholeafter"];
+        read("a later conversation", &after, &after).await;
+
+        let parts = start().await;
+        stop(&parts, Some((0, 2)), "User: xpartbefore").await;
+        delete(format!("{parts}:conversation")).await;
+        stop(&parts, Some((2, 4)), "User: xpartafter").await;
+        let after = ["xpartafter"];
+        read("parts", &["xpartbefore", "xpartafter"], &after).await;
+
+        // One held, and one on main, each said again with more after its delete.
+        let again = start().await;
+        stop(&again, Some((0, 2)), "User: xheldfirst").await;
+        delete(format!("{again}:conversation")).await;
+        stop(&again, Some((0, 4)), "User: xheldfirst, and xheldagain").await;
+        read("one held, again", &["xheldfirst", "xheldagain"], &[]).await;
+        stop(&again, Some((4, 6)), "User: xmainfirst").await;
+        read("one on main", &["xmainfirst"], &["xmainfirst"]).await;
+        delete(format!("{again}:conversation")).await;
+        stop(&again, Some((4, 8)), "User: xmainfirst, and xmainagain").await;
+        read("one on main, again", &["xmainfirst", "xmainagain"], &[]).await;
+        // Said again before the delete, and held as it is made.
+        stop(&again, Some((8, 10)), "User: xmainnext").await;
+        read("another on main", &["xmainnext"], &["xmainnext"]).await;
+        stop(&again, Some((8, 12)), "User: xmainnext, and xmainheld").await;
+        delete(format!("{again}:conversation")).await;
+        read("held, of one on main", &["xmainnext", "xmainheld"], &[]).await;
+        // Nothing is stored of a conversation or a part that isn't written.
+        for said in [
+            "xwholebefore",
+            "xpartbefore",
+            "xheldagain",
+            "xmainagain",
+            "xmainheld",
+        ] {
+            let left = files_with(dir.path(), said);
+            found.push(format!("{clock}, {said} stored: {}", !left.is_empty()));
+            wanted.push(format!("{clock}, {said} stored: false"));
+        }
+    }
+    assert_eq!(found, wanted);
 }
 
 /// A stand-in for the model at `url`, whose calls each wait until the sender given for it says to go on.
@@ -12989,21 +13148,26 @@ async fn a_record_checked_before_a_forget_is_not_written_after_it() {
         assert_ne!(stored(&ids[1]), none, "the control");
     }
 
-    // The record the sweep writes of a session that has none, some of it forgotten as it is judged.
-    let id = begun("judged").await;
-    let more = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": 4,
-                      "conversation_to": 6, "conversation_so_far": "User: xgone"});
-    ask(0, "/advice", more).await;
-    ask(
-        0,
-        "/sessions/end",
-        json!({"session_id": id, "outcome": "sent"}),
-    )
-    .await;
-    flush().await.unwrap();
-    forget(0, part(&id, "0000000004-0000000006").await)().await;
-    flush().await.unwrap();
-    assert!(row(&id).await.unwrap().episodes.is_empty());
+    // A session that ended and has no record: its end's was forgotten once written, with a part of it.
+    let recordless = async |tag: &str| -> String {
+        let id = begun(tag).await;
+        let more = json!({"session_id": id, "event": {"kind": "stop"}, "conversation_from": 4,
+                          "conversation_to": 6, "conversation_so_far": "User: xgone"});
+        ask(0, "/advice", more).await;
+        ask(
+            0,
+            "/sessions/end",
+            json!({"session_id": id, "outcome": "sent"}),
+        )
+        .await;
+        flush().await.unwrap();
+        forget(0, part(&id, "0000000004-0000000006").await)().await;
+        flush().await.unwrap();
+        assert!(row(&id).await.unwrap().episodes.is_empty());
+        id
+    };
+    // The record the sweep writes of one, some of it forgotten as it is judged.
+    let id = recordless("judged").await;
     let back = part(&id, last).await;
     // Its end's record, forgotten once written.
     let before = stored(&id);
@@ -13028,6 +13192,25 @@ async fn a_record_checked_before_a_forget_is_not_written_after_it() {
         "judged again, from what is left"
     );
     hidden(&id, "judged").await;
+    // And one whose record's source is deleted as it is judged, by a server whose clock is behind.
+    let id = recordless("sourced").await;
+    let before = stored(&id);
+    let behind = now().with_clock_offset(Duration::from_secs(5), false);
+    let source = format!("mcp:remember_memory:alice@acme.com:memstore:session:{id}");
+    held[0].before(&ns, memstore::EPISODES, 1, {
+        let (scope, target) = (scope.clone(), AclTarget::Source(source));
+        move || {
+            let (behind, scope, target) = (behind.clone(), scope.clone(), target.clone());
+            async move {
+                let gone = behind.retract_episodes(&scope, "test", &target).await;
+                gone.unwrap();
+            }
+        }
+    });
+    swept().await;
+    assert!(held[0].did(), "the sweep wrote no record");
+    assert!(!says("xstayssourced").await, "written after its delete");
+    assert_eq!(stored(&id), before);
 
     // The other order: a record another server checked and wrote once a forget had looked for what it takes, and before
     // it was made. A forget that can't look again for what was written meanwhile isn't finished, and made again is.
