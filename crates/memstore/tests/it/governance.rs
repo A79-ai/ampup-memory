@@ -1179,3 +1179,58 @@ async fn an_org_admin_decides_for_owners_and_owners_settle_conflicts() {
     let again = kept["added"].as_str().unwrap();
     e.reads(again, &late).await;
 }
+
+/// Home is worked out ahead for whoever has it open. What is worked out while someone is an org's admin is never
+/// answered them as a member, before or after: a member made an admin and a member again reads none of the admins'
+/// parts, though their answer was worked out again meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn home_worked_out_for_an_admin_is_never_answered_to_a_member() {
+    let e = Env::start().await;
+    let post_ok = async |path: &str, body: Value| -> Value {
+        let (status, answer) = post(&format!("{}/{path}?org=acme", e.url), &e.bob, &body).await;
+        assert_eq!(status, 200, "{body}: {answer}");
+        serde_json::from_str(&answer).unwrap()
+    };
+    let role = async |role: &str| {
+        let change =
+            json!({"op": "add_member", "org": "acme", "user": "bob@acme.com", "role": role});
+        admin(&e.url, change).await;
+    };
+    // Every ask as his page makes it, until the admins' parts are both there, or neither is.
+    let asked_until = async |admins: bool| {
+        let start = Instant::now();
+        loop {
+            let home = post_ok("browse", json!({"op": "home"})).await;
+            if home["activity"].is_object() == admins && home["dream"].is_object() == admins {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "admin {admins}: {home}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let note = post_ok(
+        "remember",
+        json!({"source": "chat:home:x", "body": "We ship on Fridays", "mine": true}),
+    )
+    .await;
+    asked_until(false).await;
+    role("admin").await;
+    asked_until(true).await;
+    // A note forgotten drops every answer kept, so each he was answered from is worked out again within seconds:
+    // the one of when he was a member too.
+    post_ok("forget", json!({"episode_id": note["episode_id"]})).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    role("member").await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(8) {
+        let home = post_ok("browse", json!({"op": "home"})).await;
+        assert!(
+            home["activity"].is_null() && home["dream"].is_null(),
+            "a member reads an admins' part: {home}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}

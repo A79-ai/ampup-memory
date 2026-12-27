@@ -281,8 +281,7 @@ pub(super) async fn at_once(
 ) -> Option<Value> {
     crate::phases::mark("home");
     let wanted = wanted_of(req);
-    let standing = standing(store, scope, reader, via, superuser).await;
-    let key = ahead_key(reader, &standing);
+    let key = standing(store, scope, reader, via, superuser).await.key;
     crate::phases::mark("home key");
     watch(state, scope, reader, via, superuser, &key);
     super::home_readers::seen(state, scope, reader.who, via, superuser);
@@ -409,10 +408,16 @@ pub(super) async fn run(
     // parts are worked out on main pinned again, as any other read pins it.
     let pinned;
     let mut keep = None;
+    // Each admins' part is checked as it is read; an answer that may be kept is asked for them only where its key says.
+    let mut admins = Admins {
+        activity: true,
+        dream: true,
+    };
     let session = match session.on_main_now() {
         true => {
-            let standing = standing(store, session.scope(), reader, via, superuser).await;
-            let key = ahead_key(reader, &standing);
+            let stands = standing(store, session.scope(), reader, via, superuser).await;
+            admins = stands.admins;
+            let key = stands.key;
             watch(state, session.scope(), reader, via, superuser, &key);
             super::home_readers::seen(state, session.scope(), reader.who, via, superuser);
             // A first ask looks within `FIRST` too (the answer log's first read since a restart is a catalog
@@ -472,7 +477,7 @@ pub(super) async fn run(
             store,
             session,
             reader,
-            (via, superuser),
+            (via, superuser, admins),
             &wanted,
             until,
             Some(BESIDE),
@@ -485,7 +490,13 @@ pub(super) async fn run(
         let whole =
             wanted.len() == PARTS.len() && out["pending"].as_array().is_none_or(|p| p.is_empty());
         match whole {
-            true => AHEAD.put(&ns, &key, at, generation, out.clone()),
+            true => {
+                // Kept only where they stand as they did when it was begun.
+                let now = standing(store, session.scope(), reader, via, superuser).await;
+                if now.key == key {
+                    AHEAD.put(&ns, &key, at, generation, out.clone());
+                }
+            }
             false => refresh(&ns, &key),
         }
     }
@@ -498,14 +509,16 @@ fn first_left() -> Duration {
 }
 
 /// The answer's `wanted` parts, worked out by `until`; with `beside`, the proposals are left pending that long after
-/// the other parts asked for have answered (unless they are all that was asked for).
+/// the other parts asked for have answered (unless they are all that was asked for). The admins' parts are null, and
+/// not asked for, but where `admins` says so: an answer kept for a reader who doesn't read them never has them,
+/// whatever the directory comes to say while it is worked out ([`standing`]).
 #[allow(clippy::too_many_arguments)]
 async fn answer(
     state: &Arc<State>,
     store: &Store,
     session: &Session,
     reader: crate::browse::Reader<'_>,
-    (via, superuser): (&SignIn, bool),
+    (via, superuser, admins): (&SignIn, bool, Admins),
     wanted: &[&str],
     until: tokio::time::Instant,
     beside: Option<Duration>,
@@ -605,6 +618,9 @@ async fn answer(
         b.map(|b| b["branches"].clone())
     };
     let activity = async {
+        if !admins.activity {
+            return None;
+        }
         let a =
             admin(json!({"op": "activity", "since_secs": WEEK_DAYS * 86_400, "limit": 1})).await;
         crate::phases::mark("home activity");
@@ -649,6 +665,9 @@ async fn answer(
         c.map(|c| c["result"]["total"].clone())
     };
     let dream = async {
+        if !admins.dream {
+            return None;
+        }
         let d = admin(
             json!({"op": "dream_decisions", "view": "org", "status": "applied", "since": since, "limit": 1}),
         )
@@ -810,29 +829,80 @@ fn ahead_key(reader: crate::browse::Reader<'_>, standing: &str) -> String {
     format!("{}{standing}", crate::kept_answers::reader_key(reader.who))
 }
 
+/// The parts that only an org's admins read, as a reader stands: what the org's people did, only while the org shows
+/// it, and what the dream did.
+#[derive(Clone, Copy)]
+struct Admins {
+    activity: bool,
+    dream: bool,
+}
+
+/// How a reader stands: the admins' parts they read, and the key their answers are kept by ([`ahead_key`]).
+struct Standing {
+    admins: Admins,
+    key: String,
+}
+
 /// What a reader's answer turns on beyond who they are: how they signed in, whether they read every session, and
-/// what the directory, as this ask finds it, lets them read of the admins' parts.
+/// what the directory, as this server holds it, lets them read: their role and teams in the org, and whether it shows
+/// its people's activity. Read when an answer is asked for, when one is worked out, and when it is kept.
 async fn standing(
     store: &Store,
     scope: &Scope,
     reader: crate::browse::Reader<'_>,
     via: &SignIn,
     superuser: bool,
-) -> String {
-    let (admin, shows) = match scope.org_name() {
+) -> Standing {
+    let (access, admin, shows) = match scope.org_name() {
         Some(org) => match store.directory_behind().await {
             Ok(f) => (
+                f.dir.access(reader.who.user(), via).remove(org),
                 f.dir.is_admin(reader.who.user(), via, org),
                 f.dir.shows_activity(org),
             ),
-            Err(_) => (false, false),
+            Err(_) => (None, false, false),
         },
-        None => (false, false),
+        None => (None, false, false),
     };
-    format!(
-        "\n{via:?}\n{superuser}\n{}\n{admin}\n{shows}",
-        reader.every_session
-    )
+    // A local server's one caller is its admin, and a memory of no org has no setting: `/admin` decides for both.
+    let local = via.local_admin.is_some();
+    let admins = admin || superuser || local;
+    Standing {
+        admins: Admins {
+            activity: admins && (shows || local || scope.org_name().is_none()),
+            dream: admins,
+        },
+        key: ahead_key(
+            reader,
+            &format!(
+                "\n{via:?}\n{superuser}\n{}\n{access:?}\n{admin}\n{shows}",
+                reader.every_session
+            ),
+        ),
+    }
+}
+
+/// The admins' parts `w` reads, standing as the key their answer is kept by says ([`standing`]). Failed when they
+/// stand otherwise now: their answer isn't worked out, nor kept, under that key, and they are no longer watched
+/// there (their next ask watches them as they stand then).
+async fn reads_admins_as(store: &Store, ns: &str, key: &str, w: &Watched) -> Result<Admins> {
+    // A directory that can't be read says nothing of them: they stay watched.
+    if w.scope.org_name().is_some() {
+        store.directory_behind().await?;
+    }
+    let reader = crate::browse::Reader {
+        who: &w.who,
+        every_session: w.every_session,
+        teams: &[],
+    };
+    let now = standing(store, &w.scope, reader, &w.via, w.superuser).await;
+    if now.key != key {
+        if let Some(readers) = WATCHED.lock().unwrap().get_mut(ns) {
+            readers.remove(key);
+        }
+        anyhow::bail!("they stand otherwise in the org now");
+    }
+    Ok(now.admins)
 }
 
 /// Watch the asking reader: their answer is worked out ahead from now on, at the loop's pace until [`WATCHED_FOR`]
@@ -917,8 +987,7 @@ pub(super) async fn listed(
     superuser: bool,
 ) -> String {
     let store = state.store.read().unwrap().clone();
-    let standing = standing(&store, scope, reader, via, superuser).await;
-    let key = ahead_key(reader, &standing);
+    let key = standing(&store, scope, reader, via, superuser).await.key;
     // Not asked here: watched at the idle pace from the start, unless they ask.
     let asked = std::time::Instant::now()
         .checked_sub(WATCHED_FOR)
@@ -1075,8 +1144,7 @@ pub(super) async fn prime(
     superuser: bool,
 ) -> Result<bool> {
     let store = state.store.read().unwrap().clone();
-    let standing = standing(&store, scope, reader, via, superuser).await;
-    let key = ahead_key(reader, &standing);
+    let key = standing(&store, scope, reader, via, superuser).await.key;
     watch(state, scope, reader, via, superuser, &key);
     let ns = scope.namespace();
     let Some(w) = WATCHED
@@ -1343,8 +1411,10 @@ async fn work_on(
     again: bool,
 ) -> Result<Worked> {
     let w = w.clone();
+    let (of, by) = (ns.to_string(), key.to_string());
     AHEAD
         .renew(ns, key, at, move || async move {
+            let admins = reads_admins_as(&store, &of, &by, &w).await?;
             let reader = crate::browse::Reader {
                 who: &w.who,
                 every_session: w.every_session,
@@ -1356,12 +1426,14 @@ async fn work_on(
                 &store,
                 &session,
                 reader,
-                (&w.via, w.superuser),
+                (&w.via, w.superuser, admins),
                 &PARTS,
                 until,
                 None,
             );
-            crate::lagging_past_endings(true, parts).await
+            let out = crate::lagging_past_endings(true, parts).await?;
+            reads_admins_as(&store, &of, &by, &w).await?;
+            Ok(out)
         })
         .await?;
     Ok(Worked {
