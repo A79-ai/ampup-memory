@@ -465,6 +465,11 @@ impl At {
         }
     }
 
+    /// Whether scope namespace `ns` counted no loss here since the mark was read ([`Mark`]).
+    pub fn lost_nothing_here(&self, ns: &str) -> bool {
+        self.mark.losses == crate::losses(ns)
+    }
+
     /// Whether memory lost nothing between `self` and `now` (the same removals, loss count, facts generation and
     /// pins): only then may an answer worked out at `self` be answered at `now` while `now`'s is worked out.
     pub fn lost_nothing(&self, now: &At) -> bool {
@@ -611,6 +616,8 @@ pub struct Kept<T> {
     leaves_out: bool,
     /// Whether a read's work stops once no read waits for it ([`Kept::stopped_unwatched`]).
     stop_unwatched: bool,
+    /// Whether an answer never takes the place of one of a newer state ([`Kept::newest_stays`]).
+    newest_stays: bool,
 }
 
 impl<T: Send + Sync + 'static> Kept<T> {
@@ -637,6 +644,17 @@ impl<T: Send + Sync + 'static> Kept<T> {
             any_age: false,
             leaves_out: false,
             stop_unwatched: false,
+            newest_stays: false,
+        }
+    }
+
+    /// These answers, each kept only where the one kept is not of a newer state of main ([`crate::Vis::build`]): work
+    /// begun at one state may end after work begun later at the next, and a reader shown the newer is not shown the
+    /// older again.
+    pub fn newest_stays(self) -> Self {
+        Kept {
+            newest_stays: true,
+            ..self
         }
     }
 
@@ -767,15 +785,17 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                         let (got, whole) =
                                             of_its_state(timed_work(&ns, "refresh", job)).await;
                                         match got {
-                                            Ok(answer) => self.keep(
-                                                &ns,
-                                                key,
-                                                at,
-                                                generation,
-                                                Arc::new(answer),
-                                                whole,
-                                                false,
-                                            ),
+                                            Ok(answer) => {
+                                                self.keep(
+                                                    &ns,
+                                                    key,
+                                                    at,
+                                                    generation,
+                                                    Arc::new(answer),
+                                                    whole,
+                                                    false,
+                                                );
+                                            }
                                             Err(err) => {
                                                 eprintln!(
                                                     "kept answer in {ns} not refreshed: {err:#}"
@@ -879,7 +899,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                 PART_SHED.scope(shed.clone(), timed_work(&ns, why, job)),
                             );
                             let mut gone = false;
-                            let got = match stop_unwatched {
+                            let mut got = match stop_unwatched {
                             false => work.await,
                             true => tokio::select! {
                                 got = work => got,
@@ -899,10 +919,10 @@ impl<T: Send + Sync + 'static> Kept<T> {
                         .map(Arc::new);
                             let whole = of_state.load(std::sync::atomic::Ordering::Relaxed);
                             // Not kept when a part was left out for memory ([`part_shed`]).
-                            if let Ok(answer) = &got
+                            if let Ok(answer) = &mut got
                                 && !shed.load(std::sync::atomic::Ordering::Relaxed)
                             {
-                                self.keep(
+                                *answer = self.keep(
                                     &ns,
                                     key.clone(),
                                     at.clone(),
@@ -1058,6 +1078,11 @@ impl<T: Send + Sync + 'static> Kept<T> {
     /// Keeps `answer`, worked out at `at` under `generation` (`whole`: all of it at `at`, [`Entry::whole`]; `ahead`: by a loop ahead of the reads, [`ahead`]): unless
     /// the scope changed here since (the answer may not hold the change), or lost something since `at` was marked (it
     /// would never be answered again).
+    /// A read checks that of the answer it finds too ([`At::lost`]), so none is given for want of the check here. Its
+    /// case: a read after the loss starts its own work beside the one begun before, which ends last; kept, it would
+    /// take the place of the answer that may be given, and the next read would wait for another.
+    ///
+    /// The answer for whoever waited for it: `answer`, or the newer one that stays ([`Kept::newest_stays`]).
     #[allow(clippy::too_many_arguments)]
     fn keep(
         &self,
@@ -1068,7 +1093,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
         answer: Arc<T>,
         whole: bool,
         ahead: bool,
-    ) {
+    ) -> Arc<T> {
         if self.generation_of(ns) != generation
             || crate::losses(ns) != at.mark.losses
             || !(self.keepable)(&answer)
@@ -1076,9 +1101,18 @@ impl<T: Send + Sync + 'static> Kept<T> {
             if let Some(e) = self.entries.lock().unwrap().get_mut(&key) {
                 e.refreshing = false;
             }
-            return;
+            return answer;
         }
         let mut kept = self.entries.lock().unwrap();
+        if self.newest_stays
+            && let Some(e) = kept.get_mut(&key)
+            && e.at.vis > at.vis
+            && e.generation == generation
+            && e.at.lost_nothing_here(ns)
+        {
+            e.refreshing = false;
+            return e.answer.clone();
+        }
         if kept.len() >= self.max && !kept.contains_key(&key) {
             kept.retain(|_, e| e.made.elapsed() < self.stale);
             if kept.len() >= self.max
@@ -1096,12 +1130,13 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 at,
                 made: Instant::now(),
                 generation,
-                answer,
+                answer: answer.clone(),
                 whole,
                 refreshing: false,
                 renewed: ahead.then(Instant::now),
             },
         );
+        answer
     }
 }
 
