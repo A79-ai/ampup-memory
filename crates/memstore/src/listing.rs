@@ -702,6 +702,7 @@ pub async fn episodes(
         taken.retain(|e| ids.is_empty() || ids.contains(&e.id));
         taken
     });
+    crate::phases::mark("records taken");
     // A ticket's state and a person's name are in records' text, which may be every ticket's: not read while other
     // listings wait for this one's turn.
     let of_tickets = !states.is_empty() || !priorities.is_empty();
@@ -720,6 +721,7 @@ pub async fn episodes(
             asked.is_empty() || said.as_ref().is_some_and(|s| asked.contains(s))
         };
         let read = crate::arrivals::titled(store, session, who, &ask(&mut taken.iter())).await?;
+        crate::phases::mark("tickets read");
         taken.retain(|e| {
             read.get(&e.id).is_some_and(|t| {
                 says(&states, &t.says.state) && says(&priorities, &t.says.priority)
