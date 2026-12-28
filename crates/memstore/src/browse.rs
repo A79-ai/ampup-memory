@@ -254,7 +254,7 @@ pub async fn run(
                 return Err(bad("only this memory's admins read what it saved"));
             }
             let days = match &req["days"] {
-                Value::Null => 30,
+                Value::Null => crate::fact_reuse::DAYS,
                 v => v
                     .as_u64()
                     .filter(|d| (1..=crate::fact_reuse::KEEP_DAYS as u64).contains(d))

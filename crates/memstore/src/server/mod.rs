@@ -5853,7 +5853,11 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
         // which both wait on, is built as the start's own.
         let home = async {
             if store.lagging_visibility(&scope, crate::MAIN).await.is_ok() {
-                crate::loads::by("studio_warm", warm_home(&store, &scope)).await;
+                crate::loads::by("studio_warm", async {
+                    warm_home(&store, &scope).await;
+                    warm_first_visit(&store, &scope).await;
+                })
+                .await;
             }
         };
         let serving = warm_selected(st, &store, scope.clone());
@@ -6377,6 +6381,25 @@ async fn warm_home(store: &Store, scope: &Scope) {
             t.elapsed().as_millis()
         );
     }
+}
+
+/// What the first visit after a start otherwise works out, seconds of it, and no reader's own: every fact decoded (the
+/// facts, sources and team listings share it) and what Overview says memory saved ([`crate::fact_reuse`]). Each reader's
+/// own answers are made from them as they ask, and checked as ever.
+async fn warm_first_visit(store: &Store, scope: &Scope) {
+    let t = Instant::now();
+    let ns = scope.namespace();
+    let (facts, reuse) = tokio::join!(
+        store.fact_rows(&ns),
+        crate::fact_reuse::run(store, scope, crate::fact_reuse::DAYS)
+    );
+    for e in [facts.err(), reuse.err()].into_iter().flatten() {
+        eprintln!("warm-up: {scope}'s first visit loads part of what it reads itself: {e:#}");
+    }
+    eprintln!(
+        "warmed {scope}'s first Studio visit in {} ms",
+        t.elapsed().as_millis()
+    );
 }
 
 /// Loads `scope`'s QA log ([`crate::qa_log::warm`]): logged when it took a while or failed.

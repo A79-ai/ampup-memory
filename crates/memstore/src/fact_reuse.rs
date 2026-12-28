@@ -519,6 +519,9 @@ fn priced(s: &Sum, p: &Prices) -> Value {
     })
 }
 
+/// The days [`run`] answers for unless asked otherwise, which Overview asks for.
+pub const DAYS: u64 = 30;
+
 /// `/browse {op: "reuse"}` for `scope`'s last `days` days (UTC, today included). An answer older than [`ANSWER_FOR`]
 /// (and younger than [`STALE_FOR`]) answers at once while one worked out again in the background takes its place.
 pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
