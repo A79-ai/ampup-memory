@@ -17571,10 +17571,11 @@ async fn whole<T: Send + 'static>(
 /// The answer to a delete done but for a search index, which a server deletes at its next index round (`e`, a
 /// [`search::dropping::Unfinished`]).
 fn index_left(e: &anyhow::Error) -> Reply {
-    let said = e
-        .downcast_ref::<search::dropping::Unfinished>()
-        .map(ToString::to_string);
-    let said = json!({"error": said, "code": "index_left"});
+    let left = e.downcast_ref::<search::dropping::Unfinished>();
+    let mut said = json!({"error": left.map(ToString::to_string), "code": "index_left"});
+    if let Some(n) = left.map(|u| u.left_for_later).filter(|n| *n > 0) {
+        said["left_for_later"] = json!(n);
+    }
     let mut r = json_reply(StatusCode::SERVICE_UNAVAILABLE, said);
     r.headers_mut()
         .insert(hyper::header::RETRY_AFTER, 300.into());
