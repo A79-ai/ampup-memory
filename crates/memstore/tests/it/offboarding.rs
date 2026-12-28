@@ -230,6 +230,21 @@ impl DemoteMidForget {
         });
     }
 
+    /// Does `work` before the next forget of an episode of `ns` is listed in the ledger, whatever else is written
+    /// meanwhile: a forget alone writes episodes here.
+    fn before_forget(self: &Arc<Self>, ns: &str, work: impl Fn(&Self) + Send + Sync + 'static) {
+        let (of, work) = (Arc::downgrade(self), Arc::new(work));
+        self.before(ns, memstore::EPISODES, 1, move || {
+            let (of, work) = (of.clone(), work.clone());
+            let held = of.upgrade().unwrap();
+            held.before(memstore::SYSTEM_NS, memstore::LEDGER, 1, move || {
+                work(&of.upgrade().unwrap());
+                async {}
+            });
+            async {}
+        });
+    }
+
     /// Whether every update [`DemoteMidForget::before`] waited for was made.
     fn did(&self) -> bool {
         self.before.lock().unwrap().is_none()
@@ -13655,7 +13670,7 @@ async fn a_record_checked_before_a_forget_is_not_written_after_it() {
 /// Part of a session's conversation forgotten: once the forget is answered, and whatever is written later, the
 /// session's row says nothing of its ask, name, outcome or reason from before, whether the session is open, ended with
 /// no record kept, or held by another server with a step or its end. What came after stays: that it ended, and an outcome given since. A forget whose row can't be written says it
-/// isn't finished, and made again is, though the part is forgotten by then.
+/// isn't finished, and one that can't tell whether it was made says that; made again, each is finished.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_part_leaves_its_sessions_row_too() {
     if !crate::own_process("offboarding::a_forgotten_part_leaves_its_sessions_row_too") {
@@ -13822,6 +13837,18 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
     flush().await;
     most(Value::Null).await;
     let table = |ns: &str, t: &str| TableIdent::new(NamespaceIdent::new(ns.into()), t.into());
+    // The row the next forget writes isn't listed: the ledger isn't read from its write on.
+    let row_not_listed = || {
+        let (fail, on) = (Arc::downgrade(&held[0]), ns.clone());
+        held[0].before_forget(&ns, move |h| {
+            let fail = fail.clone();
+            h.before(&on, memstore::QA_LOG, 1, move || {
+                let of = table(memstore::SYSTEM_NS, memstore::LEDGER);
+                *fail.upgrade().unwrap().fails.lock().unwrap() = Some(of);
+                async {}
+            });
+        });
+    };
     for (tag, id) in tags.into_iter().zip(&ids) {
         let l = row(id).await;
         let said = format!("{l:?}");
@@ -13830,23 +13857,18 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
             "{said}"
         );
         let part = part(id).await;
-        // Its log not read from the forget's commit on, or its row's commit not listed.
-        let (on, of) = match tag {
-            "unread" => (
-                (memstore::SYSTEM_NS, memstore::LEDGER),
-                table(&ns, memstore::QA_LOG),
-            ),
-            _ => (
-                (&*ns, memstore::QA_LOG),
-                table(memstore::SYSTEM_NS, memstore::LEDGER),
-            ),
-        };
         if tag != "bare" {
-            let fail = Arc::downgrade(&held[0]);
-            held[0].before(on.0, on.1, 1, move || {
-                *fail.upgrade().unwrap().fails.lock().unwrap() = Some(of.clone());
-                async {}
-            });
+            // Its log not read from the forget's commit on, or its row's commit not listed.
+            match tag {
+                "unread" => {
+                    let of = table(&ns, memstore::QA_LOG);
+                    let fail = move |h: &DemoteMidForget| {
+                        *h.fails.lock().unwrap() = Some(of.clone());
+                    };
+                    held[0].before_forget(&ns, fail);
+                }
+                _ => row_not_listed(),
+            }
             // The tool says so as its error.
             let tool = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                               "params": {"name": "forget_memory", "arguments": part}});
@@ -13997,18 +14019,13 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             if !finished {
-                let (of, fail) = (
-                    table(memstore::SYSTEM_NS, memstore::LEDGER),
-                    Arc::downgrade(&held[0]),
-                );
-                held[0].before(&ns, memstore::QA_LOG, 1, move || {
-                    *fail.upgrade().unwrap().fails.lock().unwrap() = Some(of.clone());
-                    async {}
-                });
+                row_not_listed();
             }
             let (status, said) = sent(0, "/forget", part.clone()).await;
             *held[0].fails.lock().unwrap() = None;
-            assert_eq!(status == 200, finished, "{tag}: {said}");
+            assert!(held[0].did(), "{tag}");
+            let unfinished = status == 503 && said.contains("is forgotten, but");
+            assert_eq!((status == 200, unfinished), (finished, !finished), "{said}");
             std::fs::remove_file(hold.join("advising")).unwrap();
         };
         tokio::join!(ask(0, "/advice", asked), lands);
@@ -14016,6 +14033,30 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
         flush().await;
         assert_eq!(without(&id, tag).await, (false, None));
         ask(0, "/forget", part).await;
+        assert_eq!(without(&id, tag).await, (false, None));
+    }
+
+    // A forget whose commit lands with its answer lost: made, as the ledger says, and finished. Where that can't be read
+    // either, it says so, and made again is finished. A whole conversation's as a part's.
+    for (tag, read) in [("lost", true), ("lostunread", false)] {
+        let id = begun(0, tag).await;
+        let whole = json!({"app": "claude-code", "session_id": format!("whole-{tag}")});
+        for (path, what) in [("/forget", part(&id).await), ("/turns/forget", whole)] {
+            held[0].before_forget(&ns, move |h| {
+                let ledger = table(memstore::SYSTEM_NS, memstore::LEDGER);
+                *h.unheard.lock().unwrap() = Some(ledger.clone());
+                *h.fails.lock().unwrap() = Some(ledger).filter(|_| !read);
+            });
+            let (status, said) = sent(0, path, what.clone()).await;
+            *held[0].fails.lock().unwrap() = None;
+            assert!(held[0].did() && held[0].unheard.lock().unwrap().is_none());
+            assert_eq!(status, if read { 200 } else { 503 }, "{path}: {said}");
+            let words = "isn't known whether this was forgotten. Forget it again";
+            assert!(read || said.contains(words), "{path}: {said}");
+            if !read {
+                ask(0, path, what).await;
+            }
+        }
         assert_eq!(without(&id, tag).await, (false, None));
     }
 }

@@ -6976,6 +6976,37 @@ impl Committed {
     }
 }
 
+/// A forget that is made but not finished, or of which it isn't known whether it was made: to be made again, which is
+/// safe and finishes it. What its person is told.
+#[derive(Debug)]
+pub struct NotFinished(pub String);
+
+impl NotFinished {
+    /// Whether it was made can't be told.
+    pub fn unknown() -> Self {
+        let again = "Forget it again: that is safe, and finishes it";
+        Self(format!(
+            "it isn't known whether this was forgotten. {again}"
+        ))
+    }
+
+    /// Some of what goes together is forgotten.
+    pub fn some() -> Self {
+        let again = "Forget it again: that is safe, and finishes it";
+        Self(format!(
+            "some of this is forgotten, but not all of it yet. {again}"
+        ))
+    }
+}
+
+impl std::fmt::Display for NotFinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFinished {}
+
 /// What became of a [`Store::commit_checked`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Checked {
@@ -8936,7 +8967,15 @@ impl Store {
             match landed {
                 Ok(()) => break Checked::Committed,
                 Err(e) if e.is::<HeadsMoved>() => continue,
-                Err(e) => return Err(e),
+                Err(e) => match self.listed_now(scope, &commit).await {
+                    Ok(true) => break Checked::Committed,
+                    Ok(false) if !may_have_landed(&e) => return Err(e),
+                    _ if adds => return Err(e),
+                    _ => {
+                        eprintln!("forget in {scope}: not known whether it was made: {e:#}");
+                        return Err(NotFinished::unknown().into());
+                    }
+                },
             }
         };
         if ended == Checked::Committed {
@@ -8952,6 +8991,13 @@ impl Store {
             self.take_back_texts(&ns, &commit, episodes).await;
         }
         Ok(ended)
+    }
+
+    /// Whether the ledger, read now, lists `commit` of `scope`: what tells whether one whose answer was lost landed.
+    async fn listed_now(&self, scope: &Scope, commit: &str) -> Result<bool> {
+        let rows = self.side_rows_now(SYSTEM_NS, LEDGER).await?;
+        let ledger = self.ledger_at(&scope.namespace(), &rows).await;
+        Ok(ledger.rows.iter().any(|r| r.commit_id == commit))
     }
 
     /// [`Store::commit`] of team lens `lens`'s facts (`<team>/<id>@v<n>`) into an org's scope, as actor `lens:<lens>`: the
@@ -16215,9 +16261,53 @@ impl Store {
                 .filter(|(_, f)| **f)
                 .map(|((id, _), _)| AclTarget::Episode(id.clone())),
         );
-        self.change_acl_all(scope, actor, &targets, &[FORGOTTEN.to_string()])
-            .await?;
+        let made = self
+            .change_acl_all(scope, actor, &targets, &[FORGOTTEN.to_string()])
+            .await;
+        if let Err(e) = made {
+            self.forgot_all_the_same(scope, &targets, e).await?;
+        }
         Ok(Some(flags))
+    }
+
+    /// Whether a forget of the episodes `targets` name, whose commits failed with `e`, was made all the same, asked of
+    /// the tables as they are now: a commit whose answer was lost may have landed, as may the first of several. Its
+    /// failure where none of it was, and [`NotFinished`] where only some was, or where that can't be told.
+    async fn forgot_all_the_same(
+        &self,
+        scope: &Scope,
+        targets: &[AclTarget],
+        e: anyhow::Error,
+    ) -> Result<()> {
+        let read = async {
+            self.side_rows_now(SYSTEM_NS, LEDGER).await?;
+            self.side_rows_now(&scope.namespace(), EPISODES).await?;
+            request_wrote_to(scope);
+            self.visibility(scope, MAIN).await
+        };
+        let vis = match read.await {
+            Ok(vis) => vis,
+            Err(unread) => {
+                eprintln!("forget in {scope}: not known whether it was made: {e:#}; {unread:#}");
+                return Err(NotFinished::unknown().into());
+            }
+        };
+        let gone = |t: &&AclTarget| matches!(t, AclTarget::Episode(id) if vis.is_forgotten(id));
+        match targets.iter().filter(gone).count() {
+            n if n == targets.len() => {
+                eprintln!("forget in {scope}: made, though its commit failed: {e:#}");
+                Ok(())
+            }
+            0 if may_have_landed(&e) => {
+                eprintln!("forget in {scope}: not known whether it was made: {e:#}");
+                Err(NotFinished::unknown().into())
+            }
+            0 => Err(e),
+            n => {
+                eprintln!("forget in {scope}: {n} of {} made: {e:#}", targets.len());
+                Err(NotFinished::some().into())
+            }
+        }
     }
 
     /// The version of document `key` that `who` sees on main at `at` (microseconds since the epoch;
@@ -17150,15 +17240,26 @@ impl Store {
             OnConflict::Recommit,
         )
         .await?;
-        self.append_ledger(
-            &commit_id,
-            scope,
-            MAIN,
-            &format!("{FORGET_ACTOR}{user}"),
-            &|l: &Ledger| Ok(l.heads(MAIN)),
-        )
-        .await?;
-        Ok(())
+        let listed = self
+            .append_ledger(
+                &commit_id,
+                scope,
+                MAIN,
+                &format!("{FORGET_ACTOR}{user}"),
+                &|l: &Ledger| Ok(l.heads(MAIN)),
+            )
+            .await;
+        let Err(e) = listed else {
+            return Ok(());
+        };
+        match self.listed_now(scope, &commit_id).await {
+            Ok(true) => Ok(()),
+            Ok(false) if !may_have_landed(&e) => Err(e),
+            _ => {
+                eprintln!("forget in {scope}: not known whether it was made: {e:#}");
+                Err(NotFinished::unknown().into())
+            }
+        }
     }
 
     /// One commit on main retracting each fact in `fact_ids` by id, and the extractor `actor_prefix` names.
@@ -19750,6 +19851,12 @@ pub(crate) fn data_files_writer(
             DataFileFormat::Parquet,
         ),
     ))
+}
+
+/// Whether a commit that failed with `e`, and that the ledger doesn't list, may land yet: a store that answers again, or
+/// didn't say.
+fn may_have_landed(e: &anyhow::Error) -> bool {
+    is_transient(e) || commit_state_unknown(e) || format!("{e:#}").contains(retry::OUTCOME_UNKNOWN)
 }
 
 /// The catalog could not tell whether a commit was applied.

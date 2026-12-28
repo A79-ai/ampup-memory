@@ -23,7 +23,9 @@ use sha2::Digest;
 
 use crate::people::team;
 pub use crate::writer;
-use crate::{Episode, FactId, MAIN, Principal, Scope, Session, Store, platform, query, search};
+use crate::{
+    Episode, FactId, MAIN, NotFinished, Principal, Scope, Session, Store, platform, query, search,
+};
 use crate::{audit, auth, metrics};
 use reads::Reads;
 
@@ -3024,8 +3026,14 @@ async fn listen(
                                                     )))
                                                     .unwrap())
                                             }
-                                            // So is a save that only sending it again settles.
-                                            (Ok(r), None) if r.status().is_server_error() => {
+                                            // So is a save that only sending it again settles, but for an answer
+                                            // that says so itself.
+                                            (Ok(r), None)
+                                                if r.status().is_server_error()
+                                                    && !r
+                                                        .headers()
+                                                        .contains_key(hyper::header::RETRY_AFTER) =>
+                                            {
                                                 Ok(match again {
                                                     None => r,
                                                     Some(why) if why == crate::retry::FORGOTTEN => {
@@ -9300,6 +9308,7 @@ async fn handle(
                             }
                             r
                         }
+                        None if e.is::<NotFinished>() => send_again_reply(&e.to_string()),
                         None if let Some(w) = e.downcast_ref::<crate::offboard::WrittenAgain>() => {
                             reply(StatusCode::CONFLICT, w.answer())
                         }
@@ -11377,6 +11386,7 @@ async fn handle(
             ) {
                 (Some(r), _) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
                 (_, Some(r)) => reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()})),
+                _ if e.is::<NotFinished>() => send_again_reply(&e.to_string()),
                 _ if e.is::<crate::turns_append::Busy>() => {
                     let mut r = reply(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -17491,7 +17501,14 @@ async fn forget_user_for_good(
         if count {
             add_leftovers(&state, &mut done, began).await;
         }
-        done
+        // Stopped by the store at one of its steps: made again, it goes on from there.
+        done.map_err(|e| match says_why(&e) {
+            true => e,
+            false => {
+                eprintln!("a person's forget: not known whether it is finished: {e:#}");
+                NotFinished::unknown().into()
+            }
+        })
     })
     .await
 }
@@ -17506,6 +17523,16 @@ async fn add_leftovers(
         let store = state.store.read().unwrap().clone();
         crate::offboard::unnamed::add_leftovers(&store, answer, began).await;
     }
+}
+
+/// Whether `e`, what a person's forget failed with, says what became of it: refused, or finished but for what it names.
+fn says_why(e: &anyhow::Error) -> bool {
+    use crate::people::directory::{Invalid, Refused};
+    rewrote_tables(e)
+        || e.is::<Refused>()
+        || e.is::<Invalid>()
+        || e.is::<crate::team_purge::StillPurging>()
+        || memstore_core::cell::is_other_cell(e)
 }
 
 /// Whether a delete that answers `e` rewrote its tables all the same: an index is left, or records written again.
@@ -20551,15 +20578,12 @@ async fn mcp(
                         }
                         // Words, not an id: the caller's own notes that hold them, forgetting nothing yet.
                         (None, Some(m)) => Box::pin(forget_matching(&store, scope, who, m)).await,
-                        (None, None) => {
-                            (forget(state, &store, scope, who, eid).await).map_err(|e| {
-                                match e.downcast::<NotFinished>() {
-                                    Ok(n) => ToolError(n.0).into(),
-                                    Err(e) => e,
-                                }
-                            })
-                        }
+                        (None, None) => forget(state, &store, scope, who, eid).await,
                     }
+                    .map_err(|e| match e.downcast::<NotFinished>() {
+                        Ok(n) => ToolError(n.0).into(),
+                        Err(e) => e,
+                    })
                 }
                 "ask_memory" if answerer().is_some() => ask(session, &store, who, args).await,
                 "skills" => skills_text(session, &store, who, args).await,
@@ -20910,16 +20934,6 @@ impl std::fmt::Display for ToolError {
     }
 }
 impl std::error::Error for ToolError {}
-
-/// A forget that is made but not finished ([`forget`]): to be made again.
-#[derive(Debug)]
-struct NotFinished(String);
-impl std::fmt::Display for NotFinished {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for NotFinished {}
 
 /// `AMPUP_MEMORY_WHOAMI_FUNCTION`: `project.dataset.function`, a BigQuery remote function (one STRING argument) on
 /// this service's `/whoami`.
@@ -26113,14 +26127,15 @@ async fn forget(
         if let Some(id) = talk.into_inner().unwrap() {
             crate::sessions::unlog_session(scope, &id, me).await;
         }
-        if let Err(e) = crate::sessions::forget_rest(store, scope, episode_id, me).await {
+        let unfinished = |e: anyhow::Error| {
             eprintln!("forget in {scope}: not finished: {e:#}");
-            return Err(NotFinished(format!(
+            NotFinished(format!(
                 "episode {episode_id} is forgotten, but the forget isn't finished: what else goes with it isn't all \
                  done yet. Forget it again: that is safe, and finishes it"
             ))
-            .into());
-        }
+        };
+        let rest = crate::sessions::forget_rest(store, scope, episode_id, me).await;
+        rest.map_err(unfinished)?;
         crate::phases::mark("forget: the rest of its session");
         let more = forgot[..parts.len()].iter().filter(|f| **f).count();
         // The calls the training log kept that read it go with it, not at the next sweep.
@@ -26136,7 +26151,8 @@ async fn forget(
         }
         crate::phases::mark("forget: training log");
         // And what it gave their profile: no version of it keeps what the note said.
-        crate::profile::forgotten(store, scope, me, state.fixed(), episode_id).await?;
+        let profile = crate::profile::forgotten(store, scope, me, state.fixed(), episode_id).await;
+        profile.map_err(unfinished)?;
         crate::phases::mark("forget: profile");
         let (traces, shared) = forgot[parts.len() + records.len()..].split_at(copies.len());
         let (shared, ended) = shared.split_at(overlapping.len());
@@ -26219,7 +26235,8 @@ async fn forget_trace(
             None => Err(ToolError(format!("no trace {trace} of yours in {scope}")).into()),
         };
     }
-    if !rest.is_empty() {
+    let some = !rest.is_empty();
+    if some {
         let vis = store.fresh_visibility(scope, MAIN).await?;
         let mut ids: Vec<String> = vec![];
         for p in rest {
@@ -26244,7 +26261,18 @@ async fn forget_trace(
             }
         }
     }
-    forget(state, store, scope, who, first).await.map(drop)
+    let done = forget(state, store, scope, who, first).await.map(drop);
+    done.map_err(|e| some_of_it(some, e))
+}
+
+/// `e`, what the last of several forgets that go together failed with, as its person is told: where `some` of them were
+/// made, that the rest is to be made again.
+fn some_of_it(some: bool, e: anyhow::Error) -> anyhow::Error {
+    if !some || e.is::<NotFinished>() || e.is::<ToolError>() {
+        return e;
+    }
+    eprintln!("forget: some of it made, not all: {e:#}");
+    NotFinished::some().into()
 }
 
 /// A person's About you (`/about`), one `op` of: `get` (their basics, switches and lines), `set` (`about`: basics
@@ -26334,13 +26362,14 @@ async fn about_op(
             if op == "forget" && notes.is_empty() {
                 return Err(ToolError("notes: the line's notes to forget".into()).into());
             }
+            let mut some = false;
             for id in &notes {
                 // Only their own: `forget` refuses a note someone else remembered. A reset passes over one gone
                 // already (forgotten meanwhile) and goes on with the rest.
                 match forget(state, store, scope, who, id).await {
-                    Ok(_) => {}
+                    Ok(_) => some = true,
                     Err(e) if op == "reset" && e.downcast_ref::<ToolError>().is_some() => {}
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(some_of_it(some, e)),
                 }
             }
             if op == "reset" {
@@ -26365,7 +26394,8 @@ async fn about_op(
                         break;
                     }
                 }
-                crate::profile::forget_all(store, scope, me).await?;
+                let profile = crate::profile::forget_all(store, scope, me).await;
+                profile.map_err(|e| some_of_it(some, e))?;
                 // Their switches stay as they set them: a reset clears what it holds, not whether it learns.
                 let session = crate::profile::fresh(store, scope).await?;
                 let kept = crate::about::of(&session, store, me, one).await?;
