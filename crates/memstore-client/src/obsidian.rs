@@ -80,7 +80,7 @@ async fn obsidian(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("can't make {}", dir.display()))?;
     let dir = dir.canonicalize()?;
     eprintln!("reading the memory at {} ({})", client.url, client.from);
-    let facts = all_facts(&client).await?;
+    let facts = all_facts(&client, None).await?;
     let now = now_micros();
     let entities = entities(facts, now);
     let mut cited: Vec<String> = entities
@@ -159,7 +159,20 @@ async fn obsidian(dir: &Path) -> Result<()> {
     }
     let text = index_note(&entities, &link);
     vault.write(&index_path, &text, &mut wrote)?;
-    let removed = vault.remove_stale()?;
+    // A list read a page at a time can miss what moved while it was read, so each is asked for by its id first.
+    let (mut removed, mut left) = (0, 0);
+    for (marker, rel) in vault.stale() {
+        match path_of.contains_key(&marker) || !still_there(&client, &marker, now).await? {
+            true => removed += usize::from(vault.remove(&rel)?),
+            false => left += 1,
+        }
+    }
+    if left > 0 {
+        eprintln!(
+            "{left} notes are still in the memory but weren't listed, as it changed while it was read: their files \
+             stay as they were. Run the export again to bring them up to date"
+        );
+    }
     println!(
         "{}: {} entities, {} sources; {} notes written, {} unchanged, {} removed",
         dir.display(),
@@ -173,25 +186,47 @@ async fn obsidian(dir: &Path) -> Result<()> {
 }
 
 /// Every fact the caller may read, history included, a page at a time.
-async fn all_facts(client: &Client) -> Result<Vec<Value>> {
+async fn all_facts(client: &Client, entity: Option<&str>) -> Result<Vec<Value>> {
     let mut out = vec![];
+    let mut seen = HashSet::new();
+    let mut count = 0;
     let mut cursor: Option<String> = None;
     loop {
         let mut q = json!({"limit": PAGE, "status": "any"});
+        if let Some(e) = entity {
+            q["entity"] = json!(e);
+        }
         if let Some(c) = &cursor {
             q["cursor"] = json!(c);
         }
         let v = client.post("/facts/list", &q).await?;
         let page = v["facts"].as_array().cloned().unwrap_or_default();
         let got = page.len();
-        out.extend(page);
+        count = v["count"].as_u64().unwrap_or(count);
+        // One that moved while the pages were read comes on two of them.
+        let new = |f: &Value| {
+            f["fact_id"]
+                .as_str()
+                .is_none_or(|id| seen.insert(id.to_string()))
+        };
+        out.extend(page.into_iter().filter(new));
         match v["cursor"].as_str() {
             Some(c) if got > 0 => cursor = Some(c.to_string()),
             _ => break,
         }
-        eprint!("\r{} facts read", out.len());
+        if entity.is_none() {
+            eprint!("\r{} facts read", out.len());
+        }
     }
-    eprintln!("\r{} facts read", out.len());
+    if entity.is_none() {
+        eprintln!("\r{} facts read", out.len());
+        if (out.len() as u64) < count {
+            eprintln!(
+                "{} facts weren't listed, as the memory changed while it was read: run the export again",
+                count - out.len() as u64
+            );
+        }
+    }
     Ok(out)
 }
 
@@ -338,6 +373,30 @@ async fn read_episodes(client: &Arc<Client>, ids: &[String]) -> Result<BTreeMap<
         eprintln!();
     }
     Ok(out)
+}
+
+/// Whether an export would write what the note marked `marker` is of, asked for by its id and held to the rule the
+/// whole export is ([`entities`]: a forgotten note, whose fact has ended, is none). An error where the server can't
+/// say, and then nothing more is removed.
+async fn still_there(client: &Client, marker: &str, now: i64) -> Result<bool> {
+    match marker.split_once(' ') {
+        Some(("entity", id)) => {
+            let facts = all_facts(client, Some(id)).await?;
+            Ok(!entities(facts, now).is_empty())
+        }
+        Some(("source", id)) => {
+            let q = json!({"op": "episode", "id": id});
+            match client.post("/browse", &q).await {
+                Ok(v) => {
+                    let facts = v["facts"].as_array().cloned().unwrap_or_default();
+                    Ok(!entities(facts, now).is_empty())
+                }
+                Err(e) if format!("{e:#}").contains(": 404 ") => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+        _ => Ok(false),
+    }
 }
 
 fn entity_note(
@@ -673,29 +732,29 @@ impl Vault {
         Ok(())
     }
 
-    /// Remove this export's notes that this run didn't write: their entity or episode is gone, or no longer read
-    /// by the caller, or the note moved to a new name. A folder left empty by that goes too.
-    fn remove_stale(&self) -> Result<usize> {
-        let mut n = 0;
-        for rel in self.ours.values() {
-            if self.kept.contains(rel) {
-                continue;
-            }
-            let path = self.root.join(rel);
-            // Read again: only a note still carrying the marker is removed.
-            if marker_of(&path).is_some() {
-                std::fs::remove_file(&path)?;
-                n += 1;
-                let mut d = path.parent();
-                while let Some(dir) = d.filter(|d| *d != self.root) {
-                    if std::fs::remove_dir(dir).is_err() {
-                        break;
-                    }
-                    d = dir.parent();
-                }
-            }
+    /// This export's notes that this run didn't write, each its marker and path: their entity or episode is gone, or
+    /// no longer read by the caller, or wasn't listed, or the note moved to a new name.
+    fn stale(&self) -> Vec<(String, String)> {
+        let kept = |rel: &String| self.kept.contains(rel);
+        let ours = self.ours.iter().filter(|(_, rel)| !kept(rel));
+        ours.map(|(m, rel)| (m.clone(), rel.clone())).collect()
+    }
+
+    /// Remove the note at `rel`, if it still carries the marker. A folder left empty by that goes too.
+    fn remove(&self, rel: &str) -> Result<bool> {
+        let path = self.root.join(rel);
+        if marker_of(&path).is_none() {
+            return Ok(false);
         }
-        Ok(n)
+        std::fs::remove_file(&path)?;
+        let mut d = path.parent();
+        while let Some(dir) = d.filter(|d| *d != self.root) {
+            if std::fs::remove_dir(dir).is_err() {
+                break;
+            }
+            d = dir.parent();
+        }
+        Ok(true)
     }
 }
 
