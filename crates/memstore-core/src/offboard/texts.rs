@@ -62,42 +62,28 @@ impl Store {
         }
         let vis = self.fresh_visibility(scope, MAIN).await?;
         let table = self.load_fresh(&ident).await?;
-        let props = table.file_io().config().props().clone();
-        let loc = crate::platform::located(table.metadata().location(), &props);
-        let op = crate::writer::operator(loc.trim_end_matches('/'), &props)?
-            .layer(opendal::layers::RetryLayer::new());
+        let op = operator_of(&table)?;
 
         // A bit a record, not its id: a scope may hold hundreds of thousands.
         let mut there = RoaringBitmap::new();
         let mut strays: Vec<Stray> = vec![];
-        let listing = |e| unread("the texts couldn't be listed", e);
-        let mut listed = op.lister_with("bodies/").await.map_err(listing)?;
-        while let Some(e) = listed.try_next().await.map_err(listing)? {
-            if e.metadata().is_dir() {
-                continue;
-            }
-            let id = e.name();
-            if id.starts_with(crate::stored_bodies::CLOCK) {
-                out.clocks += 1;
-                continue;
-            }
-            if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                out.other += 1;
-                continue;
-            }
-            let (at, bytes) = match e.metadata().last_modified() {
-                Some(at) => (Some(at), e.metadata().content_length()),
-                // A local disk's listing doesn't say.
-                None => match op.stat(e.path()).await {
-                    Ok(m) => (m.last_modified(), m.content_length()),
-                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(unread(LOOK, e)),
-                },
+        let mut listed = Box::pin(listed(&op).await?);
+        while let Some(found) = listed.try_next().await? {
+            let Text { id, bytes, at } = match found {
+                Listed::Text(t) => t,
+                Listed::Clock => {
+                    out.clocks += 1;
+                    continue;
+                }
+                Listed::Other => {
+                    out.other += 1;
+                    continue;
+                }
             };
             match vis
                 .acls
-                .contains_key(id)
-                .then(|| vis.index.ordinal(id))
+                .contains_key(&id)
+                .then(|| vis.index.ordinal(&id))
                 .flatten()
             {
                 Some(_) if bytes == 0 => {}
@@ -106,9 +92,9 @@ impl Store {
                 }
                 None if bytes == 0 => out.empty += 1,
                 None => strays.push(Stray {
-                    id: id.to_string(),
+                    id,
                     bytes,
-                    young: at.is_none_or(|t| t.into_inner().as_millisecond() >= before),
+                    young: at.is_none_or(|t| t >= before),
                 }),
             }
         }
@@ -186,6 +172,67 @@ impl Store {
         }
         Ok(named)
     }
+}
+
+/// What a listing of a table's stored texts finds.
+pub(super) enum Listed {
+    Text(Text),
+    /// An object a purge puts to read the storage's clock.
+    Clock,
+    /// One whose name is no record's id.
+    Other,
+}
+
+/// A stored text as its listing says it, never opened.
+pub(super) struct Text {
+    pub(super) id: String,
+    pub(super) bytes: u64,
+    /// When it was put, in milliseconds.
+    at: Option<i64>,
+}
+
+/// The storage of `table`'s own folder.
+pub(super) fn operator_of(table: &Table) -> Result<opendal::Operator> {
+    let props = table.file_io().config().props().clone();
+    let loc = crate::platform::located(table.metadata().location(), &props);
+    Ok(crate::writer::operator(loc.trim_end_matches('/'), &props)?
+        .layer(opendal::layers::RetryLayer::new()))
+}
+
+/// The texts stored under `op`, a page of the listing at a time.
+pub(super) async fn listed(
+    op: &opendal::Operator,
+) -> Result<impl futures::Stream<Item = Result<Listed>> + '_> {
+    let listing = |e| unread("the texts couldn't be listed", e);
+    let entries = op.lister_with("bodies/").await.map_err(listing)?;
+    Ok(entries
+        .map_err(listing)
+        .try_filter_map(move |e| async move {
+            if e.metadata().is_dir() {
+                return Ok(None);
+            }
+            let id = e.name();
+            if id.starts_with(crate::stored_bodies::CLOCK) {
+                return Ok(Some(Listed::Clock));
+            }
+            if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(Some(Listed::Other));
+            }
+            let (at, bytes) = match e.metadata().last_modified() {
+                Some(at) => (Some(at), e.metadata().content_length()),
+                // A local disk's listing doesn't say.
+                None => match op.stat(e.path()).await {
+                    Ok(m) => (m.last_modified(), m.content_length()),
+                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(unread(LOOK, e)),
+                },
+            };
+            Ok(Some(Listed::Text(Text {
+                id: id.to_string(),
+                bytes,
+                at: at.map(|t| t.into_inner().as_millisecond()),
+            })))
+        }))
 }
 
 /// Whether the text of `id` is there now.

@@ -233,7 +233,7 @@ and `--search` are refused with it. It needs a server built with the Studio, as 
 | `ampup-memory config get-contexts\|set-context\|use-context\|delete-context\|current-context\|view\|set` | Contexts, like `kubectl config`. |
 | `ampup-memory auth login\|status\|logout\|print-token`, `auth setup\|map-group\|domain\|remove-provider` | Sign-in, and an org's own identity provider. |
 | `ampup-memory apikey create\|list\|revoke\|sources\|import` | Service-account keys. |
-| `ampup-memory org list\|show\|settings\|schema\|set-schema\|sync\|export\|retention\|purge\|delete` | Orgs. |
+| `ampup-memory org list\|show\|settings\|schema\|set-schema\|sync\|export\|retention\|purge\|count-forgotten\|delete` | Orgs. |
 | `ampup-memory team create\|list\|delete\|add\|remove`, `ampup-memory member add\|remove\|list` | Teams and members. |
 | `ampup-memory team check\|keys\|load <team.csv>` | A pilot from a team csv (`email,name,manager,role,team`), with no identity provider. |
 | `ampup-memory users disable\|enable\|forget` | Disable or forget a person. |

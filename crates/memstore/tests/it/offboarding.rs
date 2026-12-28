@@ -1416,6 +1416,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         ),
         (&gary, json!({"op": "purge_retracted", "org": "acme"})),
         (&bob, json!({"op": "purge_retracted", "org": "acme"})),
+        // Not its admin either: the operator's alone.
+        (&alice, json!({"op": "count_forgotten", "org": "acme"})),
+        (&a_key, json!({"op": "count_forgotten", "org": "acme"})),
+        (&bob, json!({"op": "count_forgotten", "org": "acme"})),
     ];
     for (who, req) in &refusals {
         let (status, body) = admin_as(s, who, req.clone()).await;
@@ -14171,4 +14175,223 @@ async fn a_decision_dismissed_as_another_server_applies_it_stays_dismissed() {
         }
     }
     assert!(seen.is_empty(), "not as they should be: {seen:?}");
+}
+
+/// Every file under `root`, with its size and when it was last written.
+fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
+    let (mut out, mut stack) = (std::collections::BTreeMap::new(), vec![root.to_path_buf()]);
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let m = e.metadata().unwrap();
+            match m.is_dir() {
+                true => stack.push(e.path()),
+                false => {
+                    out.insert(e.path(), (m.len(), m.modified().unwrap()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The count of what authors forgot: only what the author named by the record hid, and hides still, is counted as theirs
+/// to erase, and the rest by why it is kept. It opens no stored text, writes nothing and names no one.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_authors_forgot_is_counted_without_opening_or_changing_anything() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let issuer = start_idp().await;
+    let url = servers(&store, &issuer, vec![store.catalog()])
+        .await
+        .remove(0);
+    for req in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "create_team", "org": "acme", "team": "xqteam"}),
+    ] {
+        admin(&url, req).await;
+    }
+    let (acme, team) = (
+        Scope::org("acme").unwrap(),
+        Scope::team("acme", "xqteam").unwrap(),
+    );
+    let carol = "carol@acme.com";
+    let hers = |rest: &str| format!("mcp:remember_memory:{carol}:{rest}");
+    let no_one = [memstore::FORGOTTEN.to_string()];
+    let mut ids: Vec<String> = vec![];
+    // One of her records, saved.
+    let mut save = async |scope: &Scope, source: &str, doc: Option<&str>, text: &str| -> Episode {
+        store.ensure_scope(scope).await.unwrap();
+        let mut e = Episode::sourced(source, text.as_bytes(), &["user:carol@acme.com"]);
+        if let Some(d) = doc {
+            e = e.version_of(d);
+        }
+        let one = std::slice::from_ref(&e);
+        store.commit(scope, carol, one, &[]).await.unwrap();
+        ids.push(e.episode_id.clone());
+        e
+    };
+    let hide = async |scope: &Scope, by: &str, e: &Episode| {
+        let of = AclTarget::Episode(e.episode_id.clone());
+        let n = store.change_acl(scope, by, &of, &no_one).await.unwrap();
+        assert_eq!(n, 1);
+    };
+    let block = |n: u64| format!("transcripts/claude-code/s1/t{n:010}");
+    let said = hers("memstore:transcript:claude-code::s1");
+
+    // Hers to erase: a note with the copy of it that went in the same commit, a session's record, and a block of
+    // messages a later version stands in for.
+    let note = save(&acme, &hers("notes"), None, "xqnote").await;
+    let copy = save(&acme, "otel:claude-code:s1:a", None, "xqcopywith").await;
+    let copies = |s: &str| s.starts_with("otel:");
+    let theirs = |s: &str| s == hers("notes");
+    let also: [(String, &memstore::IsAuthor<'_>); 1] = [(copy.episode_id.clone(), &copies)];
+    let went = store.forget_with(&acme, carol, &note.episode_id, &theirs, &also);
+    assert_eq!(went.await.unwrap(), Some(vec![true]));
+    let session = save(&acme, &hers("memstore:session:s1"), None, "xqsession").await;
+    hide(&acme, carol, &session).await;
+    let old = save(&acme, &said, Some(&block(1)), "xqblockold").await;
+    save(&acme, &said, Some(&block(1)), "xqblocknew").await;
+    hide(&acme, carol, &old).await;
+    // Kept: a block nothing stands in for, a copy forgotten alone, a note the server wrote, and what someone else or
+    // the server hid, under her name or its own.
+    let last = save(&acme, &said, Some(&block(101)), "xqblocklast").await;
+    hide(&acme, carol, &last).await;
+    let alone = save(&acme, "otel:claude-code:s1:b", None, "xqcopyalone").await;
+    hide(&acme, carol, &alone).await;
+    let kept = save(&acme, &hers("keep:work:pricing"), None, "xqkeptnote").await;
+    hide(&acme, carol, &kept).await;
+    let other = save(&acme, &hers("notes"), None, "xqbyalice").await;
+    hide(&acme, "alice@acme.com", &other).await;
+    let about = save(&acme, &hers("memstore:about"), None, "xqabout").await;
+    hide(&acme, "memstore", &about).await;
+    let shared = "mcp:remember_memory:memstore:memstore:shared";
+    let shared = save(&acme, shared, None, "xqsharednote").await;
+    hide(&acme, "memstore", &shared).await;
+    // Its rows and the ledger say two things.
+    let unclear = save(&acme, &hers("notes"), None, "xqunclear").await;
+    let mut ahead = unclear.clone();
+    ahead.acl = no_one.to_vec();
+    ahead.recorded_at = Some(memstore::now_micros() + 3_600_000_000);
+    store.commit(&acme, carol, &[ahead], &[]).await.unwrap();
+    store.commit(&acme, carol, &[unclear], &[]).await.unwrap();
+    // The mark that a conversation was forgotten whole. What is of it goes with any purge, so isn't counted.
+    let of_gone = hers("memstore:transcript:claude-code::s2");
+    let gone = "transcripts/claude-code/s2/t0000000001";
+    let gone = save(&acme, &of_gone, Some(gone), "xqwhole").await;
+    hide(&acme, carol, &gone).await;
+    let mark = b"Its author forgot this session.";
+    let mark = Episode::sourced(&of_gone, mark, &[memstore::FORGOTTEN])
+        .version_of("transcripts/claude-code/s2/t0000000000")
+        .without_text_index();
+    store.commit(&acme, carol, &[mark], &[]).await.unwrap();
+    // Nor is one given back, one deleted at its source since, or one she reads.
+    let back = save(&acme, &hers("notes"), None, "xqback").await;
+    hide(&acme, carol, &back).await;
+    let of = AclTarget::Episode(back.episode_id.clone());
+    let readers = [format!("user:{carol}")];
+    store.change_acl(&acme, "ops", &of, &readers).await.unwrap();
+    let deleted = save(&acme, &hers("notes"), None, "xqdeleted").await;
+    hide(&acme, carol, &deleted).await;
+    let of = AclTarget::Episode(deleted.episode_id.clone());
+    store.retract_episodes(&acme, "test", &of).await.unwrap();
+    let reads = save(&acme, &hers("notes"), None, "xqreads").await;
+    // A fact of it she forgot, and its sentence.
+    let fact = Fact::new("deal:xqfact", "says", "xqsays").from_episodes(&[&reads]);
+    let one = std::slice::from_ref(&fact);
+    store.commit(&acme, "extractor", &[], one).await.unwrap();
+    let sentence = Some("xqsentence of the fact");
+    let forgot = store.forget_fact(&acme, carol, &fact.fact_id, sentence);
+    forgot.await.unwrap();
+    // The team's own.
+    let theirs = save(&team, &hers("notes"), None, "xqteamnote").await;
+    hide(&team, carol, &theirs).await;
+    // The log: a row that cites the note, one a later row of its session stands in for, and that one.
+    let log = async |id: &str, cites: &str, replaces: &str| {
+        let ns = acme.namespace();
+        let table = store.write_target(&ns, memstore::QA_LOG);
+        let text = |v: &str| {
+            Arc::new(arrow_array::StringArray::from(vec![v.to_string()])) as arrow_array::ArrayRef
+        };
+        let now = || memstore::ts([Some(memstore::now_micros())]);
+        let columns = vec![
+            ("commit_id", text(&uuid::Uuid::new_v4().to_string())),
+            ("answer_id", text(id)),
+            ("asker", text(carol)),
+            ("question", text("xqask")),
+            ("cited", text("")),
+            ("episodes", text(cites)),
+            ("replaces", text(replaces)),
+            ("asked_at", now()),
+            ("recorded_at", now()),
+        ];
+        let again = memstore::OnConflict::Recommit;
+        memstore::appended(&*store.catalog(), &table.await.unwrap(), columns, again)
+            .await
+            .unwrap();
+    };
+    log("xqone", &note.episode_id, "").await;
+    log("xqtwo", "", "").await;
+    log("xqtwo", "", &session.episode_id).await;
+
+    // No text can be opened, and nothing changes.
+    let bodies: Vec<PathBuf> = (tree(dir.path()).into_keys())
+        .filter(|p| p.parent().is_some_and(|d| d.ends_with("bodies")))
+        .collect();
+    assert!(bodies.len() >= ids.len(), "{bodies:?}");
+    let mode = |m: u32| {
+        for b in &bodies {
+            std::fs::set_permissions(b, std::fs::Permissions::from_mode(m)).unwrap();
+        }
+    };
+    mode(0);
+    let before = tree(dir.path());
+    let operator = Actor {
+        user: "svc:platform".into(),
+        superuser: true,
+        ..Actor::default()
+    };
+    let counted = memstore::offboard::forgotten::count(&store, &operator, "acme").await;
+    let after = tree(dir.path());
+    mode(0o644);
+    let counted = counted.unwrap();
+    assert!(before == after, "a count changed a file");
+
+    let sum = |texts: &[&str]| json!({"records": texts.len(), "bytes": texts.concat().len()});
+    let scopes = counted["scopes"].as_array().unwrap();
+    let of = |s: &str| scopes.iter().find(|v| v["scope"] == s).unwrap();
+    let (own, teams) = (of("org"), of("team"));
+    assert_eq!(scopes.len(), 2, "{counted}");
+    let hers = ["xqnote", "xqcopywith", "xqsession", "xqblockold"];
+    assert_eq!(own["forgotten"], sum(&hers), "{own}");
+    assert_eq!(own["last_7_days"], sum(&hers), "{own}");
+    assert_eq!(
+        own["kinds"],
+        json!({"note": sum(&["xqnote"]), "trace_copy": sum(&["xqcopywith"]),
+               "session_record": sum(&["xqsession"]), "message_block": sum(&["xqblockold"])}),
+    );
+    assert_eq!(
+        own["kept"],
+        json!({"last_block": sum(&["xqblocklast"]), "trace_copy": sum(&["xqcopyalone"]),
+               "server_note": sum(&["xqkeptnote"]), "by_other": sum(&["xqbyalice"]),
+               "by_server": sum(&["xqabout", "xqsharednote"]), "unclear": sum(&["xqunclear"]),
+               "session_mark": sum(&["Its author forgot this session."])}),
+    );
+    let n = |k: &str| own[k].as_u64().unwrap();
+    assert_eq!(
+        (n("no_text"), n("facts"), n("sentences"), n("log_rows")),
+        (0, 1, 1, 2),
+        "{own}"
+    );
+    assert_eq!(teams["forgotten"], sum(&["xqteamnote"]), "{teams}");
+    assert_eq!(counted["not_counted"].as_array().unwrap().len(), 2);
+    let said = counted.to_string();
+    for word in ["xq", "carol", "alice", "remember", "transcripts"] {
+        assert!(!said.contains(word), "{word}: {said}");
+    }
+    assert!(ids.iter().all(|id| !said.contains(id.as_str())), "{said}");
+    // The operator asks a server, and gets the same.
+    let asked = admin(&url, json!({"op": "count_forgotten", "org": "acme"})).await;
+    assert_eq!(asked["scopes"][0]["forgotten"], scopes[0]["forgotten"]);
 }

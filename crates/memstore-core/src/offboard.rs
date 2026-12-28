@@ -23,6 +23,7 @@
 //!
 //! Every step can be run again: a delete or forget that stopped halfway is finished by running it again.
 
+pub mod forgotten;
 pub mod texts;
 pub mod unnamed;
 
