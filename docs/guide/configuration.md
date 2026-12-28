@@ -153,6 +153,12 @@ Slack, the meeting recorder or any other source). Build it beside the one being 
 Upgrading without step 1 also works, but until the server's own rebuild finishes a search sees only what has been
 rebuilt plus the newest episodes of each scope (2,000).
 
+OpenRouter's default model changed from `openai/text-embedding-3-small` to `qwen/qwen3-embedding-8b`. A deployment that
+embeds through OpenRouter and doesn't set `AMPUP_MEMORY_EMBED_MODEL` moves to Qwen on its next upgrade, with the same
+partial search until its indexes are rebuilt. To move when you choose, set
+`AMPUP_MEMORY_EMBED_MODEL=openai/text-embedding-3-small` before upgrading: it goes on reading the index it has. Then
+build the new index as above and drop the setting.
+
 A search's query is embedded with Qwen3's task line before it (its makers' format); stored texts are embedded as
 they are. The embedding cache keeps vectors under `v2/` (pieces averaged by length); entries under `v1/` are no
 longer read.

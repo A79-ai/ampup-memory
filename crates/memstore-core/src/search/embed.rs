@@ -14,7 +14,7 @@
 //! - `openai`: OpenAI's embeddings API (default `text-embedding-3-small`, 1,536 dims), or any
 //!   server with its `/embeddings` shape.
 //! - `openrouter`: OpenRouter's embeddings API, where one key reaches every vendor's embedding
-//!   models (`openai/text-embedding-3-small`, `qwen/qwen3-embedding-8b`,
+//!   models (default `qwen/qwen3-embedding-8b`, 4,096 dims; `openai/text-embedding-3-small`,
 //!   `google/gemini-embedding-001`, …). OpenRouter does the vendor routing, so the engine
 //!   carries no vendor adapters of its own.
 //!
@@ -50,7 +50,7 @@ use crate::settings;
 pub const DEFAULT_LOCAL_MODEL: &str = "Xenova/bge-small-en-v1.5";
 pub const DEFAULT_OPENAI_MODEL: &str = "text-embedding-3-small";
 pub const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_OPENROUTER_MODEL: &str = "openai/text-embedding-3-small";
+pub const DEFAULT_OPENROUTER_MODEL: &str = "qwen/qwen3-embedding-8b";
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
 /// A request holds at most this many inputs and this many characters in all (the API's
 /// limits are 2,048 inputs and about 300k tokens; characters stand in for tokens).
