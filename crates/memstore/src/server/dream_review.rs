@@ -1547,6 +1547,64 @@ pub fn waited_days() -> Option<u64> {
     Some(crate::settings::DREAM_WAIT_DAYS.get()).filter(|n| *n > 0)
 }
 
+/// The record of the night's look at the decisions that waited ([`nightly`]): when it last finished, so a restart, or
+/// the hourly look after the window, doesn't look again the same night.
+const WAITED_RECORD: &str = "dream/waited/last";
+
+/// The night's look at the decisions of `scope` that waited `days` for a person ([`apply_waited`]), in the dream's
+/// step ([`dream::tick`]): none once one finished since `since` (µs, the dream's night). One that ends early (a store
+/// failing, a server that stops) records nothing, so the next look that night goes on with what still waits. What it
+/// did, or why it didn't, as counts; never failing.
+pub async fn nightly(store: &Store, scope: &Scope, days: u64, since: i64) -> Value {
+    let started = std::time::Instant::now();
+    if last_waited(store, scope)
+        .await
+        .is_some_and(|at| at >= since)
+    {
+        return json!({"result": "skipped", "skipped_for": "ran"});
+    }
+    let look = crate::rounds::tried("dream_waited", scope, apply_waited(store, scope, days)).await;
+    let ms = started.elapsed().as_millis() as u64;
+    match look {
+        Ok(n) => {
+            if n > 0 {
+                eprintln!(
+                    "dream: {n} decisions in {scope} waited {days} days for review and applied"
+                );
+            }
+            if let Err(e) = record_waited(store, scope, n).await {
+                eprintln!(
+                    "dream: the look at the waited decisions in {scope} wasn't recorded: {e:#}"
+                );
+            }
+            json!({"result": "done", "applied": n, "duration_ms": ms})
+        }
+        Err(e) => {
+            eprintln!("dream: a look at the waited decisions in {scope} ended: {e:#}");
+            json!({"result": "failed", "error": writer::redacted(&e), "duration_ms": ms})
+        }
+    }
+}
+
+/// When the night's look last finished ([`WAITED_RECORD`]).
+async fn last_waited(store: &Store, scope: &Scope) -> Option<i64> {
+    let session = store.pin(scope, MAIN).await.ok()?;
+    let body = session.engine_document(store, WAITED_RECORD).await.ok()??;
+    serde_json::from_slice::<Value>(&body).ok()?["at"].as_i64()
+}
+
+/// Records that the night's look finished, having applied `applied`: an engine document no reader holds.
+async fn record_waited(store: &Store, scope: &Scope, applied: usize) -> Result<()> {
+    let now = crate::now_micros();
+    let body = json!({"kind": "dream_waited", "at": now, "applied": applied});
+    let mut e = Episode::sourced(AUTO_BY, body.to_string().as_bytes(), &[WEIGHED_ACL])
+        .without_text_index()
+        .version_of(WAITED_RECORD);
+    e.occurred_at = now;
+    store.commit(scope, AUTO_BY, &[e], &[]).await?;
+    Ok(())
+}
+
 /// Applies each decision of `scope` that has waited for a person at least `days` (its record's `at`) with no one
 /// applying or dismissing it: silence is a yes. Each is applied as a person's Apply is, its review recorded under
 /// [`AUTO_BY`] with `auto` and the days it waited, so Review shows it and anyone may still undo it. One whose facts
