@@ -692,10 +692,11 @@ impl Storage for BoundedStorage {
 
     async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
         let _turn = turn().await;
-        Ok(Box::new(BoundedRead(
-            self.0.reader(path).await?,
-            path.to_string(),
-        )))
+        Ok(Box::new(BoundedRead {
+            inner: self.0.reader(path).await?,
+            path: path.to_string(),
+            whole: std::sync::OnceLock::new(),
+        }))
     }
 
     async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
@@ -732,15 +733,36 @@ impl Storage for BoundedStorage {
     }
 }
 
+/// The most a file's reader holds of it ([`BoundedRead::whole`]): what a Parquet scan reads at first for the footer.
+const HELD_READ: usize = 512 << 10;
+
 /// One permit per range read (a Parquet scan reads a file in several), of the file at the path.
-struct BoundedRead(Box<dyn FileRead>, String);
+struct BoundedRead {
+    inner: Box<dyn FileRead>,
+    path: String,
+    /// A read from the file's start of [`HELD_READ`] at most, for as long as this reader is open. A Parquet scan first
+    /// reads a file's last 512 KB for its footer, which is all of a small file, then asks for its columns: a table that
+    /// gains a small file with each commit was read with two requests a file.
+    whole: std::sync::OnceLock<Bytes>,
+}
 
 #[async_trait::async_trait]
 impl FileRead for BoundedRead {
     async fn read(&self, range: Range<u64>) -> iceberg::Result<Bytes> {
+        if let Some(held) = self.whole.get()
+            && range.start <= range.end
+            && range.end <= held.len() as u64
+        {
+            return Ok(held.slice(range.start as usize..range.end as usize));
+        }
         let _turn = turn().await;
-        let read = self.0.read(range).await;
-        crate::loads::read(&self.1, read.as_ref().map_or(0, |b| b.len()));
+        let read = self.inner.read(range.clone()).await;
+        crate::loads::read(&self.path, read.as_ref().map_or(0, |b| b.len()));
+        if let (0, Ok(b)) = (range.start, &read)
+            && b.len() <= HELD_READ
+        {
+            let _ = self.whole.set(b.clone());
+        }
         read
     }
 }
