@@ -468,11 +468,7 @@ struct Named {
 }
 
 impl Named {
-    fn of(
-        taken: &[crate::browse::Ep],
-        parts: &HashMap<String, Vec<crate::browse::Ep>>,
-        kinds: &[String],
-    ) -> Named {
+    fn of(taken: &[&crate::browse::Ep], parts: &Parts<'_>, kinds: &[String]) -> Named {
         let mut by_id: HashMap<String, (usize, i64)> = HashMap::new();
         let mut text: BTreeMap<&str, Vec<&crate::browse::Ep>> = BTreeMap::new();
         for e in taken {
@@ -576,16 +572,14 @@ impl Named {
     }
 }
 
+/// The further parts of each record a list keeps one of ([`one_each`]), by its id.
+type Parts<'a> = HashMap<&'a str, Vec<&'a crate::browse::Ep>>;
+
 /// `eps` with each pull or merge request once, and its further parts by the id of the one kept: the request
 /// itself (its newest text), else a review thread (whose heading carries the request's title), else what there is.
-fn one_each(
-    eps: Vec<crate::browse::Ep>,
-) -> (
-    Vec<crate::browse::Ep>,
-    HashMap<String, Vec<crate::browse::Ep>>,
-) {
+fn one_each(eps: Vec<&crate::browse::Ep>) -> (Vec<&crate::browse::Ep>, Parts<'_>) {
     let mut out = vec![];
-    let mut pulls: BTreeMap<String, Vec<crate::browse::Ep>> = BTreeMap::new();
+    let mut pulls: BTreeMap<String, Vec<&crate::browse::Ep>> = BTreeMap::new();
     for e in eps {
         // Code's alone, and by number (`#12`, `#!12`): a `#` elsewhere is a channel's name, or a repository's skill file.
         let code = e.source.starts_with("github:") || e.source.starts_with("gitlab:");
@@ -612,12 +606,12 @@ fn one_each(
                 e.source[pull.len()..].starts_with("/thread/"),
             )
         };
-        let Some(kept) = (0..of.len()).max_by_key(|i| best(&of[*i])) else {
+        let Some(kept) = (0..of.len()).max_by_key(|i| best(of[*i])) else {
             continue;
         };
         let kept = of.remove(kept);
         if !of.is_empty() {
-            parts.insert(kept.id.clone(), of);
+            parts.insert(kept.id.as_str(), of);
         }
         out.push(kept);
     }
@@ -627,9 +621,9 @@ fn one_each(
 /// A record and its parts: a pull request is about whom any of them is.
 fn whole<'a>(
     e: &'a crate::browse::Ep,
-    parts: &'a HashMap<String, Vec<crate::browse::Ep>>,
+    parts: &'a Parts<'_>,
 ) -> impl Iterator<Item = &'a crate::browse::Ep> {
-    std::iter::once(e).chain(parts.get(&e.id).into_iter().flatten())
+    std::iter::once(e).chain(parts.get(e.id.as_str()).into_iter().flatten().copied())
 }
 
 /// `episodes`: see the module's description.
@@ -696,15 +690,13 @@ pub async fn episodes(
     let records = pass.records(store, session, who).await?;
     let big = records.len() >= crate::running::CPU_ROWS;
     let now = crate::now_micros();
-    // Only the records the filters take are copied.
-    let mut taken: Vec<crate::browse::Ep> = crate::running::cpu(big, || {
+    // Taken by reference: only the page's own records are copied ([`episode_page`]).
+    let mut taken: Vec<&crate::browse::Ep> = crate::running::cpu(big, || {
         (records.iter())
             .filter(|e| prefixes.is_empty() || prefixes.iter().any(|p| e.source.starts_with(p)))
             .filter(|e| ids.is_empty() || ids.contains(&e.id))
-            .cloned()
             .collect()
     });
-    drop(records);
     // A ticket's state and a person's name are in records' text, which may be every ticket's: not read while other
     // listings wait for this one's turn.
     let of_tickets = !states.is_empty() || !priorities.is_empty();
@@ -722,7 +714,8 @@ pub async fn episodes(
         let says = |asked: &[String], said: &Option<String>| {
             asked.is_empty() || said.as_ref().is_some_and(|s| asked.contains(s))
         };
-        let read = crate::arrivals::titled(store, session, who, &ask(&mut taken.iter())).await?;
+        let read =
+            crate::arrivals::titled(store, session, who, &ask(&mut taken.iter().copied())).await?;
         crate::phases::mark("tickets read");
         taken.retain(|e| {
             read.get(&e.id).is_some_and(|t| {
@@ -822,7 +815,7 @@ pub async fn episodes(
                 .filter(|l| title.as_ref() != Some(l));
             json!({"episode_id": e.id, "source": e.source, "kind": crate::arrivals::kind_of(&e.source),
                    "title": title, "line": line, "says": t.map(|t| &t.says),
-                   "parts": parts.get(&e.id).map(|of| of.iter().map(|p| &p.id).collect::<Vec<_>>()),
+                   "parts": parts.get(e.id.as_str()).map(|of| of.iter().map(|p| &p.id).collect::<Vec<_>>()),
                    "occurred_at": e.occurred_at, "recorded_at": e.recorded_at,
                    "about": e.about, "facts": cited.get(e.id.as_str()).copied().unwrap_or(0)})
         })
@@ -837,14 +830,14 @@ pub async fn episodes(
 
 /// [`episodes`]' page of `taken` (the source records its other filters take), on this thread.
 fn episode_page(
-    taken: Vec<crate::browse::Ep>,
+    taken: Vec<&crate::browse::Ep>,
     kinds: &[String],
     order: EpisodeOrder,
     after: &Option<(i64, String)>,
     limit: usize,
     now: i64,
 ) -> EpisodePage {
-    let mut eps: Vec<(String, crate::browse::Ep)> = taken
+    let mut eps: Vec<(String, &crate::browse::Ep)> = taken
         .into_iter()
         .map(|e| (crate::arrivals::kind_of(&e.source), e))
         .collect();
@@ -909,7 +902,7 @@ fn episode_page(
         };
         by_time.then_with(|| a.id.cmp(&b.id))
     };
-    let mut eps: Vec<crate::browse::Ep> = eps.into_iter().map(|(_, e)| e).collect();
+    let mut eps: Vec<&crate::browse::Ep> = eps.into_iter().map(|(_, e)| e).collect();
     if let Some((t, id)) = after {
         eps.retain(|e| {
             let key = (at(e), &e.id);
@@ -922,17 +915,17 @@ fn episode_page(
     }
     // Only the page (and one past it, to know there is more) is sorted, as [`page_of`] does.
     if eps.len() > limit + 1 {
-        eps.select_nth_unstable_by(limit, ordered);
+        eps.select_nth_unstable_by(limit, |a, b| ordered(a, b));
         eps.truncate(limit + 1);
     }
-    eps.sort_by(ordered);
+    eps.sort_by(|a, b| ordered(a, b));
     let more = eps.len() > limit;
     eps.truncate(limit);
     let next = more
         .then(|| eps.last().map(|e| format!("{}:{}", at(e), e.id)))
         .flatten();
     EpisodePage {
-        page: eps,
+        page: eps.into_iter().cloned().collect(),
         count,
         week,
         latest,
