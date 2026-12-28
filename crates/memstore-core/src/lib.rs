@@ -15139,6 +15139,9 @@ impl Store {
     /// Whether one of `people` forgot an episode in a commit to main of `scope` that `vis` doesn't know and the ledger,
     /// as last read or written here, has: the next state built holds it. One catalog read, of the episodes, where those
     /// held here don't have such a commit of theirs; none where there is none.
+    ///
+    /// A forget is committed as the person alone. Rows of the answer log are committed as `log_answer:` and the person, so
+    /// none of those count.
     pub async fn forgot_since(
         &self,
         scope: &Scope,
