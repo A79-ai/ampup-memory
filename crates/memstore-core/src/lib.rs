@@ -1433,7 +1433,11 @@ impl Ledger {
     // ponytail: forks stay forked until the next commit names every head as a parent; a
     // strictly linear ledger needs a conditional append (M7 check=concurrent-commits).
     pub fn heads(&self, branch: &str) -> Vec<String> {
-        if let Some(g) = self.graph.get() {
+        // The graph of the ledger this one was appended to, once worked out, only needs the new rows: every commit
+        // asks, on each attempt of its compare-and-set.
+        let kept = self.graph.get().is_some() || self.base.lock().unwrap().is_some();
+        if kept {
+            let g = self.graph();
             let heads = g.heads.get(branch).cloned().unwrap_or_default();
             if governance::governance_oracle() {
                 assert_eq!(
@@ -1519,8 +1523,11 @@ impl Ledger {
                 return Arc::new(running::cpu(self.big(), || LedgerGraph::of(&self.rows)));
             };
             // The ledger it was appended to is let go of by now, as a rule: its graph is taken, not copied.
-            let mut g = Arc::try_unwrap(base).unwrap_or_else(|g| (*g).clone());
-            g.extend(&self.rows[from..]);
+            let g = running::cpu(self.big(), || {
+                let mut g = Arc::try_unwrap(base).unwrap_or_else(|g| (*g).clone());
+                g.extend(&self.rows[from..]);
+                g
+            });
             if governance::governance_oracle() {
                 let full = LedgerGraph::of(&self.rows);
                 assert!(
@@ -11191,7 +11198,8 @@ impl Store {
                         let heads = ledger.heads(branch);
                         let latest = heads
                             .iter()
-                            .filter_map(|h| ledger.rows.iter().find(|r| &r.commit_id == h))
+                            // From the end, where a head is, as a rule.
+                            .filter_map(|h| ledger.rows.iter().rev().find(|r| &r.commit_id == h))
                             .map(|r| r.recorded_at)
                             .max();
                         (heads, latest)
