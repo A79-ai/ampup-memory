@@ -731,6 +731,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::LEDGER_COMPACTED_AT.clone()));
     metrics.register(Box::new(crate::metrics::LEDGER_COMPACTION_SECONDS.clone()));
     metrics.register(Box::new(crate::metrics::VIS_READS.clone()));
+    metrics.register(Box::new(crate::metrics::VIS_LOOKS.clone()));
     metrics.register(Box::new(crate::metrics::VIS_LAG_REFUSED.clone()));
     metrics.register(Box::new(crate::metrics::VIS_BUILD_SECONDS.clone()));
     metrics.register(Box::new(crate::metrics::VIS_ORACLE_DIVERGENCE.clone()));

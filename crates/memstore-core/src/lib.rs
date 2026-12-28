@@ -2055,12 +2055,52 @@ struct VisRefresh {
     /// the same tables served the same state don't look again. Tied to the state: an older build inserted since
     /// (a waiter that read the tables before a forget) must be checked anew.
     checked: Option<(VisStamp, Arc<Vis>, Arc<Added>)>,
+    /// That look while it is made, or what it found, and the one past endings ([`Vis::only_added_past`]): reads of
+    /// the same tables and state share one ([`Store::looked`]). Tied to both as `checked` is.
+    looking: [Option<Looking>; 2],
     /// Reads served the last state since the build was asked for.
     lagged: u64,
     /// Main's periodic full build runs in the background ([`Store::full_build_later`]): one at a time.
     full_running: bool,
     /// When the last background full build that didn't land started: the next waits [`FULL_RETRY_AFTER`].
     full_tried: Option<Instant>,
+}
+
+/// One look at whether only memory was added between a state and the tables read since ([`Vis::only_added`]), shared by
+/// the reads that need it at once: on a large org each is a good part of a second of CPU, and a page's reads each made
+/// their own. The tables and the state are held weakly: it keeps neither alive, and none made since is taken for them.
+struct Looking {
+    tables: [std::sync::Weak<Vec<RecordBatch>>; 8],
+    state: std::sync::Weak<Vis>,
+    found: Arc<Looked>,
+}
+
+/// What a look found.
+type Looked = tokio::sync::OnceCell<std::result::Result<Arc<Added>, &'static str>>;
+
+impl VisRefresh {
+    /// The look at `now` from `state`: the one under way or made, else a new one for the caller and those after it.
+    /// One whose additions have begun to age out ([`Added::aged`]) is looked at again.
+    fn look(&mut self, now: &VisStamp, state: &Arc<Vis>, endings: bool) -> Arc<Looked> {
+        let looking = &mut self.looking[usize::from(endings)];
+        if let Some(l) = &*looking
+            && std::ptr::eq(l.state.as_ptr(), Arc::as_ptr(state))
+            && l.tables
+                .iter()
+                .zip(now)
+                .all(|(w, t)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(t)))
+            && !matches!(l.found.get(), Some(Ok(a)) if a.aged())
+        {
+            return l.found.clone();
+        }
+        let found = Arc::new(Looked::new());
+        *looking = Some(Looking {
+            tables: std::array::from_fn(|i| Arc::downgrade(&now[i])),
+            state: Arc::downgrade(state),
+            found: found.clone(),
+        });
+        found
+    }
 }
 
 /// What was committed to main since a lagging state was built ([`Vis::only_added`]): only additions, so each
@@ -2080,6 +2120,13 @@ pub struct Added {
     reacled: HashSet<String>,
     /// The sessions forgotten since ([`Vis::extended`] alone lets these through): it hides what it holds of them.
     sessions: ForgottenSessions,
+}
+
+impl Added {
+    /// Whether an episode among it has aged out by now: what was added must be looked at again.
+    fn aged(&self) -> bool {
+        self.fresh_until.is_some_and(|t| now_micros() >= t)
+    }
 }
 
 /// The episodes the new commits retire as a newer version's ([`Vis::retirements`]), each with those commits, and
@@ -12670,6 +12717,50 @@ impl Store {
         }))
     }
 
+    /// What was added to `state` (held for `key`, built from `built_from`) by the tables `now`, as [`Vis::only_added`]
+    /// finds it, or with `endings` [`Vis::only_added_past`]: the look the reads of the same tables and state share. On
+    /// a task of its own, so a read that goes away (a client's timeout) doesn't throw it away for those waiting.
+    /// Never one whose additions began to age out while it was made or waited for: it is made again, once. When the
+    /// second aged out too (what was added ends faster than a look takes), it refuses, and the read builds.
+    ///
+    /// `built_from` isn't part of what a look is shared by. A state is held under newer tables without being built
+    /// again only where none of its scope's own rows moved ([`Store::view_built`]), so a look from the older ones finds
+    /// the same additions, or refuses (the ledger rewritten between them), and the read builds.
+    async fn looked(
+        &self,
+        key: &(String, String),
+        built_from: &VisStamp,
+        state: &Arc<Vis>,
+        now: &VisStamp,
+        endings: bool,
+    ) -> Result<std::result::Result<Arc<Added>, &'static str>> {
+        for _ in 0..2 {
+            let look = {
+                let mut all = self.vis_refresh.lock().unwrap();
+                let r = all.entry(key.clone()).or_default();
+                r.look(now, state, endings)
+            };
+            let (of, on) = (state.clone(), key.0.clone());
+            let (from, to) = (built_from.clone(), now.clone());
+            let made = async move {
+                let make = || async {
+                    metrics::VIS_LOOKS.inc();
+                    let look = move || of.only_added_past(&on, &from, &to, endings);
+                    tokio::task::spawn_blocking(look)
+                        .await
+                        .map_err(crate::crash::stopped)
+                        .map(|found| found.map(Arc::new))
+                };
+                look.get_or_try_init(make).await.cloned()
+            };
+            let found = tokio::spawn(made).await.map_err(crate::crash::stopped)??;
+            if !matches!(&found, Ok(added) if added.aged()) {
+                return Ok(found);
+            }
+        }
+        Ok(Err("what was added aged out while it was looked at"))
+    }
+
     /// Main's last built state, when the tables as this server reads them now show nothing taken from it since it
     /// was built: for checking an answer kept from that state ([`Vis::removals`]) without waiting for a build. Where
     /// only a build could tell (a removal may have come, something aged out, or none is built), why: nothing is built
@@ -12715,19 +12806,14 @@ impl Store {
             return Ok(Ok(last));
         }
         // Quotes, closures and decisions written or committed since don't count; a forget does.
-        let (of, on, now) = (last.clone(), ns.clone(), stamp.clone());
-        let added = match tokio::task::spawn_blocking(move || {
-            of.only_added_past(&on, &built_from, &now, true)
-        })
-        .await
-        .map_err(crate::crash::stopped)?
-        {
+        let found = self.looked(&key, &built_from, &last, &stamp, true).await?;
+        let added = match found {
             Ok(added) if added.fresh_until.is_none_or(|t| now_micros() < t) => added,
             Ok(_) => return Ok(Err("main's state aged out")),
             Err(why) => return Ok(Err(why)),
         };
         if vis_oracle() {
-            self.lag_checked(scope, MAIN, &key, &stamp, &last, &Arc::new(added))
+            self.lag_checked(scope, MAIN, &key, &stamp, &last, &added)
                 .await?;
         }
         Ok(Ok(last))
@@ -14006,6 +14092,7 @@ impl Store {
                     Some(r) => {
                         r.scheduled = false;
                         r.checked = None;
+                        r.looking = Default::default();
                         std::mem::take(&mut r.lagged)
                     }
                     None => 0,
@@ -14213,12 +14300,9 @@ impl Store {
             let found = match checked {
                 Some((_, _, added)) => Ok((added, false)),
                 None => {
-                    let (of, on, from, now) =
-                        (last.clone(), ns.clone(), built_from.clone(), stamp.clone());
-                    tokio::task::spawn_blocking(move || of.only_added(&on, &from, &now))
-                        .await
-                        .map_err(crate::crash::stopped)?
-                        .map(|a| (Arc::new(a), false))
+                    let found = self.looked(&key, &built_from, &last, &stamp, false).await?;
+                    crate::phases::mark("main looked at for what was added");
+                    found.map(|a| (a, false))
                 }
             };
             // Past a quote, closure or decision, for a read that may be served so ([`lagging_past_endings`]). Never
@@ -14230,12 +14314,8 @@ impl Store {
                             why == SIDE_WRITTEN[i - 2] || why == SIDE_COMMITTED[i - 2]
                         }) =>
                 {
-                    let (of, on, from, now) =
-                        (last.clone(), ns.clone(), built_from.clone(), stamp.clone());
-                    tokio::task::spawn_blocking(move || of.only_added_past(&on, &from, &now, true))
-                        .await
-                        .map_err(crate::crash::stopped)?
-                        .map(|a| (Arc::new(a), true))
+                    let found = self.looked(&key, &built_from, &last, &stamp, true).await?;
+                    found.map(|a| (a, true))
                 }
                 found => found,
             };
@@ -14578,6 +14658,7 @@ impl Store {
         // What was found of the state this one replaces holds it no longer.
         if let Some(r) = self.vis_refresh.lock().unwrap().get_mut(key) {
             r.checked = None;
+            r.looking = Default::default();
         }
         let differs = tokio::task::spawn_blocking(move || held.same_as(&next))
             .await
@@ -15198,6 +15279,7 @@ impl Store {
         // What was found of the state this one replaces holds it no longer.
         if let Some(r) = self.vis_refresh.lock().unwrap().get_mut(&key) {
             r.checked = None;
+            r.looking = Default::default();
         }
         Ok((vis, Arc::default()))
     }

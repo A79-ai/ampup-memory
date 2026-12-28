@@ -677,6 +677,16 @@ pub static FACTS_PLANS: std::sync::LazyLock<prometheus::IntCounterVec> = std::sy
     },
 );
 
+/// Looks made at whether only memory was added since a state was built (`Store::looked`): the reads that need the same
+/// one at once share it, so this grows with the changes read, not with the reads.
+pub static VIS_LOOKS: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(|| {
+    IntCounter::new(
+        "memstore_visibility_looks_total",
+        "Looks made at whether only memory was added since a visibility state was built",
+    )
+    .unwrap()
+});
+
 /// Lagged reads a fresh build showed held something it took away (debug builds check): never more than 0.
 pub static VIS_ORACLE_DIVERGENCE: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(
     || {

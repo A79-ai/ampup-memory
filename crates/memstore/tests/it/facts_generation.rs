@@ -183,3 +183,68 @@ async fn a_compacted_ledger_takes_nothing_away_and_hides_nothing_that_was() {
         "a ledger that lost a row is built from in full"
     );
 }
+
+/// Reads that come at once after a write elsewhere share one look at what was added since main's last state, and what a
+/// forget elsewhere takes away while they look is served to none that reads the tables after it.
+#[tokio::test]
+async fn reads_at_once_share_a_look_and_none_after_a_forget_is_served_what_it_took() {
+    use memstore::metrics::{VIS_LOOKS, VIS_ORACLE_DIVERGENCE};
+    use memstore::{EPISODES, LEDGER, MAIN, Principal, SYSTEM_NS};
+    // The counters are the process's.
+    if !crate::own_process(
+        "facts_generation::reads_at_once_share_a_look_and_none_after_a_forget_is_served_what_it_took",
+    ) {
+        return;
+    }
+    const READS: usize = 24;
+    let dir = tempfile::tempdir().unwrap();
+    let scope = Scope::Team("one-look".into());
+    let writer = crate::local_store(dir.path()).await;
+    writer.ensure_scope(&scope).await.unwrap();
+    let write = async |name: String| {
+        let e = Episode::new(&format!("note:{name}"), name.as_bytes(), &["group:all"]);
+        writer
+            .commit(&scope, "test", std::slice::from_ref(&e), &[])
+            .await
+            .unwrap();
+        e.episode_id
+    };
+    let bob = Principal::new("bob@acme.com", &["all"]);
+    let reader = Store::new(writer.catalog());
+    // As another server finds the tables once they are due to be read again.
+    let read_again = || {
+        reader.invalidate(SYSTEM_NS, LEDGER);
+        for t in [EPISODES, memstore::QUOTES, memstore::RETRACTIONS] {
+            reader.invalidate(&scope.namespace(), t);
+        }
+    };
+    let reads = async || {
+        let one = || async { reader.lagging_visibility(&scope, MAIN).await.unwrap() };
+        futures::future::join_all((0..READS).map(|_| one())).await
+    };
+    let mut last = write("first".into()).await;
+    reader.fresh_visibility(&scope, MAIN).await.unwrap();
+    for round in 0..6 {
+        let added = write(format!("added {round}")).await;
+        read_again();
+        let looks = VIS_LOOKS.get();
+        for vis in reads().await {
+            assert!(vis.can_see_episode(&last, &bob), "nothing was taken away");
+        }
+        let made = VIS_LOOKS.get() - looks;
+        assert!((1..=2).contains(&made), "{READS} reads made {made} looks");
+
+        // One more write to look at, and a forget that lands while the reads look.
+        write(format!("beside {round}")).await;
+        read_again();
+        let forget = writer.forget(&scope, "test", &last, |_| true);
+        let (_, forgotten) = tokio::join!(reads(), forget);
+        assert!(forgotten.unwrap(), "the note was there to forget");
+        read_again();
+        for vis in reads().await {
+            assert!(!vis.can_see_episode(&last, &bob), "served once forgotten");
+        }
+        last = added;
+    }
+    assert_eq!(VIS_ORACLE_DIVERGENCE.get(), 0);
+}
