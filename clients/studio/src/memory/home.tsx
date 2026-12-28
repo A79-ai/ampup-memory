@@ -519,9 +519,10 @@ export function Home({
     }),
   );
   const activity = activityGot.data;
-  // The last 30 days' use of each piece of advice: Served and Most used this month.
+  // The last 30 days' use of each piece of advice: Served and Most used this month. Without the notes' text, which
+  // neither shows (`light`; an older server sends it all the same).
   const monthGot = useGot(key, true, () =>
-    browse<AdviceUsage>({ op: "advice_usage", days: MONTH_DAYS }, sel),
+    browse<AdviceUsage>({ op: "advice_usage", days: MONTH_DAYS, light: true }, sel),
     "month",
   );
   const month = monthGot.data;
