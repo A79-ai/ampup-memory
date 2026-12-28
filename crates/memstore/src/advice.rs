@@ -3175,6 +3175,7 @@ pub async fn usage(
         let Some(m) = read_map(&session, store, reading, &space).await? else {
             continue;
         };
+        crate::phases::mark("advice usage map read");
         let conversation = m.conversation();
         let wanted = m
             .notes
@@ -3183,6 +3184,7 @@ pub async fn usage(
             .filter(|k| note.is_none_or(|n| n.strip_prefix(space.tag()) == Some(k.as_str())))
             .cloned();
         let mut notes = notes_of(&session, store, reading, &space, wanted).await?;
+        crate::phases::mark("advice usage notes read");
         for (c, cat) in &m.categories {
             for (s, sit) in &cat.situations {
                 let bare = key(c, s);
