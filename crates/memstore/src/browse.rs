@@ -878,10 +878,13 @@ static WHOLE_LISTINGS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_ne
 /// Kept only while a listing that joined it is worked out, or while the loop that makes a reader's listings again
 /// ahead holds it for the next of them ([`HeldReads`]): none of it outlives them.
 #[derive(Default)]
-struct Pass {
+pub(crate) struct Pass {
     /// The facts, and the sequence number of the facts table's snapshot whose rows they were read from.
     facts: tokio::sync::OnceCell<(Arc<Vec<Arc<Fact>>>, i64)>,
     episodes: tokio::sync::OnceCell<Arc<Vec<Ep>>>,
+    /// The source records alone ([`crate::listing::source_record`]), apart from `episodes`: a small part of them on an
+    /// org whose agents record their sessions, so the lists of records don't copy the rest.
+    records: tokio::sync::OnceCell<Arc<Vec<Ep>>>,
 }
 
 /// The passes being worked out, by memory state (its visibility's address), scope and reader: each with the state
@@ -903,7 +906,11 @@ static PASSES: std::sync::LazyLock<std::sync::Mutex<Passes>> =
 impl Pass {
     /// The pass of `who` at `session`'s state, joined while a listing beside it holds it and memory lost nothing since
     /// it was made, else a new one.
-    async fn join(store: &Store, session: &Session, who: &Principal) -> Result<Arc<Pass>> {
+    pub(crate) async fn join(
+        store: &Store,
+        session: &Session,
+        who: &Principal,
+    ) -> Result<Arc<Pass>> {
         let mark = crate::kept_answers::Mark::read(store, session.scope()).await?;
         let vis = session.vis_arc();
         let key = (
@@ -969,6 +976,34 @@ impl Pass {
         if !read {
             crate::phases::mark("episodes from the pass");
         }
+        Ok(got.clone())
+    }
+
+    /// The source records `who` may read ([`episodes_in_sourced`]), read once for the pass.
+    pub(crate) async fn records(
+        &self,
+        store: &Store,
+        session: &Session,
+        who: &Principal,
+    ) -> Result<Arc<Vec<Ep>>> {
+        let mut read = false;
+        let got = self
+            .records
+            .get_or_try_init(|| {
+                read = true;
+                async {
+                    let files = store.episode_files(session.scope()).await?;
+                    crate::phases::mark("episode files read");
+                    anyhow::Ok(Arc::new(crate::running::cpu(many_rows(&files), || {
+                        episodes_in_sourced(&files, session, who, crate::listing::source_record)
+                    })))
+                }
+            })
+            .await?;
+        crate::phases::mark(match read {
+            true => "records taken",
+            false => "records from the pass",
+        });
         Ok(got.clone())
     }
 }
