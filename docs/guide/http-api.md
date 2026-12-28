@@ -399,7 +399,8 @@ as if it didn't exist.
   search showed. A part of a session's conversation goes with the other parts that hold some of it, and a version of a
   conversation kept whole with its other versions. The session stays listed without what was read from its conversation
   (its name, outcome and pull requests, and its ask where that is in the part). A 503 with `retry_after_secs` says the
-  episode is forgotten but the forget isn't finished: send the same request again.
+  episode is forgotten but the forget isn't finished: send the same request again. For part of a session's conversation,
+  the server finishes a forget made on or after 28 December 2026 by itself if it isn't sent again.
 - `/traces/feedback` is feedback on an application's traces (`/v1/traces`): `value` is `good`, `bad`, or a short
   label (the verdict a judge should have given, say), and `note` is masked as a span's text is. Each author has one
   say per span, trace or session: a later one replaces it, and `withdraw: true` takes it back. A trace the caller

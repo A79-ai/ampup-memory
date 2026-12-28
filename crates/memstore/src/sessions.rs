@@ -2819,7 +2819,8 @@ async fn flush_transcripts(
     written
 }
 
-/// [`hold`]s `l` where the row held as `k` is still version `was`, or none is: its version, or None where it moved.
+/// [`hold`]s `l` where the row held as `k` is still version `was`, or none is: its version, or None where it moved. With
+/// `from`, as one the server made on its own from that row ([`made_after`]).
 fn hold_over(
     k: &Key,
     was: Option<u64>,
@@ -2827,12 +2828,20 @@ fn hold_over(
     scope: &Scope,
     actor: &str,
     l: Logged,
+    from: Option<Stood>,
 ) -> Option<u64> {
     let mut buffer = BUFFER.lock();
     if buffer.get(k).map(|h| h.version) != was {
         return None;
     }
-    hold(&mut buffer, store, scope, actor, l);
+    match from {
+        None => hold(&mut buffer, store, scope, actor, l),
+        Some(from) => {
+            let mut l = made_after(&buffer, store, scope, l, from);
+            keep_marks(&buffer, k, &mut l);
+            hold_as(&mut buffer, store, scope, actor, l);
+        }
+    }
     buffer.get(k).map(|h| h.version)
 }
 
@@ -6372,6 +6381,16 @@ pub fn overlapping(vis: &crate::Vis, id: &str, person: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether episodes `a` and `b`, each some of one session's conversation, may hold some of the same entries: as
+/// [`overlapping`] takes them.
+fn share(vis: &crate::Vis, a: &str, b: &str) -> bool {
+    let part = |id| vis.document_of(id).and_then(conversation_in);
+    match (part(a), part(b)) {
+        (Some((_, Some(a))), Some((_, Some(b)))) => a.overlaps(&b),
+        (a, b) => a.is_some() && b.is_some(),
+    }
+}
+
 /// The session whose conversation document `doc` holds, and the part of it that is, none where it is all of it.
 fn conversation_in(doc: &str) -> Option<(&str, Option<Part>)> {
     if let Some((session, part)) = session_part(doc) {
@@ -6425,6 +6444,11 @@ async fn records_in(
 /// row without it, whether or not it has a record ([`keep_without`]). A record committed later is checked against the
 /// forget ([`commit_checked`]). Until this is done the forget isn't; made again, it does what is left of it.
 pub async fn forget_rest(store: &Store, scope: &Scope, id: &str, person: &str) -> Result<()> {
+    rest_of(store, scope, id, person, false).await
+}
+
+/// [`forget_rest`], by the person's own forget or, later, by the `server` on its own ([`finish_forgets`]).
+async fn rest_of(store: &Store, scope: &Scope, id: &str, person: &str, server: bool) -> Result<()> {
     let known = store.visibility(scope, MAIN).await?;
     let Some(session) = session_of(&known, id) else {
         return Ok(());
@@ -6436,6 +6460,13 @@ pub async fn forget_rest(store: &Store, scope: &Scope, id: &str, person: &str) -
     crate::request_wrote_to(scope);
     let vis = store.visibility(scope, MAIN).await?;
     let mut left = overlapping(&vis, id, person);
+    if server {
+        // Which part its person named isn't known, `id` or one it went with: only what holds some of each of those is
+        // sure to go with it.
+        let mut with = forgotten(&vis, &session, person);
+        with.retain(|f| share(&vis, f, id));
+        left.retain(|e| with.iter().all(|f| share(&vis, f, e)));
+    }
     left.extend(records_of(store, scope, &vis, id, person).await?);
     let theirs = |s: &str| is_theirs(s, person) || is_their_record(s, person);
     // Each by itself: one whose rows aren't all theirs keeps none of the others.
@@ -6446,7 +6477,113 @@ pub async fn forget_rest(store: &Store, scope: &Scope, id: &str, person: &str) -
             eprintln!("training log: not purged of an episode forgotten in {scope}: {e:#}");
         }
     }
-    keep_without(store, scope, person, &session).await
+    keep_without(store, scope, person, &session, server).await
+}
+
+/// The forgets the server finishes on its own ([`finish_forgets`]): those committed since 2026-12-28 (µs).
+pub const FORGETS_FINISHED_FROM: i64 = 1_798_416_000_000_000;
+
+/// The most sessions [`finish_forgets`] goes over at once, and the failures it stops at: the rest wait for its next round.
+const FINISHED_AT_ONCE: usize = 100;
+const UNFINISHED: usize = 3;
+
+/// What [`finish_forgets`] did.
+#[derive(Default)]
+pub struct Finished {
+    /// How many sessions' forgets it finished.
+    pub sessions: usize,
+    /// How many are left for the next round, and why the first of those that failed did.
+    pub left: usize,
+    pub failed: Option<anyhow::Error>,
+}
+
+/// Finishes the forgets of some of a session's conversation, by its own person at `since` or later, whose rest was
+/// never done ([`forget_rest`]), the forget having been cut short: those whose session's row, as this store last read
+/// it, doesn't name what was forgotten. Nothing is read from the catalog where there is none. `one_caller` as
+/// [`crate::profile::forgotten`] takes it.
+pub async fn finish_forgets(
+    store: &Store,
+    scope: &Scope,
+    one_caller: bool,
+    since: i64,
+) -> Result<Finished> {
+    let vis = store.lagging_visibility(scope, MAIN).await?;
+    // The sessions some of whose conversation was forgotten, each by its own id and by that of the one it is a copy of.
+    let mut some: std::collections::HashSet<&str> = Default::default();
+    for (d, _) in vis.forgotten_under("sessions/") {
+        if let Some((id, _)) = conversation_in(d) {
+            some.extend([id, id.rsplit_once('.').map_or(id, |(b, _)| b)]);
+        }
+    }
+    if some.is_empty() {
+        return Ok(Finished::default());
+    }
+    // Listed or not: one whose record went isn't, while its row says nothing of that. Not those of a conversation
+    // forgotten whole, which a purge takes.
+    let of = |vis: &crate::Vis, l: &Logged| {
+        let id = &*l.answer_id;
+        let base = id.rsplit_once('.').map_or(id, |(b, _)| b);
+        l.kind.as_deref() == Some(KIND)
+            && (some.contains(id) || some.contains(base))
+            && !crate::qa_log::forgot(vis, l)
+    };
+    let rows = crate::qa_log::rows_where(store, scope, of).await?;
+    let mut unnamed: Vec<(Arc<Logged>, Vec<String>)> = vec![];
+    for l in rows {
+        let Some(s) = l.session.as_ref() else {
+            continue;
+        };
+        let mut left = forgotten(&vis, &l.answer_id, &l.asker);
+        left.retain(|e| !s.replaces.contains(e));
+        if !left.is_empty() {
+            unnamed.push((l, left.into_iter().collect()));
+        }
+    }
+    let ids = unnamed.iter().flat_map(|(_, of)| of);
+    let by = store
+        .episodes_changed(scope, &ids.map(String::as_str).collect())
+        .await?;
+    // Of those, what the session's person forgot themselves: not what someone else took from its readers, nor a record
+    // a request sent as some of it, for no one to read, which is under a source of its own.
+    for (l, of) in &mut unnamed {
+        let theirs = |c: &memstore_core::Changed| {
+            c.actor == l.asker && is_theirs(&c.source, &l.asker) && c.at >= since
+        };
+        of.retain(|e| by.get(e).is_some_and(theirs));
+    }
+    unnamed.retain(|(_, of)| !of.is_empty());
+    let mut done = Finished::default();
+    let all = unnamed.len();
+    // Not the same first each round: those that can't be written keep no others waiting.
+    if all > 0 {
+        unnamed.rotate_left(now_micros() as usize % all);
+    }
+    for (l, of) in unnamed.into_iter().take(FINISHED_AT_ONCE) {
+        let finish = async {
+            // The session's row last: it says that all this is done.
+            unlog_session(scope, &l.answer_id, &l.asker).await;
+            for id in &of {
+                crate::profile::forgotten(store, scope, &l.asker, one_caller, id).await?;
+            }
+            let more = |id: &&String| !overlapping(&vis, id, &l.asker).is_empty();
+            for id in of.iter().filter(more).chain(of.first()) {
+                rest_of(store, scope, id, &l.asker, true).await?;
+            }
+            Ok(())
+        };
+        match crate::rounds::tried("sessions", "a forget", finish).await {
+            Ok(()) => done.sessions += 1,
+            Err(e) => {
+                done.failed.get_or_insert(e);
+                done.left += 1;
+                if done.left == UNFINISHED {
+                    break;
+                }
+            }
+        }
+    }
+    done.left = all - done.sessions;
+    Ok(done)
 }
 
 /// Whether `l` is a row of its session from before a forget that `now`, another row of it, comes after
@@ -6537,7 +6674,16 @@ async fn without_forgotten(
 /// Writes the rows of `person`'s session `session` without what they forgot of it ([`without_forgotten`]), where the
 /// log's newest doesn't stand so yet: called once that is forgotten, and again by a forget made again. When it returns,
 /// they are on main. A row another server holds from before is written so by its flush ([`as_flushed`]).
-async fn keep_without(store: &Store, scope: &Scope, person: &str, session: &str) -> Result<()> {
+///
+/// By the `server` on its own, each is one made from the row it was read from ([`Logged::made_from_at`]), so a step written
+/// meanwhile stands over it; but where the log can't say so ([`crate::NoColumn`]) it is written as a step's, not kept waiting.
+async fn keep_without(
+    store: &Store,
+    scope: &Scope,
+    person: &str,
+    session: &str,
+    server: bool,
+) -> Result<()> {
     store
         .side_rows_now(&scope.namespace(), crate::QA_LOG)
         .await?;
@@ -6574,15 +6720,23 @@ async fn keep_without(store: &Store, scope: &Scope, person: &str, session: &str)
                 None => {
                     flush_where(Some(&[one.clone()].into())).await?;
                     let left = BUFFER.lock().get(&one).map(|h| h.version);
-                    anyhow::ensure!(left != version, "session {id}'s row isn't written");
+                    anyhow::ensure!(left != version, "a session's row isn't written");
                     continue;
                 }
             };
-            let Some(version) = hold_over(&one, version, store, scope, person, now) else {
+            let from = server.then(|| Stood::of(l));
+            let Some(version) = hold_over(&one, version, store, scope, person, now, from) else {
                 continue;
             };
-            let row = BUFFER.lock().get(&one).map(|h| h.l.clone());
-            store.write_qa_rows(scope, person, row.as_slice()).await?;
+            let mut row = BUFFER.lock().get(&one).map(|h| h.l.clone());
+            let mut written = store.write_qa_rows(scope, person, row.as_slice()).await;
+            if let (Err(e), Some(l)) = (&written, row.as_mut())
+                && e.chain().any(|c| c.is::<crate::NoColumn>())
+            {
+                l.made_from_at = None;
+                written = store.write_qa_rows(scope, person, row.as_slice()).await;
+            }
+            written?;
             settle(&[(one.clone(), version)]).await;
             break;
         }

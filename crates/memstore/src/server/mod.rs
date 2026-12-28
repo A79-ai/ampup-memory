@@ -1051,6 +1051,31 @@ pub async fn serve_with(
                     round.step(format!("sessions {scope}"));
                     // The retired recurrence counts, deleted once a process: a paused org's too, no model is asked.
                     crate::advice_recur::sweep(&store, &scope).await;
+                    // Forgets cut short, finished: a paused org's too, no model is asked.
+                    let since = crate::sessions::FORGETS_FINISHED_FROM;
+                    let rest = crate::sessions::finish_forgets(&store, &scope, st.fixed(), since);
+                    let rest = crate::rounds::tried("sessions", &scope, rest).await;
+                    let mut settled = match rest {
+                        Ok(d) => {
+                            if d.sessions > 0 {
+                                eprintln!(
+                                    "sessions {scope}: finished the forgets of {} sessions",
+                                    d.sessions
+                                );
+                            }
+                            if let Some(e) = d.failed {
+                                eprintln!(
+                                    "sessions {scope}: {} sessions' forgets not finished yet: {e:#}",
+                                    d.left
+                                );
+                            }
+                            d.left == 0
+                        }
+                        Err(e) => {
+                            eprintln!("sessions {scope}: forgets not looked at: {e:#}");
+                            false
+                        }
+                    };
                     // An org past its model allowance or its expiry: its sessions are judged, its profiles folded
                     // and its advice learned once it may ask a model again (`crate::limits`), not before.
                     if crate::limits::paused(scope.org_name()) {
@@ -1061,7 +1086,6 @@ pub async fn serve_with(
                         && ((st.fixed() && scope == st.scope)
                             || dir.as_ref().is_some_and(|d| d.learns_advice(&scope)));
                     let signed = |asker: &str| format!("{REMEMBER_SOURCE}:{asker}:");
-                    let mut settled = true;
                     // The org's (or team's) judge model, where the operator chose one (`set_settings`).
                     let sjudge = judge
                         .as_ref()
