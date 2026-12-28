@@ -517,6 +517,33 @@ as if it didn't exist.
   large memory, searches read the tables and may be partial. Nothing has to be run again unless no server is running, and
   running it again is safe.
 
+### Counting what authors forgot
+
+`/admin {"op": "count_forgotten", "org": "..."}` (`ampup-memory org count-forgotten <org>`; the operator only, not an org's
+admins) counts the records their authors forgot whose text is stored, in the org's own memory and in each team's
+(`scopes`, each `scope: "org"` or `"team"`, no team named). It changes no memory and opens no stored text (the call is
+noted as any other `/admin` call is), and answers numbers only: no id, name or text.
+
+- `forgotten`: `{records, bytes}` of those whose newest version was hidden by the author it names; `kinds`, the same by
+  kind (`message_block`, `transcript_part`, `session_record`, `trace_copy`, `note`, `other`); `last_7_days`, those
+  forgotten since then; `oldest`, when the first was.
+- `kept`: what no one may read either and isn't in `forgotten`, by why: `session_mark` (says that a conversation was
+  forgotten, and nothing of it), `server_note` (a note the server wrote from what its author typed), `last_block` (a
+  block of messages with no later version), `trace_copy` (a copy sent as spans, not forgotten together with a record in
+  `forgotten`), `by_server`, `by_other` (hidden by the server, or by someone else than its author), `unclear` (its
+  versions don't agree on who hid it).
+- `no_text`: records no one may read whose text isn't stored. `facts` and `facts_last_7_days`: single facts forgotten
+  whose row is stored; `sentences`, the sentences saved with them. `log_rows`: rows of the answer log that cite a record
+  in `forgotten`, or that a later row of the same session replaces.
+- `texts_listed`, `tables_read`: what the count read. Each memory costs one listing of all its stored texts, a page at a
+  time, and up to seven tables read whole or in part, so run it when the server is quiet.
+
+`not_counted` says in words what the numbers leave out: a person's profile versions that name a forgotten record, since
+only their text says so, and which records are hidden while an owner's approval is waited for, since their rows don't.
+
+What a purge takes already (deleted at its source, past its retention, or of a conversation forgotten whole) isn't
+counted. A memory that can't be read whole is an error, never a smaller number.
+
 ## Admin and operations
 
 | Route | What it does |

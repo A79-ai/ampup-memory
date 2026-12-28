@@ -9215,7 +9215,8 @@ async fn handle(
                     // own changes are in the one it holds at once), so a `show` with it as `directory_at`, on any
                     // server, sees whatever this changed. Not on reads, which answer only what was asked.
                     let op = req["op"].as_str().unwrap_or_default();
-                    let read = cell::ADMIN_READS.contains(&op) || matches!(op, "standing" | "orgs");
+                    let read = cell::ADMIN_READS.contains(&op)
+                        || matches!(op, "standing" | "orgs" | "count_forgotten");
                     if let Value::Object(m) = &mut v
                         && !read
                         && !m.contains_key(DIRECTORY_AT)
@@ -15208,6 +15209,19 @@ async fn directory_change(
         let folded = store.directory().await?;
         return Ok(json!({"check": check, "agrees": check.problems.is_empty(),
                          "loaded": {"events": folded.events, "from_snapshot": folded.snapshot_events}}));
+    }
+    if req["op"] == "count_forgotten" {
+        // Numbers about what an org's people forgot: the operator's alone, not its admins'.
+        let actor = Actor {
+            user: who.user().to_string(),
+            superuser,
+            via: via.clone(),
+            owner: false,
+            file_keys: Default::default(),
+        };
+        let org = req["org"].as_str();
+        let org = org.ok_or_else(|| Invalid("which org?".into()))?;
+        return crate::offboard::forgotten::count(&store, &actor, org).await;
     }
     if req["op"] == "orgs" {
         // Every org on this server, each with what an operator's list of orgs shows: its member count, its admins

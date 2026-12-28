@@ -244,6 +244,9 @@ pub enum OrgCmd {
     /// (org admins, or the operator). Readers already lost them at retraction; this removes them from
     /// storage. Run it now and then, or again to finish one that stopped halfway
     Purge { org: String },
+    /// Count what people of the org forgot themselves that is still in storage (the operator only): records and
+    /// bytes by kind, in the org's own memory and in each team's, with no id, name or text. Nothing is changed
+    CountForgotten { org: String },
     /// Show the org's (or a team's) retention policy, or set one: rules `<source prefix>=<age>`, the age in
     /// days, weeks or years or `forever`, the longest matching prefix winning (`slack:=90d
     /// slack:C-legal:=forever =2y`). Episodes older than their rule (by when they happened) are gone for
@@ -1294,6 +1297,16 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 }
                 None => {
                     let body = json!({"op": "purge_retracted", "org": org});
+                    client::call_waiting("POST", "/admin", Some(body), DELETE_WAIT).await?
+                }
+            };
+            print_json(&v)?;
+        }
+        PeopleCmd::Org(OrgCmd::CountForgotten { org }) => {
+            let v = match to.store {
+                Some(store) => crate::offboard::forgotten::count(store, &owner(), org).await?,
+                None => {
+                    let body = json!({"op": "count_forgotten", "org": org});
                     client::call_waiting("POST", "/admin", Some(body), DELETE_WAIT).await?
                 }
             };
