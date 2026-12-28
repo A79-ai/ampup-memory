@@ -1616,15 +1616,6 @@ pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
     Ok(())
 }
 
-/// Makes the pass over `scope`'s log and its entries, which every list of it shares ([`PASSES`]), for the warm-up:
-/// several of the first page's reads list the log at once, and each waited for the pass. Read under main's state as any
-/// list is, and a list whose state took something away since makes its own.
-pub(crate) async fn warm_pass(store: &Store, scope: &Scope) -> Result<()> {
-    let (chunks, pass) = pass_now(store, scope).await?;
-    pass.picks(&chunks);
-    Ok(())
-}
-
 /// One row of the log as written, decoded.
 struct Row {
     /// Shared by the rows of its commit ([`Pool`]).
