@@ -1957,6 +1957,8 @@ pub struct Vis {
     pub retracted_facts: shared::Shared<HashSet<FactId>>,
     /// What committed deletes name (`id:` or `source:` and the name).
     retraction_targets: shared::Shared<HashSet<String>>,
+    /// When each deleted source was last deleted, by the ledger ([`Retracted::sources`]).
+    source_deletes: shared::Shared<HashMap<String, i64>>,
     /// The sessions their authors forgot whole, whose episodes are in `retracted`: a later one goes there as it lands.
     forgotten_sessions: shared::Shared<ForgottenSessions>,
     /// The sentences people forgot ([`Store::forget_fact`]), as [`forgettable`] gives them, each with whose words
@@ -3306,12 +3308,13 @@ impl Vis {
         now: &[Arc<Vec<RecordBatch>>; 8],
         endings: bool,
     ) -> std::result::Result<Added, &'static str> {
-        self.added_since(ns, built_from, now, endings, false)
+        self.added_since(ns, built_from, now, endings, false, false)
     }
 
     /// [`Vis::only_added_past`]; with `reacl`, an episode written again with other readers, and nothing else of it
     /// changed, is let through as well ([`Added::reacled`]): for [`Vis::extended`], which reads it under its new
-    /// ACL. Never for a state served as it is (its readers are the old ones).
+    /// ACL. Never for a state served as it is (its readers are the old ones). With `timed`, a row under a deleted source
+    /// is let through when it surely came after the delete ([`UnderDeleted`]): for [`Vis::extended`] too.
     fn added_since(
         &self,
         ns: &str,
@@ -3319,6 +3322,7 @@ impl Vis {
         now: &[Arc<Vec<RecordBatch>>; 8],
         endings: bool,
         reacl: bool,
+        timed: bool,
     ) -> std::result::Result<Added, &'static str> {
         let counted = |i: &usize| !(endings && ENDINGS.contains(i));
         // Retraction rows written ahead of their commit take nothing away yet: the commit, when it lands, does.
@@ -3609,6 +3613,9 @@ impl Vis {
                 }
             }
         }
+        let mut under_deleted = UnderDeleted::of(&self.source_deletes, &ledger, &now[0], &|c| {
+            commits.contains(c)
+        });
         let mut hidden: HashSet<&str> = HashSet::new();
         let mut rows: Vec<(String, i64, Vec<String>)> = vec![];
         for b in now[1].iter() {
@@ -3634,9 +3641,17 @@ impl Vis {
                 // came after every delete the state holds (a merge, which could bring an older one, isn't added
                 // here), so it stays, but for a session's conversation, which may have arrived before one
                 // ([`conversation_source`]). That and any other row under a deleted source is left to a build.
-                if deleted_sources.contains(source.value(i))
-                    && (!commits.contains(commit.value(i)) || conversation_source(source.value(i)))
-                {
+                // With `timed`, the times say.
+                let at = (!occurred.is_null(i)).then(|| occurred.value(i));
+                let stays = match timed {
+                    true => under_deleted.stays(commit.value(i), source.value(i), at),
+                    false => {
+                        !deleted_sources.contains(source.value(i))
+                            || (commits.contains(commit.value(i))
+                                && !conversation_source(source.value(i)))
+                    }
+                };
+                if !stays {
                     return Err(UNDER_DELETED_SOURCE);
                 }
                 let ends = self.retention.max_age_us(source.value(i)).map(|age| {
@@ -3660,6 +3675,9 @@ impl Vis {
                     split_list(acl.value(i)),
                 ));
             }
+        }
+        if !under_deleted.unlanded() {
+            return Err(UNDER_DELETED_SOURCE);
         }
         for (id, acl) in latest_acls(rows) {
             if !hidden.contains(id.as_str()) && !only_forgotten(&acl) {
@@ -3877,7 +3895,7 @@ impl Vis {
             to[0] = Arc::new(rows);
             step("ledger matched");
         }
-        let added = self.added_since(ns, &from, &to, false, reacl)?;
+        let added = self.added_since(ns, &from, &to, false, reacl, true)?;
         let retired = self.retirements(&built_from[RETRACTED], &now[RETRACTED], &added.commits)?;
         // The closures change when a row was written since, or a new commit holds one written before it landed.
         let closed = !Arc::ptr_eq(&built_from[CLOSED], &now[CLOSED])
@@ -3943,13 +3961,11 @@ impl Vis {
         let actors = self.actors.with(new_actors);
         step("committed");
         // Every row a build would look at anew: those of the new files, and the new commits' rows wherever they are.
-        // Retention hides an episode by any of its rows, committed or not; a new commit's row under a source a delete
-        // names came after the delete, so it stays.
-        let deleted_sources: HashSet<&str> = self
-            .retraction_targets
-            .iter()
-            .filter_map(|t| t.strip_prefix("source:"))
-            .collect();
+        // Retention hides an episode by any of its rows, committed or not; one under a source a delete names stays when it
+        // surely came after the delete, or its commit hasn't landed ([`UnderDeleted`]).
+        let mut under_deleted = UnderDeleted::of(&self.source_deletes, &ledger, &now[0], &|c| {
+            added.commits.contains(c)
+        });
         let now_us = now_micros();
         let mut hidden: HashSet<String> = HashSet::new();
         // Records sent again but for their time age from their new rows too ([`Vis::only_added`]).
@@ -3998,11 +4014,8 @@ impl Vis {
                     continue;
                 }
                 let at = (!occurred.is_null(i)).then(|| occurred.value(i));
-                // A delete by source takes what was written under it until then ([`retracted`]): a new commit's row
-                // came after every delete the state holds (a merge, which could bring an older one, isn't extended
-                // here), so it stays, but for a session's conversation, which may have arrived before one
-                // ([`conversation_source`]). That and any other row under a deleted source is left to a build.
-                if deleted_sources.contains(s) && (!of_new_commit || conversation_source(s)) {
+                // Any row a build must decide on is left to it.
+                if !under_deleted.stays(commit.value(i), s, at) {
                     return Err(UNDER_DELETED_SOURCE);
                 }
                 // Of a session forgotten before it landed; one forgotten since is looked for below, all of it.
@@ -4030,6 +4043,9 @@ impl Vis {
                     ));
                 }
             }
+        }
+        if !under_deleted.unlanded() {
+            return Err(UNDER_DELETED_SOURCE);
         }
         // A session forgotten since takes what this state holds of it, as well as what landed with the forget.
         let taken = of_sessions(&now[1], &added.sessions);
@@ -4240,6 +4256,7 @@ impl Vis {
             released: self.released.clone(),
             retracted_facts: self.retracted_facts.clone(),
             retraction_targets: self.retraction_targets.clone(),
+            source_deletes: self.source_deletes.clone(),
             forgotten_sessions,
             forgotten: self.forgotten.clone(),
             retention: self.retention.clone(),
@@ -4767,6 +4784,7 @@ impl Vis {
                 self.retraction_targets != full.retraction_targets,
                 "retraction targets",
             ),
+            (self.source_deletes != full.source_deletes, "source deletes"),
             (
                 self.forgotten_sessions != full.forgotten_sessions,
                 "forgotten sessions",
@@ -4878,6 +4896,7 @@ impl Vis {
             released: part!(released),
             retracted_facts: part!(retracted_facts),
             retraction_targets: part!(retraction_targets),
+            source_deletes: part!(source_deletes),
             forgotten_sessions: part!(forgotten_sessions),
             forgotten: part!(forgotten),
             retention: self.retention.clone(),
@@ -15031,6 +15050,7 @@ impl Store {
             let Retracted {
                 hidden: mut retracted,
                 targets: retraction_targets,
+                sources: source_deletes,
                 superseded,
                 revived,
                 released,
@@ -15231,6 +15251,7 @@ impl Store {
                 released: shared::shared(released),
                 retracted_facts: shared::shared(retracted_facts),
                 retraction_targets: shared::shared(retraction_targets),
+                source_deletes: shared::shared(source_deletes),
                 forgotten_sessions: shared::shared(forgotten_sessions),
                 forgotten: shared::shared(forgotten),
                 retention,
@@ -18765,6 +18786,9 @@ pub struct Retracted {
     pub hidden: HashSet<String>,
     /// What the deletes name (`id:` or `source:` and the name), so a delete isn't written twice.
     pub targets: HashSet<String>,
+    /// Each source a delete names, with the ledger time of the last such delete (the latest there is, where the ledger
+    /// gives none): what was written under it until then is hidden ([`taken_with_source`]).
+    pub sources: HashMap<String, i64>,
     /// The hidden episodes only a newer version superseded (no delete names them), each with its source: one
     /// written again is current again, and a delete that names it later holds for good.
     pub superseded: HashMap<String, String>,
@@ -19000,6 +19024,94 @@ enum Mark {
     Release,
 }
 
+/// Whether a delete of `source`, last made at `until`, takes an episode for one committed row of it under that source:
+/// a row of a commit no later than the delete (`committed_at`, by the ledger; none counts as no later), of a record a
+/// purge had emptied by then (`emptied`), or of a session's conversation that had arrived by then
+/// ([`conversation_source`]). A build ([`retracted`]) and a state made from the last one ([`UnderDeleted`]) both ask.
+fn taken_with_source(
+    until: i64,
+    committed_at: Option<i64>,
+    emptied: Option<i64>,
+    source: &str,
+    arrived: Option<i64>,
+) -> bool {
+    committed_at.is_none_or(|t| t <= until)
+        || emptied.is_some_and(|t| t <= until)
+        || (conversation_source(source) && arrived.is_some_and(|t| t <= until))
+}
+
+/// New episodes' rows under sources deletes named, looked at for a state made from the last one ([`Vis::extended`]):
+/// whether each surely stays, as a build of the same tables has it. Any other is left to that build.
+struct UnderDeleted<'a> {
+    /// When each source was last deleted. No later delete is among what is new: [`Vis::retirements`] refuses one.
+    deletes: &'a HashMap<String, i64>,
+    /// The new commits' times, by the ledger: the earliest where it holds one twice.
+    times: HashMap<&'a str, Option<i64>>,
+    /// The ledger as read for this state.
+    ledger: &'a [RecordBatch],
+    /// The commits of rows looked at that aren't among the new.
+    others: HashSet<&'a str>,
+}
+
+impl<'a> UnderDeleted<'a> {
+    /// `new`: the ledger's rows since the last state.
+    fn of(
+        deletes: &'a HashMap<String, i64>,
+        new: &[&'a RecordBatch],
+        ledger: &'a [RecordBatch],
+        commits: &dyn Fn(&str) -> bool,
+    ) -> Self {
+        let mut times: HashMap<&str, Option<i64>> = HashMap::new();
+        for b in new.iter().filter(|_| !deletes.is_empty()) {
+            let id = string_column(b, "commit_id");
+            let at = b
+                .column_by_name("recorded_at")
+                .expect("recorded_at")
+                .as_primitive::<TimestampMicrosecondType>();
+            for i in (0..b.num_rows()).filter(|i| commits(id.value(*i))) {
+                let t = (!at.is_null(i)).then(|| at.value(i));
+                let first = times.entry(id.value(i)).or_insert(t);
+                *first = (*first).min(t);
+            }
+        }
+        UnderDeleted {
+            deletes,
+            times,
+            ledger,
+            others: HashSet::new(),
+        }
+    }
+
+    /// Whether a row of a new episode surely stays. A row of a commit that isn't among the new is held to
+    /// [`UnderDeleted::unlanded`]. The episode is one the last state doesn't know, so no purge emptied a row of it.
+    fn stays(&mut self, commit: &'a str, source: &str, arrived: Option<i64>) -> bool {
+        let Some(&until) = self.deletes.get(source) else {
+            return true;
+        };
+        match self.times.get(commit) {
+            Some(&at) => {
+                (arrived.is_some() || !conversation_source(source))
+                    && !taken_with_source(until, at, None, source, arrived)
+            }
+            None => {
+                self.others.insert(commit);
+                true
+            }
+        }
+    }
+
+    /// Whether no other commit looked at has landed: the ledger holds no row of it, in any scope, on any branch. A
+    /// delete takes nothing for such a row, and it is looked at again when its commit lands. A commit the ledger holds
+    /// may count for a build though the last state doesn't hold it (one withdrawn since).
+    fn unlanded(&self) -> bool {
+        self.others.is_empty()
+            || !self.ledger.iter().any(|b| {
+                let id = string_column(b, "commit_id");
+                (0..b.num_rows()).any(|i| self.others.contains(id.value(i)))
+            })
+    }
+}
+
 /// What committed retractions hide. A delete (any row not marked `superseded` or `released`) holds for good: an
 /// episode is gone when a delete names its id, whenever it was written, so the same record written again stays gone.
 /// A delete naming a source takes what was written under it until then: an episode with a row under that source of
@@ -19104,10 +19216,13 @@ pub fn retracted(
                 // bring it back.
                 if let Some(&until) = sources.get(&source[i])
                     && committed(&commit[i])
-                    && (time(&commit[i]).is_none_or(|t| t <= until)
-                        || emptied.get(&id[i]).is_some_and(|at| *at <= until)
-                        || (conversation_source(&source[i])
-                            && arrived[i].is_some_and(|t| t <= until)))
+                    && taken_with_source(
+                        until,
+                        time(&commit[i]),
+                        emptied.get(&id[i]).copied(),
+                        &source[i],
+                        arrived[i],
+                    )
                 {
                     ids.insert(id[i].clone());
                 }
@@ -19145,6 +19260,7 @@ pub fn retracted(
     Retracted {
         hidden: ids,
         targets,
+        sources,
         superseded,
         revived,
         released: released_now,

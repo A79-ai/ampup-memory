@@ -1943,3 +1943,317 @@ mod retired_states {
         );
     }
 }
+
+/// A delete by source takes what was written under it until then, and what is written under it later stays. Main's next
+/// state is made from the last one when the ledger's times say that a new record surely stays, and is built in full when
+/// they don't. Rows are laid down as another server's would be found: before their commit lands, with a time before the
+/// delete, on another branch. The debug build's visibility oracle compares every state made from the last one with a full
+/// build of the same tables and fails the read on any difference.
+mod deleted_sources {
+    use std::sync::Arc;
+
+    use memstore::{AclTarget, Episode, MAIN, OnConflict, Principal, SYSTEM_NS, Scope, Store};
+
+    const EXTRACTOR: &str = "extract:xq@v1";
+
+    /// How main's next state must come about.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Next {
+        Made,
+        Built,
+    }
+
+    struct At {
+        store: Store,
+        scope: Scope,
+        n: std::cell::Cell<usize>,
+        /// When the state last read goes back to a full build.
+        full_at: std::cell::Cell<Option<std::time::Instant>>,
+    }
+
+    fn text(t: &str) -> arrow_array::ArrayRef {
+        Arc::new(arrow_array::StringArray::from(vec![t.to_string()]))
+    }
+
+    impl At {
+        async fn append(&self, ns: &str, table: &str, columns: Vec<(&str, arrow_array::ArrayRef)>) {
+            let to = self.store.write_target(ns, table).await.unwrap();
+            memstore::append(&*self.store.catalog(), &to, columns, OnConflict::Recommit)
+                .await
+                .unwrap();
+        }
+
+        /// A name no other row has, in either scope: they share one ledger, where a commit's id is its alone.
+        fn name(&self, of: &str) -> String {
+            self.n.set(self.n.get() + 1);
+            format!("{of}{}-{}", self.n.get(), self.scope.namespace())
+        }
+
+        /// A row of `episode` by `commit`, whatever the ledger says of it.
+        async fn row(&self, commit: &str, episode: &str, source: &str, arrived: i64, about: &str) {
+            let columns = vec![
+                ("commit_id", text(commit)),
+                ("episode_id", text(episode)),
+                ("source", text(source)),
+                ("occurred_at", memstore::ts([Some(arrived)])),
+                ("recorded_at", memstore::ts([Some(arrived)])),
+                ("acl", text("user:alice")),
+                ("about", text(about)),
+            ];
+            self.append(&self.scope.namespace(), memstore::EPISODES, columns)
+                .await;
+        }
+
+        /// Main's rows in the ledger: commit, time, parents.
+        async fn ledger(&self) -> Vec<(String, i64, String)> {
+            use arrow_array::cast::AsArray;
+            let table = self.store.write_target(SYSTEM_NS, memstore::LEDGER).await;
+            let rows = memstore::scan_rows(&table.unwrap(), None, None).await;
+            let mut out = vec![];
+            for b in rows.unwrap() {
+                let col = |c: &str| b.column_by_name(c).unwrap().as_string::<i32>().clone();
+                let (scope, branch) = (col("scope"), col("branch"));
+                let (id, parents) = (col("commit_id"), col("parents"));
+                let at = b.column_by_name("recorded_at").unwrap();
+                let at = at
+                    .as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+                    .clone();
+                for i in 0..b.num_rows() {
+                    if scope.value(i) == self.scope.namespace() && branch.value(i) == MAIN {
+                        let (id, parents) = (id.value(i), parents.value(i));
+                        out.push((id.to_string(), at.value(i), parents.to_string()));
+                    }
+                }
+            }
+            out.sort_by_key(|r| r.1);
+            out
+        }
+
+        /// The time after main's last commit.
+        async fn after(&self) -> i64 {
+            self.ledger().await.last().map_or(1, |r| r.1 + 1)
+        }
+
+        /// `commit` lands on main at `at`, made on `parents`, or on main as it is.
+        async fn land(&self, commit: &str, at: i64, parents: Option<&str>) {
+            self.land_by("agent", commit, at, parents).await
+        }
+
+        async fn land_by(&self, actor: &str, commit: &str, at: i64, parents: Option<&str>) {
+            let on = match parents {
+                Some(p) => p.to_string(),
+                None => {
+                    let rows = self.ledger().await;
+                    let named: Vec<&str> = rows.iter().flat_map(|r| r.2.split(',')).collect();
+                    let heads = rows.iter().map(|r| r.0.as_str());
+                    heads
+                        .filter(|c| !named.contains(c))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
+            };
+            let columns = vec![
+                ("commit_id", text(commit)),
+                ("branch", text(MAIN)),
+                ("actor", text(actor)),
+                ("scope", text(&self.scope.namespace())),
+                ("recorded_at", memstore::ts([Some(at)])),
+                ("parents", text(&on)),
+            ];
+            self.append(SYSTEM_NS, memstore::LEDGER, columns).await;
+        }
+
+        async fn deletes(&self, source: &str) {
+            let source = AclTarget::Source(source.to_string());
+            let gone = self
+                .store
+                .retract_episodes(&self.scope, "connector", &source);
+            gone.await.unwrap();
+        }
+
+        /// A source with a record written under it and deleted: its name, the commit before the delete, and the
+        /// delete's time.
+        async fn deleted(&self, source: String) -> (String, String, i64) {
+            let old = Episode::new(&source, self.name("old").as_bytes(), &["user:alice"]);
+            let before = self
+                .store
+                .commit(&self.scope, "agent", &[old], &[])
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            self.deletes(&source).await;
+            let at = self.ledger().await.last().unwrap().1;
+            self.settle().await;
+            (source, before, at)
+        }
+
+        async fn settle(&self) {
+            for _ in 0..2 {
+                let vis = self.store.fresh_visibility(&self.scope, MAIN).await;
+                self.full_at.set(Some(vis.unwrap().full_build_at()));
+            }
+        }
+
+        /// Reads main's next state: how it came about, and whether alice reads `episode` then.
+        async fn next(&self, what: &str, how: Next, episode: &str, read: bool) {
+            let what = format!("{}: {what}", self.scope.namespace());
+            // The state held before, as `settle` or the last step left it.
+            let was = self.full_at.get().expect("settled");
+            let vis = self.store.fresh_visibility(&self.scope, MAIN).await;
+            let vis = vis.unwrap_or_else(|e| panic!("{what}: {e:#}"));
+            let came = match vis.full_build_at() == was {
+                true => Next::Made,
+                false => Next::Built,
+            };
+            assert_eq!(came, how, "{what}");
+            self.full_at.set(Some(vis.full_build_at()));
+            let session = self.store.pin(&self.scope, MAIN).await.unwrap();
+            let alice = Principal::new("alice", &[]);
+            assert_eq!(session.can_read_episode(episode, &alice), read, "{what}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_under_a_deleted_source_is_read_only_if_it_came_after_the_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = memstore::platform::local_dir(dir.path()).await.unwrap();
+        for scope in [
+            Scope::org("xqdeleted").unwrap(),
+            Scope::team("xqdeleted", "xqteam").unwrap(),
+        ] {
+            let at = At {
+                store: Store::new(catalog.clone()),
+                scope,
+                n: Default::default(),
+                full_at: Default::default(),
+            };
+            at.store.ensure_scope(&at.scope).await.unwrap();
+            steps(&at).await;
+        }
+    }
+
+    async fn steps(at: &At) {
+        let note = |k: &str| format!("slack:thread:{k}");
+        let conversation =
+            |k: &str| format!("mcp:remember_memory:alice:memstore:session:{k}:conversation");
+        use Next::{Built, Made};
+
+        // A row whose commit hasn't landed takes no build, and none when it lands after the delete.
+        let (s, _, gone) = at.deleted(note("ahead")).await;
+        let (c, e) = (at.name("c"), at.name("e"));
+        at.row(&c, &e, &s, gone - 1, "").await;
+        at.next("a row ahead of its commit", Made, &e, false).await;
+        at.land(&c, gone + 10, None).await;
+        at.next("its commit lands", Made, &e, true).await;
+        // A row of that commit found later is a build's.
+        let late = at.name("e");
+        at.row(&c, &late, &s, gone + 10, "").await;
+        at.next("a late row of a commit held", Built, &late, true)
+            .await;
+
+        // Its commit's time says, not what it was made on.
+        for (what, by, how, read) in [
+            ("an older parent, before the delete", -1, Built, false),
+            ("an older parent, as the delete", 0, Built, false),
+            ("an older parent, after the delete", 1, Made, true),
+        ] {
+            let (s, before, gone) = at.deleted(note(&at.name("parent"))).await;
+            let (c, e) = (at.name("c"), at.name("e"));
+            at.row(&c, &e, &s, gone + 10, "").await;
+            at.land(&c, gone + by, Some(&before)).await;
+            at.next(what, how, &e, read).await;
+        }
+
+        // A conversation goes by when it arrived.
+        for (what, by, how, read) in [
+            ("a conversation from before the delete", -1, Built, false),
+            ("a conversation as the delete", 0, Built, false),
+            ("a conversation since the delete", 1, Made, true),
+        ] {
+            let (s, _, gone) = at.deleted(conversation(&at.name("s"))).await;
+            let (c, e) = (at.name("c"), at.name("e"));
+            at.row(&c, &e, &s, gone + by, "").await;
+            at.next(what, Made, &e, false).await;
+            at.land(&c, gone + 10, None).await;
+            // A read served the last state meanwhile never shows it before a state holds it.
+            let lagging = at.store.pin_lagging(&at.scope, MAIN).await.unwrap();
+            let alice = Principal::new("alice", &[]);
+            assert!(read || !lagging.can_read_episode(&e, &alice), "{what}");
+            at.next(what, how, &e, read).await;
+        }
+
+        // Any row of a record counts: one that stays doesn't keep one the delete took.
+        for first in [-1, 1] {
+            let (s, _, gone) = at.deleted(conversation(&at.name("s"))).await;
+            let (c, e) = (at.name("c"), at.name("e"));
+            at.row(&c, &e, &s, gone + first, "").await;
+            at.row(&c, &e, &s, gone - first, "").await;
+            at.land(&c, gone + 10, None).await;
+            at.next("two rows, one taken", Built, &e, false).await;
+        }
+
+        // Written by another server before the delete, landed after it; then a delete among what is new.
+        let s = note("across");
+        let (c, e) = (at.name("c"), at.name("e"));
+        at.row(&c, &e, &s, 1, "").await;
+        let (s, _, gone) = at.deleted(s).await;
+        at.land(&c, gone + 10, None).await;
+        at.next("written before the delete, landed after it", Made, &e, true)
+            .await;
+        at.deletes(&s).await;
+        at.next("a delete since", Built, &e, false).await;
+
+        // An extractor's commit, withdrawn: main holds it no more, and a delete still takes its rows.
+        let (c, e) = (at.name("c"), at.name("e"));
+        at.land_by(EXTRACTOR, &c, at.after().await, None).await;
+        let (s, _, gone) = at.deleted(note("withdrawn")).await;
+        at.store
+            .retract_facts(&at.scope, "ops", None, Some(EXTRACTOR))
+            .await
+            .unwrap();
+        at.settle().await;
+        at.row(&c, &e, &s, gone + 10, "").await;
+        at.next("a late row of a withdrawn commit", Built, &e, false)
+            .await;
+        // The same record written again after the delete stays gone, though only that row says so.
+        let c = at.name("c");
+        at.row(&c, &e, &s, gone + 20, "").await;
+        at.land(&c, gone + 20, None).await;
+        at.next("and written again since", Built, &e, false).await;
+
+        // A branch's commit, made after main's state was last extended.
+        let (s, _, gone) = at.deleted(note("branch")).await;
+        let (c, e) = (at.name("c"), at.name("e"));
+        let branch = at.name("draft");
+        at.store
+            .create_branch(&at.scope, &branch, "agent")
+            .await
+            .unwrap();
+        let on = Episode::new(&note("elsewhere"), branch.as_bytes(), &["user:alice"]);
+        let drafted = at
+            .store
+            .commit_on(&at.scope, &branch, "agent", &[on], &[])
+            .await
+            .unwrap();
+        at.row(&c, &e, &s, gone + 10, "").await;
+        at.land(&c, gone + 10, None).await;
+        at.next("beside a branch", Made, &e, true).await;
+        let e = at.name("e");
+        at.row(&drafted, &e, &s, gone + 10, "").await;
+        at.next("a row of the branch's commit", Built, &e, false)
+            .await;
+
+        // A record whose text a purge took before the delete, written again since under the deleted source.
+        let (s, e) = (note("emptied"), at.name("e"));
+        let first = at.name("c");
+        at.row(&first, &e, "", 1, &format!("memstore:erased:{first}"))
+            .await;
+        at.land(&first, at.after().await, None).await;
+        let (s, _, gone) = at.deleted(s).await;
+        let c = at.name("c");
+        at.row(&c, &e, &s, gone + 10, "").await;
+        at.land(&c, gone + 10, None).await;
+        at.next("an emptied record written again", Built, &e, false)
+            .await;
+    }
+}
