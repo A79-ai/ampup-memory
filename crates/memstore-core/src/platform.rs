@@ -414,15 +414,26 @@ static STORAGE_REQUESTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(*
 /// [`STORAGE_REQUESTS`]' permits in all.
 static STORAGE_TURNS: LazyLock<usize> = LazyLock::new(|| crate::settings::STORAGE_REQUESTS.get());
 
+/// How many of [`STORAGE_REQUESTS`]' turns background loops ([`crate::loads::is_loop`]) hold at once: half. One loop
+/// reading thousands of small files held 63 of the 64, and the pages someone was waiting on took 7 s for a turn at a
+/// time. A loop takes one of these first, so what it waits for behind its own reads never holds up a request's.
+static LOOP_REQUESTS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new((*STORAGE_TURNS / 2).max(1)));
+
 async fn turn() -> Turn {
     let who = crate::loads::caller();
     let asked = Instant::now();
+    let of_loops = match crate::loads::is_loop() {
+        true => Some(LOOP_REQUESTS.acquire().await.unwrap()),
+        false => None,
+    };
     // Never closed, so acquire can't fail.
     let permit = STORAGE_REQUESTS.acquire().await.unwrap();
     *HOLDERS.lock().unwrap().entry(who).or_default() += 1;
     waited_turn(who, asked.elapsed());
     Turn {
         _permit: permit,
+        _of_loops: of_loops,
         who,
     }
 }
@@ -431,6 +442,8 @@ async fn turn() -> Turn {
 /// [`HOLDERS`] until dropped.
 struct Turn {
     _permit: SemaphorePermit<'static>,
+    /// A background loop's share of them ([`LOOP_REQUESTS`]).
+    _of_loops: Option<SemaphorePermit<'static>>,
     who: &'static str,
 }
 
