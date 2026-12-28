@@ -582,8 +582,51 @@ fn asked(scope: &crate::Scope, reader: Reader<'_>, want: &Want, limit: usize, da
 /// sessions ended) are one.
 const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a scope must have lost nothing more before its lessons are worked out again after a loss
+/// ([`after_losses`]): a night's decisions land in batches for half an hour, each dropping the kept answers, and are
+/// one change once they end.
+const QUIET_AFTER_LOSS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often [`again_after_changes`] looks for scopes that have been quiet for [`QUIET_AFTER_LOSS`].
+const QUIET_LOOK: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// When each scope namespace whose lessons someone asked for lately last lost something, until its lessons are worked
+/// out again.
+static LOST: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, std::time::Instant>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether someone asked for the lessons of the scope namespace `ns` within [`ASKED_FOR`].
+fn asked_lately(ns: &str) -> bool {
+    (ASKED.lock().unwrap().values())
+        .any(|a| a.at.elapsed() < ASKED_FOR && a.scope.namespace() == ns)
+}
+
+/// Told by [`crate::on_state`]: main's state in `ns` no longer holds something, whichever process took it away. A
+/// change made here is told by [`crate::kept_answers::changes`]; one another process commits (a worker applying the
+/// night's decisions) only shows in the state, and drops the kept lessons as much.
+fn after_losses(ns: &str, vis: Option<&crate::Vis>) {
+    // None: nothing of the namespace is held any more, so nothing is worked out for it.
+    if vis.is_none() {
+        LOST.lock().unwrap().remove(ns);
+    } else if asked_lately(ns) {
+        (LOST.lock().unwrap()).insert(ns.to_string(), std::time::Instant::now());
+    }
+}
+
+/// The namespaces that lost something and have been quiet for [`QUIET_AFTER_LOSS`] since, each given once.
+fn quiet_since_loss() -> BTreeSet<String> {
+    let mut lost = LOST.lock().unwrap();
+    let due: BTreeSet<String> = (lost.iter())
+        .filter(|(_, at)| at.elapsed() >= QUIET_AFTER_LOSS)
+        .map(|(ns, _)| ns.clone())
+        .collect();
+    lost.retain(|ns, _| !due.contains(ns));
+    due
+}
+
 /// For as long as the server runs: each time this server drops a scope's kept answers ([`crate::kept_answers::changed`]:
-/// a review decided, a row written for another's entry, say), works out again the lessons its
+/// a review decided, a row written for another's entry, say), and once a scope that lost something, whichever process
+/// took it away, has lost nothing more for [`QUIET_AFTER_LOSS`] ([`after_losses`]), works out again the lessons its
 /// readers asked for in the last [`ASKED_FOR`], as they asked for them, so their next visit is answered from a kept
 /// answer rather than waiting seconds for every person's lessons to be read again. One at a time, each after the
 /// reads someone waits on ([`crate::priority::pause_for_reads`]). Each is worked out from main as it is then, with
@@ -592,20 +635,26 @@ const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 /// they read as and their standing unchanged, is answered from it, and never past a loss, as any kept answer.
 pub async fn again_after_changes(store: impl Fn() -> std::sync::Arc<Store>) {
     use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+    crate::on_state(after_losses);
     let mut changes = crate::kept_answers::changes();
     loop {
+        // A change ends the wait at once; without one, only the scopes gone quiet since a loss are due.
+        let changed = tokio::time::timeout(QUIET_LOOK, changes.recv()).await;
         let mut due: BTreeSet<String> = BTreeSet::new();
-        match changes.recv().await {
-            Ok(ns) => {
-                due.insert(ns);
+        match &changed {
+            Err(_) => {}
+            Ok(Ok(ns)) => {
+                due.insert(ns.clone());
             }
             // Too many to tell apart: every scope asked about lately.
-            Err(RecvError::Lagged(_)) => {
+            Ok(Err(RecvError::Lagged(_))) => {
                 due.extend(ASKED.lock().unwrap().values().map(|a| a.scope.namespace()));
             }
-            Err(RecvError::Closed) => return,
+            Ok(Err(RecvError::Closed)) => return,
         }
-        tokio::time::sleep(AGAIN_AFTER).await;
+        if changed.is_ok() {
+            tokio::time::sleep(AGAIN_AFTER).await;
+        }
         loop {
             match changes.try_recv() {
                 Ok(ns) => {
@@ -617,6 +666,7 @@ pub async fn again_after_changes(store: impl Fn() -> std::sync::Arc<Store>) {
                 Err(_) => break,
             }
         }
+        due.extend(quiet_since_loss());
         for ns in due {
             let mut asked: Vec<Asked> = ASKED
                 .lock()
