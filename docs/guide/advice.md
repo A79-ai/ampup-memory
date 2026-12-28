@@ -27,6 +27,14 @@ A session is one conversation, start to end.
 - `get_advice` with no `session_id`, from a person, opens a session and returns its id.
 - A session nobody ends is ended after 30 minutes without a step, with the last
   conversation it was sent as its transcript.
+- What a server writes to a session on its own (that end, its counts, grades and verdicts) keeps the time of the row it
+  was made from, in the answer log's `made_from_at`. A step written after that row stands over it, whichever reached the
+  log first, and the session is ended again later with that step in it. One ended with nothing in it goes on when its
+  person comes back. A server from before `made_from_at` goes by when each row was written, so this holds once every
+  server that ends sessions is updated. Until then, a session such a server takes as ended may still be open on an
+  updated one, and is ended again only by an updated one. Where the log can't take the new column, people's own steps
+  are written as before, and what the server writes on its own waits in memory (`ALERT schema:` in the server's log)
+  until it can.
 - The opening context, transcript and conversation are the caller's own episodes, readable by them alone, with
   secret-looking words redacted. At most `AMPUP_MEMORY_SESSIONS_PER_DAY` (10,000) sessions a person a day; past sessions `index` sends have no
   daily most and never count toward it.

@@ -1119,7 +1119,7 @@ pub async fn start(
             who.user()
         )));
     }
-    if buffer.len() >= MAX_HELD {
+    if steps_held(&buffer, MAX_HELD) {
         return Err(refuse(format!(
             "sessions can't be kept right now: {} steps wait to be written",
             buffer.len()
@@ -1270,7 +1270,7 @@ pub async fn open_named(
 fn name_conversation(store: &Store, scope: &Scope, who: &Principal, copy: &Logged, thread: &str) {
     let mut buffer = BUFFER.lock();
     let mut l = match buffer.get(&key(store, scope, &copy.answer_id)) {
-        Some(h) if !ended_final(copy) && !from_before(&h.l, copy) => h.l.clone(),
+        Some(h) if !copy.stands_past(&h.l) && !from_before(&h.l, copy) => h.l.clone(),
         _ => copy.clone(),
     };
     if l.asker != who.user() {
@@ -1361,11 +1361,12 @@ fn fold(
     copy: &Logged,
 ) -> bool {
     let newest = |buffer: &Buffer, l: &Logged| match buffer.get(&key(store, scope, &l.answer_id)) {
-        Some(h) if !ended_final(l) && !from_before(&h.l, l) => h.l.clone(),
+        Some(h) if !l.stands_past(&h.l) && !from_before(&h.l, l) => h.l.clone(),
         _ => l.clone(),
     };
     let mut c = newest(buffer, copy);
     let mut b = newest(buffer, base);
+    let from = Stood::of(&b);
     if b.asker != c.asker || discarded(&c) || copy_of(&c) != Some(b.answer_id.as_str()) {
         return false;
     }
@@ -1406,7 +1407,8 @@ fn fold(
     union(&mut b.episodes, &c.episodes);
     let unread = unread_joined(buffer, store, scope, &b, &c);
     set_unread(b.session.as_mut().expect("a session"), unread);
-    hold_marked(buffer, store, scope, actor, b);
+    let b = made_after(buffer, store, scope, b, from);
+    hold_as(buffer, store, scope, actor, b);
     hold(buffer, store, scope, actor, c);
     true
 }
@@ -1423,8 +1425,9 @@ fn fold_into_copy(
     copy: &Logged,
 ) -> bool {
     let mut c = copy.clone();
+    let from = Stood::of(&c);
     let mut b = match buffer.get(&key(store, scope, &base.answer_id)) {
-        Some(h) if !ended_final(base) && !from_before(&h.l, base) => h.l.clone(),
+        Some(h) if !base.stands_past(&h.l) && !from_before(&h.l, base) => h.l.clone(),
         _ => base.clone(),
     };
     if b.asker != c.asker || discarded(&c) || copy_of(&c) != Some(b.answer_id.as_str()) {
@@ -1464,7 +1467,8 @@ fn fold_into_copy(
     union(&mut c.episodes, &b.episodes);
     let unread = unread_joined(buffer, store, scope, &c, &b);
     set_unread(c.session.as_mut().expect("a session"), unread);
-    hold_marked(buffer, store, scope, actor, c);
+    let c = made_after(buffer, store, scope, c, from);
+    hold_as(buffer, store, scope, actor, c);
     hold(buffer, store, scope, actor, b);
     true
 }
@@ -1851,23 +1855,99 @@ static FLUSHING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 /// have been read before they were marked, or before they were read. Where they all were since ([`Marked::Read`]), it
 /// says none are.
 fn hold(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: Logged) {
-    let one = key(store, scope, &l.answer_id);
-    let was = buffer.get(&one);
-    if let Some(unread) = was.map(|h| unread_of(&h.l)).filter(|u| *u != unread_of(&l))
+    keep_marks(buffer, &key(store, scope, &l.answer_id), &mut l);
+    hold_marked(buffer, store, scope, actor, l);
+}
+
+/// Gives row `l` of session `one` the messages still unread as [`hold`] says.
+fn keep_marks(buffer: &Buffer, one: &Key, l: &mut Logged) {
+    if let Some(unread) = (buffer.get(one).map(|h| unread_of(&h.l))).filter(|u| *u != unread_of(l))
         && let Some(s) = l.session.as_mut()
     {
         set_unread(s, unread);
     }
-    if was_read(&one)
+    if was_read(one)
         && let Some(s) = l.session.as_mut()
     {
         set_unread(s, None);
     }
-    hold_marked(buffer, store, scope, actor, l);
+}
+
+/// The row of a session that work of the server's own starts from ([`put_after`]).
+#[derive(Clone, Copy)]
+struct Stood {
+    /// When it stands ([`Logged::stands_at`]).
+    at: i64,
+    /// It is a step's end with nothing in it, which is final ([`Logged::end_rank`]).
+    empty: bool,
+}
+
+impl Stood {
+    fn of(l: &Logged) -> Self {
+        let ended = l.session.as_ref().filter(|s| s.ended_at.is_some());
+        Stood {
+            at: l.stands_at(),
+            empty: l.made_from_at.is_none()
+                && ended.is_some_and(|s| s.ended() == Some(Ended::Empty)),
+        }
+    }
+}
+
+/// [`put`] of a row the server makes on its own (closing a session idle, its counts, grades and verdicts) from the row
+/// `from`: a step written since that row, on whichever server, stands over it ([`Logged::made_from_at`]). Over a step this
+/// server still holds, it is that step's row, written with it.
+fn put_after(store: &Store, scope: &Scope, actor: &str, l: Logged, from: Stood) {
+    let mut buffer = BUFFER.lock();
+    if let Some(h) = buffer.get(&key(store, scope, &l.answer_id))
+        && (stands_over(&h.l, &l) || h.l.stands_at() > from.at)
+    {
+        return;
+    }
+    let l = made_after(&buffer, store, scope, l, from);
+    hold_again(&mut buffer, store, scope, actor, l);
+}
+
+/// Row `l` as one made from the row `from` ([`put_after`]). Over a step this server still holds it is that step's, to be
+/// written with it, unless it ends the session with nothing in it: that end is never final ([`Logged::end_rank`]).
+fn made_after(buffer: &Buffer, store: &Store, scope: &Scope, mut l: Logged, from: Stood) -> Logged {
+    let held = buffer.get(&key(store, scope, &l.answer_id));
+    let ends_empty = (l.session.as_ref()).is_some_and(|s| s.ended() == Some(Ended::Empty));
+    let step = !ends_empty && held.is_some_and(|h| h.l.made_from_at.is_none());
+    l.made_from_at = (!step && !from.empty).then_some(from.at);
+    l
+}
+
+/// [`hold`] of a row as it is, a step's or one made on the server's own ([`Logged::made_from_at`]).
+fn hold_again(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: Logged) {
+    let one = key(store, scope, &l.answer_id);
+    // One more of the server's own waits for the next sweep, which makes it again.
+    if l.made_from_at.is_some() && buffer.len() >= MAX_HELD && !buffer.contains_key(&one) {
+        return;
+    }
+    keep_marks(buffer, &one, &mut l);
+    hold_as(buffer, store, scope, actor, l);
 }
 
 /// [`hold`], its messages still unread as `l` says ([`mark_unread`]).
 fn hold_marked(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: Logged) {
+    l.made_from_at = None;
+    hold_as(buffer, store, scope, actor, l);
+}
+
+/// Whether the last flush left rows the server made on its own waiting for a column ([`crate::NoColumn`]).
+static LACKS_COLUMN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `n` steps or more are held. The rows the server made on its own aren't counted: they may have to wait for
+/// their log to take a column ([`crate::NoColumn`]), and keep no one from their sessions meanwhile.
+fn steps_held(buffer: &Buffer, n: usize) -> bool {
+    buffer.len() >= n
+        && (buffer.values().filter(|h| h.l.made_from_at.is_none()))
+            .nth(n - 1)
+            .is_some()
+}
+
+/// [`hold_marked`], a step's row or one made on the server's own, as `l` says ([`Logged::made_from_at`]).
+fn hold_as(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: Logged) {
     l.updated_at = now_micros();
     let version = VERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let was = buffer.get(&key(store, scope, &l.answer_id));
@@ -1883,30 +1963,31 @@ fn hold_marked(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, m
             began,
         },
     );
-    if buffer.len() >= FLUSH_ROWS {
+    let waits = LACKS_COLUMN.load(std::sync::atomic::Ordering::Relaxed);
+    if buffer.len() >= FLUSH_ROWS && (!waits || steps_held(buffer, FLUSH_ROWS)) {
         FLUSH_NOW.notify_one();
     }
+}
+
+/// Whether `held`, the row of `l`'s session this server holds, stays rather than `l`.
+fn stands_over(held: &Logged, l: &Logged) -> bool {
+    // Read before some of its conversation was forgotten: the log would never read it.
+    if from_before(l, held) {
+        return true;
+    }
+    // A routing job or idle sweep can finish after its snapshot's owner returned or ended the session.
+    // Neither completion may undo an explicit end, and an idle sweep must not undo newer activity.
+    let idle = (l.session.as_ref()).is_some_and(|s| s.ended() == Some(Ended::Idle));
+    held.end_rank() > l.end_rank() || idle && held.updated_at > l.updated_at
 }
 
 /// Holds session row `l` (written by `actor`) for the next flush.
 fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
     let mut buffer = BUFFER.lock();
-    if let Some(h) = buffer.get(&key(store, scope, &l.answer_id)) {
-        // Read before some of its conversation was forgotten: the log would never read it.
-        if from_before(&l, &h.l) {
-            return;
-        }
-        // A routing job or idle sweep can finish after its snapshot's owner returned or ended the session.
-        // Neither completion may undo an explicit end, and an idle sweep must not undo newer activity.
-        if end_rank(&h.l) > end_rank(&l)
-            || (l
-                .session
-                .as_ref()
-                .is_some_and(|s| s.ended() == Some(Ended::Idle))
-                && h.l.updated_at > l.updated_at)
-        {
-            return;
-        }
+    if let Some(h) = buffer.get(&key(store, scope, &l.answer_id))
+        && stands_over(&h.l, &l)
+    {
+        return;
     }
     hold(&mut buffer, store, scope, actor, l);
 }
@@ -1920,7 +2001,7 @@ pub(crate) fn rated(store: &Store, scope: &Scope, actor: &str, rows: Vec<Logged>
         let mut l = match buffer.get(&key(store, scope, &r.answer_id)) {
             // Given on what the session said before some of it was forgotten.
             Some(h) if from_before(&r, &h.l) => continue,
-            Some(h) if !(ended_final(&r) && !ended_final(&h.l)) => h.l.clone(),
+            Some(h) if !r.stands_past(&h.l) => h.l.clone(),
             _ => r.clone(),
         };
         (l.reward, l.reward_reason, l.rating) = (r.reward, r.reward_reason, r.rating);
@@ -1938,11 +2019,12 @@ pub(crate) async fn set_topic(
 ) -> Result<bool> {
     let who = Principal::from_parts(l.asker.clone(), vec![]);
     let mut f = Box::pin(find(store, scope, &who, &l.answer_id)).await?;
+    let from = Stood::of(&f);
     match f.session.as_mut() {
         Some(s) if s.topic.is_none() => s.topic = Some(topic.into()),
         _ => return Ok(false),
     }
-    put(store, scope, &f.asker.clone(), f);
+    put_after(store, scope, &f.asker.clone(), f, from);
     Ok(true)
 }
 
@@ -2036,8 +2118,10 @@ pub async fn clear_empty(
         }
         *counts.entry(l.asker.clone()).or_insert(0) += 1;
         if !dry_run {
+            let from = Stood::of(&l);
             l.session.as_mut().expect("a session").end_as(Ended::Empty);
-            hold(&mut buffer, store, scope, actor, l);
+            let l = made_after(&buffer, store, scope, l, from);
+            hold_again(&mut buffer, store, scope, actor, l);
         }
     }
     drop(buffer);
@@ -2427,17 +2511,50 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
             crate::count_lost(ns);
         }
     }
-    let mut written = 0;
+    let (mut written, mut waits) = (0, false);
     for ((_, ns, actor), (store, scope, rows, keys)) in groups {
         // One org's commit failing, a panic included, leaves the others' to land.
+        let mut wait = None;
         let write = crate::log_org::since(round, async {
             let (rows, vis) = as_flushed(&store, &scope, &rows, began).await?;
-            store.write_qa_rows(&scope, &actor, &rows).await?;
+            let written = store.write_qa_rows(&scope, &actor, &rows).await;
+            // Its log can't take what the rows the server made on its own need: the people's go without waiting.
+            let rows = match written {
+                Err(e) if e.chain().any(|c| c.is::<crate::NoColumn>()) => {
+                    let steps: Vec<Logged> = (rows.into_iter())
+                        .filter(|l| l.made_from_at.is_none())
+                        .collect();
+                    wait = Some(e);
+                    store.write_qa_rows(&scope, &actor, &steps).await?;
+                    steps
+                }
+                Err(e) => return Err(e),
+                Ok(()) => rows,
+            };
             let again = forgotten_as_written(&store, &scope, &rows, &vis).await?;
             store.write_qa_rows(&scope, &actor, &again).await
         });
         match crate::rounds::tried("session_flush", &scope, write).await {
             Ok(()) => {
+                let (rows, keys) = match wait {
+                    None => (rows, keys),
+                    Some(e) => {
+                        let step = |k: &Key| {
+                            (rows.iter()).any(|l| l.answer_id == k.2 && l.made_from_at.is_none())
+                        };
+                        let keys: Vec<_> = keys.into_iter().filter(|(k, _)| step(k)).collect();
+                        let all = rows.len();
+                        let steps: Vec<_> = (rows.into_iter())
+                            .filter(|l| l.made_from_at.is_none())
+                            .collect();
+                        eprintln!(
+                            "memstore: {} session rows of the server's own in {ns} not written yet (kept): {e:#}",
+                            all - steps.len()
+                        );
+                        waits = true;
+                        (steps, keys)
+                    }
+                };
                 written += rows.len();
                 // Checked before the rows leave the buffer's care: a forget that ran while they were committed
                 // found none of them, and runs again ([`recheck`]) until it has.
@@ -2459,6 +2576,9 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
                 failed = Some(e);
             }
         }
+    }
+    if waits || only.is_none() {
+        LACKS_COLUMN.store(waits, std::sync::atomic::Ordering::Relaxed);
     }
     recheck().await;
     match failed {
@@ -2960,7 +3080,7 @@ async fn settle_transcripts(
                 s.conversation = None;
             }
             let (store, scope, actor) = (h.store.clone(), h.scope.clone(), h.actor.clone());
-            hold(&mut buffer, &store, &scope, &actor, l);
+            hold_again(&mut buffer, &store, &scope, &actor, l);
         }
     }
     drop(held);
@@ -3360,11 +3480,12 @@ fn unread_joined(
 }
 
 /// Changes [`UNREAD`] on session `l`'s row, as this server holds it now, else as `l` is, by `f`: what it is, to what it
-/// becomes.
+/// becomes. `again`: a sweep's reading does ([`read_again`]), not a step.
 fn mark_unread(
     store: &Store,
     scope: &Scope,
     l: &Logged,
+    again: bool,
     f: impl FnOnce(Option<Value>) -> Option<Value>,
 ) {
     let mut buffer = BUFFER.lock();
@@ -3379,7 +3500,18 @@ fn mark_unread(
         return;
     }
     set_unread(fresh.session.as_mut().expect("a session"), to);
-    hold_marked(&mut buffer, store, scope, &fresh.asker.clone(), fresh);
+    // Taken off by a sweep, no step: one it didn't see stands over it.
+    fresh = match again {
+        true => {
+            let from = Stood::of(&fresh);
+            made_after(&buffer, store, scope, fresh, from)
+        }
+        false => Logged {
+            made_from_at: None,
+            ..fresh
+        },
+    };
+    hold_as(&mut buffer, store, scope, &fresh.asker.clone(), fresh);
 }
 
 /// Keeps, in the background, the preferences the person shows in what they typed into session `l` (`text`, read as
@@ -3405,7 +3537,7 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     // Not for an org past its limits (`crate::limits`): its messages stay unread, and are read once the allowance
     // resets or is raised.
     if crate::limits::paused(scope.org_name()) {
-        return mark_unread(store, scope, l, left);
+        return mark_unread(store, scope, l, false, left);
     }
     let typed: Vec<crate::keep::Typed> = {
         let mut read = KEEP_READ.lock();
@@ -3439,13 +3571,13 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     // kept notes (~0.4 GB more every 10 minutes): they take turns per scope, and past a queue they wait for later.
     let Some(waiting) = Waiting::new(scope) else {
         unread(&l.answer_id);
-        return mark_unread(store, scope, l, left);
+        return mark_unread(store, scope, l, false, left);
     };
     let one = key(store, scope, &l.answer_id);
     let others = READING.lock().contains_key(&one) && !READING_AGAIN.lock().contains(&one);
     let one = Reading::new(one);
     // One marked already with no reading of it here was marked by a server that stopped first.
-    mark_unread(store, scope, l, |was| match was {
+    mark_unread(store, scope, l, false, |was| match was {
         None => Some(json!({"at": now_micros()})),
         Some(v) if others => Some(v),
         was => left(was),
@@ -3502,7 +3634,9 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
             // The session as it is now, its row no longer held maybe.
             let who = Principal::from_parts(l.asker.clone(), vec![]);
             if let Ok(l) = Box::pin(find(&store, &scope, &who, &l.answer_id)).await {
-                mark_unread(&store, &scope, &l, |was| was.and_then(|v| left(Some(v))));
+                mark_unread(&store, &scope, &l, false, |was| {
+                    was.and_then(|v| left(Some(v)))
+                });
             }
             return;
         }
@@ -3519,7 +3653,7 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
         }
         if let Some(h) = buffer.get(&key) {
             let (l, actor) = (h.l.clone(), h.actor.clone());
-            hold(&mut buffer, &store, &scope, &actor, l);
+            hold_again(&mut buffer, &store, &scope, &actor, l);
         }
     }));
 }
@@ -3706,9 +3840,11 @@ fn read_again(store: &Store, scope: &Scope, l: &Logged, signed: &str, was: Value
         };
         match found.await {
             // One marked again since holds a message this didn't read: that mark stays, for a later sweep.
-            Ok(l) => mark_unread(&store, &scope, &l, |now| match now == Some(read_for) {
-                true => to,
-                false => now,
+            Ok(l) => mark_unread(&store, &scope, &l, true, |now| {
+                match now == Some(read_for) {
+                    true => to,
+                    false => now,
+                }
             }),
             // Forgotten meanwhile, or read again by a later sweep.
             Err(e) => eprintln!("keep: {scope}: a session read again, its row not marked: {e:#}"),
@@ -3748,25 +3884,15 @@ pub async fn flush_every() {
     }
 }
 
-/// How the end session row `l` holds ranks against another row of it ([`Ended::rank`]): 0 while it is open.
-fn end_rank(l: &Logged) -> u8 {
-    l.session
-        .as_ref()
-        .filter(|s| s.ended_at.is_some())
-        .and_then(|s| s.ended())
-        .map_or(0, Ended::rank)
-}
-
-/// An explicit or empty end is final; only an idle end can be resumed by its owner.
 /// Whether a session's harness ended it (an end that counts, not idle, discarded or folded away).
 fn ended_by_harness(s: &SessionPart) -> bool {
     s.ended_at.is_some() && s.ended().is_some_and(|e| e.is_final() && e.counts())
 }
 
+/// Whether session row `l` ended for good: an explicit end, or an empty one but the server's own. An idle end, and an
+/// empty one the server made ([`Logged::end_rank`]), its owner can resume.
 fn ended_final(l: &Logged) -> bool {
-    l.session
-        .as_ref()
-        .is_some_and(|s| s.ended_at.is_some() && s.ended().is_some_and(Ended::is_final))
+    l.end_rank() > 0
 }
 
 /// This server's session rows of `scope` held for the next flush ([`BUFFER`]), as a mark that moves whenever one is
@@ -4121,7 +4247,7 @@ async fn over(
         let Some(mut h) = at.get(&l.answer_id).and_then(|i| held[*i].take()) else {
             continue;
         };
-        if end_rank(l) > end_rank(&h) || from_before(&h, l) {
+        if l.stands_past(&h) || from_before(&h, l) {
             continue;
         }
         // The PRs another pod's rows added since this one was read stay ([`crate::session_prs::merge`]).
@@ -4212,8 +4338,8 @@ pub async fn in_thread(
             return Ok(None);
         };
         // This server's newer row (a cut held for the next flush) says more than the catalog's open one.
-        if !ended_final(&l)
-            && let Some(h) = BUFFER.lock().get(&key(store, scope, given))
+        if let Some(h) = BUFFER.lock().get(&key(store, scope, given))
+            && !l.stands_past(&h.l)
             && !from_before(&h.l, &l)
         {
             l = h.l.clone();
@@ -4333,6 +4459,7 @@ fn bare(l: &Logged) -> Logged {
         asker: l.asker.clone(),
         asked_at: l.asked_at,
         updated_at: l.updated_at,
+        made_from_at: l.made_from_at,
         kind: l.kind.clone(),
         session: part,
         ..Default::default()
@@ -4521,8 +4648,8 @@ pub async fn active_in(
     // A step or an end may have landed while find read the catalog. Keep that newer row, except that the
     // catalog's explicit end always wins over an open row, as it does in list, and so does a row that replaces what
     // was forgotten since the held one.
-    if !ended_final(&l)
-        && let Some(h) = buffer.get(&key(store, scope, id))
+    if let Some(h) = buffer.get(&key(store, scope, id))
+        && !l.stands_past(&h.l)
         && !from_before(&h.l, &l)
     {
         l = h.l.clone();
@@ -6333,6 +6460,8 @@ fn without_its_words(l: &Logged, s: &SessionPart, asked: String, replaces: Vec<S
         asker: l.asker.clone(),
         question: asked.into(),
         asked_at: l.asked_at,
+        updated_at: l.updated_at,
+        made_from_at: l.made_from_at,
         kind: l.kind.clone(),
         session: Some(SessionPart {
             harness: s.harness.clone(),
@@ -6417,7 +6546,7 @@ async fn keep_without(store: &Store, scope: &Scope, person: &str, session: &str)
             let logged = crate::qa_log::rows_where(store, scope, |_, l| theirs(l)).await?;
             let logged = logged.first();
             // An end that is final stands over a step held.
-            let newer = |h: &&Held| !logged.is_some_and(|l| ended_final(l) && !ended_final(&h.l));
+            let newer = |h: &&Held| !logged.is_some_and(|l| l.stands_past(&h.l));
             let version = held.as_ref().map(|h| h.version);
             let held = held.as_ref().filter(newer).map(|h| &h.l);
             let Some(l) = held.or(logged.map(|l| &**l)) else {
@@ -6656,10 +6785,13 @@ async fn write_conversation(
 /// outcome and verdicts are dropped, so the session's fuller end is the one judged. Whether it reopened; a session
 /// ended otherwise stays ended.
 fn reopen_idle(l: &mut Logged) -> bool {
-    let s = l.session.as_mut().expect("a session");
-    // An empty end is final, as an agent's is (the log ranks it over later rows): a harness that comes back to one
-    // starts a new session.
-    if s.ended_at.is_none() || s.ended() != Some(Ended::Idle) {
+    // An empty end a step made is final, as an agent's is (the log ranks it over later rows): a harness that comes back
+    // to one starts a new session.
+    let s = l.session.as_ref().expect("a session");
+    if s.ended_at.is_none()
+        || !matches!(s.ended(), Some(Ended::Idle | Ended::Empty))
+        || ended_final(l)
+    {
         return false;
     }
     let unread = unread_of(l);
@@ -8298,6 +8430,12 @@ pub async fn end(
     claim: Option<EndClaim>,
 ) -> Result<(Logged, bool)> {
     let id = l.answer_id.clone();
+    // The sweep's end (no arguments) stands from the row it read: a step it didn't see is never undone.
+    let from = args.is_null().then(|| Stood::of(&l));
+    let put_end = |l: Logged| match from {
+        Some(from) => put_after(store, scope, asker, l, from),
+        None => put(store, scope, asker, l),
+    };
     // Its owner ending a session the server ended idle, with the transcript: the whole transcript replaces the idle
     // end's. The sweep (no arguments) never reopens one, nor does an end with no transcript to replace it with.
     if text(args, "transcript").is_some() {
@@ -8315,7 +8453,7 @@ pub async fn end(
             _ if args.is_null() => Ended::Idle,
             _ => Ended::Agent,
         });
-        put(store, scope, asker, l.clone());
+        put_end(l.clone());
         return Ok((l, true));
     }
     let s = l.session.as_mut().expect("a session");
@@ -8630,7 +8768,7 @@ pub async fn end(
             crate::session_prs::note(p, event(kind));
         }
     }
-    put(store, scope, asker, l.clone());
+    put_end(l.clone());
     for (repo, n, kind) in &outcomes {
         let reached = reach(
             store,
@@ -8697,6 +8835,7 @@ fn reach(
             continue;
         }
         let mut l = Arc::unwrap_or_clone(l);
+        let from = Stood::of(&l);
         let Some(s) = l.session.as_mut() else {
             continue;
         };
@@ -8714,7 +8853,7 @@ fn reach(
         if changed {
             crate::session_prs::dedupe(Arc::make_mut(&mut s.prs));
             reached += 1;
-            put(store, scope, user, l);
+            put_after(store, scope, user, l, from);
         }
     }
     reached
@@ -9312,6 +9451,7 @@ async fn judge(
     let Some(mut fresh) = Box::pin(still_kept(store, scope, &kept)).await? else {
         return Ok(kept.l);
     };
+    let from = Stood::of(&fresh);
     let fs = fresh.session.as_mut().expect("a session");
     // Its rules kept, or its messages read, meanwhile change nothing it was judged on.
     let as_read = |s: &SessionPart| s.verdicts.as_deref().and_then(verdicts_shown);
@@ -9395,7 +9535,7 @@ async fn judge(
     set_unread(fs, unread);
     // Its reward follows the settled outcome, as every sweep keeps it ([`sync_outcome`]).
     sync_outcome(&mut fresh);
-    put(store, scope, &fresh.asker.clone(), fresh.clone());
+    put_after(store, scope, &fresh.asker.clone(), fresh.clone(), from);
     Ok(fresh)
 }
 
@@ -10110,6 +10250,7 @@ async fn grade_tasks(
     let Some(mut fresh) = Box::pin(still_kept(store, scope, kept)).await? else {
         return Ok(Some(false));
     };
+    let from = Stood::of(&fresh);
     let fs = fresh.session.as_mut().expect("a session");
     // Graded before it is judged ([`sweep`]): its grades are its first verdicts.
     let mut v = match fs.verdicts.as_deref() {
@@ -10131,7 +10272,7 @@ async fn grade_tasks(
         v["tasks"][TO_KEEP] = json!({"read": kept.read});
     }
     fs.verdicts = Some(v.to_string().into());
-    put(store, scope, &fresh.asker.clone(), fresh);
+    put_after(store, scope, &fresh.asker.clone(), fresh, from);
     Ok(Some(true))
 }
 
@@ -10308,6 +10449,7 @@ pub(crate) async fn count_turns(store: &Store, scope: &Scope, l: &Logged) -> Res
     if fresh.episodes != l.episodes || !turns_uncounted(&fresh) {
         return Ok(false);
     }
+    let from = Stood::of(&fresh);
     let fs = fresh.session.as_mut().expect("a session");
     let mut v = match fs.verdicts.as_deref() {
         None => json!({}),
@@ -10318,7 +10460,7 @@ pub(crate) async fn count_turns(store: &Store, scope: &Scope, l: &Logged) -> Res
     };
     v["turns"] = json!({"interrupts": interrupts, "mid_turn": mid_turn, "followups": followups});
     fs.verdicts = Some(v.to_string().into());
-    put(store, scope, &fresh.asker.clone(), fresh);
+    put_after(store, scope, &fresh.asker.clone(), fresh, from);
     Ok(true)
 }
 
@@ -10448,6 +10590,7 @@ async fn mark_rules(store: &Store, scope: &Scope, l: &Logged, to: Option<Value>)
     if rules_to_keep(&fresh).is_none() || graded(&fresh) != graded(l) {
         return Ok(());
     }
+    let from = Stood::of(&fresh);
     let fs = fresh.session.as_mut().expect("a session");
     let mut v: Value = serde_json::from_str(fs.verdicts.as_deref().unwrap_or_default())?;
     match (to, v["tasks"].as_object_mut()) {
@@ -10456,7 +10599,8 @@ async fn mark_rules(store: &Store, scope: &Scope, l: &Logged, to: Option<Value>)
         (_, None) => return Ok(()),
     }
     fs.verdicts = Some(v.to_string().into());
-    hold(&mut buffer, store, scope, &fresh.asker.clone(), fresh);
+    let fresh = made_after(&buffer, store, scope, fresh, from);
+    hold_again(&mut buffer, store, scope, &fresh.asker.clone(), fresh);
     Ok(())
 }
 
@@ -10889,8 +11033,9 @@ pub async fn sweep(
             let who = Principal::from_parts(l.asker.clone(), vec![]);
             match Box::pin(find(store, scope, &who, &l.answer_id)).await {
                 Ok(mut f) => {
+                    let from = Stood::of(&f);
                     if sync_outcome(&mut f) {
-                        put(store, scope, &f.asker.clone(), f.clone());
+                        put_after(store, scope, &f.asker.clone(), f.clone(), from);
                         done.unrewarded += 1;
                     }
                     f
@@ -11034,7 +11179,8 @@ pub async fn sweep(
                 // Read here, and its row not written since: this takes the mark off.
                 let who = Principal::from_parts(l.asker.clone(), vec![]);
                 if let Ok(f) = Box::pin(find(store, scope, &who, &l.answer_id)).await {
-                    put(store, scope, &l.asker, f);
+                    let from = Stood::of(&f);
+                    put_after(store, scope, &l.asker, f, from);
                 }
             } else if done.unread >= MAX_READ_AGAIN
                 || read_again(store, scope, &l, &signed(&l.asker), was)
