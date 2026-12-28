@@ -1956,7 +1956,20 @@ async fn engine_path(
     Ok(vec![])
 }
 
+/// `part` of a count on a task of its own, so another part's long passes over rows ([`crate::running::cpu`] holds the
+/// task it is called on) don't hold it back. It is stopped when the count is dropped or its other part fails, and what
+/// it needs of the count's own task is carried here: its marks.
+async fn beside<T: Send + 'static>(
+    part: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(crate::phases::carry("", part));
+    let done = task.join_next().await.expect("one task was started");
+    done.map_err(crate::crash::stopped)?
+}
+
 /// Counts the root's folders: the episodes and the facts read side by side, in a turn, and the advice beside them.
+/// The advice is on a task of its own ([`beside`]): on theirs it stood still until the facts were read.
 ///
 /// The advice is read without a turn ([`WHOLE_LISTINGS`]): it reads neither every fact nor every episode, but its
 /// evidence is counted from the answer log at main's state now, so past a loss it waits for main to be built in full,
@@ -1981,13 +1994,15 @@ async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result
         };
         tokio::try_join!(read_eps, read_facts)
     };
-    let read_advice = async {
+    let (store2, session2, who2) = (store.clone(), session.clone(), who.clone());
+    let read_advice = beside(async move {
         let req = json!({"op": "advice", "limit": 1});
-        let listed = crate::listing::advice(store, session, who, &req).await?;
+        let listed = crate::listing::advice(&store2, &session2, &who2, &req).await?;
         crate::phases::mark("ls advice");
         anyhow::Ok(listed["count"].as_u64().unwrap_or_default() as usize)
-    };
-    let (((sessions, sources), entities), advice) = tokio::try_join!(read_whole, read_advice)?;
+    });
+    // The advice first: it is under way before the facts first hold this task.
+    let (advice, ((sessions, sources), entities)) = tokio::try_join!(read_advice, read_whole)?;
     Ok(vec![
         ("advice", advice),
         ("entities", entities),
