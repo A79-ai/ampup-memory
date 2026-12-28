@@ -121,7 +121,7 @@ noises or audio checks.
 | `AMPUP_MEMORY_MODEL_DIR` | Where local embedding models are kept (`~/.cache/memstore/models`). `ampup-memory embed warmup` fetches the model there ahead of time. |
 | `HF_ENDPOINT`, `HF_HOME`, `HF_HUB_OFFLINE=1` | Where the local model is fetched from (a mirror), kept instead (over the above), or never fetched. Without it, search ranks by keyword alone. |
 | `ORT_DYLIB_PATH` | The ONNX Runtime library the local model runs on, where this machine can't fetch it from GitHub (a small build does, once): with it nothing is fetched. |
-| `AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS` | How long one try at embedding a search's query through an API may take (default `1000`), two tries at most. A search whose query isn't embedded in time ranks by keyword alone; when the API didn't answer, was rate limited or failed on its side, so do the next 10 s of searches, without trying. |
+| `AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS` | How long one try at embedding a search's query through an API may take (default `1500`), two tries at most. A search whose query isn't embedded in time ranks by keyword alone; when the API didn't answer, was rate limited or failed on its side, so do the next 10 s of searches, without trying. |
 | `AMPUP_MEMORY_EMBED_CACHE` | Where computed vectors are cached, or `off`. |
 | `AMPUP_MEMORY_INDEX_CACHE_BYTES` (1 GiB, or a tenth of the memory limit if that is less) | Memory for the search indexes' files. |
 | `AMPUP_MEMORY_INDEX_RQ_BITS` (0) | Bits a dimension takes in a compressed vector index, which is smaller and less exact; 0 builds the uncompressed kind. Every process that tidies an index needs the same value: a change rebuilds the indexes. |

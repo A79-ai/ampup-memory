@@ -386,7 +386,7 @@ pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
 }
 
 /// How long one try at embedding a search's query through an API may take: `AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS`
-/// (default 1,000), two tries at most ([`embed::quick`]). It is also how long a search waits, twice over, for the
+/// (default 1,500), two tries at most ([`embed::quick`]). It is also how long a search waits, twice over, for the
 /// unindexed tail's vectors ([`embed_tail_for_search`]).
 fn query_embed_try() -> std::time::Duration {
     std::time::Duration::from_millis(crate::settings::EMBED_QUERY_TIMEOUT_MS.get())
@@ -509,7 +509,7 @@ fn model_coming() -> bool {
     true
 }
 
-/// [`embed_text`] for a search, given about two seconds through an API ([`query_embed_try`]), or None where the
+/// [`embed_text`] for a search, given about three seconds through an API ([`query_embed_try`]), or None where the
 /// embedder fails or doesn't answer in that time ([`keyword_only`]): the search ranks by keyword alone rather than
 /// wait on it (an API's request had no deadline, and five tries over 15 s of backoff).
 ///
