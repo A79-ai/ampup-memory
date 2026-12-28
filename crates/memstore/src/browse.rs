@@ -875,7 +875,8 @@ static WHOLE_LISTINGS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_ne
 /// One read of every fact and of every episode a reader may see at one memory state, shared by the whole listings
 /// worked out side by side ([`Pass::join`]): Studio asks for the entities, notes, sessions and sources and the root's
 /// counts at once, and each read every episode (or every fact) again, a second or more of CPU each on a large org.
-/// Kept only while a listing that joined it is worked out: none of it outlives them.
+/// Kept only while a listing that joined it is worked out, or while the loop that makes a reader's listings again
+/// ahead holds it for the next of them ([`HeldReads`]): none of it outlives them.
 #[derive(Default)]
 struct Pass {
     /// The facts, and the sequence number of the facts table's snapshot whose rows they were read from.
@@ -884,16 +885,26 @@ struct Pass {
 }
 
 /// The passes being worked out, by memory state (its visibility's address), scope and reader: each with the state
-/// it is of, so an address reused by a later state never answers for it.
-type Passes =
-    HashMap<(usize, String, String), (std::sync::Weak<crate::Vis>, std::sync::Weak<Pass>)>;
+/// it is of, so an address reused by a later state never answers for it, and the scope's loss count and facts table as
+/// read before the pass was made. An erasure or a retention pass rewrites the tables and leaves the visibility state as
+/// it was: a listing begun after one never joins a pass whose rows were read before it.
+type Passes = HashMap<
+    (usize, String, String),
+    (
+        std::sync::Weak<crate::Vis>,
+        crate::kept_answers::Mark,
+        std::sync::Weak<Pass>,
+    ),
+>;
 
 static PASSES: std::sync::LazyLock<std::sync::Mutex<Passes>> =
     std::sync::LazyLock::new(Default::default);
 
 impl Pass {
-    /// The pass of `who` at `session`'s state, joined while a listing beside it holds it, else a new one.
-    fn join(session: &Session, who: &Principal) -> Arc<Pass> {
+    /// The pass of `who` at `session`'s state, joined while a listing beside it holds it and memory lost nothing since
+    /// it was made, else a new one.
+    async fn join(store: &Store, session: &Session, who: &Principal) -> Result<Arc<Pass>> {
+        let mark = crate::kept_answers::Mark::read(store, session.scope()).await?;
         let vis = session.vis_arc();
         let key = (
             Arc::as_ptr(vis) as usize,
@@ -901,16 +912,17 @@ impl Pass {
             crate::kept_answers::reader_key(who),
         );
         let mut passes = PASSES.lock().unwrap();
-        passes.retain(|_, (_, pass)| pass.strong_count() > 0);
-        if let Some((of, pass)) = passes.get(&key)
+        passes.retain(|_, (_, _, pass)| pass.strong_count() > 0);
+        if let Some((of, at, pass)) = passes.get(&key)
+            && *at == mark
             && of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, vis))
             && let Some(pass) = pass.upgrade()
         {
-            return pass;
+            return Ok(pass);
         }
         let pass = Arc::new(Pass::default());
-        passes.insert(key, (Arc::downgrade(vis), Arc::downgrade(&pass)));
-        pass
+        passes.insert(key, (Arc::downgrade(vis), mark, Arc::downgrade(&pass)));
+        Ok(pass)
     }
 
     /// [`facts`], read once for the pass: as the listing that read them read them, the rows of the snapshot its
@@ -961,6 +973,29 @@ impl Pass {
     }
 }
 
+/// A reader's reads of every fact and episode ([`Pass`]), held between listings of theirs made one after another
+/// ([`hold_reads`]), so the next joins them.
+pub struct HeldReads {
+    _pass: Arc<Pass>,
+}
+
+/// Holds `who`'s reads of every fact and episode at `session`'s state, for the listings about to be made of it: those
+/// held before, while main is as it was and lost nothing since. Nothing is read until a listing reads it.
+pub async fn hold_reads(store: &Store, session: &Session, who: &Principal) -> Result<HeldReads> {
+    Ok(HeldReads {
+        _pass: Pass::join(store, session, who).await?,
+    })
+}
+
+/// Whether `ls` of `path` reads every fact or every episode the reader may read ([`Pass`]).
+pub(crate) fn whole_listing(path: &[&str]) -> bool {
+    match path.first() {
+        Some(&"entities") => path.len() < 3,
+        Some(&"sources") => true,
+        _ => false,
+    }
+}
+
 /// A turn at working out a listing of every fact or episode ([`WHOLE_LISTINGS`]), held while it is worked
 /// out. A wait for one is marked in the phases of the request, or of the background work it is
 /// ([`crate::kept_answers`] logs slow work with its phases). None is started while memory is short: a
@@ -993,13 +1028,9 @@ async fn ls(
     // The listings that read every fact or every episode share those reads with the others worked out beside them
     // ([`Pass`]), joined before their turn so one waiting for it keeps the reads of those before it.
     // Not the sessions: those are the caller's own alone, read by their source ([`filed_rows`]).
-    let whole = match path.first().map(String::as_str) {
-        Some("entities") => path.len() < 3,
-        Some("sources") => true,
-        _ => false,
-    };
-    let pass = match whole {
-        true => Pass::join(session, who),
+    let at: Vec<&str> = path.iter().map(String::as_str).collect();
+    let pass = match whole_listing(&at) {
+        true => Pass::join(store, session, who).await?,
         false => Default::default(),
     };
     // They take a turn too ([`WHOLE_LISTINGS`]); the root (its counts are worked out in the background,
@@ -1590,11 +1621,12 @@ struct TypeSum {
 }
 
 fn by_entity(facts: &[Arc<Fact>]) -> BTreeMap<(&str, &str), Vec<&Fact>> {
-    let mut out: BTreeMap<(&str, &str), Vec<&Fact>> = BTreeMap::new();
+    // Found by hash, then put in order once an entity: in order from the start, every fact was a walk down the tree.
+    let mut out: HashMap<(&str, &str), Vec<&Fact>> = HashMap::new();
     for f in facts {
         out.entry(split_entity(&f.entity)).or_default().push(f);
     }
-    out
+    out.into_iter().collect()
 }
 
 /// Each type's records by the source they were learned from ([`With::sources`]): a record counts once under each
@@ -1656,7 +1688,7 @@ pub(crate) async fn facts(
 /// Each fact once, by id: the first of each.
 pub(crate) fn once_each<F: std::borrow::Borrow<Fact>>(mut facts: Vec<F>) -> Vec<F> {
     let keep: Vec<bool> = {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::with_capacity(facts.len());
         facts
             .iter()
             .map(|f| seen.insert(&f.borrow().fact_id))
@@ -1923,7 +1955,7 @@ async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result
     let read_whole = async {
         // It reads every fact and every episode, as the listings do ([`Pass`], [`WHOLE_LISTINGS`]): both the pass
         // and the turn end with these reads.
-        let pass = Pass::join(session, who);
+        let pass = Pass::join(store, session, who).await?;
         let _turn = whole_listing_turn().await?;
         let read_eps = async {
             let eps = pass.episodes(store, session, who).await?;

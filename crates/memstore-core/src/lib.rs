@@ -5355,11 +5355,15 @@ impl Vis {
     /// [`Vis::annotate`] of a fact shared with others ([`crate::fact_rows`]): the same fact when this reader's
     /// annotation changes nothing in it, else an annotated copy of its own.
     pub fn annotate_shared(&self, f: &Arc<Fact>, who: &Principal) -> Arc<Fact> {
+        self.annotated(f, self.valid_to(f, who))
+    }
+
+    /// [`Vis::annotate_shared`] for a reader for whom the fact stops being true at `valid_to`.
+    fn annotated(&self, f: &Arc<Fact>, valid_to: Option<i64>) -> Arc<Fact> {
         let quote = match f.quote {
             None => self.quotes.get(&f.fact_id),
             Some(_) => None,
         };
-        let valid_to = self.valid_to(f, who);
         if quote.is_none() && valid_to == f.valid_to {
             return f.clone();
         }
@@ -5641,6 +5645,40 @@ impl Reading<'_> {
             |_| sees_all,
         )
         .then_some(ends)
+    }
+
+    /// [`Vis::allows`] of a fact of a committed commit, then [`Vis::annotate_shared`]: the fact as the reader reads
+    /// it, None when they may not. `sees_all` is whether they see every episode it cites ([`Reading::sees`]), and
+    /// `may_be_forgotten` whether any of those is of someone who forgot something ([`Vis::may_be_forgotten`]), which a
+    /// walk of every fact asks once for the facts that cite the same.
+    fn shared(
+        &self,
+        f: &Arc<Fact>,
+        sees_all: bool,
+        may_be_forgotten: bool,
+        valid_at: Option<i64>,
+    ) -> Option<Arc<Fact>> {
+        let vis = self.vis;
+        if !sees_all
+            || vis.retracted_facts.contains(&f.fact_id)
+            || (may_be_forgotten && vis.quotes_forgotten(f))
+        {
+            return None;
+        }
+        let ends = vis.ends_where(&f.fact_id, f.valid_to, |e| self.sees(e).is_some());
+        let lens_ok = lens_reads(&f.tags, self.lenses);
+        if !allows_with(
+            true,
+            lens_ok,
+            Some(f.valid_from),
+            ends,
+            &f.source_episodes,
+            valid_at,
+            |_| sees_all,
+        ) {
+            return None;
+        }
+        Some(vis.annotated(f, ends))
     }
 
     /// Whether the reader sees every episode in `cited`, with their places in `places` when they do.
@@ -6196,10 +6234,34 @@ impl Session {
         who: &Principal,
         valid_at: Option<i64>,
     ) -> Vec<Arc<Fact>> {
-        rows.iter()
-            .filter(|(commit, f)| self.vis.allows(commit, f, who, valid_at))
-            .map(|(_, f)| self.vis.annotate_shared(f, who))
-            .collect()
+        let reading = self.vis.reading(who);
+        // The last commit asked about, by its address (a batch's rows share theirs), and whether it is committed.
+        let mut commit_ok: (Option<&Arc<str>>, bool) = (None, false);
+        // The last episodes cited, whether the reader sees every one, and whether what a fact citing them says may be
+        // forgotten: facts drawn from one episode mostly come one after another.
+        let mut cited: (&[SharedStr], bool, bool) = (&[], false, false);
+        let mut out = vec![];
+        for (commit, f) in rows.iter() {
+            if !commit_ok.0.is_some_and(|c| Arc::ptr_eq(c, commit)) {
+                commit_ok = (Some(commit), reading.committed(commit));
+            }
+            if !commit_ok.1 {
+                continue;
+            }
+            if *cited.0 != *f.source_episodes {
+                cited = (
+                    &f.source_episodes,
+                    f.source_episodes.iter().all(|e| reading.sees(e).is_some()),
+                    f.source_episodes
+                        .iter()
+                        .any(|e| self.vis.may_be_forgotten(e)),
+                );
+            }
+            if let Some(f) = reading.shared(f, cited.1, cited.2, valid_at) {
+                out.push(f);
+            }
+        }
+        out
     }
 
     /// [`Session::read`] of the facts table's rows as already read (`rows`: [`Store::rows`] of its facts).
