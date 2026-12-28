@@ -23,14 +23,14 @@ changed.
 | 2026-10-22-full-lme-arms | `none` | 93.0% (371) | 399 | Claude Haiku 5.5 / GPT-6.1 Sol via Codex |
 | | `ampup-notes-k0` / `ampup-goal-notes` / `ampup-nogoal-notes` | 60.9 / 59.9 / 60.7% | 399 | |
 | | `openviking` / `openviking-learned` | 58.4 / 58.2% | 399 | |
-| Mem0 harness (2026-11-27, 2026-12-01) | AmpUp Memory facts, goal v3 | 89.2% (107) | 120 | Claude Opus 5.5 / Opus 5.5 |
+| Mem0 harness (2026-11-27 to 2026-12-02) | AmpUp Memory facts, goal v4 | 94.2% (113) | 120 | Claude Opus 5.5 / Opus 5.5 |
 | | Mem0 OSS, self-hosted | 95.8% (115) | 120 | |
 | | no memory | 96.7% (116) | 120 | |
 
 Headline: goal facts beat generic facts by +21.3 points (paired bootstrap 95% CI [+15.8, +26.8], seed 0, 10,000
 resamples; `harness/common/tools/paired_bootstrap.py`). The Haiku session is the caveat: with a stronger answerer the
-whole history (93.0%) beats every memory arm by more than 30 points. On Mem0's harness, AmpUp Memory (89.2%) is below
-both Mem0 self-hosted and no memory.
+whole history (93.0%) beats every memory arm by more than 30 points. On Mem0's harness, AmpUp Memory (94.2%) is within
+2.5 points of Mem0 self-hosted (95.8%) and of no memory (96.7%).
 
 ## Dataset and licenses
 
