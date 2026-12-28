@@ -193,8 +193,9 @@ function codex(): Plan | undefined {
   return undefined;
 }
 
-/** Claude Code keeps the plan's name but not how much of it is used. The one field read here says nothing of whose
- * account it is; a name not known is left out. */
+/** Claude Code keeps the plan's name but not how much of it is used. The two fields read here, the account's kind and
+ * its limit, say nothing of whose it is; a name not known is left out. A Team or Enterprise seat has a limit of its
+ * own (`max_5x` on a premium one), which is not the plan's name. */
 function claude(): Plan | undefined {
   const dir = process.env.CLAUDE_CONFIG_DIR;
   let account: any;
@@ -204,11 +205,13 @@ function claude(): Plan | undefined {
     return undefined;
   }
   const tier = String(account?.userRateLimitTier ?? account?.organizationRateLimitTier ?? "");
-  const plan = [
+  const own = [
     [/max_20x/, "Max 20x"],
     [/max_5x/, "Max 5x"],
     [/_pro$/, "Pro"],
   ].find(([re]) => (re as RegExp).test(tier))?.[1] as string | undefined;
+  const org = ({ claude_team: "Team", claude_enterprise: "Enterprise" } as Record<string, string>)[String(account?.organizationType ?? "")];
+  const plan = org ? (/max/.test(tier) ? `${org} Premium` : org) : own;
   return plan ? { agent: "claude-code", plan, windows: [], at: Date.now() * 1000 } : undefined;
 }
 

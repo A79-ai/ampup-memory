@@ -313,7 +313,6 @@ const counted = (m: Metric, facts: Record<Fact, number>) =>
 export const metric = (id: string): Metric => METRICS.find((m) => m.id === id)!;
 /** A figure's info button: what it means, how it is worked out, and the counts behind each side's. */
 export function HowTip({ m, name = m.name, sides = [], median }: { m: Metric; name?: string; sides?: Side[]; median?: boolean }) {
-  const { axes } = useContext(CornersOf);
   const told = sides.filter((s) => s.figures[m.id] != null && s.facts);
   return (
     <InfoTip label={`About ${name}`}>
@@ -326,7 +325,6 @@ export function HowTip({ m, name = m.name, sides = [], median }: { m: Metric; na
           </span>
         ))}
         {median && <span>The team median is the middle one of everyone&apos;s own figures.</span>}
-        {axes.includes(m) && <span>On the chart: {m.corner!.name}</span>}
       </span>
     </InfoTip>
   );
@@ -414,10 +412,10 @@ export function Spider({
     return () => ro.disconnect();
   }, []);
   // Narrow, the chart is drawn smaller in a smaller box, so its labels stay a readable size and inside it.
-  const [W, H, R, cx, cy] = slim ? [400, 322, 78, 200, 158] : [520, 372, 132, 260, 186];
+  const [W, H, R, cx, cy] = slim ? [460, 322, 80, 230, 158] : [520, 372, 132, 260, 186];
   const sides = [a, b ?? ghost].filter((s) => !!s);
   const told = (x: Metric, s: Side) => (s.figures[x.id] == null ? missing(x, s) : sayUnit(x, s.figures[x.id]!));
-  const label = axes.map((x) => `${x.corner!.name}: ${sides.map((s) => `${s.name} ${told(x, s)}`).join(", ")}`).join(". ");
+  const label = axes.map((x) => `${x.name}: ${sides.map((s) => `${s.name} ${told(x, s)}`).join(", ")}`).join(". ");
   return (
     <svg ref={ref} className={`tu-spider${slim ? " tu-slim" : ""}`} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={label}>
       {[0.25, 0.5, 0.75, 1].map((r) => (
@@ -451,7 +449,7 @@ export function Spider({
           <g key={x.id} className={`tu-axis${on === x.id ? " tu-on" : ""}`} onMouseEnter={() => setOn(x.id)} onMouseLeave={() => setOn(null)}>
             <title>{x.what}</title>
             <text x={px} y={py + up} textAnchor={anchor} className="tu-axis-n">
-              {x.corner!.name}
+              {x.name}
             </text>
             <text x={px} y={py + up + 17} textAnchor={anchor} className="tu-axis-v">
               {v == null ? missing(x, a) : w == null ? sayUnit(x, v) : `${slim ? short(v) : sayUnit(x, v)} vs ${short(w)}`}
