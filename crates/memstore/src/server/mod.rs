@@ -6358,8 +6358,9 @@ async fn warm_home(store: &Store, scope: &Scope) {
 }
 
 /// What the first visit after a start otherwise works out, seconds of it, and no reader's own: every fact decoded (the
-/// facts, sources and team listings share it), what Overview says memory saved ([`crate::fact_reuse`]), and the pass
-/// over the answer log that every list of it shares ([`crate::qa_log::warm_pass`]). And what the first commit works out
+/// facts, sources and team listings share it), what Overview says memory saved ([`crate::fact_reuse`]), the pass
+/// over the answer log that every list of it shares ([`crate::qa_log::warm_pass`]), and what the Episodes page's first
+/// rows and tickets are called ([`crate::arrivals::warm_titles`]). And what the first commit works out
 /// for its check ([`Store::warm_commit_check`]): it made those pages wait, and they made it. Each reader's own answers
 /// are made from them as they ask, and checked as ever, as each commit is.
 async fn warm_first_visit(store: &Store, scope: &Scope) {
@@ -6371,12 +6372,21 @@ async fn warm_first_visit(store: &Store, scope: &Scope) {
         crate::qa_log::warm_pass(store, scope),
         store.warm_commit_check(scope)
     );
-    let failed = [facts.err(), reuse.err(), log.err(), check.err()];
+    // After those, not beside them: hundreds of small reads, and the first commit waits on the check.
+    let titles = crate::arrivals::warm_titles(store, scope).await;
+    let titled = *titles.as_ref().unwrap_or(&0);
+    let failed = [
+        facts.err(),
+        reuse.err(),
+        log.err(),
+        titles.err(),
+        check.err(),
+    ];
     for e in failed.into_iter().flatten() {
         eprintln!("warm-up: {scope}'s first visit loads part of what it reads itself: {e:#}");
     }
     eprintln!(
-        "warmed {scope}'s first Studio visit in {} ms",
+        "warmed {scope}'s first Studio visit in {} ms ({titled} records' titles)",
         t.elapsed().as_millis()
     );
 }
