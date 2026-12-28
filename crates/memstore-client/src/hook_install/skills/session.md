@@ -106,6 +106,9 @@ Skipping one loses that turn for good.
 5. **Are you about to choose between approaches, or change something shared or hard to undo?** `moment` `fork`.
 6. **Did the same error come back, or are you unsure?** `moment` `stuck`.
 7. **Is this the answer that finishes the task?** Call `get_advice` with `moment` `done` before you send it.
+   If something slowed you down that the next agent at this task would hit again (a broken script, a stale doc, a
+   gotcha in the code or a setting), end your answer with one line per problem, at most two: what happened and
+   where. Skip it when nothing did. Don't fix it now.
 8. **Is the conversation over?** Call `end_session` (step 4).
 
 A turn in a task-oriented conversation usually makes at least one of these calls. If you have answered several
@@ -154,7 +157,10 @@ Call `get_advice` with the `session_id`, the task as `question`, a few lines of 
 - `next`: a step is finished and you're moving to the next one. Pass the next step as `question`.
 - `fork`: you're choosing between approaches, or about to change something shared or hard to undo.
 - `stuck`: the same error came back, the approach isn't converging, or you're unsure.
-- `done`: you're about to say the task is finished. Save the result first.
+- `done`: you're about to say the task is finished. Save the result first. If something slowed you down that the
+  next agent at this task would hit again (a broken script, a stale doc, a gotcha in the code or a setting), end
+  your answer with one line per problem, at most two: what happened and where. Skip it when nothing did. Don't
+  fix it now.
 
 Asking is cheap. If it has nothing, carry on.
 
@@ -200,7 +206,10 @@ you sent, so ending it yourself gives the memory a much better record.
      steps ahead usually trip on. If the next step is a different kind of task, it routes it afresh.
    - `fork`: choosing between approaches, or about to change something shared or hard to undo.
    - `stuck`: you need help: the same error came back, the approach isn't converging, or you are unsure.
-   - `done`: about to declare the task finished. Save the result first (write the file, commit).
+   - `done`: about to declare the task finished. Save the result first (write the file, commit). If something
+     slowed you down that the next agent at this task would hit again (a broken script, a stale doc, a gotcha in
+     the code or a setting), end your answer with one line per problem, at most two: what happened and where.
+     Skip it when nothing did. Don't fix it now: the memory learns the pitfall from your answer.
 
    A later moment re-reads the advice the session was given with no model call, so asking often is cheap. If it has nothing, carry on.
 {{#if detect}}
