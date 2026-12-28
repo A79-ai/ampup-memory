@@ -64,7 +64,7 @@ fn past_endings<F: Future>(
 }
 
 /// How long an answer's work may take before [`timed_work`] says where it went.
-const SLOW_WORK: Duration = Duration::from_secs(1);
+pub(crate) const SLOW_WORK: Duration = Duration::from_secs(1);
 
 /// `job`, an answer's work run in the background, with its steps timed ([`crate::phases`]): the reads that wait on it
 /// see only how long they waited, so work taking [`SLOW_WORK`] or longer logs its own steps (a wait for a listing's

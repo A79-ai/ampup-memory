@@ -1802,7 +1802,18 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
     if refresh {
         let (store, session, who) = (store.clone(), session.clone(), who.clone());
         tokio::spawn(async move {
-            let got = count_root(&store, &session, &who).await;
+            let began = std::time::Instant::now();
+            // Boxed: it is large, and a spawned task's future is built on the stack before it is moved to the heap.
+            let count = Box::pin(count_root(&store, &session, &who));
+            let (got, timed) = crate::phases::timed(count).await;
+            if began.elapsed() >= crate::kept_answers::SLOW_WORK {
+                eprintln!(
+                    "root counts of {} worked out in {} ms: {}",
+                    session.scope().namespace(),
+                    began.elapsed().as_millis(),
+                    timed.marks
+                );
+            }
             let mut kept = ROOTS.lock().unwrap();
             match got {
                 Ok(counts) => keep_root(&mut kept, key, state, main, Some(counts), false),
