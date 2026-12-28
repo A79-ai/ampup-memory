@@ -404,14 +404,16 @@ async fn record_bodies(store: &Store, scope: &Scope, want: &[String]) -> Result<
             .cloned()
             .collect()
     };
-    let mut read = HashMap::new();
+    // Held as each part is read: a read cut short (a start that waits no longer for it) leaves the rest less to read.
     for chunk in missing.chunks(256) {
-        read.extend(store.episode_bodies(scope, chunk.to_vec()).await?);
+        let read = store.episode_bodies(scope, chunk.to_vec()).await?;
+        let mut all = BODIES.lock().unwrap();
+        let held = all.entry(key.clone()).or_default();
+        held.extend(read.into_iter().map(|(id, b)| (id, Arc::new(b))));
     }
     let wanted: HashSet<&str> = want.iter().map(String::as_str).collect();
     let mut all = BODIES.lock().unwrap();
     let held = all.entry(key).or_default();
-    held.extend(read.into_iter().map(|(id, b)| (id, Arc::new(b))));
     held.retain(|id, _| wanted.contains(id.as_str()));
     Ok(held.iter().map(|(id, b)| (id.clone(), b.clone())).collect())
 }

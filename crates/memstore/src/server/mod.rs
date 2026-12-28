@@ -5837,10 +5837,34 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
     // One at a time: each loads every one of its tables, and the servers on a catalog share its read quota, so a
     // rolling deploy's new servers each warming several scopes at once spent it beside the old servers' reads.
     for scope in scopes {
-        studio.warmed.push(warm_selected(st, &store, scope).await?);
+        let own = matches!(scope, Scope::NamedOrg(_)) && scope.org_name().is_some_and(own_org);
+        if !own || !crate::settings::STUDIO_PRELOAD.get() || crate::running::shed("studio_warm") {
+            studio.warmed.push(warm_selected(st, &store, scope).await?);
+            continue;
+        }
+        // What Studio's Home reads of the cell's own org, beside its serving data: a visit in the minutes before
+        // [`warm_studio`] got to it read every fact and every dream record itself, 25 s on a large org, and every
+        // page beside it waited. Before readiness it takes nothing from the first agent calls, which is why
+        // [`warm_studio`] waits after it.
+        st.serve(&store, &scope)
+            .await
+            .with_context(|| format!("check {scope}'s tables"))?;
+        let home = tokio::time::timeout(HOME_BEFORE_READY, warm_home(&store, &scope));
+        let (warmed, home) = tokio::join!(warm_selected(st, &store, scope.clone()), home);
+        if home.is_err() {
+            eprintln!(
+                "warm-up: {scope}'s Home not loaded in {}s: serving without it, its reads load the rest",
+                HOME_BEFORE_READY.as_secs()
+            );
+        }
+        studio.warmed.push(warmed?);
     }
     Ok(studio)
 }
+
+/// How long a start loads what Home reads of the cell's own org before it serves without it. The serving data loaded
+/// beside it takes most of this on a large org, so a start is seldom longer for it.
+const HOME_BEFORE_READY: Duration = Duration::from_secs(60);
 
 /// Exercise the local reads a new agent session needs. An empty index or a scope with
 /// no advice is valid. A failed read must propagate all the way to the readiness gate.
