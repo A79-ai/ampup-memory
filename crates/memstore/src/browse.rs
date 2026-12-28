@@ -1685,13 +1685,21 @@ pub(crate) async fn facts(
     Ok((facts, of))
 }
 
-/// Each fact once, by id: the first of each.
+/// Each fact once, by id. A note saved more than once has a fact of each save under one id: the newest is taken,
+/// whichever comes first in the table's files, whose order may differ at each load, so a list's pages agree on where
+/// it is.
 pub(crate) fn once_each<F: std::borrow::Borrow<Fact>>(mut facts: Vec<F>) -> Vec<F> {
     let keep: Vec<bool> = {
-        let mut seen = std::collections::HashSet::with_capacity(facts.len());
-        facts
-            .iter()
-            .map(|f| seen.insert(&f.borrow().fact_id))
+        let mut of = std::collections::HashMap::with_capacity(facts.len());
+        let newer = |a: &Fact, b: &Fact| (a.valid_from, &a.value) > (b.valid_from, &b.value);
+        for (i, f) in facts.iter().enumerate() {
+            let at = of.entry(&f.borrow().fact_id).or_insert(i);
+            if newer(f.borrow(), facts[*at].borrow()) {
+                *at = i;
+            }
+        }
+        (facts.iter().enumerate())
+            .map(|(i, f)| of[&f.borrow().fact_id] == i)
             .collect()
     };
     let mut keep = keep.into_iter();
@@ -2296,6 +2304,37 @@ pub(crate) async fn episodes_sourced(
     Ok(eps)
 }
 
+/// The episodes met in a pass over the table's rows, each by the newest of its rows: the one saved last (then the later
+/// time, then what it is about), whose readers are who may read the episode today. The order of the table's files is
+/// no write order and may differ at each load, so the first row met would move an episode between a list's pages.
+/// Its `recorded_at` is its first row's: a change of its readers writes it again, later.
+struct Newest<K>(BTreeMap<K, (Ep, (i64, i64, String))>);
+
+impl<K: Ord> Newest<K> {
+    fn take(&mut self, k: K, id: &str, source: &str, recorded: i64, at: i64, about: &str) {
+        let ep = || Ep {
+            id: id.to_string(),
+            source: source.to_string(),
+            occurred_at: at,
+            recorded_at: recorded,
+            about: crate::split_list(about),
+        };
+        match self.0.entry(k) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert((ep(), (recorded, at, about.to_string())));
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let (held, by) = e.get_mut();
+                let first = held.recorded_at.min(recorded);
+                if (recorded, at, about) > (by.0, by.1, by.2.as_str()) {
+                    (*held, *by) = (ep(), (recorded, at, about.to_string()));
+                }
+                held.recorded_at = first;
+            }
+        }
+    }
+}
+
 /// [`episodes`] of the episodes table's files as already read ([`Store::episode_files`]).
 pub(crate) fn episodes_in(
     files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
@@ -2303,7 +2342,7 @@ pub(crate) fn episodes_in(
     who: &Principal,
 ) -> Vec<Ep> {
     let vis = session.vis();
-    let mut out: BTreeMap<String, Ep> = BTreeMap::new();
+    let mut out = Newest(BTreeMap::new());
     for bs in files.values() {
         for b in bs.iter() {
             let (commit, id, source) = (
@@ -2318,21 +2357,17 @@ pub(crate) fn episodes_in(
                 if !vis.committed.contains(&commit[i]) || !vis.can_see_episode(&id[i], who) {
                     continue;
                 }
-                out.entry(id[i].clone()).or_insert_with(|| Ep {
-                    id: id[i].clone(),
-                    source: source[i].clone(),
-                    occurred_at: at[i].unwrap_or_default(),
-                    recorded_at: recorded[i].unwrap_or_default(),
-                    about: crate::split_list(about[i].as_deref().unwrap_or("")),
-                });
+                let (at, recorded) = (at[i].unwrap_or_default(), recorded[i].unwrap_or_default());
+                let a = about[i].as_deref().unwrap_or("");
+                out.take(id[i].clone(), &id[i], &source[i], recorded, at, a);
             }
         }
     }
-    out.into_values().collect()
+    out.0.into_values().map(|(e, _)| e).collect()
 }
 
-/// The episodes of [`episodes_in`] whose source `keep` takes, each as [`episodes_in`] gives it (its first row the caller
-/// may read). Rows are tested as they lie in the table and only those kept are copied out.
+/// The episodes of [`episodes_in`] whose source `keep` takes, each as [`episodes_in`] gives it (its newest row the
+/// caller may read). Rows are tested as they lie in the table and only those kept are copied out.
 pub(crate) fn episodes_in_sourced(
     files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
     session: &Session,
@@ -2343,7 +2378,7 @@ pub(crate) fn episodes_in_sourced(
     use arrow_array::cast::AsArray;
     use arrow_array::types::TimestampMicrosecondType;
     let vis = session.vis();
-    let mut out: BTreeMap<String, Ep> = BTreeMap::new();
+    let mut out = Newest(BTreeMap::new());
     for b in files.values().flat_map(|bs| bs.iter()) {
         let text = |c: &str| crate::text(b, c).expect(c);
         let (commit, id, source) = (text("commit_id"), text("episode_id"), text("source"));
@@ -2360,27 +2395,24 @@ pub(crate) fn episodes_in_sourced(
         };
         for i in 0..b.num_rows() {
             let e = id.value(i);
-            if out.contains_key(e)
-                || !keep(source.value(i))
+            let a = about.filter(|a| !a.is_null(i)).map_or("", |a| a.value(i));
+            if !keep(source.value(i))
                 || !vis.committed.contains(commit.value(i))
                 || !vis.can_see_episode(e, who)
             {
                 continue;
             }
-            let a = about.filter(|a| !a.is_null(i)).map_or("", |a| a.value(i));
-            out.insert(
+            out.take(
                 e.to_string(),
-                Ep {
-                    id: e.to_string(),
-                    source: source.value(i).to_string(),
-                    occurred_at: when(at, i),
-                    recorded_at: when(recorded, i),
-                    about: crate::split_list(a),
-                },
+                e,
+                source.value(i),
+                when(recorded, i),
+                when(at, i),
+                a,
             );
         }
     }
-    out.into_values().collect()
+    out.0.into_values().map(|(e, _)| e).collect()
 }
 
 /// The episodes of [`episodes`] that `keep` takes, by id and `about` (as the table holds it, comma-separated).
@@ -2399,8 +2431,8 @@ pub(crate) async fn episodes_kept(
     Ok(eps)
 }
 
-/// The episodes of [`episodes_in`] that `keep` takes, each as [`episodes_in`] gives it (its first row the caller may
-/// read): `keep` is asked of that row. Rows are tested as they lie in the table and only those kept are copied out,
+/// The episodes of [`episodes_in`] that `keep` takes, each as [`episodes_in`] gives it (its newest row the caller
+/// may read): `keep` is asked of that row. Rows are tested as they lie in the table and only those kept are copied out,
 /// so a reader that wants one episode, or the few about some ids, holds those and not a copy of every episode.
 pub(crate) fn episodes_in_where(
     files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
@@ -2437,8 +2469,8 @@ pub(crate) fn episodes_in_where(
     if wanted.is_empty() {
         return vec![];
     }
-    // Each wanted id's first readable row, in the order [`episodes_in`] reads them, kept if `keep` takes that row.
-    let mut out: BTreeMap<&str, Option<Ep>> = BTreeMap::new();
+    // Each wanted id's newest readable row, as [`episodes_in`] takes it, kept if `keep` takes that row.
+    let mut out = Newest(BTreeMap::new());
     for b in batches() {
         let (commit, id, source) = (
             text(b, "commit_id"),
@@ -2458,21 +2490,18 @@ pub(crate) fn episodes_in_where(
         };
         for i in 0..b.num_rows() {
             let e = id.value(i);
-            if !wanted.contains(e) || out.contains_key(e) || !visible(commit.value(i), e) {
+            let a = about(on, i);
+            if !wanted.contains(e) || !visible(commit.value(i), e) {
                 continue;
             }
-            let a = about(on, i);
-            let ep = keep(e, a).then(|| Ep {
-                id: e.to_string(),
-                source: source.value(i).to_string(),
-                occurred_at: when(at, i),
-                recorded_at: when(recorded, i),
-                about: crate::split_list(a),
-            });
-            out.insert(e, ep);
+            out.take(e, e, source.value(i), when(recorded, i), when(at, i), a);
         }
     }
-    out.into_values().flatten().collect()
+    out.0
+        .into_values()
+        .filter(|(e, by)| keep(&e.id, &by.2))
+        .map(|(e, _)| e)
+        .collect()
 }
 
 /// Whether the episodes table as read holds enough rows that a pass over it should leave the async workers
