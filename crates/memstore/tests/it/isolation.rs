@@ -11369,7 +11369,8 @@ pub(crate) async fn chat_stand_in(answer: fn(&str) -> String) -> String {
 /// groups everything together, planted words and all. Sam, who said nothing, reads the shared command and nothing
 /// else: by search (as a fact and as passages), and by the org fact's episode, which holds the sentence alone. No
 /// session is readable by him. Once Ana forgets her session, the next pass ends the org fact for everyone. An org
-/// fact's episode that a name of the repository cites too stays everyone's; one that also holds a value of the same
+/// fact that was closed stays for who asks about the past while three memories hold it, and ends once Ana forgets hers;
+/// an org fact's episode that a name of the repository cites too stays everyone's; one that also holds a value of the same
 /// predicate too few people show ends, and doesn't come back while it does.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
@@ -11675,6 +11676,117 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
             .await
             .unwrap();
     };
+    // What Sam reads of it: its page opened by id, for an agent and in the Studio, a search now, and a search as of
+    // `at`, when it held. Asked until all are `want`, as a server reads what another wrote a moment later.
+    let sam_reads = async |at: &str, want: bool| -> [bool; 4] {
+        let t = Instant::now();
+        loop {
+            let ask = json!({"query": "how do I run the acme api tests", "format": "json"});
+            let mut then = ask.clone();
+            then["as_of"] = json!(at);
+            let mut got = [false; 4];
+            for (i, (tool, args)) in [
+                ("get_episode", json!({"episode_id": org_ep})),
+                ("search_memory", ask),
+                ("search_memory", then),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (_, raw) = mcp_call(s, "?org=acme", &sam, tool, args).await;
+                got[i] = tool_text(&raw).0.contains(SENTENCE);
+            }
+            let (_, raw) = post(
+                &format!("{s}/browse?org=acme"),
+                &sam,
+                &json!({"op": "episode", "id": org_ep}),
+            )
+            .await;
+            got[3] = raw.contains(SENTENCE);
+            if got == [want; 4] || t.elapsed() > Duration::from_secs(20) {
+                return got;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let of_value = async |value: &str| -> Vec<memstore::FactId> {
+        store
+            .fact_rows(&acme.namespace())
+            .await
+            .unwrap()
+            .iter()
+            .filter(|(_, f)| f.value == *value)
+            .map(|(_, f)| f.fact_id.clone())
+            .collect()
+    };
+    // The value changes: the org fact is closed, and each person's own fact of it. While all three memories still
+    // hold it, it stays for who asks about the past.
+    let held_then = chrono::Utc::now().to_rfc3339();
+    ends([of_value(SENTENCE).await, of_value(shared.2).await].concat()).await;
+    for n in 0..2 {
+        said_again("dee@acme.com", &format!("s-new-{n}"), &[title]).await;
+        pass().await;
+        assert!(everyones().await, "the past went at pass {n}");
+    }
+    assert_eq!(sam_reads(&held_then, true).await, [true; 4]);
+    // Ana forgets hers: two memories hold it, and it ends for everyone, however it is read.
+    let ana_again = session("ana@acme.com", "s-ana-again", &[shared])
+        .0
+        .episode_id;
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &ana,
+        "forget_memory",
+        json!({"episode_id": ana_again}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    pass().await;
+    assert!(
+        !everyones().await,
+        "a closed org fact outlived Ana's forget"
+    );
+    assert_eq!(sam_reads(&held_then, false).await, [false; 4]);
+    // Ana says it once more: three hold it, and it is back.
+    said_again("ana@acme.com", "s-ana-third", &[shared]).await;
+    pass().await;
+    assert!(everyones().await, "three memories hold it once more");
+    assert_eq!(sam_reads(&held_then, true).await, [true; 4]);
+    // She forgets that one fact, not the session it came from: it ends as well.
+    let third = session("ana@acme.com", "s-ana-third", &[shared])
+        .0
+        .episode_id;
+    let hers: Vec<memstore::FactId> = store
+        .fact_rows(&acme.namespace())
+        .await
+        .unwrap()
+        .iter()
+        .filter(|(_, f)| f.source_episodes.iter().any(|e| e.as_str() == third))
+        .map(|(_, f)| f.fact_id.clone())
+        .collect();
+    assert_eq!(hers.len(), 1, "the fact of Ana's third session");
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &ana,
+        "forget_memory",
+        json!({"fact_id": hers[0].to_string()}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    pass().await;
+    assert!(!everyones().await, "it outlived Ana's forget of her fact");
+    assert_eq!(sam_reads(&held_then, false).await, [false; 4]);
+    // Alice says it: three hold it, and it is back.
+    said_again("alice@acme.com", "s-alice", &[shared]).await;
+    pass().await;
+    assert!(everyones().await, "Alice's memory holds it too");
+    // It holds now again, and the others say so too.
+    beside("command", SENTENCE).await;
+    for user in ["ben@acme.com", "cy@acme.com"] {
+        said_again(user, &format!("s-now-{user}"), &[shared]).await;
+    }
     beside("_alias", "the acme api").await;
     for n in 0..3 {
         said_again("ben@acme.com", &format!("s-ben-{n}"), &[shared]).await;
@@ -11689,26 +11801,57 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
         pass().await;
         assert!(!everyones().await, "back for everyone at pass {n}");
     }
-    // That one ended, it comes back. Then its own sentence ends too: the name alone holds it for no one.
+    // That one ended, it comes back.
     ends(vec![unbacked]).await;
     said_again("ben@acme.com", "s-ben-6", &[shared]).await;
     pass().await;
     assert!(everyones().await, "its own sentence is backed, alone again");
-    let own: Vec<memstore::FactId> = store
-        .fact_rows(&acme.namespace())
+    // An org fact's episode that holds a name alone ends: no one is behind it.
+    let named = Episode::sourced(
+        &memstore::facts_share::source(memstore::origin::Origin::Agent, "repo:acme/api", "command"),
+        b"Only a name is here.",
+        &["*"],
+    );
+    let name = Fact::new("repo:acme/api", "_alias", "acme's api").from_episodes(&[&named]);
+    store
+        .commit(&acme, "extract", std::slice::from_ref(&named), &[name])
         .await
-        .unwrap()
-        .iter()
-        .filter(|(_, f)| f.value == *SENTENCE)
-        .map(|(_, f)| f.fact_id.clone())
-        .collect();
-    assert_eq!(own.len(), 1, "the org fact");
-    ends(own).await;
-    for n in 7..9 {
-        said_again("ben@acme.com", &format!("s-ben-{n}"), &[shared]).await;
-        pass().await;
-        assert!(!everyones().await, "held by a name at pass {n}");
-    }
+        .unwrap();
+    pass().await;
+    let vis = Store::new(catalog.clone())
+        .visibility(&acme, memstore::MAIN)
+        .await
+        .unwrap();
+    assert_ne!(vis.acls[&named.episode_id], ["*"], "held by a name");
+    assert!(everyones().await, "ended with another");
+    // A pass that finds no schema ends nothing, though it can't tell what is shared: initech has none.
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "initech", "settings": {"share_facts": true}}),
+    )
+    .await;
+    let initech = Scope::org("initech").unwrap();
+    let said =
+        Fact::new("repo:acme/api", "command", "Only a name is here.").from_episodes(&[&named]);
+    store
+        .commit(&initech, "extract", std::slice::from_ref(&named), &[said])
+        .await
+        .unwrap();
+    let unread =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    memstore::facts_share::share(&unread, &initech, &ex)
+        .await
+        .unwrap();
+    let vis = Store::new(catalog.clone())
+        .visibility(&initech, memstore::MAIN)
+        .await
+        .unwrap();
+    assert!(vis.schema.is_none());
+    assert_eq!(
+        vis.acls[&named.episode_id],
+        ["*"],
+        "ended with no schema read"
+    );
 }
 
 /// A standing rule (`memstore::keep::from_rules`: what a person's graded requests asked always to be done, kept as a
