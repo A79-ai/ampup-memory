@@ -19840,7 +19840,7 @@ pub(crate) fn data_files_writer(
 
 /// Whether a commit that failed with `e`, and that the ledger doesn't list, may land yet: a store that answers again, or
 /// didn't say.
-fn may_have_landed(e: &anyhow::Error) -> bool {
+pub(crate) fn may_have_landed(e: &anyhow::Error) -> bool {
     is_transient(e) || commit_state_unknown(e) || format!("{e:#}").contains(retry::OUTCOME_UNKNOWN)
 }
 

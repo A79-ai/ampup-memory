@@ -3026,18 +3026,20 @@ async fn listen(
                                                     )))
                                                     .unwrap())
                                             }
-                                            // So is a save that only sending it again settles, but for an answer
-                                            // that says so itself.
-                                            (Ok(r), None)
-                                                if r.status().is_server_error()
-                                                    && !r
-                                                        .headers()
-                                                        .contains_key(hyper::header::RETRY_AFTER) =>
-                                            {
+                                            // So is a save that only sending it again settles.
+                                            (Ok(r), None) if r.status().is_server_error() => {
                                                 Ok(match again {
                                                     None => r,
                                                     Some(why) if why == crate::retry::FORGOTTEN => {
                                                         Response::builder().status(StatusCode::FORBIDDEN).header("content-type", "application/json").body(Full::new(Bytes::from(json!({"error": why}).to_string()))).unwrap()
+                                                    }
+                                                    // An answer that says so itself keeps its words.
+                                                    Some(_)
+                                                        if r.headers().contains_key(
+                                                            hyper::header::RETRY_AFTER,
+                                                        ) =>
+                                                    {
+                                                        r
                                                     }
                                                     Some(why) => send_again_reply(why),
                                                 })
@@ -3223,7 +3225,11 @@ async fn begin(
 /// The answer to a request whose save failed so that it should be sent again ([`crate::retry::send_again`]): 503 with
 /// when, which the hook client's outbox, connectors and OTLP exporters all send again after.
 fn send_again_reply(why: &str) -> Response<Full<Bytes>> {
-    let secs = crate::retry::SEND_AGAIN_SECS;
+    in_a_while(why, crate::retry::SEND_AGAIN_SECS)
+}
+
+/// 503 saying `why`, to be sent again in `secs`.
+fn in_a_while(why: &str, secs: u64) -> Response<Full<Bytes>> {
     Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
         .header("content-type", "application/json")
@@ -9308,7 +9314,11 @@ async fn handle(
                             }
                             r
                         }
-                        None if e.is::<NotFinished>() => send_again_reply(&e.to_string()),
+                        None if let Some(s) =
+                            e.downcast_ref::<crate::offboard::ForgetStopped>() =>
+                        {
+                            in_a_while(&s.to_string(), 60)
+                        }
                         None if let Some(w) = e.downcast_ref::<crate::offboard::WrittenAgain>() => {
                             reply(StatusCode::CONFLICT, w.answer())
                         }
@@ -17501,14 +17511,7 @@ async fn forget_user_for_good(
         if count {
             add_leftovers(&state, &mut done, began).await;
         }
-        // Stopped by the store at one of its steps: made again, it goes on from there.
-        done.map_err(|e| match says_why(&e) {
-            true => e,
-            false => {
-                eprintln!("a person's forget: not known whether it is finished: {e:#}");
-                NotFinished::unknown().into()
-            }
-        })
+        done
     })
     .await
 }
@@ -17523,16 +17526,6 @@ async fn add_leftovers(
         let store = state.store.read().unwrap().clone();
         crate::offboard::unnamed::add_leftovers(&store, answer, began).await;
     }
-}
-
-/// Whether `e`, what a person's forget failed with, says what became of it: refused, or finished but for what it names.
-fn says_why(e: &anyhow::Error) -> bool {
-    use crate::people::directory::{Invalid, Refused};
-    rewrote_tables(e)
-        || e.is::<Refused>()
-        || e.is::<Invalid>()
-        || e.is::<crate::team_purge::StillPurging>()
-        || memstore_core::cell::is_other_cell(e)
 }
 
 /// Whether a delete that answers `e` rewrote its tables all the same: an index is left, or records written again.
