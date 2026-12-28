@@ -13345,6 +13345,9 @@ async fn a_record_checked_before_a_forget_is_not_written_after_it() {
             ("AMPUP_MEMORY_SESSION_SWEEP_SECS", "36000"),
             // What is held is written when this says so.
             ("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600"),
+            // This does work before the ledger's next updates, meant for those that list a record or a forget. It
+            // writes about as many files there as a daytime compaction starts at, whose updates would take that work.
+            ("AMPUP_MEMORY_COMPACT", "off"),
         ] {
             std::env::set_var(k, v);
         }
