@@ -9335,17 +9335,20 @@ async fn a_deleted_org_leaves_no_text_of_a_write_under_way() {
         assert_eq!(left(tag), Vec::<PathBuf>::new(), "{tag}");
     }
 
-    // A server that still has the deleted org's tables asks for its first save to the new one again.
-    let resent = async |tag: &str| {
-        if let Err(e) = save(&writer, &acme, tag).await {
-            assert!(format!("{e:#}").contains("Send it again"), "{e:#}");
-            save(&writer, &acme, tag).await.unwrap();
+    // A server that still has the deleted org's tables asks for a save to the new one again, until it reads the
+    // directory again (`AMPUP_MEMORY_MAX_STALENESS_MS`).
+    let resent = async |s: &Store, tag: &str| {
+        let began = Instant::now();
+        while let Err(e) = save(s, &acme, tag).await {
+            let again = format!("{e:#}").contains("Send it again");
+            assert!(again && began.elapsed() < Duration::from_secs(10), "{e:#}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
 
     // Made again while a write is held: refused, and the new org keeps its own copy of the same text.
     change(make("acme")).await.unwrap();
-    resent("xqsecond").await;
+    resent(&writer, "xqsecond").await;
     let write = begin(&["xqshared", "xqalone"]);
     held(&write).await;
     change(delete("acme")).await.unwrap();
@@ -9371,7 +9374,7 @@ async fn a_deleted_org_leaves_no_text_of_a_write_under_way() {
     // Made again just as a write that failed asks whether the tables are gone, the second time, which is for its text:
     // the new org's copy of it stays.
     change(make("acme")).await.unwrap();
-    resent("xqthird").await;
+    resent(&writer, "xqthird").await;
     let write = begin(&["xqraced"]);
     held(&write).await;
     change(delete("acme")).await.unwrap();
@@ -9382,7 +9385,7 @@ async fn a_deleted_org_leaves_no_text_of_a_write_under_way() {
     go.send(()).unwrap();
     looked(again, write.abort_handle()).await;
     change(make("acme")).await.unwrap();
-    save(&store, &acme, "xqraced").await.unwrap();
+    resent(&store, "xqraced").await;
     last.send(()).unwrap();
     assert!(write.await.unwrap().is_err(), "saved to a deleted org");
     let id = note("xqraced").episode_id;
