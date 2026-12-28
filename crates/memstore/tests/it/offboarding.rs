@@ -4554,13 +4554,24 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "{:?}",
         in_files("xqheldsession")
     );
-    let again = remember(
-        s,
-        "?org=initech",
-        &ivy,
-        "xqafterclear a note after the clear",
-    )
-    .await;
+    // The server that still has the cleared org's tables asks for the save again, until it reads the directory again.
+    let save = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "remember_memory",
+        "arguments": {"source": "notes", "body": "xqafterclear a note after the clear", "for": "team"}}});
+    let began = Instant::now();
+    let again = loop {
+        let (_, raw) = post(&format!("{s}/mcp?org=initech"), &ivy, &save).await;
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        if v["result"]["_meta"]["send_again"] == true && began.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        let t = v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(t.contains("remembered in"), "{raw}");
+        let id = t.split("episode ").nth(1).and_then(|t| t.split(',').next());
+        break id.unwrap().to_string();
+    };
     until(
         s,
         "?org=initech",
