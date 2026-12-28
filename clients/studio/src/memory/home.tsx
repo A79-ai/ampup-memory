@@ -556,6 +556,16 @@ export function Home({
     review.dream(sel, { status: "applied", since, limit: 1 }),
   );
   const dream = !(admin && can.review) ? undefined : one ? (one.dream ?? undefined) : dreamGot.data;
+  // The skills the dream revised that wait on an admin, which Org review counts beside the dream's decisions: only how
+  // many. Its own read, not a Home part; an engine before the skills list's paging answers no count, and the row is
+  // left out.
+  const revisionsGot = useGot(
+    key,
+    admin && can.review,
+    () => call<{ attention_total?: number }>(sel, "skills", { op: "list", attention: true, limit: 1 }),
+    "revisions",
+  );
+  const revisions = admin && can.review ? revisionsGot.data?.attention_total : undefined;
 
   const count = (name: string) => counts?.[name] ?? 0;
   // Empty only once counted: a folder the server is still counting has no count, and never reads as 0.
@@ -649,6 +659,15 @@ export function Home({
       n: dream.counts.waiting,
       one: "dream decision waits for the org's review",
       many: "dream decisions wait for the org's review",
+    },
+    revisions !== undefined && {
+      key: "revisions",
+      short: ["skill revision", "skill revisions"],
+      // Org review lists them beside the dream's decisions, each with a way to its review on the Skills page.
+      href: href({ kind: "review" }, { tab: "org" }),
+      n: revisions,
+      one: "skill revision waits for the org's review",
+      many: "skill revisions wait for the org's review",
     },
     conflicts !== undefined && {
       key: "conflicts",
