@@ -167,6 +167,12 @@ const AHEAD_WAIT: Duration = Duration::from_secs(5);
 /// reads at once on staging just after a start, 14-23 s each, beside the pages being opened). A part that takes longer
 /// than this doesn't hold the turns.
 const LEFT_WAIT: Duration = Duration::from_secs(20);
+/// How long a server that just started puts off the next answer no one asked for while a page's reads are under way
+/// ([`crate::priority::under_way`]). The first page opened after a start is what has the listed readers watched
+/// ([`super::home_readers`]), and a loop's pause ([`crate::priority::pause_for_reads`]) ends well before that
+/// page's reads do: the first reader's set of reads was then worked out beside the page's own. At most this long for
+/// each, so a server always answering someone still gets to them.
+const START_PUT_OFF: Duration = Duration::from_secs(20);
 /// How many memories' answers are worked out at once, across the server.
 const AT_ONCE: usize = 1;
 /// How old a reader's kept answer may be and still answer an ask at once, while memory lost nothing since it was
@@ -1187,6 +1193,8 @@ pub(super) async fn prime(
 /// kept, [`COLD_PER_RUN`] of those at once, the latest to ask first, a run every [`COLD_EVERY`].
 /// A run's turns are held until what it started has ended ([`LEFT_WAIT`] at most).
 async fn ahead_loop(ns: String) {
+    // Since when the next answer no one asked for is put off ([`START_PUT_OFF`]).
+    let mut put_off: Option<std::time::Instant> = None;
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
         // Not while memory is short (`crate::running::shed`): the next look works them out.
@@ -1236,16 +1244,25 @@ async fn ahead_loop(ns: String) {
         // change here drops every reader's answer at once, and each visit until theirs is worked out again works
         // its parts out itself. Up to [`COLD_PER_RUN`] of them at once.
         let cold_run = readers[0].0;
+        // Not asked for here, and never worked out here: this server just started, and its warm-up works them out too.
+        let starting = cold_run && !readers[0].2.lively() && readers[0].2.worked.is_none();
+        // After the page being opened, not beside it: looked at again at the next look.
+        if starting && crate::priority::under_way() > 0 {
+            let since = *put_off.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() < START_PUT_OFF {
+                continue;
+            }
+        }
         let (gap, per_run) = match cold_run {
-            // Not asked for here, and never worked out here: this server just started, and its warm-up works them out
-            // too. One at a time, beside the pages being opened.
-            true if !readers[0].2.lively() && readers[0].2.worked.is_none() => (COLD_EVERY, 1),
+            // One at a time, beside the pages being opened.
+            true if starting => (COLD_EVERY, 1),
             true => (COLD_EVERY, COLD_PER_RUN),
             false => (RUN_EVERY, PER_RUN),
         };
         let Some(before) = run_due(&org, gap) else {
             continue;
         };
+        put_off = None;
         // The list of recently primed readers can also trigger this loop. Share the same heavy
         // turn so it doesn't build a second batch of cold pages alongside the startup job.
         let _heavy = crate::priority::heavy_turn().await;
