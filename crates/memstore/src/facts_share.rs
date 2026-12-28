@@ -84,6 +84,16 @@ pub fn is_source(source: &str) -> bool {
         .is_some_and(|r| r.starts_with(':'))
 }
 
+/// Whether `f`, which cites the org fact's episode of `source` ([`source`]) first, is of the predicate it was written
+/// for: the org fact itself, or a merge's copy of it. A name the dream gave the entity rests on every source it was
+/// shown, that episode among them, and says nothing of who backs it.
+fn of_its_own(source: &str, f: &Fact) -> bool {
+    // The source's last part: a schema's predicates hold no colon, though an entity may.
+    source
+        .rsplit_once(':')
+        .is_some_and(|(_, p)| *p == *f.predicate)
+}
+
 /// One subject waiting for the model: its key, its candidate facts (newest first) and what it looks like now.
 type Pending<'a> = ((&'a str, &'a str), Vec<&'a Backer>, u64);
 
@@ -398,11 +408,23 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
     // Ending, before anything new: an org fact fewer than n people still back ends for everyone, all in this
     // pass. One the share ended comes back once n people back it again; one an admin undid, or someone deleted,
     // never does.
-    let lost: Vec<String> = standing
+    // An episode is judged once, by the facts of its own on it ([`of_its_own`]): n people back every one, and there
+    // is one. Judged by each fact citing it, one with a name beside the org fact ended for the name, came back for the
+    // org fact, and so on at every pass that read anything new, each a change of what everyone reads.
+    let mut held: HashMap<&str, bool> = HashMap::new();
+    for (id, f) in standing.iter().chain(&gone) {
+        if episodes.get(id).is_some_and(|e| of_its_own(&e.source, f)) {
+            *held.entry(id).or_insert(true) &= backing(f) >= n;
+        }
+    }
+    let held = |id: &str| held.get(id) == Some(&true);
+    let mut lost: Vec<String> = standing
         .iter()
-        .filter(|(_, f)| backing(f) < n)
+        .filter(|(id, _)| !held(id))
         .map(|(id, _)| id.to_string())
         .collect();
+    lost.sort();
+    lost.dedup();
     let gone_ids: HashSet<String> = gone.iter().map(|(id, _)| id.to_string()).collect();
     let unbacked: HashSet<String> = store
         .episode_changers(scope, &gone_ids)
@@ -413,7 +435,7 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
         .collect();
     let mut regained: Vec<String> = gone
         .iter()
-        .filter(|(id, f)| unbacked.contains(*id) && backing(f) >= n)
+        .filter(|(id, _)| unbacked.contains(*id) && held(id))
         .map(|(id, _)| id.to_string())
         .collect();
     regained.sort();
@@ -441,8 +463,16 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
         } else {
             "the org doesn't share facts".to_string()
         };
+        // How many facts cite them, and how many of those are their own: which kind ended them, no content.
+        let on_them = |(id, _): &&(&str, &Fact)| lost.iter().any(|l| l == id);
+        let cited = standing.iter().filter(on_them).count();
+        let own = standing
+            .iter()
+            .filter(on_them)
+            .filter(|(id, f)| episodes.get(id).is_some_and(|e| of_its_own(&e.source, f)))
+            .count();
         eprintln!(
-            "facts_share: share in {scope}: {} org facts ended, {why}",
+            "facts_share: share in {scope}: {} org facts ended ({cited} facts cite them, {own} their own), {why}",
             lost.len()
         );
     }

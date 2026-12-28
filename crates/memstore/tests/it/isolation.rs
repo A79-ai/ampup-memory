@@ -11368,7 +11368,9 @@ pub(crate) async fn chat_stand_in(answer: fn(&str) -> String) -> String {
 /// count); all three say a contact's title (`xcontacttitle`), which no `share` predicate holds. The stand-in model
 /// groups everything together, planted words and all. Sam, who said nothing, reads the shared command and nothing
 /// else: by search (as a fact and as passages), and by the org fact's episode, which holds the sentence alone. No
-/// session is readable by him. Once Ana forgets her session, the next pass ends the org fact for everyone.
+/// session is readable by him. Once Ana forgets her session, the next pass ends the org fact for everyone. An org
+/// fact's episode that a name of the repository cites too stays everyone's; one that also holds a value of the same
+/// predicate too few people show ends, and doesn't come back while it does.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
     if !crate::own_process("isolation::an_org_fact_holds_only_what_enough_peoples_memories_show") {
@@ -11626,6 +11628,87 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
         !answer.contains(SENTENCE),
         "the org fact outlived Ana's forget: {answer}"
     );
+    // Ana says it again, in another session, and it comes back for everyone.
+    let said_again = async |user: &str, id: &str, says: &[(&str, &str, &str)]| {
+        let (ep, facts) = session(user, id, says);
+        store
+            .commit(&acme, "extract", std::slice::from_ref(&ep), &facts)
+            .await
+            .unwrap();
+    };
+    let everyones = async || {
+        let vis = Store::new(catalog.clone())
+            .visibility(&acme, memstore::MAIN)
+            .await
+            .unwrap();
+        vis.acls[&org_ep] == ["*"]
+    };
+    said_again("ana@acme.com", "s-ana-again", &[shared]).await;
+    pass().await;
+    assert!(everyones().await, "three people say it again");
+    // A name the dream gives the repository cites that episode too, and no one's memory shows it: the org fact stays
+    // everyone's, pass after pass. Each pass reads something new, or it would end before it looked. It ended for the
+    // name and came back for the org fact, in turn.
+    let beside = async |predicate: &str, value: &str| {
+        let mut f = Fact::new("repo:acme/api", predicate, value);
+        f.source_episodes = vec![org_ep.as_str().into()].into();
+        store
+            .commit(&acme, "extract", &[], std::slice::from_ref(&f))
+            .await
+            .unwrap();
+        f.fact_id
+    };
+    let ends = async |ids: Vec<memstore::FactId>| {
+        // The engine's own record, as an ending cites.
+        let body = format!("{ids:?}");
+        let record = Episode::sourced("dream:stand-in@s2", body.as_bytes(), &["*"]);
+        let ends: Vec<memstore::Closure> = ids
+            .into_iter()
+            .map(|fact_id| memstore::Closure {
+                fact_id,
+                valid_to: memstore::now_micros(),
+                episode_id: record.episode_id.clone(),
+            })
+            .collect();
+        store
+            .commit_derived(&acme, "extract", &[record], &[], &[], &ends)
+            .await
+            .unwrap();
+    };
+    beside("_alias", "the acme api").await;
+    for n in 0..3 {
+        said_again("ben@acme.com", &format!("s-ben-{n}"), &[shared]).await;
+        pass().await;
+        assert!(everyones().await, "ended for a name at pass {n}");
+    }
+    // One of its own predicate that no one's memory shows ends it, and it doesn't come back while that is there,
+    // though its own sentence still has three people behind it.
+    let unbacked = beside("command", "`make xunbackedcommand` deploys").await;
+    for n in 3..6 {
+        said_again("ben@acme.com", &format!("s-ben-{n}"), &[shared]).await;
+        pass().await;
+        assert!(!everyones().await, "back for everyone at pass {n}");
+    }
+    // That one ended, it comes back. Then its own sentence ends too: the name alone holds it for no one.
+    ends(vec![unbacked]).await;
+    said_again("ben@acme.com", "s-ben-6", &[shared]).await;
+    pass().await;
+    assert!(everyones().await, "its own sentence is backed, alone again");
+    let own: Vec<memstore::FactId> = store
+        .fact_rows(&acme.namespace())
+        .await
+        .unwrap()
+        .iter()
+        .filter(|(_, f)| f.value == *SENTENCE)
+        .map(|(_, f)| f.fact_id.clone())
+        .collect();
+    assert_eq!(own.len(), 1, "the org fact");
+    ends(own).await;
+    for n in 7..9 {
+        said_again("ben@acme.com", &format!("s-ben-{n}"), &[shared]).await;
+        pass().await;
+        assert!(!everyones().await, "held by a name at pass {n}");
+    }
 }
 
 /// A standing rule (`memstore::keep::from_rules`: what a person's graded requests asked always to be done, kept as a
