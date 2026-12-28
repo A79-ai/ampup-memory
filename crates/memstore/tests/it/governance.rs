@@ -2015,3 +2015,129 @@ async fn people_decide_over_their_own_notes_and_what_they_taught() {
     let (status, body) = e.call(&e.bob, ratify("work/ship", true)).await;
     assert_eq!(status, 200, "{body}");
 }
+
+/// Home's week holds a note until its reader loses it, also when they lose it while the week is worked out: a note
+/// forgotten, or its reader's access taken, before the week's state is read or before the week is kept, is in no
+/// answer given from then on, the one waited for included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_week_worked_out_while_a_note_is_lost_is_neither_kept_nor_answered() {
+    if !crate::own_process(
+        "governance::a_week_worked_out_while_a_note_is_lost_is_neither_kept_nor_answered",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (begun, made) = (dir.path().join("begun"), dir.path().join("made"));
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        let set = format!(
+            "pause_week_begun={};pause_week_made={}",
+            begun.display(),
+            made.display()
+        );
+        std::env::set_var("AMPUP_MEMORY_TEST", set);
+    };
+    let e = Env::start().await;
+    let ask = async |who: &str, path: &str, body: Value| -> Value {
+        let (status, answer) = post(&format!("{}/{path}?org=acme", e.url), who, &body).await;
+        assert_eq!(status, 200, "{path} {body}: {answer}");
+        serde_json::from_str(&answer).unwrap()
+    };
+    let mine = async |source: &str| {
+        let note =
+            json!({"source": source, "body": format!("{source} ships on Fridays"), "mine": true});
+        ask(&e.carol, "remember", note).await["episode_id"].clone()
+    };
+    let home = json!({"op": "home", "parts": ["week"]});
+    // How many records her week's sources count: none while it is still worked out.
+    let count = |answer: &str| -> Option<u64> {
+        let v: Value = serde_json::from_str(answer).unwrap();
+        let sources = v["sources"].as_array()?;
+        Some(sources.iter().filter_map(|s| s["count"].as_u64()).sum())
+    };
+    for (n, (hold, forgotten)) in [
+        (&begun, true),
+        (&made, true),
+        (&begun, false),
+        (&made, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = format!("{} forgotten={forgotten}", hold.display());
+        let name = format!("xqlost{n}");
+        let other = mine(&format!("other{n}:note")).await;
+        let note = match forgotten {
+            true => mine(&format!("{name}:note")).await,
+            false => {
+                let note = Episode::sourced(
+                    &format!("{name}:note"),
+                    b"The release waits for the audit",
+                    &["user:carol@acme.com", "user:alice@acme.com"],
+                );
+                let id = json!(note.episode_id);
+                e.store
+                    .commit(&e.scope, "seed", &[note], &[])
+                    .await
+                    .unwrap();
+                id
+            }
+        };
+        // The control: her week counts both, at once, as a loss has it worked out afresh.
+        let third = mine(&format!("third{n}:note")).await;
+        ask(&e.carol, "forget", json!({"episode_id": third})).await;
+        let start = Instant::now();
+        loop {
+            let answer = ask(&e.carol, "browse", home.clone()).await.to_string();
+            if count(&answer) == Some(2) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{case}: never both in her week: {answer}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        // No week kept so far is answered past a loss, so her next ask has one worked out, held where the case says.
+        std::fs::write(hold, "").unwrap();
+        ask(&e.carol, "forget", json!({"episode_id": other})).await;
+        let (url, carol, body) = (e.url.clone(), e.carol.clone(), home.clone());
+        let waiting =
+            tokio::spawn(
+                async move { post(&format!("{url}/browse?org=acme"), &carol, &body).await },
+            );
+        let reached = hold.with_extension("reached");
+        let start = Instant::now();
+        while !reached.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{case}: no week begun"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The one begun may be a loop's: hers gets there too.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        match forgotten {
+            true => ask(&e.carol, "forget", json!({"episode_id": note})).await,
+            false => {
+                let change = json!({"episode_id": note, "acl": ["user:alice@acme.com"]});
+                ask(&e.alice, "acl", change).await
+            }
+        };
+        std::fs::remove_file(hold).unwrap();
+        std::fs::remove_file(&reached).unwrap();
+        let (status, answer) = waiting.await.unwrap();
+        assert_eq!(status, 200, "{case}: {answer}");
+        assert_eq!(
+            count(&answer),
+            Some(0),
+            "{case}, the ask that waited: {answer}"
+        );
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            let answer = ask(&e.carol, "browse", home.clone()).await.to_string();
+            assert_eq!(count(&answer), Some(0), "{case}, a later ask: {answer}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
