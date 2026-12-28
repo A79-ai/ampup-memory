@@ -411,6 +411,7 @@ settings! {
     MAINTAIN_SECS = "AMPUP_MEMORY_MAINTAIN_SECS": u64, whole(), Some(600), plain, "How often old table snapshots are expired; 0 stops that, every compaction and the scheduled purge.";
     MAINTAIN_WINDOW = "AMPUP_MEMORY_MAINTAIN_WINDOW": String, TEXT, None, plain, "When the nightly rewrites run: HH:MM-HH:MM and a time zone, always or off.";
     PURGE_GRACE = "AMPUP_MEMORY_PURGE_GRACE": Duration, SPAN, Some(Duration::from_secs(7 * 86_400)), plain, "How long deleted or aged-out memory stays hidden before a scheduled purge erases it.";
+    PURGE_FORGOTTEN = "AMPUP_MEMORY_PURGE_FORGOTTEN": bool, SWITCH, Some(false), plain, "Whether a purge also erases the text of what people forgot themselves.";
     DELETE_UNNAMED_FILES = "AMPUP_MEMORY_DELETE_UNNAMED_FILES": bool, SWITCH, Some(false), plain, "Whether the nightly window deletes files older than 7 days that no table names.";
     PURGE_TEAM_LEFTOVERS = "AMPUP_MEMORY_PURGE_TEAM_LEFTOVERS": bool, SWITCH, Some(false), plain, "Whether the nightly window deletes what is under a purged team's name with no purge of it recorded as under way.";
     // Server.

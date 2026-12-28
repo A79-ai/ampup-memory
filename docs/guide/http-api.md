@@ -309,7 +309,7 @@ What was learned from the conversation stays: advice, and the notes its author a
 from their messages. A fact that cites only its records goes with them, and so does one that cites anything else too, since
 a fact is read only by who may read all it cites. `forget_memory` forgets a note or a fact. The next purge
 (`purge_retracted`, or the nightly one) deletes the text of a conversation forgotten whole and its sessions' rows from
-storage.
+storage, and with `AMPUP_MEMORY_PURGE_FORGOTTEN=on` that of single messages and notes forgotten too.
 
 ### What it learned: `/lessons`
 
@@ -516,8 +516,8 @@ as if it didn't exist.
   deleted. Its files may hold some of the text until they are deleted too. No search shows erased text from it. A server deletes it at its
   next index round (every 5 minutes) and builds it again at the round after; until then, about 8 minutes and longer for a
   large memory, searches read the tables and may be partial. Nothing has to be run again unless no server is running, and
-  running it again is safe. From a purge it also has `left_for_later` where records were written again as it ran: those
-  stay stored and hidden, and a later purge takes them.
+  running it again is safe. From a purge it also has `left_for_later` where records were written again as it ran, or
+  their text was stored within the last hour: those stay stored and hidden, and a later purge takes them.
 
 ### Counting what authors forgot
 
@@ -532,8 +532,10 @@ noted as any other `/admin` call is), and answers numbers only: no id, name or t
 - `kept`: what no one may read either and isn't in `forgotten`, by why: `session_mark` (says that a conversation was
   forgotten, and nothing of it), `server_note` (a note the server wrote from what its author typed), `last_block` (a
   block of messages with no later version), `trace_copy` (a copy sent as spans, not forgotten together with a record in
-  `forgotten`), `by_server`, `by_other` (hidden by the server, or by someone else than its author), `unclear` (its
-  versions don't agree on who hid it).
+  `forgotten`), `by_server`, `by_other` (hidden by the server, or by someone else than its author), `waiting` (a new
+  version waits for an owner's approval), `hidden` (sent for no one to read, or withdrawn), `owned_scope` and `cant_tell`
+  (nothing says whether it was forgotten or a new version waits, in a memory that has or had owners, or where that can't
+  be told), `unclear` (its versions don't agree on who hid it).
 - `no_text`: records no one may read whose text isn't stored. `facts` and `facts_last_7_days`: single facts forgotten
   whose row is stored; `sentences`, the sentences saved with them. `log_rows`: rows of the answer log that cite a record
   in `forgotten`, or that a later row of the same session replaces.
@@ -541,7 +543,10 @@ noted as any other `/admin` call is), and answers numbers only: no id, name or t
   time, and up to seven tables read whole or in part, so run it when the server is quiet.
 
 `not_counted` says in words what the numbers leave out: a person's profile versions that name a forgotten record, since
-only their text says so, and which records are hidden while an owner's approval is waited for, since their rows don't.
+only their text says so.
+
+With `AMPUP_MEMORY_PURGE_FORGOTTEN=on` a purge erases what `forgotten` counts
+([Deletion](security-model.md#deletion)), and nothing of `kept`.
 
 What a purge takes already (deleted at its source, past its retention, or of a conversation forgotten whole) isn't
 counted. A memory that can't be read whole is an error, never a smaller number.

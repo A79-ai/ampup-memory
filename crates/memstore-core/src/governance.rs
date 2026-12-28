@@ -627,6 +627,14 @@ pub(crate) struct Names {
     pub entity: Option<String>,
 }
 
+/// Whether the event `body` gives an entity an owner, or takes one's away.
+pub(crate) fn of_owner(body: &str) -> bool {
+    matches!(
+        serde_json::from_str(body),
+        Ok(Event::Owner { .. } | Event::OwnerRemoved { .. })
+    )
+}
+
 pub(crate) fn names(body: &str) -> Option<Names> {
     Some(match serde_json::from_str::<Event>(body).ok()? {
         Event::Owner { user, entity } => Names {

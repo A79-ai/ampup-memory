@@ -10622,13 +10622,28 @@ async fn a_record_past_its_retention_sent_again_while_a_purge_runs_is_kept_whole
         ("night", true),
         ("night", false),
     ];
-    let runs = cases.map(|(how, new_time)| tokio::spawn(past_its_retention(how, new_time)));
+    let runs = cases.map(|(how, new_time)| tokio::spawn(past_its_retention(how, new_time, false)));
     for run in runs {
         run.await.unwrap();
     }
 }
 
-async fn past_its_retention(how: &'static str, new_time: bool) {
+/// So is one its author forgot and saves again while a purge erases its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_record_saved_again_while_its_text_is_erased_is_kept_whole() {
+    if !crate::own_process(
+        "offboarding::a_forgotten_record_saved_again_while_its_text_is_erased_is_kept_whole",
+    ) {
+        return;
+    }
+    // SAFETY: this test runs in a process of its own (`own_process`).
+    unsafe { std::env::set_var("AMPUP_MEMORY_PURGE_FORGOTTEN", "on") };
+    for how in ["purge", "night"] {
+        Box::pin(past_its_retention(how, true, true)).await;
+    }
+}
+
+async fn past_its_retention(how: &'static str, new_time: bool, forgotten: bool) {
     let dir = tempfile::tempdir().unwrap();
     let warehouse = dir.path().join("warehouse");
     std::fs::create_dir_all(&warehouse).unwrap();
@@ -10659,13 +10674,23 @@ async fn past_its_retention(how: &'static str, new_time: bool) {
         .chain((1..).map(|n| (memstore::EPISODES, n)));
     for (before, nth) in points {
         let what = format!("{how}, new time {new_time}, sent again before {before} {nth}");
-        let mut again = Episode::new("old:aged", format!("xqagain {what}").as_bytes(), &["*"]);
+        let source = match forgotten {
+            true => "mcp:remember_memory:test:aged",
+            false => "old:aged",
+        };
+        let mut again = Episode::new(source, format!("xqagain {what}").as_bytes(), &["*"]);
         let mut old = again.clone();
-        old.occurred_at -= 60 * 86_400_000_000;
+        if !forgotten {
+            old.occurred_at -= 60 * 86_400_000_000;
+        }
         if !new_time {
             again = old.clone();
         }
         with_fact_and_span(&plain, &old, "xqagainfirst").await;
+        if forgotten {
+            let went = plain.forget(&acme, "test", &old.episode_id, |_| true).await;
+            assert!(went.unwrap());
+        }
         if before == "their commit" {
             // One that goes, so the episodes' rewrite has something to commit.
             let goes = Episode::new("goes", format!("xqagain goes {what}").as_bytes(), &["*"]);
@@ -10705,12 +10730,17 @@ async fn past_its_retention(how: &'static str, new_time: bool) {
                         .unwrap();
                 }
                 let plan = plan.unwrap();
-                assert_eq!(plan.left(), 0, "{what}");
+                // One its author forgot, whole again with every row of it, is counted as left.
+                assert!(plan.left() <= usize::from(forgotten), "{what}");
                 plan.counts.left_for_later
             }
         };
         let sent = own.resends.lock().unwrap().take().unwrap().times == 0;
-        assert_eq!(waits, usize::from(sent && !new_time), "{what}");
+        // Of what its author forgot, one saved again just then may wait: it was, or it wasn't yet.
+        assert!(
+            waits == usize::from(sent && !new_time) || (forgotten && sent && waits == 1),
+            "{what}: {waits}"
+        );
         let first = || files_with(&warehouse, "xqagainfirstfact");
         assert_eq!(first(), Vec::<PathBuf>::new(), "{what}");
         // The purge after the hour takes the old one and leaves the new.
@@ -10721,7 +10751,8 @@ async fn past_its_retention(how: &'static str, new_time: bool) {
             }
             let fresh = Store::new(catalog.clone());
             let current = fresh.current_episodes(&acme).await.unwrap();
-            let current = current.contains_key(&old.episode_id);
+            let current =
+                (current.get(&old.episode_id)).is_some_and(|e| e.acl != [memstore::FORGOTTEN]);
             assert_eq!(current, sent && new_time, "{what}, later {later}");
             if current {
                 let text = fresh.episode_body(&acme, &bob, &old.episode_id).await;
@@ -14547,6 +14578,11 @@ async fn what_authors_forgot_is_counted_without_opening_or_changing_anything() {
         let n = store.change_acl(scope, by, &of, &no_one).await.unwrap();
         assert_eq!(n, 1);
     };
+    // Forgotten by her.
+    let forget = async |scope: &Scope, e: &Episode| {
+        let went = store.forget(scope, carol, &e.episode_id, |_| true).await;
+        assert!(went.unwrap());
+    };
     let block = |n: u64| format!("transcripts/claude-code/s1/t{n:010}");
     let said = hers("memstore:transcript:claude-code::s1");
 
@@ -14560,18 +14596,18 @@ async fn what_authors_forgot_is_counted_without_opening_or_changing_anything() {
     let went = store.forget_with(&acme, carol, &note.episode_id, &theirs, &also);
     assert_eq!(went.await.unwrap(), Some(vec![true]));
     let session = save(&acme, &hers("memstore:session:s1"), None, "xqsession").await;
-    hide(&acme, carol, &session).await;
+    forget(&acme, &session).await;
     let old = save(&acme, &said, Some(&block(1)), "xqblockold").await;
     save(&acme, &said, Some(&block(1)), "xqblocknew").await;
-    hide(&acme, carol, &old).await;
+    forget(&acme, &old).await;
     // Kept: a block nothing stands in for, a copy forgotten alone, a note the server wrote, and what someone else or
     // the server hid, under her name or its own.
     let last = save(&acme, &said, Some(&block(101)), "xqblocklast").await;
-    hide(&acme, carol, &last).await;
+    forget(&acme, &last).await;
     let alone = save(&acme, "otel:claude-code:s1:b", None, "xqcopyalone").await;
-    hide(&acme, carol, &alone).await;
+    forget(&acme, &alone).await;
     let kept = save(&acme, &hers("keep:work:pricing"), None, "xqkeptnote").await;
-    hide(&acme, carol, &kept).await;
+    forget(&acme, &kept).await;
     let other = save(&acme, &hers("notes"), None, "xqbyalice").await;
     hide(&acme, "alice@acme.com", &other).await;
     let about = save(&acme, &hers("memstore:about"), None, "xqabout").await;
@@ -14579,6 +14615,9 @@ async fn what_authors_forgot_is_counted_without_opening_or_changing_anything() {
     let shared = "mcp:remember_memory:memstore:memstore:shared";
     let shared = save(&acme, shared, None, "xqsharednote").await;
     hide(&acme, "memstore", &shared).await;
+    // Hidden by her with nothing to say that it was a forget.
+    let unsaid = save(&acme, &hers("notes"), None, "xqunsaid").await;
+    hide(&acme, carol, &unsaid).await;
     // Its rows and the ledger say two things.
     let unclear = save(&acme, &hers("notes"), None, "xqunclear").await;
     let mut ahead = unclear.clone();
@@ -14603,7 +14642,7 @@ async fn what_authors_forgot_is_counted_without_opening_or_changing_anything() {
     let readers = [format!("user:{carol}")];
     store.change_acl(&acme, "ops", &of, &readers).await.unwrap();
     let deleted = save(&acme, &hers("notes"), None, "xqdeleted").await;
-    hide(&acme, carol, &deleted).await;
+    forget(&acme, &deleted).await;
     let of = AclTarget::Episode(deleted.episode_id.clone());
     store.retract_episodes(&acme, "test", &of).await.unwrap();
     let reads = save(&acme, &hers("notes"), None, "xqreads").await;
@@ -14616,7 +14655,7 @@ async fn what_authors_forgot_is_counted_without_opening_or_changing_anything() {
     forgot.await.unwrap();
     // The team's own.
     let theirs = save(&team, &hers("notes"), None, "xqteamnote").await;
-    hide(&team, carol, &theirs).await;
+    forget(&team, &theirs).await;
     // The log: a row that cites the note, one a later row of its session stands in for, and that one.
     let log = async |id: &str, cites: &str, replaces: &str| {
         let ns = acme.namespace();
@@ -14685,7 +14724,7 @@ async fn what_authors_forgot_is_counted_without_opening_or_changing_anything() {
         own["kept"],
         json!({"last_block": sum(&["xqblocklast"]), "trace_copy": sum(&["xqcopyalone"]),
                "server_note": sum(&["xqkeptnote"]), "by_other": sum(&["xqbyalice"]),
-               "by_server": sum(&["xqabout", "xqsharednote"]), "unclear": sum(&["xqunclear"]),
+               "by_server": sum(&["xqabout", "xqsharednote"]), "unclear": sum(&["xqunclear"]), "hidden": sum(&["xqunsaid"]),
                "session_mark": sum(&["Its author forgot this session."])}),
     );
     let n = |k: &str| own[k].as_u64().unwrap();
@@ -14695,7 +14734,7 @@ async fn what_authors_forgot_is_counted_without_opening_or_changing_anything() {
         "{own}"
     );
     assert_eq!(teams["forgotten"], sum(&["xqteamnote"]), "{teams}");
-    assert_eq!(counted["not_counted"].as_array().unwrap().len(), 2);
+    assert_eq!(counted["not_counted"].as_array().unwrap().len(), 1);
     let said = counted.to_string();
     for word in ["xq", "carol", "alice", "remember", "transcripts"] {
         assert!(!said.contains(word), "{word}: {said}");
@@ -14704,4 +14743,240 @@ async fn what_authors_forgot_is_counted_without_opening_or_changing_anything() {
     // The operator asks a server, and gets the same.
     let asked = admin(&url, json!({"op": "count_forgotten", "org": "acme"})).await;
     assert_eq!(asked["scopes"][0]["forgotten"], scopes[0]["forgotten"]);
+}
+
+/// Every row of `table` in `scope` that holds `word` in a text column, as its columns.
+async fn rows_saying(store: &Store, scope: &Scope, table: &str, word: &str) -> usize {
+    use arrow_array::Array as _;
+    let mut found = 0;
+    let rows = store.side_rows_now(&scope.namespace(), table).await;
+    for b in rows.unwrap().iter() {
+        for i in 0..b.num_rows() {
+            let says = b.columns().iter().any(|c| {
+                let c = c.as_any().downcast_ref::<arrow_array::StringArray>();
+                c.is_some_and(|c| !c.is_null(i) && c.value(i).contains(word))
+            });
+            found += usize::from(says);
+        }
+    }
+    found
+}
+
+/// A purge erases the text of what its author forgot, and what is drawn from it, only where it is switched on and nothing
+/// says otherwise. Stopped at any step it finishes when run again. The row that keeps the record out stays, and names
+/// nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_purge_erases_what_its_author_forgot_and_nothing_else() {
+    if !crate::own_process("offboarding::a_purge_erases_what_its_author_forgot_and_nothing_else") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let acme = Scope::org("acme").unwrap();
+    store.ensure_scope(&acme).await.unwrap();
+    let ns = acme.namespace();
+    let carol = "carol@acme.com";
+    let hers = |rest: &str| format!("mcp:remember_memory:{carol}:{rest}");
+    let made = |source: &str, doc: Option<&str>, text: &str| {
+        let mut e = Episode::sourced(source, text.as_bytes(), &["user:carol@acme.com"]);
+        if let Some(d) = doc {
+            e = e.version_of(d);
+        }
+        e
+    };
+    let save = async |e: &Episode| {
+        let one = std::slice::from_ref(e);
+        store.commit(&acme, carol, one, &[]).await.unwrap();
+    };
+    let forget = async |e: &Episode| {
+        let went = store.forget(&acme, carol, &e.episode_id, |_| true).await;
+        assert!(went.unwrap());
+    };
+    let block = |n: u64| format!("transcripts/claude-code/s1/t{n:010}");
+    let said = hers("memstore:transcript:claude-code::s1");
+
+    // Forgotten by her: a note and one more under the same name, a pasted text named by its first words, and a block of
+    // messages with a later version.
+    let mut note = made(&hers("xqname one"), Some("xqname document"), "xqgone note");
+    note.about = vec!["deal:xqname".into()];
+    let twin = made(&hers("xqname one"), Some("xqname document"), "xqgone twin");
+    let paste = made(
+        &hers("memstore:learn:paste:xqname words"),
+        None,
+        "xqgone paste",
+    );
+    let old = made(&said, Some(&block(1)), "xqgone block");
+    // And one she sent saying it is about what an erased one's row says.
+    let mut sent = made(&hers("xqname sent"), Some("xqname document"), "xqgone sent");
+    sent.about = vec![format!("memstore:erased:{}", uuid::Uuid::new_v4())];
+    let gone = [&note, &twin, &paste, &old, &sent];
+    for e in gone {
+        save(e).await;
+    }
+    save(&made(&said, Some(&block(1)), "xqstays block")).await;
+    let fact = Fact::new("deal:one", "says", "xqgone fact").from_episodes(&[&note]);
+    let one = std::slice::from_ref(&fact);
+    store.commit(&acme, "extractor", &[], one).await.unwrap();
+    for e in gone {
+        forget(e).await;
+    }
+    // Until a purge, an operator gives any of them back.
+    for e in [&note, &sent] {
+        let of = AclTarget::Episode(e.episode_id.clone());
+        let back = [format!("user:{carol}")];
+        let back = store.change_acl(&acme, "ops", &of, &back).await.unwrap();
+        assert_eq!(back, 1);
+        forget(e).await;
+    }
+    // Hidden, and not to be erased: the server's own note, a block nothing stands in for, one an operator hid, and one
+    // nothing shows to be a forget.
+    let kept = [
+        made(&hers("keep:work:pricing"), None, "xqstays kept"),
+        made(&said, Some(&block(101)), "xqstays last"),
+    ];
+    for e in &kept {
+        save(e).await;
+        forget(e).await;
+    }
+    for (by, text) in [("ops", "xqstays ops"), (carol, "xqstays unsaid")] {
+        let e = made(&hers("notes"), None, text);
+        save(&e).await;
+        let of = AclTarget::Episode(e.episode_id.clone());
+        let no_one = [memstore::FORGOTTEN.to_string()];
+        assert_eq!(store.change_acl(&acme, by, &of, &no_one).await.unwrap(), 1);
+    }
+    // Read by her still, but one fact of it she forgot.
+    let read = made(&hers("notes"), None, "xqstays read");
+    save(&read).await;
+    let single = Fact::new("deal:two", "says", "xqgone single").from_episodes(&[&read]);
+    let one = std::slice::from_ref(&single);
+    store.commit(&acme, "extractor", &[], one).await.unwrap();
+    let sentence = Some("xqstays sentence");
+    let forgot = store.forget_fact(&acme, carol, &single.fact_id, sentence);
+    forgot.await.unwrap();
+
+    let stays = ["block", "kept", "last", "ops", "unsaid", "read"].map(|w| format!("xqstays {w}"));
+    let texts = |word: &str| {
+        let bodies = |p: &PathBuf| p.parent().is_some_and(|d| d.ends_with("bodies"));
+        files_with(dir.path(), word)
+            .into_iter()
+            .filter(|p| bodies(p))
+            .count()
+    };
+    let names = async || {
+        let mut n = 0;
+        for word in ["xqname", "xqgone"] {
+            for table in [memstore::EPISODES, memstore::FACTS] {
+                n += rows_saying(&store, &acme, table, word).await;
+            }
+        }
+        n
+    };
+    let set = |k: &str, v: &str| {
+        // SAFETY: this test runs in a process of its own (`own_process`).
+        unsafe { std::env::set_var(k, v) };
+    };
+    let now = || Store::new(store.catalog()).with_index_base(store.index_base().to_string());
+    let named = names().await;
+
+    // Off, a purge takes none of it; on, none put within the hour.
+    let done = now().purge_retracted_in(&ns).await.unwrap();
+    assert_eq!((done.episodes, done.left_for_later), (0, 0));
+    assert_eq!((texts("xqgone"), names().await), (5, named));
+    set("AMPUP_MEMORY_PURGE_FORGOTTEN", "on");
+    let done = now().purge_retracted_in(&ns).await.unwrap();
+    assert_eq!((done.episodes, done.left_for_later), (0, 5), "put just now");
+    assert_eq!(texts("xqgone"), 5);
+    let then = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    for p in tree(dir.path()).into_keys() {
+        if p.parent().is_some_and(|d| d.ends_with("bodies")) {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(then).unwrap();
+        }
+    }
+    // Nor by night, before the grace is over.
+    let plan = now().purge_plan(&acme, Duration::from_secs(86_400)).await;
+    assert!(plan.unwrap().is_none());
+
+    // Stopped before the rows are emptied, and before the texts go.
+    set("AMPUP_MEMORY_TEST", "stop_before_rewrite=episodes");
+    now().purge_retracted_in(&ns).await.unwrap_err();
+    assert_eq!(texts("xqgone"), 5, "a text went before its row");
+    set("AMPUP_MEMORY_TEST", "stop_before_texts=1");
+    now().purge_retracted_in(&ns).await.unwrap_err();
+    assert_eq!((texts("xqgone"), names().await), (5, 0));
+    let of = AclTarget::Episode(note.episode_id.clone());
+    let back = [format!("user:{carol}")];
+    let back = now().change_acl(&acme, "ops", &of, &back).await.unwrap();
+    assert_eq!(back, 0, "given back half erased");
+    // Deleted by its source just then: that covers it, whatever its row says by now.
+    let of = AclTarget::Source(note.source.clone());
+    now().retract_episodes(&acme, "test", &of).await.unwrap();
+    // And stopped once more when the texts are gone, before anything says so.
+    set("AMPUP_MEMORY_TEST", "stop_after_texts=1");
+    now().purge_retracted_in(&ns).await.unwrap_err();
+    assert_eq!(texts("xqgone"), 0);
+    set("AMPUP_MEMORY_TEST", "");
+    now().purge_retracted_in(&ns).await.unwrap();
+    let left = files_with(dir.path(), "xqgone");
+    assert_eq!(left, Vec::<PathBuf>::new());
+    assert_eq!(names().await, 0);
+    for word in &stays {
+        assert_eq!(texts(word), 1, "{word} went");
+    }
+    let said = rows_saying(&store, &acme, memstore::QUOTES, "xqstays sentence").await;
+    assert_eq!(said, 1, "the sentence that hides the fact said again");
+    let done = now().purge_retracted_in(&ns).await.unwrap();
+    assert_eq!((done.episodes, done.left_for_later), (0, 0), "again");
+
+    // Each has the one row that says who forgot it, under a source of its own.
+    let ids = gone.map(|e| e.episode_id.clone()).into();
+    let by = now().episode_changers(&acme, &ids).await.unwrap();
+    assert_eq!(by.len(), 5);
+    assert!(by.values().all(|by| by == carol), "{by:?}");
+    let rows = now().current_episodes(&acme).await.unwrap();
+    let source = |e: &Episode| rows[&e.episode_id].source.clone();
+    assert_eq!(
+        source(&twin),
+        hers(&format!("memstore:erased:{}", twin.episode_id))
+    );
+    assert_ne!(source(&twin), source(&note));
+    assert_eq!(source(&old), old.source);
+
+    // Deleted by its source half erased, or once erased, the same note sent again stays out. Saved again with no delete,
+    // it is hers again.
+    let me = memstore::Principal::from_parts(carol.into(), vec![]);
+    let reads = async |s: &Store, e: &Episode| {
+        let vis = s.fresh_visibility(&acme, memstore::MAIN).await.unwrap();
+        vis.can_see_episode(&e.episode_id, &me)
+    };
+    save(&paste).await;
+    assert!(reads(&store, &paste).await && reads(&now(), &paste).await);
+    forget(&paste).await;
+    for e in [&note, &twin] {
+        save(e).await;
+        assert!(!reads(&store, e).await, "back after a delete");
+        assert!(!reads(&now(), e).await, "back after a delete, built whole");
+    }
+    // So does one whose source was deleted once before it was saved.
+    let before = made(&hers("xqlater"), None, "xqgone before");
+    save(&before).await;
+    let of = AclTarget::Source(before.source.clone());
+    now().retract_episodes(&acme, "test", &of).await.unwrap();
+    let one = made(&hers("xqlater"), None, "xqgone later");
+    save(&one).await;
+    assert!(reads(&now(), &one).await);
+    forget(&one).await;
+    let again = ["xqgone later", "xqgone paste"];
+    let body = again.iter().flat_map(|w| files_with(dir.path(), w));
+    for p in body.filter(|p| p.parent().is_some_and(|d| d.ends_with("bodies"))) {
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(then).unwrap();
+    }
+    now().purge_retracted_in(&ns).await.unwrap();
+    assert_eq!(again.map(texts), [0, 0], "forgotten again");
+    let of = AclTarget::Source(one.source.clone());
+    now().retract_episodes(&acme, "test", &of).await.unwrap();
+    save(&one).await;
+    assert!(!reads(&store, &one).await && !reads(&now(), &one).await);
 }

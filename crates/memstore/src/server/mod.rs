@@ -9777,7 +9777,8 @@ async fn handle(
         return Ok(match done {
             Ok(p) => reply(
                 StatusCode::OK,
-                json!({"pin": p.id, "scope": p.scope, "branch": p.branch, "heads": p.heads,
+                json!({"pin": p.id, "scope": p.scope, "branch": p.branch,
+                       "heads": crate::plain_commits(&p.heads),
                        "at": audit::rfc3339(p.at), "expires_at": audit::rfc3339(p.expires_at),
                        "until": audit::rfc3339(p.until), "released": p.released,
                        "read_with": format!("x-memstore-at: {}", p.id)}),

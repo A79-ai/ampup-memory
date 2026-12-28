@@ -959,7 +959,16 @@ impl Store {
         keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
     ) -> Result<usize> {
         Ok(self
-            .rewrite(ns, name, &mut |b, _| keep(b), false, None, None, &quiet)
+            .rewrite(
+                ns,
+                name,
+                &mut |b, _| keep(b),
+                None,
+                false,
+                None,
+                None,
+                &quiet,
+            )
             .await?
             .map_or(0, |r| r.removed))
     }
@@ -1003,6 +1012,7 @@ impl Store {
                 &scope.map_or(SYSTEM_NS.to_string(), Scope::namespace),
                 name,
                 &mut |b, _| keep_all(b),
+                None,
                 true,
                 Some(tail),
                 None,
@@ -1047,7 +1057,16 @@ impl Store {
         progress: Progress<'_>,
     ) -> Result<Option<Compacted>> {
         let Some(r) = self
-            .rewrite(ns, name, &mut |b, _| keep(b), true, None, None, progress)
+            .rewrite(
+                ns,
+                name,
+                &mut |b, _| keep(b),
+                None,
+                true,
+                None,
+                None,
+                progress,
+            )
             .await?
         else {
             return Ok(None);
@@ -1115,6 +1134,7 @@ impl Store {
         ns: &str,
         name: &str,
         keep: &mut Keep<'_>,
+        change: Option<&(Emptying, String)>,
         compact: bool,
         tail: Option<Tail>,
         mut cover: Option<Cover>,
@@ -1150,6 +1170,7 @@ impl Store {
                     .rewrite_pass(
                         &ident,
                         keep,
+                        change,
                         compact && pass == 0,
                         tail,
                         cover.as_mut(),
@@ -1231,16 +1252,19 @@ impl Store {
     /// With `tail` ([`Store::compact_tail`]), only the data files outside the base are read and replaced: the
     /// base's manifests are carried over as they are, like those appended since the read, but they are neither read
     /// nor counted as carried over, and the check after the commit reads only the snapshot's other files.
+    #[allow(clippy::too_many_arguments)]
     async fn rewrite_pass(
         &self,
         ident: &TableIdent,
         keep: &mut Keep<'_>,
+        change: Option<&(Emptying, String)>,
         compact: bool,
         tail: Option<Tail>,
         mut cover: Option<&mut Cover>,
         step: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<Option<Rewritten>> {
         use iceberg::spec::{ManifestContentType, ManifestStatus};
+        let (change, emptying) = (change.map(|c| &c.0), change.map(|c| c.1.as_str()));
         let table = self.load_fresh(ident).await?;
         let Some(read_at) = table.metadata().current_snapshot().cloned() else {
             return Ok(None);
@@ -1309,12 +1333,10 @@ impl Store {
         let mut masks: Vec<Option<BooleanArray>> = vec![None; tasks.len()];
         // Not a compaction: whether anything goes is found out first, by a read that writes nothing.
         if !compact
-            && stream_rows(&table, &tasks, &mut masks, keep, None)
+            && stream_rows(&table, &tasks, &mut masks, keep, change, None)
                 .await
                 .map_err(lost)?
-                .dropped
-                .rows
-                == 0
+                .same()
         {
             return Ok(None);
         }
@@ -1347,7 +1369,7 @@ impl Store {
             }
         };
         let (written, kept, removed) =
-            match write_rows(&table, &tasks, &mut masks, keep, &dir).await {
+            match write_rows(&table, &tasks, &mut masks, keep, change, &dir).await {
                 Ok(w) => w,
                 Err(e) => return Err(abandon(e).await),
             };
@@ -1531,6 +1553,7 @@ impl Store {
                     attempt,
                     replaced,
                     split.is_none(),
+                    emptying,
                 )
                 .await;
             let fresh = match outcome {
@@ -1593,6 +1616,7 @@ impl Store {
                 &scan_tasks(template.as_ref(), &late)?,
                 &mut vec![None; late.len()],
                 keep,
+                None,
                 None,
             )
             .await?;
@@ -1871,7 +1895,8 @@ impl Store {
     /// still `table`'s (a compare-and-set). The same commit takes the pass's pending name off and marks the table
     /// with a sweep file ([`SWEEP_PROP`]) naming every snapshot it replaces, for [`Store::sweep_rewrite`]. The
     /// snapshot names the rewrite ([`REWRITE_ID_PROP`]), the rows it dropped ([`ROWS_REMOVED_PROP`]) and, with
-    /// `kept_since`, since when the table lost no row ([`ROWS_KEPT_SINCE_PROP`]).
+    /// `kept_since`, since when the table lost no row ([`ROWS_KEPT_SINCE_PROP`]). `emptying` names the purge whose rows it
+    /// empties, on the table from this commit on ([`Store::emptying_names`]).
     ///
     /// iceberg-rust 0.10 has no overwrite action, and its commit types are private, so this is its fast append run
     /// on a copy of `table` whose current snapshot lists only `carried` (a manifest list written for it): the
@@ -1890,6 +1915,7 @@ impl Store {
         attempt: u32,
         (manifests, data): (Vec<String>, Vec<String>),
         whole: bool,
+        emptying: Option<&str>,
     ) -> Result<Replaced> {
         let io = table.file_io();
         let loc = table
@@ -1951,6 +1977,13 @@ impl Store {
                 chrono::Utc::now().timestamp_millis().to_string(),
             ),
             false => props,
+        };
+        let props = match emptying {
+            Some(name) => props.set(
+                name.into(),
+                chrono::Utc::now().timestamp_millis().to_string(),
+            ),
+            None => props,
         };
         let tx = props
             .remove(format!("{PENDING_PREFIX}{rewrite_id}"))
@@ -3043,6 +3076,7 @@ impl Store {
             released,
             left,
             unwritten,
+            forgot,
         } = self.picked_in(ns, std::time::Duration::ZERO).await?;
         self.mark_names(ns, names).await?;
         let waiting = released.waiting(&left);
@@ -3050,7 +3084,8 @@ impl Store {
         let facts = self
             .purgeable_lens_facts(ns, std::time::Duration::ZERO)
             .await?;
-        if gone.is_empty() && facts.is_empty() && sessions.is_empty() && !unwritten {
+        let nothing = gone.is_empty() && facts.is_empty() && sessions.is_empty() && !unwritten;
+        if nothing && forgot.is_empty() {
             // An earlier purge's rows went and its indexes didn't.
             dropping::finish_one(self, ns).await.map_err(left)?;
             return Ok(waiting);
@@ -3062,7 +3097,8 @@ impl Store {
                     .with_facts(facts)
                     .with_sessions(sessions)
                     .with_unwritten(unwritten)
-                    .releasing(released),
+                    .releasing(released)
+                    .forgetting(forgot),
                 &quiet,
             )
             .await
@@ -3146,8 +3182,8 @@ impl Store {
         }
         let files = self.logged_files(ns).await?;
         // Read fresh, not from a cached snapshot: a retraction committed just now is purged too.
-        let ledger = self.rows_now(SYSTEM_NS, LEDGER, None).await?;
-        let ledger = Ledger::from_batches(&ledger, ns);
+        let ledger_rows = self.rows_now(SYSTEM_NS, LEDGER, None).await?;
+        let ledger = Ledger::from_batches(&ledger_rows, ns);
         let committed = ledger.visible(MAIN);
         let times = ledger.times();
         let landed: HashSet<String> = times.keys().map(|c| c.to_string()).collect();
@@ -3158,6 +3194,11 @@ impl Store {
                 return Ok(vec![]);
             }
             self.rows_now(ns, name, None).await
+        };
+        // Before the episodes: the rows of a purge named by now are among those read next.
+        let stopped = match crate::settings::PURGE_FORGOTTEN.get() {
+            true => self.emptying_names(ns).await?,
+            false => vec![],
         };
         let (retractions, episodes) = (read(RETRACTIONS).await?, read(EPISODES).await?);
         let now = chrono::Utc::now().timestamp_micros();
@@ -3208,9 +3249,9 @@ impl Store {
         let mut again: HashSet<String> = again.into_keys().collect();
         again.extend(expired.into_iter().filter(|id| !gone.contains(id)));
         gone.extend(again.iter().cloned());
-        let due = due(&retractions, &episodes, &now_policy, &times, &again);
+        let mut due = due(&retractions, &episodes, &now_policy, &times, &again);
         // One whose body was put lately stays whole, for a later purge: a write of it may be under way.
-        let left = self.young_of(ns, due.keys().cloned().collect()).await?;
+        let mut left = self.young_of(ns, due.keys().cloned().collect()).await?;
         again.retain(|id| !left.contains(id));
         gone.retain(|id| !left.contains(id));
         // A person's profile version that names any of them goes with them (its lines hold their notes' words), as
@@ -3228,6 +3269,22 @@ impl Store {
         gone.retain(|id| !stored.contains(id) && !left.contains(id));
         let unwritten = self.logged_citing(ns, &gone).await?;
         again.retain(|id| stored.contains(id));
+        let mut forgot = forgotten::Due::default();
+        if crate::settings::PURGE_FORGOTTEN.get() {
+            forgot = self
+                .forgotten_due(
+                    ns,
+                    &ledger_rows,
+                    &episodes,
+                    &retractions,
+                    &retention,
+                    stopped,
+                    cutoff,
+                )
+                .await?;
+            due.extend(forgot.waiting.iter().map(|(id, at)| (id.clone(), *at)));
+            left.extend(forgot.waiting.keys().cloned());
+        }
         Ok(Picked {
             gone: stored,
             sessions,
@@ -3240,6 +3297,7 @@ impl Store {
             },
             left,
             unwritten,
+            forgot,
         })
     }
 
@@ -3579,11 +3637,16 @@ impl Store {
             released,
             left,
             unwritten,
+            forgot,
         } = self.picked_in(&ns, grace).await?;
         self.mark_names(&ns, names).await?;
         let waiting = released.waiting(&left);
         let facts = self.purgeable_lens_facts(&ns, grace).await?;
-        let nothing = gone.is_empty() && facts.is_empty() && sessions.is_empty() && !unwritten;
+        let nothing = gone.is_empty()
+            && facts.is_empty()
+            && sessions.is_empty()
+            && !unwritten
+            && forgot.is_empty();
         if nothing && left.is_empty() {
             return Ok(None);
         }
@@ -3591,7 +3654,8 @@ impl Store {
             .with_facts(facts)
             .with_sessions(sessions)
             .with_unwritten(unwritten)
-            .releasing(released);
+            .releasing(released)
+            .forgetting(forgot);
         erasure.counts.add(&waiting);
         Ok(Some(erasure))
     }
@@ -3679,7 +3743,7 @@ impl Store {
         {
             let (commits, ids) = (strings(&b, "commit_id"), strings(&b, "episode_id"));
             for ((commit, id), source) in commits.into_iter().zip(ids).zip(strings(&b, "source")) {
-                match erasure.takes(&id, &source) {
+                match erasure.takes(&id, &source, &commit) {
                     true => out.by_id.entry(id).or_default().push(commit),
                     // Another's row of the same id.
                     false if erasure.rows.is_some() => {
@@ -4036,6 +4100,7 @@ impl Store {
         }
         let waiting = erasure.released.waiting(&erasure.left);
         erasure.counts.add(&waiting);
+        erasure.counts.left_for_later += std::mem::take(&mut erasure.texts_left);
         Ok(())
     }
 
@@ -4060,6 +4125,12 @@ impl Store {
             let (gone, bodies) = (&e.gone, e.bodies());
             progress(&format!("{ns}.{name}: deleting {} bodies", bodies.len()));
             self.delete_bodies(ns, &bodies).await?;
+            // On the table from the commit that empties the rows until their texts are gone: a run stopped between the
+            // two is told by it ([`Store::forgotten_due`]).
+            if !e.emptied.is_empty() && e.name.is_empty() {
+                e.name = forgotten::emptying_name();
+                e.stopped_names.push(e.name.clone());
+            }
             // The vectors of the facts that stay are kept for the update that builds the index again, by their text's
             // hash and without the text.
             progress(&format!("{ns}.{name}: keeping the fact vectors"));
@@ -4165,6 +4236,7 @@ impl Store {
         if erasing && crate::settings::test("stop_before_rewrite").is_some_and(|t| t == name) {
             anyhow::bail!("stopped before rewriting {ns}.{name} (stop_before_rewrite)");
         }
+        let erasing_rows = erasure.as_ref().map(|e| (e.emptying(), e.name.clone()));
         let mut erased = erasure.as_mut().and_then(|e| e.keep(name));
         if !compact && erased.is_none() {
             return Ok(None);
@@ -4174,6 +4246,7 @@ impl Store {
             true => self.purged_teams_keep().await?,
             false => None,
         };
+        let emptying = erasing_rows.filter(|(e, _)| name == EPISODES && !e.is_empty());
         let mut keep = |b: &RecordBatch, file: &str| -> Result<BooleanArray> {
             let mut k = keep_all(b)?;
             if let Some(f) = purged_teams.as_mut() {
@@ -4185,7 +4258,16 @@ impl Store {
             Ok(k)
         };
         let r = self
-            .rewrite(ns, name, &mut keep, compact, None, cover, progress)
+            .rewrite(
+                ns,
+                name,
+                &mut keep,
+                emptying.as_ref(),
+                compact,
+                None,
+                cover,
+                progress,
+            )
             .await?;
         drop(erased);
         if let Some(dropping) = dropping {
@@ -4199,6 +4281,14 @@ impl Store {
             // with what they name.
             if let Some(e) = erasure.as_ref() {
                 self.delete_bodies(ns, &e.dropped_records).await?;
+            }
+            // The texts of what their authors forgot, now that no row names what they are.
+            if let Some(e) = erasure.as_mut().filter(|e| !e.emptied.is_empty()) {
+                let (of, names) = (e.emptying(), &e.stopped_names);
+                // Of the last rewrite alone, as this table's can run again ([`Store::count_left`]).
+                e.texts_left = self
+                    .finish_emptying(ns, &of, &e.released.landed, names)
+                    .await?;
             }
             // Last: left unfinished, a server's next index round finishes it, and nothing else is left.
             dropping.delete().await?;
@@ -4249,6 +4339,14 @@ impl Store {
     }
 }
 
+/// The records whose text goes though a row of each stays, by id ([`Emptied`]).
+type Emptying = Arc<HashMap<String, forgotten::Emptied>>;
+
+/// Whether `commit`'s row of `id` is the one that stays, saying that its author forgot it.
+fn says_forgotten(emptied: &Emptying, id: &str, commit: &str) -> bool {
+    emptied.get(id).is_some_and(|e| e.commit == commit)
+}
+
 /// What a purge found to delete ([`Store::picked_in`]).
 #[derive(Default)]
 struct Picked {
@@ -4264,6 +4362,8 @@ struct Picked {
     /// Whether a logged answer cites a deleted episode that isn't stored: one deleted before it was written, or an
     /// answer logged as an earlier purge ran.
     unwritten: bool,
+    /// What their authors forgot ([`Store::forgotten_due`]).
+    forgot: forgotten::Due,
 }
 
 /// Since when a purge may take each of `ids` still stored: when it was released, or was past its retention.
@@ -4473,6 +4573,16 @@ pub struct Erasure<'a> {
     kept: HashSet<String>,
     /// Ids with a row that isn't one of `rows`: never taken whole.
     shared: HashSet<String>,
+    /// Those of `gone` their authors forgot: the row that says so stays, emptied, and the text goes after it.
+    emptied: Emptying,
+    /// The names on the episodes' table that go with their texts ([`Store::finish_emptying`]).
+    stopped_names: Vec<String>,
+    /// The one of those that is this erasure's own.
+    name: String,
+    /// How many of `emptied` it leaves to a later purge, their text put lately.
+    texts_left: usize,
+    /// The single facts that go whose saved sentence stays, as it hides the same words said again.
+    said: HashSet<String>,
     /// A table's rewrite failed.
     stopped: bool,
     /// How long it may still wait for an index update to stop ([`dropping::turn_wait`]).
@@ -4507,6 +4617,11 @@ impl<'a> Erasure<'a> {
             pending: HashMap::new(),
             kept: HashSet::new(),
             shared: HashSet::new(),
+            emptied: Emptying::default(),
+            stopped_names: vec![],
+            name: String::new(),
+            texts_left: 0,
+            said: HashSet::new(),
             stopped: false,
             index_wait: dropping::turn_wait(),
             counts: Forgotten::default(),
@@ -4516,6 +4631,8 @@ impl<'a> Erasure<'a> {
     /// The next pass, over the episodes `again` names.
     fn again(&self, mut again: HashSet<String>) -> Self {
         again.retain(|id| self.gone.contains(id) || !self.shared.contains(id));
+        // One its author forgot that something was written of since is judged afresh, by a later purge.
+        again.retain(|id| !self.emptied.contains_key(id));
         Erasure {
             rows: self.rows,
             index_wait: self.index_wait,
@@ -4523,18 +4640,38 @@ impl<'a> Erasure<'a> {
         }
     }
 
-    /// Whether it takes the row of episode `id` from `source`.
-    fn takes(&self, id: &str, source: &str) -> bool {
+    /// Whether it takes the row `commit` wrote of episode `id` from `source`.
+    fn takes(&self, id: &str, source: &str, commit: &str) -> bool {
         match self.rows {
             Some(f) => f(id, source),
-            None => self.gone.contains(id),
+            None => self.gone.contains(id) && !says_forgotten(&self.emptied, id, commit),
         }
+    }
+
+    /// And what authors forgot themselves: the text of their records, and the rows of their single facts.
+    fn forgetting(mut self, due: forgotten::Due) -> Self {
+        self.gone.extend(due.emptied.keys().cloned());
+        self.emptied = Arc::new(due.emptied);
+        self.stopped_names = due.stopped;
+        self.facts.extend(due.facts.iter().cloned());
+        self.said = due.facts;
+        self
+    }
+
+    /// The rows it empties: not of a record written again since it began. Emptied, its older row would harm nothing, as
+    /// its newest is the one read; left as it is, it still says who hid the record and when.
+    fn emptying(&self) -> Emptying {
+        let mut of = self.emptied.clone();
+        if of.keys().any(|id| self.kept.contains(id)) {
+            Arc::make_mut(&mut of).retain(|id, _| !self.kept.contains(id));
+        }
+        of
     }
 
     /// Those of [`Erasure::held`] whose bodies go.
     fn bodies(&self) -> HashSet<String> {
         let mut out = self.held();
-        out.retain(|id| !self.kept.contains(id));
+        out.retain(|id| !self.kept.contains(id) && !self.emptied.contains_key(id));
         out
     }
 
@@ -4628,6 +4765,7 @@ impl<'a> Erasure<'a> {
         match table {
             FACTS => {
                 let (dropped, facts) = (&mut self.dropped_facts, &self.facts);
+                let said = &mut self.said;
                 let kept = &mut self.kept_facts;
                 Some(Box::new(move |b, file| {
                     let (ids, landed) = (strings(b, "fact_id"), landed(b));
@@ -4636,7 +4774,12 @@ impl<'a> Erasure<'a> {
                         .zip(ids)
                         .enumerate()
                         .map(|(i, (src, id))| {
-                            let cited = facts.contains(&id) || goes(src, landed[i]);
+                            let by_note = goes(src, landed[i]);
+                            // With the note it was in, its sentence goes too.
+                            if by_note {
+                                said.remove(&id);
+                            }
+                            let cited = facts.contains(&id) || by_note;
                             if cited {
                                 dropped.insert(id);
                             } else if ids_in(src).any(|e| gone.contains(e)) {
@@ -4650,12 +4793,17 @@ impl<'a> Erasure<'a> {
             }
             QUOTES => {
                 let (dropped, kept) = (&self.dropped_facts, &self.kept_facts);
+                let said = &self.said;
                 Some(Box::new(move |b, _| {
                     Ok(strings(b, "fact_id")
                         .iter()
                         .zip(landed(b))
                         .map(|(f, before)| {
-                            Some(!dropped.contains(f) || (!before && kept.contains(f)))
+                            Some(
+                                !dropped.contains(f)
+                                    || (!before && kept.contains(f))
+                                    || said.contains(f),
+                            )
                         })
                         .collect())
                 }))
@@ -4769,6 +4917,7 @@ impl<'a> Erasure<'a> {
                 let (dropped, records) = (&self.dropped_facts, &mut self.dropped_records);
                 let (naming, again) = (self.naming.as_ref(), &self.released_naming);
                 let left = &self.left;
+                let emptied = &self.emptied;
                 Some(Box::new(move |b, file| {
                     let (ids, sources) = (strings(b, "episode_id"), strings(b, "source"));
                     let documents = optional_strings(b, "document");
@@ -4793,7 +4942,11 @@ impl<'a> Erasure<'a> {
                             }
                             let taken = match rows {
                                 Some(f) => f(id, &source),
-                                None => goes(id, landed[i]) && !left.contains(id),
+                                None => {
+                                    goes(id, landed[i])
+                                        && !left.contains(id)
+                                        && !says_forgotten(emptied, id, &commit)
+                                }
                             };
                             // One written since the look before this rewrite stays, for the next to find.
                             if taken
@@ -4956,6 +5109,15 @@ const WRITE_TRIES: u32 = 3;
 struct Streamed {
     kept: Digest,
     dropped: Digest,
+    /// How many of the rows kept were written otherwise than they were read ([`Emptying`]).
+    changed: usize,
+}
+
+impl Streamed {
+    /// Whether the rows read are the table's as they are.
+    fn same(&self) -> bool {
+        self.dropped.rows == 0 && self.changed == 0
+    }
 }
 
 /// Which rows of one file `keep` marks, as its batches come: the mask a first read of it worked out (`stored`), or
@@ -5050,17 +5212,20 @@ async fn stream_rows(
     tasks: &[iceberg::scan::FileScanTask],
     masks: &mut [Option<BooleanArray>],
     keep: &mut Keep<'_>,
+    change: Option<&Emptying>,
     mut out: Option<&mut RowWriter>,
 ) -> Result<Streamed> {
     use futures::StreamExt;
     let mut r = Streamed {
         kept: Digest::default(),
         dropped: Digest::default(),
+        changed: 0,
     };
     let mut take = async |mask: &mut FileMask, file: &str, b: RecordBatch| -> Result<()> {
         let m = mask.next(&b, file, keep)?;
         // The rows split and checksummed off the async workers ([`crate::cpu::run`]), the batch going with them.
-        let (kept, kept_digest, dropped_digest) = crate::cpu::run(move || -> Result<_> {
+        let change = change.cloned();
+        let (kept, kept_digest, dropped_digest, changed) = crate::cpu::run(move || -> Result<_> {
             let kept = arrow_select::filter::filter_record_batch(&b, &m)?;
             let dropped = match kept.num_rows() < b.num_rows() {
                 true => Digest::of([&arrow_select::filter::filter_record_batch(
@@ -5070,10 +5235,15 @@ async fn stream_rows(
                 false => Digest::default(),
             };
             drop(b);
+            let (kept, changed) = match change {
+                Some(c) => forgotten::empty_rows(kept, &c)?,
+                None => (kept, 0),
+            };
             let digest = Digest::of([&kept])?;
-            Ok((kept, digest, dropped))
+            Ok((kept, digest, dropped, changed))
         })
         .await?;
+        r.changed += changed;
         r.dropped = r.dropped.plus(dropped_digest);
         if kept.num_rows() > 0 {
             r.kept = r.kept.plus(kept_digest);
@@ -5135,11 +5305,12 @@ async fn write_rows(
     tasks: &[iceberg::scan::FileScanTask],
     masks: &mut [Option<BooleanArray>],
     keep: &mut Keep<'_>,
+    change: Option<&Emptying>,
     dir: &str,
 ) -> Result<(Vec<iceberg::spec::DataFile>, Digest, usize)> {
     for attempt in 0u32.. {
         let mut out = RowWriter::new(table, dir)?;
-        let r = match stream_rows(table, tasks, masks, keep, Some(&mut out)).await {
+        let r = match stream_rows(table, tasks, masks, keep, change, Some(&mut out)).await {
             Ok(s) => out
                 .close()
                 .await
