@@ -1000,6 +1000,10 @@ async fn take(
         What::Session(_) => turn(store, scope, who, app, &format!("{session}/forgotten")).await,
         _ => turn(store, scope, who, app, session).await,
     };
+    let unfinished = |e: anyhow::Error| {
+        eprintln!("forget in {scope}: not finished: {e:#}");
+        crate::NotFinished::some()
+    };
     for _ in 0..FORGET_TRIES {
         let record = Record::read(store, scope, who, app, session).await?;
         let kept = match what {
@@ -1102,7 +1106,8 @@ async fn take(
         narrowed.extend(kept_rows.map(|e| e.in_conversation(of())));
         if write.is_empty() && narrowed.is_empty() {
             // Asked again: what a server that stopped after the last one left to do.
-            kept.settle(store, scope, who, copies_of.is_none()).await?;
+            let settled = kept.settle(store, scope, who, copies_of.is_none()).await;
+            settled.map_err(unfinished)?;
             return Ok(found || !whole);
         }
         if !found {
@@ -1113,7 +1118,8 @@ async fn take(
             .await?
         {
             Checked::Committed => {
-                kept.settle(store, scope, who, copies_of.is_none()).await?;
+                let settled = kept.settle(store, scope, who, copies_of.is_none()).await;
+                settled.map_err(unfinished)?;
                 return Ok(found || !whole);
             }
             Checked::Refused => return Err(gone(who)),
