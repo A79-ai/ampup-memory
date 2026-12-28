@@ -672,7 +672,7 @@ async fn waited_step(store: &Store, scope: &Scope, gate: &Gate) -> Option<Value>
     };
     let writing = turn.store(store);
     let r = crate::server::dream_review::nightly(&writing, scope, days, gate.since(now)).await;
-    turn.finish(&writing).await;
+    turn.finish().await;
     Some(r)
 }
 
@@ -699,7 +699,7 @@ async fn rules_step(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -
     };
     let writing = turn.store(store);
     let r = crate::dream_rules::step(&writing, scope, ex, gate.since(now), gate.budget.until).await;
-    turn.finish(&writing).await;
+    turn.finish().await;
     match r {
         Ok(r) => {
             let counts = r.counts();
@@ -2147,7 +2147,7 @@ async fn run_locked(
     .await?;
     let writing = turn.store(store);
     let result = run_inner(&writing, scope, ex, budget, dry_run, gate, tell).await;
-    turn.finish(&writing).await;
+    turn.finish().await;
     result
 }
 

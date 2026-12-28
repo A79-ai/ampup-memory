@@ -2992,7 +2992,7 @@ async fn a_table_rewrite_s_record_shows_and_keeps_nothing_taken_away() {
         Vec::<PathBuf>::new(),
         "a record of a purged note is left"
     );
-    turn.finish(&store).await;
+    turn.finish().await;
 }
 
 /// The records rewrites left in the indexes under `dir`.

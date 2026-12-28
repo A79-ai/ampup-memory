@@ -460,7 +460,7 @@ async fn tail(store: &Store, scope: Option<&Scope>, table: &str) -> Result<bool>
         _ => None,
     };
     if let Some(turn) = turn {
-        turn.finish(&indexed).await;
+        turn.finish().await;
     }
     // Fewer files outside the base than it takes: nothing written, nothing to say.
     if matches!(result, Ok(None)) {

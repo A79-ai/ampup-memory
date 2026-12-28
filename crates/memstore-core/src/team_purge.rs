@@ -372,7 +372,7 @@ impl TeamPurge {
     /// Lets the lease go. A claim still open is a purge that stopped: the next one takes it over.
     pub async fn release(self) {
         if let Some(t) = self.turn {
-            t.finish(&self.store).await;
+            t.finish().await;
         }
     }
 }

@@ -7886,7 +7886,7 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                     };
                     // Caught inside the turn, which is given back either way.
                     let result = crate::rounds::tried("index", &scope, update).await;
-                    turn.finish(&indexed).await;
+                    turn.finish().await;
                     result
                 })
                 .await;

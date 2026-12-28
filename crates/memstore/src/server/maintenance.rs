@@ -904,7 +904,7 @@ async fn reindex(
     };
     let started = Instant::now();
     if reindexed.as_ref().is_some_and(|r| r["result"] != "ok") {
-        turn.finish(store).await;
+        turn.finish().await;
         return (reindexed, json!({"result":"left_for_the_next_night"}));
     }
     let r = async {
@@ -922,7 +922,7 @@ async fn reindex(
         Err(e) => json!({"result": "failed", "error": super::writer::redacted(&e),
                          "duration_ms": started.elapsed().as_millis() as u64}),
     };
-    turn.finish(store).await;
+    turn.finish().await;
     (reindexed, tidied)
 }
 

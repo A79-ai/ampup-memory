@@ -7101,6 +7101,8 @@ struct PendingCommit {
     _workspace: Option<workspace::WsReservation>,
     /// The committing store's fence ([`Store::fenced`]), checked again just before the batch is written.
     fence: Option<Fence>,
+    /// The turns it is made under ([`writer::Turn`]), each held until it ends.
+    under: Vec<writer::Commit>,
     /// When it joined the queue: a slow batch's line says how long its commits waited for their turn.
     queued_at: Instant,
     /// The request it is for, if any: its slow line says when the leader began its batch and appended its rows.
@@ -7361,6 +7363,8 @@ pub struct Store {
     /// Whether this store may still write ([`Store::fenced`]): checked before each commit and each
     /// write to a side table. None: always.
     fence: Option<Fence>,
+    /// The commits of the turns this store writes under ([`writer::Turn::store`]).
+    turns: Vec<Arc<writer::Commits>>,
     /// How far apart its shared reads are ([`Store::reads_apart`]).
     apart: Duration,
 }
@@ -7495,6 +7499,7 @@ impl Store {
             group: Arc::default(),
             dir: Arc::default(),
             fence: None,
+            turns: vec![],
         }
     }
 
@@ -7504,6 +7509,12 @@ impl Store {
     /// server's background work, which only the writer lease's holder does.
     pub fn fenced(mut self, fence: Fence) -> Self {
         self.fence = Some(fence);
+        self
+    }
+
+    /// This store, its commits counted in `turn` as well as in the turns it writes under already.
+    pub(crate) fn under(mut self, turn: Arc<writer::Commits>) -> Self {
+        self.turns.push(turn);
         self
     }
 
@@ -9968,6 +9979,9 @@ impl Store {
         // one ledger append. The first caller in leads, committing whatever is queued (its own
         // request included) until the queue is empty; everyone gets their own commit id.
         let (done, wait) = tokio::sync::oneshot::channel();
+        // A turn let go meanwhile takes no more: refused as by its fence, before anything is written.
+        let under: Option<Vec<_>> = self.turns.iter().map(|t| t.begin()).collect();
+        let under = under.ok_or(Fenced)?;
         let lead = {
             let mut g = self.group.lock().unwrap();
             g.queue.push(PendingCommit {
@@ -9982,6 +9996,7 @@ impl Store {
                 capped,
                 _workspace,
                 fence: self.fence.clone(),
+                under,
                 queued_at: Instant::now(),
                 marks: crate::phases::here(),
                 caller: crate::loads::caller(),
@@ -10635,6 +10650,7 @@ impl Store {
                 // Given back before the caller hears, so its next write isn't counted against the cap twice
                 // (once in the catalog, once still held).
                 drop(p._workspace.take());
+                p.under.clear();
                 let _ = p.done.send(result.map(|_| id));
             }
             for (ns, refused) in refused {

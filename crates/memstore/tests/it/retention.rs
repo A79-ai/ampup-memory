@@ -2583,7 +2583,7 @@ async fn an_index_a_purge_could_not_delete_is_deleted_by_the_next_index_round() 
     };
     set_mode("data", 0o555);
     set_mode("_versions", 0o555);
-    turn.finish(&store).await;
+    turn.finish().await;
     let (status, body) = purge.await.unwrap();
     assert_eq!(
         status, 503,
@@ -2704,7 +2704,7 @@ async fn an_index_a_purge_could_not_delete_is_deleted_by_the_next_index_round() 
     )
     .await;
     assert!(gone.is_err(), "the purge was to be waiting: {gone:?}");
-    turn.finish(&store).await;
+    turn.finish().await;
     let t = Instant::now();
     while [&warehouse, &index_dir]
         .iter()

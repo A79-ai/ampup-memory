@@ -394,7 +394,7 @@ impl Launcher {
             Ok(latest)
         }
         .await;
-        turn.finish(&writing).await;
+        turn.finish().await;
         result
     }
 
@@ -506,7 +506,7 @@ pub(crate) async fn fail_unlaunched(
         anyhow::Ok(latest)
     }
     .await;
-    lock.finish(&controlled).await;
+    lock.finish().await;
     failed
 }
 
@@ -591,7 +591,7 @@ pub async fn schedule(
                             let result = launcher
                                 .launch(&controlled, scope, &owner, observed, auth)
                                 .await;
-                            lock.finish(&controlled).await;
+                            lock.finish().await;
                             return result;
                         }
                         // A manual run recorded but never launched (its API process died or lost the launch
@@ -638,11 +638,11 @@ pub async fn schedule(
         let lock = control(&writing, scope, &job.id).await?;
         let controlled = lock.store(&writing);
         let result = launcher.launch(&controlled, scope, &owner, job, auth).await;
-        lock.finish(&controlled).await;
+        lock.finish().await;
         result
     }
     .await;
-    turn.finish(&writing).await;
+    turn.finish().await;
     result
 }
 
@@ -702,7 +702,7 @@ pub async fn worker(
                 let counts = |(merged, compacted, dropped)| json!({"indexes_merged":merged, "parts_compacted":compacted, "duplicates_dropped":dropped});
                 Ok(json!({"indexed_fact_rows":facts, "indexed_passages":passages, "facts":counts(fact_tidy), "passages":counts(passage_tidy)}))
             }.await;
-            turn.finish(&indexed).await;
+            turn.finish().await;
             compacted
         });
         // Poll the monitor as a future beside the work. Awaiting catalog reads inside a select branch
@@ -720,7 +720,7 @@ pub async fn worker(
         };
         tokio::select! { result = work => result, result = monitor => result }
     }).await;
-    turn.finish(&writing).await;
+    turn.finish().await;
     // The run's model calls' spans, before the pod exits ([`memstore_core::genai_trace`]).
     memstore_core::genai_trace::flush(Duration::from_secs(5)).await;
     result

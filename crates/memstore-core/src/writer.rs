@@ -626,10 +626,58 @@ impl std::fmt::Display for Unavailable {
 
 impl std::error::Error for Unavailable {}
 
+/// The commits made under a [`Turn`]: through its store, whichever task made them and whoever is left to hear them.
+#[derive(Default)]
+pub(crate) struct Commits(Mutex<UnderWay>);
+
+#[derive(Default)]
+struct UnderWay {
+    commits: usize,
+    /// Every one has ended and the turn is let go: it takes no more.
+    closed: bool,
+}
+
+/// One commit made under a turn, held until it ends: landed, refused, given up as unknown, or dropped before it began.
+pub(crate) struct Commit(Arc<Commits>);
+
+impl Commits {
+    /// Counts a commit in, until what is returned drops; none once the turn is let go.
+    pub(crate) fn begin(self: &Arc<Self>) -> Option<Commit> {
+        let mut now = self.0.lock().unwrap();
+        if now.closed {
+            return None;
+        }
+        now.commits += 1;
+        Some(Commit(self.clone()))
+    }
+
+    /// Waits until every commit counted has ended, however long that is, those begun meanwhile too, and takes no more
+    /// from then on.
+    async fn settled(&self) {
+        loop {
+            {
+                let mut now = self.0.lock().unwrap();
+                if now.commits == 0 {
+                    now.closed = true;
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for Commit {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().commits -= 1;
+    }
+}
+
 /// A cross-process task lock. Drop fences it immediately; after an abort its heartbeat must expire.
-/// Normal completion releases it only after the operation and any grouped commits have settled.
+/// Normal completion releases it only after the operation and every commit made under it have settled.
 pub struct Turn {
     lease: Arc<Lease>,
+    commits: Arc<Commits>,
     heartbeat: tokio::task::JoinHandle<()>,
     monitor: Option<tokio::task::JoinHandle<()>>,
 }
@@ -676,6 +724,7 @@ impl Turn {
         let heartbeat = tokio::spawn(lease.clone().run(move || source.clone()));
         let mut turn = Self {
             lease,
+            commits: Arc::default(),
             heartbeat,
             monitor: None,
         };
@@ -705,16 +754,22 @@ impl Turn {
         Ok(turn)
     }
 
+    /// `store` for what is done under the turn: every commit made under it goes through this one.
     pub fn store(&self, store: &Store) -> Store {
         let parent = store.clone();
         let lease = self.lease.clone();
-        store.clone().fenced(Arc::new(move || {
-            parent.check_fence().is_ok() && lease.holds()
-        }))
+        store
+            .clone()
+            .fenced(Arc::new(move || {
+                parent.check_fence().is_ok() && lease.holds()
+            }))
+            .under(self.commits.clone())
     }
 
-    pub async fn finish(self, store: &Store) {
-        store.commits_settled().await;
+    /// Lets the turn go once every commit made under it ([`Turn::store`]) has ended. Other commits of this server,
+    /// queued with them or not, are not waited for.
+    pub async fn finish(self) {
+        self.commits.settled().await;
         self.lease.release().await;
     }
 }
