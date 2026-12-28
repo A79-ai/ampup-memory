@@ -780,7 +780,7 @@ pub async fn quick<F: std::future::Future>(per_try: std::time::Duration, f: F) -
     QUICK.scope(per_try, f).await
 }
 
-/// One POST of `body` to `url`, retried with backoff on rate limits, server errors and
+/// One POST of `body` to `url`, retried with backoff on rate limits, server errors (a 200 without vectors too) and
 /// transport failures. Returns the JSON reply of a success; any other status is an error.
 /// OpenRouter's attribution headers go only to OpenRouter. Inside [`quick`], each try has a deadline and
 /// there are fewer of them.
@@ -842,7 +842,16 @@ async fn post_json(
         let parsed = serde_json::from_slice::<serde_json::Value>(&body);
         if status.is_success() {
             match parsed {
-                Ok(out) => return Ok(out),
+                Ok(out) if out["data"].is_array() => return Ok(out),
+                // OpenRouter answers 200 when the host it picked failed after the reply had begun, with the error
+                // (if any) in the body and no vectors: retried like the server error it is.
+                Ok(out) => {
+                    last = Some(anyhow::anyhow!(
+                        "{label}: HTTP {status} without vectors: {}",
+                        out.get("error").unwrap_or(&out)
+                    ));
+                    continue;
+                }
                 Err(e) => {
                     last = Some(anyhow::anyhow!(
                         "{label}: an unreadable reply ({} bytes): {e}",
