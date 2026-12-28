@@ -29,7 +29,7 @@ export interface HomeProps {
   /** Its tabs (Overview, Usage), above the rest. */
   tabs?: React.ReactNode;
   sel: Selection;
-  /** What the memory read is called: the org's name, or its team's. */
+  /** The team the memory read is of, named under the tabs; empty for the whole org, which goes unnamed. */
   scope: string;
   /** The reader, as the memory names them. */
   me?: string;
@@ -694,7 +694,7 @@ export function Home({
     <header className="hm-head">
       {tabs}
       <p className="hm-scope">
-        <span className="hm-scope-name">{scope}</span>
+        {scope && <span className="hm-scope-name">{scope}</span>}
         {updating && (
           <span
             className="hm-updating"
