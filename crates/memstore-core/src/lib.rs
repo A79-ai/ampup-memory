@@ -15331,6 +15331,29 @@ impl Store {
         Ok(self.rows(ns, name).await?.rows)
     }
 
+    /// The rows of `ns`'s episodes as the catalog has them now, their `source` at least: those this process holds and
+    /// the files added since, else that one column from storage (none held, or files rewritten since). For a count
+    /// now and then over every scope of an org: it is no read of the scope for the cache's budget ([`Store::touch`]),
+    /// and leaves what is cached as it is.
+    pub(crate) async fn episode_sources_now(&self, ns: &str) -> Result<Vec<RecordBatch>> {
+        let key = format!("{ns}.{EPISODES}");
+        let held = self.cache.entries.lock().unwrap().get(&key).cloned();
+        let table = self.table(ns, EPISODES).await?;
+        let meta = table.metadata();
+        if let Some(p) = held.filter(|p| p.schema_id == meta.current_schema_id()) {
+            let now = meta.current_snapshot().map(|s| s.snapshot_id());
+            let files = match p.snapshot_id == now {
+                true => Some(p.files),
+                false => (read_appended(&table, p.snapshot_id, &p.files, &p.planned).await?)
+                    .map(|(files, _)| files),
+            };
+            if let Some(files) = files {
+                return Ok(files.values().flat_map(|bs| bs.iter().cloned()).collect());
+            }
+        }
+        scan_rows(&table, Some(&["source"]), None).await
+    }
+
     /// A side table's rows as the catalog holds them now, as [`Store::side_rows`] gives them (none when the table
     /// doesn't exist), for a check that must not act on rows another writer has moved past. Loaded here and cached
     /// as fresh for every reader, without first marking the cached rows stale as [`Store::invalidate`] does: that
