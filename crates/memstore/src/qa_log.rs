@@ -93,6 +93,38 @@ pub struct Logged {
     /// When its newest row was written (µs): a session's last activity.
     #[serde(skip)]
     pub updated_at: i64,
+    /// On a session's row the server wrote on its own (closing it idle, its counts, grades and verdicts), when the
+    /// row it was made from stood ([`Logged::stands_at`]): a step written after that one stands over it, whichever
+    /// was written first. None on a step's.
+    #[serde(skip)]
+    pub made_from_at: Option<i64>,
+}
+
+impl Logged {
+    /// When this row stands among its entry's rows of the same end ([`Logged::end_rank`]): when it was written, or
+    /// just past the row it was made from.
+    pub(crate) fn stands_at(&self) -> i64 {
+        self.made_from_at.map_or(self.updated_at, |t| t + 1)
+    }
+
+    /// How the end this row holds ranks against another row of its session ([`Ended::rank`]), 0 while it is open. A
+    /// session the server closed on its own with nothing in it ([`Logged::made_from_at`]) is open again with any step.
+    pub(crate) fn end_rank(&self) -> u8 {
+        let ended = self.session.as_ref().filter(|s| s.ended_at.is_some());
+        match ended.and_then(|s| s.ended()) {
+            Some(Ended::Empty) if self.made_from_at.is_some() => 0,
+            e => e.map_or(0, Ended::rank),
+        }
+    }
+
+    /// Whether this row, as the log has it, stands over `held`, a row of the same session a server holds for its next
+    /// flush: `held` was made from an earlier row than this one, or this one's end outranks its own.
+    pub(crate) fn stands_past(&self, held: &Logged) -> bool {
+        self.end_rank() > held.end_rank()
+            || self.end_rank() == held.end_rank()
+                && held.made_from_at.is_some()
+                && self.stands_at() > held.stands_at()
+    }
 }
 
 /// Whether `l` is the engine's own record rather than something a person asked or ran: a dream job
@@ -1308,9 +1340,9 @@ pub(crate) async fn rows_where(
         if !view.is_committed(&r.commit) || !keep(&view.vis, l) {
             continue;
         }
-        let rank = |r: &Row| (r.final_end, r.logged.updated_at);
+        let rank = |r: &Row| r.rank();
         let n = newest.entry(l.answer_id.as_str()).or_insert(r);
-        if rank(r) > rank(n) {
+        if rank(r) > rank(n) || rank(r) == rank(n) && r.commit < n.commit {
             *n = r;
         }
     }
@@ -1629,14 +1661,23 @@ pub(crate) async fn warm_pass(store: &Store, scope: &Scope) -> Result<()> {
 struct Row {
     /// Shared by the rows of its commit ([`Pool`]).
     commit: SharedStr,
-    /// How the session's end this row holds ranks ([`Ended::rank`], 0 with none): it outranks a later row that ranks
-    /// below it.
-    final_end: u8,
     /// The session's PRs this row holds, when it holds any: its entry's own list ([`Pool`]).
     prs: Option<Arc<Vec<crate::session_prs::Pr>>>,
     /// A reviewer's grade this row records: (reward, reason). Boxed: one row in thousands has one.
     review: Option<Box<(f64, String)>>,
     logged: Arc<Logged>,
+}
+
+/// A row's place among its entry's: the greatest is the newest ([`Row::rank`]).
+type Rank = (u8, i64, i64);
+
+impl Row {
+    /// How its session's end ranks, which outranks a later row that ranks below it, then when it stands, then when it
+    /// was written.
+    fn rank(&self) -> Rank {
+        let l = &self.logged;
+        (l.end_rank(), l.stands_at(), l.updated_at)
+    }
 }
 
 /// Store offsets alongside the decoded batch. Nothing here outlives its rows
@@ -2188,19 +2229,16 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
         } else {
             vec![None; n]
         };
+        let made_from_at = match has("made_from_at") {
+            true => timestamps(b, "made_from_at"),
+            false => vec![None; n],
+        };
         for i in 0..n {
             let at = at[i].unwrap_or_default();
             // Held once with the entry's session part, as its PRs ([`Pool::prs`]): the same list, the same parse.
             let row_prs = pool.prs(prs[i].as_deref());
             out.push(Row {
                 commit: pool.text(commit.value(i)),
-                final_end: match kind[i].as_deref() == Some("session") && ended[i].is_some() {
-                    true => ended_by[i]
-                        .as_deref()
-                        .and_then(Ended::parse)
-                        .map_or(0, Ended::rank),
-                    false => 0,
-                },
                 prs: (!row_prs.is_empty()).then(|| row_prs.clone()),
                 review: match (reward[i], reward_reason[i].as_deref()) {
                     (Some(r), Some(why)) if why.starts_with(REVIEWED) => {
@@ -2222,6 +2260,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                     reward: reward[i],
                     reward_reason: pool.opt(&reward_reason[i]),
                     updated_at: at,
+                    made_from_at: made_from_at[i],
                     session: (kind[i].as_deref() == Some("session")).then(|| SessionPart {
                         harness: pool.opt(&harness[i]),
                         arm: pool.text(arm[i].as_deref().unwrap_or("advice")),
@@ -2334,8 +2373,8 @@ enum Seen {
 struct Pass {
     /// Each answer's newest row, except that a session its agent ended is final: no row without that end (a
     /// conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it. Between
-    /// two rows of the same rank, the first written.
-    newest: HashMap<String, ((u8, i64), At)>,
+    /// two rows of the same rank, the one whose commit sorts first, wherever a server's cache has them.
+    newest: HashMap<String, (Rank, At)>,
     /// A session's PRs as every row of it holds them (`crate::session_prs::merge`, in the order written): they only
     /// grow, and a row written from a read taken before another pod's row landed would otherwise drop what that row
     /// added.
@@ -2477,12 +2516,11 @@ impl Pass {
             self.reviews
                 .insert(id.to_string(), (when, at, *rw, why.clone()));
         }
-        let rank = (r.final_end, when);
-        if self
-            .newest
-            .get(id)
-            .is_none_or(|(k, was)| *k < rank || (*k == rank && at < *was))
-        {
+        let rank = r.rank();
+        if self.newest.get(id).is_none_or(|(k, was)| {
+            let first = |a: At| (&chunks[a.0][a.1].commit, a.1);
+            *k < rank || (*k == rank && first(at) < first(*was))
+        }) {
             self.newest.insert(id.to_string(), (rank, at));
         }
         Some(true)
@@ -2897,6 +2935,7 @@ impl StoreQaLog for Store {
                         })
                     }),
                 ),
+                ("made_from_at", ts(rows.iter().map(|l| l.made_from_at))),
             ],
             OnConflict::Recommit,
         )

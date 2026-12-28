@@ -8680,11 +8680,11 @@ impl Store {
         match Box::pin(self.catalog().load_table(&ident)).await {
             Ok(t) => {
                 let current = t.metadata().current_schema();
-                if schema
-                    .as_struct()
-                    .fields()
-                    .iter()
-                    .all(|f| current.field_by_name(&f.name).is_some())
+                let mut lacks = (schema.as_struct().fields().iter())
+                    .filter(|f| current.field_by_name(&f.name).is_none())
+                    .peekable();
+                if lacks.peek().is_none()
+                    || refused_lately(&t) && lacks.all(|f| may_lack(name, &f.name))
                 {
                     return Ok(());
                 }
@@ -8755,6 +8755,7 @@ impl Store {
                 break;
             }
             evolved = true;
+            let can_wait = missing.iter().all(|f| may_lack(name, &f.name));
             let tx = Transaction::new(&table);
             let mut action = tx.update_schema();
             for f in missing {
@@ -8768,6 +8769,16 @@ impl Store {
             match action.apply(tx)?.commit(&*self.catalog()).await {
                 Ok(_) => break,
                 Err(_) if attempt < 3 => {}
+                Err(e) if can_wait => {
+                    eprintln!(
+                        "ALERT schema: {ns}.{name} can't take the column {}, asked again in {} s; what needs it waits: {e:#}",
+                        MAY_LACK.1,
+                        ADD_AGAIN.as_secs()
+                    );
+                    let at = (table.metadata().uuid(), Instant::now());
+                    ADD_REFUSED.lock().unwrap().extend([at]);
+                    break;
+                }
                 Err(e) => {
                     return Err(e).with_context(|| format!("evolve schema of {ns}.{name}"));
                 }
@@ -18896,6 +18907,9 @@ fn qa_log_schema() -> Result<Schema> {
         // The session's own records its person forgot with some of its conversation (comma-joined ids), on the row the
         // server wrote then and every later row of the session: only such rows stand once a record is forgotten.
         ("replaces", false, PrimitiveType::String),
+        // On a session's row the server wrote on its own (closing it idle, its counts, grades and verdicts): the time
+        // of the row it was made from, past which any other row of the session stands over it. Null on a step's.
+        ("made_from_at", false, PrimitiveType::Timestamptz),
     ])
 }
 
@@ -19698,10 +19712,11 @@ pub(crate) fn table_batch(
         })
         .collect::<Result<Vec<_>>>()?;
     if let Some((name, _)) = named.iter().find(|(_, c)| c.null_count() < c.len()) {
-        anyhow::bail!(
-            "{} has no column {name}; run ensure_scope to evolve it",
-            table.identifier()
-        );
+        let of = table.identifier();
+        if may_lack(of.name(), name) {
+            return Err(NoColumn(format!("{of} has no column {name}")).into());
+        }
+        anyhow::bail!("{of} has no column {name}; run ensure_scope to evolve it");
     }
     Ok(RecordBatch::try_new(arrow_schema, ordered)?)
 }
@@ -20887,6 +20902,38 @@ impl std::fmt::Display for HeadsMoved {
 }
 
 impl std::error::Error for HeadsMoved {}
+
+/// A column a table may go without while it can't be added: the rows with no value for it are written as they are
+/// without it, and those with one wait ([`NoColumn`]).
+const MAY_LACK: (&str, &str) = (QA_LOG, "made_from_at");
+
+fn may_lack(table: &str, column: &str) -> bool {
+    (table, column) == MAY_LACK
+}
+
+/// How long a table that refused the column of [`MAY_LACK`] isn't asked again.
+const ADD_AGAIN: Duration = Duration::from_secs(60);
+
+/// The tables that refused it, by their uuid, and when.
+static ADD_REFUSED: std::sync::LazyLock<Mutex<HashMap<uuid::Uuid, Instant>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn refused_lately(table: &Table) -> bool {
+    let refused = ADD_REFUSED.lock().unwrap();
+    (refused.get(&table.metadata().uuid())).is_some_and(|at| at.elapsed() < ADD_AGAIN)
+}
+
+/// Rows with a value for a column their table doesn't have yet: none of them was written.
+#[derive(Debug)]
+pub struct NoColumn(String);
+
+impl std::fmt::Display for NoColumn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} yet", self.0)
+    }
+}
+
+impl std::error::Error for NoColumn {}
 
 /// A write refused because an episode is about an id that names no type of the scope's schema
 /// ([`Store::check_about`]): the caller's mistake, so a server answers it as one (400). Its message names the
