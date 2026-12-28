@@ -190,9 +190,9 @@ struct Cover {
 const COVER_HOLD: std::time::Duration = std::time::Duration::from_secs(20);
 
 impl Cover {
-    async fn let_go(&mut self, store: &Store) {
+    async fn let_go(&mut self) {
         if let Some((turn, since)) = self.held.take() {
-            turn.finish(store).await;
+            turn.finish().await;
             eprintln!(
                 "memstore: the index turn was held {} ms for a table rewrite's commit",
                 since.elapsed().as_millis()
@@ -1157,7 +1157,7 @@ impl Store {
                     )
                     .await;
                 if let Some(c) = cover.as_mut() {
-                    c.let_go(self).await;
+                    c.let_go().await;
                 }
                 match done {
                     Err(e) if e.is::<RewrittenMeanwhile>() && restarts + 1 < MEANWHILE_TRIES => {
@@ -1571,7 +1571,7 @@ impl Store {
             now = fresh;
         }
         if let Some(c) = cover.as_mut() {
-            c.let_go(self).await;
+            c.let_go().await;
         }
         // The rows carried over, as they are: counted, and checked against `keep`.
         let late: Vec<iceberg::spec::DataFile> = carried
@@ -1736,7 +1736,7 @@ impl Store {
         self.to_record(ident, &scope, read, &files).await?;
         // And whether an update is under way now: let go of at once, as the rewrite itself needs no turn.
         if let Some(turn) = self.index_turn(&scope, wait).await? {
-            turn.finish(self).await;
+            turn.finish().await;
         }
         Ok(())
     }
@@ -6256,7 +6256,7 @@ pub(crate) async fn finish_org_delete(store: &Store, actor: &str, org: &str) -> 
     }
     .await;
     if let Some(t) = turn {
-        t.finish(store).await;
+        t.finish().await;
     }
     done
 }

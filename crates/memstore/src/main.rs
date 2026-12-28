@@ -3991,7 +3991,7 @@ async fn index_scope(store: &Store, scope: &Scope) -> Result<()> {
         memstore::search::embed_cache::counts(),
     );
     let (passages, files, _) = memstore::search::passages::update(&indexed, scope).await?;
-    turn.finish(&indexed).await;
+    turn.finish().await;
     let (embedded, reused) = since(c);
     println!(
         "indexed {passages} passages ({embedded} embedded, {reused} from the embedding cache, the rest kept their vectors) from {files} new episodes files in {:.1}s",

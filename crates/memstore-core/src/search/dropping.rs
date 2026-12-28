@@ -260,7 +260,7 @@ impl Dropping {
     /// Let the turn go and leave the mark: the next index round finishes the delete.
     pub(crate) async fn release(self) {
         if let Some(t) = self.turn {
-            t.finish(&self.store).await;
+            t.finish().await;
         }
     }
 }

@@ -213,7 +213,7 @@ pub(super) async fn handle(
             .await
     }
     .await;
-    turn.finish(&writing).await;
+    turn.finish().await;
     api_view(result?)
 }
 

@@ -920,7 +920,7 @@ pub async fn apply(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied>
     .await?;
     let writing = turn.store(store);
     let done = apply_held(&writing, scope, plan).await;
-    turn.finish(&writing).await;
+    turn.finish().await;
     done
 }
 
@@ -1186,7 +1186,7 @@ pub async fn undo(store: &Store, scope: &Scope, actor: &str, record: &Value) -> 
     .await?;
     let writing = turn.store(store);
     let back = crate::search::passages::restore_rows(&writing, scope, &rows).await;
-    turn.finish(&writing).await;
+    turn.finish().await;
     let back = back?;
     crate::kept_answers::changed(&scope.namespace(), "a prune undone");
     Ok(back)
@@ -1351,7 +1351,7 @@ pub async fn expire(store: &Store, scope: &Scope) -> Result<usize> {
             .await?;
             let writing = turn.store(store);
             let dropped = crate::search::passages::drop_episodes(&writing, scope, &retired).await;
-            turn.finish(&writing).await;
+            turn.finish().await;
             if dropped? > 0 {
                 eprintln!("prune {scope}: index rows an earlier prune left behind dropped");
             }

@@ -10180,7 +10180,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
     let said = admin(b, dry).await;
     assert_eq!(said["left_out"][0]["team"], "t2", "{said}");
     assert_eq!(said["changes"], json!([]), "{said}");
-    turn.finish(&store).await;
+    turn.finish().await;
     let now = memstore::people::directory::Directory::fresh(&store)
         .await
         .unwrap();
@@ -12722,6 +12722,59 @@ async fn nothing_begun_before_a_forget_is_saved_in_their_name_after_it() {
     let why = held.await.unwrap().unwrap_err().to_string();
     assert!(why.contains("nothing was saved"), "{why}");
     assert_eq!(files_with(pdir.path(), "xqheld"), Vec::<PathBuf>::new());
+}
+
+/// A person's forget is answered, and what they wrote is gone from storage, while another org's save that began before it
+/// on the same server is still being committed. That save lands after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forget_ends_while_another_orgs_save_is_still_being_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let issuer = start_idp().await;
+    let served = DemoteMidForget::on(store.catalog());
+    let urls = servers(&store, &issuer, vec![served.clone()]).await;
+    let s = urls[0].as_str();
+    let bea = id_token(&issuer, "bea@acme.com");
+    for org in ["acme", "other"] {
+        let made = json!({"op": "create_org", "org": org, "admin": "alice@acme.com"});
+        admin(s, made).await;
+        let member =
+            json!({"op": "add_member", "org": org, "user": "bea@acme.com", "role": "member"});
+        admin(s, member).await;
+    }
+    let save = |org: &str, said: &str| {
+        let (url, bea) = (format!("{s}/remember?org={org}"), bea.clone());
+        let note = json!({"source": "notes", "body": said, "for": "team"});
+        tokio::spawn(async move { post(&url, &bea, &note).await })
+    };
+    for org in ["acme", "other"] {
+        let (status, said) = save(org, "xqgoes").await.unwrap();
+        assert_eq!(status, 200, "{said}");
+    }
+    let of_acme = || {
+        let mut files = files_with(dir.path(), "xqgoes");
+        files.retain(|f| f.display().to_string().contains("memory_org_acme"));
+        files
+    };
+    assert!(!of_acme().is_empty());
+
+    let (reached, there) = tokio::sync::oneshot::channel();
+    let (go_on, go) = tokio::sync::oneshot::channel();
+    let ns = NamespaceIdent::new(memstore::SYSTEM_NS.into());
+    let held = Held { ns, reached, go };
+    *served.late.lock().unwrap() = Some((memstore::LEDGER, 1, held));
+    let other = save("other", "xqstays");
+    there.await.unwrap();
+    let forget = json!({"op": "forget_user", "org": "acme", "user": "bea@acme.com"});
+    tokio::time::timeout(Duration::from_secs(45), admin(s, forget))
+        .await
+        .expect("the forget waits for another org's save");
+    assert_eq!(of_acme(), Vec::<PathBuf>::new());
+    assert!(!other.is_finished(), "the save was not held");
+    go_on.send(()).unwrap();
+    let (status, said) = other.await.unwrap();
+    assert_eq!(status, 200, "{said}");
 }
 
 /// A forget has every write under way on another server read the directory once between them. A directory that can't be

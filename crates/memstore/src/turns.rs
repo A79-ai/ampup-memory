@@ -743,7 +743,7 @@ pub async fn sync_now(store: &Store, scope: &Scope) -> Result<()> {
         Ok(())
     }
     .await;
-    turn.finish(&writing).await;
+    turn.finish().await;
     done
 }
 
