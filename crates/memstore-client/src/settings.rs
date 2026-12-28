@@ -536,7 +536,7 @@ settings! {
     EMBED_KEY_FILE = "AMPUP_MEMORY_EMBED_KEY_FILE": String, TEXT, None, plain, "A file holding AMPUP_MEMORY_EMBED_KEY.";
     EMBED_CACHE = "AMPUP_MEMORY_EMBED_CACHE": String, TEXT, None, plain, "Where computed vectors are kept: a directory, gs://…, s3://… or off; unset, nowhere on a hosted server.";
     MODEL_DIR = "AMPUP_MEMORY_MODEL_DIR": String, TEXT, None, plain, "Where local embedding models are kept; unset, ~/.cache/memstore/models.";
-    EMBED_QUERY_TIMEOUT_MS = "AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS": u64, whole(), Some(1000), plain, "How long one try at embedding a search's query through an API may take.";
+    EMBED_QUERY_TIMEOUT_MS = "AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS": u64, whole(), Some(1500), plain, "How long one try at embedding a search's query through an API may take.";
     EMBED_INPUT_BYTES = "AMPUP_MEMORY_EMBED_INPUT_BYTES": usize, at_least::<MIN_EMBED_INPUT_BYTES>("a whole number, 3000 or more"), None, plain, "The most bytes one embedding input holds before it is cut; unset, by the model's own limit.";
     INDEX_URI = "AMPUP_MEMORY_INDEX_URI": String, TEXT, None, plain, "Where search indexes live: a path, gs://… or s3://…; unset, ~/.cache/memstore/index.";
     INDEX_CACHE_BYTES = "AMPUP_MEMORY_INDEX_CACHE_BYTES": usize, whole(), None, plain, "Memory for search index files; unset, 1 GiB or a tenth of the memory limit if that is less.";
