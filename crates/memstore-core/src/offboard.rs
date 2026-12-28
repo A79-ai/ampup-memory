@@ -3046,12 +3046,13 @@ impl Store {
         } = self.picked_in(ns, std::time::Duration::ZERO).await?;
         self.mark_names(ns, names).await?;
         let waiting = released.waiting(&left);
+        let left = |e| Unfinished::and_left(e, waiting.left_for_later);
         let facts = self
             .purgeable_lens_facts(ns, std::time::Duration::ZERO)
             .await?;
         if gone.is_empty() && facts.is_empty() && sessions.is_empty() && !unwritten {
             // An earlier purge's rows went and its indexes didn't.
-            dropping::finish_one(self, ns).await?;
+            dropping::finish_one(self, ns).await.map_err(left)?;
             return Ok(waiting);
         }
         let mut out = self
@@ -3064,7 +3065,8 @@ impl Store {
                     .releasing(released),
                 &quiet,
             )
-            .await?;
+            .await
+            .map_err(left)?;
         out.add(&waiting);
         Ok(out)
     }
@@ -3657,7 +3659,7 @@ impl Store {
             erasure = erasure.again(again);
         }
         if let Some(e) = index_left {
-            return Err(e);
+            return Err(Unfinished::and_left(e, counts.left_for_later));
         }
         counts.episodes = episodes;
         Ok(counts)
@@ -3966,11 +3968,12 @@ impl Store {
             )
             .await;
         // One whose rows stayed for its text and that a new row is of by now: that row finds it, and the ones from
-        // before, which would hide it, go.
+        // before, which would hide it, go. So too where only the index is left: the table is rewritten by then.
+        let rewritten = |e: &anyhow::Error| e.is::<Unfinished>();
         for _ in 0..ERASE_PASSES {
             let more = match &done {
-                Ok(_) => store.left_since(ns, erasure).await,
-                Err(_) => break,
+                Err(e) if !rewritten(e) => break,
+                _ => store.left_since(ns, erasure).await,
             };
             match more {
                 Ok(false) => break,
@@ -3987,7 +3990,12 @@ impl Store {
                             Some(&mut dropping),
                         )
                         .await;
-                    done = done.and_then(|first| Ok(again?.or(first)));
+                    done = match (done, again) {
+                        (Ok(first), Ok(again)) => Ok(again.or(first)),
+                        // It deleted the index.
+                        (Err(_), Ok(Some(again))) => Ok(Some(again)),
+                        (Err(e), Ok(None)) | (_, Err(e)) => Err(e),
+                    };
                 }
             }
         }
@@ -3998,9 +4006,11 @@ impl Store {
                 dropping.release().await;
                 Err(e)
             }
-        }?;
-        self.count_left(ns, erasure).await?;
-        Ok(done)
+        };
+        if done.as_ref().err().is_none_or(rewritten) {
+            self.count_left(ns, erasure).await?;
+        }
+        done
     }
 
     /// Whether something was written since the pick of a record `erasure` left whole for its text.
@@ -5798,7 +5808,13 @@ fn first_error(so_far: Result<()>, ns: &str, e: anyhow::Error) -> Result<()> {
             (Some(_), None) if !e.is::<Unfinished>() => Err(e),
             _ => Err(before),
         },
-        _ => Err(e),
+        Err(before) => Err(Unfinished::and_left(
+            e,
+            before
+                .downcast_ref::<Unfinished>()
+                .map_or(0, |u| u.left_for_later),
+        )),
+        Ok(()) => Err(e),
     }
 }
 
@@ -5815,11 +5831,16 @@ async fn unfinished<T>(
                 "{} record(s) were written again while it ran and are left for the next run, run it again to finish it",
                 w.0
             ),
-            None if e.is::<Unfinished>() => {
-                "what it found to delete is erased from the tables; the old search index is not deleted yet, as an \
-                 update of it was still running or a file couldn't be deleted, and a server deletes it at its next \
-                 index round"
-                    .into()
+            None if let Some(u) = e.downcast_ref::<Unfinished>() => {
+                let but = match u.left_for_later {
+                    0 => String::new(),
+                    n => format!(", but for {n} record(s) that wait for a later purge"),
+                };
+                format!(
+                    "what it found to delete is erased from the tables{but}; the old search index is not deleted yet, as \
+                     an update of it was still running or a file couldn't be deleted, and a server deletes it at its \
+                     next index round"
+                )
             }
             None => "stopped partway, run it again to finish it".into(),
         };
@@ -6651,6 +6672,7 @@ pub async fn purge_retracted(store: &Store, actor: &Actor, org: &str) -> Result<
         Some(org),
         Some(dir.orgs.get(org).map_or(0, |o| o.created_at)),
     );
+    let stopped = stopped.map_err(|e| Unfinished::and_left(e, total.left_for_later));
     unfinished(store, row, "purge retracted memory", stopped).await?;
     let detail = serde_json::to_string(&total)?;
     store

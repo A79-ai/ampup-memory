@@ -516,7 +516,8 @@ as if it didn't exist.
   deleted. Its files may hold some of the text until they are deleted too. No search shows erased text from it. A server deletes it at its
   next index round (every 5 minutes) and builds it again at the round after; until then, about 8 minutes and longer for a
   large memory, searches read the tables and may be partial. Nothing has to be run again unless no server is running, and
-  running it again is safe.
+  running it again is safe. From a purge it also has `left_for_later` where records were written again as it ran: those
+  stay stored and hidden, and a later purge takes them.
 
 ### Counting what authors forgot
 

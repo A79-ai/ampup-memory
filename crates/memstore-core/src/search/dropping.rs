@@ -40,16 +40,41 @@ const TRIES: u32 = 6;
 /// The indexes of a namespace are still being deleted, and all else a delete takes is gone: a server's next index round
 /// finishes it. Its text is what the caller of the delete is told.
 #[derive(Debug)]
-pub struct Unfinished(pub String);
+pub struct Unfinished {
+    pub ns: String,
+    /// The records whose text a purge left for a later one.
+    pub left_for_later: usize,
+}
+
+impl Unfinished {
+    fn of(ns: &str) -> Unfinished {
+        Unfinished {
+            ns: ns.into(),
+            left_for_later: 0,
+        }
+    }
+
+    /// `e`, and where it is one of these, that `left` more records wait for a later purge.
+    pub(crate) fn and_left(mut e: anyhow::Error, left: usize) -> anyhow::Error {
+        if let Some(u) = e.downcast_mut::<Unfinished>() {
+            u.left_for_later += left;
+        }
+        e
+    }
+}
 
 impl std::fmt::Display for Unfinished {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let but = match self.left_for_later {
+            0 => String::new(),
+            n => format!(", but for {n} record(s) that wait for a later purge"),
+        };
         write!(
             f,
-            "The text is erased from the tables. The old search index of {} is not deleted yet and may still hold some \
+            "The text is erased from the tables{but}. The old search index of {} is not deleted yet and may still hold some \
              of it; no search shows erased text from it. A running server deletes it within a few minutes, and searches may be partial \
              until it is built again. It is safe to run this again",
-            self.0
+            self.ns
         )
     }
 }
@@ -249,7 +274,7 @@ impl Dropping {
             self.hold().await?;
         }
         if !self.held {
-            return Err(Unfinished(self.ns.clone()).into());
+            return Err(Unfinished::of(&self.ns).into());
         }
         let mut last = Ok(());
         for n in 0..TRIES {
@@ -262,7 +287,7 @@ impl Dropping {
                 return Ok(());
             }
         }
-        last.context(Unfinished(self.ns.clone()))
+        last.context(Unfinished::of(&self.ns))
     }
 
     /// The indexes are deleted: the mark goes, then the turn.
@@ -274,7 +299,7 @@ impl Dropping {
         };
         let ns = self.ns.clone();
         self.release().await;
-        gone.context(Unfinished(ns))
+        gone.context(Unfinished::of(&ns))
     }
 
     /// Let the turn go and leave the mark: the next index round finishes the delete.
@@ -326,7 +351,7 @@ async fn finish(store: &Store, ns: &str, wait: chrono::Duration) -> Result<bool>
     }
     let turn = Dropping::turn(store, ns, wait)
         .await
-        .with_context(|| Unfinished(ns.into()))?;
+        .with_context(|| Unfinished::of(ns))?;
     let mut held = Dropping {
         ns: ns.into(),
         keep_vectors: false,
