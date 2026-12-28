@@ -80,8 +80,10 @@ A caller is offered only the tools it may call: an ingest key gets `remember_mem
 A task's start is checked against the agent sessions running now in the same memory (as Traces lists them: not
 ended, active in the last two hours, not a program's), so two agents don't do the same work unknowingly:
 `start_session` with context, `get_advice` with no `moment`, and each message a hook asks with, name the ones in the
-same repository whose first request names an issue this one names (`ENG-142`, `#88`), or says most of what the
-shorter of the two asks, at most three, someone else's first. Each is a line: whose it is (or that it is the
+same repository whose request names an issue this one names (`ENG-142`, `#88`), or that the decisions model reads
+as the same task however the two are worded (one call for the sessions this one could be told of, never another's;
+where the server has no decisions model, or it doesn't answer in time, one that says most of what the shorter of the
+two asks), at most three, someone else's first. Each is a line: whose it is (or that it is the
 caller's own other session), its harness, when it started and was last active, and why it looks like the same work;
 never its request or its id. The start's answer carries them as `working_now`; `get_advice` adds them after its text.
 A session is told of another once. Every org has it, in its own memory and its teams' (never a person's own); a

@@ -20749,8 +20749,11 @@ async fn mcp(
                             let same = match context {
                                 Some(c) if !crate::sessions::harness_own_request(c) => {
                                     let request = crate::sessions::request_of(c);
-                                    same_work_now(state, &store, scope, who, via, &id, request)
-                                        .await
+                                    same_work_now(
+                                        state, &store, scope, who, via, &id, request, None,
+                                    )
+                                    .lines()
+                                    .await
                                 }
                                 _ => vec![],
                             };
@@ -23523,6 +23526,17 @@ async fn advise_tool(
     };
     let remembered = hook_first || owed;
     let question = args["question"].as_str().unwrap_or_default();
+    // The sessions running now on the same work as this ask ([`same_work_now`]): at what a task starts with (a hook's
+    // ask of each prompt the person types, an agent's ask with no moment, a first ask owed its notes), never at a
+    // step. Each session is told of another once. Looked for from here, alongside the advice, where the session is
+    // named; one this call opens, once it is.
+    let starts = remembered || (asks && lookup_moment(args) == "agent");
+    let mut same_work = match (starts && asked_task, id) {
+        (true, Some(sid)) => Some(same_work_now(
+            state, store, scope, who, via, sid, question, until,
+        )),
+        _ => None,
+    };
     // The notes that bear on the task, within what they may take, and which shared note each of the team's is.
     let read_notes = || async {
         let (_, notes, ids) = measure!(
@@ -23798,12 +23812,16 @@ async fn advise_tool(
     {
         crate::sessions::notes_at_start(scope, who, r, false);
     }
-    // The sessions running now on the same work as this ask ([`same_work_now`]): at what a task starts with (a hook's
-    // ask of each prompt the person types, an agent's ask with no moment, a first ask owed its notes), never at a
-    // step. Each session is told of another once.
-    let starts = remembered || (asks && lookup_moment(args) == "agent");
-    let same = match (starts && asked_task, resolved.as_deref().or(id)) {
-        (true, Some(sid)) => same_work_now(state, store, scope, who, via, sid, question).await,
+    // The sessions on the same work, looked for since the ask began where its id is the session's own; else (a session
+    // this call opened, or a harness's own name for one) from now, for the session it stands for.
+    let sid = resolved.as_deref().or(id);
+    let same = match (same_work.take(), starts && asked_task, sid) {
+        (Some(looking), _, Some(sid)) if Some(sid) == id => looking.lines().await,
+        (_, true, Some(sid)) => {
+            same_work_now(state, store, scope, who, via, sid, question, until)
+                .lines()
+                .await
+        }
         _ => vec![],
     };
     if let Some((notes, ids)) = notes {
@@ -23869,9 +23887,11 @@ async fn advise_tool(
 }
 
 /// The sessions running now on the same work as `who`'s session `id`, whose request is `request`, as its agent is
-/// told of them ([`crate::same_work::running`]): none where the caller isn't told of others here
-/// ([`told_of_others`]), or on a failure, which the log says.
-async fn same_work_now(
+/// told of them ([`crate::same_work::running`]), looked for from now in a task of its own: a hook's ask starts it
+/// alongside its advice, so the decisions model's question has what the hook's wait (`until`) leaves, not what the
+/// advice leaves of it. None where the caller isn't told of others here ([`told_of_others`]).
+#[allow(clippy::too_many_arguments)]
+fn same_work_now(
     state: &State,
     store: &Store,
     scope: &Scope,
@@ -23879,16 +23899,60 @@ async fn same_work_now(
     via: &SignIn,
     id: &str,
     request: &str,
-) -> Vec<String> {
+    until: Option<Instant>,
+) -> SameWork {
     if !told_of_others(state, via) || request.trim().is_empty() {
-        return vec![];
+        return SameWork(None);
     }
-    crate::same_work::running(store, scope, (who, told_of_own_only(state)), id, request)
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("same work: no check for session {id}: {e:#}");
-            vec![]
-        })
+    let own_only = told_of_own_only(state);
+    let (store, scope, who) = (store.clone(), scope.clone(), who.clone());
+    let (sid, request) = (id.to_string(), request.to_string());
+    let task = tokio::spawn(async move {
+        crate::same_work::running(&store, &scope, (&who, own_only), &sid, &request, until).await
+    });
+    SameWork(Some((id.to_string(), task)))
+}
+
+/// A look for the sessions on the same work, under way ([`same_work_now`]): stopped if its answer is never sent, so no
+/// session is remembered as told of one it wasn't.
+struct SameWork(
+    Option<(
+        String,
+        tokio::task::JoinHandle<Result<crate::same_work::Found>>,
+    )>,
+);
+
+impl SameWork {
+    /// Its lines, the agent remembered as told of them ([`crate::same_work::Found::tell`]): none on a failure, which
+    /// the log says.
+    async fn lines(mut self) -> Vec<String> {
+        let found = match self.0.as_mut() {
+            Some((_, task)) => task.await,
+            None => return vec![],
+        };
+        let Some((id, _)) = self.0.take() else {
+            return vec![];
+        };
+        match found {
+            Ok(Ok(found)) => found.tell(),
+            Ok(Err(e)) => {
+                eprintln!("same work: no check for session {id}: {e:#}");
+                vec![]
+            }
+            Err(e) => {
+                eprintln!("same work: the check for session {id} stopped: {e}");
+                vec![]
+            }
+        }
+    }
+}
+
+impl Drop for SameWork {
+    fn drop(&mut self) {
+        if let Some((_, task)) = &self.0 {
+            task.abort();
+        }
+    }
 }
 
 /// `text` with the sessions on the same work after it ([`same_work_now`]), where there are any: an agent's answer.

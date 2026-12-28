@@ -9553,17 +9553,91 @@ async fn stand_in(
     url
 }
 
+/// A decisions model (OpenRouter's API) for the duplicate-work notice: every same-work question it is asked recorded
+/// as (the asker's request, what each question shows of another session), and answered likely the same only for a
+/// request saying `xpara2` about one saying `xpara1`. Routing is refused, so the chat router routes; nothing else is
+/// answered.
+async fn same_work_decisions(seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![];
+                let mut chunk = [0u8; 8192];
+                let body = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break body.to_string();
+                    }
+                };
+                let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let questions = req["questions"].as_object().cloned().unwrap_or_default();
+                let state = req["state"].to_string();
+                let mut answers = serde_json::Map::new();
+                for (name, q) in &questions {
+                    if !name.starts_with("same_work") {
+                        continue;
+                    }
+                    let shows = q["instructions"].as_str().unwrap_or_default().to_string();
+                    let same = state.contains("xpara2") && shows.contains("xpara1");
+                    let p = if same { 0.95 } else { 0.05 };
+                    answers.insert(name.clone(), json!({"type": "predicate", "probability": p}));
+                    seen.lock().unwrap().push((state.clone(), shows));
+                }
+                let status = match questions.keys().any(|q| q.starts_with("line")) {
+                    true => "400 Bad Request",
+                    false => "200 OK",
+                };
+                let reply = json!({"answers": answers, "usage": {"cost": 0}}).to_string();
+                let out = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = sock.write_all(out.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
 /// The duplicate-work notice (`memstore::same_work`): as a task starts (a session's start, and each message its hooks
 /// ask with), its agent is told of the other sessions running now in the memory the session runs in and in its
 /// repository that look like the same work, on every org with no setting. Only that memory's: never another team's, nor
 /// another org's, nor one that ended; each told once; and never another's request or its id, only whose it is, its
-/// harness, when, and why it looks like the same work.
+/// harness, when, and why it looks like the same work. The decisions model that reads two requests worded apart is
+/// shown only the sessions the asker could be told of.
 #[tokio::test(flavor = "multi_thread")]
 async fn same_work_reaches_only_the_sessions_readers() {
     if !crate::own_process("isolation::same_work_reaches_only_the_sessions_readers") {
         return;
     }
     let url = profile_model(String::new(), Default::default()).await;
+    let judged = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let decisions = same_work_decisions(judged.clone()).await;
     // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
     unsafe {
         // The routing model is extraction's backend here: the stand-in, so a start's advice is routed at once.
@@ -9571,7 +9645,13 @@ async fn same_work_reaches_only_the_sessions_readers() {
         std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
-        std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+        // The decisions model, which reads requests that share no issue id: its stand-in.
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "openrouter");
+        std::env::set_var(
+            "AMPUP_MEMORY_DECIDE_URL",
+            format!("http://127.0.0.1:{decisions}/v1/decisions"),
+        );
+        std::env::set_var("AMPUP_MEMORY_DECIDE_KEY", "stand-in");
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -9872,6 +9952,90 @@ async fn same_work_reaches_only_the_sessions_readers() {
             && !first.contains("xtaskreq"),
         "the agent's first ask: {first}"
     );
+
+    // Worded apart, with no issue id or work word in common: the decisions model reads them as the same task, and Bob is
+    // told so. It is shown the sessions Bob could be told of, never one of another org, another team, another
+    // repository, or one that ended.
+    let promo = "promo codes get counted twice at payment";
+    for (sel, bearer, repo, context) in [
+        (
+            "?org=globex",
+            gary.as_str(),
+            "launch",
+            format!("xparaglobex {promo}"),
+        ),
+        (
+            "?org=acme&team=a2",
+            dan.as_str(),
+            "launch",
+            format!("xparadan {promo}"),
+        ),
+        (
+            "?org=acme&team=a1",
+            carol.as_str(),
+            "launch",
+            format!("xparateam {promo}"),
+        ),
+        (
+            "?org=acme",
+            carol.as_str(),
+            "elsewhere",
+            format!("xparaelse {promo}"),
+        ),
+    ] {
+        open_as(sel, bearer, repo, &context).await;
+    }
+    let (ended, ..) = open_as(
+        "?org=acme",
+        &carol,
+        "launch",
+        &format!("xparaended {promo}"),
+    )
+    .await;
+    let end = json!({"session_id": ended, "outcome": "done", "keep": false});
+    let (status, body) = post(&format!("{s}/sessions/end?org=acme"), &carol, &end).await;
+    assert_eq!(status, 200, "{body}");
+    let (para, ..) = open_as(
+        "?org=acme",
+        &carol,
+        "launch",
+        "xpara1 the checkout total doubles when a coupon is applied",
+    )
+    .await;
+    let (same, raw) = told(
+        "?org=acme",
+        &bob,
+        &format!("xpara2 {promo}"),
+        "carol@acme.com",
+    )
+    .await;
+    assert!(
+        same.contains("likely the same task") && !raw.contains("xpara1") && !raw.contains(&para),
+        "bob's notice of carol's session in other words: {raw}"
+    );
+    let shown: Vec<String> = judged
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(state, _)| state.contains("xpara2"))
+        .map(|(_, shows)| shows.clone())
+        .collect();
+    assert!(
+        shown.iter().any(|q| q.contains("xpara1")),
+        "the model never read carol's session: {shown:?}"
+    );
+    for kept in [
+        "xparaglobex",
+        "xparadan",
+        "xparateam",
+        "xparaelse",
+        "xparaended",
+    ] {
+        assert!(
+            !shown.iter().any(|q| q.contains(kept)),
+            "the model was shown {kept}'s session for bob: {shown:?}"
+        );
+    }
 }
 
 /// A value an owner approved outranks a newer statement no one approved on read, but only for readers of the approved
