@@ -35,9 +35,13 @@
 //!   for everyone (its episode's ACL set to no one, by [`crate::keep::UNBACKER`]), in the pass, with every other
 //!   ending, never right after one forget; one whose backing returns comes back. One an admin undid on the Review
 //!   page never does. Logs say counts only, never who.
+//! - **The past.** An org fact that was closed (a later value took its place) stays, for who asks what held then,
+//!   while `share_people` people's memories still hold its value, their own facts of it closed too or not: they
+//!   often close with it. Once fewer do, as when one of them forgets, it ends as an open one does. Whether a person
+//!   holds it is judged by the words of all their facts of the subject, as for an open one, never a forgotten one's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::Result;
 use memstore_core::genai_trace::with_prompt;
@@ -94,15 +98,19 @@ fn of_its_own(source: &str, f: &Fact) -> bool {
         .is_some_and(|(_, p)| *p == *f.predicate)
 }
 
+/// What each person's facts say of each subject.
+type SaidOf<'a> = HashMap<(&'a str, &'a str), HashMap<&'a str, Said>>;
+
 /// One subject waiting for the model: its key, its candidate facts (newest first) and what it looks like now.
 type Pending<'a> = ((&'a str, &'a str), Vec<&'a Backer>, u64);
 
 /// A sentence that passed the check, with the facts of the people who each back it.
 type Passed<'a> = (String, Vec<&'a Backer>);
 
-/// One person's current fact of a shared predicate, from a memory only they read.
+/// One person's fact of a shared predicate, from a memory only they read.
 struct Backer {
-    fact: Fact,
+    /// Shared with the store's decoded rows, as the view holds it.
+    fact: Arc<Fact>,
     person: String,
     origin: Origin,
 }
@@ -243,6 +251,21 @@ fn names_someone(sentence: &str, members: &[String]) -> bool {
 /// memories hold (the scope's `share_people`), where its org turned `share_facts` on, and end those fewer people
 /// back now. Answers how many were shared.
 pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<usize> {
+    if let Some(wrote) = pass(store, scope, model, false).await? {
+        return Ok(wrote);
+    }
+    // Something would end or come back: read again, each table after what it is judged by, and judged on that.
+    Ok(pass(store, scope, model, true).await?.unwrap_or(0))
+}
+
+/// One pass of [`share`]. None, with nothing changed, when an org fact would end or come back and the reads weren't `in_order`:
+/// read side by side, the closure of a fact a merge moved can be seen before the copy that took its place.
+async fn pass(
+    store: &Store,
+    scope: &Scope,
+    model: &Extractor,
+    in_order: bool,
+) -> Result<Option<usize>> {
     use crate::aggregate::StoreAggregates;
     let folded = store.directory().await?;
     let dir = &folded.dir;
@@ -250,12 +273,24 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
     // Off (never turned on, turned off, or no org): nothing new is shared, and the org facts shared before end.
     let on = dir.shares_facts(scope) && org.is_some();
     let n = crate::keep::people(Some(dir), scope);
-    let (view, vis) = tokio::try_join!(
-        store.aggregation_view(scope),
-        store.visibility(scope, crate::MAIN)
-    )?;
+    let (view, vis) = match in_order {
+        false => tokio::try_join!(
+            store.aggregation_view(scope),
+            store.visibility(scope, crate::MAIN)
+        )?,
+        true => {
+            let vis = store.visibility(scope, crate::MAIN).await?;
+            store.invalidate(&scope.namespace(), crate::FACTS);
+            (store.aggregation_view(scope).await?, vis)
+        }
+    };
     if !on && !view.episodes.iter().any(|e| is_source(&e.source)) {
-        return Ok(0);
+        return Ok(Some(0));
+    }
+    // A schema is never taken away once set, and nothing is shared without one: none here is one not read, which says
+    // nothing of what it marks. One that can't be read fails the pass. Either way nothing ends.
+    if on && vis.schema.is_none() {
+        return Ok(Some(0));
     }
     let schema = vis.schema.clone().filter(|_| on);
     // The predicates the schema marks `share` on types it marks org knowledge, each with whether it holds one
@@ -302,26 +337,41 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
         .map(|f| (f.entity.as_str(), subject_key(&f.entity)))
         .collect();
     let mut backers: Vec<Backer> = vec![];
-    // The org facts: those everyone reads now, and those no one does (ended, undone or forgotten).
-    let mut standing: Vec<(&str, &Fact)> = vec![];
-    let mut gone: Vec<(&str, &Fact)> = vec![];
+    // The same of facts that have ended: they back only an org fact that has ended too.
+    let mut ended_backers: Vec<Backer> = vec![];
+    // The org facts' episodes: those everyone reads now, and those no one does (ended, undone or forgotten). One the
+    // state read doesn't know yet is left to the next pass: its fact may not have been read either.
+    let known = |e: &&crate::aggregate::Ep| is_source(&e.source) && vis.acls.contains_key(&e.id);
+    let is_gone =
+        |e: &crate::aggregate::Ep| !e.acl.is_empty() && e.acl.iter().all(|a| a == crate::FORGOTTEN);
+    let org_pages = || view.episodes.iter().filter(known);
+    let standing: Vec<&str> = org_pages()
+        .filter(|e| e.acl == ["*"])
+        .map(|e| e.id.as_str())
+        .collect();
+    let gone: Vec<&str> = org_pages()
+        .filter(|e| is_gone(e))
+        .map(|e| e.id.as_str())
+        .collect();
+    // Each one's own facts ([`of_its_own`]), with whether it has ended.
+    let mut own: HashMap<&str, Vec<(&Fact, bool)>> = HashMap::new();
+    // The open facts citing one no one reads.
+    let mut gone_facts: Vec<(&str, &Fact)> = vec![];
     // The values everyone in the scope reads already, by subject: never shared again in other words.
     let mut public: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
     for f in &view.facts {
-        let Some(ty) = type_of(f) else { continue };
         let org_fact = f
             .source_episodes
             .first()
             .and_then(|e| episodes.get(e.as_str()))
             .is_some_and(|e| is_source(&e.source));
-        if !org_fact && !flagged.contains_key(&(ty, f.predicate.as_str())) {
+        let shared = || type_of(f).is_some_and(|ty| flagged.contains_key(&(ty, &*f.predicate)));
+        if !org_fact && !shared() {
             continue;
         }
-        // Ended, by its own valid time or any closure (a later source superseded it): it backs nothing now, and
-        // an org fact ended so is neither the org's to read nor one to bring back.
-        if f.valid_to.is_some() || vis.valid_to_where(f, |_| true).is_some() {
-            continue;
-        }
+        // Ended, by its own valid time or any closure (a later source superseded it): it backs nothing that is
+        // true now.
+        let ended = f.valid_to.is_some() || vis.valid_to_where(f, |_| true).is_some();
         let eps: Vec<&crate::aggregate::Ep> = f
             .source_episodes
             .iter()
@@ -331,22 +381,29 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
             continue;
         };
         if is_source(&first.source) {
+            if of_its_own(&first.source, f) {
+                own.entry(first.id.as_str()).or_default().push((f, ended));
+            }
+            if ended {
+                continue;
+            }
             if first.acl == ["*"] {
-                standing.push((first.id.as_str(), f));
                 public
                     .entry(subj(&canon, f))
                     .or_default()
                     .push(f.value.as_str());
-            } else if !first.acl.is_empty() && first.acl.iter().all(|a| a == crate::FORGOTTEN) {
-                gone.push((first.id.as_str(), f));
+            } else if is_gone(first) {
+                gone_facts.push((first.id.as_str(), f));
             }
             continue;
         }
         if eps.iter().any(|e| e.acl == ["*"]) {
-            public
-                .entry(subj(&canon, f))
-                .or_default()
-                .push(f.value.as_str());
+            if !ended {
+                public
+                    .entry(subj(&canon, f))
+                    .or_default()
+                    .push(f.value.as_str());
+            }
             continue;
         }
         // From one memory only its owner reads, every episode it cites: the owner is the one person it counts.
@@ -375,57 +432,89 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
             continue;
         }
         let origin = crate::origin::of_fact(f, |e| vis.episode_origin(e)).unwrap_or(Origin::Agent);
-        backers.push(Backer {
-            fact: Fact::clone(f),
+        let to = match ended {
+            true => &mut ended_backers,
+            false => &mut backers,
+        };
+        to.push(Backer {
+            fact: f.clone(),
             person: crate::people::directory::user_id(owner),
             origin,
         });
     }
-    // What each person's facts say of each subject.
-    let mut said: HashMap<(&str, &str), HashMap<&str, Said>> = HashMap::new();
-    for b in &backers {
-        said.entry(subj(&canon, &b.fact))
-            .or_default()
-            .entry(b.person.as_str())
-            .or_default()
-            .add_fact(&b.fact.entity, &b.fact.value);
+    // What each person's facts say of each subject: those open now, and all they ever held.
+    let mut said: SaidOf = HashMap::new();
+    let mut ever_said: SaidOf = HashMap::new();
+    for (b, open) in backers
+        .iter()
+        .map(|b| (b, true))
+        .chain(ended_backers.iter().map(|b| (b, false)))
+    {
+        for to in [open.then_some(&mut said), Some(&mut ever_said)]
+            .into_iter()
+            .flatten()
+        {
+            to.entry(subj(&canon, &b.fact))
+                .or_default()
+                .entry(b.person.as_str())
+                .or_default()
+                .add_fact(&b.fact.entity, &b.fact.value);
+        }
     }
-    let backing = |f: &Fact| -> usize {
-        said.get(&subj(&canon, f))
+    let backing = |f: &Fact, ended: bool| -> usize {
+        let by = match ended {
+            true => &ever_said,
+            false => &said,
+        };
+        by.get(&subj(&canon, f))
             .map_or(0, |by| by.values().filter(|s| s.backs(&f.value)).count())
     };
     let mut state: BTreeSet<String> = backers
         .iter()
         .map(|b| format!("fact {} {}", b.fact.fact_id, b.person))
-        .chain(standing.iter().map(|(id, _)| format!("standing {id}")))
-        .chain(gone.iter().map(|(id, _)| format!("gone {id}")))
+        .chain(
+            ended_backers
+                .iter()
+                .map(|b| format!("ended fact {} {}", b.fact.fact_id, b.person)),
+        )
+        .chain(standing.iter().map(|id| format!("standing {id}")))
+        .chain(gone.iter().map(|id| format!("gone {id}")))
+        .chain(own.values().flatten().map(|(f, ended)| {
+            format!(
+                "org fact {} {}",
+                f.fact_id,
+                if *ended { "ended" } else { "open" }
+            )
+        }))
         .chain(std::iter::once(format!("people {n}")))
         .collect();
     let key = scope.to_string();
     if SEEN.lock().unwrap().get(&key) == Some(&crate::keep::fingerprint(&state)) {
-        return Ok(0);
+        return Ok(Some(0));
     }
     // Ending, before anything new: an org fact fewer than n people still back ends for everyone, all in this
     // pass. One the share ended comes back once n people back it again; one an admin undid, or someone deleted,
     // never does.
-    // An episode is judged once, by the facts of its own on it ([`of_its_own`]): n people back every one, and there
-    // is one. Judged by each fact citing it, one with a name beside the org fact ended for the name, came back for the
-    // org fact, and so on at every pass that read anything new, each a change of what everyone reads.
-    let mut held: HashMap<&str, bool> = HashMap::new();
-    for (id, f) in standing.iter().chain(&gone) {
-        if episodes.get(id).is_some_and(|e| of_its_own(&e.source, f)) {
-            *held.entry(id).or_insert(true) &= backing(f) >= n;
-        }
-    }
-    let held = |id: &str| held.get(id) == Some(&true);
-    let mut lost: Vec<String> = standing
+    // An episode is judged once, by the facts of its own on it ([`of_its_own`]): by those open, n people backing
+    // every one, or, with none open, by those that ended, n people having held every one in a memory that still
+    // stands. One with neither ends. Judged by each fact citing it, one with a name beside the org fact ended for the
+    // name, came back for the org fact, and so on at every pass that read anything new, each a change of what everyone
+    // reads.
+    let held = |id: &str| -> bool {
+        let of = own.get(id).map_or(&[][..], Vec::as_slice);
+        let all_ended = of.iter().all(|(_, ended)| *ended);
+        !of.is_empty()
+            && of
+                .iter()
+                .filter(|(_, ended)| *ended == all_ended)
+                .all(|(f, ended)| backing(f, *ended) >= n)
+    };
+    let lost: Vec<String> = standing
         .iter()
-        .filter(|(id, _)| !held(id))
-        .map(|(id, _)| id.to_string())
+        .filter(|id| !held(id))
+        .map(|id| id.to_string())
         .collect();
-    lost.sort();
-    lost.dedup();
-    let gone_ids: HashSet<String> = gone.iter().map(|(id, _)| id.to_string()).collect();
+    let gone_ids: HashSet<String> = gone.iter().map(|id| id.to_string()).collect();
     let unbacked: HashSet<String> = store
         .episode_changers(scope, &gone_ids)
         .await?
@@ -433,13 +522,14 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
         .filter(|(_, by)| by == crate::keep::UNBACKER)
         .map(|(id, _)| id)
         .collect();
-    let mut regained: Vec<String> = gone
+    let regained: Vec<String> = gone
         .iter()
-        .filter(|(id, _)| unbacked.contains(*id) && held(id))
-        .map(|(id, _)| id.to_string())
+        .filter(|id| unbacked.contains(**id) && held(id))
+        .map(|id| id.to_string())
         .collect();
-    regained.sort();
-    regained.dedup();
+    if !in_order && !(lost.is_empty() && regained.is_empty()) {
+        return Ok(None);
+    }
     if !lost.is_empty() {
         let targets: Vec<crate::AclTarget> = lost
             .iter()
@@ -463,17 +553,17 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
         } else {
             "the org doesn't share facts".to_string()
         };
-        // How many facts cite them, and how many of those are their own: which kind ended them, no content.
-        let on_them = |(id, _): &&(&str, &Fact)| lost.iter().any(|l| l == id);
-        let cited = standing.iter().filter(on_them).count();
-        let own = standing
+        // How many facts of their own they hold, and how many of those are open: why they ended, no content.
+        let of_them: Vec<bool> = lost
             .iter()
-            .filter(on_them)
-            .filter(|(id, f)| episodes.get(id).is_some_and(|e| of_its_own(&e.source, f)))
-            .count();
+            .flat_map(|id| own.get(id.as_str()).into_iter().flatten())
+            .map(|(_, ended)| *ended)
+            .collect();
         eprintln!(
-            "facts_share: share in {scope}: {} org facts ended ({cited} facts cite them, {own} their own), {why}",
-            lost.len()
+            "facts_share: share in {scope}: {} org facts ended ({} facts of their own, {} of them open), {why}",
+            lost.len(),
+            of_them.len(),
+            of_them.iter().filter(|ended| !**ended).count()
         );
     }
     if !regained.is_empty() {
@@ -498,7 +588,7 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
         SEEN.lock()
             .unwrap()
             .insert(key, crate::keep::fingerprint(&state));
-        return Ok(0);
+        return Ok(Some(0));
     }
     // Only subjects n people's facts speak of go to the model.
     let people_on: HashMap<(&str, &str), usize> =
@@ -523,11 +613,11 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
         SEEN.lock()
             .unwrap()
             .insert(key, crate::keep::fingerprint(&state));
-        return Ok(0);
+        return Ok(Some(0));
     }
     // Undone, ended or deleted: compared with, never shown to the model, never shared again in other words.
     // One back is everyone's again: known, never shared a second time in other words.
-    for (id, f) in &gone {
+    for (id, f) in &gone_facts {
         if regained.iter().any(|r| r == id) {
             public
                 .entry(subj(&canon, f))
@@ -536,7 +626,7 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
         }
     }
     let taken_back: HashMap<(&str, &str), Vec<&str>> =
-        gone.iter().fold(HashMap::new(), |mut m, (id, f)| {
+        gone_facts.iter().fold(HashMap::new(), |mut m, (id, f)| {
             if !regained.iter().any(|r| r == id) {
                 m.entry(subj(&canon, f)).or_default().push(f.value.as_str());
             }
@@ -897,5 +987,5 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
             .unwrap()
             .insert(key, crate::keep::fingerprint(&state));
     }
-    Ok(wrote)
+    Ok(Some(wrote))
 }
