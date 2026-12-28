@@ -16,7 +16,7 @@
 //! already held by the table cache, say which episode and commit, never copied. Only the listed episodes (at most
 //! [`Ask::list`]) are read, for their titles, once per server: an episode's id is its text's hash.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::Result;
@@ -26,7 +26,7 @@ use arrow_array::{Array, RecordBatch};
 use futures::StreamExt;
 
 use crate::held_titles::RECORDS;
-use crate::{EPISODES, EXTRACTIONS, Episode, FAILED_TRY, Principal, Session, Store};
+use crate::{EPISODES, EXTRACTIONS, Episode, FAILED_TRY, Principal, Scope, Session, Store};
 
 /// What to count: the episodes that occurred (or, on the [`Clock::Received`] clock, reached the store) from `from`
 /// to `to` (microseconds since the epoch, both included; None: no bound), of these kinds of source ([`kind_of`])
@@ -495,25 +495,109 @@ pub async fn titled(
         }
         false => None,
     };
-    let missing: Vec<String> = sources.keys().map(|id| id.to_string()).collect();
-    if !missing.is_empty() {
-        // Each body is dropped once read: a filter by what the text says may ask for every record of a kind.
-        let bodies = store
-            .episode_body_stream(session.scope(), missing, 64)
-            .await?;
-        let read: Vec<(String, Titled)> = bodies
-            .filter_map(|(id, body)| {
-                let read = body
-                    .zip(sources.get(id.as_str()))
-                    .map(|(body, source)| title(source, &body));
-                std::future::ready(read.map(|t| (id, t)))
-            })
-            .collect()
-            .await;
+    if !sources.is_empty() {
+        let read = read_titles(store, session.scope(), &sources).await?;
         out.extend(read.iter().cloned());
         RECORDS.hold(store, session.scope(), read);
     }
     Ok(out)
+}
+
+/// What each of `sources`' episodes (its source, by id) is called, read from its body.
+async fn read_titles(
+    store: &Store,
+    scope: &Scope,
+    sources: &HashMap<&str, &str>,
+) -> Result<Vec<(String, Titled)>> {
+    let ids: Vec<String> = sources.keys().map(|id| id.to_string()).collect();
+    // Each body is dropped once read: a filter by what the text says may ask for every record of a kind.
+    let bodies = store.episode_body_stream(scope, ids, 64).await?;
+    Ok(bodies
+        .filter_map(|(id, body)| {
+            let read = body
+                .zip(sources.get(id.as_str()))
+                .map(|(body, source)| title(source, &body));
+            std::future::ready(read.map(|t| (id, t)))
+        })
+        .collect()
+        .await)
+}
+
+/// The newest records of any kind [`warm_titles`] reads: more than a page, as a pull request's parts are one row.
+const WARM_NEWEST: usize = 200;
+/// The newest tickets [`warm_titles`] reads: a list by a ticket's state reads every one a reader may see.
+const WARM_TICKETS: usize = 2_000;
+
+/// Reads what `scope`'s newest records and its tickets are called, before anyone lists them: the Episodes page's first
+/// rows and its tickets in triage, which the first visit after a start otherwise reads body by body while it waits.
+/// Held as any title is ([`crate::held_titles`]): only of an episode main still has, and gone with it. It answers
+/// no one: each reader's list asks who may read a title. Returns how many it read.
+pub async fn warm_titles(store: &Store, scope: &Scope) -> Result<usize> {
+    let session = store.pin(scope, crate::MAIN).await?;
+    let files = store.episode_files(scope).await?;
+    let read = crate::running::cpu(crate::browse::many_rows(&files), || {
+        newest(&files, session.vis())
+    });
+    let sources: HashMap<&str, &str> = (read.iter())
+        .map(|(id, source)| (id.as_str(), source.as_str()))
+        .collect();
+    let titles = read_titles(store, scope, &sources).await?;
+    let n = titles.len();
+    RECORDS.hold(store, scope, titles);
+    Ok(n)
+}
+
+/// The episodes (id, source) [`warm_titles`] reads, of those on main and not gone.
+fn newest(
+    files: &HashMap<String, Arc<Vec<RecordBatch>>>,
+    vis: &crate::Vis,
+) -> HashMap<String, String> {
+    // Asked only what is committed, which is the same for everyone.
+    let no_one = Principal::new("", &[]);
+    let reading = vis.reading(&no_one);
+    // When each happened, its id and its source, no more than are read at any time.
+    let mut any: BTreeSet<(i64, &str, &str)> = BTreeSet::new();
+    let mut tickets = BTreeSet::new();
+    for b in files.values().flat_map(|bs| bs.iter()) {
+        let text = |c: &str| crate::text(b, c).expect(c);
+        let (commit, id, source) = (text("commit_id"), text("episode_id"), text("source"));
+        let at = b
+            .column_by_name("occurred_at")
+            .expect("occurred_at")
+            .as_primitive::<TimestampMicrosecondType>();
+        for i in 0..b.num_rows() {
+            let s = source.value(i);
+            if at.is_null(i)
+                || !crate::listing::source_record(s)
+                || !reading.committed(commit.value(i))
+                || vis.is_gone(id.value(i))
+            {
+                continue;
+            }
+            let row = (at.value(i), id.value(i), s);
+            keep_newest(&mut any, row, WARM_NEWEST);
+            if kind_of(s) == "linear" {
+                keep_newest(&mut tickets, row, WARM_TICKETS);
+            }
+        }
+    }
+    (any.into_iter().chain(tickets))
+        .map(|(_, id, s)| (id.to_string(), s.to_string()))
+        .collect()
+}
+
+/// `row` among the `most` newest of `rows`.
+fn keep_newest<'a>(
+    rows: &mut BTreeSet<(i64, &'a str, &'a str)>,
+    row: (i64, &'a str, &'a str),
+    most: usize,
+) {
+    if rows.len() < most || rows.first().is_some_and(|oldest| *oldest < row) {
+        rows.insert(row);
+        if rows.len() > most {
+            rows.pop_first();
+        }
+    }
 }
 
 /// An episode's title: its first line, or of a record kept as JSON (a thread, a call), what its type says the

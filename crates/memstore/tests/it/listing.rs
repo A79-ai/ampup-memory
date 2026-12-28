@@ -854,6 +854,55 @@ async fn what_a_record_is_listed_by_goes_with_it() {
     );
 }
 
+/// What a start reads before anyone lists it is shown to no one who may not read it, and goes with its record.
+#[tokio::test]
+async fn titles_read_ahead_go_with_their_record_and_show_no_one_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(&dir.path().join("store")).await;
+    let org = Scope::org("titles_ahead").unwrap();
+    store.ensure_scope(&org).await.unwrap();
+    let ticket = |n: u8, says: &str| {
+        Episode::sourced(
+            &format!("linear:acme:ACM-{n}"),
+            says.as_bytes(),
+            &["user:alice"],
+        )
+    };
+    let (deleted, kept) = (ticket(1, "the plum bug"), ticket(2, "the fig bug"));
+    let ids = [deleted.episode_id.clone(), kept.episode_id.clone()];
+    store
+        .commit(&org, "test", &[deleted, kept], &[])
+        .await
+        .unwrap();
+    let held = || {
+        ids.each_ref()
+            .map(|id| memstore::held_titles::holds(&org, id))
+    };
+    let list = async |who: &str| {
+        let session = store.pin(&org, memstore::MAIN).await.unwrap();
+        let who = Principal::new(who, &[]);
+        memstore::listing::episodes(&store, &session, &who, &json!({}))
+            .await
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(held(), [false, false]);
+    let read = memstore::arrivals::warm_titles(&store, &org).await.unwrap();
+    assert_eq!((read, held()), (2, [true, true]));
+    let (alice, bob) = (list("alice").await, list("bob").await);
+    assert!(alice.contains("plum") && alice.contains("fig"), "{alice}");
+    assert!(!bob.contains("plum") && !bob.contains("fig"), "{bob}");
+
+    store
+        .retract_episodes(&org, "test", &memstore::AclTarget::Episode(ids[0].clone()))
+        .await
+        .unwrap();
+    store.pin(&org, memstore::MAIN).await.unwrap();
+    assert_eq!(held(), [false, true], "gone before anyone lists again");
+    let read = memstore::arrivals::warm_titles(&store, &org).await.unwrap();
+    assert_eq!((read, held()), (1, [false, true]), "read again");
+}
+
 #[tokio::test]
 async fn reads_held_between_listings_name_nothing_erased() {
     let dir = tempfile::tempdir().unwrap();
