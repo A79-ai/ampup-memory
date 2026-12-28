@@ -314,8 +314,8 @@ impl<T> RowCache<T> {
     /// whole, when every fragment of `ds` is held with the deletions it has now applied, so the rows held are the
     /// rows a scan of `ds` reads: None otherwise (a fragment not held, or rows deleted since one was read), and the
     /// caller reads `ds`. Looked up in an index of each fragment's rows by key, not gone through row by row: a fragment's index is built the first time
-    /// it is asked for (from its rows, outside the lock) and kept with it, as its rows are, so a later read costs a
-    /// lookup per key and fragment, not a pass over every row of the part.
+    /// it is asked for, or once its rows are held ([`RowCache::hold_later`]), and kept with it, as its rows are, so a
+    /// read costs a lookup per key and fragment, not a pass over every row of the part.
     pub fn whole_by_key(
         &self,
         ds: &Dataset,
@@ -346,59 +346,7 @@ impl<T> RowCache<T> {
         let mut out = vec![];
         for f in frags.iter() {
             let key = &keys[&f.id];
-            let index = {
-                let r = self.resident.lock().unwrap();
-                if !held(&r, f) {
-                    return None;
-                }
-                r.by[key].by_key.as_ref().map(|(i, _)| i.clone())
-            };
-            let index = match index {
-                Some(i) => i,
-                None => {
-                    // Copied out (a few pointers a row), so the index is built outside the lock.
-                    let rows: Vec<(u32, T)> = {
-                        let r = self.resident.lock().unwrap();
-                        if !held(&r, f) {
-                            return None;
-                        }
-                        let copy = r.copy?;
-                        r.by[key]
-                            .rows
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(at, v)| v.as_ref().map(|v| (at as u32, copy(v))))
-                            .collect()
-                    };
-                    let mut index: KeyIndex = HashMap::new();
-                    for (at, v) in &rows {
-                        for k in keys_of(v) {
-                            match index.get_mut(k.as_str()) {
-                                Some(ids) => ids.push(*at),
-                                None => {
-                                    index.insert(k.clone(), vec![*at]);
-                                }
-                            }
-                        }
-                    }
-                    drop(rows);
-                    // A key (shared with its rows), its list and the map's slot.
-                    let bytes: usize = index.values().map(|ids| ids.len() * 4 + 56).sum();
-                    let index = Arc::new(index);
-                    let mut r = self.resident.lock().unwrap();
-                    if !held(&r, f) {
-                        return None;
-                    }
-                    let r = &mut *r;
-                    let w = r.by.get_mut(key).expect("held");
-                    if w.by_key.is_none() {
-                        w.by_key = Some((index.clone(), bytes));
-                        w.bytes += bytes;
-                        r.bytes += bytes;
-                    }
-                    index
-                }
-            };
+            let index = self.key_index(key, deletion(f), &keys_of)?;
             let r = self.resident.lock().unwrap();
             if !held(&r, f) {
                 return None;
@@ -429,17 +377,67 @@ impl<T> RowCache<T> {
         out.sort_unstable_by_key(|(id, _)| *id);
         Some(out)
     }
+
+    /// The rows of the fragment `key` by their keys (`keys_of`), kept with it: built from its rows, outside the lock,
+    /// when it has none yet. None when it isn't held with the deletions `deletion`.
+    fn key_index(
+        &self,
+        key: &Frag,
+        deletion: Option<(u64, u64)>,
+        keys_of: impl Fn(&T) -> &[crate::SharedStr],
+    ) -> Option<Arc<KeyIndex>> {
+        // Copied out (a few pointers a row), so the index is built outside the lock.
+        let rows: Vec<(u32, T)> = {
+            let r = self.resident.lock().unwrap();
+            let w = r.by.get(key).filter(|w| w.deletion == deletion)?;
+            if let Some((index, _)) = &w.by_key {
+                return Some(index.clone());
+            }
+            let copy = r.copy?;
+            w.rows
+                .iter()
+                .enumerate()
+                .filter_map(|(at, v)| v.as_ref().map(|v| (at as u32, copy(v))))
+                .collect()
+        };
+        let mut index: KeyIndex = HashMap::new();
+        for (at, v) in &rows {
+            for k in keys_of(v) {
+                match index.get_mut(k.as_str()) {
+                    Some(ids) => ids.push(*at),
+                    None => {
+                        index.insert(k.clone(), vec![*at]);
+                    }
+                }
+            }
+        }
+        drop(rows);
+        // A key (shared with its rows), its list and the map's slot.
+        let bytes: usize = index.values().map(|ids| ids.len() * 4 + 56).sum();
+        let index = Arc::new(index);
+        let mut r = self.resident.lock().unwrap();
+        let r = &mut *r;
+        let w = r.by.get_mut(key).filter(|w| w.deletion == deletion)?;
+        if w.by_key.is_none() {
+            w.by_key = Some((index.clone(), bytes));
+            w.bytes += bytes;
+            r.bytes += bytes;
+        }
+        Some(index)
+    }
 }
 
 impl<T: Clone + Send + Sync + 'static> RowCache<T> {
     /// Hold `ds`'s fragments whole in the background ([`RowCache::hold`]), unless this version or a newer one of
-    /// the part already was, or a hold of it is under way.
+    /// the part already was, or a hold of it is under way. Then each fragment's index by key (`keys_of`) is built, so
+    /// the first read by key ([`RowCache::whole_by_key`]) doesn't build it, seconds on a large org.
     pub fn hold_later(
         &'static self,
         ds: &Dataset,
         columns: &'static [&'static str],
         decode: fn(&RecordBatch) -> Result<Vec<T>>,
         size: fn(&T) -> usize,
+        keys_of: fn(&T) -> &[crate::SharedStr],
         budget: usize,
     ) {
         if budget == 0 || ds.manifest().uses_stable_row_ids() {
@@ -483,6 +481,7 @@ impl<T: Clone + Send + Sync + 'static> RowCache<T> {
                     "memstore: index rows of {uri} not held in memory (read on demand): {e:#}"
                 ),
             }
+            self.index_held(&uri, keys_of).await;
             let mut r = self.resident.lock().unwrap();
             if let Some(p) = r.parts.get_mut(&uri)
                 && p.0 == version
@@ -490,6 +489,32 @@ impl<T: Clone + Send + Sync + 'static> RowCache<T> {
                 p.1 = true;
             }
         });
+    }
+
+    /// Builds the index by key ([`RowCache::key_index`]) of each fragment of the part `uri` held without one, one after
+    /// another.
+    async fn index_held(&'static self, uri: &str, keys_of: fn(&T) -> &[crate::SharedStr]) {
+        let without: Vec<(Frag, Option<(u64, u64)>)> = {
+            let r = self.resident.lock().unwrap();
+            r.by.iter()
+                .filter(|(k, w)| k.0 == uri && w.by_key.is_none())
+                .map(|(k, w)| (k.clone(), w.deletion))
+                .collect()
+        };
+        let (t0, built) = (std::time::Instant::now(), without.len());
+        for (key, deletion) in without {
+            let build = move || self.key_index(&key, deletion, keys_of).is_some();
+            if let Err(e) = tokio::task::spawn_blocking(build).await {
+                eprintln!("memstore: index rows of {uri} not indexed by key: {e}");
+                return;
+            }
+        }
+        if built > 0 && t0.elapsed() > std::time::Duration::from_millis(500) {
+            eprintln!(
+                "memstore: index rows of {uri} indexed by key in {} ms: {built} files",
+                t0.elapsed().as_millis()
+            );
+        }
     }
 
     /// Hold every row of `ds`'s fragments in memory, `columns` decoded by `decode`, within `budget` bytes in all

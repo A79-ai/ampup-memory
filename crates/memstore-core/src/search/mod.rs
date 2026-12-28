@@ -4982,6 +4982,7 @@ fn hold_rows(ds: &Dataset) {
         FACT_COLUMNS,
         decode_rows,
         held_row_bytes,
+        |r| &r.fact.source_episodes[..],
         resident_budget(),
     );
 }
