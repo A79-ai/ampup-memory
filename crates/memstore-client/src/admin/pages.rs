@@ -1524,32 +1524,6 @@ async fn list_traces(l: TracesList, as_json: bool) -> Result<(), Exit> {
     Ok(())
 }
 
-pub async fn feed(as_json: bool) -> Result<(), Exit> {
-    let s = server()?;
-    let on = current_settings(&s).await?.get("live_feed") == Some(&json!(true));
-    if !on {
-        return Err(Exit(
-            3,
-            "the live feed is off: `admin settings set live_feed=true` turns it on".into(),
-        ));
-    }
-    let v = op(&s, "browse", "live", json!({})).await?;
-    show(&v["sessions"], as_json, |v| {
-        print_rows(
-            arr(v),
-            &[
-                ("started_at", "/started_at"),
-                ("person", "/person"),
-                ("agent", "/harness"),
-                ("task", "/task"),
-                ("doing", "/last/tool"),
-                ("on", "/last/target"),
-            ],
-        )
-    });
-    Ok(())
-}
-
 pub async fn review(cmd: Option<ReviewCmd>, as_json: bool) -> Result<(), Exit> {
     let s = server()?;
     match cmd {
