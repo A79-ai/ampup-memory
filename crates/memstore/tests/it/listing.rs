@@ -15,6 +15,9 @@
 //!   What a server holds of a record to list it by goes when the record is deleted, and isn't put back by a read begun
 //!   before.
 //!
+//! - the reads of every fact that a reader's listings share while they are made one after another go when memory is
+//!   erased: a listing made after it names nothing erased, though the reads are still held.
+//!
 //! `isolation` drives the same two paths over HTTP for every caller and selection.
 
 use memstore::extract;
@@ -849,4 +852,55 @@ async fn what_a_record_is_listed_by_goes_with_it() {
         !listed.contains("plum") && listed.contains("fig"),
         "{listed}"
     );
+}
+
+#[tokio::test]
+async fn reads_held_between_listings_name_nothing_erased() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(&dir.path().join("store")).await;
+    let org = Scope::org("held_reads").unwrap();
+    store.ensure_scope(&org).await.unwrap();
+    let alice = Principal::new("alice", &[]);
+    let said = |n: u8, name: &str| {
+        let e = Episode::sourced(
+            &format!("slack:acme:thread:{n}"),
+            format!("the {name} deal is open").as_bytes(),
+            &["user:alice"],
+        );
+        let mut f = Fact::new(&format!("deal:{name}"), "status", "open");
+        f.source_episodes = [e.episode_id.as_str().into()].into();
+        (e, f)
+    };
+    let ((plum, plum_fact), (fig, fig_fact)) = (said(1, "plum"), said(2, "fig"));
+    let erased = plum.episode_id.clone();
+    store
+        .commit(&org, "test", &[plum, fig], &[plum_fact, fig_fact])
+        .await
+        .unwrap();
+    let session = store.pin(&org, memstore::MAIN).await.unwrap();
+    // As the loop that makes a reader's listings again holds them, from one listing to the next.
+    let _held = memstore::browse::hold_reads(&store, &session, &alice)
+        .await
+        .unwrap();
+    let list = async |q: Value| {
+        let reader = memstore::browse::Reader {
+            who: &alice,
+            every_session: false,
+            teams: &[],
+        };
+        memstore::browse::run(&store, &session, reader, &q)
+            .await
+            .unwrap()
+            .to_string()
+    };
+    let before = list(json!({"op": "ls", "path": ["entities", "deal"]})).await;
+    assert!(
+        before.contains("plum") && before.contains("fig"),
+        "{before}"
+    );
+
+    store.erase_episodes(&org, [erased].into()).await.unwrap();
+    // The state the reads were made at still stands: only the tables say what was erased.
+    let after = list(json!({"op": "ls", "path": ["entities", "deal"], "facts": true})).await;
+    assert!(!after.contains("plum") && after.contains("fig"), "{after}");
 }

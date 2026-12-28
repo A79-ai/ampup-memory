@@ -1107,12 +1107,27 @@ async fn replay_reads(
     }
     // As `/admin` signs them in, for its reads.
     let admin = signed_in_as(state, reader.who.user(), via);
-    for q in reads {
+    // The listings that read every fact or episode first, one after another, sharing those reads while main stays as
+    // it is ([`crate::browse::hold_reads`]): each read them all again, a second or more of CPU a listing on a large org.
+    // Let go with the last of them.
+    let (listings, others): (Vec<&Value>, Vec<&Value>) =
+        reads.iter().partition(|q| reads_everything(q));
+    let mut held = None;
+    for (i, q) in listings.iter().chain(&others).copied().enumerate() {
+        if i == listings.len() {
+            held = None;
+        }
         crate::priority::pause_for_reads().await;
         // Main pinned as it is now for each read: an answer is kept only when worked out at main's state as it
         // is when the read begins, and a reader's reads take long enough for main to move on between the first
         // and the last (a read at a state it moved past is worked out and not kept).
         let session = crate::workspace::read_session(store, scope, None, None).await?;
+        if i < listings.len() {
+            // The next's joined before the last's is let go.
+            held = crate::browse::hold_reads(store, &session, reader.who)
+                .await
+                .ok();
+        }
         // One that fails (a folder gone since, an admin's read they may no longer make) is left to its next read.
         if replay(state, store, &session, scope, reader, &admin, via, q)
             .await
@@ -1121,7 +1136,16 @@ async fn replay_reads(
             made += 1;
         }
     }
+    drop(held);
     Ok(made)
+}
+
+/// Whether `q` ([`replayable`]) is a listing that reads every fact or episode ([`crate::browse::whole_listing`]).
+fn reads_everything(q: &Value) -> bool {
+    let path: Vec<&str> = (q["path"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    q["op"] == "ls" && crate::browse::whole_listing(&path)
 }
 
 /// Whether `q` ([`replayable`]) lists one type's entities (`ls` at `entities/<type>`): primed after every other read.
