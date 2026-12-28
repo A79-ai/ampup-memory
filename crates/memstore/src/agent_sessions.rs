@@ -1176,6 +1176,7 @@ async fn whole(
     let since = first_day;
 
     let log = crate::sessions::list(store, scope).await?;
+    crate::phases::mark("agent sessions log read");
     // The reader's own parts of this agent's sessions (everyone's, of every agent unless one is named), by
     // conversation, which is its person's: another's that names the same one is a row of its own.
     let mut by: BTreeMap<(&str, &str), Vec<&Logged>> = BTreeMap::new();
@@ -1221,6 +1222,7 @@ async fn whole(
         .collect();
     // A backfilled one began when it ran, before it was sent: the window is the days it ran in.
     let ran = ran_at(store, scope, rows.iter().map(|r| r.first())).await?;
+    crate::phases::mark("agent sessions run times read");
     for r in &mut rows {
         if let Some(t) = ran.get(r.first().answer_id.as_str()) {
             r.at = *t;
@@ -1259,6 +1261,7 @@ async fn whole(
     rows.sort_by(|a, b| (b.at, &b.first().answer_id).cmp(&(a.at, &a.first().answer_id)));
 
     let topics = crate::advice::topics(session, store, who).await?;
+    crate::phases::mark("agent sessions topics read");
     let named = |k: &str| crate::session_topics::named(&topics, k);
     // Rules told and repeated, over every session kept (an earlier teller may be before the window): everyone's only,
     // where every teller is the reader's to count.
@@ -1266,6 +1269,7 @@ async fn whole(
         true => crate::repeat_rules::of(&log),
         false => HashMap::new(),
     };
+    crate::phases::mark("agent sessions rules told");
 
     // The kinds over the whole window (a filter's options stay put as the rows narrow).
     let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1286,6 +1290,7 @@ async fn whole(
         .collect();
 
     let insights = insights(&rows, &topics, &named);
+    crate::phases::mark("agent sessions insights");
 
     let rows: Vec<Row> = rows
         .into_iter()
@@ -1442,6 +1447,7 @@ async fn whole(
             }
         }
     }
+    crate::phases::mark("agent sessions counted");
     let by_day: Vec<Value> = each
         .iter()
         .enumerate()
@@ -1552,6 +1558,7 @@ async fn whole(
             }
         })
         .collect();
+    crate::phases::mark("agent sessions rows made");
     let mut usage = tally.json(now, first_day, n_days, &named);
     usage["of"] = json!(if everyone { "everyone" } else { "you" });
     usage["days"] = json!(days);
