@@ -838,7 +838,7 @@ const COVERS: &str = "The state is a standing rule a person gave their AI agent.
 
 /// How likely the decisions model must find that a note covers a rule ([`COVERS`]) for the rule not to be kept. On 20
 /// made-up pairs, asked twice each, it gave the 8 that say the same 0.84 or more and the 12 that differ 0.35 or less.
-const COVERS_AT: f64 = 0.6;
+pub(crate) const COVERS_AT: f64 = 0.6;
 
 /// The longest a session's rules wait for the decisions model ([`unsaid`]), which answers in well under a second: the
 /// scope's other notes wait their turn behind them.
@@ -931,6 +931,91 @@ pub(crate) async fn unsaid(
     }
     let rules = rules.into_iter().zip(covered);
     Ok(rules.filter(|(_, c)| !c).map(|(r, _)| r).collect())
+}
+
+/// The team's shared rule ([`share`]) each of `rules` comes nearest to saying again, and how likely it covers it
+/// ([`COVERS`]), whatever that is: [`crate::repeat_rules`] counts from [`COVERS_AT`] on. Only a rule the team had by
+/// `by` (micros, when the session that told `rules` began) and still has; none for a rule told before there were any.
+/// The session's arm and what it was handed are not asked: both arms are compared with the same rules. A rule is sent
+/// redacted where the scope's notes are. None at all where nothing can be asked: the scope keeps notes off the model
+/// ([`judges`]), there is no decisions model on the route extraction takes, or it took too long.
+///
+/// ponytail: a team rule ended, or merged into a newer one by the dream, between a session's start and its grading is
+/// missed. Read the scope as of `by` if that turns out to be more than a few.
+pub(crate) async fn team_covers(
+    store: &crate::Store,
+    scope: &crate::Scope,
+    rules: &[String],
+    by: i64,
+) -> Result<Option<Vec<Option<(String, f64)>>>> {
+    if !judges(store, scope).await {
+        return Ok(None);
+    }
+    let Some(d) = crate::decide::Decider::on_extraction_route()? else {
+        return Ok(None);
+    };
+    if rules.is_empty() {
+        return Ok(Some(vec![]));
+    }
+    let view = {
+        use crate::aggregate::StoreAggregates;
+        store.aggregation_view(scope).await?
+    };
+    let mut team: Vec<(String, i64)> = view
+        .episodes
+        .iter()
+        .filter(|e| crate::note_facts::is_shared(&e.source) && e.acl == ["*"])
+        .filter(|e| e.occurred_at < by)
+        .map(|e| (e.id.clone(), e.occurred_at))
+        .collect();
+    team.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+    // As many as a session's start reads.
+    team.truncate(TEAM_READ);
+    let ids: Vec<String> = team.into_iter().map(|(id, _)| id).collect();
+    let mut bodies = HashMap::new();
+    for chunk in ids.chunks(64) {
+        bodies.extend(store.episode_bodies(scope, chunk.to_vec()).await?);
+    }
+    let team: Vec<(&String, String)> = ids
+        .iter()
+        .filter_map(|id| {
+            Some((
+                id,
+                String::from_utf8_lossy(bodies.get(id)?).replace('\n', " "),
+            ))
+        })
+        .collect();
+    if team.is_empty() {
+        return Ok(Some(vec![None; rules.len()]));
+    }
+    let pii = store.directory().await?.dir.redacts_pii(scope);
+    let asked = futures::future::try_join_all(rules.iter().map(async |rule| {
+        let body = match pii {
+            true => crate::pii::redact(rule).0,
+            false => rule.clone(),
+        };
+        let questions = team.iter().enumerate().map(|(i, (_, t))| {
+            let ask = format!("{COVERS} {t}");
+            (format!("note{i}"), crate::decide::Question::Likely(ask))
+        });
+        let answers = d
+            .decide(&serde_json::json!(body), questions.collect())
+            .await?;
+        anyhow::Ok(
+            team.iter()
+                .enumerate()
+                .filter_map(|(i, (id, _))| {
+                    Some((id.to_string(), answers.get(&format!("note{i}"))?.likely()))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1)),
+        )
+    }));
+    // Each question is COVERS and a rule: its fixed text is COVERS.
+    let asked = with_prompt(Prompt::of("decide.keep_covers", &[COVERS]), asked);
+    match tokio::time::timeout(COVERS_WAIT, asked).await {
+        Ok(found) => found.map(Some),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Keeps for `asker` (an ACL id) the standing rules their sessions set, as their grader worded them
