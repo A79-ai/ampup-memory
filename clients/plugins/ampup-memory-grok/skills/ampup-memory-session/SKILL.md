@@ -41,7 +41,10 @@ Call `get_advice` with the `session_id`, the task as `question`, a few lines of 
 - `next`: a step is finished and you're moving to the next one. Pass the next step as `question`.
 - `fork`: you're choosing between approaches, or about to change something shared or hard to undo.
 - `stuck`: the same error came back, the approach isn't converging, or you're unsure.
-- `done`: you're about to say the task is finished. Save the result first.
+- `done`: you're about to say the task is finished. Save the result first. If something slowed you down that the
+  next agent at this task would hit again (a broken script, a stale doc, a gotcha in the code or a setting), end
+  your answer with one line per problem, at most two: what happened and where. Skip it when nothing did. Don't
+  fix it now.
 
 Asking is cheap. If it has nothing, carry on.
 
