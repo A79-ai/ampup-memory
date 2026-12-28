@@ -255,7 +255,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use arrow_array::{
-    Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
     cast::AsArray, types::TimestampMicrosecondType,
 };
 use bytes::Bytes;
@@ -2543,35 +2543,69 @@ fn added_batches<'a>(was: &[RecordBatch], now: &'a [RecordBatch]) -> Option<Vec<
     )
 }
 
-/// A reload or compaction may change the ledger's Arrow buffers and batch boundaries.
-/// Keep the old batches for the incremental build only if every old row, in order,
-/// still matches across all columns. Compare slices on the build's blocking thread.
-/// A deletion, edit, reorder or incompatible schema falls back to a full build.
-fn ledger_with_prefix(was: &[RecordBatch], now: &[RecordBatch]) -> Option<Vec<RecordBatch>> {
-    let mut result = was.to_vec();
-    let mut previous = was.iter().filter(|b| b.num_rows() != 0);
-    let mut head = previous.next();
-    let mut offset = 0;
-    for batch in now {
-        let mut at = 0;
-        while at < batch.num_rows() {
-            let Some(old) = head else {
-                result.push(batch.slice(at, batch.num_rows() - at));
-                break;
-            };
-            let n = (old.num_rows() - offset).min(batch.num_rows() - at);
-            if old.slice(offset, n) != batch.slice(at, n) {
-                return None;
-            }
-            at += n;
-            offset += n;
-            if offset == old.num_rows() {
-                head = previous.next();
-                offset = 0;
-            }
+/// `now`, the ledger as read after a compaction or a reload, told as `was` and the rows added since, so the state built
+/// from `was` can be made up to it ([`Vis::extended`]). None when a row of `was` is gone or says anything else, whatever
+/// took it: a build in full reads what is left.
+///
+/// Rows are matched by value and wherever they lie: a compaction writes them to other files, the cache holds a table's
+/// files in no order (a build reads them in none), and holds a text column of a file read from storage coded and one
+/// of a row just appended as stored ([`coded`]). Batches both hold are not compared. On the build's blocking thread.
+fn ledger_with_rows(was: &[RecordBatch], now: &[RecordBatch]) -> Option<Vec<RecordBatch>> {
+    let ids = |of: &[RecordBatch]| of.iter().map(batch_id).collect::<HashSet<usize>>();
+    let (was_ids, now_ids) = (ids(was), ids(now));
+    let gone: Vec<&RecordBatch> = was
+        .iter()
+        .filter(|b| !now_ids.contains(&batch_id(b)))
+        .collect();
+    // The rows of the batches gone, by commit, each to be found again once.
+    let mut owed: HashMap<&str, Vec<(&RecordBatch, usize)>> = HashMap::new();
+    for b in &gone {
+        let commit = text(b, "commit_id")?;
+        for i in 0..b.num_rows() {
+            owed.entry(commit.value(i)).or_default().push((b, i));
         }
     }
-    head.is_none().then_some(result)
+    let mut result = was.to_vec();
+    for b in now.iter().filter(|b| !was_ids.contains(&batch_id(b))) {
+        let commit = text(b, "commit_id")?;
+        let added: BooleanArray = (0..b.num_rows())
+            .map(|i| {
+                let held = owed.get_mut(commit.value(i)).and_then(|rows| {
+                    let at = rows.iter().position(|(o, j)| same_row(o, *j, b, i))?;
+                    Some(rows.swap_remove(at))
+                });
+                Some(held.is_none())
+            })
+            .collect();
+        if added.true_count() > 0 {
+            result.push(arrow_select::filter::filter_record_batch(b, &added).ok()?);
+        }
+    }
+    owed.values().all(Vec::is_empty).then_some(result)
+}
+
+/// Whether row `i` of `a` and row `j` of `b` say the same in every column either has: a column one of them lacks
+/// counts as null there, and text is the same coded or as stored.
+fn same_row(a: &RecordBatch, i: usize, b: &RecordBatch, j: usize) -> bool {
+    let (of_a, of_b) = (a.schema_ref().fields(), b.schema_ref().fields());
+    of_a.iter()
+        .chain(of_b.iter().filter(|f| of_a.find(f.name()).is_none()))
+        .all(|f| {
+            let of = |r: &RecordBatch, i: usize| {
+                r.column_by_name(f.name())
+                    .filter(|c| !c.is_null(i))
+                    .cloned()
+            };
+            match (of(a, i), of(b, j)) {
+                (None, None) => true,
+                (Some(x), Some(y)) => match (Text::of(x.as_ref()), Text::of(y.as_ref())) {
+                    (Some(x), Some(y)) => x.value(i) == y.value(j),
+                    (None, None) => x.slice(i, 1).to_data() == y.slice(j, 1).to_data(),
+                    _ => false,
+                },
+                _ => false,
+            }
+        })
 }
 
 /// Whether a table of `stamp` is read behind the state held for `key`: it holds only batches that state was built
@@ -3771,9 +3805,9 @@ impl Vis {
         (from[RETRACTED], to[RETRACTED]) = (none.clone(), none);
         // Only normalize the temporary comparison. Cache the actual new stamp.
         if !Arc::ptr_eq(&from[0], &to[0]) && added_batches(&from[0], &to[0]).is_none() {
-            let rows = ledger_with_prefix(&from[0], &to[0]).ok_or("the ledger rewritten")?;
+            let rows = ledger_with_rows(&from[0], &to[0]).ok_or("the ledger rewritten")?;
             to[0] = Arc::new(rows);
-            step("ledger prefix");
+            step("ledger matched");
         }
         let added = self.added_since(ns, &from, &to, false, reacl)?;
         let retired = self.retirements(&built_from[RETRACTED], &now[RETRACTED], &added.commits)?;
