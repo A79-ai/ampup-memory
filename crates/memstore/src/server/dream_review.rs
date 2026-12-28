@@ -471,8 +471,16 @@ fn decided(e: &Episode) -> bool {
         && e.source != REVIEW_SOURCE
 }
 
+/// What a decision goes by, and its review names ([`REVIEWED`]): its record's document, or a share's own episode.
+fn key_of(e: &Episode) -> String {
+    match is_share(&e.source) {
+        true => format!("{}{}", crate::keep::SHARED_KEY, e.episode_id),
+        false => e.document.clone().unwrap_or_default(),
+    }
+}
+
 /// Of a scope's current episodes, the decisions' records (the newest `cap` and every one still waiting, each
-/// document's newest version), the newest review of each decision (by what it reviewed: when, and its episode), and
+/// document's newest version), the newest review of each of them (by what it reviewed: when, and its episode), and
 /// the episodes whose bodies a list reads ([`record_bodies`]: every record's but a share's, and every review's), and
 /// whether older records were left out by the cap. Whoever reads.
 #[allow(clippy::type_complexity)]
@@ -522,6 +530,9 @@ fn records_of(
         .filter(|e| !is_share(&e.source))
         .map(|e| e.episode_id.clone())
         .collect();
+    // Only of the records kept: a decision left out by the cap isn't shown, so nothing reads its review.
+    let shown: HashSet<String> = records.iter().map(|e| key_of(e)).collect();
+    reviews.retain(|k, _| shown.contains(k));
     want.extend(reviews.values().map(|(_, id)| id.clone()));
     (records, reviews, want, capped)
 }
@@ -666,15 +677,11 @@ async fn decisions(
         let acl = &e.acl;
         let gone = !acl.is_empty() && acl.iter().all(|a| a == FORGOTTEN);
         let waiting = is_waiting(e);
+        let key = key_of(e);
         let (kind, key, mut parts): (&str, String, Vec<(&'static str, &str)>) =
             if is_share(&e.source) {
-                (
-                    "share",
-                    format!("{}{}", crate::keep::SHARED_KEY, e.episode_id),
-                    vec![],
-                )
+                ("share", key, vec![])
             } else {
-                let key = e.document.clone().unwrap_or_default();
                 if key.starts_with(ENDS) {
                     ("end", key, vec![("old", "old"), ("by", "by")])
                 } else if key.starts_with(crate::prune::PRUNED) {

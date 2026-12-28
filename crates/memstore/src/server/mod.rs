@@ -5849,22 +5849,41 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
         st.serve(&store, &scope)
             .await
             .with_context(|| format!("check {scope}'s tables"))?;
-        let home = tokio::time::timeout(HOME_BEFORE_READY, warm_home(&store, &scope));
-        let (warmed, home) = tokio::join!(warm_selected(st, &store, scope.clone()), home);
-        if home.is_err() {
+        // Within a background loop's share of the storage turns, so the serving data isn't held up by it; main's state,
+        // which both wait on, is built as the start's own.
+        let home = async {
+            if store.lagging_visibility(&scope, crate::MAIN).await.is_ok() {
+                crate::loads::by("studio_warm", warm_home(&store, &scope)).await;
+            }
+        };
+        let serving = warm_selected(st, &store, scope.clone());
+        tokio::pin!(home, serving);
+        let mut loaded = false;
+        let warmed = loop {
+            tokio::select! {
+                warmed = &mut serving => break warmed,
+                () = &mut home, if !loaded => loaded = true,
+            }
+        };
+        let warmed = warmed?;
+        if !loaded
+            && tokio::time::timeout(HOME_AFTER_SERVING, home)
+                .await
+                .is_err()
+        {
             eprintln!(
-                "warm-up: {scope}'s Home not loaded in {}s: serving without it, its reads load the rest",
-                HOME_BEFORE_READY.as_secs()
+                "warm-up: {scope}'s Home not loaded {}s after its serving data: serving without it, its reads load the rest",
+                HOME_AFTER_SERVING.as_secs()
             );
         }
-        studio.warmed.push(warmed?);
+        studio.warmed.push(warmed);
     }
     Ok(studio)
 }
 
-/// How long a start loads what Home reads of the cell's own org before it serves without it. The serving data loaded
-/// beside it takes most of this on a large org, so a start is seldom longer for it.
-const HOME_BEFORE_READY: Duration = Duration::from_secs(60);
+/// The most a start waits for what Home reads of the cell's own org once that org's serving data is loaded: a start
+/// after a crash, when no other server answers, is never longer than this for it.
+const HOME_AFTER_SERVING: Duration = Duration::from_secs(10);
 
 /// Exercise the local reads a new agent session needs. An empty index or a scope with
 /// no advice is valid. A failed read must propagate all the way to the readiness gate.
