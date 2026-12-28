@@ -6245,7 +6245,7 @@ impl Session {
             }),
         };
         Ok(PagePin {
-            heads: self.vis.heads.clone(),
+            heads: plain_commits(&self.vis.heads),
             at,
             index,
         })
@@ -6272,7 +6272,9 @@ impl Session {
                 passages: pinned(&i.passages, search::passages::config_of(store, &i.passages)),
             }
         });
-        if pin.heads == self.vis.heads {
+        // One a server from before this made says them whole.
+        let heads = plain_commits(&pin.heads);
+        if heads == plain_commits(&self.vis.heads) {
             return Ok(Session {
                 at: Some(pin.at),
                 index: index.map(Arc::new),
@@ -6281,10 +6283,11 @@ impl Session {
         }
         let name = format!(
             "page-{}",
-            &auth::hex(&Sha256::digest(pin.heads.join(",").as_bytes()))[..16]
+            &auth::hex(&Sha256::digest(heads.join(",").as_bytes()))[..16]
         );
+        let heads = store.whole_commits(&self.scope, &heads).await?;
         store
-            .pin_at(&self.scope, &self.branch, &name, &pin.heads, pin.at, index)
+            .pin_at(&self.scope, &self.branch, &name, &heads, pin.at, index)
             .await
     }
 
@@ -7079,6 +7082,57 @@ static LANDED_NOWHERE: std::sync::LazyLock<Mutex<HashSet<String>>> =
 /// How often [`Store::commit_checked`] reads main again when others keep committing to the scope.
 const CHECKED_TRIES: usize = 40;
 
+/// Why a commit takes records from every reader, in the start of its id: a forget by their author, a new version that waits
+/// for an owner's approval ([`Store::revoke_held`]), or anything else, which its writer needn't say. The records' rows are
+/// the same each way. Set by the store alone, never by a request. A commit that hides something and says nothing is from
+/// before these, or an older server's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Why {
+    #[default]
+    Unsaid,
+    Forgot,
+    Held,
+}
+
+impl Why {
+    /// The id of a new commit of `episodes`.
+    fn new_id<'a>(self, episodes: impl IntoIterator<Item = &'a Episode>) -> String {
+        let id = uuid::Uuid::new_v4();
+        // Tests: a server from before commits said it.
+        #[cfg(debug_assertions)]
+        if crate::settings::test("commit_without_why").is_some() {
+            return id.to_string();
+        }
+        let hides = |e: &Episode| !e.acl.is_empty() && only_forgotten(&e.acl);
+        match self {
+            Why::Unsaid if episodes.into_iter().any(hides) => format!("{HIDDEN}{id}"),
+            Why::Unsaid => id.to_string(),
+            Why::Forgot => format!("{FORGOT}{id}"),
+            Why::Held => format!("{HELD_BACK}{id}"),
+        }
+    }
+}
+
+/// How the id of a commit by which an author forgot their records starts ([`Why`]).
+pub(crate) const FORGOT: &str = "forgot-";
+/// How that of one starts that holds a new version back from its readers.
+pub(crate) const HELD_BACK: &str = "held-";
+/// How that of any other starts that writes a record no one may read.
+pub(crate) const HIDDEN: &str = "hidden-";
+
+/// The commits `ids` without what they say of why ([`Why`]), in their order then: as readers get them, who aren't told
+/// that something was forgotten.
+pub fn plain_commits(ids: &[String]) -> Vec<String> {
+    let says = [FORGOT, HELD_BACK, HIDDEN];
+    let plain = |id: &String| {
+        let rest = says.iter().find_map(|s| id.strip_prefix(s));
+        rest.unwrap_or(id).to_string()
+    };
+    let mut out: Vec<String> = ids.iter().map(plain).collect();
+    out.sort();
+    out
+}
+
 /// A commit waiting for the group-commit leader.
 struct PendingCommit {
     scope: Scope,
@@ -7089,6 +7143,7 @@ struct PendingCommit {
     facts: Vec<Fact>,
     extractions: Vec<Extraction>,
     closures: Vec<Closure>,
+    why: Why,
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
     /// Whose catalog loads its commit counts as ([`crate::loads::caller`]), and whether that caller is a request
     /// someone waits on: the leader runs in a task of its own, which keeps no caller's name.
@@ -8566,7 +8621,7 @@ impl Store {
         let ns = scope.namespace();
         let ends: Vec<(&FactId, i64)> = closures.iter().map(|(f, t, _)| (*f, *t)).collect();
         self.check_closures(scope, branch, &ends, &[]).await?;
-        let commit_id = uuid::Uuid::new_v4().to_string();
+        let commit_id = Why::Unsaid.new_id(&episodes);
         let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
         self.with_texts(&ns, &eps, self.write_episodes(&ns, &eps))
             .await?;
@@ -8904,8 +8959,8 @@ impl Store {
         self.commit_on(scope, MAIN, actor, episodes, facts).await
     }
 
-    /// Commits `episodes` on main, with `narrowed` (episodes main holds, as [`Store::current_episodes_seen_where`]
-    /// gives them, no body, under the ACL they get), in one commit that lands only on a state of main that `holds`
+    /// Commits `episodes` on main, with `narrowed` (episodes main holds that `actor`, their author, forgets, as
+    /// [`Store::current_episodes_seen_where`] gives them, no body, under the ACL they get), in one commit that lands only on a state of main that `holds`
     /// passes: a writer that worked out what to write from what it read is never committed over what another server
     /// wrote since. A commit of anyone else's in the scope doesn't stop it: main is read again and `holds` asked again,
     /// the rows already written. [`Store::commit`] has no such check: it lands on whatever main is.
@@ -8952,7 +9007,11 @@ impl Store {
                 sent.rows.remove(&(ns.clone(), e.episode_id.clone()));
             }
         }
-        let commit = uuid::Uuid::new_v4().to_string();
+        let why = match narrowed.is_empty() {
+            true => Why::Unsaid,
+            false => Why::Forgot,
+        };
+        let commit = why.new_id(episodes);
         let (mut written, mut erased, mut tries) = (false, false, 0);
         let ended = loop {
             // Its heads first, then the tables: a state that sees from these heads holds every row of their commits,
@@ -9126,6 +9185,7 @@ impl Store {
                 None,
                 true,
                 None,
+                Why::Unsaid,
             )
             .await?;
         self.content_written(scope);
@@ -9197,6 +9257,7 @@ impl Store {
                 None,
                 false,
                 arrived,
+                Why::Unsaid,
             )
             .await;
         match committed {
@@ -9914,6 +9975,31 @@ impl Store {
             adds,
             false,
             None,
+            Why::Unsaid,
+        )
+        .await
+    }
+
+    /// [`Store::commit_full`] of `episodes` on main, under an id that says `why`.
+    async fn commit_why(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        episodes: &[Episode],
+        why: Why,
+    ) -> Result<String> {
+        self.commit_shared_full(
+            scope,
+            MAIN,
+            actor,
+            episodes.into(),
+            &[],
+            &[],
+            &[],
+            None,
+            false,
+            None,
+            why,
         )
         .await
     }
@@ -9933,6 +10019,7 @@ impl Store {
         adds: Option<&schema::Schema>,
         leave_if_gone: bool,
         arrived: Option<Arrival>,
+        why: Why,
     ) -> Result<String> {
         let episodes: &[Episode] = &shared;
         // The work that wrote a record made it: a job later run for the record (its extraction) links its trace
@@ -9999,6 +10086,7 @@ impl Store {
                 facts: facts.to_vec(),
                 extractions: extractions.to_vec(),
                 closures: closures.to_vec(),
+                why,
                 done,
                 capped,
                 _workspace,
@@ -10541,7 +10629,7 @@ impl Store {
             };
             let ids: Vec<String> = batch
                 .iter()
-                .map(|_| uuid::Uuid::new_v4().to_string())
+                .map(|p| p.why.new_id(p.episodes.iter()))
                 .collect();
             running.step(format!("group commit of {}", batch.len()));
             for p in &batch {
@@ -10594,7 +10682,7 @@ impl Store {
                             each.push(Err(retry::MADE_AGAIN.to_string()));
                             continue;
                         }
-                        *id = uuid::Uuid::new_v4().to_string();
+                        *id = p.why.new_id(p.episodes.iter());
                         each.push(
                             crate::loads::committing(
                                 caller,
@@ -11646,7 +11734,7 @@ impl Store {
         episode_types::check_stored(episodes)?;
         let facts = &self.typed(scope, MAIN, facts, None).await?;
         self.check_about(scope, MAIN, episodes).await?;
-        let commit_id = uuid::Uuid::new_v4().to_string();
+        let commit_id = Why::Unsaid.new_id(episodes);
         let ns = scope.namespace();
         let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
         let fs: Vec<(&str, &Fact)> = facts.iter().map(|f| (commit_id.as_str(), f)).collect();
@@ -12971,6 +13059,26 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// The ids the scope's ledger has for the commits `plain` names ([`plain_commits`]); one it doesn't know as given.
+    async fn whole_commits(&self, scope: &Scope, plain: &[String]) -> Result<Vec<String>> {
+        let mut ledger = self.ledger_held(scope).await?;
+        let whole = |ledger: &Ledger, id: &str| {
+            let known = &ledger.graph().num;
+            let says = ["", FORGOT, HELD_BACK, HIDDEN].map(|s| format!("{s}{id}"));
+            says.into_iter().find(|id| known.contains_key(id.as_str()))
+        };
+        if plain.iter().any(|id| whole(&ledger, id).is_none()) {
+            let snap = self.ledger_now().await?;
+            ledger = self.ledger_at(&scope.namespace(), &snap.rows).await;
+        }
+        let ids = plain.iter();
+        let mut ids: Vec<String> = ids
+            .map(|id| whole(&ledger, id).unwrap_or_else(|| id.clone()))
+            .collect();
+        ids.sort();
+        Ok(ids)
     }
 
     /// The commits reachable from `heads` in the scope's ledger, read now.
@@ -16373,8 +16481,8 @@ impl Store {
 
     /// Forget an episode its author wants gone: its ACL becomes [`FORGOTTEN`], an entry nobody holds, so
     /// no one reads it or the facts that cite it from the next read on (as a source's ACL change does).
-    /// Nothing is deleted: the ledger keeps the change and an operator can restore the episode with
-    /// [`Store::change_acl`]. Only an episode every committed row of which has a source `is_author` accepts
+    /// Nothing is deleted yet: the ledger keeps the change, and an operator can restore the episode with
+    /// [`Store::change_acl`] until a purge erases its text ([`offboard::forgotten`]), not after. Only an episode every committed row of which has a source `is_author` accepts
     /// (the source records who wrote it) is forgotten: one row from anyone else and it is not. Any other, or
     /// none, is `false`, so a caller learns nothing of others'.
     pub async fn forget(
@@ -16447,8 +16555,9 @@ impl Store {
                 .filter(|(_, f)| **f)
                 .map(|((id, _), _)| AclTarget::Episode(id.clone())),
         );
+        let no_one = [FORGOTTEN.to_string()];
         let made = self
-            .change_acl_all(scope, actor, &targets, &[FORGOTTEN.to_string()])
+            .change_acl_why(scope, actor, &targets, &no_one, Why::Forgot)
             .await;
         if let Err(e) = made {
             self.forgot_all_the_same(scope, &targets, e).await?;
@@ -16733,8 +16842,7 @@ impl Store {
             });
         }
         if !narrowed.is_empty() {
-            self.commit_full(scope, MAIN, actor, &narrowed, &[], &[], &[], None)
-                .await?;
+            self.commit_why(scope, actor, &narrowed, Why::Held).await?;
         }
         Ok(())
     }
@@ -16765,9 +16873,24 @@ impl Store {
         targets: &[AclTarget],
         acl: &[String],
     ) -> Result<usize> {
+        self.change_acl_why(scope, actor, targets, acl, Why::Unsaid)
+            .await
+    }
+
+    /// [`Store::change_acl_all`], its commits saying `why`.
+    async fn change_acl_why(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+        acl: &[String],
+        why: Why,
+    ) -> Result<usize> {
         // Counted once the revoke below ends too, as it was when both ran under one guard.
         let _losing = Losing::of(scope.namespace());
-        let (changed, held) = self.change_acl_or_hold(scope, actor, targets, acl).await?;
+        let (changed, held) = self
+            .change_acl_where(scope, actor, targets, acl, &|_| true, why)
+            .await?;
         if !held.is_empty() {
             self.revoke_held(scope, actor, &held).await?;
             eprintln!(
@@ -16801,7 +16924,7 @@ impl Store {
         acl: &[String],
     ) -> Result<(usize, Vec<Episode>)> {
         let _losing = Losing::of(scope.namespace());
-        self.change_acl_where(scope, actor, targets, acl, &|_| true)
+        self.change_acl_where(scope, actor, targets, acl, &|_| true, Why::Unsaid)
             .await
     }
 
@@ -16871,6 +16994,7 @@ impl Store {
             None,
             false,
             arrived,
+            Why::Unsaid,
         )
         .await?;
         Ok(ids)
@@ -16890,7 +17014,14 @@ impl Store {
     ) -> Result<usize> {
         let queued = |e: &Episode| queued_record(e.document.as_deref(), &e.acl);
         let (changed, held) = self
-            .change_acl_where(scope, actor, targets, &[FORGOTTEN.to_string()], &queued)
+            .change_acl_where(
+                scope,
+                actor,
+                targets,
+                &[FORGOTTEN.to_string()],
+                &queued,
+                Why::Unsaid,
+            )
             .await?;
         // Given to no one, nothing waits for an owner's approval: one that did is no queued record.
         anyhow::ensure!(
@@ -16911,6 +17042,7 @@ impl Store {
         targets: &[AclTarget],
         acl: &[String],
         keep: &(dyn Fn(&Episode) -> bool + Sync),
+        why: Why,
     ) -> Result<(usize, Vec<Episode>)> {
         // What this store wrote lately and this change may take away is no longer held as written here
         // ([`SentHere`]): the episodes it names, or, naming a source, all of the scope's.
@@ -16942,12 +17074,22 @@ impl Store {
             .filter(|t| !matches!(t, AclTarget::Episode(_)))
             .collect();
         let newest = self.current_episodes(scope).await?;
+        // Those whose text a purge took, by the time of their row: nothing of them can be given back.
+        let mut erased: HashMap<String, Option<i64>> = HashMap::new();
+        if (newest.values()).any(|e| offboard::forgotten::may_be_erased(&e.about)) {
+            for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+                let (id, at) = (string_column(b, "episode_id"), timestamps(b, "recorded_at"));
+                let of = offboard::forgotten::erased(b);
+                erased.extend(of.map(|i| (id.value(i).to_string(), at[i])));
+            }
+        }
         let mut todo: Vec<Episode> = newest
             .into_values()
             .filter(|e| {
                 ids.contains(e.episode_id.as_str())
                     || others.iter().any(|t| t.matches(&e.episode_id, &e.source))
             })
+            .filter(|e| erased.get(&e.episode_id) != Some(&e.recorded_at))
             .filter(|e| keep(e))
             .filter(|e| {
                 e.acl
@@ -16966,26 +17108,14 @@ impl Store {
             let eps = with_bodies(&table, chunk).await?;
             // Not `commit_on`: these are stored episodes under a new ACL, typed or not (one written before
             // every write was typed must still be re-ACL'd).
-            match self
-                .commit_full(scope, MAIN, actor, &eps, &[], &[], &[], None)
-                .await
-            {
+            match self.commit_why(scope, actor, &eps, why).await {
                 Ok(_) => changed += eps.len(),
                 // Some of them would let others read what an entity's owners must first approve
                 // (`governance::private_episodes`): those wait, and the rest (a revocation among them) can't.
                 Err(e) if governance::OwnerApprovalRequired::refused(&e) => {
                     for ep in eps {
                         match self
-                            .commit_full(
-                                scope,
-                                MAIN,
-                                actor,
-                                std::slice::from_ref(&ep),
-                                &[],
-                                &[],
-                                &[],
-                                None,
-                            )
+                            .commit_why(scope, actor, std::slice::from_ref(&ep), why)
                             .await
                         {
                             Ok(_) => changed += 1,
@@ -17106,6 +17236,13 @@ impl Store {
         // a purge removes, and what stays retracted if it is written again under another source. A supersession names
         // only the episodes it retires.
         let vis = self.visibility(scope, MAIN).await?;
+        // Where a purge emptied rows, when a source was last deleted counts for what it named too ([`retracted`]).
+        let emptied = match superseded || targets.iter().all(|t| !matches!(t, AclTarget::Source(_)))
+        {
+            true => false,
+            false => (self.rows(&scope.namespace(), EPISODES).await?.rows.iter())
+                .any(|b| offboard::forgotten::erased(b).next().is_some()),
+        };
         let mut rows: Vec<(Option<&str>, Option<&str>)> = vec![];
         for target in targets.iter().filter(|_| !superseded) {
             match target {
@@ -17113,7 +17250,8 @@ impl Store {
                     rows.push((Some(id.as_str()), None))
                 }
                 AclTarget::Source(s)
-                    if session_record_source(s).is_some()
+                    if emptied
+                        || session_record_source(s).is_some()
                         || !vis.retraction_targets.contains(&format!("source:{s}")) =>
                 {
                     rows.push((None, Some(s.as_str())))
@@ -18861,6 +18999,10 @@ enum Mark {
 /// again, as a new episode is. A released one is not [`Retracted::superseded`]: a purge deletes it. Order is the ledger's:
 /// `time` gives a commit's ledger time (each commit's is past its parents'), `committed` which commits count.
 /// Rows written before the mark existed are all deletes, whatever wrote them.
+///
+/// A record whose text a purge took says no more what source it was of ([`offboard::forgotten`]), so a delete of that
+/// source later can't name it. Written again under that very source after such a delete, it is hidden as a record the
+/// delete took.
 pub fn retracted(
     retractions: &[RecordBatch],
     episodes: &[RecordBatch],
@@ -18920,6 +19062,20 @@ pub fn retracted(
         }
     }
     let (mut revived, mut source_of) = (HashMap::new(), HashMap::new());
+    // Each record whose row a purge emptied, with that row's time.
+    let mut emptied: HashMap<String, i64> = HashMap::new();
+    for b in episodes.iter().filter(|_| !sources.is_empty()) {
+        let (commit, id) = (
+            string_column(b, "commit_id"),
+            string_column(b, "episode_id"),
+        );
+        for i in offboard::forgotten::erased(b) {
+            if committed(commit.value(i)) {
+                let at = time(commit.value(i)).unwrap_or(i64::MIN);
+                emptied.insert(id.value(i).to_string(), at);
+            }
+        }
+    }
     if !sources.is_empty() || !replaced.is_empty() {
         for b in episodes {
             let (commit, id, source) = (
@@ -18935,6 +19091,7 @@ pub fn retracted(
                 if let Some(&until) = sources.get(&source[i])
                     && committed(&commit[i])
                     && (time(&commit[i]).is_none_or(|t| t <= until)
+                        || emptied.get(&id[i]).is_some_and(|at| *at <= until)
                         || (conversation_source(&source[i])
                             && arrived[i].is_some_and(|t| t <= until)))
                 {

@@ -10,6 +10,9 @@ use sha2::Digest;
 use std::slice::from_ref;
 use std::time::{Duration, Instant};
 
+/// An operator's key whose name is that of a member of the org.
+const OPERATOR_ALICE: &str = "msk_operator_alice_key_for_tests";
+
 struct Env {
     _dir: tempfile::TempDir,
     store: Store,
@@ -32,7 +35,7 @@ impl Env {
             .with_index_base(dir.path().join("index").display().to_string());
         store.ensure_scope(&Scope::Org).await.unwrap();
         let issuer = start_idp().await;
-        let keys = json!([{"id":"platform","sha256":auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),"user":"svc:platform","admin":true}]);
+        let keys = json!([{"id":"platform","sha256":auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),"user":"svc:platform","admin":true},{"id":"alice","sha256":auth::hex(&sha2::Sha256::digest(OPERATOR_ALICE.as_bytes())),"user":"alice@acme.com","admin":true}]);
         let auth = TokenAuth::new(Some(&keys.to_string()), None)
             .unwrap()
             .allow_local_issuers()
@@ -1233,4 +1236,223 @@ async fn home_worked_out_for_an_admin_is_never_answered_to_a_member() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// A record hidden by its author is erased by a purge only where it is shown to be a forget. A new version held for an
+/// owner's approval hides it the same way: that one stays, whichever server wrote it, wherever the memory has owners or
+/// had them once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_record_is_erased_only_where_it_is_shown_to_be_forgotten() {
+    if !crate::own_process(
+        "governance::a_hidden_record_is_erased_only_where_it_is_shown_to_be_forgotten",
+    ) {
+        return;
+    }
+    let set = |k: &str, v: &str| {
+        // SAFETY: this test runs in a process of its own (`own_process`).
+        unsafe { std::env::set_var(k, v) };
+    };
+    // What a server writes from before a commit said why it hides something.
+    const BEFORE: &str = "no_owner_for_an_hour=1;commit_without_why=1";
+    set("AMPUP_MEMORY_PURGE_FORGOTTEN", "on");
+    let e = Env::start().await;
+    let (alice, me) = ("alice@acme.com", "mcp:remember_memory:alice@acme.com:");
+    let made = |scope: &Scope, text: &str, conversation: Option<&str>| {
+        let mut ep = Episode::sourced(
+            &format!("{me}{text}"),
+            text.as_bytes(),
+            &["user:alice@acme.com"],
+        );
+        ep.conversation = conversation.map(String::from);
+        let f = Fact::new("policy:refund", "refund_days", text).from_episodes(&[&ep]);
+        let (store, scope) = (e.store.clone(), scope.clone());
+        async move {
+            store
+                .commit(&scope, "seed", from_ref(&ep), from_ref(&f))
+                .await
+                .unwrap();
+            ep
+        }
+    };
+    let forget = async |scope: &Scope, ep: &Episode| {
+        assert!(
+            e.store
+                .forget(scope, alice, &ep.episode_id, |_| true)
+                .await
+                .unwrap()
+        );
+    };
+    // Sent again by an operator of her name, for others to read.
+    let sent = async |ep: &Episode, text: &str, org: &str, reader: &str| {
+        let body = json!({"episodes": [{"source": ep.source, "occurred_at": 1_760_000_000_000_000i64,
+            "acl": [reader], "body": text}]});
+        let url = format!("{}/ingest?org={org}", e.url);
+        let (status, body) = post(&url, OPERATOR_ALICE, &body).await;
+        assert_eq!(status, 200, "{body}");
+    };
+    let hidden = async |scope: &Scope, ep: &Episode| {
+        let now = Store::new(e.store.catalog());
+        let all = now.current_episodes(scope).await.unwrap();
+        all[&ep.episode_id].acl == [memstore::FORGOTTEN]
+    };
+    // What a purge leaves of the texts, once none was put within the hour.
+    let purged = async |scope: &Scope, texts: &[&str]| {
+        let then = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        for text in texts {
+            for p in crate::offboarding::files_with(e._dir.path(), text) {
+                if p.parent().is_some_and(|d| d.ends_with("bodies")) {
+                    let f = std::fs::File::options().write(true).open(p).unwrap();
+                    f.set_modified(then).unwrap();
+                }
+            }
+        }
+        let now = Store::new(e.store.catalog()).with_index_base(e.store.index_base().to_string());
+        now.purge_retracted_in(&scope.namespace()).await.unwrap();
+        let left = |t: &&&str| !crate::offboarding::files_with(e._dir.path(), t).is_empty();
+        texts
+            .iter()
+            .filter(left)
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // A memory that never had an owner. Nothing sent for others to read is held there, so what its author hid she forgot,
+    // by an older server too, or by sending it for no one to read. From now on that last says it is no forget.
+    let other = Scope::org("other").unwrap();
+    let old = made(&other, "xqold forgotten", None).await;
+    let shared = made(&other, "xqshared", None).await;
+    let no_one = made(&other, "xqno one", None).await;
+    let new_no_one = made(&other, "xqnew no one", None).await;
+    let by_ops = made(&other, "xqby ops", None).await;
+    set("AMPUP_MEMORY_TEST", BEFORE);
+    let of = memstore::AclTarget::Episode(by_ops.episode_id.clone());
+    let no_one_reads = [memstore::FORGOTTEN.to_string()];
+    let hid = e.store.change_acl(&other, "ops", &of, &no_one_reads).await;
+    assert_eq!(hid.unwrap(), 1);
+    forget(&other, &old).await;
+    sent(&shared, "xqshared", "other", "user:eve@other.com").await;
+    assert!(!hidden(&other, &shared).await, "held with no owner");
+    sent(&no_one, "xqno one", "other", memstore::FORGOTTEN).await;
+    set("AMPUP_MEMORY_TEST", "no_owner_for_an_hour=1");
+    sent(&new_no_one, "xqnew no one", "other", memstore::FORGOTTEN).await;
+    let texts = [
+        "xqold forgotten",
+        "xqshared",
+        "xqno one",
+        "xqnew no one",
+        "xqby ops",
+    ];
+    let stay = ["xqshared", "xqnew no one", "xqby ops"];
+    assert_eq!(purged(&other, &texts).await, stay);
+
+    // One with an owner: what waits for them stays, and so does what can't be told from it.
+    let held = made(&e.scope, "xqheld", None).await;
+    let old_held = made(&e.scope, "xqold held", None).await;
+    let old = made(&e.scope, "xqold unsaid", None).await;
+    let talk = made(&e.scope, "xqold talk", Some("transcripts/claude-code/s1")).await;
+    let new = made(&e.scope, "xqnew forgotten", None).await;
+    let owner = json!({"op":"set_entity_owner","entity":"policy:refund","owner":"bob@acme.com"});
+    e.ok(&e.alice, owner).await;
+    sent(&held, "xqheld", "acme", "user:carol@acme.com").await;
+    forget(&e.scope, &new).await;
+    set("AMPUP_MEMORY_TEST", BEFORE);
+    sent(&old_held, "xqold held", "acme", "user:carol@acme.com").await;
+    forget(&e.scope, &old).await;
+    forget(&e.scope, &talk).await;
+    for ep in [&held, &old_held, &old, &talk, &new] {
+        assert!(hidden(&e.scope, ep).await);
+    }
+    set("AMPUP_MEMORY_TEST", "no_owner_for_an_hour=1");
+    let texts = [
+        "xqheld",
+        "xqold held",
+        "xqold unsaid",
+        "xqold talk",
+        "xqnew forgotten",
+    ];
+    let stay = ["xqheld", "xqold held", "xqold unsaid"];
+    assert_eq!(purged(&e.scope, &texts).await, stay);
+
+    // Nor once the owner is gone and their events with them.
+    let owners = e.ok(&e.alice, json!({"op":"entity_owners"})).await;
+    let revision = find(&owners, "revision").expect("an owner");
+    let gone = json!({"op":"remove_entity_owner","entity":"policy:refund","revision":revision});
+    e.ok(&e.alice, gone).await;
+    assert_eq!(purged(&e.scope, &texts).await, stay);
+    let none = &mut |b: &arrow_array::RecordBatch| {
+        Ok(arrow_array::BooleanArray::from(vec![false; b.num_rows()]))
+    };
+    let ns = e.scope.namespace();
+    e.store
+        .rewrite_table(&ns, "governance", none)
+        .await
+        .unwrap();
+    assert_eq!(purged(&e.scope, &texts).await, stay);
+}
+
+/// The first `key` in `v`, however deep.
+fn find(v: &Value, key: &str) -> Option<Value> {
+    match v {
+        Value::Object(o) => (o.get(key).cloned()).or_else(|| o.values().find_map(|v| find(v, key))),
+        Value::Array(a) => a.iter().find_map(|v| find(v, key)),
+        _ => None,
+    }
+}
+
+/// That someone forgot something is theirs alone: another reader isn't told by the commits a pin or a page's cursor names,
+/// and the next page still reads the memory as the first one did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_or_a_cursor_never_says_that_something_was_forgotten() {
+    use base64::Engine as _;
+    let e = Env::start().await;
+    let org = &["group:acme.all"];
+    let mut facts = vec![];
+    for policy in ["policy:one", "policy:two"] {
+        facts.push(e.seed(policy, "xqdays").await.1.fact_id);
+    }
+    let note = Episode::sourced("mcp:remember_memory:carol@acme.com:n", b"xqhers", org);
+    let one = from_ref(&note);
+    e.store.commit(&e.scope, "seed", one, &[]).await.unwrap();
+    let forgot = (e.store).forget(&e.scope, "carol@acme.com", &note.episode_id, |_| true);
+    assert!(forgot.await.unwrap());
+    let head = e.store.fresh_visibility(&e.scope, memstore::MAIN).await;
+    let head = head.unwrap().heads().to_vec();
+    let id = head[0].strip_prefix("forgot-").expect("a forget says so");
+    assert_eq!(head.len(), 1);
+
+    let ask = async |path: &str, body: Value| {
+        let (status, body) = post(&format!("{}{path}?org=acme", e.url), &e.bob, &body).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let pin = ask("/pin", json!({})).await;
+    assert_eq!(pin["heads"], json!([id]), "{pin}");
+    let mut query = json!({"find": "facts", "limit": 1});
+    let start = Instant::now();
+    let (first, cursor) = loop {
+        let answer = ask("/query", json!({"calls": [[query]]})).await;
+        let page = answer["replies"][0].clone();
+        let cursor = page["cursor"].as_str().unwrap_or_default().to_string();
+        let pin = cursor.splitn(3, '.').nth(2).unwrap_or_default();
+        let said = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(pin);
+        let said = String::from_utf8(said.unwrap()).unwrap();
+        assert!(!said.contains("forgot"), "{said}");
+        if said.contains(id) {
+            break (page, cursor);
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{answer}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    // Saved since: the first page's memory doesn't hold it.
+    let since = e.seed("policy:three", "xqsince").await.1.fact_id;
+    e.reads(&since, "xqhers").await;
+    query["cursor"] = cursor.into();
+    query["limit"] = 500.into();
+    let next = ask("/query", json!({"calls": [[query]]})).await;
+    let both = format!("{first}{next}");
+    assert!(
+        facts.iter().all(|f| both.contains(&f.to_string())),
+        "{both}"
+    );
+    assert!(!both.contains("xqsince"), "{both}");
 }

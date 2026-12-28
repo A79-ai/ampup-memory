@@ -234,6 +234,28 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   purge. On Google Cloud Storage and Azure the store itself refuses to delete text put again; on S3 and in a local
   directory the purge looks once more just before each delete, so text written again in that instant can go with the
   old. Sending the record again with a newer time stores its text again.
+- **What people forgot themselves** is hidden at once, and its text stays stored: an operator can restore it. With
+  `AMPUP_MEMORY_PURGE_FORGOTTEN=on` a purge erases it too, and a restore is possible until then, not after. A scheduled
+  purge takes what was forgotten `AMPUP_MEMORY_PURGE_GRACE` ago, one by hand takes everything but texts stored within the
+  last hour (`left_for_later` in its answer: run it again an hour later).
+  - What goes: the text, the facts and quotes drawn from it, the answer log's rows that cite it, a profile version that
+    names it, and the search indexes, which are built again. A fact that cites someone else's record too goes with it, and
+    is drawn again from the other if that one is read again. A single fact someone forgot goes as well; the sentence
+    saved with it, which keeps the same words from being served again, stays until the note it was in is erased.
+  - What stays: one row that says who forgot the record and when, which keeps the same text out if it is sent again. A
+    note's source, document and subjects are cleared from it, so it says nothing of the note but its author. One of a
+    conversation still says which conversation and which messages. The tables' older versions, which held the rest, go
+    with the rewrite. The audit log, and a delete by source, keep the source they were given.
+  - A record is erased only where it is shown that its author forgot it. Kept, and counted by why in
+    `count-forgotten`: one hidden by someone else or by the server, one whose new version waits for an owner's approval,
+    and, of records forgotten before commits said so, those in a memory that has or had
+    [owners](../design/ownership.md) or where that can't be told. A record sent with the reader a forgotten one has
+    (`user:forgotten@memstore.invalid`) counts as forgotten by its sender if it is from before then.
+  - Not erased yet: notes the server wrote from what someone typed (`server_note`), whose text keeps the same note from
+    being written again, and a block of messages forgotten whole by its episode's id (`last_block`), whose text alone says which
+    messages those were.
+  - A delete by the exact source still covers a record erased this way. A server from before this does not know that:
+    turn the setting on once every server on the catalog runs a version that has it.
 - **Files no table names:** a save that is interrupted can leave a file that never became part of a table, and that file
   can hold text from the save that stopped. No read reaches it, and a forget or a purge doesn't open or delete it. Both
   answer with `leftover_files`, how many such files their tables held when they began, saves under way included; it is

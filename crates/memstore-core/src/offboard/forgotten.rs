@@ -1,16 +1,24 @@
-//! What an org's authors forgot themselves and storage still holds, counted for its operator: how many records, how many
-//! bytes and of what kind, never which, whose or what they say. Nothing is written, and no stored text is opened: the
-//! tables say who forgot what and when, and one listing of the texts says how large each is.
+//! What an org's authors forgot themselves and storage still holds.
+//!
+//! Counted for its operator ([`count`]): how many records, how many bytes and of what kind, never which, whose or what
+//! they say. Nothing is written, and no stored text is opened: the tables say who forgot what and when, and one listing of
+//! the texts says how large each is.
+//!
+//! Erased by a purge, where `AMPUP_MEMORY_PURGE_FORGOTTEN` is on ([`Store::forgotten_due`]): the text goes, with all that is
+//! drawn from it. The row that says who forgot the record and when stays, as it is what keeps the record out if it is
+//! sent again, and names nothing of what the record was ([`Emptied`]).
 //!
 //! A record is counted as its author's to erase ([`Count::forgotten`]) when all of these hold: no one may read it, as
-//! its newest row on main says; the commit that made it so is by the person its source names as its author; and its text
-//! is still stored. Where they don't all hold, or can't be told, it is counted as kept, by why ([`Count::kept`]).
+//! its newest row on main says; the commit that made it so is by the person its source names as its author; it is shown to
+//! be a forget, not a new version that waits for an owner's approval ([`shown`]); and its text is still stored. Where they
+//! don't all hold, or can't be told, it is counted as kept, by why ([`Count::kept`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use futures::TryStreamExt;
 use iceberg::{NamespaceIdent, TableIdent};
 use serde::Serialize;
@@ -29,10 +37,8 @@ use crate::{
 const RECENT: Duration = Duration::from_secs(7 * 86_400);
 
 /// What the numbers leave out, said with them.
-const NOT_COUNTED: [&str; 2] = [
+const NOT_COUNTED: [&str; 1] = [
     "profile versions that name a forgotten record: only their text says so, and no text is opened",
-    "records no one may read while an owner's approval is waited for: their rows don't say so, so any there are \
-     stand under forgotten or kept",
 ];
 
 /// A number of records, and the bytes of their stored texts.
@@ -78,6 +84,14 @@ pub enum Kept {
     ByServer,
     /// Someone else did.
     ByOther,
+    /// A new version of it waits for an owner's approval.
+    Waiting,
+    /// It was hidden otherwise than by a forget: sent for no one to read, or withdrawn.
+    Hidden,
+    /// Nothing says whether its author forgot it or a new version waits, in a memory with owners, now or once.
+    OwnedScope,
+    /// Nor whether the memory ever had owners.
+    CantTell,
     /// Its rows don't agree on who hid it, or on whose it is.
     Unclear,
 }
@@ -118,6 +132,94 @@ struct Hidden {
     at: i64,
     /// Whether its rows agree on that commit and on their source.
     clear: bool,
+    /// The conversation its row says it is of ([`shown`]).
+    conversation: Option<String>,
+    /// Whether a purge emptied its row, the only one it has.
+    emptied: bool,
+}
+
+/// What stays of a record whose text a purge takes: the row `commit` wrote, by which its author forgot it, saying so in
+/// what it is about ([`mark`]).
+#[derive(Clone, Debug)]
+pub(super) struct Emptied {
+    pub(super) commit: String,
+    /// What the row says the record's source is from then on, its document and subjects gone with the old one: a note's
+    /// source, its document and its subjects are its writer's own words. None for one of a conversation, whose row says
+    /// only which conversation and which messages, and stays as it is.
+    source: Option<String>,
+}
+
+/// What follows the author in the source of a record whose text a purge took ([`Emptied`]), before the record's own id:
+/// no two records have one source, so none is taken for a version of another.
+const ERASED: &str = "memstore:erased:";
+
+/// What the row of such a record says it is about: the commit that wrote that very row. The store makes a commit's id as
+/// it writes, so nobody can send a record that says its own, and a later row that copies what this one says has another.
+fn mark(commit: &str) -> String {
+    format!("{ERASED}{commit}")
+}
+
+/// Whether `about` may be such a row's: [`erased`] tells, by the row.
+pub(crate) fn may_be_erased(about: &[String]) -> bool {
+    about.len() == 1 && about[0].starts_with(ERASED)
+}
+
+/// The rows of `episodes` whose record had its text taken, looked at in place.
+pub(crate) fn erased(episodes: &RecordBatch) -> impl Iterator<Item = usize> + '_ {
+    let columns = crate::text_of(episodes, "about").zip(crate::text_of(episodes, "commit_id"));
+    columns.into_iter().flat_map(|(about, commit)| {
+        (0..episodes.num_rows()).filter(move |&i| {
+            !about.is_null(i) && about.value(i).strip_prefix(ERASED) == Some(commit.value(i))
+        })
+    })
+}
+
+/// Whether a memory had owners who review what others may read ([`crate::governance`]), when a record was hidden.
+enum Owners {
+    /// Not until this time, by its table alone: made then, and never written.
+    Never(i64),
+    Had,
+    Unknown,
+}
+
+/// `rows` with those of `change` emptied, and how many weren't already.
+pub(super) fn empty_rows(
+    rows: RecordBatch,
+    change: &HashMap<String, Emptied>,
+) -> Result<(RecordBatch, usize)> {
+    let (ids, commits) = (strings(&rows, "episode_id"), strings(&rows, "commit_id"));
+    let done: HashSet<usize> = erased(&rows).collect();
+    let to: Vec<Option<&Emptied>> = (ids.iter().zip(&commits).enumerate())
+        .map(|(i, (id, commit))| {
+            let e = change.get(id).filter(|e| e.commit == *commit)?;
+            (!done.contains(&i)).then_some(e)
+        })
+        .collect();
+    let changed = to.iter().flatten().count();
+    if changed == 0 {
+        return Ok((rows, 0));
+    }
+    let schema = rows.schema();
+    let mut columns: Vec<ArrayRef> = rows.columns().to_vec();
+    for (i, field) in schema.fields().iter().enumerate() {
+        let name = field.name().as_str();
+        if !["source", "document", "about"].contains(&name) {
+            continue;
+        }
+        anyhow::ensure!(
+            *field.data_type() == arrow_schema::DataType::Utf8,
+            "column {name} of the episodes is no text"
+        );
+        let new = (optional_strings(&rows, name).into_iter().zip(&to)).map(|(was, to)| match to {
+            None => was,
+            Some(e) if name == "about" => Some(mark(&e.commit)),
+            Some(Emptied { source: None, .. }) => was,
+            Some(Emptied { source, .. }) if name == "source" => source.clone(),
+            Some(_) => None,
+        });
+        columns[i] = Arc::new(new.collect::<StringArray>());
+    }
+    Ok((RecordBatch::try_new(schema, columns)?, changed))
 }
 
 /// Who made each commit on main, and when.
@@ -159,6 +261,8 @@ struct Folded {
     ledger_at: i64,
     ledger_commit: String,
     clear: bool,
+    conversation: Option<String>,
+    about: Option<String>,
 }
 
 /// The rows on main of the episodes `wanted` takes (by id and document).
@@ -168,12 +272,19 @@ fn folded(
     wanted: &dyn Fn(&str, Option<&str>) -> bool,
 ) -> HashMap<String, Folded> {
     let mut out: HashMap<String, Folded> = HashMap::new();
+    // One whose text was taken and that was saved again since is what was saved: the row from before says nothing of it.
+    let mut before: HashMap<String, Folded> = HashMap::new();
     for b in episodes {
+        let was_erased: HashSet<usize> = erased(b).collect();
         let (commit, ids) = (strings(b, "commit_id"), strings(b, "episode_id"));
         let (sources, acls) = (strings(b, "source"), strings(b, "acl"));
         let (documents, at) = (
             optional_strings(b, "document"),
             timestamps(b, "recorded_at"),
+        );
+        let (conversations, abouts) = (
+            optional_strings(b, "conversation"),
+            optional_strings(b, "about"),
         );
         for i in 0..b.num_rows() {
             let Some((_, ledger_at)) = commits.get(&commit[i]) else {
@@ -193,7 +304,13 @@ fn folded(
                 ledger_at: *ledger_at,
                 ledger_commit: commit[i].clone(),
                 clear: true,
+                conversation: conversations[i].clone(),
+                about: abouts[i].clone(),
             };
+            if was_erased.contains(&i) {
+                before.insert(ids[i].clone(), new());
+                continue;
+            }
             let Some(f) = out.get_mut(&ids[i]) else {
                 out.insert(ids[i].clone(), new());
                 continue;
@@ -204,6 +321,8 @@ fn folded(
             if row_at > f.row_at {
                 (f.row_at, f.unread) = (row_at, unread);
                 f.row_commit = commit[i].clone();
+                f.conversation = conversations[i].clone();
+                f.about = abouts[i].clone();
             } else if row_at == f.row_at {
                 f.unread &= unread;
                 f.clear &= f.row_commit == commit[i];
@@ -215,6 +334,9 @@ fn folded(
                 f.clear &= f.ledger_commit == commit[i];
             }
         }
+    }
+    for (id, f) in before {
+        out.entry(id).or_insert(f);
     }
     out
 }
@@ -271,14 +393,53 @@ fn kind(h: &Hidden) -> Kind {
     }
 }
 
-/// Those of `hidden` that are their authors' to erase (`None`), or why each is kept. `later`: the documents of blocks
-/// that have a version someone may read, each with when the last such was first stored; `first`: when each of `hidden`
-/// was.
-fn judged<'a>(
-    hidden: &'a [Hidden],
-    first: &HashMap<String, i64>,
-    later: &HashMap<String, i64>,
-) -> Vec<(&'a Hidden, Option<Kept>)> {
+/// What [`judged`] goes by besides the rows of what it judges.
+struct Facts {
+    /// When each hidden record was first stored.
+    first: HashMap<String, i64>,
+    /// The documents of blocks that have a version someone may read, each with when the last such was first stored.
+    later: HashMap<String, i64>,
+    /// The commits that say a whole conversation was forgotten.
+    marks: HashSet<String>,
+    owners: Owners,
+}
+
+/// Whether `h`, hidden by its author, is shown to be a forget: None, or why it is kept. A new version of a record that
+/// waits for an owner's approval is hidden from the readers it had as a forget hides it ([`Store::revoke_held`]), by
+/// whoever sent it. The commits of both say which they are from now on ([`crate::Why`]). Of one that doesn't, these show
+/// a forget:
+/// - The same commit says that a whole conversation was forgotten: a commit that holds versions back has nothing else.
+/// - The row names a conversation: no version sent to be read by others does.
+/// - The memory had no owner by then. That holds too for a record its author sent for no one to read, naming the reader a
+///   forgotten record has ([`FORGOTTEN`]): from before commits said which they are, it counts as forgotten.
+fn shown(h: &Hidden, of: &Facts) -> Option<Kept> {
+    // Its row was emptied: it was shown then.
+    if h.emptied {
+        return None;
+    }
+    if h.commit.starts_with(crate::FORGOT) {
+        return None;
+    }
+    // What waits has an owner, so the last rule keeps it too. Said here so that it is counted as waiting, and that what
+    // shows a forget in an older row never takes it.
+    if h.commit.starts_with(crate::HELD_BACK) {
+        return Some(Kept::Waiting);
+    }
+    if h.commit.starts_with(crate::HIDDEN) {
+        return Some(Kept::Hidden);
+    }
+    if h.conversation.is_some() || of.marks.contains(&h.commit) {
+        return None;
+    }
+    match of.owners {
+        Owners::Never(since) if h.at > since => None,
+        Owners::Had => Some(Kept::OwnedScope),
+        _ => Some(Kept::CantTell),
+    }
+}
+
+/// Those of `hidden` that are their authors' to erase (`None`), or why each is kept.
+fn judged<'a>(hidden: &'a [Hidden], of: &Facts) -> Vec<(&'a Hidden, Option<Kept>)> {
     let why = |h: &Hidden| -> Option<Kept> {
         if h.document
             .as_deref()
@@ -307,13 +468,13 @@ fn judged<'a>(
         {
             return Some(Kept::ServerNote);
         }
-        let block = h.document.as_deref().filter(|d| is_block(d));
+        let block = h.document.as_deref().filter(|d| is_block(d) && !h.emptied);
         if let Some(d) = block
-            && !later.get(d).is_some_and(|l| *l > first[&h.id])
+            && !of.later.get(d).is_some_and(|l| *l > of.first[&h.id])
         {
             return Some(Kept::LastBlock);
         }
-        None
+        shown(h, of)
     };
     let mut out: Vec<(&Hidden, Option<Kept>)> = hidden.iter().map(|h| (h, why(h))).collect();
     let taken: HashSet<&str> = out
@@ -363,70 +524,120 @@ pub async fn count(store: &Store, actor: &Actor, org: &str) -> Result<Value> {
     Ok(json!({"org": org, "scopes": scopes, "not_counted": NOT_COUNTED}))
 }
 
-impl Store {
-    /// [`Count`] of the scope `ns`, by the ledger rows `ledger`. An error where a table or the listing can't be read
-    /// whole.
-    async fn count_forgotten(&self, ns: &str, ledger: &[RecordBatch]) -> Result<Count> {
-        let mut out = Count::default();
-        let nsi = NamespaceIdent::new(ns.into());
-        let tables: HashSet<String> = (self.catalog().list_tables(&nsi).await?)
-            .into_iter()
-            .map(|t| t.name().to_string())
-            .collect();
-        if !tables.contains(EPISODES) {
-            return Ok(out);
+/// The records of a scope no one may read, and what [`judged`] tells by whose they are.
+struct Judged {
+    hidden: Vec<Hidden>,
+    of: Facts,
+    /// What a purge takes as it is: deleted at its source, past its retention, or of a conversation forgotten whole.
+    due: HashSet<String>,
+    /// The logged sessions of the last.
+    sessions: HashSet<(String, String)>,
+}
+
+/// What a purge finds of what authors forgot ([`Store::forgotten_due`]).
+#[derive(Default)]
+pub(super) struct Due {
+    pub(super) emptied: HashMap<String, Emptied>,
+    /// Those whose text was put lately, left whole for a later purge, and since when each is due.
+    pub(super) waiting: HashMap<String, i64>,
+    /// The single facts forgotten whose row is stored.
+    pub(super) facts: HashSet<String>,
+    /// The names of purges that stopped before the texts were gone, all of which this one takes ([`EMPTYING_PREFIX`]).
+    pub(super) stopped: Vec<String>,
+}
+
+impl Due {
+    pub(super) fn is_empty(&self) -> bool {
+        self.emptied.is_empty() && self.facts.is_empty()
+    }
+}
+
+/// The single facts of `retractions` their sayers forgot, each with when it last was, and the commits that did. A
+/// sentence forgotten before any fact was drawn from it names none.
+fn facts_forgotten(
+    retractions: &[RecordBatch],
+    commits: &Commits,
+) -> (HashMap<FactId, i64>, HashSet<String>) {
+    let (mut facts, mut forgets) = (HashMap::new(), HashSet::new());
+    for b in retractions {
+        let (commit, fact) = (strings(b, "commit_id"), optional_strings(b, "fact_id"));
+        for (commit, fact) in commit.into_iter().zip(fact) {
+            let (Some(fact), Some((by, at))) = (fact, commits.get(&commit)) else {
+                continue;
+            };
+            if !by.starts_with(FORGET_ACTOR) {
+                continue;
+            }
+            if !fact.starts_with(FORGOTTEN_SENTENCE) {
+                facts.insert(FactId::from(fact.as_str()), *at);
+            }
+            forgets.insert(commit);
         }
+    }
+    (facts, forgets)
+}
+
+/// The property of the episodes' table that names a purge taking the texts of what authors forgot: put on by the commit
+/// that empties their rows, taken off once the texts are gone. So where it is read before the rows are, the rows it is of
+/// are among them.
+const EMPTYING_PREFIX: &str = "memstore.emptying.";
+
+/// A new such name.
+pub(super) fn emptying_name() -> String {
+    format!("{EMPTYING_PREFIX}{}", uuid::Uuid::new_v4().simple())
+}
+
+impl Store {
+    /// The records of `ns` no one may read, by its tables' rows as given.
+    async fn hidden_in(
+        &self,
+        ns: &str,
+        ledger: &[RecordBatch],
+        episodes: &[RecordBatch],
+        retractions: &[RecordBatch],
+        retention: &[RecordBatch],
+    ) -> Result<Judged> {
         let commits = commits(ledger, ns);
         let on_main = |c: &str| commits.contains_key(c);
         let time = |c: &str| commits.get(c).map(|(_, at)| *at);
         let now = chrono::Utc::now().timestamp_micros();
-        let recent = now - RECENT.as_micros() as i64;
-        let mut read = 0;
-        let mut rows = async |name: &str| -> Result<Vec<RecordBatch>> {
-            if !tables.contains(name) {
-                return Ok(vec![]);
-            }
-            read += 1;
-            self.rows_now(ns, name, None).await
-        };
-        let (retractions, retention) = (rows(RETRACTIONS).await?, rows(RETENTION).await?);
-        let episodes = rows(EPISODES).await?;
-
-        // What a purge takes as it is: deleted at its source, past its retention, or of a conversation forgotten whole.
         let crate::Retracted {
             hidden: mut due,
             superseded,
             ..
-        } = crate::retracted(&retractions, &episodes, &on_main, &time);
+        } = crate::retracted(retractions, episodes, &on_main, &time);
         due.retain(|id| !superseded.contains_key(id));
-        let whole = crate::forgotten_sessions(&episodes, &|_, c| on_main(c));
+        let whole = crate::forgotten_sessions(episodes, &|_, c| on_main(c));
         let (sessions, _) = self.forgotten_rows(ns, whole).await?;
-        let of_sessions = crate::in_forgotten_sessions(&episodes, &on_main);
-        due.extend(crate::forgotten_versions(
-            &episodes,
-            &of_sessions,
-            &sessions,
-        ));
-        let policy = crate::newest_retention(&retention, &on_main)?;
-        due.extend(crate::expired(&episodes, &policy, now).0);
+        let of_sessions = crate::in_forgotten_sessions(episodes, &on_main);
+        due.extend(crate::forgotten_versions(episodes, &of_sessions, &sessions));
+        let policy = crate::newest_retention(retention, &on_main)?;
+        due.extend(crate::expired(episodes, &policy, now).0);
         let marks: HashSet<&str> = episodes.iter().flat_map(crate::session_markers).collect();
         due.retain(|id| !marks.contains(id.as_str()));
 
         let mut unread: HashSet<String> = HashSet::new();
-        for b in &episodes {
-            for (id, acl) in strings(b, "episode_id").into_iter().zip(strings(b, "acl")) {
+        let mut rows: HashMap<String, usize> = HashMap::new();
+        let mut marking: HashSet<String> = HashSet::new();
+        for b in episodes {
+            let (ids, acls) = (strings(b, "episode_id"), strings(b, "acl"));
+            for ((id, acl), commit) in ids.into_iter().zip(acls).zip(strings(b, "commit_id")) {
+                if marks.contains(id.as_str()) {
+                    marking.insert(commit);
+                }
+                *rows.entry(id.clone()).or_default() += 1;
                 if only_forgotten(&acl) && !due.contains(&id) {
                     unread.insert(id);
                 }
             }
         }
-        let mut found = folded(&episodes, &commits, &|id, _| unread.contains(id));
+        let mut found = folded(episodes, &commits, &|id, _| unread.contains(id));
         found.retain(|_, f| f.unread);
         let blocks: HashSet<String> = (found.values())
             .filter_map(|f| f.document.clone())
             .filter(|d| is_block(d))
             .collect();
-        let versions = folded(&episodes, &commits, &|_, d| {
+        let versions = folded(episodes, &commits, &|_, d| {
             d.is_some_and(|d| blocks.contains(d))
         });
         let mut later: HashMap<String, i64> = HashMap::new();
@@ -440,13 +651,13 @@ impl Store {
                 *last = (*last).max(f.first);
             }
         }
-        drop(episodes);
         let first: HashMap<String, i64> = (found.iter())
             .map(|(id, f)| (id.clone(), f.first))
             .collect();
         let hidden: Vec<Hidden> = found
             .into_iter()
             .map(|(id, f)| Hidden {
+                emptied: rows.get(&id) == Some(&1) && f.about == Some(mark(&f.row_commit)),
                 id,
                 source: f.source,
                 document: f.document,
@@ -454,8 +665,225 @@ impl Store {
                 by: commits[&f.row_commit].0.clone(),
                 at: f.ledger_at,
                 commit: f.row_commit,
+                conversation: f.conversation,
             })
             .collect();
+        // Read after the ledger: an owner whose approval any of these waits for was there before it.
+        let owners = match hidden.is_empty() {
+            true => Owners::Unknown,
+            false => self.owners_ever(ns).await?,
+        };
+        Ok(Judged {
+            hidden,
+            of: Facts {
+                first,
+                later,
+                marks: marking,
+                owners,
+            },
+            due,
+            sessions,
+        })
+    }
+
+    /// Whether `ns` ever had owners. Its rows can't tell that it had none, as a rewrite may have taken them. The table's
+    /// own count of its snapshots does, which nothing takes back: a table with none was never written since it was made, or
+    /// last touched. An hour more, as the table's clock and the ledger's are two.
+    async fn owners_ever(&self, ns: &str) -> Result<Owners> {
+        let ident = TableIdent::new(
+            NamespaceIdent::new(ns.into()),
+            crate::governance::TABLE.into(),
+        );
+        if !self.has_table(&ident).await? {
+            return Ok(Owners::Unknown);
+        }
+        let table = self.load_fresh(&ident).await?;
+        let m = table.metadata();
+        let copied = [super::REWRITE_PROP, super::REWRITTEN_PROP];
+        if m.format_version() != iceberg::spec::FormatVersion::V1 // numbers no snapshot
+            && m.last_sequence_number() == 0
+            && m.snapshots().next().is_none()
+            && !copied.iter().any(|p| m.properties().contains_key(*p))
+        {
+            // Tests: as if the hour had passed.
+            #[cfg(debug_assertions)]
+            if crate::settings::test("no_owner_for_an_hour").is_some() {
+                return Ok(Owners::Never(0));
+            }
+            return Ok(Owners::Never((m.last_updated_ms() + 3_600_000) * 1000));
+        }
+        let rows = self
+            .rows_now(ns, crate::governance::TABLE, Some(&["body"]))
+            .await?;
+        let mut bodies = rows.iter().flat_map(|b| strings(b, "body"));
+        Ok(match bodies.any(|b| crate::governance::of_owner(&b)) {
+            true => Owners::Had,
+            false => Owners::Unknown,
+        })
+    }
+
+    /// What a purge takes of what the authors of `ns` forgot themselves by `cutoff`, by the rows read for it and the names
+    /// (`stopped`) on their table before that ([`Store::emptying_names`]). A record whose
+    /// text went before is found again only if a stopped purge may have left its text, or if a fact or a logged answer
+    /// written since cites it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn forgotten_due(
+        &self,
+        ns: &str,
+        ledger: &[RecordBatch],
+        episodes: &[RecordBatch],
+        retractions: &[RecordBatch],
+        retention: &[RecordBatch],
+        stopped: Vec<String>,
+        cutoff: i64,
+    ) -> Result<Due> {
+        let mut out = Due::default();
+        let judged_in = self
+            .hidden_in(ns, ledger, episodes, retractions, retention)
+            .await?;
+        let mut done: HashMap<String, Emptied> = HashMap::new();
+        // Whether some record whose row was emptied isn't this purge's to finish.
+        let mut others = false;
+        for (h, kept) in judged(&judged_in.hidden, &judged_in.of) {
+            if kept.is_some() || h.at > cutoff {
+                others |= h.emptied;
+                continue;
+            }
+            let source = match kind(h) {
+                Kind::Note | Kind::Other => own_source(&h.source).map(|(_, rest)| {
+                    let prefix = &h.source[..h.source.len() - rest.len()];
+                    format!("{prefix}{ERASED}{}", h.id)
+                }),
+                _ => None,
+            };
+            let e = Emptied {
+                commit: h.commit.clone(),
+                source,
+            };
+            out.waiting.insert(h.id.clone(), h.at);
+            match h.emptied {
+                true => done.insert(h.id.clone(), e),
+                false => out.emptied.insert(h.id.clone(), e),
+            };
+        }
+        if done.is_empty() {
+            // Every record they were of is deleted since, or saved again: nothing is left to finish.
+            if !others && !stopped.is_empty() {
+                let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
+                self.update_props(&ident, &[], &stopped).await?;
+            }
+        } else {
+            out.stopped = stopped;
+            if out.stopped.is_empty() {
+                let mut cited: HashSet<String> = HashSet::new();
+                for (name, column) in [(FACTS, "source_episodes"), (QA_LOG, "episodes")] {
+                    let of = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
+                    if !self.has_table(&of).await? {
+                        continue;
+                    }
+                    for b in self.rows_now(ns, name, Some(&[column])).await? {
+                        for eps in strings(&b, column) {
+                            let of = ids_in(&eps).filter(|e| done.contains_key(*e));
+                            cited.extend(of.map(String::from));
+                        }
+                    }
+                }
+                done.retain(|id, _| cited.contains(id));
+            }
+        }
+        let finishing: Vec<String> = done.keys().cloned().collect();
+        out.emptied.extend(done);
+        let young = self
+            .young_of(ns, out.emptied.keys().cloned().collect())
+            .await?;
+        out.emptied.retain(|id, _| !young.contains(id));
+        if others || finishing.iter().any(|id| young.contains(id)) {
+            out.stopped.clear();
+        }
+        out.waiting.retain(|id, _| young.contains(id));
+        let (facts, _) = facts_forgotten(retractions, &commits(ledger, ns));
+        let of = TableIdent::new(NamespaceIdent::new(ns.into()), FACTS.into());
+        if facts.values().any(|at| *at <= cutoff) && self.has_table(&of).await? {
+            for b in self.rows_now(ns, FACTS, Some(&["fact_id"])).await? {
+                // As stored: the erasure matches text to text.
+                let there = strings(&b, "fact_id").into_iter();
+                out.facts.extend(there.filter(|id| {
+                    (facts.get(&FactId::from(id.as_str()))).is_some_and(|at| *at <= cutoff)
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The names of purges on the episodes' table of `ns` whose texts may still be stored ([`EMPTYING_PREFIX`]).
+    pub(super) async fn emptying_names(&self, ns: &str) -> Result<Vec<String>> {
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
+        let names = self.props_of(&ident).await?.into_keys();
+        Ok(names.filter(|k| k.starts_with(EMPTYING_PREFIX)).collect())
+    }
+
+    /// Deletes the texts of the records `of`, whose rows say no more what they are, but one with a row of a commit that
+    /// isn't in `landed`, or whose text was put lately. Answers how many it leaves; with none, `names` go
+    /// ([`EMPTYING_PREFIX`]).
+    pub(super) async fn finish_emptying(
+        &self,
+        ns: &str,
+        of: &HashMap<String, Emptied>,
+        landed: &HashSet<String>,
+        names: &[String],
+    ) -> Result<usize> {
+        #[cfg(debug_assertions)]
+        if crate::settings::test("stop_before_texts").is_some() {
+            anyhow::bail!("stopped before the texts of {ns} (stop_before_texts)");
+        }
+        let ids: HashSet<String> = of.keys().cloned().collect();
+        let left = self.delete_released(ns, &ids, landed).await?;
+        #[cfg(debug_assertions)]
+        if crate::settings::test("stop_after_texts").is_some() {
+            anyhow::bail!("stopped after the texts of {ns} (stop_after_texts)");
+        }
+        if left.is_empty() {
+            let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
+            self.update_props(&ident, &[], names).await?;
+        }
+        Ok(left.len())
+    }
+
+    /// [`Count`] of the scope `ns`, by the ledger rows `ledger`. An error where a table or the listing can't be read
+    /// whole.
+    async fn count_forgotten(&self, ns: &str, ledger: &[RecordBatch]) -> Result<Count> {
+        let mut out = Count::default();
+        let nsi = NamespaceIdent::new(ns.into());
+        let tables: HashSet<String> = (self.catalog().list_tables(&nsi).await?)
+            .into_iter()
+            .map(|t| t.name().to_string())
+            .collect();
+        if !tables.contains(EPISODES) {
+            return Ok(out);
+        }
+        let commits = commits(ledger, ns);
+        let now = chrono::Utc::now().timestamp_micros();
+        let recent = now - RECENT.as_micros() as i64;
+        let mut read = 0;
+        let mut rows = async |name: &str| -> Result<Vec<RecordBatch>> {
+            if !tables.contains(name) {
+                return Ok(vec![]);
+            }
+            read += 1;
+            self.rows_now(ns, name, None).await
+        };
+        let (retractions, retention) = (rows(RETRACTIONS).await?, rows(RETENTION).await?);
+        let episodes = rows(EPISODES).await?;
+
+        let Judged {
+            hidden,
+            of,
+            due,
+            sessions,
+        } = self
+            .hidden_in(ns, ledger, &episodes, &retractions, &retention)
+            .await?;
+        drop(episodes);
 
         // The size of each, as one listing says it.
         let ids: HashSet<&str> = hidden.iter().map(|h| h.id.as_str()).collect();
@@ -475,7 +903,7 @@ impl Store {
 
         let mut taken: HashSet<String> = HashSet::new();
         let mut oldest: Option<i64> = None;
-        for (h, kept) in judged(&hidden, &first, &later) {
+        for (h, kept) in judged(&hidden, &of) {
             if kept.is_none() {
                 taken.insert(h.id.clone());
             }
@@ -496,24 +924,7 @@ impl Store {
         }
         out.oldest = oldest.map(crate::audit::rfc3339);
 
-        // The single facts forgotten, by id; a sentence forgotten before any fact was drawn from it names none.
-        let mut facts: HashMap<FactId, i64> = HashMap::new();
-        let mut forgets: HashSet<String> = HashSet::new();
-        for b in &retractions {
-            let (commit, fact) = (strings(b, "commit_id"), optional_strings(b, "fact_id"));
-            for (commit, fact) in commit.into_iter().zip(fact) {
-                let (Some(fact), Some((by, at))) = (fact, commits.get(&commit)) else {
-                    continue;
-                };
-                if !by.starts_with(FORGET_ACTOR) {
-                    continue;
-                }
-                if !fact.starts_with(FORGOTTEN_SENTENCE) {
-                    facts.insert(FactId::from(fact.as_str()), *at);
-                }
-                forgets.insert(commit);
-            }
-        }
+        let (mut facts, forgets) = facts_forgotten(&retractions, &commits);
         if !facts.is_empty() && tables.contains(FACTS) {
             read += 1;
             let mut there: HashSet<FactId> = HashSet::new();
