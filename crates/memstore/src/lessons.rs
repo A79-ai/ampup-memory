@@ -34,7 +34,8 @@
 //! `"trail"?: <entries>` lists at most that many of each lesson's trail entries per side (1 to 200), of the `limit`
 //! read, each trail counting the rest it left out in `cut`: a list shows the newest few, and a read of the lesson
 //! (`key`) the rest, from the same kept answer. `"light": true` leaves out what only a lesson's own page shows: its
-//! text (`lesson`), most of a long list's bytes; a read of the lesson (`key`) brings it.
+//! text (`lesson`) and its trails' entries, most of a long list's bytes, but for who its newest run was asked by (what a
+//! list says it was learned from), counting those left out in `cut`; a read of the lesson (`key`) brings them.
 //!
 //! Counted as the Advice page counts (`/browse {op: "advice_usage"}`): `"days"?: <1 to 3650>` counts only the
 //! sessions asked in the last that many days (all of them when absent), by the same cut `advice_usage` makes, so a
@@ -183,8 +184,8 @@ pub async fn run(
             if let Some(n) = trail {
                 cut_trails(&mut v, n);
             }
-            if light && let Some(o) = v.as_object_mut() {
-                o.remove("lesson");
+            if light {
+                lighten(&mut v);
             }
             Ok(v)
         })
@@ -216,6 +217,27 @@ pub async fn run(
     }))
 }
 
+/// Leaves out of `v` what only a lesson's own page shows (`light`): its text, what a session's judge said of it, and
+/// its trails' entries, counted in `cut`. The newest run's stays in brief: a list names who it was learned from.
+fn lighten(v: &mut Value) {
+    if let Some(o) = v.as_object_mut() {
+        o.remove("lesson");
+    }
+    cut_trails(v, 1);
+    if let Some(e) = v["learned_from"]["trail"].get_mut(0) {
+        *e = json!({"id": e["id"], "user": e["user"], "at": e["at"], "outcome": e["outcome"], "question": ""});
+    }
+    let s = &mut v["served_in"];
+    if s["trail"].as_array().is_some_and(|t| !t.is_empty()) {
+        s["cut"] = json!(s["cut"].as_u64().unwrap_or_default() + 1);
+        s["trail"] = json!([]);
+    }
+    if let Some(s) = s.as_object_mut() {
+        s.remove("example");
+        s.remove("items_helped");
+    }
+}
+
 /// Leaves `v` at most `n` of each trail's entries, the newest, and says how many it left out (`cut`).
 fn cut_trails(v: &mut Value, n: usize) {
     for side in ["learned_from", "served_in"] {
@@ -224,7 +246,7 @@ fn cut_trails(v: &mut Value, n: usize) {
         {
             let cut = t.len() - n;
             t.truncate(n);
-            v[side]["cut"] = json!(cut);
+            v[side]["cut"] = json!(v[side]["cut"].as_u64().unwrap_or_default() + cut as u64);
         }
     }
 }
@@ -787,6 +809,65 @@ async fn full(
 struct Trails<'a> {
     by_id: BTreeMap<&'a str, &'a Logged>,
     served: std::collections::HashMap<&'a str, Vec<&'a Logged>>,
+    /// What each session's verdicts say, by the entry's address in the log ([`Trails::went`]).
+    went: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<Went>>>,
+}
+
+/// What the lessons read of a session's verdicts.
+struct Went {
+    /// How it went, and who said so ([`session_outcome`]).
+    outcome: (&'static str, &'static str),
+    /// What the judge said of each note.
+    notes: std::collections::HashMap<String, Said>,
+    /// Its requests the person's next message graded: each one's offset, and whether it was accepted.
+    graded: std::collections::HashMap<usize, bool>,
+}
+
+/// What the judge said of one note in a session.
+#[derive(Default)]
+struct Said {
+    applied: Option<bool>,
+    helped: Option<bool>,
+    why: Option<String>,
+    /// The items of the note it credited, where the note helped.
+    items: Vec<String>,
+}
+
+impl Went {
+    fn of(l: &Logged) -> Went {
+        let verdicts = l
+            .session
+            .as_ref()
+            .and_then(|s| s.verdicts.as_deref())
+            .and_then(|v| serde_json::from_str::<Value>(v).ok());
+        let mut graded = std::collections::HashMap::new();
+        for (from, _, ok) in crate::sessions::graded_tasks(l).map_or(vec![], |(_, g)| g) {
+            graded.entry(from).or_insert(ok);
+        }
+        let said = |n: &Value| Said {
+            applied: n["applied"].as_bool(),
+            helped: n["helped"].as_bool(),
+            why: n["why"].as_str().map(String::from),
+            items: n["items"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, v)| v.as_str().or_else(|| v["verdict"].as_str()) == Some("helped"))
+                .map(|(id, _)| id.clone())
+                .collect(),
+        };
+        Went {
+            outcome: session_outcome(l, verdicts.as_ref()),
+            notes: verdicts
+                .as_ref()
+                .and_then(|v| v["notes"].as_object())
+                .into_iter()
+                .flatten()
+                .map(|(k, n)| (k.clone(), said(n)))
+                .collect(),
+            graded,
+        }
+    }
 }
 
 impl<'a> Trails<'a> {
@@ -810,7 +891,21 @@ impl<'a> Trails<'a> {
                 served.entry(k).or_default().push(x);
             }
         }
-        Trails { by_id, served }
+        Trails {
+            by_id,
+            served,
+            went: Default::default(),
+        }
+    }
+
+    /// What the verdicts of `l`, an entry of this log, say: read once however many lessons it was served, not once a
+    /// lesson and once a run of each.
+    fn went(&self, l: &Logged) -> std::rc::Rc<Went> {
+        self.went
+            .borrow_mut()
+            .entry(std::ptr::from_ref(l) as usize)
+            .or_insert_with(|| std::rc::Rc::new(Went::of(l)))
+            .clone()
     }
 }
 
@@ -1061,7 +1156,7 @@ fn lesson(
         let e = sources.entry(id).or_default();
         let (right, by) = by_id
             .get(id)
-            .map_or((None, "unknown"), |l| run_outcome(l, at));
+            .map_or((None, "unknown"), |l| run_outcome(l, at, trails));
         e.0.push(right);
         e.1.push(by);
     }
@@ -1120,7 +1215,7 @@ fn lesson(
     // The newest session it helped that the reader may read and the judge said why: the list's one line of proof.
     let mut example: Option<(i64, Value)> = None;
     let mut servees: BTreeSet<String> = BTreeSet::new();
-    let mut served: Vec<Value> = vec![];
+    let mut served = vec![];
     for x in trails
         .served
         .get(l.key.as_str())
@@ -1141,29 +1236,22 @@ fn lesson(
         }
         sessions += 1;
         servees.insert(norm_id(x.asker.trim()));
-        let verdicts = s
-            .verdicts
-            .as_deref()
-            .and_then(|v| serde_json::from_str::<Value>(v).ok());
-        let n = verdicts.as_ref().map(|v| &v["notes"][&l.key]);
-        let did_help = n.and_then(|n| n["helped"].as_bool());
-        let applied = n.and_then(|n| n["applied"].as_bool());
+        let went = trails.went(x);
+        let n = went.notes.get(&l.key);
+        let did_help = n.and_then(|n| n.helped);
+        let applied = n.and_then(|n| n.applied);
         match (did_help, applied) {
             (Some(true), _) => {
                 helped += 1;
-                let items = n.and_then(|n| n["items"].as_object());
-                for (id, said) in items.into_iter().flatten() {
-                    if said.as_str().or_else(|| said["verdict"].as_str()) == Some("helped") {
-                        *items_helped.entry(id.clone()).or_default() += 1;
-                    }
+                for id in n.into_iter().flat_map(|n| &n.items) {
+                    *items_helped.entry(id.clone()).or_default() += 1;
                 }
             }
             (_, Some(false)) => not_applied += 1,
             (Some(false), Some(true)) => redundant += 1,
             _ => {}
         }
-        let (outcome, by) = session_outcome(x, verdicts.as_ref());
-        match outcome {
+        match went.outcome.0 {
             "good" => good += 1,
             "bad" => bad_ += 1,
             _ => {}
@@ -1180,41 +1268,56 @@ fn lesson(
         };
         let routed = handed(true);
         let first = routed.or_else(|| handed(false));
-        let prs: Vec<Value> = s
-            .prs
-            .iter()
-            .map(|p| {
-                json!({"repo": p.repo, "host": p.host, "number": p.number,
-                       "state": p.events.last().map(|e| e.kind.as_str()).unwrap_or("open")})
-            })
-            .collect();
-        if let (Some(true), Some(why)) = (did_help, n.and_then(|n| n["why"].as_str()))
+        if let (Some(true), Some(why)) = (did_help, n.and_then(|n| n.why.as_deref()))
             && example.as_ref().is_none_or(|(at, _)| x.asked_at > *at)
         {
             example = Some((x.asked_at, json!({"id": x.answer_id, "why": why})));
         }
-        served.push(json!({
-            "id": x.answer_id,
-            "user": x.asker,
-            "question": cut(&x.question),
-            "at": first.map_or(x.asked_at, |k| k.at),
-            "moment": first.map(|k| k.moment.as_str()),
-            "recalled": first.is_some() && routed.is_none(),
-            "harness": s.harness,
-            "applied": applied,
-            "helped": did_help,
-            // What the judge said the lesson did or didn't do in this session, in a sentence.
-            "why": n.and_then(|n| n["why"].as_str()),
-            "outcome": outcome,
-            "by": by,
-            "reward": x.reward,
-            "prs": prs,
-            "ended_at": s.ended_at,
-        }));
+        served.push((
+            first.map_or(x.asked_at, |k| k.at),
+            x,
+            first,
+            routed.is_some(),
+        ));
     }
-    served.sort_by_key(|e| std::cmp::Reverse(e["at"].as_i64()));
+    served.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
     let served_more = served.len().saturating_sub(limit);
     served.truncate(limit);
+    // Only the entries shown are made: a note served in thousands of sessions shows a few.
+    let served: Vec<Value> = served
+        .into_iter()
+        .filter_map(|(at, x, first, routed)| {
+            let s = x.session.as_ref()?;
+            let went = trails.went(x);
+            let n = went.notes.get(&l.key);
+            let prs: Vec<Value> = s
+                .prs
+                .iter()
+                .map(|p| {
+                    json!({"repo": p.repo, "host": p.host, "number": p.number,
+                           "state": p.events.last().map(|e| e.kind.as_str()).unwrap_or("open")})
+                })
+                .collect();
+            Some(json!({
+                "id": x.answer_id,
+                "user": x.asker,
+                "question": cut(&x.question),
+                "at": at,
+                "moment": first.map(|k| k.moment.as_str()),
+                "recalled": first.is_some() && !routed,
+                "harness": s.harness,
+                "applied": n.and_then(|n| n.applied),
+                "helped": n.and_then(|n| n.helped),
+                // What the judge said the lesson did or didn't do in this session, in a sentence.
+                "why": n.and_then(|n| n.why.as_deref()),
+                "outcome": went.outcome.0,
+                "by": went.outcome.1,
+                "reward": x.reward,
+                "prs": prs,
+                "ended_at": s.ended_at,
+            }))
+        })
+        .collect();
 
     let today = chrono::Utc::now().date_naive();
     let readable_text = crate::advice::served_text(text, today);
@@ -1296,19 +1399,12 @@ fn lesson(
 
 /// How one run of a lesson went: right (`Some(true)`), wrong, or not known, and who said so. `at` is the offset of a
 /// session's graded request, graded by the person's next message.
-fn run_outcome(l: &Logged, at: Option<usize>) -> (Option<bool>, &'static str) {
+fn run_outcome(l: &Logged, at: Option<usize>, trails: &Trails<'_>) -> (Option<bool>, &'static str) {
     if let Some(at) = at {
-        let graded = crate::sessions::graded_tasks(l)
-            .and_then(|(_, g)| g.into_iter().find(|(from, _, _)| *from == at));
-        return (graded.map(|(_, _, ok)| ok), "person");
+        return (trails.went(l).graded.get(&at).copied(), "person");
     }
     if l.session.is_some() {
-        let verdicts = l
-            .session
-            .as_ref()
-            .and_then(|s| s.verdicts.as_deref())
-            .and_then(|v| serde_json::from_str::<Value>(v).ok());
-        let (o, by) = session_outcome(l, verdicts.as_ref());
+        let (o, by) = trails.went(l).outcome;
         return (
             match o {
                 "good" => Some(true),
