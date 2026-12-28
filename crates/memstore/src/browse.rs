@@ -2302,33 +2302,7 @@ pub(crate) fn episodes_in(
     session: &Session,
     who: &Principal,
 ) -> Vec<Ep> {
-    let vis = session.vis();
-    let mut out: BTreeMap<String, Ep> = BTreeMap::new();
-    for bs in files.values() {
-        for b in bs.iter() {
-            let (commit, id, source) = (
-                crate::strings(b, "commit_id"),
-                crate::strings(b, "episode_id"),
-                crate::strings(b, "source"),
-            );
-            let at = crate::timestamps(b, "occurred_at");
-            let recorded = crate::timestamps(b, "recorded_at");
-            let about = crate::optional_strings(b, "about");
-            for i in 0..b.num_rows() {
-                if !vis.committed.contains(&commit[i]) || !vis.can_see_episode(&id[i], who) {
-                    continue;
-                }
-                out.entry(id[i].clone()).or_insert_with(|| Ep {
-                    id: id[i].clone(),
-                    source: source[i].clone(),
-                    occurred_at: at[i].unwrap_or_default(),
-                    recorded_at: recorded[i].unwrap_or_default(),
-                    about: crate::split_list(about[i].as_deref().unwrap_or("")),
-                });
-            }
-        }
-    }
-    out.into_values().collect()
+    episodes_in_sourced(files, session, who, |_| true)
 }
 
 /// The episodes of [`episodes_in`] whose source `keep` takes, each as [`episodes_in`] gives it (its first row the caller
@@ -2342,8 +2316,10 @@ pub(crate) fn episodes_in_sourced(
     use arrow_array::Array;
     use arrow_array::cast::AsArray;
     use arrow_array::types::TimestampMicrosecondType;
-    let vis = session.vis();
-    let mut out: BTreeMap<String, Ep> = BTreeMap::new();
+    // Who the reader is, worked out once; an episode kept once is told by its place in the state's index.
+    let reading = session.vis().reading(who);
+    let mut kept: HashSet<u32> = HashSet::new();
+    let mut out: Vec<Ep> = vec![];
     for b in files.values().flat_map(|bs| bs.iter()) {
         let text = |c: &str| crate::text(b, c).expect(c);
         let (commit, id, source) = (text("commit_id"), text("episode_id"), text("source"));
@@ -2360,27 +2336,28 @@ pub(crate) fn episodes_in_sourced(
         };
         for i in 0..b.num_rows() {
             let e = id.value(i);
-            if out.contains_key(e)
-                || !keep(source.value(i))
-                || !vis.committed.contains(commit.value(i))
-                || !vis.can_see_episode(e, who)
-            {
+            if !keep(source.value(i)) || !reading.committed(commit.value(i)) {
+                continue;
+            }
+            // None: not the reader's to see.
+            let Some(place) = reading.sees(e) else {
+                continue;
+            };
+            if !kept.insert(place) {
                 continue;
             }
             let a = about.filter(|a| !a.is_null(i)).map_or("", |a| a.value(i));
-            out.insert(
-                e.to_string(),
-                Ep {
-                    id: e.to_string(),
-                    source: source.value(i).to_string(),
-                    occurred_at: when(at, i),
-                    recorded_at: when(recorded, i),
-                    about: crate::split_list(a),
-                },
-            );
+            out.push(Ep {
+                id: e.to_string(),
+                source: source.value(i).to_string(),
+                occurred_at: when(at, i),
+                recorded_at: when(recorded, i),
+                about: crate::split_list(a),
+            });
         }
     }
-    out.into_values().collect()
+    out.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    out
 }
 
 /// The episodes of [`episodes`] that `keep` takes, by id and `about` (as the table holds it, comma-separated).
