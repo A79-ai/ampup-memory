@@ -813,6 +813,11 @@ impl Copies {
 static COPIES: std::sync::LazyLock<Mutex<HashMap<String, Copies>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Per org: held while its [`Copies`] are read again, so callers that come meanwhile wait for that read, not each
+/// make their own.
+static RECOUNTS: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Per org, per session, the copies of writes let through whose commits haven't settled: counted toward a session's
 /// [`UNCOUNTED_PER_SESSION`] with those read, so writes racing each other can't each find room under it.
 static PENDING_COPIES: std::sync::LazyLock<Mutex<HashMap<String, HashMap<String, u64>>>> =
@@ -826,14 +831,21 @@ pub async fn uncounted_copies(store: &Store, org: &str) -> Result<u64> {
     Ok(COPIES.lock().unwrap().get(org).map_or(0, Copies::uncounted))
 }
 
-/// Reads `org`'s [`Copies`] again where they are older than [`COPIES_RECOUNT`].
+/// Reads `org`'s [`Copies`] again where they are older than [`COPIES_RECOUNT`], from the episodes held where they are
+/// ([`Store::episode_sources_now`]): a table of many small files costs a request or two each, and a read of them all
+/// kept every other read and write waiting for a storage turn.
 async fn copies_now(store: &Store, org: &str) -> Result<()> {
-    let fresh = COPIES
-        .lock()
-        .unwrap()
-        .get(org)
-        .is_some_and(|c| c.at.elapsed() < COPIES_RECOUNT);
-    if fresh {
+    let fresh =
+        || (COPIES.lock().unwrap().get(org)).is_some_and(|c| c.at.elapsed() < COPIES_RECOUNT);
+    if fresh() {
+        return Ok(());
+    }
+    let turn = (RECOUNTS.lock().unwrap())
+        .entry(org.to_string())
+        .or_default()
+        .clone();
+    let _turn = turn.lock().await;
+    if fresh() {
         return Ok(());
     }
     let mut plugin = std::collections::HashSet::new();
@@ -843,14 +855,16 @@ async fn copies_now(store: &Store, org: &str) -> Result<()> {
         if !store.catalog().table_exists(&ident).await? {
             continue;
         }
-        // The one column alone, never the rows.
-        let rows =
-            crate::scan_rows(&store.table(&ns, EPISODES).await?, Some(&["source"]), None).await?;
-        for source in rows.iter().flat_map(|b| crate::strings(b, "source")) {
-            if let Some(s) = session_copy_of(&source) {
-                *copies.entry(s.to_string()).or_default() += 1;
-            } else if let Some(s) = plugin_session_of(&source) {
-                plugin.insert(s.to_string());
+        let rows = store.episode_sources_now(&ns).await?;
+        for b in &rows {
+            let sources = crate::text(b, "source").context("episodes have a source")?;
+            for i in 0..b.num_rows() {
+                let source = sources.value(i);
+                if let Some(s) = session_copy_of(source) {
+                    *copies.entry(s.to_string()).or_default() += 1;
+                } else if let Some(s) = plugin_session_of(source) {
+                    plugin.insert(s.to_string());
+                }
             }
         }
     }
