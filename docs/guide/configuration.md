@@ -247,7 +247,7 @@ and `activity: false` turns it off too. An org-wide setting only: a team can't s
 | `AMPUP_MEMORY_DREAM_SCHEDULER` (`internal`), `AMPUP_MEMORY_DREAM_JOB_TEMPLATE` | What starts passes: `internal`, this server; `kubernetes`, a CronJob. The template is the pod template file dreams are launched from as Kubernetes Jobs, in the pod's own namespace. |
 | `AMPUP_MEMORY_DREAM_SCHEDULE_TICK` | `ampup-memory dream-schedule`'s `--tick`: what names a scheduled pass (the CronJob's job), so a retry isn't a second one. |
 | `AMPUP_MEMORY_PRUNE` (`on`) | Retire stored text that its replacement holds whole, with 30 days to undo it: `on`, `dry-run` (plan and log only) or `off`. An org's or team's `prune` turns it on or off for them, but not over `off`. |
-| `AMPUP_MEMORY_DREAM_WAIT_DAYS` (7) | How long a decision the dream was unsure of waits for review. Once it has waited this long with no one applying or dismissing it, it applies on its own, recorded on Review as applied automatically (by `memstore:dream-wait`, with when and the days it waited); an admin may still undo it. `0` or `off`: it waits for a person however long. |
+| `AMPUP_MEMORY_DREAM_WAIT_DAYS` (7) | How long a decision the dream was unsure of waits for review. Once it has waited this long with no one applying or dismissing it, it applies on its own in the next night's dream step (once a night, before the pass), recorded on Review as applied automatically (by `memstore:dream-wait`, with when and the days it waited); an admin may still undo it. `0` or `off`: it waits for a person however long. |
 
 ## Identity
 

@@ -385,6 +385,9 @@ pub struct Gate {
     /// How long before the window opens a night already begins: zero in the server, whose night step starts once the
     /// window is open; [`SCHEDULED_LEAD`] for a scheduled job ([`Gate::scheduled`]), which may start a little early.
     pub lead: Duration,
+    /// Days a decision the model was unsure of waits for a person before the night's look applies it ([`tick`]:
+    /// `AMPUP_MEMORY_DREAM_WAIT_DAYS`, [`crate::server::dream_review::waited_days`]). None: it waits however long.
+    pub waited: Option<u64>,
 }
 
 const DAY: Duration = Duration::from_secs(86_400);
@@ -395,8 +398,8 @@ const DAY: Duration = Duration::from_secs(86_400);
 pub const SCHEDULED_LEAD: Duration = Duration::from_secs(2 * 3600);
 
 impl Gate {
-    /// Every day, on `AMPUP_MEMORY_DREAM_FACTS` (an audience's), `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (a scope's) and
-    /// the [`Budget`]; no window, which the server's callers set.
+    /// Every day, on `AMPUP_MEMORY_DREAM_FACTS` (an audience's), `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (a scope's),
+    /// `AMPUP_MEMORY_DREAM_WAIT_DAYS` and the [`Budget`]; no window, which the server's callers set.
     pub fn from_env() -> Self {
         Gate {
             every: Duration::from_secs(crate::settings::fixed("dream_secs", 86_400)),
@@ -406,6 +409,7 @@ impl Gate {
             window: None,
             fallback: false,
             lead: Duration::ZERO,
+            waited: crate::server::dream_review::waited_days(),
         }
     }
 
@@ -578,6 +582,9 @@ pub struct Report {
     /// What the step over the team's standing rules did in the same look ([`crate::dream_rules`]), as counts: None
     /// where it doesn't run (a pass by hand).
     pub rules: Option<Value>,
+    /// What the night's look at the decisions that waited for a person did in the same look ([`waited_step`]), as
+    /// counts: None where it doesn't run (a pass by hand, or decisions that wait however long).
+    pub waited: Option<Value>,
 }
 
 /// Who dreams: the model and the version. Its reads are recorded under this id, and it commits as `dream:` and this.
@@ -615,10 +622,14 @@ pub async fn pass_with(
 /// scheduled job): releases when something was taken away since the last (no model call), and a pass once none of
 /// this dreamer's has run since [`Gate::since`] (its commits in the ledger, so restarts and every caller share it),
 /// or tonight's was cut off or left work and the day has calls left ([`DAY_RECORD`]), and at least `gate.facts` new
-/// facts wait. A look with neither to do reads no facts and takes no lock ([`look`]).
+/// facts wait. A look with neither to do reads no facts and takes no lock ([`look`]). Before the pass, once a night,
+/// the decisions that waited `gate.waited` days for a person apply ([`waited_step`]).
 pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Result<Report> {
     // The team's standing rules first, on a gate of their own: the facts' pass may take the night step's whole time.
     let rules = rules_step(store, scope, ex, gate).await;
+    // Then what waited long enough for a person, before the pass weighs anything new: no model call, and due whether
+    // or not new facts wait.
+    let waited = waited_step(store, scope, gate).await;
     let mut report = run(
         store,
         scope,
@@ -630,7 +641,39 @@ pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> 
     )
     .await?;
     report.rules = rules;
+    report.waited = waited;
     Ok(report)
+}
+
+/// The decisions of `scope` that waited `gate.waited` days for a person with no one applying or dismissing them,
+/// applied in a look at it ([`crate::server::dream_review::nightly`]): at most once a night as `gate` counts them
+/// ([`Gate::since`]), never while the window is open for a look that only falls back on it, under a task lease of its
+/// own, and never failing the look: what it did, or why it didn't, as counts. None where decisions wait however long.
+async fn waited_step(store: &Store, scope: &Scope, gate: &Gate) -> Option<Value> {
+    let days = gate.waited?;
+    let now = now_micros();
+    if gate.held(now) {
+        return Some(json!({"result": "skipped", "skipped_for": "window"}));
+    }
+    let turn = match crate::server::writer::Turn::acquire(
+        store,
+        &format!("dream-waited:{scope}"),
+        chrono::Utc::now() + chrono::Duration::seconds(30),
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!(
+                "dream: the waited decisions in {scope} not looked at, the lease wasn't had: {e:#}"
+            );
+            return Some(json!({"result": "skipped", "skipped_for": "lease"}));
+        }
+    };
+    let writing = turn.store(store);
+    let r = crate::server::dream_review::nightly(&writing, scope, days, gate.since(now)).await;
+    turn.finish(&writing).await;
+    Some(r)
 }
 
 /// The step over the team's standing rules ([`crate::dream_rules::step`]) in a look at `scope`: at most once a night
@@ -686,7 +729,7 @@ impl Report {
             "refused": self.refused,
             "refused_by": self.refused_by, "released": self.released,
             "recorded": self.recorded, "commits": self.commits, "duration_ms": self.duration_ms,
-            "rules": self.rules,
+            "rules": self.rules, "waited": self.waited,
         })
     }
 

@@ -2524,6 +2524,168 @@ async fn a_dream_decision_left_waiting_applies_on_its_own() {
     assert!(body.contains("\"undone\""), "{body}");
 }
 
+/// The decisions that waited apply in the dream's own step (`dream::tick`, which the nightly window, the hourly look
+/// after it and a scheduled job each run), once a night: the night's first look applies them to their audience,
+/// recorded as applied on their own, and the release in the same step leaves them applied; a second look the same
+/// night (a restart, the hourly look) doesn't look again, so one that comes to wait meanwhile waits for the next
+/// night's, which applies it. Nothing else applies them here.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dream_step_applies_what_waited_once_a_night() {
+    if !crate::own_process("access_flow::the_dream_step_applies_what_waited_once_a_night") {
+        return;
+    }
+    // The model is unsure of every ending it gives: each waits for a person.
+    let (url, _asked) = stand_in_model(|prompt| {
+        if prompt.contains("Find two things") {
+            let f: Vec<String> = prompt.lines().filter_map(|l| handle(l, 'F')).collect();
+            let ends: Vec<Value> = f
+                .windows(2)
+                .map(|w| json!({"old": w[0], "by": w[1], "why": "maybe", "unsure": true}))
+                .collect();
+            json!({"ends": ends, "same": []}).to_string()
+        } else {
+            json!({"aliases": []}).to_string()
+        }
+    })
+    .await;
+    // SAFETY: alone in its process.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_LLM", "openai");
+        std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_LLM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
+    }
+    use memstore::dream::Gate;
+    use memstore::server::dream_review::AUTO_BY;
+    let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    let acme = Scope::org("acme").unwrap();
+    let everyone = format!("group:{}", auth::acl::org_wide("acme"));
+    let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
+    let ex = memstore::extract::Extractor::dream_from_env()
+        .unwrap()
+        .unwrap();
+    // A note of where billing export deploys, on `day`, then a pass by hand: what it ends waits.
+    let deploys = |day: &str, value: &str| {
+        let (store, acme, everyone, ex) = (store.clone(), acme.clone(), everyone.clone(), &ex);
+        let (day, value) = (day.to_string(), value.to_string());
+        async move {
+            let at = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_micros();
+            let text = format!("billing export deploys to {value}");
+            let mut ep = Episode::new(&format!("note:{day}"), text.as_bytes(), &[&everyone]);
+            ep.occurred_at = at;
+            let mut f = Fact::new("billing export", "deploy_target", &value).from_episodes(&[&ep]);
+            f.valid_from = at;
+            store
+                .commit(&acme, "writer", std::slice::from_ref(&ep), &[f])
+                .await
+                .unwrap();
+            let budget = memstore::dream::Budget::default();
+            memstore::dream::pass(&store, &acme, ex, &budget, false)
+                .await
+                .unwrap()
+        }
+    };
+    // Alice's Review of the org once its endings are `applied` applied and `waiting` waiting (it reads a state that
+    // may lag): none released.
+    let review = |applied: usize, waiting: usize| {
+        let (s, alice) = (s.clone(), alice.clone());
+        async move {
+            let up = Instant::now();
+            loop {
+                let (status, body) = crate::isolation::post(
+                    &format!("{s}/admin"),
+                    &alice,
+                    &json!({"op": "dream_decisions", "org": "acme", "view": "org"}),
+                )
+                .await;
+                assert_eq!(status, 200, "{body}");
+                let l: Value = serde_json::from_str(&body).unwrap();
+                let ends: Vec<Value> = l["result"]["decisions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|d| d["kind"] == "end")
+                    .cloned()
+                    .collect();
+                let n = |status: &str| ends.iter().filter(|d| d["status"] == status).count();
+                if (n("applied"), n("waiting"), ends.len()) == (applied, waiting, applied + waiting)
+                {
+                    break ends;
+                }
+                assert!(
+                    up.elapsed() < Duration::from_secs(30),
+                    "not {applied} applied and {waiting} waiting: {l}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    deploys("2026-03-02", "gke-a").await;
+    let r = deploys("2026-06-10", "gke-b").await;
+    assert_eq!(r.waiting, 1, "{r:?}");
+    review(0, 1).await;
+
+    // The night's step, here with no wait: it applies, recorded as applied on its own, and stays applied.
+    let night = Gate {
+        waited: Some(0),
+        ..Gate::from_env()
+    };
+    let r = memstore::dream::tick(&store, &acme, &ex, &night)
+        .await
+        .unwrap();
+    let w = r.waited.clone().unwrap();
+    assert_eq!(
+        (&w["result"], &w["applied"]),
+        (&json!("done"), &json!(1)),
+        "{w}"
+    );
+    let d = &review(1, 0).await[0];
+    assert_eq!(d["reviewed"]["by"], AUTO_BY, "{d}");
+    assert_eq!(d["reviewed"]["auto"], true, "{d}");
+
+    // Another comes to wait. A second look the same night doesn't look again: it waits.
+    let r = deploys("2026-09-01", "gke-c").await;
+    assert_eq!(r.waiting, 1, "{r:?}");
+    let r = memstore::dream::tick(&store, &acme, &ex, &night)
+        .await
+        .unwrap();
+    assert_eq!(r.waited.as_ref().unwrap()["skipped_for"], "ran", "{r:?}");
+    review(1, 1).await;
+
+    // The next night's look applies it (a night of a second here).
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let next = Gate {
+        every: Duration::from_secs(1),
+        ..night.clone()
+    };
+    let r = memstore::dream::tick(&store, &acme, &ex, &next)
+        .await
+        .unwrap();
+    let w = r.waited.clone().unwrap();
+    assert_eq!(
+        (&w["result"], &w["applied"]),
+        (&json!("done"), &json!(1)),
+        "{w}"
+    );
+    review(2, 0).await;
+
+    // Where decisions wait for a person however long, the step doesn't look.
+    let never = Gate {
+        waited: None,
+        ..next
+    };
+    let r = memstore::dream::tick(&store, &acme, &ex, &never)
+        .await
+        .unwrap();
+    assert!(r.waited.is_none(), "{r:?}");
+}
+
 /// An ending of acme for each of `things` that waits for a person: of what an older note says of `thing-<i>` by a newer
 /// one. A decision's record and what it ends land in one commit, as a pass writes them. The fifth ends what the fourth
 /// does too, which its record doesn't name. The facts of each, the older first.
