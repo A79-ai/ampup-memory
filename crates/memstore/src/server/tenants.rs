@@ -743,6 +743,11 @@ fn error_reply(e: anyhow::Error) -> Reply {
     if let Some(w) = e.downcast_ref::<crate::offboard::WrittenAgain>() {
         return json_reply(StatusCode::CONFLICT, w.answer());
     }
+    if let Some(s) = e.downcast_ref::<crate::offboard::ForgetStopped>() {
+        eprintln!("tenants: {e:#}");
+        crate::report::failure("tenants", &e);
+        return super::in_a_while(&s.to_string(), 60);
+    }
     if memstore_core::is_transient(&e) {
         return json_reply(
             StatusCode::SERVICE_UNAVAILABLE,

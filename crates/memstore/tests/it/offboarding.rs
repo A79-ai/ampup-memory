@@ -12571,7 +12571,9 @@ async fn nothing_begun_before_a_forget_is_saved_in_their_name_after_it() {
         let held = send(b, format!("/remember?org={org}"), note("xqheld"));
         reached(&rows).await;
         stop(at);
-        assert!(admin_as(a, ADMIN_KEY, forget(org)).await.0 >= 400, "{org}");
+        let (st, said) = admin_as(a, ADMIN_KEY, forget(org)).await;
+        let words = format!("out of org {org}, but what they wrote there isn't all deleted yet");
+        assert!(st == 503 && said.contains(&words), "{org}: {st} {said}");
         stop("");
         // Not forgotten until it is finished: a platform's user would be another member by then.
         let forgotten = async || {
@@ -14041,11 +14043,38 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
     for (tag, read) in [("lost", true), ("lostunread", false)] {
         let id = begun(0, tag).await;
         let whole = json!({"app": "claude-code", "session_id": format!("whole-{tag}")});
-        for (path, what) in [("/forget", part(&id).await), ("/turns/forget", whole)] {
+        // A note, and what this server serves of it, its kept answers among them.
+        let word = format!("xnote{tag}");
+        let note = remember(&urls[0], "?org=acme", &alice, &format!("{word} renewal")).await;
+        extract(&store, &scope, &word, &[&note]).await;
+        let served = async || {
+            let read = reads(&urls[0], "?org=acme", &alice, &[&note])
+                .await
+                .unwrap();
+            let facts = fact_reads(&urls[0], "?org=acme", &alice, &word).await;
+            [read, json!(facts).to_string()].map(|t| t.contains(&word))
+        };
+        let up = Instant::now();
+        while served().await != [true; 2] {
+            assert!(
+                up.elapsed() < Duration::from_secs(30),
+                "{tag}: {:?}",
+                served().await
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let note = json!({"episode_id": note});
+        let mut home = 0;
+        for (path, what) in [
+            ("/forget", part(&id).await),
+            ("/turns/forget", whole),
+            ("/forget", note),
+        ] {
+            home = kept_home(&urls[0], "?org=acme", &alice, "/counts/sources").await;
             held[0].before_forget(&ns, move |h| {
                 let ledger = table(memstore::SYSTEM_NS, memstore::LEDGER);
                 *h.unheard.lock().unwrap() = Some(ledger.clone());
-                *h.fails.lock().unwrap() = Some(ledger).filter(|_| !read);
+                *h.fails.lock().unwrap() = (!read).then_some(ledger);
             });
             let (status, said) = sent(0, path, what.clone()).await;
             *held[0].fails.lock().unwrap() = None;
@@ -14057,6 +14086,10 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
                 ask(0, path, what).await;
             }
         }
+        let now = home_of(&urls[0], "?org=acme", &alice).await.unwrap();
+        let sources = now.pointer("/counts/sources").and_then(Value::as_u64);
+        assert!(sources.is_none_or(|n| n < home), "{tag}: {home}: {now}");
+        assert_eq!(served().await, [false; 2], "{tag}: served once forgotten");
         assert_eq!(without(&id, tag).await, (false, None));
     }
 }

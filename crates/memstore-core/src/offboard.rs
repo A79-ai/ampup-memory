@@ -6388,6 +6388,70 @@ pub async fn forget_user(
     user: &str,
     org: Option<&str>,
 ) -> Result<Value> {
+    let mut at = At::Start;
+    let done = forget_steps(store, actor, user, org, &mut at).await;
+    done.map_err(|e| at.says(&user_id(user), e))
+}
+
+/// How far a person's forget came.
+enum At {
+    /// Nothing changed.
+    Start,
+    /// Taking them out of the first org.
+    Removing,
+    /// They are out of this org, and what they wrote there isn't all deleted.
+    Out(String),
+    /// They are forgotten in one org, and not yet out of the next.
+    Between,
+}
+
+impl At {
+    /// `e`, what the forget of `user` failed with, and what became of it. As it is where nothing changed, and where it
+    /// says that itself.
+    fn says(self, user: &str, e: anyhow::Error) -> anyhow::Error {
+        let again = "Run it again: that is safe, and finishes it";
+        let known = e.is::<crate::people::directory::Refused>()
+            || e.is::<WrittenAgain>()
+            || e.is::<Unfinished>()
+            || crate::cell::is_other_cell(&e);
+        let why = match self {
+            _ if known => return e,
+            At::Removing if !e.is::<Busy>() && crate::may_have_landed(&e) => {
+                format!("it isn't known whether {user} was taken out of the org. {again}")
+            }
+            At::Start | At::Removing => return e,
+            At::Out(org) => format!(
+                "{user} is out of org {org}, but what they wrote there isn't all deleted yet. {again}"
+            ),
+            At::Between => {
+                format!(
+                    "{user} is forgotten in some of their orgs, but not in all of them yet. {again}"
+                )
+            }
+        };
+        e.context(ForgetStopped(why))
+    }
+}
+
+/// A person's forget that stopped once something of it was done, or may have been: to be run again.
+#[derive(Debug)]
+pub struct ForgetStopped(String);
+
+impl std::fmt::Display for ForgetStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ForgetStopped {}
+
+async fn forget_steps(
+    store: &Store,
+    actor: &Actor,
+    user: &str,
+    org: Option<&str>,
+    at: &mut At,
+) -> Result<Value> {
     let user = user_id(user);
     if user.is_empty()
         || user
@@ -6425,6 +6489,9 @@ pub async fn forget_user(
     let mut counts = BTreeMap::new();
     let mut left = Ok(());
     for o in &orgs {
+        if matches!(at, At::Start) {
+            *at = At::Removing;
+        }
         // Out of the org (and so its teams) first: they write nothing more here. Checked again against
         // the directory as it is when the change commits.
         let removal = store
@@ -6450,6 +6517,7 @@ pub async fn forget_user(
                 Ok(out)
             })
             .await?;
+        *at = At::Out(o.clone());
         changes.extend(removal.iter().map(|e| e.describe()));
         // From here on nothing begun before it is saved in their name ([`crate::forgets`]), so what is read below is all
         // there is of theirs.
@@ -6529,6 +6597,7 @@ pub async fn forget_user(
                 ])
             })
             .await?;
+        *at = At::Between;
         changes.extend(tomb.iter().map(|e| e.describe()));
         counts.insert(o.clone(), total);
     }
