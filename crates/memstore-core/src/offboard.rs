@@ -536,7 +536,7 @@ impl Store {
     pub async fn purge_namespace(&self, ns: &str) -> Result<usize> {
         let _losing = crate::Losing::of(ns);
         // Index updates of it stop and stay out until its indexes are gone.
-        let mut dropping = Dropping::begin(self, ns, false).await?;
+        let mut dropping = Dropping::begin(self, ns, false, dropping::turn_wait()).await?;
         let purged = async {
             let tables = dropping.store().purge_tables(ns, self).await?;
             dropping.delete().await?;
@@ -3609,10 +3609,20 @@ impl Store {
         let _losing = crate::Losing::of(ns);
         let mut counts = Forgotten::default();
         let mut episodes = erasure.gone.len();
+        let mut index_left = None;
         for pass in 1.. {
             for name in ERASED_TABLES {
-                self.rewrite_ns(ns, name, false, Some(&mut erasure), progress)
-                    .await?;
+                let done = self
+                    .rewrite_ns(ns, name, false, Some(&mut erasure), progress)
+                    .await;
+                match done {
+                    // The table was rewritten: what was written again meanwhile is still looked for, then this is said.
+                    // Every pass shares one wait for the index ([`Erasure::index_wait`]).
+                    Err(e) if name == EPISODES && e.is::<Unfinished>() => index_left = Some(e),
+                    Err(e) => return Err(e),
+                    Ok(_) if name == EPISODES => index_left = None,
+                    Ok(_) => {}
+                }
             }
             counts.add(&erasure.counts);
             episodes -= erasure.left.len();
@@ -3645,6 +3655,9 @@ impl Store {
                 return Err(WrittenAgain(again.len()).into());
             }
             erasure = erasure.again(again);
+        }
+        if let Some(e) = index_left {
+            return Err(e);
         }
         counts.episodes = episodes;
         Ok(counts)
@@ -3939,7 +3952,7 @@ impl Store {
             "{ns}.{name}: left as it is, a table before it was not rewritten"
         );
         progress(&format!("{ns}.{name}: waiting for the index update"));
-        let mut dropping = Dropping::begin(self, ns, true).await?;
+        let mut dropping = Dropping::begin(self, ns, true, erasure.index_wait).await?;
         let store = dropping.store().clone();
         let mut done = store
             .rewrite_ns_with(
@@ -3978,6 +3991,7 @@ impl Store {
                 }
             }
         }
+        erasure.index_wait = dropping.wait();
         let done = match done {
             Ok(done) => dropping.finish().await.map(|()| done),
             Err(e) => {
@@ -4451,6 +4465,8 @@ pub struct Erasure<'a> {
     shared: HashSet<String>,
     /// A table's rewrite failed.
     stopped: bool,
+    /// How long it may still wait for an index update to stop ([`dropping::turn_wait`]).
+    index_wait: chrono::Duration,
     /// What went, as the audit and `org purge` report it (`episodes` as the caller counts them).
     pub counts: Forgotten,
 }
@@ -4482,6 +4498,7 @@ impl<'a> Erasure<'a> {
             kept: HashSet::new(),
             shared: HashSet::new(),
             stopped: false,
+            index_wait: dropping::turn_wait(),
             counts: Forgotten::default(),
         }
     }
@@ -4491,6 +4508,7 @@ impl<'a> Erasure<'a> {
         again.retain(|id| self.gone.contains(id) || !self.shared.contains(id));
         Erasure {
             rows: self.rows,
+            index_wait: self.index_wait,
             ..Erasure::of(again)
         }
     }

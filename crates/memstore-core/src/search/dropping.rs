@@ -24,11 +24,13 @@ use futures::{StreamExt, TryStreamExt};
 use crate::writer::{Turn, Unavailable};
 use crate::{Scope, Store};
 
-/// How long a delete waits for an index update under way to stop, before the tables are rewritten and again after:
-/// longer than a holder that died keeps the turn.
-fn turn_wait() -> chrono::Duration {
+/// How long a delete waits in all for an index update under way to stop, before the tables are rewritten and after,
+/// in every pass over them: longer than a holder that died keeps the turn, and no longer with more passes.
+pub(crate) fn turn_wait() -> chrono::Duration {
     chrono::Duration::milliseconds(crate::settings::fixed("index_turn_wait_ms", 75_000))
 }
+/// How long it still tries for the turn once that is spent: enough to take one that is free.
+const TURN_TRY: chrono::Duration = chrono::Duration::seconds(3);
 /// How long an index round waits for the turn of a delete to finish. Short, as a delete still running holds it and
 /// the round has other scopes: what a round saw of a holder that died counts at the next ([`Turn::acquire`]).
 const ROUND_WAIT: chrono::Duration = chrono::Duration::seconds(15);
@@ -45,7 +47,7 @@ impl std::fmt::Display for Unfinished {
         write!(
             f,
             "The text is erased from the tables. The old search index of {} is not deleted yet and may still hold some \
-             of it; no search reads it. A running server deletes it within a few minutes, and searches may be partial \
+             of it; no search shows erased text from it. A running server deletes it within a few minutes, and searches may be partial \
              until it is built again. It is safe to run this again",
             self.0
         )
@@ -149,10 +151,18 @@ pub(crate) struct Dropping {
     held: bool,
     turn: Option<Turn>,
     store: Store,
+    /// What is left of [`turn_wait`].
+    wait: chrono::Duration,
 }
 
 impl Dropping {
-    pub(crate) async fn begin(store: &Store, ns: &str, keep_vectors: bool) -> Result<Dropping> {
+    /// `wait`: how long it may wait for the turn in all, [`turn_wait`] or what a pass before it left of that.
+    pub(crate) async fn begin(
+        store: &Store,
+        ns: &str,
+        keep_vectors: bool,
+        wait: chrono::Duration,
+    ) -> Result<Dropping> {
         super::check_ns(ns)?;
         let mut dropping = Dropping {
             ns: ns.into(),
@@ -160,6 +170,7 @@ impl Dropping {
             held: false,
             turn: None,
             store: store.clone(),
+            wait,
         };
         match dropping.hold().await {
             Ok(()) => Ok(dropping),
@@ -176,7 +187,11 @@ impl Dropping {
         // Before the turn, so that an update holding it stops; and again once the wait is over, as the delete that
         // held it meanwhile took the mark away.
         mark(&self.store, &self.ns, self.keep_vectors).await?;
-        match Self::turn(&self.store, &self.ns, turn_wait()).await {
+        let from = std::time::Instant::now();
+        let turn = Self::turn(&self.store, &self.ns, self.wait.max(TURN_TRY)).await;
+        let waited = chrono::Duration::from_std(from.elapsed()).unwrap_or(self.wait);
+        self.wait = (self.wait - waited).max(chrono::Duration::zero());
+        match turn {
             Ok(turn) => {
                 if let Some(t) = &turn {
                     self.store = t.store(&self.store);
@@ -214,6 +229,11 @@ impl Dropping {
     /// The store to rewrite the tables with: refused once the turn is lost.
     pub(crate) fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// What is left of the time to wait for the turn.
+    pub(crate) fn wait(&self) -> chrono::Duration {
+        self.wait
     }
 
     /// Whether no index update writes beside it.
@@ -316,6 +336,7 @@ async fn finish(store: &Store, ns: &str, wait: chrono::Duration) -> Result<bool>
             None => store.clone(),
         },
         turn,
+        wait: chrono::Duration::zero(),
     };
     let deleted = async {
         // Finished by the one that held the turn meanwhile.
