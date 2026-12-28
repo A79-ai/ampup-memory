@@ -688,21 +688,23 @@ pub async fn episodes(
         .collect();
     let limit = limit(req, MAX_EPISODES)?;
     let after = cursor(req)?;
-    // Every episode row the caller may read is passed over, as a listing of every source is: it waits its turn as
-    // those do ([`crate::browse::whole_listing_turn`]).
+    // Every record the caller may read is passed over, once for the lists of them asked for side by side
+    // ([`crate::browse::Pass`]: the page asks for several at once). It waits its turn as a listing of every source does
+    // ([`crate::browse::whole_listing_turn`]), having joined the pass before, so one waiting keeps what was read.
+    let pass = crate::browse::Pass::join(store, session, who).await?;
     let mut _turn = Some(crate::browse::whole_listing_turn().await?);
-    let files = store.episode_files(session.scope()).await?;
-    crate::phases::mark("episode files read");
+    let records = pass.records(store, session, who).await?;
+    let big = records.len() >= crate::running::CPU_ROWS;
     let now = crate::now_micros();
-    let mut taken = crate::running::cpu(crate::browse::many_rows(&files), || {
-        // Tested as each row lies in the table: only the records the filters take are copied out.
-        let mut taken = crate::browse::episodes_in_sourced(&files, session, who, |s| {
-            source_record(s) && (prefixes.is_empty() || prefixes.iter().any(|p| s.starts_with(p)))
-        });
-        taken.retain(|e| ids.is_empty() || ids.contains(&e.id));
-        taken
+    // Only the records the filters take are copied.
+    let mut taken: Vec<crate::browse::Ep> = crate::running::cpu(big, || {
+        (records.iter())
+            .filter(|e| prefixes.is_empty() || prefixes.iter().any(|p| e.source.starts_with(p)))
+            .filter(|e| ids.is_empty() || ids.contains(&e.id))
+            .cloned()
+            .collect()
     });
-    crate::phases::mark("records taken");
+    drop(records);
     // A ticket's state and a person's name are in records' text, which may be every ticket's: not read while other
     // listings wait for this one's turn.
     let of_tickets = !states.is_empty() || !priorities.is_empty();
@@ -728,7 +730,7 @@ pub async fn episodes(
             })
         });
     }
-    let (mut taken, parts) = crate::running::cpu(crate::browse::many_rows(&files), || {
+    let (mut taken, parts) = crate::running::cpu(big, || {
         let (mut taken, parts) = match grouped {
             true => one_each(taken),
             false => (taken, HashMap::new()),
@@ -761,7 +763,7 @@ pub async fn episodes(
     if reads_text {
         _turn = Some(crate::browse::whole_listing_turn().await?);
     }
-    let (named, read) = crate::running::cpu(crate::browse::many_rows(&files), || {
+    let (named, read) = crate::running::cpu(big, || {
         let named = wants_people.then(|| Named::of(&taken, &parts, &kinds));
         (
             named,
