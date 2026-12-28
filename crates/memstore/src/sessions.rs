@@ -10252,6 +10252,14 @@ async fn grade_tasks(
             let mut g = json!({"at": a.at, "to": a.to, "grade": grade});
             if let Some(r) = rule {
                 g["rule"] = json!(r);
+                // Told in the message that opened the session, before anything it was handed could be followed. Not
+                // always the first graded: a transcript can begin after that message.
+                let words = |t: &str| {
+                    head(&t.split_whitespace().collect::<Vec<_>>().join(" "), 80).to_string()
+                };
+                if i == 0 && words(&a.said) == words(&l.question) {
+                    g["opening"] = json!(true);
+                }
             }
             // The last, graded by the person's next session: which one.
             if i + 1 == asks.len()
@@ -10262,6 +10270,10 @@ async fn grade_tasks(
             graded.push(g);
         }
     }
+    let checked = match g {
+        Grader::Chat(_) => team_rules_told(store, scope, kept, &mut graded).await,
+        Grader::Decided(_) => false,
+    };
     let Some(mut fresh) = Box::pin(still_kept(store, scope, kept)).await? else {
         return Ok(Some(false));
     };
@@ -10282,6 +10294,9 @@ async fn grade_tasks(
         return Ok(Some(false));
     }
     v["tasks"] = json!({"of": e, "graded": graded, "v": GRADER});
+    if checked {
+        v["tasks"]["team_checked"] = json!(true);
+    }
     // The rules among them are kept after ([`keep_rules_later`]): until they are, the row says so.
     if graded.iter().any(|g| g.get("rule").is_some()) && crate::keep::on() && !recorded(l) {
         v["tasks"][TO_KEEP] = json!({"read": kept.read});
@@ -10289,6 +10304,45 @@ async fn grade_tasks(
     fs.verdicts = Some(v.to_string().into());
     put_after(store, scope, &fresh.asker.clone(), fresh, from);
     Ok(Some(true))
+}
+
+/// Says on each of `graded` that told a rule which of the team's rules, of those it had when session `kept` began, comes
+/// nearest to it (`team`: its episode `id`, and `p`, how likely it covers it), for [`crate::repeat_rules`] to count the
+/// rules a person had to tell again. Whether they were checked: a failure is said in the log and holds up no grade.
+async fn team_rules_told(
+    store: &Store,
+    scope: &Scope,
+    kept: &AsKept,
+    graded: &mut [Value],
+) -> bool {
+    let mut told: Vec<&mut Value> = graded
+        .iter_mut()
+        .filter(|g| g["rule"].is_string())
+        .collect();
+    let rules: Vec<String> = told
+        .iter()
+        .filter_map(|g| g["rule"].as_str().map(str::to_string))
+        .collect();
+    let log = crate::extract::train_log::Ctx::new("team_rule_check", scope, kept.refs());
+    let covers = crate::keep::team_covers(store, scope, &rules, kept.l.asked_at);
+    match log.run(covers).await {
+        Ok(Some(found)) => {
+            for (g, f) in told.iter_mut().zip(found) {
+                if let Some((id, p)) = f {
+                    g["team"] = json!({"id": id, "p": p});
+                }
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            eprintln!(
+                "sessions {scope}: {}'s rules not checked against the team's: {e:#}",
+                kept.l.answer_id
+            );
+            false
+        }
+    }
 }
 
 /// The requests the grading model reads in one call ([`grades_chat`]).

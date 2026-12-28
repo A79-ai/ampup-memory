@@ -579,6 +579,11 @@ pub(crate) struct Rules {
     pub rules: u64,
     pub repeats: u64,
     pub preventable: u64,
+    /// The sessions whose rules were compared with the team's, the team's rules told again in them (each once a
+    /// session), and of those, the ones their session had been handed.
+    pub team_checked: u64,
+    pub team_repeats: u64,
+    pub team_handed: u64,
 }
 
 impl Rules {
@@ -588,6 +593,9 @@ impl Rules {
         self.rules += t.rules;
         self.repeats += t.repeats;
         self.preventable += t.preventable;
+        self.team_checked += t.team_checked as u64;
+        self.team_repeats += t.team_repeats;
+        self.team_handed += t.team_handed;
     }
 
     fn add(&mut self, o: &Rules) {
@@ -595,10 +603,14 @@ impl Rules {
         self.rules += o.rules;
         self.repeats += o.repeats;
         self.preventable += o.preventable;
+        self.team_checked += o.team_checked;
+        self.team_repeats += o.team_repeats;
+        self.team_handed += o.team_handed;
     }
 
     pub(crate) fn json(&self) -> Value {
-        json!({"sessions": self.graded, "rules": self.rules, "repeats": self.repeats, "preventable": self.preventable})
+        json!({"sessions": self.graded, "rules": self.rules, "repeats": self.repeats, "preventable": self.preventable,
+               "team_checked": self.team_checked, "team_repeats": self.team_repeats, "team_handed": self.team_handed})
     }
 }
 

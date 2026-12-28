@@ -19,7 +19,21 @@ export type Stepped = {
 };
 /** Standing rules people told their agents, over the sessions a rule-giving grader graded: repeats are rules a
  * different person told earlier; preventable ones, rules at least two others had. */
-export type Rules = { sessions: number; rules: number; repeats: number; preventable: number };
+export type Rules = {
+  sessions: number;
+  rules: number;
+  repeats: number;
+  preventable: number;
+  /** Sessions whose rules were compared with the team's, the rules the team had when the session began that were told
+   * again in it (each once a session), and of those, the ones the session had been handed. Servers before it send
+   * none. */
+  team_checked?: number;
+  team_repeats?: number;
+  team_handed?: number;
+};
+/** Rules told despite the team already having them, per 100 sessions checked, once those reach `min`. */
+export const teamRepeatsPer100 = (r: Rules | undefined, min: number): number | null =>
+  r?.team_checked && r.team_checked >= min ? (100 * (r.team_repeats ?? 0)) / r.team_checked : null;
 /** Repeat corrections per 100 sessions, once `sessions` reaches `min`. */
 export const repeatsPer100 = (r: Rules | undefined, min: number): number | null =>
   r && r.sessions >= min ? (100 * r.repeats) / r.sessions : null;

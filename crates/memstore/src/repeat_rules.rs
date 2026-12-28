@@ -8,13 +8,24 @@
 //! all the sessions kept. Two rules match when the cosine of their TF-IDF vectors over content words is at least
 //! [`THRESHOLD`] (fixed by a hand check on pre-test rules: 13 of 19 pairs at 0.4 or more were the same lesson). A repeat
 //! is *preventable* when at least [`PREVENTABLE`] other people told it earlier: only then can a team note reach the
-//! person. People's sessions only: a program's (`crate::sessions::automated`) are left out. Counts alone leave here,
+//! person.
+//!
+//! Apart from the readout's count, a rule is told *despite the team's* when the team already had a rule that covers it
+//! when the session began, whoever told either: the grading step finds the nearest one and how likely it covers the
+//! rule ([`crate::keep::team_covers`]), kept with the grades, and it counts from [`crate::keep::COVERS_AT`] on, once a
+//! session for each of the team's rules however often the person said it there. Over
+//! the sessions so checked alone: one graded before the check, or while no model could be asked, is in neither count.
+//! It was *handed* when the session was given that very rule and the person told it after the message that opened the
+//! session, which is when a session is first given its rules.
+//!
+//! People's sessions only: a program's (`crate::sessions::automated`) are left out. Counts alone leave here,
 //! never a rule's words.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::Value;
 
+use crate::advice_lookups::{Lookup, outcome};
 use crate::qa_log::Logged;
 
 /// The least cosine at which two rules are the same lesson.
@@ -64,6 +75,20 @@ pub struct Told {
     pub rules: u64,
     pub repeats: u64,
     pub preventable: u64,
+    /// Whether its rules were compared with the team's.
+    pub team_checked: bool,
+    /// The team's rules told again in it, each once, and of those, the ones the session had been handed.
+    pub team_repeats: u64,
+    pub team_handed: u64,
+}
+
+/// Whether `lookups` say their session was handed the team's rule `id`.
+fn handed(lookups: &[std::sync::Arc<Lookup>], id: &str) -> bool {
+    lookups
+        .iter()
+        .filter(|l| l.outcome == outcome::TEAM_SHARED)
+        .filter_map(|l| l.shared.as_ref())
+        .any(|ids| ids.iter().any(|i| i == id))
 }
 
 /// The rules each part of `log` told, by its `answer_id`, with which were repeats.
@@ -92,12 +117,20 @@ pub fn of(log: &[std::sync::Arc<Logged>]) -> HashMap<String, Told> {
         }
         let p = per.entry(l.answer_id.clone()).or_default();
         p.graded = true;
+        p.team_checked = t["team_checked"] == true;
         let who = crate::auth::acl::norm_id(&l.asker);
+        // Each of the team's rules told in it, once however often, and whether any telling came after it was handed.
+        let mut again: BTreeMap<&str, bool> = BTreeMap::new();
         for g in t["graded"].as_array().into_iter().flatten() {
             let Some(rule) = g["rule"].as_str().map(str::trim).filter(|r| !r.is_empty()) else {
                 continue;
             };
             p.rules += 1;
+            if g["team"]["p"].as_f64().unwrap_or(0.0) >= crate::keep::COVERS_AT
+                && let Some(id) = g["team"]["id"].as_str()
+            {
+                *again.entry(id).or_default() |= g["opening"] != true && handed(&s.lookups, id);
+            }
             items.push((
                 (
                     l.asked_at,
@@ -108,6 +141,8 @@ pub fn of(log: &[std::sync::Arc<Logged>]) -> HashMap<String, Told> {
                 words(rule),
             ));
         }
+        p.team_repeats = again.len() as u64;
+        p.team_handed = again.values().filter(|h| **h).count() as u64;
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
     // TF-IDF over every rule, each vector of unit length.
