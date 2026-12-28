@@ -1917,11 +1917,17 @@ fn made_after(buffer: &Buffer, store: &Store, scope: &Scope, mut l: Logged, from
     l
 }
 
+/// Whether a row the server makes on its own of session `one` is held ([`hold_again`]): no model is asked for one that
+/// would not be.
+fn has_room(buffer: &Buffer, one: &Key) -> bool {
+    buffer.len() < MAX_HELD || buffer.contains_key(one)
+}
+
 /// [`hold`] of a row as it is, a step's or one made on the server's own ([`Logged::made_from_at`]).
 fn hold_again(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: Logged) {
     let one = key(store, scope, &l.answer_id);
     // One more of the server's own waits for the next sweep, which makes it again.
-    if l.made_from_at.is_some() && buffer.len() >= MAX_HELD && !buffer.contains_key(&one) {
+    if l.made_from_at.is_some() && !has_room(buffer, &one) {
         return;
     }
     keep_marks(buffer, &one, &mut l);
@@ -6555,6 +6561,15 @@ async fn keep_without(store: &Store, scope: &Scope, person: &str, session: &str)
             let now = match without_forgotten(store, scope, &vis, l).await? {
                 Some(now) => now,
                 None if held.is_none() => break,
+                // The server's own, made from a row that is on main: it may wait there for a column
+                // ([`crate::NoColumn`]), so what counts is the log's newest, written over it where that still says some.
+                None if l.made_from_at.is_some() => {
+                    let Some(l) = logged else { break };
+                    match without_forgotten(store, scope, &vis, l).await? {
+                        Some(now) => now,
+                        None => break,
+                    }
+                }
                 // Made so by a forget whose write failed, or by a step since: with the record it may name.
                 None => {
                     flush_where(Some(&[one.clone()].into())).await?;
@@ -11268,6 +11283,10 @@ pub async fn sweep(
             && !is_judged
             && !waits(&l, settled)
             && !(again && rejudged >= MAX_REJUDGED);
+        // Too many rows held: what a model said of it would not be, and the next sweep would ask again.
+        if !has_room(&BUFFER.lock(), &key(store, scope, &l.answer_id)) {
+            continue;
+        }
         rejudged += usize::from(judging && again);
         // Standing rules an earlier sweep's grades set, not kept yet: a server stopped first, or it failed.
         if learning
@@ -11329,7 +11348,10 @@ pub async fn sweep(
     // What each ended session was about, where routing and the learn didn't say: asked of the decisions model after
     // its grading and judging, so neither writes over it. Only where advice learns: a team that turned learning off
     // sends no request to a model.
-    if learning && let Some(d) = decider.as_ref() {
+    if learning
+        && let Some(d) = decider.as_ref()
+        && BUFFER.lock().len() < MAX_HELD
+    {
         match crate::session_topics::label(
             store,
             scope,
