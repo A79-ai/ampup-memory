@@ -162,6 +162,11 @@ const COLD_PER_RUN: usize = 3;
 /// branches' states): one not [`settled`] by then is worked out again at the next run, so a memory whose branches
 /// are still being built doesn't hold the server's turn ([`AT_ONCE`]).
 const AHEAD_WAIT: Duration = Duration::from_secs(5);
+/// How long a run keeps its turns for the work its answers left running when they stopped waiting ([`AHEAD_WAIT`]):
+/// let go at once, the next run began three more readers' beside it, and the one after three more (six readers' sets of
+/// reads at once on staging just after a start, 14-23 s each, beside the pages being opened). A part that takes longer
+/// than this doesn't hold the turns.
+const LEFT_WAIT: Duration = Duration::from_secs(20);
 /// How many memories' answers are worked out at once, across the server.
 const AT_ONCE: usize = 1;
 /// How old a reader's kept answer may be and still answer an ask at once, while memory lost nothing since it was
@@ -1180,6 +1185,7 @@ pub(super) async fn prime(
 /// Works out the answers of a memory's watched readers ahead, while any is watched: at most [`PER_RUN`] a run, the one
 /// worked out longest ago (or never) first, and at most one run of its org every [`RUN_EVERY`]; or, while any has none
 /// kept, [`COLD_PER_RUN`] of those at once, the latest to ask first, a run every [`COLD_EVERY`].
+/// A run's turns are held until what it started has ended ([`LEFT_WAIT`] at most).
 async fn ahead_loop(ns: String) {
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
@@ -1231,6 +1237,9 @@ async fn ahead_loop(ns: String) {
         // its parts out itself. Up to [`COLD_PER_RUN`] of them at once.
         let cold_run = readers[0].0;
         let (gap, per_run) = match cold_run {
+            // Not asked for here, and never worked out here: this server just started, and its warm-up works them out
+            // too. One at a time, beside the pages being opened.
+            true if !readers[0].2.lively() && readers[0].2.worked.is_none() => (COLD_EVERY, 1),
             true => (COLD_EVERY, COLD_PER_RUN),
             false => (RUN_EVERY, PER_RUN),
         };
@@ -1288,6 +1297,8 @@ async fn ahead_loop(ns: String) {
         }
         if ran == 0 {
             run_not_made(&org, before);
+        } else {
+            crate::kept_answers::left_by_home_ahead(LEFT_WAIT).await;
         }
     }
 }

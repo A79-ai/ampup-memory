@@ -99,6 +99,53 @@ async fn unwatched<T>(tx: &watch::Sender<Option<T>>, listed: impl Fn() -> bool) 
     }
 }
 
+/// The caller ([`crate::loads::by`]) whose answers' work [`left_by_home_ahead`] waits for.
+const HOME_AHEAD: &str = "home_ahead";
+
+/// Answers under way that Home's loop started ([`HOME_AHEAD`]), its parts' own among them.
+static UNDER_WAY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Woken when the last of them ends.
+static NONE_LEFT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// One of them, while held.
+struct UnderWay;
+
+impl UnderWay {
+    /// Counted when this task works for Home's loop.
+    fn begin() -> Option<UnderWay> {
+        (crate::loads::caller() == HOME_AHEAD).then(|| {
+            UNDER_WAY.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            UnderWay
+        })
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        if UNDER_WAY.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            NONE_LEFT.notify_waiters();
+        }
+    }
+}
+
+/// Waits, at most `most`, until no answer Home's loop started is under way. A Home that stops waiting for a part
+/// leaves the part's work running, on a task of its own ([`Kept::worked_out`]).
+pub async fn left_by_home_ahead(most: Duration) {
+    let until = tokio::time::Instant::now() + most;
+    loop {
+        let none = NONE_LEFT.notified();
+        tokio::pin!(none);
+        // Registered before the count is read, so an end between the two still wakes it.
+        none.as_mut().enable();
+        if UNDER_WAY.load(std::sync::atomic::Ordering::Acquire) == 0
+            || tokio::time::timeout_at(until, none).await.is_err()
+        {
+            return;
+        }
+    }
+}
+
 /// How many kept answers are worked out again in the background at once across the server, while an older one is
 /// answered ([`Kept::get`]): a visit a while after the last finds every answer its pages read behind main, and
 /// their refreshes, all started at once, held the workers that visit's own reads were waiting for (six at once, 1-6 s
@@ -765,7 +812,10 @@ impl<T: Send + Sync + 'static> Kept<T> {
                         let why = if ahead { "ahead" } else { "read" };
                         let stop_unwatched = self.stop_unwatched && !ahead;
                         let (key, at) = (key.clone(), at.clone());
+                        // Counted before it is spawned: a run that ends now finds it.
+                        let under_way = UnderWay::begin();
                         tokio::spawn(async move {
+                            let _under_way = under_way;
                             let shed = Arc::new(std::sync::atomic::AtomicBool::new(false));
                             let work = PART_SHED.scope(shed.clone(), timed_work(&ns, why, job));
                             let mut gone = false;
