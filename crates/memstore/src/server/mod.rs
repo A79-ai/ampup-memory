@@ -2891,7 +2891,7 @@ async fn listen(
                     // `/mcp/hook` apart from `/mcp`, and each console page's route apart from `other`.
                     let route = audit::metric_route(req.uri().path());
                     // Step aside for the entire request, including MCP admission, sign-in and pinning.
-                    let _interactive = INTERACTIVE_ROUTES
+                    let mut interactive = INTERACTIVE_ROUTES
                         .contains(&req.uri().path())
                         .then(crate::priority::Interactive::begin);
                     let started = Instant::now();
@@ -2909,6 +2909,8 @@ async fn listen(
                             Some(org) => Ok(match may_forward(&state, &req).await {
                                 Some(refused) => refused,
                                 None => {
+                                    // Waiting on another cell takes nothing a loop here uses: none steps aside.
+                                    drop(interactive.take());
                                     cell::forward(&org, req, MAX_RUNS_BODY.max(MAX_INGEST_BODY))
                                         .await
                                 }
