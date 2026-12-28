@@ -6344,17 +6344,20 @@ async fn warm_home(store: &Store, scope: &Scope) {
 
 /// What the first visit after a start otherwise works out, seconds of it, and no reader's own: every fact decoded (the
 /// facts, sources and team listings share it), what Overview says memory saved ([`crate::fact_reuse`]), and the pass
-/// over the answer log that every list of it shares ([`crate::qa_log::warm_pass`]). Each reader's own answers are made
-/// from them as they ask, and checked as ever.
+/// over the answer log that every list of it shares ([`crate::qa_log::warm_pass`]). And what the first commit works out
+/// for its check ([`Store::warm_commit_check`]): it made those pages wait, and they made it. Each reader's own answers
+/// are made from them as they ask, and checked as ever, as each commit is.
 async fn warm_first_visit(store: &Store, scope: &Scope) {
     let t = Instant::now();
     let ns = scope.namespace();
-    let (facts, reuse, log) = tokio::join!(
+    let (facts, reuse, log, check) = tokio::join!(
         store.fact_rows(&ns),
         crate::fact_reuse::run(store, scope, crate::fact_reuse::DAYS),
-        crate::qa_log::warm_pass(store, scope)
+        crate::qa_log::warm_pass(store, scope),
+        store.warm_commit_check(scope)
     );
-    for e in [facts.err(), reuse.err(), log.err()].into_iter().flatten() {
+    let failed = [facts.err(), reuse.err(), log.err(), check.err()];
+    for e in failed.into_iter().flatten() {
         eprintln!("warm-up: {scope}'s first visit loads part of what it reads itself: {e:#}");
     }
     eprintln!(

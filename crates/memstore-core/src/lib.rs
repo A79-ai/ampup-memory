@@ -1548,6 +1548,13 @@ impl Ledger {
             .clone()
     }
 
+    /// Keep `visible`, what main sees in this ledger as walked for its readers, for its commits' owner checks too, and
+    /// take its digest ([`Ledger::fingerprint`]).
+    pub(crate) fn take_check(&self, visible: Arc<HashSet<String>>) {
+        let _ = self.main.set(visible);
+        running::cpu(self.rows.len() >= running::CPU_ROWS, || self.fingerprint());
+    }
+
     /// `seen`, what main saw in a ledger, made what main sees once `added` rows are appended to it. False when a row
     /// isn't a plain commit on what main saw (a merge bringing in another branch's commits, a row for a commit main
     /// already reached, two rows for one commit): only a full walk tells what main sees then.
