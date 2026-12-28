@@ -29,7 +29,7 @@ export interface HomeProps {
   /** Its tabs (Overview, Usage), above the rest. */
   tabs?: React.ReactNode;
   sel: Selection;
-  /** What the memory read is called: the org's name, or its team's. */
+  /** The team the memory read is of, named under the tabs; empty for the whole org, which goes unnamed. */
   scope: string;
   /** The reader, as the memory names them. */
   me?: string;
@@ -709,35 +709,41 @@ export function Home({
   const skillsAt = href(can.repoSkills ? { kind: "repo-skills" } : { kind: "folder", path: ["skills"] });
   const adviceAt = href(can.lessons ? { kind: "learned" } : { kind: "advice" });
 
+  const filled = !(why && !kept) && !empty;
+
   const header = (
     <header className="hm-head">
       {tabs}
-      <p className="hm-scope">
-        <span className="hm-scope-name">{scope}</span>
-        {updating && (
-          <span
-            className="hm-updating"
-            role="status"
-            title="Shown from your last visit while the memory is read again"
-          >
-            · updating
-          </span>
+      <div className="hm-title">
+        {(scope || updating || (why && kept)) && (
+          <p className="hm-scope">
+            {scope && <span className="hm-scope-name">{scope}</span>}
+            {updating && (
+              <span
+                className="hm-updating"
+                role="status"
+                title="Shown from your last visit while the memory is read again"
+              >
+                · updating
+              </span>
+            )}
+            {why && kept && (
+              <span className="hm-updating" role="status" title={why}>
+                · from your last visit, couldn't refresh.{" "}
+                <button type="button" className="link" onClick={retry}>
+                  Try again
+                </button>
+              </span>
+            )}
+          </p>
         )}
-        {why && kept && (
-          <span className="hm-updating" role="status" title={why}>
-            · from your last visit, couldn't refresh.{" "}
-            <button type="button" className="link" onClick={retry}>
-              Try again
-            </button>
-          </span>
-        )}
-      </p>
+        {filled && <Headline times={times} effect={effect} />}
+      </div>
       {!empty && actions}
     </header>
   );
 
   // On a filled memory the header is in the main column, beside the statistics; otherwise above the rest.
-  const filled = !(why && !kept) && !empty;
   const { rail, short } = useRailFits(filled);
 
   return (
@@ -759,7 +765,6 @@ export function Home({
         <div className={short ? "hm-grid hm-short" : "hm-grid"}>
           {header}
           <div className="hm-top">
-            <Headline times={times} effect={effect} />
             <Waiting rows={banners} all={can.review ? href({ kind: "review" }) : undefined} />
           </div>
 

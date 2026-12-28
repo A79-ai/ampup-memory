@@ -46,7 +46,11 @@
     outline: none;
     box-shadow: var(--focus);
   }
-  /* The memory read and the window, before the actions. */
+  /* The team, where one is read, and the headline: beside the actions, which drop below on a narrow page. */
+  .hm-title {
+    flex: 1 1 360px;
+    min-width: 0;
+  }
   .hm-scope {
     display: flex;
     flex-wrap: wrap;
@@ -112,9 +116,11 @@
     gap: var(--s5);
     min-width: 0;
   }
+  .hm-top:empty {
+    display: none;
+  }
   .hm-lede {
     margin: 0;
-    max-width: 30ch;
     font-size: clamp(24px, 2.6vw, 32px);
     font-weight: 600;
     line-height: 1.18;

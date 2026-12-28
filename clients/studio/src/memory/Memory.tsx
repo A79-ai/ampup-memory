@@ -1728,7 +1728,7 @@ export function MemoryStudio({
                 key={selKey}
                 tabs={homeTabs}
                 sel={sel}
-                scope={sel.team ? `Team ${sel.team}` : orgLabel || org}
+                scope={sel.team ? `Team ${sel.team}` : ""}
                 me={me?.user}
                 admin={admin}
                 can={can}
