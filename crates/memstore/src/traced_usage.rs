@@ -7,7 +7,7 @@
 //! model and tool call ([`crate::otel_calls`]), never from what was said. A session the hooks recorded keeps its
 //! repository, and its use where they counted it; one they recorded and the answer leaves out (discarded, a
 //! program's, begun before the window) stays out. One they never saw is a session of no known repository, on the day
-//! of its first call. A machine's totals, added after, take the place of both.
+//! of its first call; what either used is on the day of each call. A machine's totals, added after, take the place of both.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -86,7 +86,8 @@ struct Model {
 /// The calls of one session.
 #[derive(Default)]
 struct Used {
-    models: BTreeMap<String, Model>,
+    /// By the day of the call (days since 1970, UTC) and the model.
+    models: BTreeMap<(i64, String), Model>,
     tools: BTreeMap<String, ToolUse>,
     last: i64,
 }
@@ -106,11 +107,15 @@ impl Used {
         if tokens == 0 {
             return;
         }
-        let m = self.models.entry(c.name.to_string()).or_insert(Model {
-            tokens: 0,
-            cost: Some(0.0),
-            calls: 0,
-        });
+        let day = c.started_at.div_euclid(DAY_MICROS);
+        let m = self
+            .models
+            .entry((day, c.name.to_string()))
+            .or_insert(Model {
+                tokens: 0,
+                cost: Some(0.0),
+                calls: 0,
+            });
         m.tokens += tokens;
         m.cost = m.cost.filter(|_| c.cost > 0.0).map(|had| had + c.cost);
         m.calls += 1;
@@ -250,10 +255,14 @@ fn add(usage: &mut Value, user: &str, s: &Counted, new: bool, u: &Used) {
         place(usage, "harnesses", AGENT),
         place(usage, "repos", &s.repo),
     );
-    let models: Vec<(usize, &Model)> = u
+    // The window's days as `s.day` counts them, from the day the session began.
+    let began = s.at.div_euclid(DAY_MICROS) - i64::from(s.day);
+    let days = usage["days"].as_i64().unwrap_or_default();
+    let models: Vec<(i64, usize, &Model)> = u
         .models
         .iter()
-        .map(|(m, x)| (place(usage, "models", m), x))
+        .map(|((day, m), x)| (day - began, place(usage, "models", m), x))
+        .filter(|(day, ..)| (0..days).contains(day))
         .collect();
     // As the answer already names them: a key's owner is held in lower case.
     let named = usage["people"]
@@ -266,10 +275,10 @@ fn add(usage: &mut Value, user: &str, s: &Counted, new: bool, u: &Used) {
         .to_string();
     let i = crate::local_usage::person(usage, &named);
     let row = &mut usage["people"][i];
-    for (m, x) in models {
+    for (day, m, x) in models {
         let cost = x.cost.map(|c| (c * 1e6).round() / 1e6);
         let cells = row["use"].as_array_mut().expect("use is a list");
-        cells.push(json!([s.day, m, repo, h, x.tokens, cost, x.calls]));
+        cells.push(json!([day, m, repo, h, x.tokens, cost, x.calls]));
     }
     let at = json!([s.day, repo, h]);
     let runs = row["runs"].as_array_mut().expect("runs is a list");

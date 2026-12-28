@@ -4156,6 +4156,10 @@ fn markers_dir() -> Option<std::path::PathBuf> {
 /// How long a marker nothing wrote to is kept ([`prune_markers`]).
 const MARKER_DAYS: u64 = 7;
 
+/// The markers renewed with a session's own ([`session_id`]): where it starts in the transcript, how far the memory
+/// took it, and what the person asked in it. None is read by its time.
+const KEPT_WITH_SESSION: [&str; 4] = ["from", "keptto", "prompts", "said"];
+
 /// Removes markers a week old: those of harness sessions that never reached their end (killed, or a harness with
 /// no end hook), which would otherwise pile up. Every file in the markers' directory is one: they go by age, not
 /// by a list of kinds, which missed each kind added since. Not those of a session still open, however old: its
@@ -4908,10 +4912,21 @@ fn session_id(input: &Value) -> Option<String> {
         .and_then(|md| md.modified())
         .is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(86_400)));
     if day_old {
-        let _ = std::fs::File::options()
-            .write(true)
-            .open(&m)
-            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        // With it, what else the session's end reads: macOS clears the temporary folder of files three days old one by
+        // one, so where the session starts went while the session was still open.
+        let kept = KEPT_WITH_SESSION
+            .iter()
+            .filter_map(|k| marker(k, session_of(input)));
+        let now = std::time::SystemTime::now();
+        let now = std::fs::FileTimes::new()
+            .set_accessed(now)
+            .set_modified(now);
+        for f in std::iter::once(m).chain(kept) {
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(f)
+                .and_then(|f| f.set_times(now));
+        }
     }
     Some(id)
 }
@@ -6625,11 +6640,80 @@ fn title_of(entries: &[Value]) -> Option<String> {
 const USAGE_MODELS_MAX: usize = 16;
 /// The most tools one session's usage names: past it, the rest count in the totals alone.
 const USAGE_TOOLS_MAX: usize = 64;
+/// The most days one session's usage is split by, its latest: what it used before them counts in the totals alone.
+const USAGE_DAYS_MAX: usize = 100;
+
+/// What model calls used, as counts in a fixed order ([`counts`] names them): per model, in all and by the day (UTC) of
+/// each call, as a session may go on for days.
+#[derive(Default)]
+struct Used {
+    models: std::collections::BTreeMap<String, [u64; 6]>,
+    days: std::collections::BTreeMap<String, std::collections::BTreeMap<String, [u64; 6]>>,
+}
+
+impl Used {
+    /// One call of `model`, written in transcript entry `v`. Past [`USAGE_MODELS_MAX`] models, a new one is left out.
+    fn add(&mut self, v: &Value, model: &str, n: [u64; 6]) {
+        let model = clip(model, 100);
+        if !self.models.contains_key(&model) && self.models.len() >= USAGE_MODELS_MAX {
+            return;
+        }
+        let mut to = vec![self.models.entry(model.clone()).or_default()];
+        if let Some(day) = call_day(v) {
+            to.push(self.days.entry(day).or_default().entry(model).or_default());
+        }
+        for sum in to {
+            sum.iter_mut().zip(n).for_each(|(a, b)| *a += b);
+        }
+    }
+
+    /// As `usage` holds it: `models`, and `days` where the entries say when they were written.
+    fn json(mut self) -> (Value, Value) {
+        while self.days.len() > USAGE_DAYS_MAX {
+            self.days.pop_first();
+        }
+        let days: serde_json::Map<String, Value> = (self.days.iter())
+            .map(|(d, m)| (d.clone(), counts(m)))
+            .collect();
+        (counts(&self.models), json!(days))
+    }
+}
+
+fn counts(models: &std::collections::BTreeMap<String, [u64; 6]>) -> Value {
+    let models: serde_json::Map<String, Value> = models
+        .iter()
+        .map(
+            |(m, [input, cache_write, cache_read, output, calls, hour])| {
+                (
+                    m.clone(),
+                    json!({"input": input, "cache_write": cache_write, "cache_write_1h": hour,
+                       "cache_read": cache_read, "output": output, "calls": calls}),
+                )
+            },
+        )
+        .collect();
+    json!(models)
+}
+
+/// The day (UTC, `YYYY-MM-DD`) transcript entry `v` was written: Claude Code and Codex write the time in UTC.
+fn call_day(v: &Value) -> Option<String> {
+    let t = v["timestamp"].as_str().filter(|t| t.ends_with('Z'))?;
+    let day = t
+        .get(..10)
+        .filter(|_| t.as_bytes().get(10) == Some(&b'T'))?;
+    day.bytes()
+        .enumerate()
+        .all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+        .then(|| day.to_string())
+}
 
 /// What `entries`' model calls used, from Claude Code's transcript: per model, the tokens read (uncached, written to
 /// the cache, read from it), written, and how many calls; and how many tools were called, how many of those calls
 /// came back an error, and each tool's calls and errors (by name, at most [`USAGE_TOOLS_MAX`]). Counts alone, never
-/// text.
+/// text. The tokens and calls also by the day each call was made (`days`).
 /// Claude Code writes one entry per content block of a reply, each with the reply's whole usage, so a reply is
 /// counted once, by its message id. The sub-agents' calls count from their own transcripts (`subs`, as
 /// [`subagent_entries`] reads them), not from the main one's copies of them (`isSidechain`), so each is counted
@@ -6640,7 +6724,7 @@ fn usage_of(entries: &[Value], subs: &[Value]) -> Option<Value> {
     // Each lookup call as made (its tool and full input), and how many repeated one made before it.
     let mut lookups_seen: std::collections::HashSet<String> = Default::default();
     let (mut lookups, mut lookups_again) = (0u64, 0u64);
-    let mut models: std::collections::BTreeMap<String, [u64; 6]> = Default::default();
+    let mut used = Used::default();
     let mut tools = 0u64;
     let mut errors = 0u64;
     // Each tool's calls and errors, and which tool each call was (its id), so its result finds it.
@@ -6703,44 +6787,37 @@ fn usage_of(entries: &[Value], subs: &[Value]) -> Option<Value> {
             .filter(|i| i["type"] == "advisor_message")
             .filter_map(|i| Some((i["model"].as_str()?, i)));
         for (model, u) in std::iter::once((model, u)).chain(advised) {
-            let model = clip(model, 100);
-            if !models.contains_key(&model) && models.len() >= USAGE_MODELS_MAX {
-                continue;
-            }
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
-            let e = models.entry(model).or_default();
-            e[0] += n("input_tokens");
-            e[1] += n("cache_creation_input_tokens");
-            e[2] += n("cache_read_input_tokens");
-            e[3] += n("output_tokens");
-            e[4] += 1;
-            e[5] += u["cache_creation"]["ephemeral_1h_input_tokens"]
+            let written = n("cache_creation_input_tokens");
+            let hour = u["cache_creation"]["ephemeral_1h_input_tokens"]
                 .as_u64()
                 .unwrap_or(0)
-                .min(n("cache_creation_input_tokens"));
+                .min(written);
+            let read = n("cache_read_input_tokens");
+            used.add(
+                v,
+                model,
+                [
+                    n("input_tokens"),
+                    written,
+                    read,
+                    n("output_tokens"),
+                    1,
+                    hour,
+                ],
+            );
         }
     }
-    if models.is_empty() {
+    if used.models.is_empty() {
         return None;
     }
-    let models: serde_json::Map<String, Value> = models
-        .into_iter()
-        .map(
-            |(m, [input, cache_write, cache_read, output, calls, hour])| {
-                (
-                    m,
-                    json!({"input": input, "cache_write": cache_write, "cache_write_1h": hour,
-                       "cache_read": cache_read, "output": output, "calls": calls}),
-                )
-            },
-        )
-        .collect();
+    let (models, days) = used.json();
     let by_tool: serde_json::Map<String, Value> = by_tool
         .into_iter()
         .map(|(t, [calls, errors])| (t, json!({"calls": calls, "errors": errors.min(calls)})))
         .collect();
     Some(
-        json!({"models": models, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool,
+        json!({"models": models, "days": days, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool,
                 "lookups": lookups.min(tools), "lookups_again": lookups_again.min(lookups)}),
     )
 }
@@ -6840,21 +6917,12 @@ fn usage_for(
 /// and where the total stood: a session that starts partway through a conversation counts from there. A sub-agent's calls are in its own rollout, as a
 /// Claude Code sub-agent's are left out. Counts alone, never text.
 fn codex_usage_of(entries: &[Value], from: usize) -> Option<Value> {
-    // input, cache write, cache read, output, calls.
-    let mut models: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
-    let mut add = |model: &str, u: &Value, calls: u64| {
+    let mut used = Used::default();
+    let mut add = |v: &Value, model: &str, u: &Value| {
         let n = |k: &str| u[k].as_u64().unwrap_or(0);
-        let model = clip(model, 100);
-        if !models.contains_key(&model) && models.len() >= USAGE_MODELS_MAX {
-            return;
-        }
-        let e = models.entry(model).or_default();
         let (cached, written) = (n("cached_input_tokens"), n("cache_write_input_tokens"));
-        e[0] += n("input_tokens").saturating_sub(cached + written);
-        e[1] += written;
-        e[2] += cached;
-        e[3] += n("output_tokens");
-        e[4] += calls;
+        let input = n("input_tokens").saturating_sub(cached + written);
+        used.add(v, model, [input, written, cached, n("output_tokens"), 1, 0]);
     };
     let records = entries.iter().any(|v| v["type"] == "token_usage_record");
     let mut seen = std::collections::HashSet::new();
@@ -6880,7 +6948,7 @@ fn codex_usage_of(entries: &[Value], from: usize) -> Option<Value> {
                     continue;
                 }
                 let m = p["model"].as_str().filter(|m| !m.is_empty());
-                add(m.unwrap_or(&model), &p["usage"], 1);
+                add(v, m.unwrap_or(&model), &p["usage"]);
             }
             (Some("event_msg"), Some("token_count")) if !records => {
                 let t = &p["info"]["total_token_usage"];
@@ -6911,7 +6979,7 @@ fn codex_usage_of(entries: &[Value], from: usize) -> Option<Value> {
                     }),
                 };
                 total = Some(now);
-                add(&model, &grown, 1);
+                add(v, &model, &grown);
             }
             (Some("response_item"), Some(kind)) if counted => {
                 let name = match kind {
@@ -6944,25 +7012,16 @@ fn codex_usage_of(entries: &[Value], from: usize) -> Option<Value> {
             _ => {}
         }
     }
-    if models.is_empty() {
+    if used.models.is_empty() {
         return None;
     }
-    let models: serde_json::Map<String, Value> = models
-        .into_iter()
-        .map(|(m, [input, cache_write, cache_read, output, calls])| {
-            (
-                m,
-                json!({"input": input, "cache_write": cache_write, "cache_read": cache_read,
-                       "output": output, "calls": calls}),
-            )
-        })
-        .collect();
+    let (models, days) = used.json();
     let by_tool: serde_json::Map<String, Value> = by_tool
         .into_iter()
         .map(|(t, [calls, errors])| (t, json!({"calls": calls, "errors": errors.min(calls)})))
         .collect();
     Some(
-        json!({"models": models, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool}),
+        json!({"models": models, "days": days, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool}),
     )
 }
 

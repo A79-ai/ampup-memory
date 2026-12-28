@@ -392,19 +392,6 @@ struct Person {
     covers: Option<(u32, u32)>,
 }
 
-fn add(to: &mut ModelUsage, n: &ModelUsage) {
-    for (a, b) in [
-        (&mut to.input, n.input),
-        (&mut to.cache_write, n.cache_write),
-        (&mut to.cache_write_1h, n.cache_write_1h),
-        (&mut to.cache_read, n.cache_read),
-        (&mut to.output, n.output),
-        (&mut to.calls, n.calls),
-    ] {
-        *a = a.saturating_add(b);
-    }
-}
-
 fn read(rows: Vec<UsageDay>, first: chrono::NaiveDate, days: u32) -> HashMap<String, Person> {
     let mut out: HashMap<String, Person> = HashMap::new();
     let now = crate::now_micros();
@@ -461,7 +448,7 @@ fn read(rows: Vec<UsageDay>, first: chrono::NaiveDate, days: u32) -> HashMap<Str
                     output: u.output,
                     calls: u.calls,
                 };
-                add(e, &n);
+                e.add(&n);
             }
         }
         for w in list("work") {
@@ -519,7 +506,7 @@ struct Counted<'a> {
 /// of the same days (`said`: tokens by model and repository, as positions).
 ///
 /// A machine counts every call its agents logged, on its day, and says the repository where it knows one (a client
-/// from before never does); a session says one, but is counted whole on the day it began, once it ends. So the days
+/// from before never does); a session says one, but an older client's is counted whole on the day it began. So the days
 /// and the totals are the machine's, and so is a repository it named. Of what it named none for, the tokens sessions
 /// tied to a repository beyond what the machine did stay with it, spread over the days as that use is. The rest names
 /// none.
@@ -599,7 +586,7 @@ pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, repos: &Repos, of: impl Fn
                 .filter(|r| repos.holds(&user, r))
                 .unwrap_or_default();
             let e = p.used.entry((day, agent, model, repo)).or_default();
-            add(e, &n);
+            e.add(&n);
         }
         let known = usage["people"]
             .as_array()
