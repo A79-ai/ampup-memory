@@ -232,6 +232,38 @@ pub fn not_sharable() {
     let _ = SHARABLE.try_with(|ok| ok.store(false, std::sync::atomic::Ordering::Relaxed));
 }
 
+tokio::task_local! {
+    /// Set within [`of_its_state`]: whether every kept answer the task read was worked out at the memory state asked.
+    static OF_ITS_STATE: Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// `fut`'s output, and whether every kept answer it read was of the memory state it asked at ([`At::same_memory`]).
+/// Narrower than [`sharable`]: an answer whose log only grew, or whose window only aged, is of its state.
+pub async fn of_its_state<F: Future>(fut: F) -> (F::Output, bool) {
+    let ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let out = OF_ITS_STATE.scope(ok.clone(), fut).await;
+    (out, ok.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `f`, to run on a task of its own for the work this is called in: a kept answer it reads from an earlier memory
+/// state is noted for that work ([`of_its_state`]), as one it read itself is. Nothing outside [`of_its_state`].
+pub fn carry<F: Future>(f: F) -> impl Future<Output = F::Output> {
+    // Boxed, as [`crate::phases::carry`]'s is.
+    let f = Box::pin(f);
+    let whole = OF_ITS_STATE.try_with(Arc::clone).ok();
+    async move {
+        match whole {
+            Some(whole) => OF_ITS_STATE.scope(whole, f).await,
+            None => f.await,
+        }
+    }
+}
+
+/// What this task is working out read a kept answer from an earlier memory state ([`of_its_state`]).
+fn from_an_earlier_state() {
+    let _ = OF_ITS_STATE.try_with(|ok| ok.store(false, std::sync::atomic::Ordering::Relaxed));
+}
+
 /// What is read of a scope before the state an answer reads is pinned: its loss count and its facts table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
@@ -407,6 +439,16 @@ impl At {
         self
     }
 
+    /// Whether `self` and `now` are one memory state (the same build of main, marks and pins), whatever the answer log
+    /// or a window did since.
+    fn same_memory(&self, now: &At) -> bool {
+        self.heads == now.heads
+            && self.vis == now.vis
+            && self.mark == now.mark
+            && self.removals == now.removals
+            && self.pinned == now.pinned
+    }
+
     /// Whether an answer worked out at `self` `age` ago is answered as it is at `now`: the same state, and for an
     /// answer over a window, young enough.
     fn current(&self, now: &At, age: Duration) -> bool {
@@ -468,6 +510,10 @@ struct Entry<T> {
     /// The scope's [`changed`] count it was worked out under.
     generation: u64,
     answer: Arc<T>,
+    /// Whether every kept answer it was worked out from was of `at`'s memory state ([`of_its_state`]). One that read
+    /// another from an earlier state, while that one's next was worked out, is answered as an answer from an earlier
+    /// state is: at once, its next worked out behind it, until one reads every part at `at`.
+    whole: bool,
     refreshing: bool,
     /// When a loop last worked it out ahead or found it current ([`ahead`]): within [`AHEAD_FRESH`] of it, a read
     /// answered it while main moved on leaves its next to the loop.
@@ -536,7 +582,8 @@ pub fn changes() -> tokio::sync::broadcast::Receiver<String> {
 /// What working out an answer came to: the answer, or the failure's message, whether it was a shed
 /// ([`crate::running::Shed`]), so a caller waiting on another's work answers a shed as one, and whether it was stopped
 /// because no read waited for it any more ([`Kept::stopped_unwatched`]), so one that joined it then works it out.
-type Worked<T> = Result<Arc<T>, (String, bool, bool)>;
+/// An answer comes with whether everything it was worked out from was of its state ([`Entry::whole`]).
+type Worked<T> = Result<(Arc<T>, bool), (String, bool, bool)>;
 
 /// An answer being worked out, for the reads that want the same.
 struct Running<T> {
@@ -666,7 +713,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 }
                 Some(e) => {
                     let age = e.made.elapsed();
-                    if e.at.current(&at, age) {
+                    if e.whole && e.at.current(&at, age) {
                         // A loop's look is no read served.
                         match ahead {
                             true => e.renewed = Some(Instant::now()),
@@ -688,6 +735,9 @@ impl<T: Send + Sync + 'static> Kept<T> {
                         None => {
                             // Not this state's answer as it is now: shown while the next is worked out.
                             not_sharable();
+                            if !(e.whole && e.at.same_memory(&at)) {
+                                from_an_earlier_state();
+                            }
                             // Worked out ahead lately: the loop works the next out before it is too old.
                             let renewed = e.renewed.is_some_and(|t| t.elapsed() < AHEAD_FRESH);
                             // A Studio page's answer, kept however old: while memory is short, served without working
@@ -709,18 +759,21 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                         // Worked out meanwhile (by a read that couldn't be answered the older one): not
                                         // again.
                                         if let Some(e) = self.entries.lock().unwrap().get_mut(&key)
-                                            && (e.made > queued || e.at == at)
+                                            && (e.made > queued || e.whole && e.at == at)
                                         {
                                             e.refreshing = false;
                                             return;
                                         }
-                                        match timed_work(&ns, "refresh", job).await {
+                                        let (got, whole) =
+                                            of_its_state(timed_work(&ns, "refresh", job)).await;
+                                        match got {
                                             Ok(answer) => self.keep(
                                                 &ns,
                                                 key,
                                                 at,
                                                 generation,
                                                 Arc::new(answer),
+                                                whole,
                                                 false,
                                             ),
                                             Err(err) => {
@@ -745,13 +798,13 @@ impl<T: Send + Sync + 'static> Kept<T> {
             }
         };
         crate::phases::mark(why);
-        self.worked_out(ns, key, at, generation, lag && !ahead, ahead, work)
+        self.worked_out(ns, key, at, generation, lag && !ahead, (ahead, false), work)
             .await
     }
 
     /// The answer for `key` at `at` under `generation`, from the work already under way for it (at `at`, or with `lag`
     /// at a state it may be answered at), else from `work`, started now and kept once done (marked worked out ahead
-    /// with `ahead`, [`ahead`]).
+    /// with `ahead`, [`ahead`]; `renew`: for [`Kept::renew`]).
     #[allow(clippy::too_many_arguments)]
     async fn worked_out<F, Fut>(
         &'static self,
@@ -760,7 +813,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
         at: At,
         generation: u64,
         lag: bool,
-        ahead: bool,
+        (ahead, renew): (bool, bool),
         work: F,
     ) -> Result<Arc<T>>
     where
@@ -780,6 +833,9 @@ impl<T: Send + Sync + 'static> Kept<T> {
                     {
                         if r.at != at {
                             not_sharable();
+                            if !r.at.same_memory(&at) {
+                                from_an_earlier_state();
+                            }
                         }
                         crate::phases::mark("kept answer being worked out: waited for it");
                         (r.done.clone(), true)
@@ -817,7 +873,11 @@ impl<T: Send + Sync + 'static> Kept<T> {
                         tokio::spawn(async move {
                             let _under_way = under_way;
                             let shed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                            let work = PART_SHED.scope(shed.clone(), timed_work(&ns, why, job));
+                            let of_state = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                            let work = OF_ITS_STATE.scope(
+                                of_state.clone(),
+                                PART_SHED.scope(shed.clone(), timed_work(&ns, why, job)),
+                            );
                             let mut gone = false;
                             let got = match stop_unwatched {
                             false => work.await,
@@ -837,6 +897,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                             },
                         }
                         .map(Arc::new);
+                            let whole = of_state.load(std::sync::atomic::Ordering::Relaxed);
                             // Not kept when a part was left out for memory ([`part_shed`]).
                             if let Ok(answer) = &got
                                 && !shed.load(std::sync::atomic::Ordering::Relaxed)
@@ -847,6 +908,9 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                     at.clone(),
                                     generation,
                                     answer.clone(),
+                                    // A loop that works an answer out whatever is kept ([`Kept::renew`]) works it out
+                                    // again on its own clock.
+                                    whole || renew,
                                     ahead,
                                 );
                             }
@@ -858,7 +922,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                 running.remove(&key);
                             }
                             drop(running);
-                            let _ = tx.send(Some(got.map_err(|e| {
+                            let _ = tx.send(Some(got.map(|a| (a, whole)).map_err(|e| {
                                 (format!("{e:#}"), e.is::<crate::running::Shed>(), gone)
                             })));
                         });
@@ -871,7 +935,13 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 .await
                 .map_err(|_| anyhow!("a kept answer's work stopped before it was worked out"))?;
             return match got.as_ref() {
-                Some(Ok(answer)) => Ok(answer.clone()),
+                Some(Ok((answer, whole))) => {
+                    if !whole {
+                        // Nor is what the caller works out from it.
+                        from_an_earlier_state();
+                    }
+                    Ok(answer.clone())
+                }
                 Some(Err((_, _, true))) if joined => continue,
                 Some(Err((_, true, _))) => Err(crate::running::Shed.into()),
                 Some(Err((e, false, _))) => Err(anyhow!("{e}")),
@@ -917,10 +987,13 @@ impl<T: Send + Sync + 'static> Kept<T> {
             .get(&key)
             .filter(|e| e.generation == self.generation_of(ns))?;
         let made = e.made.elapsed();
-        let exact = e.at.current(at, made);
+        let exact = e.whole && e.at.current(at, made);
         let found = exact || e.at.lost_nothing(at) && made < age;
         if found && !exact {
             not_sharable();
+            if !(e.whole && e.at.same_memory(at)) {
+                from_an_earlier_state();
+            }
         }
         found.then(|| (e.answer.clone(), exact, made))
     }
@@ -957,6 +1030,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
             at,
             generation,
             Arc::new(answer),
+            true,
             false,
         );
     }
@@ -977,14 +1051,24 @@ impl<T: Send + Sync + 'static> Kept<T> {
     {
         let key = format!("{ns}\n{reader}");
         let generation = self.generation_of(ns);
-        self.worked_out(ns, key, at, generation, false, false, work)
+        self.worked_out(ns, key, at, generation, false, (false, true), work)
             .await
     }
 
-    /// Keeps `answer`, worked out at `at` under `generation` (`ahead`: by a loop ahead of the reads, [`ahead`]): unless
+    /// Keeps `answer`, worked out at `at` under `generation` (`whole`: all of it at `at`, [`Entry::whole`]; `ahead`: by a loop ahead of the reads, [`ahead`]): unless
     /// the scope changed here since (the answer may not hold the change), or lost something since `at` was marked (it
     /// would never be answered again).
-    fn keep(&self, ns: &str, key: String, at: At, generation: u64, answer: Arc<T>, ahead: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn keep(
+        &self,
+        ns: &str,
+        key: String,
+        at: At,
+        generation: u64,
+        answer: Arc<T>,
+        whole: bool,
+        ahead: bool,
+    ) {
         if self.generation_of(ns) != generation
             || crate::losses(ns) != at.mark.losses
             || !(self.keepable)(&answer)
@@ -1013,6 +1097,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 made: Instant::now(),
                 generation,
                 answer,
+                whole,
                 refreshing: false,
                 renewed: ahead.then(Instant::now),
             },

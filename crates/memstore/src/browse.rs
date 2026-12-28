@@ -1786,6 +1786,8 @@ const ROOT_FOLDERS: [&str; 5] = ["advice", "entities", "sessions", "skills", "so
 
 /// How long a reader's counts are kept for certain once there are [`MAX_ROOTS`] readers: older ones go first.
 const ROOT_STALE: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long after a count that read a part from an earlier state the next is started, at the same state.
+const ROOT_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// Readers whose counts are kept, at most.
 const MAX_ROOTS: usize = 1000;
 
@@ -1801,6 +1803,9 @@ struct RootCounts {
     at: std::time::Instant,
     /// None until the reader's first count is done.
     counts: Option<Counts>,
+    /// Whether everything counted was of the state above ([`crate::kept_answers::of_its_state`]): counts that took the
+    /// advice from a list kept from an earlier state are counted again ([`ROOT_AGAIN`]).
+    whole: bool,
     refreshing: bool,
 }
 
@@ -1839,13 +1844,20 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
                 (Some(was), Some(now)) => !was.lost_nothing(now),
                 _ => c.state.1 != state.1,
             };
-            let current = c.state == state && !lost;
+            // The same build of main's state, not only the same heads: built again as its tables catch up with each
+            // other, the same heads can hold more ([`crate::kept_answers::At`]).
+            let same_build = match (&c.main, &main) {
+                (_, None) => true,
+                (was, now) => was == now,
+            };
+            let current = c.state == state && same_build && !lost;
             let answer = if current || now_main && !lost {
                 c.counts.clone()
             } else {
                 None
             };
-            let refresh = !c.refreshing && !(current && c.counts.is_some());
+            let done = c.counts.is_some() && (c.whole || c.at.elapsed() < ROOT_AGAIN);
+            let refresh = !c.refreshing && !(current && done);
             if refresh {
                 c.refreshing = true;
             }
@@ -1858,6 +1870,7 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
                 state.clone(),
                 main.clone(),
                 None,
+                false,
                 true,
             );
             (None, true)
@@ -1870,7 +1883,8 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
             let began = std::time::Instant::now();
             // Boxed: it is large, and a spawned task's future is built on the stack before it is moved to the heap.
             let count = Box::pin(count_root(&store, &session, &who));
-            let (got, timed) = crate::phases::timed(count).await;
+            let ((got, whole), timed) =
+                crate::phases::timed(crate::kept_answers::of_its_state(count)).await;
             if began.elapsed() >= crate::kept_answers::SLOW_WORK {
                 eprintln!(
                     "root counts of {} worked out in {} ms: {}",
@@ -1881,7 +1895,7 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
             }
             let mut kept = ROOTS.lock().unwrap();
             match got {
-                Ok(counts) => keep_root(&mut kept, key, state, main, Some(counts), false),
+                Ok(counts) => keep_root(&mut kept, key, state, main, Some(counts), whole, false),
                 Err(e) => {
                     // Not started while memory is short: counted, not logged each time.
                     if !e.is::<crate::running::Shed>() {
@@ -1923,6 +1937,7 @@ fn keep_root(
     state: (Vec<String>, u64),
     main: Option<crate::kept_answers::At>,
     counts: Option<Counts>,
+    whole: bool,
     refreshing: bool,
 ) {
     if kept.len() >= MAX_ROOTS && !kept.contains_key(&key) {
@@ -1939,6 +1954,7 @@ fn keep_root(
             main,
             at,
             counts,
+            whole,
             refreshing,
         },
     );
@@ -2023,12 +2039,13 @@ async fn engine_path(
 
 /// `part` of a count on a task of its own, so another part's long passes over rows ([`crate::running::cpu`] holds the
 /// task it is called on) don't hold it back. It is stopped when the count is dropped or its other part fails, and what
-/// it needs of the count's own task is carried here: its marks.
+/// it needs of the count's own task is carried here: its marks, and whether what it read was of the state counted
+/// ([`crate::kept_answers::carry`]).
 async fn beside<T: Send + 'static>(
     part: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     let mut task = tokio::task::JoinSet::new();
-    task.spawn(crate::phases::carry("", part));
+    task.spawn(crate::phases::carry("", crate::kept_answers::carry(part)));
     let done = task.join_next().await.expect("one task was started");
     done.map_err(crate::crash::stopped)?
 }
