@@ -2638,6 +2638,13 @@ const RETRACTED: usize = 5;
 pub const SESSION_FORGOTTEN: &str = "/t0000000000";
 const SESSION_DOCUMENTS: &str = "transcripts/";
 
+/// An episode's last change ([`Store::episodes_changed`]): who committed it, under what source its row is, and when (µs).
+pub struct Changed {
+    pub actor: String,
+    pub source: String,
+    pub at: i64,
+}
+
 /// The conversation logged session `id` ran in, as its records name it: `transcripts/<app>/<session>`, what the documents
 /// of its transcript start with. The app is its `harness` (an automated run's `claude-code:sdk` is `claude-code`'s),
 /// left empty where the session names none; the session is the `thread` the harness calls the conversation by, else the
@@ -16141,6 +16148,64 @@ impl Store {
             }
         }
         Ok(newest.into_iter().map(|(id, (_, a))| (id, a)).collect())
+    }
+
+    /// How each of `ids` last changed in `scope` on main, as the ledger last read here has it: by its newest committed
+    /// row. Of one no one may read, that is who hid it, and a forget is committed as the person alone. An id with no such
+    /// row is left out.
+    pub async fn episodes_changed(
+        &self,
+        scope: &Scope,
+        ids: &HashSet<&str>,
+    ) -> Result<HashMap<String, Changed>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ns = scope.namespace();
+        let (ledger, vis, eps) = tokio::try_join!(
+            self.rows(SYSTEM_NS, LEDGER),
+            self.visibility(scope, MAIN),
+            self.rows(&ns, EPISODES)
+        )?;
+        // Each commit's rows of them, each with its source.
+        let mut by_commit: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+        for b in eps.rows.iter() {
+            let (commit, id, source) = (
+                string_column(b, "commit_id"),
+                string_column(b, "episode_id"),
+                string_column(b, "source"),
+            );
+            for i in (0..b.num_rows()).filter(|&i| ids.contains(id.value(i))) {
+                if vis.committed.contains(commit.value(i)) {
+                    by_commit
+                        .entry(commit.value(i))
+                        .or_default()
+                        .push((id.value(i), source.value(i)));
+                }
+            }
+        }
+        let mut newest: HashMap<String, Changed> = HashMap::new();
+        for b in ledger.rows.iter() {
+            let (commit, sc) = (string_column(b, "commit_id"), string_column(b, "scope"));
+            let actor = string_column(b, "actor");
+            let at = timestamps(b, "recorded_at");
+            for i in (0..b.num_rows()).filter(|&i| sc.value(i) == ns) {
+                let (Some(of), Some(at)) = (by_commit.get(commit.value(i)), at[i]) else {
+                    continue;
+                };
+                for (id, source) in of {
+                    if newest.get(*id).is_none_or(|c| c.at < at) {
+                        let changed = Changed {
+                            actor: actor.value(i).to_string(),
+                            source: source.to_string(),
+                            at,
+                        };
+                        newest.insert(id.to_string(), changed);
+                    }
+                }
+            }
+        }
+        Ok(newest)
     }
 
     /// Episodes whose committed rows come from more than one source, each with its rows (source, ACL,

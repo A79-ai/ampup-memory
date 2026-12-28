@@ -79,7 +79,8 @@ const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 /// was compacted and that org committed enough for the table to show it no more.
 /// And, while `fails` holds a table, no load of it is answered; once `unheard` does, its next update is made, and answered
 /// as if it had failed.
-/// And, once `before` holds a table and some work, does the work before each of its next updates of that table.
+/// And, once `before` holds a table and some work, does the work before each of its next updates of that table, or once
+/// the ledger's update that lists a commit of a scope is made.
 struct DemoteMidForget {
     inner: Arc<dyn Catalog>,
     /// The demotion's writer, straight on `inner`.
@@ -177,10 +178,12 @@ pub(crate) type Pause = (Told, Said);
 type Said = tokio::sync::oneshot::Sender<()>;
 type Told = tokio::sync::oneshot::Receiver<()>;
 
-/// The table, how many of its updates are left, and the work done before each ([`DemoteMidForget`]).
+/// The table, how many of its updates are left, and the work done before each ([`DemoteMidForget`]), or after the one
+/// that lists a commit of the scope `lists` names, one update of the table made at a time until then.
 struct Before {
     table: TableIdent,
     left: usize,
+    lists: Option<(Scope, Arc<tokio::sync::Mutex<()>>)>,
     work: Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>,
 }
 
@@ -226,23 +229,53 @@ impl DemoteMidForget {
         *self.before.lock().unwrap() = Some(Before {
             table: TableIdent::new(NamespaceIdent::new(ns.to_string()), name.to_string()),
             left,
+            lists: None,
             work: Arc::new(move || Box::pin(work())),
         });
     }
 
-    /// Does `work` before the next forget of an episode of `ns` is listed in the ledger, whatever else is written
-    /// meanwhile: a forget alone writes episodes here.
-    fn before_forget(self: &Arc<Self>, ns: &str, work: impl Fn(&Self) + Send + Sync + 'static) {
-        let (of, work) = (Arc::downgrade(self), Arc::new(work));
-        self.before(ns, memstore::EPISODES, 1, move || {
-            let (of, work) = (of.clone(), work.clone());
-            let held = of.upgrade().unwrap();
-            held.before(memstore::SYSTEM_NS, memstore::LEDGER, 1, move || {
-                work(&of.upgrade().unwrap());
-                async {}
-            });
+    /// Does `work` once the ledger lists the next commit of `scope`, before that update is answered. Whatever else the
+    /// ledger's updates do meanwhile, a compaction's among them, doesn't count.
+    fn once_listed(self: &Arc<Self>, scope: &Scope, work: impl Fn(&Self) + Send + Sync + 'static) {
+        let of = Arc::downgrade(self);
+        self.before(memstore::SYSTEM_NS, memstore::LEDGER, 1, move || {
+            work(&of.upgrade().unwrap());
             async {}
         });
+        self.before.lock().unwrap().as_mut().unwrap().lists =
+            Some((scope.clone(), Default::default()));
+    }
+
+    /// Does `work` once the next forget of an episode of `scope` is listed in the ledger ([`Self::once_listed`]): a
+    /// forget alone writes episodes here.
+    fn once_forgotten(
+        self: &Arc<Self>,
+        scope: &Scope,
+        work: impl Fn(&Self) + Send + Sync + 'static,
+    ) {
+        let (of, on, work) = (Arc::downgrade(self), scope.clone(), Arc::new(work));
+        self.before(&scope.namespace(), memstore::EPISODES, 1, move || {
+            let work = work.clone();
+            of.upgrade().unwrap().once_listed(&on, move |h| work(h));
+            async {}
+        });
+    }
+
+    /// The scope a commit of which is waited for ([`Self::once_listed`]) and how many the ledger lists, where `id` is the
+    /// ledger: no other update of it is made until what comes with it is let go of.
+    async fn waited(
+        &self,
+        id: &TableIdent,
+    ) -> Option<(Scope, usize, tokio::sync::OwnedMutexGuard<()>)> {
+        let lists = || {
+            let before = self.before.lock().unwrap();
+            let waits = before.as_ref().filter(|b| b.table == *id);
+            waits?.lists.clone()
+        };
+        let turn = lists()?.1.lock_owned().await;
+        let (scope, _) = lists()?;
+        let rows = self.store.ledger_rows(&scope).await.unwrap();
+        Some((scope, rows.len(), turn))
     }
 
     /// Whether every update [`DemoteMidForget::before`] waited for was made.
@@ -421,7 +454,8 @@ impl Catalog for DemoteMidForget {
     async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
         let work = {
             let mut before = self.before.lock().unwrap();
-            let due = before.as_mut().filter(|b| b.table == *commit.identifier());
+            let of = |b: &&mut Before| b.table == *commit.identifier() && b.lists.is_none();
+            let due = before.as_mut().filter(of);
             let work = due.map(|b| {
                 b.left -= 1;
                 b.work.clone()
@@ -493,8 +527,18 @@ impl Catalog for DemoteMidForget {
             true => sweeps(&self.inner.load_table(&id).await?),
             false => None,
         };
-        let lost = self.unheard.lock().unwrap().take_if(|t| *t == id).is_some();
+        let mut lost = self.unheard.lock().unwrap().take_if(|t| *t == id).is_some();
+        let waited = self.waited(&id).await;
         let table = self.inner.update_table(commit).await?;
+        if let Some((scope, were, _turn)) = waited
+            && self.store.ledger_rows(&scope).await.unwrap().len() > were
+        {
+            let due = self.before.lock().unwrap().take_if(|b| b.lists.is_some());
+            if let Some(b) = due {
+                (b.work)().await;
+            }
+            lost |= self.unheard.lock().unwrap().take_if(|t| *t == id).is_some();
+        }
         let aside = self.aside.lock().unwrap().take_if(|t| *t == id);
         if let Some(t) = aside {
             self.inner.rename_table(&t, &set_aside(&t)).await?;
@@ -13569,16 +13613,15 @@ async fn a_record_checked_before_a_forget_is_not_written_after_it() {
         if fails {
             let (on, episodes) = (Arc::downgrade(&held[1]), table(&ns, memstore::EPISODES));
             let flushes = held[1].before.lock().unwrap().take().unwrap().work;
+            let scope = scope.clone();
             held[1].before(&ns, memstore::EPISODES, 1, move || {
                 let (on, episodes, flushed) = (on.clone(), episodes.clone(), flushes());
+                let scope = scope.clone();
                 async move {
                     flushed.await;
                     // From the commit on.
-                    let on = on.upgrade().unwrap();
-                    let fail = on.clone();
-                    on.before(memstore::SYSTEM_NS, memstore::LEDGER, 1, move || {
-                        *fail.fails.lock().unwrap() = Some(episodes.clone());
-                        async {}
+                    on.upgrade().unwrap().once_listed(&scope, move |h| {
+                        *h.fails.lock().unwrap() = Some(episodes.clone());
                     });
                 }
             });
@@ -13671,8 +13714,9 @@ async fn a_record_checked_before_a_forget_is_not_written_after_it() {
 
 /// Part of a session's conversation forgotten: once the forget is answered, and whatever is written later, the
 /// session's row says nothing of its ask, name, outcome or reason from before, whether the session is open, ended with
-/// no record kept, or held by another server with a step or its end. What came after stays: that it ended, and an outcome given since. A forget whose row can't be written says it
-/// isn't finished, and one that can't tell whether it was made says that; made again, each is finished.
+/// no record kept, or held by another server with a step or its end. What came after stays: that it ended, and an
+/// outcome given since. A forget whose row can't be written says it isn't finished, and one that can't tell whether it was
+/// made says that; made again, or by the server later, each is finished.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_part_leaves_its_sessions_row_too() {
     if !crate::own_process("offboarding::a_forgotten_part_leaves_its_sessions_row_too") {
@@ -13842,7 +13886,7 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
     // The row the next forget writes isn't listed: the ledger isn't read from its write on.
     let row_not_listed = || {
         let (fail, on) = (Arc::downgrade(&held[0]), ns.clone());
-        held[0].before_forget(&ns, move |h| {
+        held[0].once_forgotten(&scope, move |h| {
             let fail = fail.clone();
             h.before(&on, memstore::QA_LOG, 1, move || {
                 let of = table(memstore::SYSTEM_NS, memstore::LEDGER);
@@ -13867,7 +13911,7 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
                     let fail = move |h: &DemoteMidForget| {
                         *h.fails.lock().unwrap() = Some(of.clone());
                     };
-                    held[0].before_forget(&ns, fail);
+                    held[0].once_forgotten(&scope, fail);
                 }
                 _ => row_not_listed(),
             }
@@ -14071,7 +14115,7 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
             ("/forget", note),
         ] {
             home = kept_home(&urls[0], "?org=acme", &alice, "/counts/sources").await;
-            held[0].before_forget(&ns, move |h| {
+            held[0].once_forgotten(&scope, move |h| {
                 let ledger = table(memstore::SYSTEM_NS, memstore::LEDGER);
                 *h.unheard.lock().unwrap() = Some(ledger.clone());
                 *h.fails.lock().unwrap() = (!read).then_some(ledger);
@@ -14091,6 +14135,145 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
         assert!(sources.is_none_or(|n| n < home), "{tag}: {home}: {now}");
         assert_eq!(served().await, [false; 2], "{tag}: served once forgotten");
         assert_eq!(without(&id, tag).await, (false, None));
+    }
+
+    // Not made again, it is finished by the server: where it was committed since the time given. A step the other server
+    // holds from before, or writes meanwhile, stays, with nothing of what was forgotten. So is one of a session that ended.
+    let finish = async |of: Arc<dyn Catalog>, since: i64| {
+        let store = Store::new(of);
+        let done = memstore::sessions::finish_forgets(&store, &scope, false, since).await;
+        let done = done.unwrap();
+        assert!(done.failed.is_none() && done.left == 0, "{:?}", done.failed);
+        done.sessions
+    };
+    // No one reads it: its forget landed.
+    let no_one = [memstore::FORGOTTEN.to_string()];
+    let is_hidden = async |of: &Value, tag: &str| {
+        let all = now().current_episodes(&scope).await.unwrap();
+        assert!(held[0].did(), "{tag}: not listed");
+        let of = of["episode_id"].as_str().unwrap();
+        assert_eq!(all[of].acl, no_one, "{tag}: not forgotten");
+    };
+    for (tag, meanwhile) in [
+        ("left", None),
+        ("leftended", None),
+        ("leftstep", Some(false)),
+        ("leftmeanwhile", Some(true)),
+    ] {
+        let id = begun(1, tag).await;
+        let ended = tag == "leftended";
+        if ended {
+            ask(1, "/sessions/end", ends(&id, tag)).await;
+            flush().await;
+        }
+        held[0].once_forgotten(&scope, move |h| {
+            let ledger = table(memstore::SYSTEM_NS, memstore::LEDGER);
+            *h.unheard.lock().unwrap() = Some(ledger.clone());
+            *h.fails.lock().unwrap() = Some(ledger);
+        });
+        let part = part(&id).await;
+        let (status, said) = sent(0, "/forget", part.clone()).await;
+        *held[0].fails.lock().unwrap() = None;
+        assert_eq!(status, 503, "{said}");
+        is_hidden(&part, tag).await;
+        // One whose record went with it isn't listed, but its row is there.
+        let log = async || {
+            memstore::qa_log::list_ids(&now(), &scope, &[&id])
+                .await
+                .unwrap()
+        };
+        let whole = format!("{:?}", log().await);
+        assert!(ended || whole.contains(&format!("xask{tag}")), "{whole}");
+        assert_eq!(finish(store.catalog(), i64::MAX).await, 0, "{tag}");
+        assert_eq!(format!("{:?}", log().await), whole, "{tag}: changed");
+        if meanwhile.is_some() {
+            step(1, &id, tag, 4, "one more").await;
+        }
+        if meanwhile == Some(true) {
+            held[0].before(&ns, memstore::QA_LOG, 1, || async {
+                memstore::sessions::flush().await.unwrap();
+            });
+        }
+        assert_eq!(finish(held[0].clone(), 0).await, 1, "{tag}");
+        assert!(held[0].did(), "{tag}: nothing was written meanwhile");
+        assert_eq!(without(&id, tag).await, (ended, None));
+        flush().await;
+        assert_eq!(without(&id, tag).await, (ended, None));
+        let said = format!("{:?}", row(&id).await.session.as_ref().unwrap().usage);
+        assert!(
+            meanwhile.is_none() || said.contains("calls: 5"),
+            "{tag}: {said}"
+        );
+        assert_eq!(finish(store.catalog(), 0).await, 0, "{tag}: not finished");
+    }
+
+    // Hidden by someone else than its person, or by a record sent for no one to read, it isn't theirs to finish: what
+    // holds some of it stays readable. Nor does more go with one of theirs than its forget takes: not a part that shares
+    // nothing with it, though a version kept whole went with it.
+    let hold = async |id: &str, source: &str, which: &str| -> Episode {
+        let said = format!("User: more {which}");
+        let mut e = Episode::sourced(source, said.as_bytes(), &["user:alice@acme.com"]);
+        e.document = Some(format!("sessions/{id}/conversation{which}"));
+        let one = std::slice::from_ref(&e);
+        now()
+            .commit(&scope, "alice@acme.com", one, &[])
+            .await
+            .unwrap();
+        e
+    };
+    for tag in ["others", "sent", "wide"] {
+        let id = begun(0, tag).await;
+        let named = part(&id).await;
+        let mut of = named["episode_id"].as_str().unwrap().to_string();
+        let source = now().current_episodes(&scope).await.unwrap()[&of]
+            .source
+            .clone();
+        let stays = match tag {
+            "wide" => {
+                hold(&id, &source, "").await;
+                hold(&id, &source, "/0000000090-0000000095").await
+            }
+            _ => hold(&id, &source, "/0000000000-0000000003").await,
+        };
+        match tag {
+            "others" => {
+                let target = AclTarget::Episode(of.clone());
+                let hid = now().change_acl(&scope, "acl-feed", &target, &no_one).await;
+                assert_eq!(hid.unwrap(), 1);
+            }
+            "sent" => {
+                let mut e = Episode::sourced("jira:acme", b"User: more", &[&no_one[0]]);
+                e.document = Some(format!("sessions/{id}/conversation/0000000001-0000000003"));
+                let one = std::slice::from_ref(&e);
+                now()
+                    .commit(&scope, "alice@acme.com", one, &[])
+                    .await
+                    .unwrap();
+                of = e.episode_id;
+            }
+            _ => {
+                held[0].once_forgotten(&scope, move |h| {
+                    let ledger = table(memstore::SYSTEM_NS, memstore::LEDGER);
+                    *h.unheard.lock().unwrap() = Some(ledger.clone());
+                    *h.fails.lock().unwrap() = Some(ledger);
+                });
+                let (status, said) = sent(0, "/forget", named.clone()).await;
+                *held[0].fails.lock().unwrap() = None;
+                assert_eq!(status, 503, "{said}");
+                is_hidden(&named, tag).await;
+            }
+        }
+        let log = async || {
+            let rows = memstore::qa_log::list_ids(&now(), &scope, &[&id]).await;
+            format!("{:?}", rows.unwrap())
+        };
+        let whole = log().await;
+        let finished = finish(store.catalog(), 0).await;
+        let all = now().current_episodes(&scope).await.unwrap();
+        assert_eq!(all[&of].acl, no_one, "{tag}");
+        assert_eq!(all[&stays.episode_id].acl, stays.acl, "{tag}: forgotten");
+        assert_eq!(finished, usize::from(tag == "wide"), "{tag}");
+        assert_eq!(log().await == whole, tag != "wide", "{tag}");
     }
 }
 
