@@ -59,7 +59,9 @@ wherever they are in the folder:
 
 - it rewrites them in place, and only those whose content changed (a second run with nothing new touches no file);
 - it removes those whose entity or episode the memory no longer has, or you may no longer read (a forgotten note,
-  a deleted source), and the folders that leaves empty;
+  a deleted source), and the folders that leaves empty. It asks for each by its id first: one the memory still has
+  but didn't list, as it changed while it was read, stays as it was and is said at the end. If the server can't
+  answer, the export stops and removes nothing more;
 - it never changes or removes a note without the marker. Your own notes can sit beside the export's and link to
   them; a name one of your notes holds already is never taken (the export's note gets the entity's key added).
 
