@@ -829,6 +829,27 @@ impl Reads {
                     writer::redacted(&e)
                 );
             }
+            // A title that would say what its sayer forgot is the next line's; where that can't be read, none is given.
+            let named = a.listed.iter();
+            let named = named.map(|u| (u.episode_id.as_str(), u.source.as_str()));
+            let less = self.with_forgotten(store, s, who, named).await;
+            if let Err(e) = &less {
+                eprintln!("arrivals in {}: titles: {}", s.scope(), writer::redacted(e));
+            }
+            for u in &mut a.listed {
+                match &less {
+                    Ok(less) => {
+                        if let Some(body) = less.get(&u.episode_id) {
+                            let title = crate::arrivals::title(&u.source, body.as_bytes()).title;
+                            u.title = Some(title).filter(|t| !t.is_empty());
+                        }
+                    }
+                    Err(_) if s.vis().may_hold_forgotten(&u.episode_id, &u.source) => {
+                        u.title = None
+                    }
+                    Err(_) => {}
+                }
+            }
             if i > 0 {
                 from.extend(a.listed.iter().map(|u| (u.episode_id.clone(), i)));
             }
@@ -943,6 +964,46 @@ impl Reads {
         }
         self.note(out.len(), out.keys().map(String::as_str));
         Ok(out)
+    }
+
+    /// [`Reads::episodes`] as a search answers with them: each body less what its sayer forgot of it
+    /// ([`crate::Vis::without_forgotten`]). What a search says of an episode it read whole comes from here.
+    pub async fn episodes_to_answer(
+        &self,
+        store: &Store,
+        who: &Principal,
+        ids: &[String],
+    ) -> Result<HashMap<String, (usize, Episode)>> {
+        let mut found = self.episodes(store, who, ids).await?;
+        for (id, (i, ep)) in found.iter_mut() {
+            if let Some(body) = less_forgotten(self.session_at(*i), id, ep) {
+                ep.body = body.into_bytes();
+            }
+        }
+        Ok(found)
+    }
+
+    /// Of `episodes` (id, source), those `session` holds a forgotten sentence in, each with its body less it. Only
+    /// the episodes of someone who forgot something are read.
+    pub async fn with_forgotten(
+        &self,
+        store: &Store,
+        session: &Session,
+        who: &Principal,
+        episodes: impl Iterator<Item = (&str, &str)>,
+    ) -> Result<HashMap<String, String>> {
+        let ids: Vec<String> = episodes
+            .filter(|(id, source)| session.vis().may_hold_forgotten(id, source))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let read = session.episodes(store, who, &ids).await?;
+        Ok(read
+            .into_iter()
+            .filter_map(|(id, ep)| less_forgotten(session, &id, &ep).map(|body| (id, body)))
+            .collect())
     }
 
     /// [`Session::read_in`] in every scope read, the caller's own first.
@@ -1298,6 +1359,15 @@ fn scoped<T, K: std::hash::Hash + Eq>(
         items.push(x);
     }
     Scoped { items, from }
+}
+
+/// The body of `ep` less what its sayer forgot of it, where it holds any of that.
+fn less_forgotten(session: &Session, id: &str, ep: &Episode) -> Option<String> {
+    let body = String::from_utf8_lossy(&ep.body);
+    match session.vis().without_forgotten(id, &ep.source, &body) {
+        std::borrow::Cow::Owned(less) => Some(less),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
 }
 
 /// The sources of these episodes in `scope`, from its episodes' rows (no body is read).
