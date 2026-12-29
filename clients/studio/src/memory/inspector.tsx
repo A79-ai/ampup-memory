@@ -598,7 +598,7 @@ function Row({ c, onFocus }: { c: Child; onFocus: (f: Focus) => void }) {
     title = c.kind === "skill_index" ? "Routing index" : humanize(c.name);
     sub =
       c.kind === "skill_index"
-        ? `${(c.count ?? 0).toLocaleString()} skills`
+        ? `${(c.count ?? 0).toLocaleString()} ${c.count === 1 ? "skill" : "skills"}`
         : (c.when ?? <span className="mono">{c.name}</span>);
   }
   if (c.title) {
@@ -1348,7 +1348,7 @@ function AdvicePane({
               <div className="subtitle">
                 {a.runs != null && (
                   <span>
-                    {a.runs} runs{a.wrong ? `, ${a.wrong} went wrong` : ""}
+                   {a.runs.toLocaleString()} {a.runs === 1 ? "run" : "runs"}{a.wrong ? `, ${a.wrong} went wrong` : ""}
                   </span>
                 )}
                 {a.learned_at != null && (

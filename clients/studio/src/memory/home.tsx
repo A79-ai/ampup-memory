@@ -980,7 +980,7 @@ function ByReuse({ r }: { r: Reuse }) {
             </p>
           )}
           {r.recall.reads > 0 && (
-            <p>Hooks also recalled {r.recall.facts_served.toLocaleString()} facts unasked; not counted.</p>
+            <p>Hooks also recalled {r.recall.facts_served.toLocaleString()} {r.recall.facts_served === 1 ? "fact" : "facts"} unasked; not counted.</p>
           )}
         </InfoTip>
       </span>
@@ -1260,12 +1260,12 @@ function InMemory({
       <p className="hm-small">
         {episodes != null && (
           <>
-            {episodesAt ? <a href={episodesAt}>{episodes.toLocaleString()} episodes</a> : `${episodes.toLocaleString()} episodes`}
+            {episodesAt ? <a href={episodesAt}>{episodes.toLocaleString()} {episodes === 1 ? "episode" : "episodes"}</a> : `${episodes.toLocaleString()} ${episodes === 1 ? "episode" : "episodes"}`}
             {" · "}
           </>
         )}
-        {entities != null && <a href={factsAt}>{entities.toLocaleString()} entities</a>}
-        {weekFacts != null && <> {"·"} {weekFacts.toLocaleString()} new facts this week</>}
+        {entities != null && <a href={factsAt}>{entities.toLocaleString()} {entities === 1 ? "entity" : "entities"}</a>}
+        {weekFacts != null && <> {"·"} {weekFacts.toLocaleString()} {weekFacts === 1 ? "new fact" : "new facts"} this week</>}
       </p>
     </>
   );

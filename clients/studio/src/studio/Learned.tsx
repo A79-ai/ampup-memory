@@ -2444,7 +2444,7 @@ export function Learned({
                     <dt>Advice learned</dt>
                     <dd>
                       {totals.lessons.toLocaleString()}{" "}
-                      <small>from {totals.runs.toLocaleString()} runs</small>
+                      <small>from {totals.runs.toLocaleString()} {totals.runs === 1 ? "run" : "runs"}</small>
                     </dd>
                   </div>
                   <TileFilter
