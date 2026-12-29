@@ -2103,3 +2103,103 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* The top card's two figures compared with notes and without: a bar for each, on one scale. */
+.tu-versus {
+  display: grid;
+  gap: 3px;
+  padding: 7px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.tu-versus .tu-named {
+  display: flex;
+  align-items: center;
+  color: var(--ink);
+  font-size: 13px;
+}
+.tu-versus .tu-named em {
+  margin-left: auto;
+  font-size: 12px;
+}
+.tu-versus em.tu-with {
+  color: var(--tu-a);
+}
+.tu-versus em.tu-without {
+  color: #d97a1e;
+}
+.tu-versus-row {
+  display: grid;
+  grid-template-columns: 82px 1fr 52px;
+  gap: 10px;
+  align-items: center;
+}
+.tu .tu-versus-row .tu-meter-bar {
+  grid-column: auto;
+}
+.tu-versus-row b {
+  color: var(--ink);
+  text-align: right;
+}
+.tu .tu-versus-row i.tu-with {
+  background: var(--tu-a);
+}
+.tu .tu-versus-row i.tu-without {
+  background: #d97a1e;
+}
+.tu-versus small {
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.tu .tu-versus-n {
+  text-align: left;
+}
+.tu-wd .tov-trend {
+  padding: 0;
+  border: 0;
+}
+
+/* A panel's figure with notes, without, and how far apart. */
+.tu-wd-vs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin-top: 12px;
+}
+.tu-wd-vs > div {
+  display: grid;
+  gap: 3px;
+  align-content: start;
+  padding-left: 12px;
+  border-left: 2px solid var(--line);
+  font-size: 13px;
+}
+.tu-wd-vs b {
+  font-size: 22px;
+  line-height: 1.2;
+  font-weight: 600;
+}
+.tu-wd-vs > .with {
+  border-color: var(--tov-good);
+}
+.tu-wd-vs > .without {
+  border-color: var(--tov-bad);
+}
+.tu-wd-vs > .with b {
+  color: var(--tov-good);
+}
+.tu-wd-vs > .without b {
+  color: var(--tov-bad);
+}
+.tu .tu-wd .tu-wd-weeks :is(th, td) {
+  width: auto;
+}
+.tu .tu-wd .tu-wd-weeks :is(th, td):first-child {
+  width: 27%;
+}
+@media (max-width: 700px) {
+  .tu-wd-vs {
+    grid-template-columns: 1fr;
+  }
+}

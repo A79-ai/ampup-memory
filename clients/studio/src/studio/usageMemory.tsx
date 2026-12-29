@@ -5,6 +5,7 @@
 import "./traces.css";
 import { useEffect, useMemo, useState } from "react";
 import { ApiError, errorText } from "../transport";
+import { InfoTip } from "../memory/InfoTip";
 import { browse, call, keep, keptAs } from "../memory/api";
 import type { Selection } from "../memory/types";
 import {
@@ -208,9 +209,9 @@ const METRICS: Metric[] = [
   {
     id: "interventions",
     short: "Step-ins a session",
-    label: "Human interventions per session",
+    label: "Human interventions",
     sub: "per session, lower is better",
-    title: "How often the person stepped in on their agent: corrected requests, interrupts and messages sent mid-turn, per session.",
+    title: "How often the person stepped in on their agent: corrected requests, interrupts and messages sent while it was working, per session.",
     how: "Each session's corrected requests (graded by the request grader, v5 or later), interrupts and mid-turn messages, added up and divided by the sessions.",
     per: "per session",
     unit: "Interventions per session",
@@ -221,13 +222,13 @@ const METRICS: Metric[] = [
       ["Sessions", n(a.stepped_in.sessions)],
       ["Corrected requests", n(a.stepped_in.corrected)],
       ["Interrupts", n(a.stepped_in.interrupts)],
-      ["Mid-turn messages", n(a.stepped_in.mid_turn)],
+      ["Messages while it worked", n(a.stepped_in.mid_turn)],
     ],
   },
   {
     id: "repeats",
     short: "Repeat corrections",
-    label: "Repeat-correction rate",
+    label: "Repeat corrections",
     sub: "per 100 checked sessions, lower is better (early)",
     title: "A rule a person had to tell their agent although it was already a team rule when the session began, per 100 checked sessions.",
     how: `Early: a model compares each rule told with the team's rules, and its matches haven't been checked by hand yet. A rule said several times in one session counts once. Sessions graded before this check are left out. Handed: the session had been given that rule before the person told it. The older rate, which needs no team rule, counts a rule a teammate told earlier: ${REPEAT_RULE}. Preventable: told earlier by at least two others.`,
@@ -536,7 +537,8 @@ export function TrendChart({
  * they were; the figures that say nothing yet are named under them. A row opens its detail. */
 function Arms({ sv, on, onOpen }: { sv: Savings; on?: string | null; onOpen: (id: string) => void }) {
   const m = sv.matched!;
-  const rows = METRICS.map((mt) => {
+  // The top card has the other two.
+  const rows = METRICS.filter((mt) => !VERSUS.includes(mt.id)).map((mt) => {
     const a = mt.of(m.advice, wholeOf(sv, "advice"));
     const b = mt.of(m.holdout, wholeOf(sv, "holdout"));
     return { mt, a, b, r: relOf(mt, a, b) };
@@ -767,7 +769,7 @@ function MetricDetail({
   const u = USAGE.find((x) => x.id === id);
   const m = sv?.matched;
   return (
-    <article className="tov-detail">
+    <article className={mt && m ? "tu-wd" : "tov-detail"} aria-label={mt?.label}>
       {mt && m ? (
         (() => {
           const a = mt.of(m.advice, wholeOf(sv!, "advice"));
@@ -779,62 +781,52 @@ function MetricDetail({
           const held = mt.parts(m.holdout, wholeOf(sv!, "holdout"));
           return (
             <>
-              <header className="tr-head">
-                <div className="tr-head-top">
-                  <h1 className="tr-title tov-detail-title">{mt.label}</h1>
-                  {r != null && (
-                    <div className="tr-head-pills">
-                      <span className={`tov-pill-verdict ${Math.round(100 * r) === 0 ? "" : r > 0 ? "good" : "bad"}`}>
-                        {said(mt, a!, b!)}
-                      </span>
-                    </div>
-                  )}
+              <header>
+                <div className="tu-wd-h">
+                  <h2>{mt.label}</h2>
+                  {r != null && <span className={`tov-pill-verdict ${Math.round(100 * r) === 0 ? "" : r > 0 ? "good" : "bad"}`}>{said(mt, a!, b!)}</span>}
                 </div>
-                <p className="tr-prompt">
+                <p>
                   {mt.title} {mt.better === "lower" ? "Lower" : "Higher"} is better.
                 </p>
-                <div className="tr-meta">
-                  <span>Last {sv?.days ?? 30} days</span>
-                  <span>By {step === 1 ? "day" : "week"}</span>
-                  <span>Served: {count(m.advice.sessions)} matched sessions</span>
-                  <span>Held out: {count(m.holdout.sessions)} matched sessions</span>
-                </div>
               </header>
-              <section className="tr-card" aria-labelledby="tov-d-sum">
-                <div className="tr-card-head">
-                  <h2 id="tov-d-sum">Served vs held out</h2>
+              <section>
+                <div className="tu-wd-h">
+                  <h3>With notes vs without</h3>
+                  <small>All sessions, {sv?.days ?? 30} days</small>
                 </div>
-                <div className="tov-sum">
-                  <div>
-                    <span className="tov-ab-name">Served team notes</span>
+                <div className="tu-wd-vs">
+                  <div className="with">
+                    <span>With notes</span>
                     <span>
-                      <b className="tov-ab-a">{big(a)}</b> <small>{mt.per}</small>
+                      <b>{big(a)}</b> {a != null && mt.per}
                     </span>
-                    <small className="ap-muted">over {count(m.advice.sessions)} matched sessions</small>
+                    <small>over {count(m.advice.sessions)} matched sessions</small>
                   </div>
-                  <div>
-                    <span className="tov-ab-name">Held out</span>
+                  <div className="without">
+                    <span>Without notes</span>
                     <span>
-                      <b className="tov-ab-b">{big(b)}</b> <small>{mt.per}</small>
+                      <b>{big(b)}</b> {b != null && mt.per}
                     </span>
-                    <small className="ap-muted">over {count(m.holdout.sessions)} matched sessions</small>
+                    <small>over {count(m.holdout.sessions)} matched sessions</small>
                   </div>
-                  <div className={r == null ? "" : r >= 0 ? "good" : "bad"}>
-                    <span className="tov-ab-name">Difference</span>
+                  <div className={r == null || Math.round(100 * r) === 0 ? "" : r > 0 ? "with" : "without"}>
+                    <span>Difference</span>
                     <b>{r != null ? said(mt, a!, b!) : "—"}</b>
-                    <small className="ap-muted">{mt.better === "lower" ? "Lower" : "Higher"} is better</small>
+                    <small>{mt.better === "lower" ? "Lower" : "Higher"} is better</small>
                   </div>
                 </div>
+                <p className="tu-wd-note">Only sessions a team note matched are compared: some were given it, the rest had it held back. This is not a randomized comparison, so a gap isn&apos;t proof the notes caused it.</p>
               </section>
-              <section className="tr-card" aria-labelledby="tov-d-trend">
-                <div className="tr-card-head">
-                  <h2 id="tov-d-trend">By {step === 1 ? "day" : "week"}</h2>
+              <section>
+                <div className="tu-wd-h">
+                  <h3>By {step === 1 ? "day" : "week"}</h3>
                   <div className="tov-ab-key ap-small">
                     <span>
-                      <i className="good" /> Served
+                      <i className="good" /> With notes
                     </span>
                     <span>
-                      <i className="held" /> Held out
+                      <i className="held" /> Without notes
                     </span>
                   </div>
                 </div>
@@ -843,15 +835,15 @@ function MetricDetail({
                   labels={labels}
                   show={mt.show}
                   lines={[
-                    { name: "Held out", cls: "held", values: ho, sessions: pts.map((p) => p.holdout.sessions) },
-                    { name: "Served", cls: "served", values: sa, sessions: pts.map((p) => p.advice.sessions) },
+                    { name: "Without notes", cls: "held", values: ho, sessions: pts.map((p) => p.holdout.sessions) },
+                    { name: "With notes", cls: "served", values: sa, sessions: pts.map((p) => p.advice.sessions) },
                   ]}
                 />
               </section>
-              <section className="tr-card" aria-labelledby="tov-d-table">
-                <div className="tr-card-head">
-                  <h2 id="tov-d-table">{step === 1 ? "Day" : "Week"} by {step === 1 ? "day" : "week"}</h2>
-                </div>
+              <section className="tu-wd-weeks">
+                <h3>
+                  {step === 1 ? "Day" : "Week"} by {step === 1 ? "day" : "week"}
+                </h3>
                 <Table<(typeof pts)[number]>
                   label={`${mt.label} by ${step === 1 ? "day" : "week"}`}
                   rows={pts}
@@ -859,13 +851,13 @@ function MetricDetail({
                   rowKey={(p) => String(p.from)}
                   cols={[
                     { id: "when", head: step === 1 ? "Day" : "Week", cell: (p) => spanOf(step, p.from, p.to), by: (p) => p.from },
-                    { id: "s", head: "Served", num: true, cell: (p) => big(pointOf(mt, p.advice)) },
-                    { id: "sn", head: "Served sessions", num: true, cell: (p) => count(p.advice.sessions) },
-                    { id: "h", head: "Held out", num: true, cell: (p) => big(pointOf(mt, p.holdout)) },
-                    { id: "hn", head: "Held-out sessions", num: true, cell: (p) => count(p.holdout.sessions) },
+                    { id: "s", head: "With notes", num: true, cell: (p) => <b>{big(pointOf(mt, p.advice))}</b> },
+                    { id: "sn", head: "Sessions", num: true, cell: (p) => count(p.advice.sessions) },
+                    { id: "h", head: "Without notes", num: true, cell: (p) => <b>{big(pointOf(mt, p.holdout))}</b> },
+                    { id: "hn", head: "Sessions", num: true, cell: (p) => count(p.holdout.sessions) },
                     {
                       id: "d",
-                      head: "Served vs held out",
+                      head: "Difference",
                       num: true,
                       cell: (p) => {
                         const [s, h] = [pointOf(mt, p.advice), pointOf(mt, p.holdout)];
@@ -876,15 +868,10 @@ function MetricDetail({
                   ]}
                 />
               </section>
-              <section className="tr-card" aria-labelledby="tov-d-parts">
-                <div className="tr-card-head">
-                  <h2 id="tov-d-parts">What goes into it</h2>
-                </div>
-                <p className="ap-muted ap-small tov-lede">{mt.how}</p>
-                <PartsTable
-                  rows={mt.parts(m.advice, wholeOf(sv!, "advice")).map(([l, x], i) => [l, x, held[i]?.[1] ?? "—"])}
-                  two
-                />
+              <section>
+                <h3>What goes into it</h3>
+                <p className="tu-wd-note">{mt.how}</p>
+                <PartsTable rows={mt.parts(m.advice, wholeOf(sv!, "advice")).map(([l, x], i) => [l, x, held[i]?.[1] ?? "—"])} two />
               </section>
             </>
           );
@@ -1005,7 +992,7 @@ function MetricDetail({
 
 /** A small table of counts: a label and one value, or a value for each group. */
 export function PartsTable({ rows, two, head }: { rows: string[][]; two?: boolean; head?: string[] }) {
-  const h = head ?? (two ? ["Count", "Served", "Held out"] : ["Count", ""]);
+  const h = head ?? (two ? ["Count", "With notes", "Without notes"] : ["Count", ""]);
   return (
     <div className="tov-scroll">
       <table className="lv-table tov-table">
@@ -1239,15 +1226,111 @@ export function helpShares(c: Contrib): Map<string, { share: number; taught: num
 /** Whether an id is one of the figures below: a link may name any. */
 export const isFigure = (id: string) => [...METRICS, ...USAGE].some((x) => x.id === id);
 
+/** The comparison of team notes against held out, as the savings report makes it: an org admin's. Read once, for the top
+ * card and the memory's part. */
+export function useSavings(sel: Selection, days: number, on: boolean) {
+  const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
+  return useRead<Savings | null>(`savings:${on ? scope : "-"}:${days}`, () => (on ? browse<Savings>({ op: "savings", days }, sel) : Promise.resolve(null)));
+}
+type SavingsRead = ReturnType<typeof useSavings>;
+
+/** The figures of that comparison the top card shows too, in its panels' order. */
+export const VERSUS = ["interventions", "repeats"];
+
+/** Those figures on the top card, a bar with notes beside one without, each opening its panel. */
+export function Versus({ read, days, narrowed, onOpen }: { read: SavingsRead; days: number; narrowed: boolean; onOpen: (id: string) => void }) {
+  const sv = read.data;
+  const m = sv?.matched;
+  if (read.error && !sv)
+    return (
+      <p className="tu-small tu-versus-n">
+        Human interventions and repeat corrections couldn&apos;t be read.{" "}
+        <button type="button" className="tu-link tu-under" onClick={read.retry}>
+          Try again
+        </button>
+      </p>
+    );
+  if (!sv || !m) return <p className="tu-small tu-versus-n">{read.ready ? "Nothing to compare with and without notes yet." : "Reading what the notes changed…"}</p>;
+  return (
+    <>
+      {VERSUS.map((id) => {
+        const mt = METRICS.find((x) => x.id === id)!;
+        const [a, b] = [mt.of(m.advice, wholeOf(sv, "advice")), mt.of(m.holdout, wholeOf(sv, "holdout"))];
+        const r = relOf(mt, a, b);
+        const most = Math.max(a ?? 0, b ?? 0) || 1;
+        return (
+          <div key={id} className="tu-versus tu-opens">
+            <span className="tu-named">
+              <button type="button" className="tu-open" onClick={() => onOpen(id)}>
+                {mt.label}
+              </button>
+              <InfoTip label={`About ${mt.label}`}>{mt.title} Lower is better.</InfoTip>
+              <small>{mt.per}</small>
+              {r != null && <em className={Math.round(100 * r) === 0 ? "" : r > 0 ? "tu-with" : "tu-without"}>{said(mt, a!, b!)}</em>}
+            </span>
+            {([["With notes", a, "tu-with"], ["Without notes", b, "tu-without"]] as const).map(([name, x, cls]) => (
+              <span key={name} className="tu-versus-row">
+                {name}
+                <span className="tu-meter-bar">
+                  <i className={cls} style={{ width: `${(100 * (x ?? 0)) / most}%` }} />
+                </span>
+                <b>{x == null ? "Too few" : mt.show(x)}</b>
+              </span>
+            ))}
+          </div>
+        );
+      })}
+      {narrowed && <p className="tu-small tu-versus-n">All sessions, {days} days</p>}
+    </>
+  );
+}
+
+const Chevron = ({ d }: { d: string }) => (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d={d} />
+  </svg>
+);
+
+/** A panel's arrows, to the one before and the one after among `ids`. */
+export function Steps({ ids, id, onOpen }: { ids: readonly string[]; id: string; onOpen: (id: string) => void }) {
+  const step = (d: number) => onOpen(ids[(ids.indexOf(id) + d + ids.length) % ids.length]!);
+  return (
+    <>
+      <button type="button" className="tov-panel-x" aria-label="Previous" title="Previous" onClick={() => step(-1)}>
+        <Chevron d="M4 10l4-4 4 4" />
+      </button>
+      <button type="button" className="tov-panel-x" aria-label="Next" title="Next" onClick={() => step(1)}>
+        <Chevron d="M4 6l4 4 4-4" />
+      </button>
+    </>
+  );
+}
+
+/** What one of the top card's figures is and how it's counted, and the way to the next. */
+function VersusTools({ id, order, onOpen }: { id: string; order: readonly string[]; onOpen: (id: string) => void }) {
+  const mt = METRICS.find((x) => x.id === id)!;
+  return (
+    <>
+      <InfoTip label="What this is and how it's counted">
+        <span className="tu-how">
+          <b>What it is</b>
+          <span>{mt.title}</span>
+          <b>How it&apos;s counted</b>
+          <span>{mt.how}</span>
+        </span>
+      </InfoTip>
+      <Steps ids={order} id={id} onOpen={onOpen} />
+    </>
+  );
+}
+
 /** What the memory did over the page's period, for the whole org: nothing where its people's activity is off, or while
  * it is read. `open` is the figure open in its side panel, if any: the page's to hold, as it has one panel. */
-export function MemoryWork({ sel, b, days, contrib, open, onOpen }: { sel: Selection; b: Book; days: number; contrib: Contrib; open: string | null; onOpen: (id: string | null) => void }) {
+export function MemoryWork({ sel, b, days, contrib, savings, order, open, onOpen }: { sel: Selection; b: Book; days: number; contrib: Contrib; savings: SavingsRead; /** The top card's panels, as their arrows go. */ order: readonly string[]; open: string | null; onOpen: (id: string | null) => void }) {
   const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
   const sessions = useRead<Sessions>(`${scope}:${days}`, () =>
     browse<Sessions>({ op: "agent_sessions", whose: "all", days, limit: 1, automated: false }, sel),
   );
-  // The comparison of team notes against held out, as the savings report makes it, and the sessions served a note.
-  const savings = useRead<Savings>(`savings:${scope}:${days}`, () => browse<Savings>({ op: "savings", days }, sel));
   const activity = useRead<Activity>(`activity:${scope}:${days}`, () =>
     call<Activity>({ org: sel.org, team: sel.team }, "admin", { op: "activity", sinceDays: days, limit: 1 }),
   );
@@ -1281,8 +1364,8 @@ export function MemoryWork({ sel, b, days, contrib, open, onOpen }: { sel: Selec
     <>
       {open && (
         <div className="studio ap lr ad trc tu-detail">
-          <MetricPanel label="What the memory did" onClose={() => onOpen(null)}>
-            {!savings.ready || !activity.ready ? <p className="ap-pad ap-muted">Reading the figure…</p> : <MetricDetail id={open} sv={savings.data} ac={activity.data} s={s} />}
+          <MetricPanel {...(VERSUS.includes(open) ? { tools: <VersusTools id={open} order={order} onOpen={onOpen} /> } : { label: "What the memory did" })} onClose={() => onOpen(null)}>
+            {!savings.ready || !activity.ready ? <p className="ap-pad ap-muted">Reading the figure…</p> : <MetricDetail id={open} sv={savings.data ?? undefined} ac={activity.data} s={s} />}
           </MetricPanel>
         </div>
       )}
