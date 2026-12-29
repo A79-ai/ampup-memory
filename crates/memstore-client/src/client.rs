@@ -1414,17 +1414,17 @@ fn use_context(server: &str, org: &str, team: Option<&str>, chosen: bool) -> Res
     ctx.chosen = chosen;
     let name = ctx.default_name();
     let mut config = Config::load()?;
-    let before = config
-        .current
-        .as_ref()
-        .and_then(|n| config.contexts.get(n))
-        .cloned()
-        .unwrap_or_default();
+    // What this client uses, by the sign-in or the environment, whichever comes first.
+    let used = || {
+        let c = crate::hook::Client::from_env(Duration::from_secs(5));
+        (c.org, c.url)
+    };
+    let before = used();
     config.put_context(&name, ctx.clone());
     config.save()?;
     println!("Switched to context {name}");
-    if let (Some(was), Some(old)) = (before.get("org"), before.get("server"))
-        && (was, old) != (org, server)
+    if let (Some(was), old) = &before
+        && used() != before
     {
         println!(
             "Active org changed from {was} at {old} to {org} at {server}, for later sessions too. To switch back: /ampup-memory:login {old} \
@@ -1451,7 +1451,7 @@ fn use_context(server: &str, org: &str, team: Option<&str>, chosen: bool) -> Res
         ),
         false => println!(
             "Not used in this terminal: it is set up to use {named} (AMPUP_MEMORY_URL{} in its environment). Name the \
-             org to use it instead: /ampup-memory:login --org {org} (the CLI: join {server} --org {org})",
+             org to use it instead: /ampup-memory:login {server} --org {org} (the CLI: join {server} --org {org})",
             if here.is_some() {
                 ", AMPUP_MEMORY_ORG"
             } else {
