@@ -316,7 +316,7 @@ pub async fn run(opts: Options) -> Result<()> {
     if !opts.estimate
         && opts.send
         && crate::settings::CAPTURE.get()
-        && (sessions.iter().any(to_send) || opts.project_skills.is_some())
+        && (sessions.iter().any(to_send) || opts.project_skills.is_some() || excerpts(&opts))
         && crate::client::confirm(&format!("{going}Send these? [y/N] "), false)? == Some(false)
     {
         println!("Nothing was sent.");
@@ -843,6 +843,11 @@ fn to_send(s: &Session) -> bool {
     !s.kept && !s.short && std::env::var("CLAUDE_CODE_SESSION_ID").ok().as_ref() != Some(&s.id)
 }
 
+/// Whether the memory's server is sent parts of the sessions, kept already or not, to write the page from ([`insights`]).
+fn excerpts(opts: &Options) -> bool {
+    opts.open && opts.notes > 0 && opts.notes_with == NotesWith::Memory
+}
+
 /// Where a run goes and what of it, for the person to say yes to: the org and its server, each repository with the
 /// sessions it would send and the skills its `.claude/skills` has, the most sessions first, and who would read those.
 fn going(client: &Client, sessions: &[Session], opts: &Options) -> String {
@@ -877,6 +882,12 @@ fn going(client: &Client, sessions: &[Session], opts: &Options) -> String {
                      group:<name>).\n"
                 .into(),
         });
+    }
+    if excerpts(opts) {
+        out.push_str(
+            "Memory Replay: Claude on this server reads your messages that read as corrections, and samples of your \
+             costly connector calls, secrets blanked (--notes 0: none).\n",
+        );
     }
     out
 }

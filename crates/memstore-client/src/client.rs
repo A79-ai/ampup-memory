@@ -1423,11 +1423,16 @@ fn use_context(server: &str, org: &str, team: Option<&str>, chosen: bool) -> Res
     config.put_context(&name, ctx.clone());
     config.save()?;
     println!("Switched to context {name}");
+    let now = used();
     if let (Some(was), old) = &before
-        && used() != before
+        && now != before
     {
+        let to = match &now {
+            (Some(o), url) => format!("{o} at {url}"),
+            (None, url) => url.clone(),
+        };
         println!(
-            "Active org changed from {was} at {old} to {org} at {server}, for later sessions too. To switch back: /ampup-memory:login {old} \
+            "Active org changed from {was} at {old} to {to}, for later sessions too. To switch back: /ampup-memory:login {old} \
              --org {was} (the CLI: join {old} --org {was})"
         );
     }
@@ -1582,14 +1587,19 @@ async fn make_own_org(
     Ok(org)
 }
 
-/// A yes or no from the person at the terminal (an empty answer is `enter`), or None where there is no terminal.
+/// A yes or no from the person at the terminal (an empty answer is `enter`), or None where nobody is there to answer.
+/// Asked on stderr where the output goes elsewhere (`| tee`).
 pub(crate) fn confirm(prompt: &str, enter: bool) -> Result<Option<bool>> {
     use std::io::{IsTerminal, Write};
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+    if !std::io::stdin().is_terminal() {
         return Ok(None);
     }
-    print!("{prompt}");
-    std::io::stdout().flush()?;
+    if std::io::stdout().is_terminal() {
+        print!("{prompt}");
+        std::io::stdout().flush()?;
+    } else {
+        eprint!("{prompt}");
+    }
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(Some(match line.trim().to_ascii_lowercase().as_str() {
