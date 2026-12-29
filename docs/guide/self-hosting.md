@@ -93,6 +93,17 @@ says otherwise; later reads take only the commits after the last one read (`CURS
 If that commit is gone (rewritten history, then garbage collection), the next read starts from `--since` again, and
 what's held already as sent isn't written again. Commits later rebased away stay in memory beside their rewrites.
 
+`ampup-memory sources add gitlab GROUP/PROJECT [--since DATE] [--dir DIR]` names a GitLab project, under any number
+of subgroups. The token is `GITLAB_TOKEN` in the server's environment (a personal, group or project access token
+with the `read_api` scope); a public project is also read with none. It is never stored. GitLab is `GITLAB_URL` (or
+`AMPUP_MEMORY_GITLAB_URL`), else `https://gitlab.com`; one server reads one GitLab. Each issue and merge request is
+written as of its last update (source `gitlab:GROUP/PROJECT#N` for an issue, `gitlab:GROUP/PROJECT#!N` for a merge
+request): title, description, state and author, without comments. Confidential issues are left out, since the
+server's groups may read what GitLab wouldn't show them; one made confidential after it was read stays in memory.
+Issues and merge requests keep a cursor each, read as GitHub's is. A server a session starts by itself gets
+`GITLAB_TOKEN` and `GITLAB_URL` from that session's environment; the background service has neither, but carries
+`AMPUP_MEMORY_GITLAB_URL`. Studio's links to these records open gitlab.com.
+
 `ampup-memory sources add linear WORKSPACE/TEAM [--since DATE]` names a Linear team: the workspace's URL key, as in
 its address, and the team's key (`acme/ENG`). The server reads it with a personal API key in its environment,
 `LINEAR_API_KEY` (from Linear's settings, Security & access); the key is never stored, and a key for another
