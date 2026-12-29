@@ -5525,6 +5525,7 @@ fn listable_remember_source(source: &str) -> bool {
     let person = (author.starts_with("key:") || author.contains('@'))
         && !author.starts_with(crate::runs::IMPORT);
     let server_own = rest.starts_with("memstore:")
+        && !crate::origin::rule(rest)
         && !rest.starts_with(crate::SESSION_SOURCE)
         && !rest.starts_with(crate::TRANSCRIPT_SOURCE);
     person
@@ -10625,7 +10626,13 @@ async fn handle(
                 ));
             }
         };
-        let args = match remember_route_for(&state, &who, args) {
+        let rule = args["for"] == TEAM_RULE;
+        let store = state.store.read().unwrap().clone();
+        let args = match rule {
+            true => remember_rule(&state, &store, &scope, &who, &via, &args).await,
+            false => remember_route_for(&state, &who, args),
+        };
+        let args = match args {
             Ok(a) => a,
             Err(e) => {
                 return Ok(reply(
@@ -10640,7 +10647,6 @@ async fn handle(
             .unwrap_or_default()
             .trim()
             .to_string();
-        let store = state.store.read().unwrap().clone();
         let done = match writes {
             Writes::Inbox => remember(&state, &who, &args)
                 .await
@@ -10653,7 +10659,7 @@ async fn handle(
                 Ok(json!({"episode_id": null, "forgotten": true, "scope": scope.to_string(),
                           "why": crate::sessions::FORGOTTEN_WHOLE}))
             }
-            _ => commit_note_counted(&state, &store, &scope, &who, &args, false, None, vec![])
+            _ => commit_note_counted(&state, &store, &scope, &who, &args, rule, None, vec![])
                 .await
                 .map(|(id, readers, redacted)| {
                     json!({"episode_id": id, "scope": scope.to_string(), "readers": readers,
@@ -20508,9 +20514,14 @@ async fn mcp(
                 }
                 "remember_memory" if writes == Writes::Inbox => remember(state, who, args).await,
                 "remember_memory" if writes == Writes::Scope => {
-                    match remember_for(state, who, args) {
+                    let rule = args["for"] == TEAM_RULE;
+                    let args = match rule {
+                        true => remember_rule(state, &store, scope, who, via, args).await,
+                        false => remember_for(state, who, args),
+                    };
+                    match args {
                         Err(e) => Err(e),
-                        Ok(args) => remember_here(state, &store, scope, who, &args).await,
+                        Ok(args) => remember_here(state, &store, scope, who, &args, rule).await,
                     }
                 }
                 "forget_memory" if !may_write => {
@@ -25260,8 +25271,9 @@ fn remember_tool(writes: Writes, scope: &Scope, shared_at: usize) -> Value {
              a preference, corrects you, or settles a decision or procedure, in that turn, and when they ask you \
              to remember something. It is theirs alone (`for` \"me\", the default for a person): AmpUp Memory \
              shares it with everyone in {scope} once at least {shared_at} people have said the same. `for` \
-             \"team\" is for a document or note that isn't anyone's feedback. Never small talk, secrets or raw \
-             tool output.",
+             \"team\" is for a document or note that isn't anyone's feedback. `for` \"team_rule\" is a standing \
+             rule for everyone, handed to each person's sessions it bears on: only when the user asks for one, and \
+             only an org admin may set it. Never small talk, secrets or raw tool output.",
         ),
         _ => "Queue text (a decision, a meeting note, a thread) for the team memory; facts are \
               extracted from it at the next scheduled ingest (about 15 minutes). By default it's visible to \
@@ -25272,8 +25284,8 @@ fn remember_tool(writes: Writes, scope: &Scope, shared_at: usize) -> Value {
     // Who reads it, where it is written now: whose it is (`for`), named by the server from who signed in, not an
     // ACL the agent spells out (`acl` still works by name). A queued write keeps its ACL.
     let whose = match writes {
-        Writes::Scope => json!({"type": "string", "enum": ["me", "team"],
-            "description": "Whose it is: \"me\", the user alone (the default for a person); \"team\", everyone who reads this memory (the default for a service key, which no one person is and which is refused \"me\")"}),
+        Writes::Scope => json!({"type": "string", "enum": ["me", "team", "team_rule"],
+            "description": "Whose it is: \"me\", the user alone (the default for a person); \"team\", everyone who reads this memory (the default for a service key, which no one person is and which is refused \"me\"); \"team_rule\", a short rule an org admin sets for everyone, one rule a call"}),
         _ => json!({"type": "array", "items": {"type": "string"}, "description": "Who may see it"}),
     };
     let key = if writes == Writes::Scope {
@@ -25312,6 +25324,54 @@ fn remember_for(state: &State, who: &Principal, args: &Value) -> Result<Value> {
         }
     }
     Ok(args)
+}
+
+/// `for`'s value that sets a rule for the whole team ([`remember_rule`]).
+const TEAM_RULE: &str = "team_rule";
+
+/// `remember_memory`'s arguments with `for` "team_rule": a rule for everyone who reads `scope`, filed under
+/// [`crate::origin::RULE`] so it is handed to each of them ([`crate::keep::with_about`]). It goes into everyone's
+/// sessions, so only an org admin signed in as themselves sets one (or the one caller of a server that identifies no
+/// one), and it is refused where it would never be handed: longer than a note is, or for some people only.
+async fn remember_rule(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    args: &Value,
+) -> Result<Value> {
+    let (source, body) = remember_args(args)?;
+    let Some(org) = scope.org_name() else {
+        return Err(ToolError(format!("{scope} has no team to set a rule for")).into());
+    };
+    let admin = match state.fixed() {
+        true => !auth::is_user_id(who.user()),
+        false => {
+            via.key.is_none()
+                && crate::people::directory::Directory::load(store)
+                    .await?
+                    .is_admin(who.user(), via, org)
+        }
+    };
+    if !admin {
+        return Err(ToolError(format!(
+            "only an admin of {org} sets a rule for the team: leave `for` out to keep it for yourself, or ask an admin"
+        ))
+        .into());
+    }
+    if args["acl"].as_array().is_some_and(|a| !a.is_empty()) {
+        return Err(ToolError("a team rule is for everyone: leave acl out".into()).into());
+    }
+    let long = body.trim().chars().count();
+    if long > crate::keep::HANDED_CHARS {
+        return Err(ToolError(format!(
+            "a team rule is at most {} characters, this is {long}: set one rule a call",
+            crate::keep::HANDED_CHARS
+        ))
+        .into());
+    }
+    Ok(json!({"source": format!("{}:{source}", crate::origin::RULE), "body": body}))
 }
 
 /// `/remember`'s `for`, read as `remember_memory` reads it ([`remember_for`]): "me" the caller's alone, "team"
@@ -26403,7 +26463,8 @@ fn remember_args(args: &Value) -> Result<(&str, &str)> {
 }
 
 /// [`remember_args`], where `learned` (what a person added in Studio, which `/learn` files) lets the source be one the
-/// server files that under ([`crate::origin::LEARNED`], [`crate::origin::RECORDED`]): no caller's note may take it.
+/// server files that under ([`crate::origin::LEARNED`], [`crate::origin::RECORDED`]), as a rule an admin set is
+/// ([`remember_rule`]): no caller's note may take it.
 fn remember_args_as(args: &Value, learned: bool) -> Result<(&str, &str)> {
     let source = args["source"].as_str().unwrap_or_default().trim();
     let body = args["body"].as_str().unwrap_or_default();
@@ -26415,7 +26476,10 @@ fn remember_args_as(args: &Value, learned: bool) -> Result<(&str, &str)> {
     if source
         .get(..9)
         .is_some_and(|s| s.eq_ignore_ascii_case("memstore:"))
-        && !(learned && (crate::origin::learned(source) || crate::origin::recorded(source)))
+        && !(learned
+            && (crate::origin::learned(source)
+                || crate::origin::recorded(source)
+                || crate::origin::rule(source)))
     {
         return Err(ToolError(format!(
             "source {source:?}: sources under memstore: are AmpUp Memory's own"
@@ -26447,9 +26511,10 @@ async fn remember_here(
     scope: &Scope,
     who: &Principal,
     args: &Value,
+    rule: bool,
 ) -> Result<String> {
     let (id, readers, redacted) =
-        commit_note_counted(state, store, scope, who, args, false, None, vec![]).await?;
+        commit_note_counted(state, store, scope, who, args, rule, None, vec![]).await?;
     let sent = args["source"].as_str().unwrap_or_default().trim();
     let masked = match redacted {
         0 => String::new(),
@@ -26457,8 +26522,12 @@ async fn remember_here(
             "; {n} credential(s) or personal identifier(s) in it were masked before it was stored"
         ),
     };
+    let handed = match rule {
+        true => "; a team rule, handed to everyone's sessions it bears on",
+        false => "",
+    };
     Ok(format!(
-        "remembered in {scope} as episode {id}, visible to {readers}; stored under source {}{masked}",
+        "remembered in {scope} as episode {id}, visible to {readers}{handed}; stored under source {}{masked}",
         provenance(who, sent)
     ))
 }

@@ -201,7 +201,9 @@ pub(crate) fn is_note(rest: &str) -> bool {
         && !rest.starts_with("session:")
         && !rest.starts_with(crate::transcripts::SOURCE)
         && !crate::keep::session_note(rest)
-        && (!rest.starts_with("memstore:") || crate::origin::learned(rest))
+        && (!rest.starts_with("memstore:")
+            || crate::origin::learned(rest)
+            || crate::origin::rule(rest))
 }
 
 /// One person's notes and their profile in a session.
