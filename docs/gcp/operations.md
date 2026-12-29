@@ -34,6 +34,12 @@ Rollback is the previous generation's image; the memory is unchanged (the engine
 and the index is rebuilt from it if the layout changed). After any change, `ampup-memory preflight gcp --installed`
 is the check.
 
+**Someone is added again only once their forget is done** (`users forget`). A server from before this rule adds them
+sooner, and a forget it runs doesn't see that another run of it is done. While an upgrade is under way both may be
+running, so finish it on every server before you add someone back who is being forgotten. A refusal is an answer 409
+with `code: forget_unfinished`, and a line in the server's log that names the org and when the forget began. If that
+forget isn't running any more, run it again.
+
 ## Audit
 
 Two logs, both yours:

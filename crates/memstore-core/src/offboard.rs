@@ -6625,6 +6625,7 @@ impl At {
         let again = "Run it again: that is safe, and finishes it";
         let known = e.is::<crate::people::directory::Refused>()
             || e.is::<WrittenAgain>()
+            || e.is::<OrgGone>()
             || e.is::<Unfinished>()
             || crate::cell::is_other_cell(&e);
         let why = match self {
@@ -6657,6 +6658,33 @@ impl std::fmt::Display for ForgetStopped {
 }
 
 impl std::error::Error for ForgetStopped {}
+
+/// A person's forget that stopped as its org was deleted, or made again, while it ran: the new org is another one.
+#[derive(Debug)]
+pub struct OrgGone {
+    org: String,
+    user: String,
+}
+
+impl OrgGone {
+    /// The answer to it.
+    pub fn answer(&self) -> Value {
+        json!({"error": self.to_string(), "code": "org_gone", "finished": false})
+    }
+}
+
+impl std::fmt::Display for OrgGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (org, user) = (&self.org, &self.user);
+        write!(
+            f,
+            "org {org} was deleted, or made again, while {user} was being forgotten there, so this forget stopped. What \
+             they wrote in the deleted org goes with its delete"
+        )
+    }
+}
+
+impl std::error::Error for OrgGone {}
 
 async fn forget_steps(
     store: &Store,
@@ -6749,14 +6777,28 @@ async fn forget_steps(
         // demoted after the removal deletes nothing more and leaves no tombstone. What is left is safe (the
         // person is out of the org, nothing of theirs is half-deleted in a scope: each scope's forget is whole)
         // and the forget can be run again by someone who may.
-        let still = |dir: &Directory| {
+        let began = removal.first().map_or(0, |e| e.at);
+        // False once another run of this forget came to its end: they may be back by now, and nothing is left for this one.
+        let still = |dir: &Directory| -> Result<bool> {
+            let Some(now) = dir.orgs.get(o).filter(|o| o.created_at < began) else {
+                return Err(OrgGone {
+                    org: o.clone(),
+                    user: user.clone(),
+                }
+                .into());
+            };
+            if now.forgot.get(&user).is_some_and(|f| f.ended) {
+                return Ok(false);
+            }
             may_manage(dir, actor, o, &format!("forget {user}")).map_err(|e| {
                 refused(format!(
                     "{e:#}: {user} is out of org {o}, but what they wrote there is not all deleted yet; \
                      an admin of {o} can run the forget again to finish it"
                 ))
-            })
+            })?;
+            Ok(true)
         };
+        let by_another = format!("another run of the forget of {user} in {o} finished it");
         let mut total = Forgotten::default();
         // A platform's user: what it ingested for them alone is theirs too.
         let sole_reader = actor.via.platform.is_some();
@@ -6764,8 +6806,12 @@ async fn forget_steps(
         // revoked before (they left earlier, or this forget is run again), are in the directory's log alone.
         let copies = crate::otel_spans::own_copies(&store.directory_events().await?, o, &user);
         let mut stopped = Ok(());
+        let mut over = false;
         for ns in store.org_namespaces(o).await? {
-            still(&Directory::fresh(store).await?)?;
+            over = !still(&Directory::fresh(store).await?)?;
+            if over {
+                break;
+            }
             match store.forget_in_with(&ns, &user, sole_reader, &copies).await {
                 Ok(n) => total.add(&n),
                 Err(e) => {
@@ -6777,6 +6823,12 @@ async fn forget_steps(
             if let Err(e) = dropping::finish_one(store, &ns).await {
                 stopped = first_error(stopped, &ns, e);
             }
+        }
+        if over || !still(&Directory::fresh(store).await?)? {
+            *at = At::Between;
+            changes.push(by_another);
+            counts.insert(o.clone(), total);
+            continue;
         }
         let row = delete_row(&actor.user, Some(o), dir.orgs.get(o).map(|o| o.created_at));
         // An index left to the next index round holds nothing else back: the person is forgotten all the same. Records
@@ -6802,7 +6854,9 @@ async fn forget_steps(
         let detail = serde_json::to_string(&total)?;
         let tomb = store
             .append_directory_with(|dir| {
-                still(dir)?;
+                if !still(dir)? {
+                    return Ok(vec![]);
+                }
                 Ok(vec![
                     Event::new(&me, "member.forget", o)
                         .user(&user)
@@ -6811,7 +6865,10 @@ async fn forget_steps(
             })
             .await?;
         *at = At::Between;
-        changes.extend(tomb.iter().map(|e| e.describe()));
+        match tomb.is_empty() {
+            true => changes.push(by_another),
+            false => changes.extend(tomb.iter().map(|e| e.describe())),
+        }
         counts.insert(o.clone(), total);
     }
     left?;

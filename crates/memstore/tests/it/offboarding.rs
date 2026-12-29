@@ -12305,6 +12305,216 @@ async fn a_delete_or_a_forget_takes_what_an_append_on_its_way_would_write() {
     );
 }
 
+/// Nobody is added to an org again before their forget there is done, by whichever change, on whichever server, and what
+/// they save once it is done stays: while it runs, and once it stopped, until it is run again, also by a server started
+/// since. An import leaves them out, says so and applies the rest. Someone who may not add them is told nothing of it.
+/// Of two forgets the first to end ends both, and the other stops. So does one whose org is made again meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_is_added_again_only_once_their_forget_is_done() {
+    if !crate::own_process("offboarding::someone_is_added_again_only_once_their_forget_is_done") {
+        return;
+    }
+    let stop = |at: &str| {
+        // SAFETY: this test runs in a process of its own (`own_process`), and nothing else reads this while it changes.
+        unsafe { std::env::set_var("AMPUP_MEMORY_TEST", at) }
+    };
+    // SAFETY: as above.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_LLM", "off");
+        std::env::set_var("AMPUP_MEMORY_MAX_STALENESS_MS", "200");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let issuer = start_idp().await;
+    let slow = DemoteMidForget::on(store.catalog());
+    let urls = servers(&store, &issuer, vec![slow.clone(), store.catalog()]).await;
+    let (a, b) = (urls[0].clone(), urls[1].as_str());
+    let (bea, dan) = (
+        id_token(&issuer, "bea@acme.com"),
+        id_token(&issuer, "dan@acme.com"),
+    );
+    let forget = |org: &str| json!({"op": "forget_user", "org": org, "user": "bea@acme.com"});
+    let add = |org: &str| json!({"op": "add_member", "org": org, "user": "bea@acme.com", "role": "member"});
+    let make = async |org: &str| {
+        for req in [
+            json!({"op": "create_org", "org": org, "admin": "alice@acme.com"}),
+            json!({"op": "create_team", "org": org, "team": "core"}),
+            json!({"op": "add_member", "org": org, "user": "dan@acme.com", "role": "member"}),
+            add(org),
+        ] {
+            admin(b, req).await;
+        }
+    };
+    // Saved by her, on the second server, once it has read that she is a member.
+    let save = async |org: &str, said: &str| {
+        let t = Instant::now();
+        let body = json!({"source": "notes", "body": said, "for": "team"});
+        loop {
+            let (st, got) = post(&format!("{b}/remember?org={org}"), &bea, &body).await;
+            if st == 200 {
+                return;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "{org}: {st} {got}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let kept = |org: &str, word: &str| {
+        let of = format!("memory_org_{org}");
+        let files = files_with(dir.path(), word);
+        files.iter().any(|f| f.display().to_string().contains(&of))
+    };
+    // The first server's forget of her, held as it marks that it began, until what comes with it is let go of.
+    let held = async |org: &str| {
+        let (reached, there) = tokio::sync::oneshot::channel();
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        *slow.late.lock().unwrap() = Some((
+            memstore::LEDGER,
+            1,
+            Held {
+                ns: NamespaceIdent::new(memstore::SYSTEM_NS.into()),
+                reached,
+                go: wait,
+            },
+        ));
+        let (a, req) = (a.clone(), forget(org));
+        let running = tokio::spawn(async move { admin_as(&a, ADMIN_KEY, req).await });
+        tokio::time::timeout(Duration::from_secs(20), there)
+            .await
+            .expect("never held")
+            .unwrap();
+        (running, go)
+    };
+    let refused = async |org: &str, req: Value| {
+        let (st, said) = admin_as(b, ADMIN_KEY, req.clone()).await;
+        let v: Value = serde_json::from_str(&said).unwrap_or_default();
+        assert_eq!(
+            (st, &v["code"]),
+            (409, &json!("forget_unfinished")),
+            "{org} {req}: {said}"
+        );
+        assert!(
+            said.contains("bea@acme.com") && said.contains("run it again"),
+            "{said}"
+        );
+    };
+
+    // While it runs.
+    make("run").await;
+    save("run", "xqfirst").await;
+    let (running, go) = held("run").await;
+    let to_team = json!({"op": "add_to_team", "org": "run", "team": "core", "users": ["dan@acme.com", "bea@acme.com"]});
+    let invite = json!({"op": "invite", "org": "run", "members": [{"user": "Bea@acme.com"}]});
+    for req in [add("run"), to_team, invite] {
+        refused("run", req.clone()).await;
+        let (st, said) = admin_as(b, &dan, req).await;
+        assert!(st == 403 && !said.contains("forget"), "{st} {said}");
+    }
+    let import = json!({"op": "sync", "org": "run", "keep_absent": false, "members": [
+        {"user": "alice@acme.com", "role": "admin", "teams": []},
+        {"user": "bea@acme.com", "role": "member", "teams": ["core"]},
+        {"user": "carl@acme.com", "role": "member", "teams": ["core"]}]});
+    let mut dry = import.clone();
+    dry["dry_run"] = json!(true);
+    for req in [dry, import.clone()] {
+        let said = admin(b, req).await;
+        let left = said["left_out"].as_array().unwrap();
+        assert!(
+            left.len() == 1 && left[0]["user"] == "bea@acme.com",
+            "{said}"
+        );
+        let changes = said["changes"].to_string();
+        assert!(
+            changes.contains("carl@acme.com") && !changes.contains("bea@"),
+            "{said}"
+        );
+    }
+    let members = async |org: &str| {
+        let dir = Directory::fresh(&Store::new(store.catalog()))
+            .await
+            .unwrap();
+        let of = &dir.orgs[org];
+        let team = of.teams["core"].contains("bea@acme.com");
+        (of.members.keys().cloned().collect::<Vec<_>>(), team)
+    };
+    assert_eq!(
+        members("run").await,
+        (vec!["alice@acme.com".into(), "carl@acme.com".into()], false)
+    );
+    go.send(()).unwrap();
+    let (st, said) = running.await.unwrap();
+    assert_eq!(st, 200, "{said}");
+    assert!(!kept("run", "xqfirst"));
+
+    // Once it is done: the same import adds her, and what she saves stays.
+    let said = admin(b, import).await;
+    assert!(said["left_out"].is_null(), "{said}");
+    assert!(members("run").await.1);
+    save("run", "xqback").await;
+    assert!(kept("run", "xqback"));
+
+    // Cut short, at each step: not until it is run again, by a server started since.
+    for at in ["before", "after", "last"] {
+        make(at).await;
+        save(at, "xqfirst").await;
+        stop(&format!("stop_forget={at}"));
+        let (st, said) = admin_as(&a, ADMIN_KEY, forget(at)).await;
+        stop("");
+        assert_eq!(st, 503, "{at}: {said}");
+        refused(at, add(at)).await;
+        let anew = servers(&store, &issuer, vec![store.catalog()]).await;
+        let (st, said) = admin_as(&anew[0], ADMIN_KEY, add(at)).await;
+        assert_eq!(st, 409, "{at}: {said}");
+        admin(&anew[0], forget(at)).await;
+        admin(b, add(at)).await;
+        save(at, "xqback").await;
+        assert!(!kept(at, "xqfirst") && kept(at, "xqback"), "{at}");
+    }
+
+    // Two at once: the first to end ends both, whether the other was cut short or still runs, which then stops.
+    for (org, at) in [("two", "stop_forget=after"), ("both", "")] {
+        make(org).await;
+        save(org, "xqfirst").await;
+        let (running, go) = held(org).await;
+        stop(at);
+        let (st, said) = admin_as(b, ADMIN_KEY, forget(org)).await;
+        stop("");
+        let cut = !at.is_empty();
+        assert_eq!(st, if cut { 503 } else { 200 }, "{said}");
+        let back = async || {
+            admin(b, add(org)).await;
+            save(org, "xqback").await;
+        };
+        match cut {
+            true => refused(org, add(org)).await,
+            false => back().await,
+        }
+        go.send(()).unwrap();
+        let (st, said) = running.await.unwrap();
+        assert_eq!((st, said.contains("another run")), (200, !cut), "{said}");
+        if cut {
+            back().await;
+        }
+        assert!(!kept(org, "xqfirst") && kept(org, "xqback"), "{org}");
+    }
+
+    // Its org deleted and made again.
+    make("anew").await;
+    save("anew", "xqfirst").await;
+    let (running, go) = held("anew").await;
+    admin(
+        b,
+        json!({"op": "delete_org", "org": "anew", "confirm": "anew"}),
+    )
+    .await;
+    make("anew").await;
+    save("anew", "xqback").await;
+    go.send(()).unwrap();
+    let (st, said) = running.await.unwrap();
+    assert!(st == 409 && said.contains("org_gone"), "{st} {said}");
+    assert!(!kept("anew", "xqfirst") && kept("anew", "xqback"));
+}
+
 /// Nothing begun in a person's name before their forget is saved after it, held at whichever step while another server
 /// forgets them, though they are invited again before it goes on: a note, one in a team, appended messages, a question,
 /// a vote, what the engine read of theirs, and what a platform sent for them alone. Its sender is told so, and none of
@@ -12576,9 +12786,9 @@ async fn nothing_begun_before_a_forget_is_saved_in_their_name_after_it() {
     assert_eq!(st, 200, "{said}");
     assert!(said.contains("\"current\":1"), "{said}");
 
-    // A server that read of the forget before it was over, and reads of the invitation as it lets them in, saves what
-    // they send.
-    for _ in 0..3 {
+    // A server that read of the forget before it was over, and reads of its end and the invitation as it lets them in,
+    // saves what they send. So it is where a server from before `Org::forgetting` let them in before the end.
+    for earlier in [false, true, false] {
         stop(";stop_forget=after");
         assert!(admin_as(a, ADMIN_KEY, forget("session")).await.0 >= 400);
         stop("");
@@ -12590,7 +12800,13 @@ async fn nothing_begun_before_a_forget_is_saved_in_their_name_after_it() {
         while !to_b("xqout").await.1.contains("is not a member") {
             assert!(t.elapsed() < Duration::from_secs(20), "still let in");
         }
-        admin(a, invite("session")).await;
+        if earlier {
+            let add = Event::new("svc:platform", "member.add", "session").user("bea@acme.com");
+            store.append_directory(&[add]).await.unwrap();
+        } else {
+            admin(a, forget("session")).await;
+            admin(a, invite("session")).await;
+        }
         // Past the time for which it asks no one.
         tokio::time::sleep(Duration::from_millis(250)).await;
         let mut got = to_b("xqin").await;
