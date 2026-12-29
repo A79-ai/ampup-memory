@@ -56,7 +56,7 @@ import {
   type Resolved,
   type Transport,
 } from "../transport";
-import { CanWrite } from "./writes";
+import { CanWrite, PeopleDecide } from "./writes";
 import "../base.css";
 import "./memory.css";
 import "../theme.css";
@@ -803,24 +803,27 @@ export interface StudioNavigation {
   open?: string;
 }
 
-/** The pages' outer box, telling every page below whether the reader may change the memory (`CanWrite`). */
+/** The pages' outer box, telling every page below whether the reader may change the memory (`CanWrite`) and whether the
+ * org's people decide between themselves (`PeopleDecide`). */
 function Frame({
   root,
-  write,
+  can,
   label,
   children,
 }: {
   root: React.HTMLAttributes<HTMLDivElement> & Record<string, unknown>;
-  write: boolean;
+  can: Resolved;
   /** What the pages call the org to people (see `OrgLabel`). */
   label?: string;
   children: React.ReactNode;
 }) {
   return (
-    <CanWrite.Provider value={write}>
-      <OrgLabel.Provider value={label}>
-        <div {...root}>{children}</div>
-      </OrgLabel.Provider>
+    <CanWrite.Provider value={can.write}>
+      <PeopleDecide.Provider value={can.peopleDecide}>
+        <OrgLabel.Provider value={label}>
+          <div {...root}>{children}</div>
+        </OrgLabel.Provider>
+      </PeopleDecide.Provider>
     </CanWrite.Provider>
   );
 }
@@ -1212,7 +1215,7 @@ export function MemoryStudio({
 
   if (section === "telemetry") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           <Telemetry
@@ -1229,7 +1232,7 @@ export function MemoryStudio({
 
   if (section === "handover") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">{handover}</section>
       </Frame>
@@ -1239,7 +1242,7 @@ export function MemoryStudio({
   // Facts: every entity the reader may read, with how many facts it holds, one picked and read beside the list.
   if (section === "facts") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           <FactsPage
@@ -1261,7 +1264,7 @@ export function MemoryStudio({
   // Episodes: every source record the reader may read, one picked and read beside the list.
   if (section === "episodes") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           <EpisodesPage
@@ -1285,7 +1288,7 @@ export function MemoryStudio({
   // Owner review and the graph: any member's, read as them (memstore decides who may decide).
   if (section === "review" || section === "graph") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="memory studio-goals rv-shell">
           {section === "review" ? (
@@ -1337,7 +1340,7 @@ export function MemoryStudio({
       setOptions({ ...scope, ...keep });
     };
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           {focus?.kind === "conversation" && isOtelCompare(focus.id) ? (
@@ -1422,7 +1425,7 @@ export function MemoryStudio({
     [null, "mine"].includes(optionsOf(hash).get("show"));
   if (section === "sessions" && can.openTraces && !sel.team && (focus?.kind === "open-traces" || openList)) {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           <OpenTraces
@@ -1439,7 +1442,7 @@ export function MemoryStudio({
 
   if (section === "held") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           <Held
@@ -1459,7 +1462,7 @@ export function MemoryStudio({
 
   if (section === "goals") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="panel studio-goals">{goals}</section>
       </Frame>
@@ -1865,7 +1868,7 @@ export function MemoryStudio({
   }
 
   return (
-    <Frame root={root} write={can.write} label={orgLabel}>
+    <Frame root={root} can={can} label={orgLabel}>
       {nav}
       <div className="memory">{body}</div>
     </Frame>
@@ -1938,7 +1941,7 @@ export function MemoryPlayground({
     "data-studio-theme": theme,
   };
   return (
-    <Frame root={root} write={can.write} label={orgLabel}>
+    <Frame root={root} can={can} label={orgLabel}>
       <div className="memory">
         <div className="pane">
           <div className="pane-inner pane-fill">

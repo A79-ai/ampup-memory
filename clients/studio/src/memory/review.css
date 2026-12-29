@@ -179,6 +179,11 @@
     gap: 8px;
     align-items: start;
   }
+  /* What was settled: text alone, with no icon beside it. */
+  .rv-settled li {
+    display: block;
+    overflow-wrap: anywhere;
+  }
   .rv-how .icon {
     margin-top: 3px;
     color: var(--muted);

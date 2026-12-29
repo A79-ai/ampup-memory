@@ -548,11 +548,12 @@ export function Home({
         ? undefined
         : { total: one.conflicts }
       : conflictsGot.data;
-  // The dream's (an org admin's): its last pass, what waits, and what it applied this week, from one decision's read.
-  const dreamGot = useGot(key, each && admin && can.review, () =>
-    review.dream(sel, { status: "applied", since, limit: 1 }),
+  // The dream's: its last pass, what waits, and what it applied this week, from one decision's read. The whole org's
+  // for an admin; a member's is what it decided over their own memory (a server from before that refuses them: none).
+  const dreamGot = useGot(key, each && can.review, () =>
+    review.dream(sel, { view: admin ? "org" : "mine", status: "applied", since, limit: 1 }),
   );
-  const dream = !(admin && can.review) ? undefined : one ? (one.dream ?? undefined) : dreamGot.data;
+  const dream = !can.review ? undefined : one ? (one.dream ?? undefined) : dreamGot.data;
   // The skills the dream revised that wait on an admin, which Org review counts beside the dream's decisions: only how
   // many. Its own read, not a Home part; an engine before the skills list's paging answers no count, and the row is
   // left out.
@@ -651,11 +652,11 @@ export function Home({
     dream !== undefined && {
       key: "dream",
       short: ["dream decision", "dream decisions"],
-      // The whole org's, as Org review lists them.
-      href: href({ kind: "review" }, { tab: "org" }),
+      // An admin's: the whole org's, as Org review lists them. A member's: their own, under Needs you.
+      href: href({ kind: "review" }, { tab: admin ? "org" : "needs" }),
       n: dream.counts.waiting,
-      one: "dream decision waits for the org's review",
-      many: "dream decisions wait for the org's review",
+      one: admin ? "dream decision waits for the org's review" : "dream decision waits for you",
+      many: admin ? "dream decisions wait for the org's review" : "dream decisions wait for you",
     },
     revisions !== undefined && {
       key: "revisions",
@@ -668,11 +669,11 @@ export function Home({
     },
     conflicts !== undefined && {
       key: "conflicts",
-      short: ["conflict on what you own", "conflicts on what you own"],
+      short: ["conflict to settle", "conflicts to settle"],
       href: href({ kind: "review" }, { tab: "conflicts", mine: "1" }),
       n: conflicts.total,
-      one: "conflict on what you own",
-      many: "conflicts on what you own",
+      one: "conflict is yours to settle",
+      many: "conflicts are yours to settle",
     },
     admin &&
       !!served && {

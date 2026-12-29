@@ -117,7 +117,7 @@ Every note learning writes is served to everyone it is learned for; there is no 
 team note is **ratified** is reported, never a condition of serving: `ratified` in `list_advice`, the advice trail,
 `advice_usage` and `/lessons` (the Learned tab), and the evidence line an agent reads with the note. A team note is
 ratified when an org admin ratified it (`/admin {"op": "ratify_advice", "org", "keys"}`; `ratify: false` withdraws
-it, and a learn that writes the note again from other runs drops it), or when it is both:
+it; where the org's `member_decisions` is on, a person whose own session taught it may ratify it too, and a learn that writes the note again from other runs drops it), or when it is both:
 
 - **backed**: outcomes or people's own responses (a rating, a next message, what became of a PR; a reward the
   recorder gave) back its situation's runs: a failure they showed against a success they showed, or successes they

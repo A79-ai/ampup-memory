@@ -195,6 +195,7 @@ pub(super) const ADMIN_READS: &[&str] = &[
     "get_proposal",
     "entity_graph",
     "list_conflicts",
+    "list_resolutions",
     "dream_decisions",
 ];
 

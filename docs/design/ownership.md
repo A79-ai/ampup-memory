@@ -28,7 +28,29 @@ Two open facts of one thing and attribute that holds one value at a time, with d
 | `add_fact` | `entity`, `predicate`, `value`, optional `note`, `source` (a short label), `valid_from` | An org admin states a fact, from a source of its own (two under one `source` label are one source revising itself). No model reads it. On an owned entity the admin's approval publishes it. Returns `fact_id`, `episode_id` and the `review` it went through, if any. |
 | `check_conflicts` | None | An org admin runs the conflict check over the scope now instead of waiting for the next write: every pair of open facts the admin may read, of one entity and a predicate that holds one answer (a predicate the scope's schema, else an episode type's catalog, declares as not `list`, `many`, `text` or `ref`; in a scope with a schema, one neither declares holds several; in a scope with no schema, an undeclared one only when both values are short labels, one line of at most six words), with different values from different sources, not yet recorded, is recorded in conflict. Returns `checked`, `recorded`, the pairs, and `marked_in_reads` (whether reads mark them). |
 | `list_conflicts` | optional `entity` (and `predicate`), optional `mine`, optional `by` (`group`, the default, or `pair`), optional `view` (`full`, the default, `rows` or `count`), `limit`, `after` | The recorded conflicts between open facts the caller may read, one per entity and predicate: entity, predicate, owner, `can_resolve` (the caller owns the entity or administers the org), `facts` (every value in dispute, its first two a recorded pair, the rest older first: value, `since`, quote, episode and source) and `pairs` (the fact ids recorded in conflict among them). `total` counts what is listed (groups, or pairs with `by: "pair"`), beside `total_groups` and `total_pairs`. `view: "rows"` lists each as a list's row shows it (entity, predicate, `values`: its first two values cut to 80 characters, and `count`: how many values disagree), with no sources read; `view: "count"` answers only the `total`. |
-| `resolve_conflict` | `facts` (the two ids), and either `keep` (one of them) or `value` | The entity's owner or an org admin settles the attribute: keep one side, or state the value (a new fact). Every other open value of the attribute the caller may read ends, cited by the engine's record of the resolution (fact ids only, so it says nothing to anyone who can't read the facts, and forgetting the resolver doesn't reopen what they settled); ended facts stay in history. A kept value older than one that ends is stated again from now so reads serve it. On an owned entity it goes through review, approved by the one resolving it; where other owners must approve too it waits for them (`status`). |
+| `resolve_conflict` | `facts` (the two ids), and either `keep` (one of them) or `value` | The entity's owner or an org admin settles the attribute (with the org's `member_decisions` on, a person whose own note is one of the values too, below): keep one side, or state the value (a new fact, read by those who read both sides; refused where the two have no reader entry in common). Every other open value of the attribute the caller may read ends, cited by the engine's record of the resolution (fact ids only, so it says nothing to anyone who can't read the facts, and forgetting the resolver doesn't reopen what they settled); ended facts stay in history. A kept value older than one that ends is stated again from now so reads serve it. On an owned entity it goes through review, approved by the one resolving it; where other owners must approve too it waits for them (`status`). |
+| `list_resolutions` | None | What was settled in the last 30 days on entities nobody owns, that the caller may open again: `id`, entity, predicate, `by`, `at`, `now` (what holds) and `ended`. |
+| `reopen_conflict` | `resolution` (its `id`) | Takes a resolution back: what it ended is open again, what it stated is gone, and the facts are in conflict as before. An org admin, or with `member_decisions` on, a person whose own note was one of the values, where one of those people settled it: what an admin settled, only an admin opens again. |
+
+`member_decisions` (an org setting, off by default) lets people settle between themselves what their own notes disagree
+on. Either settles it alone, and the other may open it again; from then on only an admin settles it. It holds only
+where nobody owns the entity, every open value of the attribute is from a person's own note (not a connector's record,
+a service key's or an import's, a recording, a fact the server shared because several people said it, nor what an admin
+stated; what their own coding session said counts as theirs), and the same readers read them all.
+
+With it on, three more things are the people's whose memory they are about, an admin's still:
+
+- **What the dream decided over the team's memory** (`dream_decisions` and its reviews): a decision whose facts they may
+  all read, resting on their own notes (what it changes is from their note, or all of it is from people's notes and one
+  is theirs), or on entities they own and no one else does. One of them applies or dismisses it; another may take back
+  what was applied; from then on, and after anything an admin decided, it is an admin's.
+- **A note of their own** (`share_note`, `episode_id`, `share`): its author alone makes it the team's, or theirs again. It is
+  the same note, so forgetting it takes it from everyone. Never a coding session's note, nor what
+  the server files under them (a profile, a run's trace, a session's record, a recording).
+- **Advice their own sessions taught** (`ratify_advice`): they ratify it as it is. Holding a note back, releasing one an
+  admin held, changing its text and withdrawing a ratification stay the admins'.
+
+Skill revisions stay the admins': each changes a whole skill for everyone.
 
 A review UI can be built on these tools alone.
 

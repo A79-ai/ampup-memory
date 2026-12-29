@@ -2592,15 +2592,23 @@ pub async fn hold(
 /// Ratifies the team notes `keys` of `scope` (`ratify`), or withdraws it: an admin's word that a note is right for
 /// the team, so it is reported ratified though outcomes or people don't back it yet ([`Map::needs_backing`]) or its
 /// evidence is short of the bar ([`team_ratified`]); a held note is released. As [`hold`] reads and writes it, under
-/// the scope's learn claim. The notes ratified after.
+/// the scope's learn claim. The notes ratified after. By a `member` who taught them ([`check_taught`]), where the org
+/// lets its people: refused for a note an admin holds back, which only an admin releases.
 pub async fn ratify(
     store: &Store,
     scope: &Scope,
     acl: &[String],
     keys: &BTreeSet<String>,
     ratify: bool,
+    member: bool,
 ) -> Result<BTreeSet<String>> {
     let mut map = map_to_hold(store, scope, acl, keys).await?;
+    if member && let Some(k) = keys.iter().find(|k| map.held.contains(*k)) {
+        return Err(Refused(format!(
+            "an admin holds {k} back: only an admin ratifies it"
+        ))
+        .into());
+    }
     for k in keys {
         if ratify {
             if let Some(from) = map.notes.get(k) {
@@ -2662,6 +2670,42 @@ pub async fn check_hold(
     keys: &BTreeSet<String>,
 ) -> Result<()> {
     map_to_hold(store, scope, acl, keys).await.map(|_| ())
+}
+
+/// Refused unless `user` taught each of the team notes `keys` of `scope`: one of the runs it was learned from is their
+/// own session (an imported run is no one's), and no admin holds it back. What lets a person ratify it where the org's
+/// people decide between themselves (`member_decisions`).
+pub async fn check_taught(
+    store: &Store,
+    scope: &Scope,
+    acl: &[String],
+    keys: &BTreeSet<String>,
+    user: &str,
+) -> Result<()> {
+    let map = map_to_hold(store, scope, acl, keys).await?;
+    let me = crate::auth::norm_id(user);
+    let own: BTreeSet<String> = crate::sessions::list(store, scope)
+        .await?
+        .iter()
+        .filter(|l| !crate::runs::is_import(&l.asker) && crate::auth::norm_id(&l.asker) == me)
+        .map(|l| l.answer_id.clone())
+        .collect();
+    let taught: BTreeSet<String> = map
+        .assign
+        .iter()
+        .filter(|(run, _)| own.contains(run.split('#').next().unwrap_or(run)))
+        .map(|(_, (c, s))| key(c, s))
+        .collect();
+    match keys
+        .iter()
+        .find(|k| !taught.contains(*k) || map.held.contains(*k))
+    {
+        Some(k) => Err(Refused(format!(
+            "{k} wasn't learned from your sessions, or an admin holds it back: only an admin ratifies it"
+        ))
+        .into()),
+        None => Ok(()),
+    }
 }
 
 /// The map [`hold`] changes, refused as [`check_hold`] says.

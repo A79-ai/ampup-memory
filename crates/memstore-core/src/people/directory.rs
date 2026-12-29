@@ -1639,6 +1639,13 @@ pub struct Settings {
     /// unless set false (where a decisions model is configured: without one, every proposal waits for its owners).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_review: Option<bool>,
+    /// Whether the org's people settle between themselves the facts their own notes disagree on
+    /// (`resolve_conflict`), without an owner or an admin: either of them alone, where nobody owns the thing and every
+    /// value in dispute is a person's; the other may open it again, and then an admin settles it. With it they also
+    /// decide what the dream did over the team's memory from their own notes, make a note of their own the team's, and
+    /// ratify the advice their own sessions taught (`docs/design/ownership.md`). An org setting; off unless set true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_decisions: Option<bool>,
     /// Whether the nightly dream revises the org's skills (`memstore::skill_dream`): an imported or repository skill
     /// with new evidence since its last revision (sessions that used it, a failure, a vote against it) is revised by
     /// the learning model from those sessions, an imported one served revised at once, a repository's proposed for
@@ -1832,6 +1839,7 @@ impl Settings {
             && self.open_traces.is_none()
             && self.session_branches.is_none()
             && self.auto_review.is_none()
+            && self.member_decisions.is_none()
             && self.skill_review.is_none()
             && self.schema_growth.is_none()
             && self.pii.is_none()
@@ -1889,6 +1897,9 @@ impl Settings {
         }
         if other.session_branches.is_some() {
             self.session_branches = other.session_branches;
+        }
+        if other.member_decisions.is_some() {
+            self.member_decisions = other.member_decisions;
         }
         if other.auto_review.is_some() {
             self.auto_review = other.auto_review;
@@ -3481,6 +3492,15 @@ impl Directory {
             .get(org)
             .and_then(|o| o.settings.auto_review)
             .unwrap_or(true)
+    }
+
+    /// Whether `org`'s people settle between themselves what their own notes disagree on (its `member_decisions`
+    /// setting): off unless the org set it true.
+    pub fn member_decisions(&self, org: &str) -> bool {
+        self.orgs
+            .get(org)
+            .and_then(|o| o.settings.member_decisions)
+            .unwrap_or(false)
     }
 
     /// Whether the nightly dream revises `org`'s skills (its `skill_review` setting): on unless the org set it false.
@@ -5637,6 +5657,11 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     "session_branches is the org's setting, not a team's: set it without a team"
                 );
             }
+            if team.is_some() && settings.member_decisions.is_some() {
+                invalid!(
+                    "member_decisions is the org's setting, not a team's: set it without a team"
+                );
+            }
             if team.is_some() && settings.auto_review.is_some() {
                 invalid!("auto_review is the org's setting, not a team's: set it without a team");
             }
@@ -5677,7 +5702,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"local_usage\": true|false, \"open_traces\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"transcripts_admins\": true|false, \"notes_admins\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"local_usage\": true|false, \"open_traces\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"member_decisions\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"transcripts_admins\": true|false, \"notes_admins\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
                 );
             }
             check_values(settings)?;
