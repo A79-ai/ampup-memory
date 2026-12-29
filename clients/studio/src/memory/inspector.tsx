@@ -838,11 +838,12 @@ function EntityPane({
  * note holds all that was said in it). The server decides; this only says where to offer it. */
 const ownNote = (source: string, me?: string) => {
   const own = `mcp:remember_memory:${me ?? ""}:`;
-  return (
-    !!me &&
-    source.toLowerCase().startsWith(own.toLowerCase()) &&
-    !/:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(source)
-  );
+  if (!me || !source.toLowerCase().startsWith(own.toLowerCase())) return false;
+  const rest = source.slice(own.length);
+  if (/^(keep|memstore:learn)(:|$)/.test(rest)) return true;
+  // What the server files under a person, and a coding session's note (`<harness>:<repo>:<session>`).
+  if (/^(memstore|run|session):/.test(rest)) return false;
+  return rest.startsWith("app:") || rest.split(":").length < 3;
 };
 
 /** Makes a note of the reader's own the team's, or theirs alone again, where the org lets its people. */

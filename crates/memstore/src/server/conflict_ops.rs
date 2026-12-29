@@ -18,7 +18,7 @@
 //!   org's `member_decisions` is on, a person whose own note is one of the values settles it too, alone ([`party`]);
 //! - `list_resolutions` (a member): what was settled in the last [`REOPEN_DAYS`] days on things nobody owns, that the
 //!   caller may open again: all of it for an org admin, and with `member_decisions` on, for a person, where their own
-//!   note was one of the values. Who settled it and when, the values that ended, and what holds now;
+//!   note was one of the values and one of the people in it settled it (never what an admin did). Who settled it and when, the values that ended, and what holds now;
 //! - `reopen_conflict` (the same callers): takes a resolution back. Its record is read by no one from then on, so what
 //!   it ended is open again, what it stated is gone, and the two facts are in conflict as they were. Settled alone
 //!   once and opened again, it is an admin's to settle: two people never end each other's value in turns.
@@ -806,15 +806,46 @@ fn cited<'a>(facts: impl Iterator<Item = &'a Fact>) -> Vec<String> {
     ids.into_iter().collect()
 }
 
-/// The person whose own note `source` is: none for a connector's record, a service key's or an import's, or what an
-/// org admin stated ([`admin_source`]), which is the org's word and not one person's side.
+/// The person whose own word `source` is: their note ([`crate::profile::is_note`]), or what a coding session of theirs
+/// said (its record, or the note its hooks keep). Only what is listed here: none for a connector's record, a service
+/// key's or an import's, what an org admin stated ([`admin_source`]: the org's word, not one person's side), what the
+/// server wrote as the org's ([`crate::keep::SHARER`]: a fact shared because several people said it), a recording
+/// (its speakers' words, whoever added it), nor any other record the server files under a person.
 pub(super) fn person_of(source: &str) -> Option<String> {
     let (author, rest) = crate::profile::author_of(source)?;
-    let person = !author.starts_with("key:")
+    let person = author != crate::keep::SHARER
+        && !author.starts_with("key:")
         && !author.starts_with(crate::runs::IMPORT)
-        && rest != crate::origin::ADDED
-        && !rest.starts_with(&format!("{}:", crate::origin::ADDED));
+        && (crate::profile::is_note(rest)
+            || rest.starts_with(crate::SESSION_SOURCE)
+            || rest.starts_with("session:")
+            || (crate::keep::session_note(rest) && !rest.starts_with("memstore:")));
     person.then(|| auth::norm_id(author))
+}
+
+/// Who reads the value stated over `facts` in conflict: those who read every one of them, so stating it tells no one
+/// about a thing they couldn't read. None where no one entry of their ACLs is on them all.
+fn readers_of(vis: &crate::Vis, facts: &[&Fact]) -> Option<Vec<String>> {
+    let mut all: Option<BTreeSet<&str>> = None;
+    for e in facts.iter().flat_map(|f| f.source_episodes.iter()) {
+        let acl: BTreeSet<&str> = vis
+            .acls
+            .get(e.as_str())?
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if acl.contains("*") {
+            continue;
+        }
+        all = Some(match all {
+            None => acl,
+            Some(a) => a.intersection(&acl).copied().collect(),
+        });
+    }
+    match all {
+        None => Some(vec!["*".into()]),
+        Some(a) => (!a.is_empty()).then(|| a.into_iter().map(String::from).collect()),
+    }
 }
 
 /// Who wrote `f`: every person whose note it cites. None where it cites anything else (a resolution's record aside),
@@ -899,7 +930,9 @@ struct Resolved {
 }
 
 /// The resolutions of the last [`REOPEN_DAYS`] days the caller may open again, newest first: on things nobody owns
-/// (an owner's goes through review), any for an admin, else those a value of which was the caller's own note.
+/// (an owner's goes through review), any for an admin, else those one of the people in it settled ([`party`]) and a
+/// value of which was the caller's own note. An admin's stands, and so nothing is opened again by them twice: once
+/// opened, only an admin settles it.
 async fn may_reopen(
     store: &Store,
     who: &Principal,
@@ -927,12 +960,18 @@ async fn may_reopen(
             records.iter().map(|e| e.episode_id.clone()).collect(),
         )
         .await?;
-    let ended_of = |id: &str| -> Vec<String> {
+    let body_of = |id: &str| -> Value {
         bodies
             .get(id)
             .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-            .and_then(|b| serde_json::from_value(b["ended"].clone()).ok())
             .unwrap_or_default()
+    };
+    // One that doesn't say (written before it was kept) was an admin's or an owner's.
+    if !admin {
+        records.retain(|e| body_of(&e.episode_id)["party"] == true);
+    }
+    let ended_of = |id: &str| -> Vec<String> {
+        serde_json::from_value(body_of(id)["ended"].clone()).unwrap_or_default()
     };
     let ids: Vec<String> = records
         .iter()
@@ -1097,6 +1136,7 @@ async fn resolve(
         .lookup(store, who, &fa.entity, &fa.predicate, Some(i64::MAX))
         .await?;
     let mut allowed = admin || owner.as_deref() == Some(me.as_str());
+    let mut as_party = false;
     // One of the people in it, over every value the resolution would end, not only the two named.
     if !allowed && members && owner.is_none() {
         let mut facts = vec![fa, fb];
@@ -1107,7 +1147,8 @@ async fn resolve(
             .episode_sources(store, who, &cited(facts.iter().copied()))
             .await?;
         let vis = session.vis();
-        allowed = party(vis, &sources, &reopened(vis), &facts, &me);
+        as_party = party(vis, &sources, &reopened(vis), &facts, &me);
+        allowed = as_party;
     }
     anyhow::ensure!(
         allowed,
@@ -1150,11 +1191,14 @@ async fn resolve(
     // No value is in it, so the closures that cite it (read by everyone in the scope, so they apply to every reader
     // of what they end) say nothing of a fact to anyone who can't read the fact, and no person's words, so it
     // outlives whoever resolved it: forgetting them doesn't reopen what they settled. Who decided is kept by the
-    // review it goes through on an owned entity.
+    // review it goes through on an owned entity. It says when, so that settling the same again after it was opened is a
+    // record of its own, and whether one of the people in it settled it (`party`), as things were then: only such a one
+    // may another of them open again ([`may_reopen`]).
     let key = format!("{RESOLUTIONS}{a}/{b}");
     let body =
-        json!({"resolved": [a, b], "ended": ended.iter().map(|f| &f.fact_id).collect::<Vec<_>>()})
-            .to_string();
+        json!({"resolved": [a, b], "ended": ended.iter().map(|f| &f.fact_id).collect::<Vec<_>>(),
+               "party": as_party, "at": now})
+        .to_string();
     let mut ep = Episode::sourced(RESOLUTION_SOURCE, body.as_bytes(), &["*"])
         .without_text_index()
         .version_of(&key);
@@ -1165,9 +1209,18 @@ async fn resolve(
     // only the record).
     let mut episodes = vec![];
     if kept.is_none() {
+        // Read by those who read both facts it settles, and no one else.
+        let Some(acl) = readers_of(session.vis(), &[fa, fb]) else {
+            return Err(Invalid(
+                "the two facts have different readers, so a value stated over them would reach people who can't \
+                 read both: keep one of them instead"
+                    .into(),
+            )
+            .into());
+        };
+        let acl: Vec<&str> = acl.iter().map(String::as_str).collect();
         let body = format!("{} {}: {said}", fa.entity, fa.predicate);
-        let mut theirs =
-            Episode::sourced(&admin_source(who, "resolution"), body.as_bytes(), &["*"]);
+        let mut theirs = Episode::sourced(&admin_source(who, "resolution"), body.as_bytes(), &acl);
         theirs.occurred_at = now;
         crate::episode_types::check(&theirs).map_err(|e| Invalid(format!("{e:#}")))?;
         episodes.push(theirs);

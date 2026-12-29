@@ -1501,11 +1501,11 @@ async fn people_settle_what_their_own_notes_disagree_on() {
         json!({"op":"invite","org":"acme","members":[{"user":"dan@acme.com"},{"user":"vera@acme.com","role":"viewer"}]}),
     )
     .await;
-    let note = async |source: &str, entity: &str, value: &str, acl: &str| -> String {
+    let note = async |source: &str, entity: &str, value: &str, acl: &[&str]| -> String {
         let ep = Episode::sourced(
             source,
             format!("{source}: {entity} is {value}").as_bytes(),
-            &[acl],
+            acl,
         );
         let f = Fact::new(entity, "refund_days", value).from_episodes(&[&ep]);
         e.store
@@ -1516,13 +1516,27 @@ async fn people_settle_what_their_own_notes_disagree_on() {
     };
     let by = |who: &str| format!("mcp:remember_memory:{who}@acme.com:note:refunds");
     let mut pairs = std::collections::HashMap::new();
-    for (entity, source, acl) in [
-        ("policy:shared", by("carol"), "*"),
-        ("policy:synced", "linear:acme/ENG-7".to_string(), "*"),
-        ("policy:narrow", by("carol"), "group:acme.all"),
-        ("policy:owned", by("carol"), "*"),
+    let (all, few) = (
+        &["*"][..],
+        &[
+            "user:alice@acme.com",
+            "user:bob@acme.com",
+            "user:carol@acme.com",
+        ][..],
+    );
+    let several = "mcp:remember_memory:memstore:shared-fact:stated:policy:several:refund_days";
+    let recording = "mcp:remember_memory:carol@acme.com:memstore:recording:0a1b2c3d4e5f";
+    for (entity, source, mine, acl) in [
+        ("policy:shared", by("carol"), all, all),
+        ("policy:synced", "linear:acme/ENG-7".to_string(), all, all),
+        ("policy:narrow", by("carol"), all, &["group:acme.all"][..]),
+        ("policy:owned", by("carol"), all, all),
+        // What several people said, shared by the server, and a call carol only added: no one person's word.
+        ("policy:several", several.to_string(), all, all),
+        ("policy:recorded", recording.to_string(), all, all),
+        ("policy:few", by("carol"), few, few),
     ] {
-        let bobs = note(&by("bob"), entity, "thirty", "*").await;
+        let bobs = note(&by("bob"), entity, "thirty", mine).await;
         let other = note(&source, entity, "sixty", acl).await;
         // Written beside the server: the newer, which a read serves, is read there before it compares them.
         e.reads(&other, "\"no such fact\"").await;
@@ -1535,7 +1549,7 @@ async fn people_settle_what_their_own_notes_disagree_on() {
     .await;
     assert_eq!(
         e.ok(&e.alice, json!({"op":"check_conflicts"})).await["recorded"],
-        4
+        7
     );
     let keep = |entity: &str, bobs: bool| {
         let (b, o) = &pairs[entity];
@@ -1561,9 +1575,11 @@ async fn people_settle_what_their_own_notes_disagree_on() {
         assert!(up.elapsed() < Duration::from_secs(30), "{l}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    assert_eq!(listed["total"], 1, "{listed}");
-    assert_eq!(listed["conflicts"][0]["entity"], "policy:shared");
-    assert_eq!(listed["conflicts"][0]["can_resolve"], true);
+    let theirs: std::collections::BTreeSet<&str> = (listed["conflicts"].as_array().unwrap().iter())
+        .inspect(|c| assert_eq!(c["can_resolve"], true, "{c}"))
+        .map(|c| c["entity"].as_str().unwrap())
+        .collect();
+    assert_eq!(theirs, ["policy:few", "policy:shared"].into(), "{listed}");
 
     let issuer = &e.issuer;
     let dan = id_token(issuer, "dan@acme.com");
@@ -1571,7 +1587,13 @@ async fn people_settle_what_their_own_notes_disagree_on() {
     for token in [&dan, &vera, &e.foreign] {
         assert_eq!(e.call(token, keep("policy:shared", true)).await.0, 403);
     }
-    for entity in ["policy:synced", "policy:narrow", "policy:owned"] {
+    for entity in [
+        "policy:synced",
+        "policy:narrow",
+        "policy:owned",
+        "policy:several",
+        "policy:recorded",
+    ] {
         let (status, body) = e.call(&e.bob, keep(entity, true)).await;
         assert_eq!(status, 403, "{entity}: {body}");
     }
@@ -1640,6 +1662,82 @@ async fn people_settle_what_their_own_notes_disagree_on() {
     }
     let settled = e.ok(&e.alice, keep("policy:shared", false)).await;
     assert_eq!(settled["status"], "published", "{settled}");
+    // An admin's stands: neither opens it again, though an admin does, and settles it the same way once more.
+    let listed = |l: Value| {
+        let of = l["resolutions"].as_array().unwrap().clone();
+        of.iter().map(|r| r["id"].clone()).collect::<Vec<_>>()
+    };
+    let by_alice = json!({"op":"reopen_conflict","resolution":settled["episode_id"]});
+    let up = Instant::now();
+    while !listed(e.ok(&e.alice, list.clone()).await).contains(&settled["episode_id"]) {
+        assert!(up.elapsed() < Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for token in [&e.bob, &e.carol] {
+        assert_eq!(e.ok(token, list.clone()).await["total"], 0);
+        let (status, body) = e.call(token, by_alice.clone()).await;
+        assert_eq!(status, 403, "an admin's decision stands: {body}");
+    }
+    e.ok(&e.alice, by_alice).await;
+    let again = e.ok(&e.alice, keep("policy:shared", false)).await;
+    assert_ne!(again["episode_id"], settled["episode_id"], "{again}");
+    e.reads(&carols, format!("\"{bobs}\"")).await;
+
+    // A value stated over two notes only some may read is read by them alone: never by dan, who reads neither.
+    let (b, c) = pairs["policy:few"].clone();
+    let value = json!({"op":"resolve_conflict","facts":[b, c],"value":"xqninety"});
+    // The answer for facts that aren't there.
+    assert_eq!(e.call(&dan, value.clone()).await.0, 400);
+    e.ok(&e.bob, value).await;
+    e.reads("xqninety", "\"no such fact\"").await;
+    let facts = async |token: &str| {
+        let (status, body) = post(
+            &format!("{}/query?org=acme", e.url),
+            token,
+            &json!({"data":[[0,{"find":"facts","limit":500}]]}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    assert!(facts(&e.carol).await.contains("xqninety"));
+    let dans = facts(&dan).await;
+    assert!(dans.contains("policy:synced"), "{dans}");
+    assert!(
+        !dans.contains("xqninety") && !dans.contains("policy:few"),
+        "{dans}"
+    );
+    // An admin's too, over two notes with no reader entry in common: refused, not published to everyone.
+    let one = note(
+        &by("bob"),
+        "policy:apart",
+        "thirty",
+        &["user:alice@acme.com"],
+    )
+    .await;
+    let two = note(&by("carol"), "policy:apart", "sixty", &["group:acme.all"]).await;
+    let up = Instant::now();
+    let refused = loop {
+        e.ok(&e.alice, json!({"op":"check_conflicts"})).await;
+        let l = e
+            .ok(
+                &e.alice,
+                json!({"op":"list_conflicts","entity":"policy:apart"}),
+            )
+            .await;
+        if l["total"] == 1 {
+            let value = json!({"op":"resolve_conflict","facts":[one, two],"value":"xqapart"});
+            break e.call(&e.alice, value).await;
+        }
+        assert!(up.elapsed() < Duration::from_secs(30), "{l}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(refused.0, 400, "{}", refused.1);
+    assert!(
+        refused.1.to_string().contains("different readers"),
+        "{}",
+        refused.1
+    );
 }
 
 /// With the org's `member_decisions` on, what the dream decided over the team's memory is decided by the people whose
@@ -1666,6 +1764,12 @@ async fn people_decide_over_their_own_notes_and_what_they_taught() {
         ("policy:synced", linear.clone(), by("bob")),
         ("policy:ended", by("bob"), linear.clone()),
         ("policy:owned", by("bob"), by("bob")),
+        // What several people said, shared by the server: no one person's to end.
+        (
+            "policy:several",
+            "mcp:remember_memory:memstore:shared-fact:stated:policy:several:refund_days".into(),
+            by("bob"),
+        ),
     ] {
         let mut facts = vec![];
         for (source, value) in [(older, "thirty"), (newer, "sixty")] {
@@ -1746,6 +1850,24 @@ async fn people_decide_over_their_own_notes_and_what_they_taught() {
         json!({"source":"codex:web:1b4e28ba-2fa1-41d2-883f-0016d3cca427","body":"all that was said","mine":true}),
     )
     .await;
+    // What else is filed under bob for him alone, none of it a note: his profile, a run's trace, a recording, a session's
+    // record, and the note of a session whose id is no UUID.
+    let mut unshared = vec![session];
+    for rest in [
+        "memstore:profile",
+        "run:0a1b2c",
+        "memstore:recording:0a1b2c3d4e5f",
+        "memstore:session:s7",
+        "codex:web:session-7",
+    ] {
+        let ep = Episode::sourced(
+            &format!("mcp:remember_memory:bob@acme.com:{rest}"),
+            format!("xqonlybob {rest}").as_bytes(),
+            &["user:bob@acme.com"],
+        );
+        (e.store.commit(&e.scope, "seed", from_ref(&ep), &[]).await).unwrap();
+        unshared.push(ep.episode_id);
+    }
     let share = |id: &str, on: bool| json!({"op":"share_note","episode_id":id,"share":on});
     // A team note bob's session taught, and one an admin holds back that it taught too.
     let runs: Vec<Value> = ["one", "two"]
@@ -1801,6 +1923,7 @@ async fn people_decide_over_their_own_notes_and_what_they_taught() {
         (&vera, "policy:people"),
         (&e.foreign, "policy:people"),
         (&e.bob, "policy:synced"),
+        (&e.bob, "policy:several"),
         (&e.bob, "policy:owned"),
         (&e.carol, "policy:ended"),
     ] {
@@ -1833,7 +1956,18 @@ async fn people_decide_over_their_own_notes_and_what_they_taught() {
     for token in [&e.carol, &e.alice, &vera, &e.foreign] {
         assert_eq!(e.call(token, share(&note, true)).await.0, 403);
     }
-    assert_eq!(e.call(&e.bob, share(&session, true)).await.0, 403);
+    for id in &unshared {
+        let read = json!({"op":"episode","id":id});
+        let url = format!("{}/browse?org=acme", e.url);
+        let up = Instant::now();
+        while post(&url, &e.bob, &read).await.0 != 200 {
+            assert!(up.elapsed() < Duration::from_secs(30), "bob reads {id}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (status, body) = e.call(&e.bob, share(id, true)).await;
+        assert_eq!(status, 403, "{id}: {body}");
+        assert_ne!(post(&url, &e.carol, &read).await.0, 200, "carol reads {id}");
+    }
     e.ok(&e.bob, share(&note, true)).await;
     let eventually = async |want: bool| {
         let up = Instant::now();

@@ -4,8 +4,10 @@
 //! from it, so forgetting it takes it from everyone, and no copy is left behind.
 //!
 //! Only the person who wrote it, on a note only they read (or, taking it back, one everyone in the scope does): never
-//! someone else's, a key's, an import's or a connector's record, one shared with a group by name, or the note a
-//! coding session's hooks keep (all that was said in it, which no one reads through to share). Anything else is
+//! someone else's, a key's, an import's or a connector's record, one shared with a group by name, what the server files
+//! under a person (their profile, a run's trace, a session's record or transcript, a recording), or the note a coding
+//! session's hooks keep (all that was said in it, which no one reads through to share), whatever its session's id looks
+//! like. Anything else is
 //! refused as a note that isn't there. A fact in it on a thing someone owns waits for its owner, as any widening does:
 //! the note stays as it was, and the refusal says so.
 
@@ -48,8 +50,11 @@ pub(super) async fn handle(
     let (from, to) = if share { (&own, &team) } else { (&team, &own) };
     let theirs = source.as_deref().is_some_and(|s| {
         super::conflict_ops::person_of(s).as_deref() == Some(me.as_str())
-            && crate::profile::author_of(s)
-                .is_some_and(|(_, rest)| !crate::keep::session_note(rest))
+            && crate::profile::author_of(s).is_some_and(|(_, rest)| {
+                crate::profile::is_note(rest)
+                    && (crate::keep::is_kept(rest)
+                        || crate::keep::conversation_noted(rest).is_none())
+            })
     });
     let stands = session.vis().acls.get(id).is_some_and(|acl| {
         let acl: Vec<String> = acl
