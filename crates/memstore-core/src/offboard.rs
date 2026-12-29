@@ -6826,7 +6826,8 @@ async fn forget_steps(
             "{user} can't forget themselves (an admin key or another admin can)"
         )));
     }
-    let dir = Directory::load(store).await?;
+    // As the catalog has it now: the orgs it lists, or the one named, may have been made on another server just before.
+    let dir = Directory::fresh(store).await?;
     let orgs: Vec<String> = match org {
         Some(o) => vec![o.to_string()],
         None if actor.superuser => dir.orgs.keys().cloned().collect(),
@@ -7075,7 +7076,8 @@ pub async fn forget_sources(
     if crate::check_name("org", org).is_err() {
         return Err(Invalid(format!("invalid org name {org:?}")).into());
     }
-    let dir = Directory::load(store).await?;
+    // As the catalog has it now: what goes can't be brought back.
+    let dir = Directory::fresh(store).await?;
     may_manage(&dir, actor, org, "delete sources")?;
     let known = dir.orgs.get(org);
     if org != DEFAULT_ORG && known.is_none() {
