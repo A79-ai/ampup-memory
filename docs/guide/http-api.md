@@ -177,7 +177,10 @@ true`, a pull request once, its reviews and review threads as its `parts`: their
 `count` matched, the `week`'s, the `latest`, the week's `busiest` accounts, and how many there are of each of the `kinds`
 and in the `groups` of sources holding the most; with `"people": true`, also `people`: each person, contact, account and
 deal those records are about, as `{id, name, count, latest}`, most records first and 5,000 at most, and whom the newest
-200 pull requests, tickets and Slack threads name in their text alone, by that name), `branches`, `schema`, `facts`, `advice`, `scopes`, and `home` (what Studio's Home shows, in one request:
+200 pull requests, tickets and Slack threads name in their text alone, by that name), `branches`, `schema`, `facts`, `advice`, `scopes`,
+`sessions_had` (which of `ids`, at most 1000 of the caller's own session ids or their agent's ids for them, this memory
+had already: `kept`, and `not_kept` for one forgotten, discarded or run with saving off),
+and `home` (what Studio's Home shows, in one request:
 the root's counts, the week's facts, lessons and advice served, the reviews waiting and the dream's last pass, as
 counts and short lists, each part null where the caller may not read it; parts not worked out within a second are
 named in `pending`, to ask for again with `"parts": [...]`). The root's folders carry a `count` once the

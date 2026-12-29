@@ -119,7 +119,7 @@ pub struct UsageTeam {
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home`, `scopes`, `context`, `context_history`, `open_traces` and `open_trace`
 /// the server answers itself; the rest [`run`] does.
-const OPS: [&str; 36] = [
+const OPS: [&str; 37] = [
     "home",
     "open_traces",
     "open_trace",
@@ -142,6 +142,7 @@ const OPS: [&str; 36] = [
     "landing",
     "connector_answers",
     "agent_sessions",
+    "sessions_had",
     "team_usage",
     "taught",
     "otel_traces",
@@ -157,6 +158,9 @@ const OPS: [&str; 36] = [
     "otel_scores",
     "otel_metrics",
 ];
+
+/// The ids one `sessions_had` asks about, at most.
+const HAD_MAX: usize = 1000;
 
 /// A `/browse` request's op as a metric's label ([`OPS`]); a request naming none is an `ls`, as [`run`] takes it.
 pub fn op_label(req: &Value) -> &'static str {
@@ -290,6 +294,29 @@ pub async fn run(
         // One agent's sessions, a row per conversation with what it cost and how it went (`crate::agent_sessions`):
         // the reader's own alone.
         "agent_sessions" => crate::agent_sessions::run(store, session, reader, req).await,
+        // Which of the caller's own past sessions this memory had already, for `ampup-memory-client index` to send only
+        // the rest: `kept`, and `not_kept` (forgotten, discarded or run with saving off). `erases`: what people forget
+        // is erased here in time, after which nothing tells that it was had.
+        "sessions_had" => {
+            let ids: Vec<&str> = req["ids"]
+                .as_array()
+                .filter(|a| a.len() <= HAD_MAX)
+                .and_then(|a| a.iter().map(Value::as_str).collect())
+                .ok_or_else(|| bad("ids is a list of at most 1000 session ids"))?;
+            let harness = req["harness"].as_str().unwrap_or("claude-code");
+            // As every server left it by now: a session one of them just ended is there with its transcript.
+            store.fresh_visibility(session.scope(), crate::MAIN).await?;
+            crate::qa_log::read_now(store, session.scope()).await?;
+            let had = crate::sessions::had(store, session.scope(), who, harness, &ids).await?;
+            let of = |kept: bool| -> Vec<&String> {
+                had.iter()
+                    .filter(|(_, k)| **k == kept)
+                    .map(|(id, _)| id)
+                    .collect()
+            };
+            Ok(json!({"kept": of(true), "not_kept": of(false),
+                      "erases": crate::settings::PURGE_FORGOTTEN.get()}))
+        }
         // What each person's sessions used and how they went (`crate::team_usage`): everyone's for a memory's
         // admin, a team's people's for that team's admin who names it, the reader's own alone for anyone else.
         "team_usage" => crate::agent_sessions::team_usage(store, session, reader, req).await,

@@ -14633,6 +14633,48 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
     flush().await;
     nowhere("held, then flushed", "xallopen", &[&open]).await;
 
+    // Only the record of a session forgotten, then the same session sent by an index of the machine's past ones, which
+    // names it by the conversation's id, in other words: it stays forgotten, and nobody else learns it was here.
+    let past = start(one, &carol, "t-past-1", "xpastone launch plan").await;
+    let end = json!({"session_id": past, "harness": "claude-code", "thread": "t-past-1",
+                     "transcript": "User: xpastone is said\nAssistant: done"});
+    ask(one, &carol, "/sessions/end", end).await;
+    flush().await;
+    let had = async |who: &str| -> Value {
+        let of = json!({"op": "sessions_had", "ids": ["t-past-1", past, "t-never-1"]});
+        ask(two, who, "/browse", of).await
+    };
+    assert_eq!(had(&carol).await["kept"], json!([past, "t-past-1"]));
+    let fresh = store();
+    let all = fresh.current_episodes(&scope).await.unwrap();
+    let bodies = fresh
+        .episode_bodies(&scope, all.keys().cloned().collect())
+        .await
+        .unwrap();
+    for (id, body) in bodies {
+        if String::from_utf8_lossy(&body).contains("xpastone") {
+            ask(one, &carol, "/forget", json!({"episode_id": id})).await;
+        }
+    }
+    nowhere("its record forgotten", "xpastone", &[]).await;
+    assert_eq!(had(&carol).await["not_kept"], json!([past, "t-past-1"]));
+    let theirs = had(&amy).await;
+    assert_eq!(
+        (&theirs["kept"], &theirs["not_kept"]),
+        (&json!([]), &json!([]))
+    );
+    for s in [one, two] {
+        let again = json!({"session_id": "t-past-1", "thread": "t-past-1", "harness": "claude-code",
+                           "occurred_at": memstore::now_micros() - 86_400_000_000,
+                           "transcript": "User: xpastone in other words\nAssistant: done"});
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "end_session", "arguments": again}});
+        let (_, said) = post(&format!("{s}/mcp/hook?org=acme"), &carol, &call).await;
+        assert!(said.contains("has ended, and isn't kept"), "{said}");
+    }
+    flush().await;
+    nowhere("sent again", "xpastone", &[]).await;
+
     // The server that held it gone, so no server knows its id: its client's next calls name the conversation it is of.
     // Somebody else's calls that name it are of their own conversation.
     forget(two, "t-gone").await;

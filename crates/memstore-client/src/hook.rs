@@ -2563,6 +2563,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     // comes and goes with the advice call's answer.
     if event == "prompt" && !detached {
         first("prompted", session_of(&input));
+        if harness == Harness::ClaudeCode && !crate::settings::CAPTURE.get() {
+            index::mark_unsaved(session_of(&input));
+        }
     }
     // The agent rating the session itself through its shell: only the person rates it.
     if event == "pre-tool"
