@@ -12267,6 +12267,8 @@ async fn a_team_admin_changes_only_its_own_teams_context() {
 /// the facts alone) Dave gets #275's facts first; through `search_memory` (an agent's: what the query names, then
 /// the source text that matches, then the facts linked to it) he gets #275's own row first. Carol gets nothing of
 /// it by either, not a fact, a row or a line of its text, and is told memory mentions it nowhere she may read.
+/// So with a name written as code (`carry_rows_over`), which only #275 says and the others say the words of: it is
+/// Dave's first row, and Carol gets the others alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pull_requests_url_finds_it_only_for_its_readers() {
     let dir = tempfile::tempdir().unwrap();
@@ -12319,8 +12321,11 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         let byline = format!("By rahulgoel · https://github.com/{repo}/pull/{n}");
         let e = Episode::sourced(
             &format!("github:{repo}#{n}"),
-            format!("# perf: change {n} {heading}\n{byline}\n\nrahulgoel merged pull request {repo}#{n}.")
-                .as_bytes(),
+            format!(
+                "# perf: change {n} {heading}\n{byline}\n\nrahulgoel merged pull request {repo}#{n}. {}",
+                if quotes_url { "Carry rows over: rows carry over." } else { "It adds `carry_rows_over`." }
+            )
+            .as_bytes(),
             &[acl],
         );
         let mut f = Fact::new(
@@ -12458,6 +12463,23 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         note.contains("Nothing in memory mentions"),
         "carol is told memory mentions {asked} nowhere she may read: {note:?}"
     );
+    for (user, first) in [("dave@acme.com", true), ("carol@acme.com", false)] {
+        let (status, raw) = mcp_call(
+            &url,
+            "?org=acme",
+            &id_token(&issuer, user),
+            "search_memory",
+            json!({"query": "carry_rows_over", "format": "json"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{raw}");
+        let (text, err) = tool_text(&raw);
+        assert!(!err, "{text}");
+        let rows = sources(&serde_json::from_str(&text).unwrap());
+        assert!(!rows.is_empty(), "{user} may read the others: {text}");
+        assert_eq!(rows.first() == Some(&source275), first, "{user}: {text}");
+        assert_eq!(text.contains("#275"), first, "{user}: {text}");
+    }
 }
 
 /// The reply [`replay_model`] gives every call.

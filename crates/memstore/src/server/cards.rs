@@ -370,9 +370,9 @@ pub(super) async fn search(
     // text finds) and the graph list (the facts of, and one link from, what the query names, else what the hybrid list's
     // first rows are about). Every page finds both, so each page's results are cut from the same facts; the items
     // are the first page's. A search of source text that fails finds no items.
-    let by_name = universal::by_name(&reads, store, who, ask.query).await;
+    let mut by_name = universal::by_name(&reads, store, who, ask.query).await;
     crate::phases::mark("by name");
-    let about = universal::About::of(&by_name);
+    let about = universal::About::of(&by_name, ask.query);
     let hybrid = async {
         let when = (ask.since, ask.until);
         let about = about.as_ref();
@@ -383,7 +383,7 @@ pub(super) async fn search(
                 .await,
         )
     };
-    let lists = universal::lists(&reads, store, who, &plan, rank, &by_name, hybrid, true);
+    let lists = universal::lists(&reads, store, who, &plan, rank, &mut by_name, hybrid, true);
     // What arrived in the window, for a dated search's first page: from the episodes' rows, whatever the words.
     let arrived = async {
         match (offset, ask.dated) {
@@ -419,7 +419,6 @@ pub(super) async fn search(
         from: hit_scope,
     } = found.hits;
     // In a session of the holdout arm, nothing that rests on the team's shared notes alone.
-    let mut by_name = by_name;
     if let Some(t) = ask.team {
         t.hits(&mut pool);
         t.items(&mut items);

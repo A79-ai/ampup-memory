@@ -22,6 +22,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
+use lance_index::scalar::inverted::query::{MatchQuery, Operator};
 use lance_index::scalar::{
     BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
 };
@@ -3071,6 +3072,63 @@ async fn search_once(
         }
     }
 
+    // A name written as code (`append_ledger_rows`) is several ordinary words to the index, so what says it whole can
+    // rank far below what uses the words apart, or not be among the rounds' rows at all. The texts that hold every
+    // word of it are asked for apart, and those that say it as it is written are kept ([`says`]). A name of several
+    // words (`Pricing Path Clarity Test`) is the same: short texts that repeat one of them rank above it.
+    let code = code_names(text);
+    let proper = proper_names(text, EXACT_NAMES - code.len());
+    let names: Vec<&String> = code.iter().chain(&proper).collect();
+    let mut exact = Exact::default();
+    for (n, name) in names.iter().enumerate() {
+        let Some(ds) = ds else { break };
+        let words = search::stems(name);
+        if words.is_empty() {
+            continue;
+        }
+        let every = MatchQuery::new(name.to_string())
+            .with_column(Some("text".into()))
+            .with_operator(Operator::And);
+        let mut scan = ds.scan();
+        restrict(&mut scan)?;
+        scan.full_text_search(
+            FullTextSearchQuery::new_query(every.into()).limit(Some(EXACT_FETCH as i64)),
+        )?;
+        let found = search::rows::ids(scan).await?;
+        let ids: Vec<u64> = found.iter().map(|(id, _)| *id).collect();
+        let (rows, _) = candidates(&index, ds, &ids, &placed, asked).await?;
+        // Only of rows the reader may see are the texts read.
+        let kept: Vec<(u64, Option<f32>, Passage)> = found
+            .into_iter()
+            .filter_map(|(id, x)| Some((id, x, rows.get(&id)?.pick(&shown)?)))
+            .collect();
+        let ids: Vec<u64> = kept.iter().map(|(id, _, _)| *id).collect();
+        let texts: Vec<bool> = if index.v2 {
+            let (t, _) = v2::text_rows_counted(ds, &ids).await?;
+            t.iter().map(|t| says(&t.1, name)).collect()
+        } else {
+            let (t, _) = texts_counted(ds, &ids).await?;
+            t.iter().map(|t| says(t, name)).collect()
+        };
+        let mut said: HashSet<String> = HashSet::new();
+        for ((id, x, p), _) in kept.into_iter().zip(texts).filter(|(_, says)| *says) {
+            if said.insert(p.episode_id.clone()) {
+                *exact
+                    .of(n < code.len())
+                    .entry(p.episode_id.clone())
+                    .or_default() += 1;
+            }
+            let place = (p.episode_id.clone(), p.chunk);
+            if matches!(rows.get(&id), Some(Cand::Placed(_) | Cand::Bare(_))) {
+                unread_texts.insert(place.clone(), id);
+            }
+            hits.entry(place).or_insert((p, x, None));
+        }
+    }
+    if !names.is_empty() {
+        mark!("exact names");
+    }
+
     // The unindexed tail: matched by its share of the query's terms, and by meaning when small.
     let tail_vecs = match &q_vec {
         Some(q) => tail_embedded.map(|v| (v, q)),
@@ -3086,6 +3144,13 @@ async fn search_once(
     let n_terms = q_stems.len().max(1) as f32;
     for (i, p) in tail.into_iter().enumerate() {
         let m = matched(&p.text);
+        for (is_code, names) in [(true, &code), (false, &proper)] {
+            let n = names.iter().filter(|n| says(&p.text, n)).count();
+            if n > 0 {
+                let e = exact.of(is_code).entry(p.episode_id.clone()).or_default();
+                *e = n.max(*e);
+            }
+        }
         let d = tail_vecs.as_ref().map(|(v, q)| {
             v[i].iter()
                 .zip(q.values().iter())
@@ -3102,7 +3167,7 @@ async fn search_once(
 
     mark!("tail ranked");
     let mut chunks = keyword_chunks(hits.values());
-    let mut out = fuse(hits.into_values().collect(), k, rank);
+    let mut out = fuse(hits.into_values().collect(), k, rank, &exact);
     mark!("fused");
     // The chunks each hit may show ([`SHOWN_FROM`]), its own first; the one shown is chosen once their texts are read.
     let mut rows: Vec<(usize, Passage)> = vec![];
@@ -3173,6 +3238,134 @@ fn list_stage(by_vector: bool) -> Stage {
         true => Stage::Vector,
         false => Stage::Keyword,
     }
+}
+
+/// Names a query is searched for as they are written, at most: those written as code first.
+const EXACT_NAMES: usize = 3;
+
+/// Informative words a query has beside its names of several words, from which those names aren't looked for whole.
+const OWN_WORDS: usize = 4;
+
+/// Texts read for each: the best ranked of those that hold every word of it.
+const EXACT_FETCH: usize = 300;
+
+/// The words of `query` written as code is, each once, at most [`EXACT_NAMES`]: joined by `_` or `::`
+/// (`append_ledger_rows`, `Vis::open`), a flag (`--key-file`), or lower case with a capital inside (`sessionStore`, not
+/// `GitHub`). A work id ([`is_work_id`]) is one too. Lower case.
+fn code_names(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for w in query.split_whitespace().filter(|w| !w.contains("://")) {
+        let flag = w
+            .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '-')
+            .starts_with("--");
+        let name = w.trim_matches(|c: char| !c.is_alphanumeric());
+        let id = is_work_id(name);
+        let plain = |c: char| c.is_alphanumeric() || "_-:".contains(c) || id;
+        let camel = name.starts_with(char::is_lowercase) && name.contains(char::is_uppercase);
+        let code = flag || name.contains('_') || name.contains("::") || camel;
+        let name = name.to_lowercase();
+        if (code || id) && name.len() >= 4 && name.chars().all(plain) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out.truncate(EXACT_NAMES);
+    out
+}
+
+/// Whether `w` is written as an id people give a piece of work: capitals and digits joined by hyphens, ending in a part
+/// with a digit (`MERC-223`, `LS-2025-8841`), a repository's numbered item (`owner/repo#318`), or a file's name
+/// (`usage-by-team.csv`). An id a source of its own holds is found by it (a ticket's, a pull request's); this is one
+/// that a message only mentions.
+fn is_work_id(w: &str) -> bool {
+    let digit = |s: &str| s.contains(|c: char| c.is_ascii_digit());
+    let ticket = w.starts_with(|c: char| c.is_ascii_uppercase())
+        && w.rsplit_once('-').is_some_and(|(_, last)| digit(last))
+        && !w.contains(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'));
+    let item = w.split_once('#').is_some_and(|(repo, n)| {
+        repo.contains('/') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    });
+    let file = w.rsplit_once('.').is_some_and(|(stem, ending)| {
+        stem.contains(['-', '_'])
+            && (2..=5).contains(&ending.len())
+            && ending.bytes().all(|b| b.is_ascii_lowercase())
+    });
+    ticket || item || file
+}
+
+/// The names of two or more words in `query`, at most `most`: capitalised words in a row (`Anna Martinez`, `Pricing Path
+/// Clarity Test`), with nothing between them but a space, and without the question's own first words (`Has Anna
+/// Martinez …`). Lower case.
+fn proper_names(query: &str, most: usize) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut run: Vec<&str> = vec![];
+    for w in query.split_whitespace().chain([""]) {
+        let bare = w.trim_matches(|c: char| !c.is_alphanumeric());
+        let word = bare
+            .strip_suffix("'s")
+            .or(bare.strip_suffix("’s"))
+            .unwrap_or(bare);
+        let capital = word.starts_with(char::is_uppercase) && !w.contains("://");
+        // What stands before a word (an opening bracket) ends the run before it, what stands after it the run with it.
+        if !capital || !w.starts_with(char::is_alphanumeric) {
+            name_of(&mut run, &mut out);
+        }
+        if capital {
+            run.push(word);
+            if !w.ends_with(word) {
+                name_of(&mut run, &mut out);
+            }
+        }
+    }
+    // A query that says enough besides is a request (`Text Jamie how to file the January receipt …`): what it is about
+    // is in its other words, and its capitals are as often how it starts as a name.
+    let mut others = search::terms(&query.to_lowercase());
+    others.retain(|t| search::informative(t) && !out.iter().any(|n| n.contains(t.as_str())));
+    if others.len() >= OWN_WORDS {
+        return vec![];
+    }
+    out.truncate(most);
+    out
+}
+
+/// Takes the words gathered in `run` as a name, where they are one, and empties it.
+fn name_of(run: &mut Vec<&str>, out: &mut Vec<String>) {
+    let ask = run
+        .iter()
+        .take_while(|w| search::stems(w).is_empty())
+        .count();
+    let name = run[ask..].join(" ").to_lowercase();
+    if run.len() - ask >= 2 && !out.contains(&name) {
+        out.push(name);
+    }
+    run.clear();
+}
+
+/// The episodes that say a name the query holds, each with how many of them it says.
+#[derive(Default)]
+struct Exact {
+    /// Names written as code ([`code_names`]).
+    code: HashMap<String, usize>,
+    /// Names of several words ([`proper_names`]).
+    proper: HashMap<String, usize>,
+}
+
+impl Exact {
+    fn of(&mut self, code: bool) -> &mut HashMap<String, usize> {
+        match code {
+            true => &mut self.code,
+            false => &mut self.proper,
+        }
+    }
+}
+
+/// Whether `text` says `name` (lower case) as it is written, whatever its case, and not as part of a longer one.
+fn says(text: &str, name: &str) -> bool {
+    let text = text.to_lowercase();
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(i, _)| {
+        !text[..i].chars().next_back().is_some_and(part)
+            && !text[i + name.len()..].chars().next().is_some_and(part)
+    })
 }
 
 /// What a row of the part searched by keyword and vector stands for: a passage of the first layout (its data
@@ -3489,7 +3682,13 @@ async fn newest_occurrences(
 /// Ties go to the stronger keyword match, then the nearer. With `rank.diverse`, the page is then
 /// picked greedily with each source kind already on it counting [`search::DIVERSITY_DECAY`] less
 /// per hit it has. At most `k`.
-fn fuse(mut chunks: Vec<Ranked>, k: usize, rank: search::Rank) -> Vec<PassageHit> {
+/// The episodes that say a name the query writes as code (`exact`, by how many of them) are ranked a third time, among
+/// themselves, and that ranking counts as much as the other two together: what best fits the query and says the name
+/// comes before anything that doesn't say it.
+/// The episodes that say a name of several words come first too, but in the scores the page had without it: most of
+/// what is about a person says only their first name, so one text with the full name says nothing about where the
+/// answers end, which the scores are read for.
+fn fuse(mut chunks: Vec<Ranked>, k: usize, rank: search::Rank, exact: &Exact) -> Vec<PassageHit> {
     // In chunk order, so the same search shows the same chunk every time (they come from a map).
     chunks.sort_by(|a, b| {
         a.0.episode_id
@@ -3547,6 +3746,20 @@ fn fuse(mut chunks: Vec<Ranked>, k: usize, rank: search::Rank) -> Vec<PassageHit
     for (r, h) in out.iter_mut().filter(|h| h.2.is_some()).enumerate() {
         h.3 += 1.0 / (search::RRF_K + r as f32);
     }
+    if !exact.code.is_empty() {
+        let says = |h: &(Passage, Option<f32>, Option<f32>, f32)| {
+            exact.code.get(&h.0.episode_id).copied().unwrap_or(0)
+        };
+        out.sort_by(|a, b| {
+            says(b)
+                .cmp(&says(a))
+                .then(b.3.total_cmp(&a.3))
+                .then(by_id(&a.0, &b.0))
+        });
+        for (r, h) in out.iter_mut().filter(|h| says(h) > 0).enumerate() {
+            h.3 += 2.0 / (search::RRF_K + r as f32);
+        }
+    }
     out.sort_by(|a, b| {
         b.3.total_cmp(&a.3)
             .then(b.1.unwrap_or(0.0).total_cmp(&a.1.unwrap_or(0.0)))
@@ -3556,6 +3769,15 @@ fn fuse(mut chunks: Vec<Ranked>, k: usize, rank: search::Rank) -> Vec<PassageHit
             )
             .then(by_id(&a.0, &b.0))
     });
+    if !exact.proper.is_empty() {
+        let scores: Vec<f32> = out.iter().map(|h| h.3).collect();
+        out.sort_by_key(|h| {
+            std::cmp::Reverse(exact.proper.get(&h.0.episode_id).copied().unwrap_or(0))
+        });
+        for (h, score) in out.iter_mut().zip(scores) {
+            h.3 = score;
+        }
+    }
     if rank.diverse {
         out = diversify(out, k);
     }

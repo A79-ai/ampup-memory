@@ -19290,7 +19290,7 @@ async fn facts(
         let rank = fact_search::rank(&reads, store, &plan).await;
         (named, rank)
     };
-    let (named, rank) = match begun.as_mut() {
+    let (mut named, rank) = match begun.as_mut() {
         Ok(hybrid) => match futures::future::select(std::pin::pin!(ahead), hybrid).await {
             futures::future::Either::Left((ahead, _)) => ahead,
             futures::future::Either::Right(((), ahead)) => ahead.await,
@@ -19304,7 +19304,7 @@ async fn facts(
     let (gathered, mut items) = {
         // A pull request or ticket the query names: source text searches by its title (`universal::About`). A search
         // begun above can't have named one.
-        let about = universal::About::of(&named);
+        let about = universal::About::of(&named, query);
         let hybrid: futures::future::BoxFuture<'_, Vec<universal::Item>> = match begun {
             Ok(mut hybrid) => Box::pin(async move {
                 (&mut hybrid).await;
@@ -19315,7 +19315,7 @@ async fn facts(
             Err(hybrid) => hybrid(about),
         };
         let (found, mut items) =
-            universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
+            universal::lists(&reads, store, who, &plan, rank, &mut named, hybrid, facts).await?;
         crate::phases::mark("hybrid and graph lists");
         universal::cut(&reads, query, &found, &mut items);
         if !first {
