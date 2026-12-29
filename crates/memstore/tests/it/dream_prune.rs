@@ -2182,6 +2182,23 @@ mod deleted_sources {
             at.next(what, how, &e, read).await;
         }
 
+        // One held, sent again with another arrival: the same record, so any arrival by the delete takes it.
+        for (what, by, how, read) in [
+            ("sent again from before the delete", -1, Built, false),
+            ("sent again as the delete", 0, Built, false),
+            ("sent again since the delete", 2, Made, true),
+        ] {
+            let (s, _, gone) = at.deleted(conversation(&at.name("s"))).await;
+            let e = at.name("e");
+            let (first, again) = (at.name("c"), at.name("c"));
+            at.row(&first, &e, &s, gone + 1, "").await;
+            at.land(&first, gone + 10, None).await;
+            at.next("a conversation held", Made, &e, true).await;
+            at.row(&again, &e, &s, gone + by, "").await;
+            at.land(&again, gone + 20, None).await;
+            at.next(what, how, &e, read).await;
+        }
+
         // Any row of a record counts: one that stays doesn't keep one the delete took.
         for first in [-1, 1] {
             let (s, _, gone) = at.deleted(conversation(&at.name("s"))).await;

@@ -3485,6 +3485,9 @@ impl Vis {
                 again.extend(look(b, false).into_iter().map(|i| (b, i)));
             }
         }
+        let mut under_deleted = UnderDeleted::of(&self.source_deletes, &ledger, &now[0], &|c| {
+            commits.contains(c)
+        });
         let mut rewritten: HashSet<String> = HashSet::new();
         let mut reacled: HashSet<String> = HashSet::new();
         if !again.is_empty() {
@@ -3523,6 +3526,15 @@ impl Vis {
                     continue;
                 }
                 let says = RowSays::at(b, *i);
+                // Sent again under a deleted source: any row of it the delete takes, takes it, whatever this state
+                // holds of it. The same text of the same conversation is the same record however often it arrives.
+                let commit = string_column(b, "commit_id").value(*i);
+                if self.source_deletes.contains_key(source)
+                    && !(commits.contains(commit)
+                        && under_deleted.stays(commit, source, says.occurred_at))
+                {
+                    return Err(UNDER_DELETED_SOURCE);
+                }
                 let held_at = held.get(e).map(|(at, _)| *at);
                 match held.get(e).and_then(|(_, h)| h.as_ref()) {
                     Some(h) if *h == says => {}
@@ -3613,9 +3625,6 @@ impl Vis {
                 }
             }
         }
-        let mut under_deleted = UnderDeleted::of(&self.source_deletes, &ledger, &now[0], &|c| {
-            commits.contains(c)
-        });
         let mut hidden: HashSet<&str> = HashSet::new();
         let mut rows: Vec<(String, i64, Vec<String>)> = vec![];
         for b in now[1].iter() {
