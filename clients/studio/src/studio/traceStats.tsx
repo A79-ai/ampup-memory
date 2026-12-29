@@ -55,6 +55,8 @@ export type AgentRow = {
   thread?: string | null;
   /** Whose it is, in everyone's list (`whose: "all"`). */
   user?: string;
+  /** How many later sessions of others its notes helped, where they are listed by that (`sort: "helped"`). */
+  helped?: number;
   title: string;
   asked_at: number;
   /** When it ended (µs); none while it runs. */

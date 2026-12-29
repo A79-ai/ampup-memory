@@ -226,16 +226,6 @@
 .tov-sec {
   padding: 4px var(--lv-in, 24px) 22px;
 }
-.tov-sec h2 {
-  margin: 0 0 4px;
-  font-size: 15px;
-  font-weight: 600;
-}
-.tov-sec h3 {
-  margin: 14px 0 8px;
-  font-size: 13px;
-  font-weight: 600;
-}
 .tov-lede {
   max-width: 80ch;
   margin: 0 0 10px;
@@ -271,59 +261,6 @@
 }
 .tov-sort.on {
   color: var(--ink);
-}
-.tov-who {
-  display: inline-block;
-  max-width: 28ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: bottom;
-}
-.tov-kinds {
-  display: inline-block;
-  max-width: 22ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: bottom;
-}
-.tov-title {
-  display: inline-block;
-  max-width: 48ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: bottom;
-}
-.tov-two {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 24px;
-  align-items: start;
-}
-@media (max-width: 900px) {
-  .tov-two {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-.tov-cols {
-  display: flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 96px;
-  border-bottom: 1px solid var(--line-strong, var(--line));
-}
-.tov-cols > span {
-  flex: 1 1 0;
-  min-width: 0;
-  background: var(--ink);
-  border-radius: 2px 2px 0 0;
-}
-.tov-axis {
-  display: flex;
-  justify-content: space-between;
-  margin: 4px 0 0;
-}
-.tov-sec h3.tov-gap {
-  margin-top: 22px;
 }
 /* An OpenTelemetry trace in the list (traceStats.tsx's OtelItem): its root span, and under it where it came from. */
 .trs-otel .lv-item-title {
@@ -484,24 +421,6 @@
   }
 }
 
-/* Memory › All: the team's figures, then the applications' runs under a heading of their own. */
-.trc-all-apps {
-  margin: 36px 0 0;
-  padding-top: 24px;
-  border-top: 1px solid var(--line);
-}
-.trc-all-apps > h2 {
-  margin: 0 37px 4px;
-  font-size: 17px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-.trc-all-apps > p {
-  margin: 0 37px 8px;
-  max-width: 70ch;
-  font-size: 13.5px;
-}
-
 /* The trace's id leads the line under its title, a quiet chip at the line's height: the link a reader came in by. */
 .tv-flat > .tr-id {
   height: 22px;
@@ -520,7 +439,6 @@
 
 /* The Overview's served against held out (TeamOverview.tsx's Arms): a row a figure, each with a bar of how much
    better (blue, right of zero) or worse (orange, left) served did; the usage strips; a figure's detail. */
-.tov-sec,
 .tov-detail {
   --tov-good: #2f5bea;
   --tov-bad: #d97a1e;
@@ -560,12 +478,6 @@
   display: block;
   font-weight: 500;
 }
-.tov-ab-sub {
-  display: block;
-  margin-top: 2px;
-  color: var(--muted);
-  font-size: 12px;
-}
 .tov-ab-a {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -573,33 +485,6 @@
 .tov-ab-b {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-}
-.tov-track {
-  position: relative;
-  height: 22px;
-  margin-inline: 110px;
-  background: linear-gradient(var(--line-strong, var(--line)), var(--line-strong, var(--line))) var(--zero) 0 / 1px 100% no-repeat;
-}
-.tov-bar {
-  position: absolute;
-  top: 2px;
-  height: 18px;
-}
-.tov-bar.good {
-  background: var(--tov-good);
-  border-radius: 0 4px 4px 0;
-}
-.tov-bar.bad {
-  background: var(--tov-bad);
-  border-radius: 4px 0 0 4px;
-}
-.tov-blab {
-  position: absolute;
-  top: 2px;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 18px;
-  white-space: nowrap;
 }
 .tov-good {
   color: var(--tov-good);
@@ -609,44 +494,12 @@
   color: var(--tov-bad);
   font-weight: 600;
 }
-.tov-usage {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 12px;
-  padding: 0 var(--lv-in, 24px) 22px;
-  --tov-good: #2f5bea;
-}
-.tov-strip {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 14px 16px;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  cursor: pointer;
-}
-.tov-strip:hover {
-  border-color: var(--line-strong, var(--line));
-}
-.tov-strip-fig {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-.tov-strip-fig .tov-ab-name,
 .tov-sum .tov-ab-name {
   color: var(--muted);
   font-size: 11px;
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
-.tov-strip-fig b,
 .tov-sum b {
   font-size: 22px;
   font-weight: 600;
@@ -915,4 +768,8 @@
 }
 .tov-panel .tov-sum {
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+.trc .trc-newest {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }

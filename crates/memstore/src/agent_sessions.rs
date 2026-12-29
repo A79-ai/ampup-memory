@@ -843,7 +843,21 @@ pub async fn run(
         .as_u64()
         .map_or(PAGE, |n| n as usize)
         .clamp(1, PAGE_MAX);
-    // The last row a page showed, `<asked_at>:<id>`: the next page carries on past it.
+    // Newest first, or by how many later sessions of others each one's notes helped over the `days`, whenever it ran
+    // itself: those that helped any, for one who reads everyone's.
+    let helped = match &req["sort"] {
+        Value::Null => None,
+        v if v == "newest" => None,
+        v if v == "helped" && everyone => {
+            Some(crate::contributors::helped_by(store, session.scope(), reader.who, days).await?)
+        }
+        _ => {
+            return Err(bad(
+                "sort is \"newest\", or \"helped\" of everyone's sessions",
+            ));
+        }
+    };
+    // The last row a page showed, `<asked_at>:<id>` (`<helped>:<id>` by that): the next page carries on past it.
     let after: Option<(i64, String)> = match &req["after"] {
         Value::Null => None,
         v => Some(
@@ -865,6 +879,7 @@ pub async fn run(
     let narrow = Narrow::of(req)?;
     let asked = Asked {
         among: None,
+        helped,
         everyone,
         harness: harness.map(String::from),
         user,
@@ -880,12 +895,12 @@ pub async fn run(
         Some((t, id)) => whole
             .rows
             .iter()
-            .position(|r| (r.asked_at, &r.id) < (*t, id))
+            .position(|r| (r.rank, &r.id) < (*t, id))
             .unwrap_or(whole.rows.len()),
     };
     let page: Vec<&Listed> = whole.rows.iter().skip(start).take(limit).collect();
     let next = (start + page.len() < whole.rows.len())
-        .then(|| page.last().map(|r| format!("{}:{}", r.asked_at, r.id)))
+        .then(|| page.last().map(|r| format!("{}:{}", r.rank, r.id)))
         .flatten();
     // The reader's own hook notes of the agent named (another person's row opens its trace, not a note): read on
     // every page, never kept.
@@ -915,6 +930,9 @@ struct Asked {
     /// A team's people (`directory::user_id`), whose sessions alone are read: nothing of anyone else's reaches the
     /// answer, not a name it lists.
     among: Option<BTreeSet<String>>,
+    /// Those that helped later sessions of others alone, by how many ([`crate::contributors::helped_by`]), most first,
+    /// whenever they ran.
+    helped: Option<BTreeMap<String, i64>>,
     harness: Option<String>,
     user: Option<String>,
     days: u64,
@@ -924,7 +942,8 @@ struct Asked {
 
 /// A row of [`Whole`], as a page lists it, but its hook note (`episode_id`, read on each page).
 struct Listed {
-    asked_at: i64,
+    /// What the rows are ordered by, most first: when it began, or how many later sessions it helped.
+    rank: i64,
     id: String,
     thread: Option<String>,
     row: Value,
@@ -978,6 +997,15 @@ static OWN: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
             .sized("team_usage_own", Whole::bytes)
     });
 
+/// Everyone's sessions that helped later ones, most helpful first: kept apart, as each is worked out again once another
+/// session is helped.
+static HELPED: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::new(8)
+            .however_old()
+            .sized("agent_sessions_helped", Whole::bytes)
+    });
+
 /// Teams' people's sessions, as [`team_usage`]'s `members_of` asks for them: kept apart too, so an admin going from
 /// team to team pushes out neither.
 static TEAMS: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
@@ -992,7 +1020,8 @@ static TEAMS: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
 /// where `agent_sessions` lists everyone's ([`Reader::every_session`]); the reader's own alone for anyone else
 /// (`of: "you"`): it names no person and no `whose`. `members_of` names a team: its people's alone, wherever they
 /// worked in the org's memory (`of: "team"`), for that team's admins and the org's ([`Reader::teams`]), refused to
-/// anyone else. `may` says which of these the reader may ask for. A person's sessions alone unless `automated` is true (a program's alone).
+/// anyone else. `may` says which of these the reader may ask for, and with everyone's, `teams` which of them are on
+/// each team. A person's sessions alone unless `automated` is true (a program's alone).
 ///
 /// It is the [`Whole`] a page of everyone's sessions is read from, so an admin's read shares that kept answer and
 /// makes no second pass over the log.
@@ -1032,6 +1061,7 @@ pub async fn team_usage(
         // Never the request's to say: a team it names is one the server let this reader read.
         everyone: reader.every_session || team.is_some(),
         among: team.map(|t| t.people.clone()),
+        helped: None,
         harness: None,
         user: None,
         days,
@@ -1069,6 +1099,24 @@ pub async fn team_usage(
         let rows = store.usage_days(session.scope()).await?;
         let repos = crate::local_usage::Repos::read(store, session.scope()).await?;
         crate::local_usage::add_to(&mut usage, rows, &repos, of);
+    }
+    // Who of these is on which team, for a page of teams: only for one who reads everyone's.
+    if reader.every_session && team.is_none() {
+        let users: Vec<&str> = usage["people"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["user"].as_str())
+            .collect();
+        let teams: BTreeMap<&str, Vec<&str>> = reader
+            .teams
+            .iter()
+            .map(|t| {
+                let on = |u: &&&str| t.people.contains(&crate::people::directory::user_id(u));
+                (t.name.as_str(), users.iter().filter(on).copied().collect())
+            })
+            .collect();
+        usage["teams"] = json!(teams);
     }
     Ok(usage)
 }
@@ -1123,6 +1171,7 @@ async fn whole_kept(
     let lag = asked.everyone;
     // A reader's own of every agent is only [`team_usage`]'s to ask: `agent_sessions` names an agent for those.
     let kept: &crate::kept_answers::Kept<Whole> = match (&asked.among, &asked.harness) {
+        _ if asked.helped.is_some() => &HELPED,
         (Some(_), _) => &TEAMS,
         (None, None) if !asked.everyone => &OWN,
         _ => &WHOLE,
@@ -1189,6 +1238,7 @@ async fn whole(
     let Asked {
         everyone,
         among,
+        helped,
         harness,
         user,
         days,
@@ -1202,7 +1252,10 @@ async fn whole(
     let now = now_micros();
     let today = now.div_euclid(DAY_MICROS) * DAY_MICROS;
     let first_day = today - (days as i64 - 1) * DAY_MICROS;
-    let since = first_day;
+    let since = match helped {
+        Some(_) => i64::MIN,
+        None => first_day,
+    };
 
     let log = crate::sessions::list(store, scope).await?;
     crate::phases::mark("agent sessions log read");
@@ -1301,7 +1354,21 @@ async fn whole(
         hidden_threads.dedup();
         earlier.retain(|r| crate::sessions::automated(r.first()) == a);
     }
-    rows.sort_by(|a, b| (b.at, &b.first().answer_id).cmp(&(a.at, &a.first().answer_id)));
+    // A conversation's parts are one row: the most any of them helped, as the parts' notes help the same sessions.
+    let rank = |r: &Row| match helped {
+        Some(h) => r
+            .parts
+            .iter()
+            .filter_map(|p| h.get(&p.answer_id))
+            .max()
+            .copied()
+            .unwrap_or(0),
+        None => r.at,
+    };
+    if helped.is_some() {
+        rows.retain(|r| rank(r) > 0);
+    }
+    rows.sort_by(|a, b| (rank(b), &b.first().answer_id).cmp(&(rank(a), &a.first().answer_id)));
 
     let topics = crate::advice::topics(session, store, who).await?;
     crate::phases::mark("agent sessions topics read");
@@ -1615,8 +1682,11 @@ async fn whole(
             for k in ["tool_calls", "tool_errors", "tools", "turns", "tokens", "cost_usd", "priced", "models"] {
                 row[k] = usage.as_ref().map_or(Value::Null, |u| u[k].clone());
             }
+            if helped.is_some() {
+                row["helped"] = json!(rank(r));
+            }
             Listed {
-                asked_at: r.at,
+                rank: rank(r),
                 id: f.answer_id.clone(),
                 thread,
                 row,

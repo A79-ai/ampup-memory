@@ -266,6 +266,7 @@ export function DayChart({ b, series, unit, cap = 0 }: { b: Book; series: Series
 export type Bar = { name: string; v: number | null; w?: number | null; colour?: string; title?: string };
 /** Ranked bars, two people's side by side when there is one to compare with. */
 export function Ranked({ rows, say, two, most = 6 }: { rows: Bar[]; say: (v: number) => string; two?: boolean; most?: number }) {
+  const [all, setAll] = useState(false);
   const of = (r: Bar) => (r.v ?? 0) + (r.w ?? 0);
   const xs = rows.filter((r) => of(r) > 0).sort((p, q) => of(q) - of(p));
   if (!xs.length) return <p className="tu-none">Nothing in this view.</p>;
@@ -276,7 +277,7 @@ export function Ranked({ rows, say, two, most = 6 }: { rows: Bar[]; say: (v: num
   const told = (v: number | null | undefined) => (v == null ? "—" : say(v));
   return (
     <ul className="tu-ranked">
-      {xs.slice(0, most).map((r) => (
+      {(all ? xs : xs.slice(0, most)).map((r) => (
         <li key={r.name} title={r.title}>
           <span className="tu-ranked-n">{r.name}</span>
           <span className="tu-ranked-v">
@@ -289,7 +290,13 @@ export function Ranked({ rows, say, two, most = 6 }: { rows: Bar[]; say: (v: num
           </span>
         </li>
       ))}
-      {xs.length > most && <li className="tu-more">and {xs.length - most} more</li>}
+      {xs.length > most && (
+        <li className="tu-more">
+          <button type="button" className="tu-link" aria-expanded={all} onClick={() => setAll(!all)}>
+            {all ? "Show fewer" : `${xs.length - most} more`}
+          </button>
+        </li>
+      )}
     </ul>
   );
 }
