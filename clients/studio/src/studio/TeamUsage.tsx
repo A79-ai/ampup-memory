@@ -70,9 +70,9 @@ import {
   type Unit,
   type View,
 } from "./usageData";
-import { MemoryWork, TaughtBy, helpShares, useContributors, type Contrib } from "./usageMemory";
+import { MemoryWork, TaughtBy, helpShares, isFigure, useContributors, type Contrib } from "./usageMemory";
 import { METRICS, type Metric } from "./usageMetrics";
-import { UndoneList, WorkDetail, useUndone, type Work } from "./usageWork";
+import { MERGED_GITHUB, UndoneList, WorkDetail, useUndone } from "./usageWork";
 import { count } from "./traceStats";
 import "./learned.css";
 import "./usage.css";
@@ -738,7 +738,7 @@ function Roster({ b, f, unit, v: view, contrib }: { b: Book; f: Filter; unit: Un
                     {c.how ? (
                       <HowTip m={metric(c.how)} name={c.name} />
                     ) : (
-                      c.tip && <InfoTip label={`About ${c.name}`}>{c.id === "spend" && unit === "tokens" ? TIPS.tokens : c.tip}</InfoTip>
+                      c.tip && <InfoTip label={`About ${c.name}`}>{c.id === "spend" && unit === "tokens" ? TIPS.tokens : c.id === "merged" && b.prsFrom === "github" ? MERGED_GITHUB : c.tip}</InfoTip>
                     )}
                   </th>
                 );
@@ -882,12 +882,12 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
   };
   const looks = useMemo(() => looksOf(b, b.people.map((p) => ({ p, s: sideOf(p.name, [p], {}, b) })), roster), [b]);
   const kinds = kindRows(b.people);
-  // The figure open in the side panel, if any: how the work went, or one of the memory's.
-  const [detail, setDetail] = useState<{ work: Work } | { memory: string } | null>(null);
+  // The figure open in the side panel, if any, by its id: how the work went (`well`, `merged`), or one of the memory's.
+  const [detail, setDetail] = useOption("detail");
   return (
     <div className="tu-grid">
-      {detail && "work" in detail && (
-        <WorkDetail id={detail.work} sel={sel} b={b} before={before} f={f} v={v} now={t} was={t0} onClose={() => setDetail(null)} />
+      {(detail === "well" || detail === "merged") && (
+        <WorkDetail id={detail} sel={sel} b={b} before={before} f={f} v={v} now={t} was={t0} onClose={() => setDetail(null)} />
       )}
       <Panel cls="tu-hero">
         <div className="tu-cell tu-cell-big">
@@ -939,10 +939,10 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
             <div className="tu-opens">
               <b className="tu-big">{n0(t.merged)}</b>
               <span className="tu-named">
-                <button type="button" className="tu-open" onClick={() => setDetail({ work: "merged" })}>
+                <button type="button" className="tu-open" onClick={() => setDetail("merged")}>
                   {t.merged === 1 ? "PR merged" : "PRs merged"}
                 </button>
-                <InfoTip label="About PRs merged">{TIPS.merged}</InfoTip>
+                <InfoTip label="About PRs merged">{b.prsFrom === "github" ? MERGED_GITHUB : TIPS.merged}</InfoTip>
               </span>
             </div>
             <div>
@@ -953,7 +953,7 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
               </span>
             </div>
           </div>
-          <Meter s={t} id="well" was={t0} onOpen={() => setDetail({ work: "well" })} />
+          <Meter s={t} id="well" was={t0} onOpen={() => setDetail("well")} />
           <Meter s={t} id="kept" was={t0} />
           {t.figures.green != null && <Meter s={t} id="green" was={t0} />}
         </div>
@@ -1022,8 +1022,8 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
             b={b}
             days={v.days}
             contrib={contrib}
-            open={detail && "memory" in detail ? detail.memory : null}
-            onOpen={(id) => setDetail(id ? { memory: id } : null)}
+            open={isFigure(detail) ? detail : null}
+            onOpen={setDetail}
           />
         </>
       )}

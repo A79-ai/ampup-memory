@@ -1235,6 +1235,9 @@ export function helpShares(c: Contrib): Map<string, { share: number; taught: num
   return credit > 0 ? new Map(all.map((r) => [r.user.toLowerCase(), { share: r.helped / credit, taught: r.taught }])) : undefined;
 }
 
+/** Whether an id is one of the figures below: a link may name any. */
+export const isFigure = (id: string) => [...METRICS, ...USAGE].some((x) => x.id === id);
+
 /** What the memory did over the page's period, for the whole org: nothing where its people's activity is off, or while
  * it is read. `open` is the figure open in its side panel, if any: the page's to hold, as it has one panel. */
 export function MemoryWork({ sel, b, days, contrib, open, onOpen }: { sel: Selection; b: Book; days: number; contrib: Contrib; open: string | null; onOpen: (id: string | null) => void }) {

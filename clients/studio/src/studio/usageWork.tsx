@@ -12,6 +12,9 @@ import { Dash, MetricPanel, PartsTable, Table, TrendChart } from "./usageMemory"
 
 export type Work = "well" | "merged";
 
+/** What PRs merged counts where the pull requests are GitHub's. */
+export const MERGED_GITHUB = "Pull requests these people wrote that were merged, with an agent or without.";
+
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const traceOf = (id: string) => `#/sessions?${new URLSearchParams({ show: "all", open: id })}`;
 const nameOf = (b: Book, user: string) => b.people.find((p) => same(p.user, user))?.name ?? user.split("@")[0]!;
@@ -185,7 +188,8 @@ export function WorkDetail({
   const t0 = was && (well || before?.prsFrom === b.prsFrom) ? facts(was) : undefined;
   const rate = (x: { of: number; well: number }) => (x.of >= RATE_MIN ? x.well / x.of : null);
   const [r, r0] = [rate(t), t0 ? rate(t0) : null];
-  const moved = well ? (r != null && r0 != null ? Math.round(100 * (r - r0)) : null) : t0 && !unsplit ? t.merged - t0.merged : null;
+  // Between the two as they are shown, or 74% to 64% could read as 9 points.
+  const moved = well ? (r != null && r0 != null ? Math.round(100 * r) - Math.round(100 * r0) : null) : t0 && !unsplit ? t.merged - t0.merged : null;
   const change =
     moved == null
       ? "—"
@@ -266,7 +270,7 @@ export function WorkDetail({
                 </div>
               )}
             </div>
-            <p className="tr-prompt">{well ? `${m.what} Higher is better.` : github ? "Pull requests these people wrote that were merged, with an agent or without." : "Pull requests merged that an agent session opened or pushed to."}</p>
+            <p className="tr-prompt">{well ? `${m.what} Higher is better.` : github ? MERGED_GITHUB : "Pull requests merged that an agent session opened or pushed to."}</p>
             <div className="tr-meta">
               <span>Last {v.days} days</span>
               {Object.values(v.on).map((name) => (
