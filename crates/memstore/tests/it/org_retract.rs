@@ -3082,6 +3082,74 @@ async fn a_forgotten_sentence_leaves_passage_search() {
     }
 }
 
+/// A sentence someone forgot stays forgotten where another person saved the same text: whoever saved it first, no reader
+/// finds the text or a fact drawn from it. What another says in a text of their own stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_sentence_stays_so_in_a_text_two_people_saved() {
+    if !crate::own_process("org_retract::a_forgotten_sentence_stays_so_in_a_text_two_people_saved")
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    let (hers, his) = (
+        "mcp:remember_memory:alice@acme.com",
+        "mcp:remember_memory:bob@acme.com",
+    );
+    let readers = ["alice", "bob"].map(|u| Principal::new(&format!("{u}@acme.com"), &["all"]));
+    let said = |n: &str| format!("the xqslips launch {n} moves to the spring");
+    let mut facts = vec![];
+    for (n, by) in [("one", [hers, his]), ("two", [his, hers])] {
+        for source in by {
+            let e = Episode::new(source, said(n).as_bytes(), &["*"]);
+            let f = Fact::new(&format!("launch {n}"), "said", &said(n)).from_episodes(&[&e]);
+            store
+                .commit(&scope, "test", &[e], std::slice::from_ref(&f))
+                .await
+                .unwrap();
+            facts.push(f.fact_id);
+        }
+    }
+    let own = format!("bob heard {}", said("one"));
+    let e = Episode::new(his, own.as_bytes(), &["*"]);
+    let f = Fact::new("bob", "heard", &said("one")).from_episodes(&[&e]);
+    store
+        .commit(&scope, "test", &[e], std::slice::from_ref(&f))
+        .await
+        .unwrap();
+    passages::update(&store, &scope).await.unwrap();
+    for who in &readers {
+        assert_eq!(passages_found(&store, &scope, who).await.len(), 3);
+    }
+
+    for n in ["one", "two"] {
+        let key = memstore::sentence_key("alice@acme.com", &said(n));
+        store
+            .forget_fact(&scope, "alice@acme.com", &key, Some(&said(n)))
+            .await
+            .unwrap();
+    }
+    // The server that ran then, and one that starts now.
+    let index = store.index_base().to_string();
+    let started = Store::new(store.catalog()).with_index_base(index);
+    for store in [&store, &started] {
+        for who in &readers {
+            assert_eq!(
+                passages_found(store, &scope, who).await,
+                [(his.to_string(), own.clone())]
+            );
+            for id in &facts {
+                let shown = store.fact_seen(&scope, who, id).await.unwrap();
+                assert!(shown.is_none(), "{shown:?}");
+            }
+            let shown = store.fact_seen(&scope, who, &f.fact_id).await.unwrap();
+            assert!(shown.is_some());
+        }
+    }
+}
+
 /// What a rewrite of the episodes leaves for their index to go on from ([`passages::rewritten`]) shows no reader a
 /// note taken from them before the index caught up, and none of it is left once a purge erased one.
 #[tokio::test(flavor = "multi_thread")]

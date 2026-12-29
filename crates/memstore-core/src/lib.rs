@@ -1932,6 +1932,11 @@ pub struct Vis {
     /// Each committed episode's type (`sales_call`, `slack_thread`, …), origin ([`origin::Origin::of_source`]) and
     /// who said it (a hash of [`origin::sayer`]), as its source names them.
     kinds: shared::Layered<String, (&'static str, origin::Origin, u64)>,
+    /// Everyone whose words an episode is ([`origin::sayer_id`]), sorted, where its committed rows name more than one:
+    /// people who wrote the same text. Held here or on main, whichever order their rows are read in. A row whose commit
+    /// never landed, or was withdrawn, names no one; one a purge emptied still does. Only what is hidden goes by it
+    /// ([`Vis::holds_forgotten`], [`Vis::quotes_forgotten`]), never who may forget what ([`Vis::episode_sayer`]).
+    sayers: shared::Shared<HashMap<String, Vec<u64>>>,
     /// The episodes of each type, as ordinals of `index` ([`Vis::episode_type_counts`]): made the first time a
     /// reader's counts are asked of this state, and carried into the next one with its new episodes added.
     kind_ordinals: Arc<std::sync::OnceLock<KindOrdinals>>,
@@ -3263,6 +3268,29 @@ impl Documents {
     }
 }
 
+/// The episodes found to be several people's words, each with whose ([`Vis::sayers`]).
+#[derive(Default)]
+struct Sayers(HashMap<String, BTreeSet<u64>>);
+
+impl Sayers {
+    /// A row says `episode` is `sayer`'s words, and one before it that it is `before`'s.
+    fn also(&mut self, episode: &str, before: Option<u64>, sayer: u64) {
+        if let Some(before) = before.filter(|b| *b != sayer) {
+            let all = self.0.entry(episode.to_string()).or_default();
+            all.extend([before, sayer]);
+        }
+    }
+
+    /// These, with what `held` has.
+    fn put(self, held: &mut HashMap<String, Vec<u64>>) {
+        for (e, mut all) in self.0 {
+            let of = held.entry(e).or_default();
+            all.extend(of.iter());
+            *of = all.into_iter().collect();
+        }
+    }
+}
+
 impl Vis {
     /// Count the heap bytes this state holds of its own ([`Vis::own`]), outside the parts it shares: once it is
     /// made.
@@ -4127,6 +4155,8 @@ impl Vis {
         let replaced_sources: HashSet<&String> = self.superseded.values().collect();
         // Kinds, merges and the ACLs of replaced sources: shared with this state, but for what was added.
         let mut new_kinds = vec![];
+        let mut new_sayers = Sayers::default();
+        let mut said: HashMap<&str, u64> = HashMap::new();
         let (mut new_merges, mut new_source_acls) = (vec![], vec![]);
         let mut records: BTreeSet<&str> = BTreeSet::new();
         // A version written more than once counts once, as a build counts it.
@@ -4136,14 +4166,10 @@ impl Vis {
                 continue;
             };
             if let Some(t) = episode_types::name_of_source(source) {
-                new_kinds.push((
-                    e.clone(),
-                    (
-                        t,
-                        origin::Origin::of_source(source),
-                        origin::sayer_id(source),
-                    ),
-                ));
+                let sayer = origin::sayer_id(source);
+                let before = said.insert(e, sayer).or_else(|| self.episode_sayer(e));
+                new_sayers.also(e, before, sayer);
+                new_kinds.push((e.clone(), (t, origin::Origin::of_source(source), sayer)));
             }
             if source.starts_with(MERGE_SOURCE) {
                 new_merges.push(e.clone());
@@ -4156,6 +4182,10 @@ impl Vis {
             }
         }
         let kinds = self.kinds.with(new_kinds);
+        let mut sayers = self.sayers.clone();
+        if !new_sayers.0.is_empty() {
+            shared::edit(&mut sayers, |s| new_sayers.put(s));
+        }
         let mut merges = self.merges.clone();
         if !new_merges.is_empty() {
             shared::edit(&mut merges, |m| m.extend(new_merges));
@@ -4267,6 +4297,7 @@ impl Vis {
             restated,
             documents,
             kinds,
+            sayers,
             kind_ordinals,
             forgotten_by,
             retracted,
@@ -4591,6 +4622,9 @@ impl Vis {
         self.acls = self.acls.without(gone.iter().copied());
         self.index = shared::shared(self.index.without(gone.iter().copied()));
         self.kinds = self.kinds.without(gone.iter().copied());
+        if gone.iter().any(|e| self.sayers.contains_key(*e)) {
+            shared::edit(&mut self.sayers, |s| s.retain(|e, _| !gone.contains(&e)));
+        }
         self.kind_ordinals = match self.kind_ordinals.get() {
             None => Arc::default(),
             Some(by_kind) => {
@@ -4791,6 +4825,7 @@ impl Vis {
                 "document versions",
             ),
             (self.kinds != full.kinds, "kinds"),
+            (self.sayers != full.sayers, "sayers"),
             (self.retracted != full.retracted, "retracted"),
             (self.superseded != full.superseded, "superseded"),
             (self.revived != full.revived, "revived"),
@@ -4906,6 +4941,7 @@ impl Vis {
             restated: part!(restated),
             documents,
             kinds,
+            sayers: part!(sayers),
             kind_ordinals,
             // Numbered by the index, whichever it took: made again.
             forgotten_by: Arc::default(),
@@ -5330,7 +5366,8 @@ impl Vis {
 
     /// Whether `f`, drawn only from one person's words, quotes a sentence they forgot ([`Store::forget_fact`]),
     /// or its value holds one (a note's own fact holds the whole note): a copy of a forgotten fact, extracted again
-    /// from another record of the same words, stays hidden like the fact. A fact others' words support too stays.
+    /// from another record of the same words, stays hidden like the fact. A fact others' words support too stays. A
+    /// text several people wrote is the words of each of them ([`Vis::said_by`]).
     pub fn quotes_forgotten(&self, f: &Fact) -> bool {
         self.forgotten_in(&f.fact_id, &f.source_episodes, &f.value, f.quote.as_deref())
     }
@@ -5340,8 +5377,8 @@ impl Vis {
     pub fn may_be_forgotten(&self, episode: &str) -> bool {
         !self.forgotten.is_empty()
             && self
-                .episode_sayer(episode)
-                .is_some_and(|s| self.forgotten.contains_key(&s))
+                .sayers_of(episode)
+                .any(|s| self.forgotten.contains_key(&s))
     }
 
     /// Whether the sayer of the episodes a fact cites forgot what it says ([`Store::forget_fact`]), as
@@ -5386,25 +5423,35 @@ impl Vis {
         }
         // An episode of no sayer (the engine's own record, a dream's) speaks for no one: skipped. One no reader may
         // see already keeps the fact from them ([`Vis::allows`]).
-        let mut by = None;
-        for e in sources {
-            let Some(s) = self.episode_sayer(e.as_ref()) else {
-                continue;
-            };
-            if by.is_some_and(|b| b != s) {
-                return false;
-            }
-            by = Some(s);
-        }
-        let Some(theirs) = by.and_then(|b| self.forgotten.get(&b)) else {
+        let mut cited = sources
+            .iter()
+            .map(|e| e.as_ref())
+            .filter(|e| self.episode_sayer(e).is_some());
+        let Some(first) = cited.next() else {
             return false;
         };
+        let by: Vec<u64> = self
+            .sayers_of(first)
+            .filter(|s| self.forgotten.contains_key(s))
+            .collect();
+        if by.is_empty() {
+            return false;
+        }
+        let rest: Vec<&str> = cited.collect();
+        let mut theirs = by
+            .iter()
+            .filter(|s| rest.iter().all(|e| self.said_by(e, **s)))
+            .flat_map(|s| &self.forgotten[s])
+            .peekable();
+        if theirs.peek().is_none() {
+            return false;
+        }
         let value = forgettable(value);
         let quote = quote
             .or_else(|| self.quotes.get(fact_id).map(String::as_str))
             .map(forgettable)
             .filter(|q| q.len() >= MIN_FORGOTTEN);
-        theirs.iter().any(|q| {
+        theirs.any(|q| {
             value.contains(q.as_str())
                 || quote
                     .as_deref()
@@ -5412,23 +5459,42 @@ impl Vis {
         })
     }
 
-    /// Whether `text`, from an episode with `source`, holds a sentence its sayer forgot ([`Store::forget_fact`]):
+    /// Whether `text`, from `episode` as `source` has it, holds a sentence its sayer forgot ([`Store::forget_fact`]):
     /// a passage holding one is left out of search.
-    pub fn holds_forgotten(&self, source: &str, text: &str) -> bool {
-        if self.forgotten.is_empty() {
+    pub fn holds_forgotten(&self, episode: &str, source: &str, text: &str) -> bool {
+        if !self.may_hold_forgotten(episode, source) {
             return false;
         }
-        let Some(theirs) = self.forgotten.get(&origin::sayer_id(source)) else {
-            return false;
-        };
         let text = forgettable(text);
-        theirs.iter().any(|q| text.contains(q.as_str()))
+        std::iter::once(origin::sayer_id(source))
+            .chain(self.sayers_of(episode))
+            .filter_map(|s| self.forgotten.get(&s))
+            .flatten()
+            .any(|q| text.contains(q.as_str()))
     }
 
-    /// Whether a text from `source` may hold a sentence its sayer forgot ([`Vis::holds_forgotten`]): its sayer forgot
-    /// something. Of any other source no text does, whatever it says, so it is shown without reading it to know.
-    pub fn may_hold_forgotten(&self, source: &str) -> bool {
-        !self.forgotten.is_empty() && self.forgotten.contains_key(&origin::sayer_id(source))
+    /// Whether a text of `episode`, as `source` has it, may hold a sentence its sayer forgot ([`Vis::holds_forgotten`]):
+    /// its sayer forgot something. Of any other no text does, whatever it says, so it is shown without reading it to
+    /// know.
+    pub fn may_hold_forgotten(&self, episode: &str, source: &str) -> bool {
+        !self.forgotten.is_empty()
+            && (self.forgotten.contains_key(&origin::sayer_id(source))
+                || self.may_be_forgotten(episode))
+    }
+
+    /// Whether what `episode` holds is `sayer`'s words, others' too or not.
+    fn said_by(&self, episode: &str, sayer: u64) -> bool {
+        self.sayers_of(episode).any(|s| s == sayer)
+    }
+
+    /// Everyone whose words `episode` holds ([`Vis::sayers`]).
+    fn sayers_of(&self, episode: &str) -> impl Iterator<Item = u64> {
+        let several = match self.sayers.is_empty() {
+            true => None,
+            false => self.sayers.get(episode),
+        };
+        let one = several.is_none().then(|| self.episode_sayer(episode));
+        several.into_iter().flatten().copied().chain(one.flatten())
     }
 
     pub fn episode_sayer(&self, episode: &str) -> Option<u64> {
@@ -15146,6 +15212,7 @@ impl Store {
             step("acls");
             let documents = Documents::build(&episodes.rows, &committed);
             let mut kinds = HashMap::new();
+            let mut sayers = Sayers::default();
             let mut merges = HashSet::new();
             let mut conflict_records = HashSet::new();
             let replaced_sources: HashSet<&String> = superseded.values().collect();
@@ -15163,14 +15230,10 @@ impl Store {
                         continue;
                     }
                     if let Some(t) = episode_types::name_of_source(&source[i]) {
-                        kinds.insert(
-                            id[i].clone(),
-                            (
-                                t,
-                                origin::Origin::of_source(&source[i]),
-                                origin::sayer_id(&source[i]),
-                            ),
-                        );
+                        let sayer = origin::sayer_id(&source[i]);
+                        let kind = (t, origin::Origin::of_source(&source[i]), sayer);
+                        let before = kinds.insert(id[i].clone(), kind);
+                        sayers.also(&id[i], before.map(|(_, _, s)| s), sayer);
                     }
                     if source[i].starts_with(MERGE_SOURCE) {
                         merges.insert(id[i].clone());
@@ -15186,6 +15249,28 @@ impl Store {
                     }
                 }
             }
+            // On a branch, who wrote it on main since counts too, as it does for who may read it.
+            for b in episodes.rows.iter().filter(|_| on_main.is_some()) {
+                let (commit, id, source) = (
+                    strings(b, "commit_id"),
+                    strings(b, "episode_id"),
+                    strings(b, "source"),
+                );
+                for i in 0..b.num_rows() {
+                    if let Some((_, _, before)) = kinds.get(&id[i])
+                        && !committed.contains(&commit[i])
+                        && on_main.as_ref().is_some_and(|m| m.contains(&commit[i]))
+                        && episode_types::name_of_source(&source[i]).is_some()
+                    {
+                        sayers.also(&id[i], Some(*before), origin::sayer_id(&source[i]));
+                    }
+                }
+            }
+            let sayers = {
+                let mut of = HashMap::new();
+                sayers.put(&mut of);
+                of
+            };
             step("documents and kinds");
             let conflicts = conflicts::recorded(documents.versions.iter(), &conflict_records);
             let restated = corroboration::recorded(documents.versions.iter(), &conflict_records);
@@ -15262,6 +15347,7 @@ impl Store {
                 restated: shared::shared(restated),
                 documents: shared::shared(documents),
                 kinds: kinds.into(),
+                sayers: shared::shared(sayers),
                 kind_ordinals: Arc::default(),
                 forgotten_by: Arc::default(),
                 retracted: shared::shared(retracted),
