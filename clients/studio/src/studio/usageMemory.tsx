@@ -5,7 +5,6 @@
 import "./traces.css";
 import { useEffect, useMemo, useState } from "react";
 import { ApiError, errorText } from "../transport";
-import { InfoTip } from "../memory/InfoTip";
 import { browse, call, keep, keptAs } from "../memory/api";
 import type { Selection } from "../memory/types";
 import {
@@ -208,7 +207,7 @@ const MEDIAN = ["spend", "tokens", "turns"];
 const METRICS: Metric[] = [
   {
     id: "interventions",
-    short: "Step-ins a session",
+    short: "Human interventions",
     label: "Human interventions",
     sub: "per session, lower is better",
     title: "How often the person stepped in on their agent: corrected requests, interrupts and messages sent while it was working, per session.",
@@ -537,8 +536,7 @@ export function TrendChart({
  * they were; the figures that say nothing yet are named under them. A row opens its detail. */
 function Arms({ sv, on, onOpen }: { sv: Savings; on?: string | null; onOpen: (id: string) => void }) {
   const m = sv.matched!;
-  // The top card has the other two.
-  const rows = METRICS.filter((mt) => !VERSUS.includes(mt.id)).map((mt) => {
+  const rows = METRICS.map((mt) => {
     const a = mt.of(m.advice, wholeOf(sv, "advice"));
     const b = mt.of(m.holdout, wholeOf(sv, "holdout"));
     return { mt, a, b, r: relOf(mt, a, b) };
@@ -1226,111 +1224,15 @@ export function helpShares(c: Contrib): Map<string, { share: number; taught: num
 /** Whether an id is one of the figures below: a link may name any. */
 export const isFigure = (id: string) => [...METRICS, ...USAGE].some((x) => x.id === id);
 
-/** The comparison of team notes against held out, as the savings report makes it: an org admin's. Read once, for the top
- * card and the memory's part. */
-export function useSavings(sel: Selection, days: number, on: boolean) {
-  const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
-  return useRead<Savings | null>(`savings:${on ? scope : "-"}:${days}`, () => (on ? browse<Savings>({ op: "savings", days }, sel) : Promise.resolve(null)));
-}
-type SavingsRead = ReturnType<typeof useSavings>;
-
-/** The figures of that comparison the top card shows too, in its panels' order. */
-export const VERSUS = ["interventions", "repeats"];
-
-/** Those figures on the top card, a bar with notes beside one without, each opening its panel. */
-export function Versus({ read, days, narrowed, onOpen }: { read: SavingsRead; days: number; narrowed: boolean; onOpen: (id: string) => void }) {
-  const sv = read.data;
-  const m = sv?.matched;
-  if (read.error && !sv)
-    return (
-      <p className="tu-small tu-versus-n">
-        Human interventions and repeat corrections couldn&apos;t be read.{" "}
-        <button type="button" className="tu-link tu-under" onClick={read.retry}>
-          Try again
-        </button>
-      </p>
-    );
-  if (!sv || !m) return <p className="tu-small tu-versus-n">{read.ready ? "Nothing to compare with and without notes yet." : "Reading what the notes changed…"}</p>;
-  return (
-    <>
-      {VERSUS.map((id) => {
-        const mt = METRICS.find((x) => x.id === id)!;
-        const [a, b] = [mt.of(m.advice, wholeOf(sv, "advice")), mt.of(m.holdout, wholeOf(sv, "holdout"))];
-        const r = relOf(mt, a, b);
-        const most = Math.max(a ?? 0, b ?? 0) || 1;
-        return (
-          <div key={id} className="tu-versus tu-opens">
-            <span className="tu-named">
-              <button type="button" className="tu-open" onClick={() => onOpen(id)}>
-                {mt.label}
-              </button>
-              <InfoTip label={`About ${mt.label}`}>{mt.title} Lower is better.</InfoTip>
-              <small>{mt.per}</small>
-              {r != null && <em className={Math.round(100 * r) === 0 ? "" : r > 0 ? "tu-with" : "tu-without"}>{said(mt, a!, b!)}</em>}
-            </span>
-            {([["With notes", a, "tu-with"], ["Without notes", b, "tu-without"]] as const).map(([name, x, cls]) => (
-              <span key={name} className="tu-versus-row">
-                {name}
-                <span className="tu-meter-bar">
-                  <i className={cls} style={{ width: `${(100 * (x ?? 0)) / most}%` }} />
-                </span>
-                <b>{x == null ? "Too few" : mt.show(x)}</b>
-              </span>
-            ))}
-          </div>
-        );
-      })}
-      {narrowed && <p className="tu-small tu-versus-n">All sessions, {days} days</p>}
-    </>
-  );
-}
-
-const Chevron = ({ d }: { d: string }) => (
-  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-    <path d={d} />
-  </svg>
-);
-
-/** A panel's arrows, to the one before and the one after among `ids`. */
-export function Steps({ ids, id, onOpen }: { ids: readonly string[]; id: string; onOpen: (id: string) => void }) {
-  const step = (d: number) => onOpen(ids[(ids.indexOf(id) + d + ids.length) % ids.length]!);
-  return (
-    <>
-      <button type="button" className="tov-panel-x" aria-label="Previous" title="Previous" onClick={() => step(-1)}>
-        <Chevron d="M4 10l4-4 4 4" />
-      </button>
-      <button type="button" className="tov-panel-x" aria-label="Next" title="Next" onClick={() => step(1)}>
-        <Chevron d="M4 6l4 4 4-4" />
-      </button>
-    </>
-  );
-}
-
-/** What one of the top card's figures is and how it's counted, and the way to the next. */
-function VersusTools({ id, order, onOpen }: { id: string; order: readonly string[]; onOpen: (id: string) => void }) {
-  const mt = METRICS.find((x) => x.id === id)!;
-  return (
-    <>
-      <InfoTip label="What this is and how it's counted">
-        <span className="tu-how">
-          <b>What it is</b>
-          <span>{mt.title}</span>
-          <b>How it&apos;s counted</b>
-          <span>{mt.how}</span>
-        </span>
-      </InfoTip>
-      <Steps ids={order} id={id} onOpen={onOpen} />
-    </>
-  );
-}
-
 /** What the memory did over the page's period, for the whole org: nothing where its people's activity is off, or while
  * it is read. `open` is the figure open in its side panel, if any: the page's to hold, as it has one panel. */
-export function MemoryWork({ sel, b, days, contrib, savings, order, open, onOpen }: { sel: Selection; b: Book; days: number; contrib: Contrib; savings: SavingsRead; /** The top card's panels, as their arrows go. */ order: readonly string[]; open: string | null; onOpen: (id: string | null) => void }) {
+export function MemoryWork({ sel, b, days, contrib, open, onOpen }: { sel: Selection; b: Book; days: number; contrib: Contrib; open: string | null; onOpen: (id: string | null) => void }) {
   const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
   const sessions = useRead<Sessions>(`${scope}:${days}`, () =>
     browse<Sessions>({ op: "agent_sessions", whose: "all", days, limit: 1, automated: false }, sel),
   );
+  // The comparison of team notes against held out, as the savings report makes it, and the sessions served a note.
+  const savings = useRead<Savings>(`savings:${scope}:${days}`, () => browse<Savings>({ op: "savings", days }, sel));
   const activity = useRead<Activity>(`activity:${scope}:${days}`, () =>
     call<Activity>({ org: sel.org, team: sel.team }, "admin", { op: "activity", sinceDays: days, limit: 1 }),
   );
@@ -1364,8 +1266,8 @@ export function MemoryWork({ sel, b, days, contrib, savings, order, open, onOpen
     <>
       {open && (
         <div className="studio ap lr ad trc tu-detail">
-          <MetricPanel {...(VERSUS.includes(open) ? { tools: <VersusTools id={open} order={order} onOpen={onOpen} /> } : { label: "What the memory did" })} onClose={() => onOpen(null)}>
-            {!savings.ready || !activity.ready ? <p className="ap-pad ap-muted">Reading the figure…</p> : <MetricDetail id={open} sv={savings.data ?? undefined} ac={activity.data} s={s} />}
+          <MetricPanel label="What the memory did" onClose={() => onOpen(null)}>
+            {!savings.ready || !activity.ready ? <p className="ap-pad ap-muted">Reading the figure…</p> : <MetricDetail id={open} sv={savings.data} ac={activity.data} s={s} />}
           </MetricPanel>
         </div>
       )}

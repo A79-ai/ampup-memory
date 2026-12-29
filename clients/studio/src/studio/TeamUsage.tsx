@@ -70,9 +70,9 @@ import {
   type Unit,
   type View,
 } from "./usageData";
-import { MemoryWork, TaughtBy, Versus, helpShares, isFigure, useContributors, useSavings, type Contrib } from "./usageMemory";
+import { MemoryWork, TaughtBy, helpShares, isFigure, useContributors, type Contrib } from "./usageMemory";
 import { METRICS, type Metric } from "./usageMetrics";
-import { isWork, LookList, MERGED_GITHUB, panelsOf, UndoneList, useUndone, WorkDetail, type Look } from "./usageWork";
+import { isWork, LookList, MERGED_GITHUB, UndoneList, useUndone, WorkDetail, type Look } from "./usageWork";
 import { count } from "./traceStats";
 import "./learned.css";
 import "./usage.css";
@@ -886,7 +886,6 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
   const kinds = kindRows(b.people);
   // The figure open in the side panel, if any, by its id: how the work went (`isWork`), or one of the memory's.
   const [detail, setDetail] = useOption("detail");
-  const savings = useSavings(sel, v.days, b.of === "everyone");
   return (
     <div className="tu-grid">
       {isWork(detail) && (
@@ -937,7 +936,7 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
           </dl>
         </div>
         <div className="tu-cell">
-          <h2>{b.of === "everyone" ? "How the work is going" : "Did the work land?"}</h2>
+          <h2>Did the work land?</h2>
           <div className="tu-two">
             <div className="tu-opens">
               <b className="tu-big">{n0(t.merged)}</b>
@@ -957,14 +956,7 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
             </div>
           </div>
           <Meter s={t} id="well" was={t0} onOpen={() => setDetail("well")} />
-          {b.of === "everyone" ? (
-            <Versus read={savings} days={v.days} narrowed={narrowedBy(v.on)} onOpen={setDetail} />
-          ) : (
-            <>
-              <Meter s={t} id="kept" was={t0} />
-              {t.figures.green != null && <Meter s={t} id="green" was={t0} />}
-            </>
-          )}
+          {t.figures.green != null && <Meter s={t} id="green" was={t0} onOpen={() => setDetail("merged")} />}
         </div>
         {b.people.some((p) => p.plans.length) ? (
           <Plans b={b} agent={v.on.harness} />
@@ -981,15 +973,13 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
                 <InfoTip label="About sessions">{TIPS.sessions}</InfoTip>
               </span>
             </div>
-            {b.of !== "everyone" && (
-              <div>
-                <b className="tu-big">{t.figures.stepped == null ? "—" : t.figures.stepped.toFixed(2)}</b>
-                <span className="tu-named">
-                  times stepped in, each
-                  <HowTip m={metric("stepped")} sides={[{ ...t, name: "Here" }]} />
-                </span>
-              </div>
-            )}
+            <div>
+              <b className="tu-big">{t.figures.stepped == null ? "—" : t.figures.stepped.toFixed(2)}</b>
+              <span className="tu-named">
+                times stepped in, each
+                <HowTip m={metric("stepped")} sides={[{ ...t, name: "Here" }]} />
+              </span>
+            </div>
           </div>
           <Meter s={t} id="errors" was={t0} />
           <Meter s={t} id="again" was={t0} />
@@ -1022,8 +1012,6 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
             b={b}
             days={v.days}
             contrib={contrib}
-            savings={savings}
-            order={panelsOf(b)}
             open={isFigure(detail) ? detail : null}
             onOpen={setDetail}
           />

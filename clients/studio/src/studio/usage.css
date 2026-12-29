@@ -2104,57 +2104,6 @@
   }
 }
 
-/* The top card's two figures compared with notes and without: a bar for each, on one scale. */
-.tu-versus {
-  display: grid;
-  gap: 3px;
-  padding: 7px 0;
-  color: var(--muted);
-  font-size: 12px;
-}
-.tu-versus .tu-named {
-  display: flex;
-  align-items: center;
-  color: var(--ink);
-  font-size: 13px;
-}
-.tu-versus .tu-named em {
-  margin-left: auto;
-  font-size: 12px;
-}
-.tu-versus em.tu-with {
-  color: var(--tu-a);
-}
-.tu-versus em.tu-without {
-  color: #d97a1e;
-}
-.tu-versus-row {
-  display: grid;
-  grid-template-columns: 82px 1fr 52px;
-  gap: 10px;
-  align-items: center;
-}
-.tu .tu-versus-row .tu-meter-bar {
-  grid-column: auto;
-}
-.tu-versus-row b {
-  color: var(--ink);
-  text-align: right;
-}
-.tu .tu-versus-row i.tu-with {
-  background: var(--tu-a);
-}
-.tu .tu-versus-row i.tu-without {
-  background: #d97a1e;
-}
-.tu-versus small {
-  margin-left: 6px;
-  color: var(--muted);
-  font-size: 12px;
-}
-.tu .tu-versus-n {
-  text-align: left;
-}
 .tu-wd .tov-trend {
   padding: 0;
   border: 0;

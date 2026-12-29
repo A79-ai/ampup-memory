@@ -12,12 +12,11 @@ import { redact } from "./traceTable";
 import type { AgentRow, Totals } from "./traceStats";
 import { countsOf, DayChart, Face, metric, n0, pc, Ranked, type Bar } from "./usageCharts";
 import { prsIn, prsUnsplit, RATE_MIN, runsOf, usageLink, type Book, type Filter, type Side, type View } from "./usageData";
-import { MetricPanel, PartsTable, Steps, Table, VERSUS } from "./usageMemory";
+import { MetricPanel, PartsTable, Table } from "./usageMemory";
 
-/** This file's panels, and with the two of the memory's on the top card, the order the arrows step through them. */
+/** The panels, in the order its arrows step through them. */
 const WORKS = ["sessions", "well", "merged"] as const;
 export type Work = (typeof WORKS)[number];
-export const panelsOf = (b: Book): readonly string[] => (b.of === "everyone" ? [...WORKS, ...VERSUS] : WORKS);
 export const isWork = (id: string): id is Work => (WORKS as readonly string[]).includes(id);
 
 /** What PRs merged counts where the pull requests are GitHub's. */
@@ -231,6 +230,12 @@ const BYS: [By, string][] = [
 type Cell = { day: number; person: number; repo: number; harness: number; v: number; of: number };
 const add = (xs: Cell[], k: "v" | "of") => xs.reduce((a, x) => a + x[k], 0);
 
+const Chevron = ({ d }: { d: string }) => (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d={d} />
+  </svg>
+);
+
 export function WorkDetail({
   id,
   sel,
@@ -256,7 +261,7 @@ export function WorkDetail({
   looks: Look[];
   kinds: Bar[];
   /** Another of the panels, or none. */
-  onOpen: (id: string | null) => void;
+  onOpen: (id: Work | null) => void;
 }) {
   const [by, setBy] = useState<By>("person");
   const top = useRef<HTMLElement>(null);
@@ -395,6 +400,7 @@ export function WorkDetail({
     .filter((x) => x != null)
     .sort((x, y) => (y.v ?? -1) - (x.v ?? -1));
 
+  const step = (d: number) => onOpen(WORKS[(WORKS.indexOf(id) + d + WORKS.length) % WORKS.length]!);
   const mine = Object.keys(v.on).length ? [] : looks.filter((x) => x.of === id);
   // Went well's people open on their sessions that did, where the reader may list them; the others', on their own page.
   const linkOf = (user: string) =>
@@ -413,7 +419,12 @@ export function WorkDetail({
                 <span>{it.how}</span>
               </span>
             </InfoTip>
-            <Steps ids={panelsOf(b)} id={id} onOpen={onOpen} />
+            <button type="button" className="tov-panel-x" aria-label="Previous" title="Previous" onClick={() => step(-1)}>
+              <Chevron d="M4 10l4-4 4 4" />
+            </button>
+            <button type="button" className="tov-panel-x" aria-label="Next" title="Next" onClick={() => step(1)}>
+              <Chevron d="M4 6l4 4 4-4" />
+            </button>
           </>
         }
       >
