@@ -46,7 +46,7 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
     }
     let (c, lasts) = open_from_env().await?;
     Ok(Arc::new(Fresh {
-        held: tokio::sync::Mutex::new((c, reopen_at(lasts))),
+        held: tokio::sync::Mutex::new(Opened::now(c, lasts)),
     }))
 }
 
@@ -58,9 +58,18 @@ const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 /// minute a cached table handle may still be used after it ([`crate::Store::hard_staleness`]).
 const BEFORE_EXPIRY: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How long opening a catalog again may take: under the time a read of a table waits for an answer
+/// ([`crate::loads`]), so a read given the catalog held meanwhile, or the failure, still has some of its time left.
+const REOPEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// After opening a catalog again failed, how long until it is tried again. Nor is one opened with a token about to run
+/// out opened again sooner ([`reopen_after`]).
+const REOPEN_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// When a catalog opened now is opened again: after [`FRESH_FOR`], or two minutes before its token runs out when the
 /// token says how long it has left. A metadata server hands out its cached token with whatever life it has left
-/// (minutes, at times), so an hour can't be assumed from the moment of opening.
+/// (minutes, at times), so an hour can't be assumed from the moment of opening. With less than those two minutes left,
+/// after [`REOPEN_AGAIN`] or when it runs out, not at each call.
 fn reopen_at(lasts: Option<std::time::Duration>) -> std::time::Instant {
     std::time::Instant::now() + reopen_after(FRESH_FOR, lasts)
 }
@@ -70,7 +79,7 @@ fn reopen_after(
     lasts: Option<std::time::Duration>,
 ) -> std::time::Duration {
     match lasts {
-        Some(t) => fresh.min(t.saturating_sub(BEFORE_EXPIRY)),
+        Some(t) => fresh.min(t.saturating_sub(BEFORE_EXPIRY).max(REOPEN_AGAIN.min(t))),
         None => fresh,
     }
 }
@@ -80,27 +89,69 @@ fn reopen_after(
 /// hour). `serve` replaces its whole store on a timer as well.
 #[derive(Debug)]
 struct Fresh {
-    /// The catalog, and when it is opened again.
-    held: tokio::sync::Mutex<(Arc<dyn Catalog>, std::time::Instant)>,
+    held: tokio::sync::Mutex<Opened>,
+}
+
+#[derive(Debug)]
+struct Opened {
+    catalog: Arc<dyn Catalog>,
+    /// When its token runs out: an hour after it was opened, where the token doesn't say.
+    lasts_until: std::time::Instant,
+    /// When it is opened again.
+    reopen: std::time::Instant,
+    /// Why it couldn't be opened again, when it was last tried.
+    failed: Option<String>,
+}
+
+impl Opened {
+    fn now(catalog: Arc<dyn Catalog>, lasts: Option<std::time::Duration>) -> Self {
+        let hour = std::time::Duration::from_secs(3600);
+        Self {
+            catalog,
+            lasts_until: std::time::Instant::now() + lasts.unwrap_or(hour),
+            reopen: reopen_at(lasts),
+            failed: None,
+        }
+    }
 }
 
 impl Fresh {
+    /// The catalog, opened again when due. Every call of the catalog waits here meanwhile, so that has a limit
+    /// ([`REOPEN_WITHIN`]). Where it fails, the one held serves while its token lasts; after that the failure is
+    /// everyone's until the next try ([`REOPEN_AGAIN`]), so those waiting don't each try in turn.
     async fn get(&self) -> iceberg::Result<Arc<dyn Catalog>> {
         let mut held = self.held.lock().await;
-        if std::time::Instant::now() >= held.1 {
-            let (c, lasts) = open_from_env().await.map_err(|e| {
-                iceberg::Error::new(
-                    iceberg::ErrorKind::Unexpected,
-                    format!("opening the catalog again for fresh credentials: {e:#}"),
-                )
-            })?;
-            eprintln!(
-                "memstore: catalog opened again for fresh credentials (its token has {}s left)",
-                lasts.map_or("unknown".into(), |t| t.as_secs().to_string())
-            );
-            *held = (c, reopen_at(lasts));
+        if std::time::Instant::now() >= held.reopen {
+            let opened = tokio::time::timeout(REOPEN_WITHIN, open_from_env())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "connection error: not opened in {} s",
+                        REOPEN_WITHIN.as_secs()
+                    ))
+                });
+            match opened {
+                Ok((c, lasts)) => {
+                    eprintln!(
+                        "memstore: catalog opened again for fresh credentials (its token has {}s left)",
+                        lasts.map_or("unknown".into(), |t| t.as_secs().to_string())
+                    );
+                    *held = Opened::now(c, lasts);
+                }
+                Err(e) => {
+                    eprintln!("memstore: opening the catalog again failed: {e:#}");
+                    held.failed = Some(format!("{e:#}"));
+                    held.reopen = std::time::Instant::now() + REOPEN_AGAIN;
+                }
+            }
         }
-        Ok(held.0.clone())
+        match &held.failed {
+            Some(e) if std::time::Instant::now() >= held.lasts_until => Err(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                format!("opening the catalog again for fresh credentials: {e}"),
+            )),
+            _ => Ok(held.catalog.clone()),
+        }
     }
 }
 
@@ -215,7 +266,7 @@ async fn open_from_env() -> Result<(Arc<dyn Catalog>, Option<std::time::Duration
     let mut lasts = None;
     let props = match platform.as_str() {
         "gcp" => {
-            let (token, ttl) = gcp_token_lasting()?;
+            let (token, ttl) = off_async(gcp_token_lasting).await?;
             lasts = ttl;
             gcp_props_with(&env("GCP_PROJECT")?, &env("GCS_BUCKET")?, token, ttl)
         }
@@ -1534,16 +1585,13 @@ fn gcp_token_lasting() -> Result<(String, Option<std::time::Duration>)> {
     Ok((String::from_utf8(out.stdout)?.trim().to_string(), None))
 }
 
+/// How long the metadata server has to take a connection, and then for each read of its answer (the whole answer has
+/// no limit here): it is on the same machine, and answers in milliseconds.
+const METADATA_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the metadata server says at `path`. Blocking: from async code, through [`off_async`].
 fn metadata(path: &str) -> Result<String> {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect("metadata.google.internal:80")
-        .with_context(|| format!("the metadata server, for {path}"))?;
-    write!(
-        s,
-        "GET /computeMetadata/v1/{path} HTTP/1.0\r\nHost: metadata.google.internal\r\nMetadata-Flavor: Google\r\n\r\n"
-    )?;
-    let mut resp = String::new();
-    s.read_to_string(&mut resp)?;
+    let resp = metadata_answer(path).with_context(|| format!("the metadata server, for {path}"))?;
     Ok(resp
         .split("\r\n\r\n")
         .nth(1)
@@ -1551,8 +1599,39 @@ fn metadata(path: &str) -> Result<String> {
         .to_string())
 }
 
-fn metadata_token() -> Result<String> {
-    Ok(metadata_token_lasting()?.0)
+fn metadata_answer(path: &str) -> std::io::Result<String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    let mut s = Err(std::io::Error::other("no address for it"));
+    for addr in "metadata.google.internal:80".to_socket_addrs()? {
+        s = TcpStream::connect_timeout(&addr, METADATA_WITHIN);
+        if s.is_ok() {
+            break;
+        }
+    }
+    let mut s = s?;
+    s.set_read_timeout(Some(METADATA_WITHIN))?;
+    s.set_write_timeout(Some(METADATA_WITHIN))?;
+    write!(
+        s,
+        "GET /computeMetadata/v1/{path} HTTP/1.0\r\nHost: metadata.google.internal\r\nMetadata-Flavor: Google\r\n\r\n"
+    )?;
+    let mut resp = String::new();
+    s.read_to_string(&mut resp)?;
+    Ok(resp)
+}
+
+async fn metadata_token() -> Result<String> {
+    off_async(metadata_token_lasting).await.map(|t| t.0)
+}
+
+/// `ask`, a blocking question to the metadata server or gcloud, off the async threads.
+async fn off_async<T: Send + 'static>(
+    ask: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(ask)
+        .await
+        .map_err(crate::crash::stopped)?
 }
 
 /// The service account's token from the metadata server, and the life it has left (`expires_in`): the server hands
@@ -1655,10 +1734,12 @@ fn own_token_from(
     let (token, lasts) = match fetched {
         Ok(t) => t,
         Err(e) => {
-            // The token held, while it lasts, rather than no storage at all; asked again after ASK_AGAIN.
-            if let Some((t, _)) = held.as_ref()
+            // The token held, while it lasts, rather than no storage at all; asked again ASK_AGAIN from now, however
+            // long this failure took, so those waiting don't each wait through one.
+            if let Some((t, asked)) = held.as_mut()
                 && t.expires > chrono::Utc::now()
             {
+                *asked = std::time::Instant::now();
                 eprintln!(
                     "memstore: taking a new storage token failed (keeping the one held): {e:#}"
                 );
@@ -1690,7 +1771,8 @@ fn own_token_from(
 pub async fn cloud_run_verifies_callers() -> Result<(bool, Vec<String>)> {
     let service = env("K_SERVICE")?;
     // "projects/<number>/regions/<region>"
-    let region = metadata("instance/region")?
+    let region = off_async(|| metadata("instance/region"))
+        .await?
         .rsplit('/')
         .next()
         .unwrap_or_default()
@@ -1699,7 +1781,7 @@ pub async fn cloud_run_verifies_callers() -> Result<(bool, Vec<String>)> {
         "https://run.googleapis.com/v2/projects/{}/locations/{region}/services/{service}",
         env("GCP_PROJECT")?
     );
-    let token = metadata_token()?;
+    let token = metadata_token().await?;
     let client = reqwest::Client::new();
     let get = |u: String| client.get(u).bearer_auth(&token).send();
     let svc: serde_json::Value = get(url.clone()).await?.error_for_status()?.json().await?;
@@ -1833,7 +1915,7 @@ pub async fn bigquery_dml(sql: &str, params: &[(&str, &str, serde_json::Value)])
         .post(format!(
             "https://bigquery.googleapis.com/bigquery/v2/projects/{project}/queries"
         ))
-        .bearer_auth(metadata_token()?)
+        .bearer_auth(metadata_token().await?)
         .json(&body)
         .send()
         .await?;
@@ -1859,7 +1941,7 @@ pub async fn gemini(model: &str, prompt: &str) -> Result<String> {
         .post(format!(
             "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/publishers/google/models/{model}:generateContent"
         ))
-        .bearer_auth(metadata_token()?)
+        .bearer_auth(metadata_token().await?)
         .json(&serde_json::json!({"contents": [{"role": "user", "parts": [{"text": prompt}]}]}))
         .send()
         .await?;
@@ -1904,7 +1986,7 @@ pub async fn google_groups(email: &str) -> Result<Vec<String>> {
             ),
             ("pageSize", "500".into()),
         ])
-        .bearer_auth(metadata_token()?)
+        .bearer_auth(metadata_token().await?)
         .send()
         .await?;
     let status = resp.status();
@@ -2004,11 +2086,13 @@ mod tests {
             super::reopen_after(fresh, Some(Duration::from_secs(11 * 60))),
             Duration::from_secs(9 * 60)
         );
-        // Under two minutes left: opened again on the next call.
+        // Under two minutes left: opened again shortly, never after it runs out.
         assert_eq!(
             super::reopen_after(fresh, Some(Duration::from_secs(90))),
-            Duration::ZERO
+            super::REOPEN_AGAIN
         );
+        let last = Duration::from_secs(2);
+        assert_eq!(super::reopen_after(fresh, Some(last)), last);
     }
 
     use super::google_caller;
