@@ -71,8 +71,9 @@ import {
   type Unit,
   type View,
 } from "./usageData";
-import { MemoryWork, TaughtBy, helpShares, useContributors, type Contrib } from "./usageMemory";
+import { MemoryWork, TaughtBy, helpShares, isFigure, useContributors, type Contrib } from "./usageMemory";
 import { METRICS, type Metric } from "./usageMetrics";
+import { isWork, LookList, MERGED_GITHUB, WorkDetail, type Look } from "./usageWork";
 import { count } from "./traceStats";
 import "./learned.css";
 import "./usage.css";
@@ -489,16 +490,22 @@ const useCorners = (b?: Book) => useMemo(() => (b ? cornersOf(b) : { axes: [], t
 
 /* ---------- Team usage ---------- */
 
-function Meter({ s, id, was }: { s: Side; id: string; was?: Side }) {
+function Meter({ s, id, was, onOpen }: { s: Side; id: string; was?: Side; onOpen?: () => void }) {
   const m = metric(id);
   const say = (v: number) => sayOf(m, v);
   const [v, v0] = [s.figures[id], was?.figures[id]];
   const up = m.best > m.worst;
   const moved = v != null && v0 != null && say(v) !== say(v0);
   return (
-    <div className="tu-meter">
+    <div className={`tu-meter${onOpen ? " tu-opens" : ""}`}>
       <span className="tu-named">
-        {m.name}
+        {onOpen ? (
+          <button type="button" className="tu-open" onClick={onOpen}>
+            {m.name}
+          </button>
+        ) : (
+          m.name
+        )}
         <HowTip m={m} sides={[{ ...s, name: "Here" }]} />
       </span>
       <b>{v == null ? "—" : say(v)}</b>
@@ -510,7 +517,6 @@ function Meter({ s, id, was }: { s: Side; id: string; was?: Side }) {
   );
 }
 
-type Look = { tone: "bad" | "warn"; big: string; title: string; text: string; act: string; go: () => void };
 const DAY = 86_400_000_000;
 /** The fewest pull requests before someone's are worth calling out by name: more than a rate needs to show. */
 const LOOK_PRS = 10;
@@ -545,6 +551,7 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
       big: pc(s.figures.green!),
       title: `${p.name}'s PRs rarely pass CI first time`,
       text: peer ? `${peer.p.name} works in the same repo and passes ${pc(peer.s.figures.green!)}.` : "Running the tests before the PR opens would save a round.",
+      of: "merged",
       act: peer ? "Compare the two" : `Open ${p.name}`,
       go: open(p, peer?.p),
       who: [p],
@@ -556,6 +563,7 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
       big: pc(1 - s.figures.kept!),
       title: `Much of ${p.name}'s work doesn't land`,
       text: "The share of their finished PRs that were closed unmerged, or undone after merging.",
+      of: "merged",
       act: `Open ${p.name}`,
       go: open(p),
       who: [p],
@@ -568,6 +576,7 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
       big: String(quiet.length),
       title: `${listed(quiet.map((p) => p.name))} ${quiet.length === 1 ? "hasn't" : "haven't"} used an agent this week`,
       text: "They did earlier this month. Ask what got in the way.",
+      of: "sessions",
       act: "See the team",
       go: roster,
       who: quiet,
@@ -732,7 +741,7 @@ function Roster({ b, f, unit, v: view, contrib }: { b: Book; f: Filter; unit: Un
                     {c.how ? (
                       <HowTip m={metric(c.how)} name={c.name} />
                     ) : (
-                      c.tip && <InfoTip label={`About ${c.name}`}>{c.id === "spend" && unit === "tokens" ? TIPS.tokens : c.tip}</InfoTip>
+                      c.tip && <InfoTip label={`About ${c.name}`}>{c.id === "spend" && unit === "tokens" ? TIPS.tokens : c.id === "merged" && b.prsFrom === "github" ? MERGED_GITHUB : c.tip}</InfoTip>
                     )}
                   </th>
                 );
@@ -876,8 +885,13 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
   };
   const looks = useMemo(() => looksOf(b, b.people.map((p) => ({ p, s: sideOf(p.name, [p], {}, b) })), roster), [b]);
   const kinds = kindRows(b.people);
+  // The figure open in the side panel, if any, by its id: how the work went (`isWork`), or one of the memory's.
+  const [detail, setDetail] = useOption("detail");
   return (
     <div className="tu-grid">
+      {isWork(detail) && (
+        <WorkDetail id={detail} sel={sel} b={b} before={before} f={f} v={v} now={t} was={t0} looks={looks} kinds={kinds} onOpen={setDetail} />
+      )}
       <Panel cls="tu-hero">
         <div className="tu-cell tu-cell-big">
           <h2>
@@ -925,11 +939,13 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
         <div className="tu-cell">
           <h2>Did the work land?</h2>
           <div className="tu-two">
-            <div>
+            <div className="tu-opens">
               <b className="tu-big">{n0(t.merged)}</b>
               <span className="tu-named">
-                {t.merged === 1 ? "PR merged" : "PRs merged"}
-                <InfoTip label="About PRs merged">{TIPS.merged}</InfoTip>
+                <button type="button" className="tu-open" onClick={() => setDetail("merged")}>
+                  {t.merged === 1 ? "PR merged" : "PRs merged"}
+                </button>
+                <InfoTip label="About PRs merged">{b.prsFrom === "github" ? MERGED_GITHUB : TIPS.merged}</InfoTip>
               </span>
             </div>
             <div>
@@ -940,9 +956,8 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
               </span>
             </div>
           </div>
-          <Meter s={t} id="well" was={t0} />
-          <Meter s={t} id="kept" was={t0} />
-          {t.figures.green != null && <Meter s={t} id="green" was={t0} />}
+          <Meter s={t} id="well" was={t0} onOpen={() => setDetail("well")} />
+          {t.figures.green != null && <Meter s={t} id="green" was={t0} onOpen={() => setDetail("merged")} />}
         </div>
         {b.people.some((p) => p.plans.length) ? (
           <Plans b={b} agent={v.on.harness} />
@@ -950,10 +965,12 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
         <div className="tu-cell">
           <h2>How it ran</h2>
           <div className="tu-two">
-            <div>
+            <div className="tu-opens">
               <b className="tu-big">{n0(t.sessions)}</b>
               <span className="tu-named">
-                {t.sessions === 1 ? "session" : "sessions"}
+                <button type="button" className="tu-open" onClick={() => setDetail("sessions")}>
+                  {t.sessions === 1 ? "session" : "sessions"}
+                </button>
                 <InfoTip label="About sessions">{TIPS.sessions}</InfoTip>
               </span>
             </div>
@@ -981,20 +998,7 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
       </Panel>
       {looks.length > 0 && (
         <Panel title="Worth a look" tip={TIPS.looks} cls="tu-w4 tu-mid12" end={narrowedBy(v.on) ? <span className="tu-aside">All sessions, {v.days} days</span> : undefined}>
-          <ul className="tu-looks">
-            {looks.map((w) => (
-              <li key={w.title}>
-                <button type="button" onClick={w.go}>
-                  <b className={`tu-${w.tone}`}>{w.big}</b>
-                  <span>
-                    <strong>{w.title}</strong>
-                    <span>{w.text}</span>
-                    <em>{w.act} →</em>
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
+          <LookList looks={looks} />
         </Panel>
       )}
       <Roster b={b} f={f} unit={unit} v={v} contrib={contrib} />
@@ -1004,7 +1008,14 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
             <h2>What the memory did</h2>
             <span className="tu-aside">{narrowedBy(v.on) ? `All sessions, ${v.days} days` : `Last ${v.days} days`}</span>
           </header>
-          <MemoryWork sel={sel} b={b} days={v.days} contrib={contrib} />
+          <MemoryWork
+            sel={sel}
+            b={b}
+            days={v.days}
+            contrib={contrib}
+            open={isFigure(detail) ? detail : null}
+            onOpen={setDetail}
+          />
         </>
       )}
       <header className="tu-part">
@@ -1097,11 +1108,22 @@ export function TeamUsage({ sel }: { sel: Selection }) {
   const unit = unitOf(v, b);
   const f = useMemo(() => (b ? filterOf(b, v.on) : {}), [b, v.on]);
   const mineOnly = b?.of === "you";
+  const [, setDetail] = useOption("detail");
   return (
     <div className="studio tu">
       <Top b={mineOnly ? undefined : b} v={v} unit={unit} whose={mineOnly ? undefined : v.of ? { team: v.of } : "everyone"}>
         <h1>Usage</h1>
-        <p>{b && !mineOnly ? `${n0(sum(b.people, (p) => p.sessions))} agent sessions by ${b.people.length} ${b.people.length === 1 ? "person" : "people"}${b.team ? ` in ${b.team}` : ""}` : "What your team's agents use, and how it goes"}</p>
+        {b && !mineOnly ? (
+          <p>
+            <button type="button" className="tu-head-n" onClick={() => setDetail("sessions")}>
+              {n0(sum(b.people, (p) => p.sessions))} agent sessions →
+            </button>{" "}
+            by {b.people.length} {b.people.length === 1 ? "person" : "people"}
+            {b.team ? ` in ${b.team}` : ""}
+          </p>
+        ) : (
+          <p>What your team&apos;s agents use, and how it goes</p>
+        )}
       </Top>
       <Waiting got={got}>
         {!b ? null : mineOnly ? (

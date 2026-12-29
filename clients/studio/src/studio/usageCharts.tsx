@@ -136,12 +136,28 @@ export function seriesOf(ps: Person[], by: By, f: Filter, unit: Unit, b: Book): 
   return [...all.slice(0, COLOURS).filter(used), other];
 }
 
+/** Counts by day: a part for each of the six names with the most, and the rest as one. */
+export function countsOf(cells: { day: number; name: string; v: number }[], days: number): Series[] {
+  const by = new Map<string, number[]>();
+  for (const c of cells) {
+    if (!c.v) continue;
+    if (!by.has(c.name)) by.set(c.name, new Array<number>(days).fill(0));
+    by.get(c.name)![c.day]! += c.v;
+  }
+  const all = [...by].map(([name, d]) => ({ name, days: d, v: sum(d, (x) => x) })).sort((x, y) => y.v - x.v);
+  const rest = all.slice(6);
+  return [
+    ...all.slice(0, 6).map((s, i) => ({ name: s.name, colour: colour(i), days: s.days })),
+    ...(rest.length ? [{ name: "Others", colour: OTHER, days: Array.from({ length: days }, (_, k) => sum(rest, (s) => s.days[k]!)) }] : []),
+  ];
+}
+
 /**
  * Days, each a stack. A day is read by hovering it, tapping it, or moving to it with the arrow keys (the days are one
  * tab stop); its detail lists every part, the smallest folded into "Other". `cap` is the least the scale reaches, so
- * two charts can share one.
+ * two charts can share one. Counts say themselves (`told`) and have no scale beside them.
  */
-export function DayChart({ b, series, unit, cap = 0 }: { b: Book; series: Series[]; unit: Unit; cap?: number }) {
+export function DayChart({ b, series, unit = "tokens", cap = 0, told }: { b: Book; series: Series[]; unit?: Unit; cap?: number; told?: (v: number) => string }) {
   const n = b.days;
   const [hot, setHot] = useState<number | null>(null);
   const [cur, setCur] = useState(0);
@@ -161,8 +177,8 @@ export function DayChart({ b, series, unit, cap = 0 }: { b: Book; series: Series
   const max = Math.max(...sums, cap);
   if (!max) return <p className="tu-none">Nothing in this view.</p>;
   const mag = 10 ** Math.floor(Math.log10(max));
-  const top = [1, 1.5, 2, 3, 4, 5, 8, 10].map((k) => k * mag).find((k) => k >= max) ?? max;
-  const say = show(unit);
+  const top = told ? max : ([1, 1.5, 2, 3, 4, 5, 8, 10].map((k) => k * mag).find((k) => k >= max) ?? max);
+  const say = told ?? show(unit);
   const parts =
     at == null || series.length < 2
       ? []
@@ -179,7 +195,7 @@ export function DayChart({ b, series, unit, cap = 0 }: { b: Book; series: Series
   return (
     <div className="tu-days">
       <div className="tu-plot" ref={plot} onPointerLeave={(e) => e.pointerType === "mouse" && setHot(null)}>
-        {[1, 0.5].map((g) => (
+        {!told && [1, 0.5].map((g) => (
           <span key={g} className="tu-grid-line" style={{ bottom: `${g * 100}%` }}>
             <i>{say(top * g)}</i>
           </span>
