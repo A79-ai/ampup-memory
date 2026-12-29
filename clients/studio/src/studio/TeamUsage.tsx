@@ -1089,7 +1089,7 @@ export function TeamUsage({ sel }: { sel: Selection }) {
         {b && !mineOnly ? (
           <p>
             <button type="button" className="tu-head-n" onClick={() => setDetail("sessions")}>
-              {n0(sum(b.people, (p) => p.sessions))} agent sessions
+              {n0(sum(b.people, (p) => p.sessions))} agent sessions →
             </button>{" "}
             by {b.people.length} {b.people.length === 1 ? "person" : "people"}
             {b.team ? ` in ${b.team}` : ""}
