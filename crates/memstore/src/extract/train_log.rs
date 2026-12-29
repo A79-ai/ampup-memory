@@ -777,7 +777,8 @@ async fn list(sink: &Sink, prefix: &str) -> Result<Vec<String>> {
 /// The markers of `org` (every org with `None`), for the sweep, read one at a time as they are listed
 /// ([`Markers::next`]). Only the orgs' marker directories are listed, not the calls' records and outcomes beside them,
 /// and nothing listed is kept: a log of millions of objects once held every path and then every marker for the whole
-/// sweep, which on a large log outlasted the hour between sweeps.
+/// sweep, which on a large log outlasted the hour between sweeps. With `None`, an org whose every scope is another
+/// cell's isn't listed: that cell's servers sweep it.
 pub async fn markers(org: Option<&str>) -> Result<Markers> {
     let sink = sink()?;
     let orgs = match org {
@@ -796,7 +797,11 @@ pub async fn markers(org: Option<&str>) -> Result<Markers> {
                 .with_context(|| format!("list {top}"))?;
             while let Some(e) = it.try_next().await? {
                 let p: Vec<&str> = e.path().split('/').collect();
-                if e.metadata().is_dir() && p.len() == 3 && !p[1].is_empty() {
+                if e.metadata().is_dir()
+                    && p.len() == 3
+                    && !p[1].is_empty()
+                    && crate::server::cell::mine_in(p[1])
+                {
                     orgs.push(p[1].to_string());
                 }
             }
@@ -807,6 +812,7 @@ pub async fn markers(org: Option<&str>) -> Result<Markers> {
         sink,
         orgs: orgs.into_iter(),
         listing: None,
+        bodies: Default::default(),
     })
 }
 
@@ -817,6 +823,10 @@ pub struct Markers {
     orgs: std::vec::IntoIter<String>,
     /// The listing of the org under way.
     listing: Option<opendal::Lister>,
+    /// What markers read before said, by the MD5 the store lists each object with (one that lists none, as a local
+    /// directory, has each read). Most say one of a few things, a scope and an ACL, and an object store bills every
+    /// read. One with a time of its own (`at`) is like no other, and isn't kept.
+    bodies: std::collections::HashMap<String, Value>,
 }
 
 impl Markers {
@@ -855,11 +865,24 @@ impl Markers {
             let Some((role, call)) = p[6].split_once('.') else {
                 continue;
             };
-            let read = self.sink.op.read(path).await;
-            crate::loads::read_as("training log markers", read.as_ref().map_or(0, |b| b.len()));
-            let body: Value = match read {
-                Ok(b) => serde_json::from_slice(&b.to_vec()).unwrap_or_default(),
-                Err(_) => continue,
+            let md5 = e.metadata().content_md5().filter(|m| !m.is_empty());
+            let body: Value = match md5.and_then(|m| self.bodies.get(m)) {
+                Some(said) => said.clone(),
+                None => {
+                    let read = self.sink.op.read(path).await;
+                    crate::loads::read_as(
+                        "training log markers",
+                        read.as_ref().map_or(0, |b| b.len()),
+                    );
+                    let body: Value = match read {
+                        Ok(b) => serde_json::from_slice(&b.to_vec()).unwrap_or_default(),
+                        Err(_) => continue,
+                    };
+                    if let Some(m) = md5.filter(|_| body["at"].is_null()) {
+                        self.bodies.insert(m.to_string(), body.clone());
+                    }
+                    body
+                }
             };
             let Some(scope) = body["scope"].as_str().and_then(|s| Scope::parse(s).ok()) else {
                 continue;
@@ -926,6 +949,46 @@ pub async fn call_exists(m: &Marker) -> Result<bool> {
     Ok(sink.op.exists(&rec).await?)
 }
 
+/// A path, by its hash: what a pass over many calls keeps of a listing.
+fn hash(path: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    path.hash(&mut h);
+    h.finish()
+}
+
+/// The calls that have their record, each role's listed once, for a pass over many markers: a call has as many markers
+/// as things it read, and asking the store about each is a request a marker.
+#[derive(Default)]
+pub struct Records(std::collections::HashMap<(String, String), std::collections::HashSet<u64>>);
+
+impl Records {
+    /// [`call_exists`], by the listing. One removed since it was listed is said to be there: its marker goes at the next
+    /// pass.
+    pub async fn holds(&mut self, m: &Marker) -> Result<bool> {
+        let role = (m.org.clone(), m.role.clone());
+        if !self.0.contains_key(&role) {
+            let prefix = format!("{RECIPE}/{}/{}/", m.org, m.role);
+            let mut calls = std::collections::HashSet::new();
+            let mut it = sink()?
+                .op
+                .lister_with(&prefix)
+                .recursive(true)
+                .await
+                .with_context(|| format!("list {prefix}"))?;
+            while let Some(e) = it.try_next().await? {
+                // v1/<org>/<role>/<first byte>/<call>/record.json
+                if let Some(call) = e.path().strip_suffix("/record.json") {
+                    calls.insert(hash(call.rsplit('/').next().unwrap_or_default()));
+                }
+            }
+            self.0.insert(role.clone(), calls);
+        }
+        // One not listed may have been recorded since.
+        Ok(self.0[&role].contains(&hash(&m.call)) || call_exists(m).await?)
+    }
+}
+
 /// The calls marked under each session whose words they show ([`said_in`]), listed once a session, for a pass over many
 /// calls (a sweep, an export).
 #[derive(Default)]
@@ -941,12 +1004,6 @@ impl SessionMarks {
         };
         let sink = sink()?;
         let at = marker(&org, &scope.to_string(), "run", id, role, call);
-        let hash = |path: &str| {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::hash::DefaultHasher::new();
-            path.hash(&mut h);
-            h.finish()
-        };
         let key = (scope.clone(), id.to_string());
         if !self.0.contains_key(&key) {
             let under = &at[..=at.rfind('/').expect("a marker is in a directory")];
