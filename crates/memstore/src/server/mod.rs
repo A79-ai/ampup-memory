@@ -20064,6 +20064,25 @@ async fn mcp(
                 // An agent's own start in a host with no hooks, which names the conversation on every call (ChatGPT:
                 // [`chatgpt_thread`]), is of that conversation: the session it has open there, not one more for each
                 // start the agent makes in it. A `thread` the call gave stands.
+                if name == "start_session" && !hook {
+                    // Which keys a host sends with a call, never their values: what tells whether it names its
+                    // conversation, and how.
+                    let keys: Vec<&str> = (req["params"]["_meta"].as_object())
+                        .map(|m| m.keys().map(String::as_str).take(16).collect())
+                        .unwrap_or_default();
+                    let keys: Vec<String> = (keys.iter())
+                        .map(|k| {
+                            k.chars()
+                                .filter(|c| c.is_ascii_graphic())
+                                .take(48)
+                                .collect()
+                        })
+                        .collect();
+                    eprintln!(
+                        "mcp start_session: app={app} meta keys: [{}]",
+                        keys.join(", ")
+                    );
+                }
                 if name == "start_session"
                     && !hook
                     && a["thread"].as_str().is_none_or(|t| t.trim().is_empty())
