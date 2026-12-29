@@ -516,6 +516,17 @@ async fn turn(
                 o.insert("usage_days_pruned".into(), v);
             }
         }
+        // Only a warning: failing to work it out is no failure of the night's.
+        match crate::local_usage::quiet(store, scope).await {
+            Ok(0) => {}
+            Ok(n) => {
+                o.insert("usage_totals_missing".into(), json!(n));
+            }
+            Err(e) => eprintln!(
+                "usage totals missing in {scope}: not worked out: {}",
+                super::writer::redacted(&e)
+            ),
+        }
     }
     // 2. The rewrites, each table past its threshold, each only with budget left. The age triggers are read as of
     // the window's close: a table compacted at this hour last night is due again tonight.

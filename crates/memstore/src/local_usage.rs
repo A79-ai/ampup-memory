@@ -364,6 +364,92 @@ pub async fn keep(store: &Store, scope: &Scope, who: &Principal, args: &Value) -
     Ok(days)
 }
 
+/// The agents whose use every client that sends totals counts.
+const COUNTED: [&str; 2] = ["claude-code", "codex"];
+/// How far back [`quiet`] looks for use a machine never sent.
+const QUIET_DAYS: u64 = 7;
+
+/// Warns in the log of each person whose sessions used models on a day of the last week that no machine of theirs has
+/// sent totals since; how many. Their page then shows only what the hooks saw. For the nightly window: one line a
+/// person a night. Today and yesterday don't count yet, as totals are sent at a session's start.
+pub async fn quiet(store: &Store, scope: &Scope) -> Result<usize> {
+    let Some(org) = scope.org_name() else {
+        return Ok(0);
+    };
+    let directory = store.directory().await?;
+    if matches!(scope, Scope::Team(_)) || !directory.dir.takes_local_usage(org) {
+        return Ok(0);
+    }
+    let date = |at: i64| {
+        chrono::DateTime::from_timestamp_micros(at)
+            .unwrap_or_default()
+            .date_naive()
+    };
+    let today = chrono::Utc::now().date_naive();
+    let (first, last) = (
+        today - chrono::Days::new(QUIET_DAYS),
+        today - chrono::Days::new(2),
+    );
+    // The days each person's own sessions used models on.
+    let mut used: BTreeMap<String, BTreeSet<chrono::NaiveDate>> = BTreeMap::new();
+    for l in crate::sessions::list(store, scope).await?.iter() {
+        let counted = COUNTED
+            .iter()
+            .any(|a| crate::agent_sessions::shown(l, Some(a)));
+        if !counted || crate::sessions::automated(l) || crate::sessions::backfilled(l) {
+            continue;
+        }
+        let Some(u) = l.session.as_ref().and_then(|s| s.usage.as_ref()) else {
+            continue;
+        };
+        let days = u.by_day(date(l.asked_at)).into_keys().map(|(d, _)| d);
+        used.entry(norm_id(&l.asker))
+            .or_default()
+            .extend(days.filter(|d| (first..=last).contains(d)));
+    }
+    let mut heard: HashMap<String, i64> = HashMap::new();
+    for r in store.usage_days(scope).await? {
+        let at = heard.entry(r.person).or_default();
+        *at = r.at.max(*at);
+    }
+    let mut n = 0;
+    for (person, days) in used {
+        let sent = heard.get(&person).map(|at| date(*at));
+        let missing = days.iter().filter(|d| sent.is_none_or(|s| **d > s)).count();
+        let gone = (directory.dir.orgs.get(org)).is_none_or(|o| o.removed(&person));
+        let Some(newest) = days.last().filter(|_| missing > 0 && !gone) else {
+            continue;
+        };
+        let sent = sent.map_or("never".into(), |d| d.to_string());
+        eprintln!(
+            "warning: usage totals missing: user={person} last_sent={sent} days_missing={missing} latest_missing={newest}"
+        );
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Warns in the log that a machine's send was refused, once a day for each person and reason: a client asks again at
+/// each session's start.
+pub fn log_refused(org: &str, who: &Principal, why: &str) {
+    static LOGGED: std::sync::Mutex<BTreeMap<(String, String, String), i64>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    // Past a colon it may quote what was sent; `usage: ` is a body that isn't a send's.
+    let why = match why.split(':').next().unwrap_or_default() {
+        "usage" => "not the fields a send has",
+        w => w,
+    };
+    let user = norm_id(who.user().trim());
+    let now = crate::now_micros();
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    logged.retain(|_, at| now - *at < 86_400 * 1_000_000);
+    let key = (org.to_string(), user.clone(), why.to_string());
+    if let std::collections::btree_map::Entry::Vacant(e) = logged.entry(key) {
+        eprintln!("warning: usage totals refused: user={user} why={why:?}");
+        e.insert(now);
+    }
+}
+
 /// Drops what is no longer read: days past [`KEPT_DAYS`] and those a later send replaced. For the nightly window.
 pub async fn prune(store: &Store, scope: &Scope) -> Result<usize> {
     let oldest = chrono::Utc::now().date_naive() - chrono::Days::new(KEPT_DAYS as u64);
