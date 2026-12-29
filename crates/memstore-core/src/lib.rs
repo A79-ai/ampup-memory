@@ -11015,6 +11015,7 @@ impl Store {
             let at = Instant::now();
             let snap = self.ledger_now().await?;
             steps.snapshot += at.elapsed();
+            steps.read(&snap.rows);
             // Each scope's ledger as read now, before the batch's rows go on it: the one held for this read of the
             // table ([`Store::ledger_at`]), shared with its readers, copied only to add a row a later commit of the
             // batch in the same scope is checked against.
@@ -11272,10 +11273,15 @@ impl Store {
             let at = Instant::now();
             #[cfg(debug_assertions)]
             pause_here("pause_before_ledger").await?;
-            let appended = self
-                .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
-                .await;
-            steps.append += at.elapsed();
+            let (appended, timed) = phases::timed(Box::pin(self.append_own(
+                SYSTEM_NS,
+                LEDGER,
+                &snap.table,
+                columns,
+                OnConflict::Fail,
+            )))
+            .await;
+            steps.appended(at.elapsed(), timed.marks);
             match appended {
                 Ok(()) => {
                     note_ledger_wait(started);
@@ -19604,6 +19610,15 @@ pub async fn append(
         .map(|_| ())
 }
 
+/// [`phases::mark`] for an append to the ledger, whose steps its log line shows ([`LedgerSteps`]). Other tables'
+/// appends run many at once in one request, whose line they would fill.
+fn mark_ledger(table: &Table, step: &'static str) {
+    let ident = table.identifier();
+    if ident.name() == LEDGER && ident.namespace().to_url_string() == SYSTEM_NS {
+        phases::mark(step);
+    }
+}
+
 /// [`append`], answering the table as committed (for [`Store::wrote`]).
 pub async fn appended(
     catalog: &dyn Catalog,
@@ -19629,6 +19644,7 @@ pub async fn appended(
         false => table,
     };
     let written = Written::of(table, columns).await?;
+    mark_ledger(table, "files written");
     commit_files(catalog, table, vec![written], on_conflict).await
 }
 
@@ -19824,6 +19840,7 @@ async fn commit_tries(
         // On exactly this snapshot, once: the library's own retry would commit the files to a newer one unchecked.
         let pinned = PinnedCatalog::of(catalog, table.clone());
         let done = tx.commit(&pinned).await;
+        mark_ledger(&table, if done.is_ok() { "landed" } else { "refused" });
         let list = pinned.sent();
         lists.extend(list.clone());
         let e = match done {
@@ -19866,6 +19883,7 @@ async fn commit_tries(
         };
         tokio::time::sleep(Duration::from_millis(ms)).await;
         let fresh = with_retries(load).await?;
+        mark_ledger(&table, "read again");
         if tagged(&fresh, APPEND_ID_PROP, &append_id) {
             return Ok(fresh);
         }
@@ -20684,9 +20702,48 @@ struct LedgerSteps {
     moved: u32,
     /// The slowest owner check's scope, its steps as ms since it began, and how long it took.
     slowest: Option<(String, String, u128)>,
+    /// Each append's steps as ms since it began, and how long it took: its files written, the commit sent to the
+    /// catalog, its answer. The first [`APPENDS_SHOWN`].
+    appends: Vec<(String, u128)>,
+    /// The ledger table's batches as the last attempt read them, by address, and the rows each scope appended to it
+    /// since then: whom each lost race went to.
+    seen: HashSet<usize>,
+    lost_to: BTreeMap<String, u32>,
+    /// Reads after the first that found a batch gone: the ledger table was rewritten, so nothing says what was added.
+    rewritten: u32,
 }
 
+/// How many of a ledger append's attempts its log line shows step by step.
+const APPENDS_SHOWN: usize = 6;
+
 impl LedgerSteps {
+    /// An attempt read the ledger table as `rows`: whatever is new since the last attempt's read won the race it lost.
+    fn read(&mut self, rows: &[RecordBatch]) {
+        let id = |b: &RecordBatch| Arc::as_ptr(b.column(0)) as *const u8 as usize;
+        let now: HashSet<usize> = rows.iter().map(id).collect();
+        if self.attempts > 1 {
+            if self.seen.is_subset(&now) {
+                for b in rows.iter().filter(|b| !self.seen.contains(&id(b))) {
+                    let scopes = string_column(b, "scope");
+                    for i in 0..b.num_rows() {
+                        *self.lost_to.entry(scopes.value(i).into()).or_default() += 1;
+                    }
+                }
+            } else {
+                self.rewritten += 1;
+            }
+        }
+        self.seen = now;
+    }
+
+    /// One attempt's append done in `took`, its steps `marks`.
+    fn appended(&mut self, took: Duration, marks: String) {
+        self.append += took;
+        if self.appends.len() < APPENDS_SHOWN {
+            self.appends.push((marks, took.as_millis()));
+        }
+    }
+
     /// One owner check of `ns` done in `took`, its steps `marks` (`step ms, …`): kept when it is the slowest so far.
     fn checked(&mut self, ns: &str, took: Duration, marks: String) {
         self.owners += took;
@@ -20719,14 +20776,19 @@ impl LedgerSteps {
         };
         let retried = match self.attempts > 1 {
             true => format!(
-                ", owner checks kept on {} retries of a scope, run again on {} (the scope's ledger moved)",
-                self.kept, self.moved
+                ", owner checks kept on {} retries of a scope, run again on {} (the scope's ledger moved), rows \
+                 appended meanwhile by {:?}, ledger rewritten meanwhile {} times",
+                self.kept, self.moved, self.lost_to, self.rewritten
             ),
             false => String::new(),
         };
+        let appends: Vec<String> = (self.appends.iter())
+            .map(|(marks, took)| format!("[{marks}, done {took}]"))
+            .collect();
+        let appends = appends.join(" ");
         eprintln!(
             "ledger append {how} in {} ms over {} attempts: snapshot {} ms, scopes' ledgers {} ms, fingerprints {} ms, \
-             heads {} ms, owner checks {} ms, {} checks again {} ms, append {} ms, slept {} ms, the rest {} ms{retried}{slowest}",
+             heads {} ms, owner checks {} ms, {} checks again {} ms, append {} ms, slept {} ms, the rest {} ms{retried}{slowest}; each append, ms since it began: {appends}",
             took.as_millis(),
             self.attempts,
             self.snapshot.as_millis(),
@@ -21184,6 +21246,7 @@ impl Catalog for PinnedCatalog<'_> {
     /// Refused, it isn't retried by the library, which would send the same again: the caller loads the table and plans.
     async fn update_table(&self, commit: iceberg::TableCommit) -> iceberg::Result<Table> {
         *self.sent.lock().unwrap() = list_of(&commit);
+        mark_ledger(&self.pinned, "sent");
         let done = self.inner.update_table(commit).await;
         done.map_err(|e| e.with_retryable(false))
     }
