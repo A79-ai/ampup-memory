@@ -4,7 +4,7 @@
 //! what changed as episodes through the same path `/ingest` takes (credentials masked and, where the org asks,
 //! personal identifiers; the episode types' checks; and a record sent again as it was being taken without a write).
 //!
-//! Each kind is a module here ([`github`], [`github_prs`], [`git`], [`linear`], [`sentry`], [`skills`], [`slack`]): it makes
+//! Each kind is a module here ([`github`], [`github_prs`], [`git`], [`gitlab`], [`linear`], [`sentry`], [`skills`], [`slack`]): it makes
 //! its [`Source`] from the command line's target and reads it from its [`Progress`]. Adding one is that module,
 //! its variant of [`Source`], and a line each in [`KINDS`], [`add`] and the round's dispatch.
 //!
@@ -14,6 +14,7 @@
 pub mod git;
 pub mod github;
 pub mod github_prs;
+pub mod gitlab;
 pub mod linear;
 pub mod sentry;
 pub mod skills;
@@ -68,6 +69,11 @@ pub enum Source {
         path: String,
         since: String,
     },
+    Gitlab {
+        /// `GROUP/PROJECT`, under any number of subgroups.
+        project: String,
+        since: String,
+    },
     Linear {
         /// The workspace's URL key, as in its address.
         workspace: String,
@@ -97,6 +103,7 @@ impl Source {
             Source::Github { repo, .. } => format!("github:{repo}"),
             Source::GithubPrs { repo, .. } => format!("github-prs:{repo}"),
             Source::Git { path, .. } => format!("git:{path}"),
+            Source::Gitlab { project, .. } => format!("gitlab:{project}"),
             Source::Linear {
                 workspace, team, ..
             } => format!("linear:{workspace}/{team}"),
@@ -131,6 +138,9 @@ pub struct Progress {
     /// from (Sentry's issues: a status or an assignee).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) versions: BTreeMap<String, Version>,
+    /// GitLab's merge requests: a second list beside its issues, numbered apart and read from its own cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) merge_requests: Option<Box<Progress>>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -166,6 +176,7 @@ pub const KINDS: &[&str] = &[
     "github",
     "github-prs",
     "git",
+    "gitlab",
     "linear",
     "sentry",
     "skills",
@@ -183,6 +194,7 @@ pub fn add(dir: &Path, kind: &str, target: &str, since: Option<&str>) -> Result<
         "github" => github::source(target, since)?,
         "github-prs" => github_prs::source(target, since)?,
         "git" => git::source(target, since)?,
+        "gitlab" => gitlab::source(target, since)?,
         "linear" => linear::source(target, since)?,
         "sentry" => sentry::source(target, since)?,
         "skills" => skills::source(target)?,
@@ -252,6 +264,9 @@ pub fn list(dir: &Path) -> Result<Vec<Value>> {
             let mut v = serde_json::to_value(s).unwrap_or_default();
             v["records"] = json!(p.records);
             v["cursor"] = json!(p.cursor);
+            if let Some(mrs) = &p.merge_requests {
+                v["merge_requests_cursor"] = json!(mrs.cursor);
+            }
             v["read_at"] = match p.read_at {
                 0 => Value::Null,
                 t => json!(chrono::DateTime::from_timestamp(t, 0).map(|t| t.to_rfc3339())),
@@ -327,6 +342,9 @@ where
                 github_prs::read(repo, since, &mut p, acl, write).await
             }
             Source::Git { path, since } => git::read(path, since, &mut p, acl, write).await,
+            Source::Gitlab { project, since } => {
+                gitlab::read(project, since, &mut p, acl, write).await
+            }
             Source::Linear {
                 workspace,
                 team,

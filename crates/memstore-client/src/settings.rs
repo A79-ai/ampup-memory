@@ -596,6 +596,7 @@ settings! {
     GITHUB_API = "AMPUP_MEMORY_GITHUB_API": String, TEXT, None, plain, "GitHub's API, for a GitHub Enterprise server; unset, https://api.github.com.";
     GITHUB_RAW = "AMPUP_MEMORY_GITHUB_RAW": String, TEXT, None, plain, "Where a public repository's files are read; unset, https://raw.githubusercontent.com.";
     GITHUB_REVIEW_BOT = "AMPUP_MEMORY_GITHUB_REVIEW_BOT": String, TEXT, None, plain, "How a review bot that posts from a person's account opens its reviews, so they count as a bot's.";
+    GITLAB_URL = "AMPUP_MEMORY_GITLAB_URL": String, TEXT, None, plain, "A self-hosted GitLab's address, after GITLAB_URL; unset, https://gitlab.com.";
     SLACK_API = "AMPUP_MEMORY_SLACK_API": String, TEXT, None, plain, "Slack's API; unset, https://slack.com.";
     SENTRY_URL = "AMPUP_MEMORY_SENTRY_URL": String, TEXT, None, plain, "Sentry's address, after SENTRY_URL; unset, sentry-cli's, else https://sentry.io.";
     SENTRY_TOKEN_FILE = "AMPUP_MEMORY_SENTRY_TOKEN_FILE": String, TEXT, None, plain, "A file holding the Sentry token, where SENTRY_AUTH_TOKEN is unset.";

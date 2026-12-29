@@ -265,6 +265,8 @@ pub fn carried_env() -> (Vec<(String, String)>, Vec<String>) {
 /// `llm.json`, as the service does, so a key in an agent's environment isn't spent unasked.
 fn kept(name: &str) -> bool {
     const KEEP: &[&str] = &[
+        "GITLAB_TOKEN",
+        "GITLAB_URL",
         "LINEAR_API_KEY",
         "SENTRY_AUTH_TOKEN",
         "SENTRY_URL",
