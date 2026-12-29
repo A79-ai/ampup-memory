@@ -79,6 +79,11 @@ const PENDING_PREFIX: &str = "memstore.rewrite-pending.";
 const ENDED_PREFIX: &str = "memstore.rewrite-ended.";
 /// The snapshot that ends passes, which holds nothing new, carries this summary property: how many it ended.
 const ENDED_PROP: &str = "memstore.passes-ended";
+/// How long after a check that couldn't tell whether the catalog can end a rewrite a sweep asks again
+/// ([`Store::ends_rewrites`]).
+const ENDS_ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(600);
+/// The snapshot that changes a mark ([`Store::change_mark`]), which holds nothing new either: the mark's name.
+const MARK_PROP: &str = "memstore.mark-changed";
 /// A pass named for longer than this never landed and isn't running: a sweep deletes its files.
 const PENDING_STALE_MS: i64 = 60 * 60 * 1000;
 /// How often a pass tries its commit again before it gives up.
@@ -1667,13 +1672,12 @@ impl Store {
                     .all(|b| listed.contains(&b.manifest_path));
                 let part = digest_files(&committed, template.as_ref(), &merged).await?;
                 if !base_there || paths != expected || part != after {
-                    self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
-                        .await?;
-                    anyhow::bail!(
+                    let why = format!(
                         "the rewritten {ident} holds {part} besides its base (base kept: {base_there}), not the {kept} \
                      read plus the {late_digest} carried over: its replaced snapshots and files were kept, so it can \
                      be rolled back to them"
                     );
+                    return Err(self.kept_replaced(ident, &rewrite_id, why).await);
                 }
             } else if compact {
                 let ours = committed.metadata().snapshots().find(|s| {
@@ -1697,12 +1701,11 @@ impl Store {
                 drop(batches);
                 if whole != after {
                     // Its files stay: the replaced snapshots keep theirs until someone looks.
-                    self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
-                        .await?;
-                    anyhow::bail!(
+                    let why = format!(
                         "the rewritten {ident} holds {whole}, not the {kept} read plus the {late_digest} carried over: \
                      its replaced snapshots and files were kept, so it can be rolled back to them"
                     );
+                    return Err(self.kept_replaced(ident, &rewrite_id, why).await);
                 }
             }
             anyhow::Ok(Some((late_digest, late_dropped)))
@@ -2087,6 +2090,108 @@ impl Store {
         Ok(())
     }
 
+    /// Change the mark `key` of `ident` to what `to` makes of it as it is (None: not there), on the very state of the
+    /// table that was read. Properties alone carry no requirement: such a commit sent late takes off or puts back a mark
+    /// another server has changed since. So a snapshot is made with nothing new in it, in the same commit, and that is
+    /// accepted only on the snapshot read ([`Store::end_passes`]). A try whose answer was lost is read for: the mark as
+    /// wanted, it is done; else it is tried on the table as it is now, and once one lands no earlier one can.
+    async fn change_mark(
+        &self,
+        ident: &TableIdent,
+        key: &str,
+        to: impl Fn(Option<&str>) -> Option<String>,
+    ) -> Result<()> {
+        for attempt in 0u32.. {
+            self.check_fence()?;
+            let table = self.load_fresh(ident).await?;
+            let is = table.metadata().properties().get(key).map(String::as_str);
+            let wanted = to(is);
+            if wanted.as_deref() == is {
+                return Ok(());
+            }
+            let tx = Transaction::new(&table);
+            let tx = tx
+                .fast_append()
+                .with_check_duplicate(false)
+                .set_snapshot_properties(HashMap::from([(MARK_PROP.to_string(), key.to_string())]))
+                .apply(tx)?;
+            let action = tx.update_table_properties();
+            let action = match wanted {
+                Some(v) => action.set(key.into(), v),
+                None => action.remove(key.into()),
+            };
+            let catalog = self.catalog();
+            let pinned = crate::PinnedCatalog::of(&*catalog, table.clone());
+            let e = match action.apply(tx)?.commit(&pinned).await {
+                Ok(_) => return Ok(()),
+                Err(e) => anyhow::Error::from(e),
+            };
+            let again = crate::is_commit_conflict(&e)
+                || crate::is_transient(&e)
+                || crate::commit_state_unknown(&e);
+            if attempt >= 50 || !again {
+                return Err(e).with_context(|| format!("change {key} of {ident}"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(
+                50 + (uuid::Uuid::new_v4().as_u128() % 100) as u64,
+            ))
+            .await;
+        }
+        unreachable!()
+    }
+
+    /// Take the sweep mark off `ident` where it names the sweep file `ours` says: a later rewrite's stays. Answers
+    /// whether it is off. On a catalog that takes no snapshot with nothing new in it it goes as a property alone. Where
+    /// that can't be found out now ([`Store::ends_rewrites`]) it stays for the next sweep, unless it `must` go: what it
+    /// says to delete is to be kept.
+    async fn swept(
+        &self,
+        ident: &TableIdent,
+        ours: impl Fn(&str) -> bool,
+        must: bool,
+    ) -> Result<bool> {
+        // The check's own table, which no other server writes to: the answer is what it is there to find.
+        let ends = match ident.name().starts_with(PROBE_PREFIX) {
+            true => Some(false),
+            false => self.ends_rewrites().await,
+        };
+        match ends {
+            Some(true) => {
+                let kept = |is: Option<&str>| is.filter(|is| !ours(is)).map(str::to_string);
+                self.change_mark(ident, SWEEP_PROP, kept).await?;
+            }
+            None if !must => {
+                eprintln!("memstore: the sweep mark of {ident} was left for the next sweep");
+                return Ok(false);
+            }
+            _ => {
+                let props = self.props_of(ident).await?;
+                if props.get(SWEEP_PROP).is_some_and(|s| ours(s)) {
+                    self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
+                        .await?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// `why` the rewrite `id` of `ident` doesn't hold what it should, as an error: what it replaced is kept, its sweep
+    /// mark taken off so no sweep deletes that. Said in the log first, and again if the mark couldn't be.
+    async fn kept_replaced(&self, ident: &TableIdent, id: &str, why: String) -> anyhow::Error {
+        eprintln!("memstore: {why}");
+        match self.swept(ident, |s| s.contains(id), true).await {
+            Ok(_) => anyhow::anyhow!(why),
+            Err(e) => {
+                let left = format!(
+                    "{why}. BUT the mark {SWEEP_PROP} of {ident} is still there, and the next sweep deletes what was \
+                     replaced: remove it first ({e:#})"
+                );
+                eprintln!("memstore: {left}");
+                anyhow::anyhow!(left)
+            }
+        }
+    }
+
     /// Set a pass's pending name `key` to `at`, only if the table still holds it: false (nothing set) once a sweep
     /// took the pass for dead.
     async fn refresh_pending(&self, ident: &TableIdent, key: &str, at: &str) -> Result<bool> {
@@ -2457,12 +2562,9 @@ impl Store {
             n += paths.len();
             delete_files(&io, paths.iter().map(String::as_str)).await?;
         }
-        let table = self.load_fresh(ident).await?;
-        if table.metadata().properties().get(SWEEP_PROP) == Some(&sweep) {
-            self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
-                .await?;
+        if self.swept(ident, |s| s == sweep, false).await? {
+            let _ = io.delete(&sweep).await;
         }
-        let _ = io.delete(&sweep).await;
         Ok(n)
     }
 
@@ -2561,24 +2663,39 @@ impl Store {
             }
             let _ = table.file_io().delete_prefix(&loc).await;
         }
-        let ends = matches!(result, Ok(true));
-        self.dir
-            .ends_rewrites
-            .store(ends, std::sync::atomic::Ordering::Relaxed);
-        result.map_err(|(step, e)| busy_or_refused(step, e))
+        self.dir.ends_rewrites.lock().unwrap().0 = result.as_ref().ok().copied().flatten();
+        result
+            .map(|ends| ends == Some(true))
+            .map_err(|(step, e)| busy_or_refused(step, e))
     }
 
     /// Whether this server's last [`Store::check_rewrites`] found that the catalog can end a rewrite.
     fn can_end_rewrites(&self) -> bool {
-        self.dir
-            .ends_rewrites
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.dir.ends_rewrites.lock().unwrap().0 == Some(true)
+    }
+
+    /// Whether the catalog can end a rewrite, checked now where this server's last check didn't tell, or none was made
+    /// since it started. None: it can't be told now, and isn't asked again for [`ENDS_ASK_AGAIN`]: the check tries for
+    /// over a minute, for each table of a window. Boxed: the check rewrites a table itself.
+    fn ends_rewrites(&self) -> futures::future::BoxFuture<'_, Option<bool>> {
+        Box::pin(async move {
+            let (known, asked) = *self.dir.ends_rewrites.lock().unwrap();
+            if known.is_some() || asked.is_some_and(|at| at.elapsed() < ENDS_ASK_AGAIN) {
+                return known;
+            }
+            if let Err(e) = self.check_rewrites().await {
+                eprintln!("memstore: whether this catalog can end a rewrite wasn't told: {e:#}");
+            }
+            let mut ends = self.dir.ends_rewrites.lock().unwrap();
+            ends.1 = Some(std::time::Instant::now());
+            ends.0
+        })
     }
 
     async fn probe_rewrite(
         &self,
         ident: &TableIdent,
-    ) -> std::result::Result<bool, (&'static str, anyhow::Error)> {
+    ) -> std::result::Result<Option<bool>, (&'static str, anyhow::Error)> {
         fn at<E: Into<anyhow::Error>>(
             step: &'static str,
         ) -> impl Fn(E) -> (&'static str, anyhow::Error) {
@@ -2672,7 +2789,10 @@ impl Store {
             .purge_table(ident)
             .await
             .map_err(at("drop a table with purge"))?;
-        Ok(ends.is_ok())
+        Ok(match &ends {
+            Err(e) if crate::is_transient(e) => None,
+            e => Some(e.is_ok()),
+        })
     }
 
     /// Commits nothing new on `table`, the probe's as rewritten, reads it back, and commits the same again on the

@@ -787,7 +787,7 @@ async fn delete_unnamed(
     if let Some(scope) = scope
         && !done.due_done.is_empty()
     {
-        let names: Vec<&str> = done.due_done.iter().map(|t| t.name()).collect();
+        let names: Vec<&str> = done.due_done.iter().map(|(t, _)| t.name()).collect();
         let detail = format!(
             "clean-up after a forget or a purge finished: no data file or manifest from before it is left that {} doesn't name",
             names.join(", ")
@@ -797,8 +797,8 @@ async fn delete_unnamed(
             return Some(v);
         }
     }
-    for ident in &done.due_done {
-        if let Err(e) = store.cleared_due(ident).await {
+    for (ident, at) in &done.due_done {
+        if let Err(e) = store.cleared_due(ident, *at).await {
             v["mark_error"] = json!(super::writer::redacted(&e));
         }
     }

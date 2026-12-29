@@ -7612,8 +7612,9 @@ struct DirState {
     writes: tokio::sync::Mutex<()>,
     /// Changes covered by the newest snapshot this server knows of.
     snapshot_events: std::sync::atomic::AtomicU64,
-    /// What [`Store::check_rewrites`] last answered on this server, false until then.
-    ends_rewrites: std::sync::atomic::AtomicBool,
+    /// Whether the catalog can end a rewrite, as [`Store::check_rewrites`] last found on this server. None until then,
+    /// or where it couldn't tell; with when a sweep last asked ([`Store::ends_rewrites`]).
+    ends_rewrites: std::sync::Mutex<(Option<bool>, Option<Instant>)>,
     /// Load latency, commit retries, and whether the log holds a change this engine can't read.
     metrics: metrics::DirMetrics,
     /// The key snapshots are sealed with and checked against (`AMPUP_MEMORY_SECRET_KEY`, or the server's own:
