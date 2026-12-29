@@ -144,9 +144,7 @@ pub(super) async fn notify(state: Arc<State>, org: String, user: String) {
                 .collect()
         })
         .unwrap_or_default();
-    let how = format!(
-        "ampup-memory invite --org {org} --email {user} (or ampup-memory decline --org {org} --email {user})"
-    );
+    let how = format!("ampup-memory requests --org {org}");
     if admins.is_empty() {
         eprintln!(
             "join request: {user} asked to join {org}, which has no admin with an email address to tell: {how}"

@@ -7,12 +7,13 @@
 /// the modules, so it is every module's `eprintln!`.
 macro_rules! eprintln {
     () => { ::std::eprintln!() };
-    ($($t:tt)+) => {
+    ($($t:tt)+) => {{
+        let line = $crate::log_user::scrub(&::std::format!($($t)+)).into_owned();
         match $crate::log_org::current() {
-            Some(org) => ::std::eprintln!("org={org} {}", ::std::format_args!($($t)+)),
-            None => ::std::eprintln!($($t)+),
+            Some(org) => ::std::eprintln!("org={org} {line}"),
+            None => ::std::eprintln!("{line}"),
         }
-    };
+    }};
 }
 
 #[cfg(not(any(feature = "ort-static", feature = "ort-dynamic")))]
@@ -40,6 +41,7 @@ pub mod governance;
 pub mod limits;
 pub mod loads;
 pub mod log_org;
+pub mod log_user;
 pub mod metrics;
 pub mod offboard;
 pub mod origin;

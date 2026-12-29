@@ -112,6 +112,7 @@ arcstr = { version = "1.2", default-features = false }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
+hmac = "0.13"
 tokio = { version = "1.53.2", features = ["full"] }
 # Registers memstore's own Iceberg storage (crates/memstore-core/src/platform.rs); the version iceberg already builds.
 typetag = "0.2.23"

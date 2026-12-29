@@ -24,6 +24,11 @@ impl std::fmt::Debug for SecretKey {
 }
 
 impl SecretKey {
+    /// The raw 32-byte key material.
+    pub(crate) fn raw_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
     /// 32 bytes as base64 (standard or URL-safe, padded or not) or 64 hex digits.
     pub fn parse(s: &str) -> Result<Self> {
         let s = s.trim();

@@ -437,6 +437,7 @@ settings! {
     AUDIT_SINK_TOKEN = "AMPUP_MEMORY_AUDIT_SINK_TOKEN": String, TEXT, None, secret, "The bearer token sent to an https audit sink.";
     MAX_EPISODES = "AMPUP_MEMORY_MAX_EPISODES": u64, positive(), None, plain, "The most episodes this deployment holds, across every org and team; unset, no cap.";
     LOG_FILE = "AMPUP_MEMORY_LOG_FILE": String, TEXT, None, plain, "The file the process writes its output to, capped; unset, stdout and stderr.";
+    LOG_USER_IDS = "AMPUP_MEMORY_LOG_USER_IDS": bool, SWITCH, Some(false), plain, "Log full user and admin IDs instead of masked labels (for debugging).";
     // What the deployment tells its control plane, and what model calls are traced to.
     DEPLOYMENT_CREDENTIAL = "AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL": String, TEXT, None, plain, "The file enrolling the deployment wrote, by which it reports to its control plane; unset, it reports nothing.";
     TELEMETRY = "AMPUP_MEMORY_TELEMETRY": bool, SWITCH, Some(true), plain, "Report counts and conditions to the control plane, where there is a deployment credential.";
