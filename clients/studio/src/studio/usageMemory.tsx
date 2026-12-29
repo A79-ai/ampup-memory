@@ -725,8 +725,8 @@ function Leaders({ rows, unit, more }: { more?: { href: string; say: string }; r
 }
 
 /** The panel a figure opens in, over the Overview's right side as a trace opens beside its list, the table still in
- * view: closed by its button or Escape. */
-export function MetricPanel({ label, onClose, children }: { label: string; onClose: () => void; children: React.ReactNode }) {
+ * view: closed by its button or Escape. `tools` are more buttons beside that one. */
+export function MetricPanel({ label, tools, onClose, children }: { label?: string; tools?: React.ReactNode; onClose: () => void; children: React.ReactNode }) {
   useEffect(() => {
     const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     document.addEventListener("keydown", esc);
@@ -735,7 +735,8 @@ export function MetricPanel({ label, onClose, children }: { label: string; onClo
   return (
     <aside className="tov-panel" aria-label="Metric details">
       <div className="tov-panel-bar">
-        <span className="ap-muted ap-small">{label}</span>
+        {label && <span className="ap-muted ap-small">{label}</span>}
+        {tools}
         <button type="button" className="tov-panel-x" aria-label="Close" title="Close" onClick={onClose}>
           ×
         </button>

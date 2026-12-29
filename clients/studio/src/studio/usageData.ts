@@ -133,6 +133,8 @@ export type Book = {
   scripts: number;
   /** The folders "Other folders" stands for. */
   folders: string[];
+  /** Which of `names` a session's repo and agent are, as the server lists it; none for one nothing here counts. */
+  placeOf: (repo?: string | null, harness?: string | null) => { repo: number; harness: number } | null;
 };
 
 export const sum = <T>(xs: T[], f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0);
@@ -287,6 +289,10 @@ export function bookOf(all: Answer): Book {
     names: { model: model.names, repo: repo.names, harness: harness.names.filter((n) => all.harnesses.some((h, i) => !scripts.has(i) && agentName(h) === n)) },
     scripts: sum(all.people, (p) => p.sessions) - sum(a.people, (p) => p.sessions),
     folders: [...passing],
+    placeOf: (r, h) => {
+      const at = a.harnesses.indexOf(h ?? "");
+      return scripts.has(at) ? null : { repo: repo.to[a.repos.indexOf(r ?? "")] ?? -1, harness: harness.to[at] ?? -1 };
+    },
     people: a.people.map((p, i) => ({
       user: p.user,
       name: names[i]!,
@@ -354,6 +360,8 @@ const kept = (c: Cell, f: Filter) =>
 
 export const amount = (u: Use, unit: Unit) => (unit === "spend" ? (u.cost ?? 0) : u.tokens);
 export const useOf = (p: Person, f: Filter) => p.use.filter((c) => kept(c, f));
+/** Its sessions, which no model splits. */
+export const runsOf = (p: Person, f: Filter) => p.runs.filter((r) => kept(r, f));
 export const total = (ps: Person[], f: Filter, unit: Unit) => sum(ps, (p) => sum(useOf(p, f), (c) => amount(c, unit)));
 /** The share of the tokens whose model has no list price: spend leaves it out. */
 export function unpriced(ps: Person[], f: Filter): number {
@@ -412,6 +420,12 @@ export function comparable(now: ReturnType<typeof counting>, was: ReturnType<typ
 
 /** The agent of a pull request GitHub knows of and no session does: none of the answer's, so no agent's view has it. */
 const NO_AGENT = -1;
+/** Some people's pull requests in the view: one that several of them touched is one, the first of them's. */
+export function prsIn(ps: Person[], f: Filter): (PrCell & { person: number })[] {
+  const by = new Map<number, PrCell & { person: number }>();
+  if (!prsUnsplit(ps, f)) for (const p of ps) for (const r of p.prs) if (kept(r, f)) by.set(r.id, { ...r, person: by.get(r.id)?.person ?? p.i });
+  return [...by.values()];
+}
 /** Whether the view is one agent's while some of its pull requests can't be told by agent: counts of them would be short. */
 export const prsUnsplit = (ps: Person[], f: Filter) => f.harness != null && ps.some((p) => p.prs.some((x) => x.harness === NO_AGENT));
 
@@ -433,11 +447,7 @@ export function sideOf(name: string, ps: Person[], f: Filter, b: Book): Side {
   // A session can use several models, so how it went is never split by one.
   const { model: _, ...all } = f;
   const runs = ps.flatMap((p) => p.runs.filter((r) => kept(r, all)));
-  // A pull request two of them touched is one.
-  const prsOf = (xs: Person[]) => [
-    ...new Map(xs.flatMap((p) => p.prs.filter((r) => kept(r, all)).map((r) => [r.id, r] as const))).values(),
-  ];
-  const prs = prsUnsplit(ps, all) ? [] : prsOf(ps);
+  const prs = prsIn(ps, all);
   const merged = prs.filter((p) => p.merged).length;
   const settled = prs.filter((p) => p.state !== "open");
   const ci = prs.filter((p) => p.ci_green != null);
@@ -449,7 +459,7 @@ export function sideOf(name: string, ps: Person[], f: Filter, b: Book): Side {
       return c.known >= c.sessions * KNOWN_MIN && unpriced([p], all) <= UNPRICED_MAX && total([p], all, "spend") > 0;
     },
   );
-  const pricedMerged = prsUnsplit(ps, all) ? 0 : prsOf(priced).filter((r) => r.merged).length;
+  const pricedMerged = prsUnsplit(ps, all) ? 0 : prsIn(priced, all).filter((r) => r.merged).length;
   const facts: Record<Fact, number> = {
     sessions: sum(runs, (r) => r.sessions),
     sessions_with_outcome: sum(runs, (r) => r.withOutcome),

@@ -1,19 +1,27 @@
-// How the work went, in full: the panel "Went well" and "PRs merged" open in from Usage's top card (TeamUsage.tsx). Each
-// has its trend, who and which repositories are behind it, and what to open next: the sessions that went wrong, or the
-// pull requests undone. The counts are the page's own answer (usageData.ts), so they follow its period and filters; the
-// lists are read for the panel, over all the period's sessions.
-import { useEffect, useMemo, useState } from "react";
+// How the work went, in full: the panel "Sessions", "Went well" and "PRs merged" open in from Usage (TeamUsage.tsx), one
+// layout for the three: the figure, its days split by person, repo or agent, what is behind it, everyone's own, and the
+// counts it is worked out from. All of it is the page's own answer (usageData.ts), so it follows the page's period and
+// filters; only Went well reads more for the panel: the sessions behind its figure.
+import { useEffect, useMemo, useRef, useState } from "react";
 import { browse } from "../memory/api";
 import { ago, when } from "../memory/format";
+import { InfoTip } from "../memory/InfoTip";
 import type { Selection } from "../memory/types";
-import { n0, dayName, metric, pc } from "./usageCharts";
-import { RATE_MIN, prsUnsplit, sideOf, usageLink, type Book, type Filter, type Side, type View } from "./usageData";
-import { Dash, MetricPanel, PartsTable, Table, TrendChart } from "./usageMemory";
+import { WentChip } from "./sessionTable";
+import { redact } from "./traceTable";
+import type { AgentRow, Totals } from "./traceStats";
+import { countsOf, DayChart, Face, metric, n0, pc, Ranked, type Bar } from "./usageCharts";
+import { prsIn, prsUnsplit, RATE_MIN, runsOf, usageLink, type Book, type Filter, type Side, type View } from "./usageData";
+import { MetricPanel, PartsTable, Table } from "./usageMemory";
 
-export type Work = "well" | "merged";
+/** The panels, in the order its arrows step through them. */
+const WORKS = ["sessions", "well", "merged"] as const;
+export type Work = (typeof WORKS)[number];
+export const isWork = (id: string): id is Work => (WORKS as readonly string[]).includes(id);
 
 /** What PRs merged counts where the pull requests are GitHub's. */
 export const MERGED_GITHUB = "Pull requests these people wrote that were merged, with an agent or without.";
+const MERGED = "Pull requests merged that an agent session opened or pushed to. One that several sessions touched counts once.";
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const traceOf = (id: string) => `#/sessions?${new URLSearchParams({ show: "all", open: id })}`;
@@ -57,75 +65,176 @@ export const UndoneList = ({ b, rows }: { b: Book; rows: Undone[] }) => (
   </ul>
 );
 
-/* ---------- Sessions that went wrong ---------- */
+/* ---------- Worth a look ---------- */
 
-const WRONG = 10;
-type Wrong = { id: string; title: string; asked_at: number; user?: string; repo?: string | null };
+/** Something well outside the rest of the team's, and what to do about it; `of`, the panel it is about. */
+export type Look = { tone: "bad" | "warn"; big: string; title: string; text: string; act: string; go: () => void; of?: Work };
+export const LookList = ({ looks }: { looks: Look[] }) => (
+  <ul className="tu-looks">
+    {looks.map((w) => (
+      <li key={w.title}>
+        <button type="button" onClick={w.go}>
+          <b className={`tu-${w.tone}`}>{w.big}</b>
+          <span>
+            <strong>{w.title}</strong>
+            <span>{w.text}</span>
+            <em>{w.act} →</em>
+          </span>
+        </button>
+      </li>
+    ))}
+  </ul>
+);
 
-/** The newest sessions that went wrong, each opening its trace. */
-function WentWrong({ sel, b, days }: { sel: Selection; b: Book; days: number }) {
-  const [got, setGot] = useState<{ days: number; rows?: Wrong[]; more?: boolean } | null>(null);
+/* ---------- The sessions behind Went well ---------- */
+
+const OUTCOMES = [
+  ["went_well", "Went well", true],
+  ["went_wrong", "Went wrong", false],
+  ["none", "No outcome yet", null],
+] as const;
+type Outcome = (typeof OUTCOMES)[number][0];
+/** How many of them show at first, and how many more each time. */
+const SHOWN = 8;
+
+/** The newest sessions of one outcome, each with what settled it; `counts`, how many of each the panel counts. An org
+ * admin's alone, as the server lists everyone's to no one else. */
+function Behind({ sel, b, f, days, counts }: { sel: Selection; b: Book; f: Filter; days: number; counts: Record<Outcome, number> }) {
+  const [outcome, setOutcome] = useState<Outcome>("went_well");
+  const [most, setMost] = useState(SHOWN);
   const [n, setN] = useState(0);
+  // The server narrows by neither repo nor every name of an agent, so a narrowed list is picked from its largest page.
+  const narrowed = f.repo != null || f.harness != null;
+  const limit = narrowed ? 200 : 50;
+  const key = `${days} ${outcome} ${limit}`;
+  const [got, setGot] = useState<{ key: string; sel: Selection; rows?: AgentRow[]; all?: number } | null>(null);
   useEffect(() => {
     let live = true;
-    browse<{ of?: string; rows: Wrong[]; next: string | null }>(
-      { op: "agent_sessions", whose: "all", days, outcome: "went_wrong", automated: false, limit: WRONG },
-      sel,
-    ).then(
-      // A server from before `whose` lists the reader's own, whatever was asked.
-      (a) => live && setGot(a.of === "everyone" ? { days, rows: a.rows, more: !!a.next } : { days }),
-      () => live && setGot({ days }),
+    browse<{ of?: string; rows: AgentRow[]; totals: Totals }>({ op: "agent_sessions", whose: "all", days, limit, automated: false, outcome }, sel).then(
+      (a) => live && setGot({ key, sel, ...(a.of === "everyone" && { rows: a.rows, all: a.totals.sessions }) }),
+      () => live && setGot({ key, sel }),
     );
     return () => {
       live = false;
     };
-  }, [sel, days, n]);
-  if (got?.days !== days) return <p className="tu-none">Reading the sessions…</p>;
-  if (!got.rows)
-    return (
-      <p className="tu-none">
-        The sessions couldn&apos;t be read.{" "}
-        <button type="button" className="tu-link tu-under" onClick={() => setN(n + 1)}>
-          Try again
-        </button>
-      </p>
-    );
-  if (!got.rows.length) return <p className="tu-none">None went wrong in this period.</p>;
+  }, [sel, days, limit, outcome, key, n]);
+  const read = got?.key === key && got.sel === sel ? got : null;
+  const rows = read?.rows?.filter((r) => {
+    const at = b.placeOf(r.repo, r.harness);
+    return at && (f.repo == null || at.repo === f.repo) && (f.harness == null || at.harness === f.harness);
+  });
+  const shown = rows?.slice(0, most) ?? [];
+  const [, name, went] = OUTCOMES.find(([o]) => o === outcome)!;
   return (
     <>
-      <ul className="tu-undone tu-wrong">
-        {got.rows.map((r) => (
-          <li key={r.id}>
-            <a href={traceOf(r.id)}>
-              <b>{r.title || "(no request)"}</b>
-              <span>{r.repo?.split("/").pop() ?? ""}</span>
-              <span>{r.user ? nameOf(b, r.user) : ""}</span>
-              <time title={when(r.asked_at)}>{ago(r.asked_at)}</time>
-            </a>
-          </li>
+      <div className="tu-wd-h">
+        <h3>The sessions behind it</h3>
+        {shown.length > 0 && (
+          <small>
+            {n0(shown.length)} of {n0(counts[outcome])} shown, newest first
+          </small>
+        )}
+      </div>
+      <p className="tu-wd-note">
+        What became of a session&apos;s pull requests settles it first, then the person&apos;s rating, then how they answered its requests.
+      </p>
+      <div className="tu-wd-pick" role="group" aria-label="Show sessions by outcome">
+        {OUTCOMES.map(([o, label]) => (
+          <button
+            key={o}
+            type="button"
+            aria-pressed={o === outcome}
+            onClick={() => {
+              setOutcome(o);
+              setMost(SHOWN);
+            }}
+          >
+            <i className={`tu-wd-${o}`} />
+            {label} <b>{n0(counts[o])}</b>
+          </button>
         ))}
-      </ul>
-      {got.more && (
-        <a className="tu-all" href={`#/sessions?${new URLSearchParams({ show: "all", outcome: "went_wrong", days: String(days) })}`}>
-          See them all in Traces
-        </a>
+      </div>
+      {!read ? (
+        <p className="tu-none">Reading the sessions…</p>
+      ) : !rows ? (
+        <p className="tu-none">
+          The sessions couldn&apos;t be read.{" "}
+          <button
+            type="button"
+            className="tu-link tu-under"
+            onClick={() => {
+              setGot(null);
+              setN(n + 1);
+            }}
+          >
+            Try again
+          </button>
+        </p>
+      ) : !rows.length ? (
+        <p className="tu-none">{counts[outcome] ? (outcome === "none" ? "They are all still running." : "None of the newest sessions are in this view.") : "None in this period."}</p>
+      ) : (
+        <div className="tu-wd-behind">
+          <Table
+            label={`Sessions: ${name}`}
+            sort=""
+            rows={shown}
+            rowKey={(r) => r.id}
+            onRow={(r) => {
+              location.hash = traceOf(r.id);
+            }}
+            cols={[
+              {
+                id: "t",
+                head: "Session",
+                cell: (r) => (
+                  <a href={traceOf(r.id)} title={redact(r.title)} onClick={(e) => e.stopPropagation()}>
+                    {redact(r.title || "(no request)")}
+                  </a>
+                ),
+              },
+              { id: "p", head: "Person", cell: (r) => nameOf(b, r.user ?? "") },
+              { id: "w", head: "When", cell: (r) => <time title={when(r.asked_at)}>{ago(r.asked_at)}</time> },
+              { id: "o", head: "Outcome", cell: () => (went == null ? "None yet" : <WentChip went={went} />) },
+              { id: "b", head: "Settled by", cell: (r) => <small>{r.outcome_by ? r.outcome_by[0]!.toUpperCase() + r.outcome_by.slice(1) : "Not settled yet"}</small> },
+            ]}
+          />
+        </div>
       )}
+      {outcome === "none" && shown.length > 0 && <p className="tu-wd-note">Sessions still running count here but aren&apos;t listed.</p>}
+      {narrowed
+        ? rows &&
+          rows.length > most && (
+            <button type="button" className="tu-wd-link" onClick={() => setMost(most + SHOWN)}>
+              Show more
+            </button>
+          )
+        : !!read?.all && (
+            <a className="tu-wd-link" href={`#/sessions?${new URLSearchParams({ show: "all", outcome, days: String(days) })}`}>
+              Show all {n0(read.all)} in Traces
+            </a>
+          )}
     </>
   );
 }
 
 /* ---------- The panel ---------- */
 
-/** The window in equal steps, oldest first: its days, or for a longer one every five, as a week would leave a short
- * step at one end that reads as a drop. */
-function stepsOf(days: number): { size: number; steps: { from: number; to: number }[] } {
-  const size = days <= 14 ? 1 : 5;
-  const steps: { from: number; to: number }[] = [];
-  for (let to = days; to > 0; to -= size) steps.unshift({ from: Math.max(0, to - size), to });
-  return { size, steps };
-}
+type By = "person" | "repo" | "harness";
+const BYS: [By, string][] = [
+  ["person", "Person"],
+  ["repo", "Repo"],
+  ["harness", "Agent"],
+];
+/** A day's sessions of one person in one repo and agent, or one pull request: what the panel counts (`v`), and for a rate,
+ * of how many. */
+type Cell = { day: number; person: number; repo: number; harness: number; v: number; of: number };
+const add = (xs: Cell[], k: "v" | "of") => xs.reduce((a, x) => a + x[k], 0);
 
-type Line = { key: string; name: string; s: Side; href?: string; go?: () => void };
+const Chevron = ({ d }: { d: string }) => (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d={d} />
+  </svg>
+);
 
 export function WorkDetail({
   id,
@@ -136,7 +245,9 @@ export function WorkDetail({
   v,
   now,
   was,
-  onClose,
+  looks,
+  kinds,
+  onOpen,
 }: {
   id: Work;
   sel: Selection;
@@ -147,225 +258,283 @@ export function WorkDetail({
   now: Side;
   /** The period before, where it can be told. */
   was?: Side;
-  onClose: () => void;
+  looks: Look[];
+  kinds: Bar[];
+  /** Another of the panels, or none. */
+  onOpen: (id: Work | null) => void;
 }) {
+  const [by, setBy] = useState<By>("person");
+  const top = useRef<HTMLElement>(null);
+  useEffect(() => {
+    top.current?.closest(".tov-panel")?.scrollTo(0, 0);
+  }, [id]);
   const well = id === "well";
-  const m = metric("well");
-  const unsplit = !well && prsUnsplit(b.people, f);
-  // GitHub's are each closed pull request on the day it closed; else they are the sessions', on the day the first began.
+  const merged = id === "merged";
+  const unsplit = merged && prsUnsplit(b.people, f);
+  // GitHub's are each closed pull request, under who wrote it; else they are the sessions', open ones too.
   const github = b.prsFrom === "github";
-  const { size, steps } = useMemo(() => stepsOf(b.days), [b.days]);
-  const points = useMemo(
-    () => steps.map((x) => ({ ...x, s: sideOf("", b.people, { ...f, from: x.from, to: x.to }, b) })),
-    [steps, b, f],
-  );
-  const people = useMemo<Line[]>(
-    () => b.people.map((p) => ({ key: p.user, name: p.name, s: sideOf(p.name, [p], f, b), href: usageLink(p.user) })),
-    [b, f],
-  );
-  const repos = useMemo<Line[]>(
+  const prs = useMemo(() => prsIn(b.people, f), [b, f]);
+  const cells = useMemo<Cell[]>(
     () =>
-      b.names.repo.flatMap((name, i) =>
-        f.repo != null && f.repo !== i ? [] : [{ key: name, name, s: sideOf(name, b.people, { ...f, repo: i }, b), go: () => v.narrow("repo", name) }],
-      ),
-    [b, f, v],
+      merged
+        ? prs.map((r) => ({ ...r, v: r.merged ? 1 : 0, of: 1 }))
+        : b.people.flatMap((p) => runsOf(p, f).map((r) => ({ day: r.day, person: p.i, repo: r.repo, harness: r.harness, v: well ? r.wentWell : r.sessions, of: r.withOutcome }))),
+    [b, f, merged, well, prs],
   );
-  const undone = useUndone(sel, b, v.days);
+  const name = (c: Cell, d: By) => (d === "person" ? b.people[c.person]!.name : (b.names[d][c[d]] ?? "No agent known"));
+  const t = now.facts!;
+  const t0 = was?.facts;
+  const rate = (a: number, of: number) => (of >= RATE_MIN ? a / of : null);
+  const r = rate(t.sessions_went_well, t.sessions_with_outcome);
+  const people = new Set(cells.filter((c) => c.v).map((c) => c.person)).size;
 
-  const facts = (s: Side) => {
-    const x = s.facts!;
-    return {
-      of: x.sessions_with_outcome,
-      well: x.sessions_went_well,
-      wrong: x.sessions_with_outcome - x.sessions_went_well,
-      merged: x.prs_merged,
-      undone: Math.max(0, x.prs_merged - x.prs_kept),
-      closed: Math.max(0, x.prs_finished - x.prs_merged),
-    };
+  // Against the period before: pull requests counted from GitHub in one and from the sessions in the other don't compare.
+  const change = (() => {
+    if (!t0 || unsplit || (merged && before?.prsFrom !== b.prsFrom)) return null;
+    const r0 = rate(t0.sessions_went_well, t0.sessions_with_outcome);
+    const [x, y] = well ? [r, r0] : merged ? [t.prs_merged, t0.prs_merged] : [t.sessions, t0.sessions];
+    if (x == null || y == null || (!well && !y)) return null;
+    // Between the two rates as they are shown, or 74% to 64% could read as 9 points.
+    const d = well ? Math.round(100 * x) - Math.round(100 * y) : Math.round(100 * (x / y - 1));
+    if (!d) return { say: `Same as the ${v.days} days before`, tone: "" };
+    const size = `${n0(Math.abs(d))}${well ? (Math.abs(d) === 1 ? " point" : " points") : "%"}`;
+    // More sessions is neither good nor bad.
+    return { say: `${d > 0 ? "▲" : "▼"} ${size} on the ${v.days} days before`, tone: id === "sessions" ? "" : d > 0 ? "good" : "bad" };
+  })();
+
+  const each = (d: By) => {
+    const m = new Map<string, Cell[]>();
+    for (const c of cells) m.set(name(c, d), [...(m.get(name(c, d)) ?? []), c]);
+    return [...m];
   };
-  const t = facts(now);
-  // Pull requests counted from GitHub in one period and from the sessions in the other don't compare.
-  const t0 = was && (well || before?.prsFrom === b.prsFrom) ? facts(was) : undefined;
-  const rate = (x: { of: number; well: number }) => (x.of >= RATE_MIN ? x.well / x.of : null);
-  const [r, r0] = [rate(t), t0 ? rate(t0) : null];
-  // Between the two as they are shown, or 74% to 64% could read as 9 points.
-  const moved = well ? (r != null && r0 != null ? Math.round(100 * r) - Math.round(100 * r0) : null) : t0 && !unsplit ? t.merged - t0.merged : null;
-  const change =
-    moved == null
-      ? "—"
-      : moved === 0
-        ? "No change"
-        : `${moved > 0 ? "+" : "−"}${n0(Math.abs(moved))}${well ? ` ${Math.abs(moved) === 1 ? "point" : "points"}` : ""}`;
-  // More merged isn't better work by itself, so only the rate is called good or bad.
-  const tone = !well || !moved ? "" : moved > 0 ? "good" : "bad";
-  const title = well ? m.name : "PRs merged";
-  const span = (x: { from: number; to: number }) => (x.to - x.from === 1 ? dayName(b, x.from) : `${dayName(b, x.from)} – ${dayName(b, x.to - 1)}`);
-  const by = size === 1 ? "day" : `${size} days`;
-  const allSessions = Object.keys(v.on).length > 0 ? `All sessions, ${v.days} days` : `Last ${v.days} days`;
+  const counts = (d: By): Bar[] => each(d).map(([k, xs]) => ({ name: k, v: add(xs, "v") }));
+  const no = t.sessions - t.sessions_with_outcome;
+  const outcomes: [string, number][] = [
+    ["Went well", t.sessions_went_well],
+    ["Went wrong", t.sessions_with_outcome - t.sessions_went_well],
+    ["No outcome yet", no],
+  ];
+  const settled: string[][] = [["With an outcome", n0(t.sessions_with_outcome)], ...outcomes.map(([k, x]) => [k, n0(x)])];
+  const kept = rate(t.prs_kept, t.prs_finished);
+  const s1 = (x: number, one: string, many = `${one}s`) => `${n0(x)} ${x === 1 ? one : many}`;
+  const landed = (state: string) => prs.filter((x) => x.state === state).length;
 
-  const lines = (rows: Line[], head: string) => {
-    const some = rows.filter((x) => (well ? facts(x.s).of : facts(x.s).merged + facts(x.s).closed) > 0);
-    if (!some.length) return <p className="tu-none">Nothing in this view.</p>;
-    const name = {
-      id: "name",
-      head,
-      by: (x: Line) => x.name.toLowerCase(),
-      cell: (x: Line) =>
-        x.href ? (
-          <a className="tu-open-name" href={x.href}>
-            {x.name}
-          </a>
-        ) : (
-          <button type="button" className="tu-open-name" aria-pressed={f.repo != null} title={f.repo != null ? "Show every repo" : `Show ${x.name} alone`} onClick={x.go}>
-            {x.name}
-          </button>
-        ),
-    };
-    const num = (colId: string, colHead: string, of: (x: ReturnType<typeof facts>) => number) => ({
-      id: colId,
-      head: colHead,
-      num: true,
-      by: (x: Line) => of(facts(x.s)),
-      cell: (x: Line) => n0(of(facts(x.s))),
-    });
-    return (
-      <Table<Line>
-        label={`${title} by ${head.toLowerCase()}`}
-        rows={some}
-        sort={well ? "wrong" : "merged"}
-        rowKey={(x) => x.key}
-        cols={
-          well
-            ? [
-                name,
-                num("of", "With an outcome", (x) => x.of),
-                num("wrong", "Went wrong", (x) => x.wrong),
-                {
-                  id: "rate",
-                  head: "Went well",
-                  num: true,
-                  by: (x) => rate(facts(x.s)) ?? -1,
-                  cell: (x) => {
-                    const y = rate(facts(x.s));
-                    return y == null ? <Dash /> : pc(y);
-                  },
-                },
-              ]
-            : [name, num("merged", "Merged", (x) => x.merged), num("undone", "Undone later", (x) => x.undone), num("closed", "Closed unmerged", (x) => x.closed)]
-        }
-      />
-    );
-  };
+  const it = {
+    sessions: {
+      name: "Sessions",
+      says: "Conversations with an agent that a person started. One picked up again later is the same session.",
+      how: `${s1(t.sessions, "session")} by ${s1(people, "person", "people")} in the last ${v.days} days.${b.scripts ? ` Sessions opened by scripts and test runs are left out: ${n0(b.scripts)} in this period, before any filter.` : ""}`,
+      big: n0(t.sessions),
+      sub: `by ${s1(people, "person", "people")}`,
+      chart: "Sessions by day",
+      told: (x: number) => s1(x, "session"),
+      lists: [
+        { name: "Agents", rows: counts("harness") },
+        { name: "Repos", rows: counts("repo") },
+        ...(kinds.length ? [{ name: "Kinds of task", note: `Every session, ${v.days} days`, rows: kinds, most: 9 }] : []),
+      ],
+      value: "Sessions",
+      beside: "Went well",
+      note: "Select a row to open them",
+      counts: [...settled, ...(b.scripts && !Object.keys(v.on).length ? [["Opened by scripts and test runs, not counted", n0(b.scripts)]] : [])],
+    },
+    well: {
+      name: metric("well").name,
+      says: "How often a session's work went well, out of the sessions with an outcome.",
+      how: `${n0(t.sessions_went_well)} of ${s1(t.sessions_with_outcome, "session")} with an outcome went well; ${n0(no)} ${no === 1 ? "has" : "have"} no outcome yet. ${metric("well").how} An AI model reads their replies to tell which. With none of these, a grade from the program that ran the session decides.`,
+      big: r == null ? "Too few" : pc(r),
+      sub: `${n0(t.sessions_went_well)} of ${s1(t.sessions_with_outcome, "session")} with an outcome`,
+      chart: "Sessions that went well, by day",
+      told: (x: number) => `${n0(x)} went well`,
+      lists: [],
+      value: "Went well",
+      beside: "Counted over",
+      note: `Fewer than ${RATE_MIN} with an outcome reads "Too few"`,
+      counts: null,
+    },
+    merged: {
+      name: "PRs merged",
+      says: github ? MERGED_GITHUB : MERGED,
+      how: `${n0(t.prs_merged)} merged of ${n0(prs.length)} ${github ? "merged or closed" : "opened or pushed to"}. ${n0(t.prs_kept)} of the ${n0(t.prs_finished)} merged or closed were kept: not reverted, and not found to break something a later one fixed.${github ? "" : " One that two people touched is counted for the first of them. Each is on the day its first session began, not the day it merged."}`,
+      big: n0(t.prs_merged),
+      sub: kept == null ? "too few to say how many were kept" : `kept, not undone: ${pc(kept)}`,
+      chart: "PRs merged by day",
+      told: (x: number) => `${n0(x)} merged`,
+      lists: [
+        { name: "Repos", rows: counts("repo") },
+        { name: "Agents", rows: counts("harness") },
+      ],
+      value: "PRs merged",
+      beside: "Kept, not undone",
+      note: "Select a row to open them",
+      counts: [
+        ...(github ? [] : [["Opened or pushed to", n0(prs.length)]]),
+        ["Merged", n0(t.prs_merged)],
+        ["Merged or closed", n0(t.prs_finished)],
+        ["Of those, kept and not undone", n0(t.prs_kept)],
+        ["CI green first time", `${n0(t.prs_ci_green)} of ${n0(t.prs_ci_known)} that reported it`],
+        ["Review rounds", `${n0(t.change_requests)} over ${s1(t.prs_reviews_known, "PR")} that reported reviews`],
+        ["Reverted", n0(landed("reverted"))],
+        ["Caused a regression", n0(landed("regression"))],
+      ],
+    },
+  }[id];
+  const lists: { name: string; note?: string; rows: Bar[]; most?: number }[] = it.lists;
 
+  const rows = b.people
+    .map((p) => {
+      const xs = cells.filter((c) => c.person === p.i);
+      const [x, of] = [add(xs, "v"), add(xs, "of")];
+      if (!xs.length) return null;
+      const share = rate(x, of);
+      if (well) return { p, v: share, say: share == null ? "Too few" : pc(share), beside: `${n0(x)} of ${n0(of)} with an outcome` };
+      if (!merged) {
+        const went = rate(runsOf(p, f).reduce((a, q) => a + q.wentWell, 0), of);
+        return { p, v: x, say: n0(x), beside: went == null ? "too few with an outcome" : `${pc(went)} went well` };
+      }
+      const mine = prs.filter((q) => q.person === p.i);
+      const done = mine.filter((q) => q.state !== "open").length;
+      const k = rate(mine.filter((q) => q.state === "merged").length, done);
+      return { p, v: x, say: n0(x), beside: k == null ? `${n0(mine.length)} ${github ? "merged or closed" : "opened"}` : `kept ${pc(k)}` };
+    })
+    .filter((x) => x != null)
+    .sort((x, y) => (y.v ?? -1) - (x.v ?? -1));
+
+  const step = (d: number) => onOpen(WORKS[(WORKS.indexOf(id) + d + WORKS.length) % WORKS.length]!);
+  const mine = Object.keys(v.on).length ? [] : looks.filter((x) => x.of === id);
+  // Went well's people open on their sessions that did, where the reader may list them; the others', on their own page.
+  const linkOf = (user: string) =>
+    well && b.of === "everyone" ? `#/sessions?${new URLSearchParams({ show: "all", user, outcome: "went_well", days: String(v.days) })}` : usageLink(user);
   return (
     <div className="studio ap lr ad trc tu-detail">
-      <MetricPanel label="Did the work land?" onClose={onClose}>
-        <article className="tov-detail">
-          <header className="tr-head">
-            <div className="tr-head-top">
-              <h1 className="tr-title tov-detail-title">{title}</h1>
-              {!!moved && (
-                <div className="tr-head-pills">
-                  <span className={`tov-pill-verdict ${tone}`}>{change}</span>
-                </div>
-              )}
+      <MetricPanel
+        onClose={() => onOpen(null)}
+        tools={
+          <>
+            <InfoTip label="What this is and how it's counted">
+              <span className="tu-how">
+                <b>What it is</b>
+                <span>{it.says}</span>
+                <b>How it&apos;s counted</b>
+                <span>{it.how}</span>
+              </span>
+            </InfoTip>
+            <button type="button" className="tov-panel-x" aria-label="Previous" title="Previous" onClick={() => step(-1)}>
+              <Chevron d="M4 10l4-4 4 4" />
+            </button>
+            <button type="button" className="tov-panel-x" aria-label="Next" title="Next" onClick={() => step(1)}>
+              <Chevron d="M4 6l4 4 4-4" />
+            </button>
+          </>
+        }
+      >
+        <article className="tu-wd" ref={top} aria-label={it.name}>
+          <header>
+            <div className="tu-wd-h">
+              <h2>{it.name}</h2>
+              {change && <span className={`tov-pill-verdict ${change.tone}`}>{change.say}</span>}
             </div>
-            <p className="tr-prompt">{well ? `${m.what} Higher is better.` : github ? MERGED_GITHUB : "Pull requests merged that an agent session opened or pushed to."}</p>
-            <div className="tr-meta">
-              <span>Last {v.days} days</span>
-              {Object.values(v.on).map((name) => (
-                <span key={name}>{name}</span>
-              ))}
-            </div>
-            {f.model != null && <p className="ap-muted ap-small">A session can use several models, so this isn&apos;t split by one.</p>}
+            <p>{it.says}</p>
+            {!unsplit && (
+              <div className="tu-wd-big">
+                <b>{it.big}</b>
+                <span>{it.sub}</span>
+              </div>
+            )}
+            {Object.keys(v.on).length > 0 && <p className="tu-wd-note">Narrowed to {Object.values(v.on).join(", ")}.</p>}
+            {f.model != null && <p className="tu-wd-note">Sessions and pull requests can&apos;t be split by model, so this shows every model.</p>}
           </header>
           {unsplit ? (
-            <p className="tu-none">Some pull requests can&apos;t be told by agent, so they aren&apos;t counted for one alone. Choose all agents to see them.</p>
+            <section>
+              <p className="tu-none">Some pull requests can&apos;t be told by agent, so they aren&apos;t counted for one alone. Choose all agents to see them.</p>
+            </section>
           ) : (
             <>
-              <section className="tr-card" aria-labelledby="tu-w-sum">
-                <div className="tr-card-head">
-                  <h2 id="tu-w-sum">Against the {v.days} days before</h2>
-                </div>
-                <div className="tov-sum">
-                  <div>
-                    <span className="tov-ab-name">Last {v.days} days</span>
-                    <b>{well ? (r == null ? "—" : pc(r)) : n0(t.merged)}</b>
-                    <small className="ap-muted">{well ? `${n0(t.well)} of ${n0(t.of)} sessions with an outcome` : `${n0(t.undone)} undone later`}</small>
-                  </div>
-                  <div>
-                    <span className="tov-ab-name">Before</span>
-                    <b>{!t0 ? "—" : well ? (r0 == null ? "—" : pc(r0)) : n0(t0.merged)}</b>
-                    <small className="ap-muted">
-                      {!t0 ? "Can't be compared" : well ? `${n0(t0.well)} of ${n0(t0.of)} sessions with an outcome` : `${n0(t0.undone)} undone later`}
-                    </small>
-                  </div>
-                  <div className={tone}>
-                    <span className="tov-ab-name">Change</span>
-                    <b>{change}</b>
+              <section>
+                <div className="tu-wd-h">
+                  <h3>{it.chart}</h3>
+                  <div className="tu-wd-by">
+                    By
+                    <div className="ap-seg" role="group" aria-label="Split by">
+                      {BYS.map(([d, label]) => (
+                        <button key={d} type="button" aria-pressed={by === d} className={by === d ? "on" : ""} onClick={() => setBy(d)}>
+                          {label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
+                <DayChart key={id} b={b} series={countsOf(cells.map((c) => ({ day: c.day, name: name(c, by), v: c.v })), b.days)} told={it.told} />
               </section>
-              <section className="tr-card" aria-labelledby="tu-w-trend">
-                <div className="tr-card-head">
-                  <h2 id="tu-w-trend">By {by}</h2>
-                </div>
-                {!well && !github && (
-                  <p className="ap-muted ap-small tov-lede">Each is on the day its first session began, not the day it merged, so the newest can still go up.</p>
-                )}
-                <TrendChart
-                  unit={well ? "% of sessions with an outcome that went well" : "Pull requests merged"}
-                  labels={points.map((x) => dayName(b, x.from))}
-                  show={well ? pc : n0}
-                  of={well ? "sessions" : "finished"}
-                  lines={[
-                    {
-                      name: title,
-                      cls: "served",
-                      values: points.map((x) => (well ? rate(facts(x.s)) : facts(x.s).merged)),
-                      sessions: points.map((x) => (well ? facts(x.s).of : facts(x.s).merged + facts(x.s).closed)),
-                    },
-                  ]}
-                />
-                <PartsTable
-                  head={well ? [size === 1 ? "Day" : "Days", "With an outcome", "Went wrong", "Went well"] : [size === 1 ? "Day" : "Days", "Merged", "Undone later", "Closed unmerged"]}
-                  rows={points.map((x) => {
-                    const y = facts(x.s);
-                    const share = rate(y);
-                    return well
-                      ? [span(x), n0(y.of), n0(y.wrong), share == null ? "—" : pc(share)]
-                      : [span(x), n0(y.merged), n0(y.undone), n0(y.closed)];
-                  })}
-                />
-              </section>
-              <section className="tr-card" aria-labelledby="tu-w-people">
-                <div className="tr-card-head">
-                  <h2 id="tu-w-people">By person</h2>
-                </div>
-                {!well && <p className="ap-muted ap-small tov-lede">A pull request several people worked on counts for each of them, so these can add up to more than the total.</p>}
-                {lines(people, "Person")}
-              </section>
-              <section className="tr-card" aria-labelledby="tu-w-repos">
-                <div className="tr-card-head">
-                  <h2 id="tu-w-repos">By repo</h2>
-                </div>
-                {lines(repos, "Repo")}
-              </section>
-              {b.of === "everyone" && (well || undone.length > 0) && (
-                <section className="tr-card" aria-labelledby="tu-w-list">
-                  <div className="tr-card-head">
-                    <h2 id="tu-w-list">{well ? "Newest sessions that went wrong" : "Reverts and regressions"}</h2>
-                    <span className="tu-aside">{allSessions}</span>
-                  </div>
-                  {well ? <WentWrong sel={sel} b={b} days={v.days} /> : <UndoneList b={b} rows={undone} />}
+              {lists.length > 0 && (
+                <section className="tu-wd-lists">
+                  {lists.map((l) => (
+                    <div key={l.name}>
+                      <div className="tu-wd-h">
+                        <h3>{l.name}</h3>
+                        {l.note && <small>{l.note}</small>}
+                      </div>
+                      <Ranked key={id} rows={l.rows.map((x) => ({ ...x, colour: "var(--muted)" }))} say={n0} most={l.most} />
+                    </div>
+                  ))}
                 </section>
               )}
-              {well && (
-                <section className="tr-card" aria-labelledby="tu-w-how">
-                  <div className="tr-card-head">
-                    <h2 id="tu-w-how">How it&apos;s counted</h2>
-                  </div>
-                  <p className="ap-muted ap-small tov-lede">{m.how}</p>
+              {mine.length > 0 && (
+                <section>
+                  <h3>Worth a look</h3>
+                  <LookList
+                    looks={mine.map((x) => ({
+                      ...x,
+                      go: () => {
+                        onOpen(null);
+                        x.go();
+                      },
+                    }))}
+                  />
+                </section>
+              )}
+              {well && b.of === "everyone" && (
+                <section>
+                  <Behind sel={sel} b={b} f={f} days={v.days} counts={{ went_well: outcomes[0]![1], went_wrong: outcomes[1]![1], none: no }} />
+                </section>
+              )}
+              <section>
+                <div className="tu-wd-h">
+                  <h3>By person</h3>
+                  <small>{it.note}</small>
+                </div>
+                {rows.length ? (
+                  <Table
+                    label={`${it.name} by person`}
+                    sort=""
+                    rows={rows}
+                    rowKey={(x) => x.p.user}
+                    onRow={(x) => {
+                      location.hash = linkOf(x.p.user);
+                    }}
+                    cols={[
+                      {
+                        id: "p",
+                        head: "Person",
+                        cell: (x) => (
+                          <a className="tu-wd-who" href={linkOf(x.p.user)} onClick={(e) => e.stopPropagation()}>
+                            <Face p={x.p} />
+                            {x.p.name}
+                          </a>
+                        ),
+                      },
+                      { id: "v", head: it.value, num: true, cell: (x) => <b className={x.v == null ? "tu-few" : ""}>{x.say}</b> },
+                      { id: "s", head: it.beside, num: true, cell: (x) => <small>{x.beside}</small> },
+                    ]}
+                  />
+                ) : (
+                  <p className="tu-none">Nothing in this view.</p>
+                )}
+              </section>
+              {it.counts && (
+                <section>
+                  <h3>What goes into it</h3>
+                  <PartsTable head={["Count", `Last ${v.days} days`]} rows={it.counts} />
                 </section>
               )}
             </>
