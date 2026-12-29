@@ -27,44 +27,6 @@ const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const traceOf = (id: string) => `#/sessions?${new URLSearchParams({ show: "all", open: id })}`;
 const nameOf = (b: Book, user: string) => b.people.find((p) => same(p.user, user))?.name ?? user.split("@")[0]!;
 
-/* ---------- Reverts and regressions ---------- */
-
-export type Undone = { repo: string; number: number | null; branch?: string | null; kind: "reverted" | "regression"; at: number; by: number | null; user: string; session: string };
-
-/** The newest reverts and regressions: an org admin's, read only where the page already counts some. */
-export function useUndone(sel: Selection, b: Book, days: number): Undone[] {
-  const some = b.of === "everyone" && b.people.some((p) => p.prs.some((r) => r.state === "reverted" || r.state === "regression"));
-  const [got, setGot] = useState<{ days: number; rows: Undone[] } | null>(null);
-  useEffect(() => {
-    if (!some) return;
-    let live = true;
-    browse<{ prs?: { reverts?: Undone[] } | null }>({ op: "agent_sessions", whose: "all", days, limit: 1, automated: false }, sel).then(
-      (a) => live && setGot({ days, rows: a.prs?.reverts ?? [] }),
-      () => live && setGot(null),
-    );
-    return () => {
-      live = false;
-    };
-  }, [some, days, sel]);
-  return some && got?.days === days ? got.rows : [];
-}
-
-/** Each opens the session behind it. */
-export const UndoneList = ({ b, rows }: { b: Book; rows: Undone[] }) => (
-  <ul className="tu-undone">
-    {rows.map((r) => (
-      <li key={`${r.repo}${r.number ?? r.branch}${r.kind}`}>
-        <a href={traceOf(r.session)}>
-          <b>{r.number != null ? `${r.repo}#${r.number}` : `${r.repo} (${r.branch ?? "branch"})`}</b>
-          <span>{r.kind === "reverted" ? `Reverted${r.by != null ? ` by #${r.by}` : ""}` : `Broke something${r.by != null ? `, fixed by #${r.by}` : ""}`}</span>
-          <span>{nameOf(b, r.user)}</span>
-          <time title={when(r.at)}>{ago(r.at)}</time>
-        </a>
-      </li>
-    ))}
-  </ul>
-);
-
 /* ---------- Worth a look ---------- */
 
 /** Something well outside the rest of the team's, and what to do about it; `of`, the panel it is about. */
@@ -96,6 +58,8 @@ const OUTCOMES = [
 type Outcome = (typeof OUTCOMES)[number][0];
 /** How many of them show at first, and how many more each time. */
 const SHOWN = 8;
+/** The most sessions the server lists at once. */
+const READ = 200;
 
 /** The newest sessions of one outcome, each with what settled it; `counts`, how many of each the panel counts. An org
  * admin's alone, as the server lists everyone's to no one else. */
@@ -103,23 +67,23 @@ function Behind({ sel, b, f, days, counts }: { sel: Selection; b: Book; f: Filte
   const [outcome, setOutcome] = useState<Outcome>("went_well");
   const [most, setMost] = useState(SHOWN);
   const [n, setN] = useState(0);
-  // The server narrows by neither repo nor every name of an agent, so a narrowed list is picked from its largest page.
   const narrowed = f.repo != null || f.harness != null;
-  const limit = narrowed ? 200 : 50;
-  const key = `${days} ${outcome} ${limit}`;
-  const [got, setGot] = useState<{ key: string; sel: Selection; rows?: AgentRow[]; all?: number } | null>(null);
+  const [got, setGot] = useState<{ days: number; sel: Selection; rows?: AgentRow[]; whole?: boolean } | null>(null);
+  // The newest of every outcome, picked from here: the server works each outcome's out anew, and has this one from the
+  // page's other reads. It narrows by neither repo nor every name of an agent.
   useEffect(() => {
     let live = true;
-    browse<{ of?: string; rows: AgentRow[]; totals: Totals }>({ op: "agent_sessions", whose: "all", days, limit, automated: false, outcome }, sel).then(
-      (a) => live && setGot({ key, sel, ...(a.of === "everyone" && { rows: a.rows, all: a.totals.sessions }) }),
-      () => live && setGot({ key, sel }),
+    browse<{ of?: string; rows: AgentRow[]; totals: Totals }>({ op: "agent_sessions", whose: "all", days, limit: READ, automated: false }, sel).then(
+      (a) => live && setGot({ days, sel, ...(a.of === "everyone" && { rows: a.rows, whole: a.rows.length >= a.totals.sessions }) }),
+      () => live && setGot({ days, sel }),
     );
     return () => {
       live = false;
     };
-  }, [sel, days, limit, outcome, key, n]);
-  const read = got?.key === key && got.sel === sel ? got : null;
+  }, [sel, days, n]);
+  const read = got?.days === days && got.sel === sel ? got : null;
   const rows = read?.rows?.filter((r) => {
+    if (r.outcome !== outcome || (outcome === "none" && r.running)) return false;
     const at = b.placeOf(r.repo, r.harness);
     return at && (f.repo == null || at.repo === f.repo) && (f.harness == null || at.harness === f.harness);
   });
@@ -171,7 +135,7 @@ function Behind({ sel, b, f, days, counts }: { sel: Selection; b: Book; f: Filte
           </button>
         </p>
       ) : !rows.length ? (
-        <p className="tu-none">{counts[outcome] ? (outcome === "none" ? "They are all still running." : "None of the newest sessions are in this view.") : "None in this period."}</p>
+        <p className="tu-none">{counts[outcome] ? (outcome === "none" && read.whole ? "They are all still running." : `None among the newest ${READ} sessions.`) : "None in this period."}</p>
       ) : (
         <div className="tu-wd-behind">
           <Table
@@ -201,6 +165,9 @@ function Behind({ sel, b, f, days, counts }: { sel: Selection; b: Book; f: Filte
         </div>
       )}
       {outcome === "none" && shown.length > 0 && <p className="tu-wd-note">Sessions still running count here but aren&apos;t listed.</p>}
+      {narrowed && !read?.whole && shown.length > 0 && shown.length === rows!.length && shown.length < counts[outcome] && (
+        <p className="tu-wd-note">Picked from the newest {READ} sessions, so older ones aren&apos;t listed.</p>
+      )}
       {narrowed
         ? rows &&
           rows.length > most && (
@@ -208,9 +175,9 @@ function Behind({ sel, b, f, days, counts }: { sel: Selection; b: Book; f: Filte
               Show more
             </button>
           )
-        : !!read?.all && (
+        : !!rows && counts[outcome] > 0 && !(outcome === "none" && read?.whole && !rows.length) && (
             <a className="tu-wd-link" href={`#/sessions?${new URLSearchParams({ show: "all", outcome, days: String(days) })}`}>
-              Show all {n0(read.all)} in Traces
+              Show all{outcome !== "none" && ` ${n0(counts[outcome])}`} in Traces
             </a>
           )}
     </>

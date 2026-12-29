@@ -163,7 +163,7 @@ function useWorkedOut<T>(key: string, read: () => Promise<T | { working: true }>
 const pct = (a: number, b: number) => `${Math.round((100 * a) / b)}%`;
 const day = (us: number) => new Date(us / 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
-export function Dash() {
+function Dash() {
   return <span className="ap-muted">—</span>;
 }
 
@@ -413,19 +413,16 @@ const spanOf = (step: number, from: number, to: number) => (step === 1 ? day(fro
 
 /** One or two lines over a trend's points on a scale from 0 in round steps, each point's numbers on hover; a point
  * with too few sessions leaves a gap. */
-export function TrendChart({
+function TrendChart({
   unit,
   labels,
   lines,
   show,
-  of = "sessions",
 }: {
   unit: string;
   labels: string[];
   lines: { name: string; cls: string; values: (number | null)[]; sessions: number[] }[];
   show: (v: number) => string;
-  /** What a point's count is of. */
-  of?: string;
 }) {
   const [at, setAt] = useState<number | null>(null);
   const all = lines.flatMap((l) => l.values).filter((v): v is number => v != null);
@@ -522,7 +519,7 @@ export function TrendChart({
               <span key={l.name}>
                 <i className={l.cls} />
                 {l.name}: <b>{l.values[at] != null ? show(l.values[at]!) : "—"}</b>{" "}
-                <span className="ap-muted">({count(l.sessions[at] ?? 0)} {of})</span>
+                <span className="ap-muted">({count(l.sessions[at] ?? 0)} sessions)</span>
               </span>
             ))}
           </span>
@@ -725,12 +722,13 @@ function Leaders({ rows, unit, more }: { more?: { href: string; say: string }; r
 }
 
 /** The panel a figure opens in, over the Overview's right side as a trace opens beside its list, the table still in
- * view: closed by its button or Escape. `tools` are more buttons beside that one. */
+ * view: closed by its button or Escape, which closes a card open in it first. `tools` are more buttons beside that one. */
 export function MetricPanel({ label, tools, onClose, children }: { label?: string; tools?: React.ReactNode; onClose: () => void; children: React.ReactNode }) {
   useEffect(() => {
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    document.addEventListener("keydown", esc);
-    return () => document.removeEventListener("keydown", esc);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector(".tov-panel .hm-pop") && onClose();
+    // Before the card's own listener, which takes it away.
+    document.addEventListener("keydown", esc, true);
+    return () => document.removeEventListener("keydown", esc, true);
   }, [onClose]);
   return (
     <aside className="tov-panel" aria-label="Metric details">

@@ -226,10 +226,6 @@
 .tov-sec {
   padding: 4px var(--lv-in, 24px) 22px;
 }
-.tov-lede {
-  max-width: 80ch;
-  margin: 0 0 10px;
-}
 .tov-scroll {
   overflow-x: auto;
 }
@@ -482,10 +478,6 @@
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-.tov-ab-b {
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
 .tov-good {
   color: var(--tov-good);
   font-weight: 600;
@@ -527,9 +519,6 @@
   margin: 0;
   font-size: 15px;
   font-weight: 600;
-}
-.tov-detail .tr-card .tov-lede {
-  margin: 0;
 }
 .tov-pill-verdict {
   padding: 4px 12px;
@@ -580,9 +569,6 @@
 }
 .tov-sum b.tov-ab-a {
   color: var(--tov-good);
-}
-.tov-sum b.tov-ab-b {
-  color: var(--tov-bad);
 }
 .tov-sum > div.good b {
   color: var(--tov-good);

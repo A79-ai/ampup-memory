@@ -3,6 +3,7 @@
 // `/browse {op: "team_usage"}` (usageData.ts), which answers everyone's to an org's admin while the org shows its
 // people's activity, and the reader's own alone to anyone else.
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { browse } from "../memory/api";
 import { ago, when } from "../memory/format";
 import { useOption } from "../memory/hashOptions";
 import { InfoTip } from "../memory/InfoTip";
@@ -72,7 +73,7 @@ import {
 } from "./usageData";
 import { MemoryWork, TaughtBy, helpShares, isFigure, useContributors, type Contrib } from "./usageMemory";
 import { METRICS, type Metric } from "./usageMetrics";
-import { isWork, LookList, MERGED_GITHUB, UndoneList, useUndone, WorkDetail, type Look } from "./usageWork";
+import { isWork, LookList, MERGED_GITHUB, WorkDetail, type Look } from "./usageWork";
 import { count } from "./traceStats";
 import "./learned.css";
 import "./usage.css";
@@ -1059,13 +1060,39 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
   );
 }
 
-/** The newest reverts and regressions, each opening the session behind it. */
+type Undone = { repo: string; number: number | null; branch?: string | null; kind: "reverted" | "regression"; at: number; by: number | null; user: string; session: string };
+
+/** The newest reverts and regressions, each opening the session behind it: an org admin's, read only where the page
+ * already counts some. */
 function Undone({ sel, b, v }: { sel: Selection; b: Book; v: View }) {
-  const rows = useUndone(sel, b, v.days);
-  if (!rows.length) return null;
+  const some = b.of === "everyone" && b.people.some((p) => p.prs.some((r) => r.state === "reverted" || r.state === "regression"));
+  const [got, setGot] = useState<{ days: number; rows: Undone[] } | null>(null);
+  useEffect(() => {
+    if (!some) return;
+    let live = true;
+    browse<{ prs?: { reverts?: Undone[] } | null }>({ op: "agent_sessions", whose: "all", days: v.days, limit: 1, automated: false }, sel).then(
+      (a) => live && setGot({ days: v.days, rows: a.prs?.reverts ?? [] }),
+      () => live && setGot(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [some, v.days, sel]);
+  if (!some || got?.days !== v.days || !got.rows.length) return null;
   return (
     <Panel title="Reverts and regressions" tip={TIPS.undone} cls="tu-w12" end={<span className="tu-aside">{narrowedBy(v.on) ? `All sessions, ${v.days} days` : "From agent sessions"}</span>}>
-      <UndoneList b={b} rows={rows} />
+      <ul className="tu-undone">
+        {got.rows.map((r) => (
+          <li key={`${r.repo}${r.number ?? r.branch}${r.kind}`}>
+            <a href={`#/sessions?${new URLSearchParams({ show: "all", open: r.session })}`}>
+              <b>{r.number != null ? `${r.repo}#${r.number}` : `${r.repo} (${r.branch ?? "branch"})`}</b>
+              <span>{r.kind === "reverted" ? `Reverted${r.by != null ? ` by #${r.by}` : ""}` : `Broke something${r.by != null ? `, fixed by #${r.by}` : ""}`}</span>
+              <span>{b.people.find((p) => same(p.user, r.user))?.name ?? r.user}</span>
+              <time title={when(r.at)}>{ago(r.at)}</time>
+            </a>
+          </li>
+        ))}
+      </ul>
     </Panel>
   );
 }

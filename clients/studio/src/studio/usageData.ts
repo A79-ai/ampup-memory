@@ -290,7 +290,8 @@ export function bookOf(all: Answer): Book {
     scripts: sum(all.people, (p) => p.sessions) - sum(a.people, (p) => p.sessions),
     folders: [...passing],
     placeOf: (r, h) => {
-      const at = a.harnesses.indexOf(h ?? "");
+      // A session's says how it came too, as `claude-code:backfill` does; the page's names are the agents' alone.
+      const at = a.harnesses.indexOf((h ?? "").split(":")[0]!);
       return scripts.has(at) ? null : { repo: repo.to[a.repos.indexOf(r ?? "")] ?? -1, harness: harness.to[at] ?? -1 };
     },
     people: a.people.map((p, i) => ({
