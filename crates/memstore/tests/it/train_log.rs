@@ -795,6 +795,25 @@ async fn an_acl_narrowed_since_closes_the_export() {
         BTreeSet::from([id.clone()]),
         "shared with everyone when it was read"
     );
+
+    // Two dreams' calls that showed the episode, as they were once kept: an audience in the record, no ACL on the marker.
+    let log = dir.path().join("log/v1/default");
+    let by = std::fs::read_dir(log.join("_by")).unwrap().next().unwrap();
+    let marks = by.unwrap().path().join("episode").join(&id);
+    let dreamt = [("*", "aa01"), ("user:alice", "bb02")];
+    for (audience, call) in dreamt {
+        let at = log.join("dream_sweep").join(&call[..2]).join(call);
+        std::fs::create_dir_all(&at).unwrap();
+        let record = serde_json::json!({"id": call, "role": "dream_sweep", "scope": scope.to_string(),
+            "refs": {"audience": audience, "also_read": [&id]}});
+        std::fs::write(at.join("record.json"), record.to_string()).unwrap();
+        let marker = serde_json::json!({"scope": scope.to_string(), "acl": null});
+        let name = format!("dream_sweep.{call}");
+        std::fs::write(marks.join(name), marker.to_string()).unwrap();
+    }
+    let kept = || dreamt.map(|(_, c)| log.join("dream_sweep").join(&c[..2]).join(c).exists());
+    memstore::train_data::sweep(&store, None).await.unwrap();
+    assert_eq!(kept(), [true, true], "both audiences may read it");
     store
         .change_acl(
             &scope,
@@ -804,6 +823,8 @@ async fn an_acl_narrowed_since_closes_the_export() {
         )
         .await
         .unwrap();
+    memstore::train_data::sweep(&store, None).await.unwrap();
+    assert_eq!(kept(), [false, true], "only alice may read it now");
     let (ids, report) = exported(&store, &scope, false, &file).await;
     assert!(ids.is_empty(), "alice's alone now: {report:?}");
     assert_eq!(report.left_out["read what not every reader may"], 1);

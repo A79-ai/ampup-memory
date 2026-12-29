@@ -907,6 +907,19 @@ impl Markers {
     }
 }
 
+impl Marker {
+    /// Where the call's record is.
+    fn record(&self) -> String {
+        format!(
+            "{RECIPE}/{}/{}/{}/{}/record.json",
+            self.org,
+            self.role,
+            &self.call[..2.min(self.call.len())],
+            self.call
+        )
+    }
+}
+
 /// Removes a call: its directory (record and outcomes) and the marker `m`. The call's other markers, under what else it
 /// read, are left for the sweep, which removes a marker whose call is gone.
 pub async fn purge_call(m: &Marker) -> Result<()> {
@@ -938,15 +951,25 @@ pub async fn purge_call(m: &Marker) -> Result<()> {
 
 /// Whether the call a marker names still has its record.
 pub async fn call_exists(m: &Marker) -> Result<bool> {
-    let sink = sink()?;
-    let rec = format!(
-        "{RECIPE}/{}/{}/{}/{}/record.json",
-        m.org,
-        m.role,
-        &m.call[..2.min(m.call.len())],
-        m.call
-    );
-    Ok(sink.op.exists(&rec).await?)
+    Ok(sink()?.op.exists(&m.record()).await?)
+}
+
+/// Who could read what a call showed when it was made, by its record's `refs`: the ACL, or the audience a dream's call
+/// was for (its calls once kept no ACL). None where the record says neither, which is not an ACL of nobody.
+pub fn readers(refs: &Value) -> Option<Vec<String>> {
+    if let Some(acl) = refs["acl"].as_array() {
+        let entries = acl.iter().filter_map(|a| a.as_str().map(String::from));
+        return Some(entries.collect());
+    }
+    refs["audience"].as_str().map(|a| vec![a.to_string()])
+}
+
+/// [`readers`] of the call the marker `m` names, read from its record: for a marker that says nobody.
+pub async fn call_readers(m: &Marker) -> Result<Vec<String>> {
+    let body = sink()?.op.read(&m.record()).await?.to_vec();
+    let record: Value = serde_json::from_slice(&body)?;
+    readers(&record["refs"])
+        .ok_or_else(|| anyhow::anyhow!("its record doesn't say who could read it"))
 }
 
 /// A path, by its hash: what a pass over many calls keeps of a listing.

@@ -2839,7 +2839,7 @@ impl Audience<'_> {
         let log = train_log::Ctx::new(
             role,
             self.scope,
-            json!({"audience": self.entry, "dreamer": self.reader}),
+            json!({"audience": self.entry, "acl": [self.entry], "dreamer": self.reader}),
         );
         let name = match role {
             "dream_names" => "dream.names",
