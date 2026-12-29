@@ -51,7 +51,7 @@ use serde_json::{Value, json};
 
 use crate::browse::{Reader, bad};
 use crate::qa_log::Logged;
-use crate::session_usage::Usage;
+use crate::session_usage::{ModelUsage, Usage};
 use crate::{Session, Store, now_micros};
 
 /// The days a window may span.
@@ -141,7 +141,23 @@ impl<'a> Row<'a> {
             .any(|p| p.session.as_ref().is_some_and(|s| s.ended_at.is_none()))
     }
 
-    /// Its parts' usage summed; none where no part sent any.
+    /// What its model calls used on each day, by model: a part's of no known day on the day that part began.
+    fn used(&self) -> BTreeMap<(chrono::NaiveDate, &'a str), ModelUsage> {
+        let mut out: BTreeMap<_, ModelUsage> = BTreeMap::new();
+        for (i, p) in self.parts.iter().enumerate() {
+            let Some(u) = p.session.as_ref().and_then(|s| s.usage.as_ref()) else {
+                continue;
+            };
+            // A backfilled one began when it ran (`at`), not when it was sent.
+            let began = if i == 0 { self.at } else { p.asked_at };
+            for (k, x) in u.by_day(date_of(began)) {
+                out.entry(k).or_default().add(&x);
+            }
+        }
+        out
+    }
+
+    /// Its parts' usage summed (`days` left out: [`Row::used`]); none where no part sent any.
     fn usage(&self) -> Option<Usage> {
         let mut sent = self
             .parts
@@ -165,13 +181,7 @@ impl<'a> Row<'a> {
                 e.errors = e.errors.saturating_add(x.errors);
             }
             for (m, x) in &u.models {
-                let e = all.models.entry(m.clone()).or_default();
-                e.input = e.input.saturating_add(x.input);
-                e.cache_write = e.cache_write.saturating_add(x.cache_write);
-                e.cache_write_1h = e.cache_write_1h.saturating_add(x.cache_write_1h);
-                e.cache_read = e.cache_read.saturating_add(x.cache_read);
-                e.output = e.output.saturating_add(x.output);
-                e.calls = e.calls.saturating_add(x.calls);
+                all.models.entry(m.clone()).or_default().add(x);
             }
         }
         Some(all)
@@ -1162,6 +1172,13 @@ pub(crate) async fn ran_at<'a>(
         .collect())
 }
 
+/// The day (UTC) of `at` (µs).
+fn date_of(at: i64) -> chrono::NaiveDate {
+    chrono::DateTime::from_timestamp_micros(at)
+        .unwrap_or_default()
+        .date_naive()
+}
+
 /// The answer to `asked` but its page ([`run`]).
 async fn whole(
     store: &Store,
@@ -1207,6 +1224,15 @@ async fn whole(
             .unwrap_or(&l.answer_id);
         by.entry((l.asker.as_str(), key)).or_default().push(l);
     }
+    // Begun before the window, and used in it: their use alone counts, by person ([`crate::team_usage`]).
+    let first_date = date_of(first_day);
+    let went_on = |r: &Row| {
+        r.at < since
+            && (r.parts.iter()).any(|p| {
+                let u = p.session.as_ref().and_then(|s| s.usage.as_ref());
+                u.is_some_and(|u| u.days.keys().next_back().is_some_and(|d| *d >= first_date))
+            })
+    };
     let mut rows: Vec<Row> = by
         .into_values()
         .flat_map(|mut parts| {
@@ -1230,7 +1256,7 @@ async fn whole(
                 parts,
             })
         })
-        .filter(|r| r.at >= since)
+        .filter(|r| r.at >= since || went_on(r))
         .collect();
     // A backfilled one began when it ran, before it was sent: the window is the days it ran in.
     let ran = ran_at(store, scope, rows.iter().map(|r| r.first())).await?;
@@ -1240,7 +1266,9 @@ async fn whole(
             r.at = *t;
         }
     }
-    rows.retain(|r| r.at >= since);
+    let (mut rows, mut earlier): (Vec<Row>, Vec<Row>) = (rows.into_iter())
+        .filter(|r| r.at >= since || went_on(r))
+        .partition(|r| r.at >= since);
     // Everyone's: the window's people, whichever is picked, then the one picked alone.
     let people: Option<Vec<String>> = everyone.then(|| {
         let set: std::collections::BTreeSet<String> = rows
@@ -1250,7 +1278,9 @@ async fn whole(
         set.into_iter().collect()
     });
     if let Some(u) = &user {
-        rows.retain(|r| crate::auth::acl::norm_id(&r.first().asker) == *u);
+        let theirs = |r: &Row| crate::auth::acl::norm_id(&r.first().asker) == *u;
+        rows.retain(theirs);
+        earlier.retain(theirs);
     }
     let automated_sessions = rows
         .iter()
@@ -1269,6 +1299,7 @@ async fn whole(
         });
         hidden_threads.sort();
         hidden_threads.dedup();
+        earlier.retain(|r| crate::sessions::automated(r.first()) == a);
     }
     rows.sort_by(|a, b| (b.at, &b.first().answer_id).cmp(&(a.at, &a.first().answer_id)));
 
@@ -1308,6 +1339,7 @@ async fn whole(
         .into_iter()
         .filter(|r| narrow.keeps(r, &topics))
         .collect();
+    earlier.retain(|r| narrow.keeps(r, &topics));
 
     // Totals and the days, over every row the narrowing kept.
     #[derive(Default, Clone)]
@@ -1344,6 +1376,26 @@ async fn whole(
     // The same rows by person, in cells ([`crate::team_usage`]): the reader's own where not everyone's.
     let mut tally = crate::team_usage::Tally::default();
     let mut known = crate::traced_usage::Known::default();
+    // Each day's use at its place in the window: none for a day before it.
+    let in_window = |r: &Row| -> Vec<(u32, String, ModelUsage)> {
+        (r.used().into_iter())
+            .filter_map(|((day, m), u)| {
+                let i = u32::try_from((day - first_date).num_days()).ok()?;
+                // A machine whose clock runs ahead: today's.
+                Some((i.min(n_days as u32 - 1), m.to_string(), u))
+            })
+            .collect()
+    };
+    for r in &earlier {
+        let f = r.first();
+        let s = f.session.as_ref();
+        tally.used(
+            &crate::auth::acl::norm_id(&f.asker),
+            s.and_then(|s| s.repo.as_deref()),
+            s.and_then(|s| s.harness.as_deref()),
+            &in_window(r),
+        );
+    }
     for r in &rows {
         let i = ((r.at - first_day).div_euclid(DAY_MICROS)).clamp(0, n_days as i64 - 1) as usize;
         let ok = r.outcome().0;
@@ -1402,6 +1454,7 @@ async fn whole(
                 repo: s.and_then(|s| s.repo.as_deref()),
                 harness: s.and_then(|s| s.harness.as_deref()),
                 usage: usage.as_ref(),
+                used: &in_window(r),
                 went_well: ok,
                 stepped: st.as_ref(),
                 kind: r.kind(&topics).filter(|k| !k.is_empty()),

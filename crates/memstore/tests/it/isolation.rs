@@ -1518,6 +1518,24 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             .await
         }
     };
+    // One of bob's begun before the window and used in it, which counts there by the days of its calls.
+    let earlier = "xusedlater";
+    let date = |ago: i64| {
+        (chrono::Utc::now() - chrono::Duration::days(ago))
+            .format("%Y-%m-%d")
+            .to_string()
+    };
+    let count = json!({"input": 40, "output": 4, "calls": 1});
+    let (status, raw) = post(
+        &format!("{s}/sessions/end?org=acme"),
+        &person("bob@acme.com"),
+        &json!({"session_id": uuid::Uuid::new_v4().to_string(), "harness": "isocode", "task": "a long one",
+                "transcript": "User: a long one\nAssistant: done", "outcome": "done",
+                "occurred_at": memstore::now_micros() - 20 * 86_400_000_000,
+                "usage": {"models": {earlier: count}, "days": {date(1): {earlier: count}}, "tool_calls": 0}}),
+    )
+    .await;
+    assert_eq!(status, 200, "bob's earlier session: {raw}");
     // Usage by person (`team_usage`), summed from the same sessions: everyone's for acme's admin while the org shows
     // its people's activity, and the reader's own alone for anyone else, whatever the request says.
     let usage = |bearer: String, more: Value| {
@@ -1548,11 +1566,15 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             true => assert!(
                 status == 200
                     && raw.contains("\"of\":\"everyone\"")
+                    && raw.contains(earlier)
                     && usage_of(&raw, "carol@acme.com"),
                 "acme's admin reads everyone's usage: {status} {raw}"
             ),
             false => assert!(
-                status == 200 && raw.contains("\"of\":\"you\"") && !raw.contains("carol@acme.com"),
+                status == 200
+                    && raw.contains("\"of\":\"you\"")
+                    && !raw.contains(earlier)
+                    && !raw.contains("carol@acme.com"),
                 "acme's admin read carol's usage with activity off: {status} {raw}"
             ),
         }
@@ -1607,7 +1629,10 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     // names her. Another org's member reads none of acme's.
     let (status, raw) = usage(person("carol@acme.com"), Value::Null).await;
     assert!(
-        status == 200 && raw.contains("\"of\":\"you\"") && usage_of(&raw, "carol@acme.com"),
+        status == 200
+            && raw.contains("\"of\":\"you\"")
+            && !raw.contains(earlier)
+            && usage_of(&raw, "carol@acme.com"),
         "carol reads her own usage: {status} {raw}"
     );
     for more in [
@@ -1618,13 +1643,16 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     ] {
         let (status, raw) = usage(person("bob@acme.com"), more.clone()).await;
         assert!(
-            status == 200 && raw.contains("\"of\":\"you\"") && !raw.contains("carol@acme.com"),
-            "bob read carol's usage asking {more}: {status} {raw}"
+            status == 200
+                && raw.contains("\"of\":\"you\"")
+                && raw.contains(earlier)
+                && !raw.contains("carol@acme.com"),
+            "bob reads his own usage alone asking {more}: {status} {raw}"
         );
     }
     let (status, raw) = usage(person("erin@globex.com"), Value::Null).await;
     assert!(
-        (400..500).contains(&status) && !raw.contains("carol@acme.com"),
+        (400..500).contains(&status) && !raw.contains(earlier) && !raw.contains("carol@acme.com"),
         "erin read acme's usage: {status} {raw}"
     );
     // What their Claude Code's telemetry says they used, sent with a key of their own, is read as the rest of their

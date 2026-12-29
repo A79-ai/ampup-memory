@@ -59,6 +59,11 @@ fn dir() -> PathBuf {
     crate::client::config_dir().join("usage")
 }
 
+/// Written when a session's start sets a collection off: the next is [`EVERY`] later.
+fn tried() -> PathBuf {
+    dir().join("tried")
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -70,7 +75,7 @@ pub fn in_background() {
     if !on() {
         return;
     }
-    let tried = dir().join("tried");
+    let tried = tried();
     let fresh = std::fs::metadata(&tried)
         .and_then(|m| m.modified())
         .is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() < EVERY);
@@ -147,7 +152,13 @@ pub async fn run() -> Result<()> {
     let mut repos = Repos::default();
     let mut by_agent = false;
     // Asked first: where the org doesn't take it (or its server is from before this), nothing is fetched or read.
-    let takes = match client.post("/usage/local", &json!({"check": true})).await {
+    let asked = client.post("/usage/local", &json!({"check": true})).await;
+    if asked.is_err() {
+        // One not answered, or refused, leaves the next start to ask: a program here with a key that only reads
+        // would otherwise use up every turn of the person's own sign-in.
+        let _ = std::fs::remove_file(tried());
+    }
+    let takes = match asked {
         Ok(v) => {
             repos = Repos::of(&v["repos"]);
             by_agent = v["by_agent"] == true;

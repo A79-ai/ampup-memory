@@ -11242,7 +11242,10 @@ async fn handle(
     if local_usage_route {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
-        let refused = |e: &str| reply(StatusCode::FORBIDDEN, json!({"error": e}));
+        let refused = |e: &str| {
+            crate::local_usage::log_refused(scope.org_name().unwrap_or_default(), &who, e);
+            reply(StatusCode::FORBIDDEN, json!({"error": e}))
+        };
         // A person's usage is their org's, whichever of its teams their client reads.
         let scope = match &scope {
             Scope::Org | Scope::NamedOrg(_) => scope.clone(),
@@ -11308,7 +11311,10 @@ async fn handle(
             match crate::local_usage::keep(&store, &scope, &who, &args).await {
                 Ok(days) => reply(StatusCode::OK, json!({"local_usage": true, "days": days})),
                 Err(e) => match e.downcast_ref::<crate::local_usage::Refused>() {
-                    Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.0})),
+                    Some(r) => {
+                        crate::local_usage::log_refused(org, &who, &r.0);
+                        reply(StatusCode::BAD_REQUEST, json!({"error": r.0}))
+                    }
                     None => {
                         eprintln!("usage/local failed: {e:#}");
                         crate::report::failure("usage_local", &e);
