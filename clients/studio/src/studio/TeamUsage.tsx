@@ -885,6 +885,8 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
   };
   const looks = useMemo(() => looksOf(b, b.people.map((p) => ({ p, s: sideOf(p.name, [p], {}, b) })), roster), [b]);
   const kinds = kindRows(b.people);
+  // Where anyone's plan is known it stands in place of How it ran, which counts the sessions.
+  const plans = b.people.some((p) => p.plans.length);
   // The figure open in the side panel, if any, by its id: how the work went (`isWork`), or one of the memory's.
   const [detail, setDetail] = useOption("detail");
   return (
@@ -937,6 +939,17 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
           </dl>
         </div>
         <div className="tu-cell">
+          {plans && (
+            <div className="tu-opens tu-ran">
+              <h2>
+                <button type="button" className="tu-open" onClick={() => setDetail("sessions")}>
+                  Agent sessions, last {v.days} days
+                </button>
+                <InfoTip label="About agent sessions">{TIPS.sessions}</InfoTip>
+              </h2>
+              <b className="tu-huge">{n0(t.sessions)}</b>
+            </div>
+          )}
           <h2>Did the work land?</h2>
           <div className="tu-two">
             <div className="tu-opens">
@@ -959,7 +972,7 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
           <Meter s={t} id="well" was={t0} onOpen={() => setDetail("well")} />
           {t.figures.green != null && <Meter s={t} id="green" was={t0} onOpen={() => setDetail("merged")} />}
         </div>
-        {b.people.some((p) => p.plans.length) ? (
+        {plans ? (
           <Plans b={b} agent={v.on.harness} />
         ) : (
         <div className="tu-cell">
@@ -1108,22 +1121,11 @@ export function TeamUsage({ sel }: { sel: Selection }) {
   const unit = unitOf(v, b);
   const f = useMemo(() => (b ? filterOf(b, v.on) : {}), [b, v.on]);
   const mineOnly = b?.of === "you";
-  const [, setDetail] = useOption("detail");
   return (
     <div className="studio tu">
       <Top b={mineOnly ? undefined : b} v={v} unit={unit} whose={mineOnly ? undefined : v.of ? { team: v.of } : "everyone"}>
         <h1>Usage</h1>
-        {b && !mineOnly ? (
-          <p>
-            <button type="button" className="tu-head-n" onClick={() => setDetail("sessions")}>
-              {n0(sum(b.people, (p) => p.sessions))} agent sessions →
-            </button>{" "}
-            by {b.people.length} {b.people.length === 1 ? "person" : "people"}
-            {b.team ? ` in ${b.team}` : ""}
-          </p>
-        ) : (
-          <p>What your team&apos;s agents use, and how it goes</p>
-        )}
+        <p>What your team&apos;s agents use, and how it goes</p>
       </Top>
       <Waiting got={got}>
         {!b ? null : mineOnly ? (
