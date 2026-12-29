@@ -15263,3 +15263,140 @@ async fn a_purge_erases_what_its_author_forgot_and_nothing_else() {
     save(&one).await;
     assert!(!reads(&store, &one).await && !reads(&now(), &one).await);
 }
+
+/// A sentence someone forgot is in no part of a search's answer that is taken from the whole note rather than from the
+/// passage found: a note named by its id or its session's, its title, a fact's excerpt, the list of what arrived, and
+/// what `ask_memory` gives its model. The rest of the note stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_sentence_is_in_no_part_of_a_search_answer() {
+    if !crate::own_process("offboarding::a_forgotten_sentence_is_in_no_part_of_a_search_answer") {
+        return;
+    }
+    let prompts: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let model = crate::advice_versions::model(prompts.clone()).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", model.as_str()),
+            ("AMPUP_MEMORY_LLM_KEY", "stand-in"),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+            ("AMPUP_MEMORY_ANSWER", "openai"),
+            ("AMPUP_MEMORY_ANSWER_MODEL", "stand-in"),
+            // A long note is several passages: one is found by its own words, and its title is the whole note's.
+            ("AMPUP_MEMORY_CHUNKING", "on"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let issuer = start_idp().await;
+    let url = servers(&store, &issuer, vec![store.catalog()])
+        .await
+        .remove(0);
+    let create = json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"});
+    admin(&url, create).await;
+    let add = json!({"op": "add_member", "org": "acme", "user": "bob@acme.com", "role": "member"});
+    admin(&url, add).await;
+    let acme = Scope::org("acme").unwrap();
+    let kept = |n: &str| format!("xqkept{n} rollback plan is in the gantry runbook");
+    // Longer than a title is, so that a title holds a part of it only.
+    let gone = |n: &str| {
+        format!(
+            "the xqgone{n} cutover moves to \"friday\" because the harbour office asked the whole platform group for \
+             one more week of xqgone{n} checks"
+        )
+    };
+    let session = "7c0b7a52-6f0e-4a57-9a51-1f4b8a0c4d11";
+    let between = "the shelf holds spare lamps and tins\n\n".repeat(200);
+    let mut ids = vec![];
+    for (n, label, between) in [
+        ("a", format!("session:{session}"), ""),
+        ("b", "long".into(), between.as_str()),
+    ] {
+        let text = format!("{}\n\n{between}{}", gone(n), kept(n));
+        let source = format!("mcp:remember_memory:alice@acme.com:{label}");
+        let mut e = Episode::new(&source, text.as_bytes(), &["*"]);
+        e.occurred_at = 1_790_000_000_000_000;
+        let f = Fact::new(&format!("project:xqon{n}"), "plan", &kept(n)).from_episodes(&[&e]);
+        store
+            .commit(&acme, "test", std::slice::from_ref(&e), &[f])
+            .await
+            .unwrap();
+        ids.push(e.episode_id);
+    }
+    // The same words in a record kept as JSON, which writes them otherwise: a thread she saved too.
+    let said = [gone("c").replace("moves to", "moves\nto"), kept("c")];
+    let said = said.map(|t| json!({"ts": "1", "author": "dana", "text": t}));
+    let thread = json!({"channel": "c", "messages": said}).to_string();
+    let copy = Episode::new(
+        "mcp:remember_memory:alice@acme.com:c",
+        gone("c").as_bytes(),
+        &["*"],
+    );
+    let thread = ["slack:c:1", "mcp:remember_memory:alice@acme.com:thread"]
+        .map(|source| Episode::new(source, thread.as_bytes(), &["*"]));
+    for e in thread.iter().chain([&copy]) {
+        let e = std::slice::from_ref(e);
+        store.commit(&acme, "test", e, &[]).await.unwrap();
+    }
+    ids.push(copy.episode_id);
+    let call = |name: &str, args: Value| {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args}});
+        ("/mcp", call)
+    };
+    let search = |q: &str| ("/search", json!({"data": [[0, q, 10, null, 300]]}));
+    let passages = json!({"find": "passages", "text": kept("b")});
+    let passages = ("/query", json!({"data": [[0, passages]]}));
+    let window = json!({"start_date": "2026-09-01", "end_date": "2026-09-30"});
+    // What each asks, and which note's words are in its answer.
+    let mut asks = vec![
+        ("b", search(&kept("b"))),
+        ("b", call("search_memory", window)),
+        ("b", passages),
+    ];
+    for q in [ids[0].as_str(), session, "project:xqona"] {
+        asks.push(("a", search(q)));
+        asks.push(("a", call("ask_memory", json!({"question": q}))));
+    }
+    asks.push(("a", call("search_memory", json!({"query": ids[0]}))));
+    let thread = thread[0].episode_id.as_str();
+    asks.push(("c", search(thread)));
+    asks.push(("c", call("ask_memory", json!({"question": thread}))));
+    asks.push(("c", search(&gone("c"))));
+    let ask = async |user: &str, (path, body): &(&str, Value)| {
+        prompts.lock().unwrap().clear();
+        let token = id_token(&issuer, &format!("{user}@acme.com"));
+        let (status, said) = post(&format!("{url}{path}?org=acme"), &token, body).await;
+        assert_eq!(status, 200, "{body}: {said}");
+        // `ask_memory`'s answer is what its model was given: the stand-in writes none.
+        let given = prompts.lock().unwrap();
+        let given = given
+            .iter()
+            .filter(|p| p.starts_with("Write a short answer"));
+        given.fold(said, |all, p| all + p)
+    };
+    let since = Instant::now();
+    for (n, a) in &asks {
+        while !ask("bob", a).await.contains(&format!("xqgone{n}")) {
+            assert!(since.elapsed() < Duration::from_secs(60), "never in {a:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    for (n, id) in ["a", "b", "c"].iter().zip(&ids) {
+        let forget = json!({"episode_id": id, "sentence": gone(n)});
+        let said = ask("alice", &call("forget_memory", forget)).await;
+        assert!(said.contains("forgot"), "{said}");
+    }
+    for (n, a) in &asks {
+        let said = ask("bob", a).await;
+        assert!(!said.contains("xqgone"), "{a:?}: {said}");
+        if *n == "a" {
+            assert!(said.contains("xqkepta"), "{a:?}: {said}");
+        }
+    }
+}

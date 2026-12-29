@@ -249,6 +249,7 @@ pub fn dream_name(f: &Fact) -> bool {
 use people::directory;
 use query::schema;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -5465,12 +5466,53 @@ impl Vis {
         if !self.may_hold_forgotten(episode, source) {
             return false;
         }
-        let text = forgettable(text);
+        let theirs: Vec<&str> = self.forgotten_of(episode, source).collect();
+        let holds = |text: &str| {
+            let text = forgettable(text);
+            theirs.iter().any(|q| text.contains(q))
+        };
+        // Read as a record kept as JSON writes it too: a passage may be such a record as it is stored.
+        holds(text) || unescaped(text).is_some_and(|text| holds(&text))
+    }
+
+    /// `text`, from `episode` as `source` has it, less every sentence its sayer forgot ([`Vis::holds_forgotten`]):
+    /// borrowed where it holds none. What a search shows of an episode beside a passage it found (its title, an
+    /// excerpt of the whole) is taken from this, so that no part of one is left where what is shown is cut.
+    pub fn without_forgotten<'a>(
+        &self,
+        episode: &str,
+        source: &str,
+        text: &'a str,
+    ) -> Cow<'a, str> {
+        if !self.holds_forgotten(episode, source, text) {
+            return Cow::Borrowed(text);
+        }
+        let theirs: Vec<&str> = self.forgotten_of(episode, source).collect();
+        // A record kept as JSON (a call, a thread) stays one: each of its strings without them, and as it was where
+        // none of its strings holds one alone.
+        let record = || {
+            let was: serde_json::Value = serde_json::from_str(text).ok()?;
+            let mut now = was.clone();
+            strings_less(&mut now, &theirs);
+            (now != was).then(|| now.to_string())
+        };
+        // Else the text itself, then as it reads unescaped; nothing of it where even that holds one.
+        let plain = || Some(less(text, &theirs));
+        let read = || Some(less(&unescaped(text)?, &theirs));
+        let ways: [&dyn Fn() -> Option<String>; 3] = [&record, &plain, &read];
+        let left = (ways.iter().filter_map(|way| way()))
+            .find(|left| !self.holds_forgotten(episode, source, left))
+            .unwrap_or_default();
+        Cow::Owned(left.trim_start().into())
+    }
+
+    /// The sentences forgotten by whoever says what `episode` holds, as `source` has it.
+    fn forgotten_of(&self, episode: &str, source: &str) -> impl Iterator<Item = &str> {
         std::iter::once(origin::sayer_id(source))
             .chain(self.sayers_of(episode))
             .filter_map(|s| self.forgotten.get(&s))
             .flatten()
-            .any(|q| text.contains(q.as_str()))
+            .map(String::as_str)
     }
 
     /// Whether a text of `episode`, as `source` has it, may hold a sentence its sayer forgot ([`Vis::holds_forgotten`]):
@@ -15359,12 +15401,18 @@ impl Store {
                 let (commit, q) = (strings(b, "commit_id"), strings(b, "quote"));
                 for i in 0..b.num_rows() {
                     if let Some(user) = forgetters.get(commit[i].as_str()) {
-                        let q = forgettable(&q[i]);
-                        if q.len() >= MIN_FORGOTTEN {
-                            forgotten
-                                .entry(origin::sayer_id(&format!("{REMEMBER_SOURCE}:{user}")))
-                                .or_default()
-                                .push(q);
+                        // One copied from a record kept as JSON may be as it is written there: hidden as it reads too.
+                        let said = [
+                            Some(forgettable(&q[i])),
+                            unescaped(&q[i]).map(|q| forgettable(&q)),
+                        ];
+                        for q in said.into_iter().flatten() {
+                            if q.len() >= MIN_FORGOTTEN {
+                                forgotten
+                                    .entry(origin::sayer_id(&format!("{REMEMBER_SOURCE}:{user}")))
+                                    .or_default()
+                                    .push(q);
+                            }
                         }
                     }
                 }
@@ -21680,6 +21728,77 @@ fn forgettable(text: &str) -> String {
         .join(" ")
         .trim_matches(|c: char| ".,;:!?\"'\u{201c}\u{201d}\u{2018}\u{2019}".contains(c))
         .to_string()
+}
+
+/// `text` with what JSON escapes in a string read as it is said (`\"`, `\n`, `\u00e9`): None where it has no such
+/// escape. Read without parsing, as a passage may be a part of a record.
+fn unescaped(text: &str) -> Option<String> {
+    let (first, _) = text.split_once('\\')?;
+    let mut out = String::with_capacity(text.len());
+    out.push_str(first);
+    let mut rest = &text[first.len()..];
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // The code unit a `\uXXXX` that `s` starts with writes.
+        let unit = |s: &str| {
+            let hex = s.strip_prefix("\\u")?.get(..4)?;
+            let all = hex.bytes().all(|b| b.is_ascii_hexdigit());
+            all.then(|| u16::from_str_radix(hex, 16).ok())?
+        };
+        let (said, taken) = match (rest.as_bytes().get(1), unit(rest)) {
+            (_, Some(a)) => {
+                let pair = rest.get(6..).and_then(unit);
+                match pair.and_then(|b| String::from_utf16(&[a, b]).ok()) {
+                    Some(two) if (0xD800..0xDC00).contains(&a) => (two, 12),
+                    _ => (String::from_utf16_lossy(&[a]), 6),
+                }
+            }
+            (Some(b'n' | b'r' | b't' | b'b' | b'f'), _) => (" ".into(), 2),
+            (Some(c @ (b'"' | b'\\' | b'/')), _) => ((*c as char).into(), 2),
+            _ => ("\\".into(), 1),
+        };
+        out.push_str(&said);
+        rest = &rest[taken..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Every string of `v`, each as [`less`] leaves it.
+fn strings_less(v: &mut serde_json::Value, sentences: &[&str]) {
+    match v {
+        serde_json::Value::String(s) => *s = less(s, sentences),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|v| strings_less(v, sentences)),
+        serde_json::Value::Object(o) => o.values_mut().for_each(|v| strings_less(v, sentences)),
+        _ => {}
+    }
+}
+
+/// `text` less each of `sentences` (as [`forgettable`] gives them), every word any part of one is in taken whole.
+fn less(text: &str, sentences: &[&str]) -> String {
+    let mut text = text.to_string();
+    loop {
+        // The text as they are matched against it, and where each of its words starts in both.
+        let (mut plain, mut words) = (String::new(), vec![]);
+        for w in text.split_whitespace() {
+            if !plain.is_empty() {
+                plain.push(' ');
+            }
+            let at = w.as_ptr() as usize - text.as_ptr() as usize;
+            words.push((plain.len(), at..at + w.len()));
+            plain.push_str(&w.to_lowercase());
+        }
+        let Some((at, q)) = (sentences.iter())
+            .filter(|q| !q.is_empty())
+            .find_map(|q| Some((plain.find(*q)?, q)))
+        else {
+            return text;
+        };
+        let word = |i: usize| &words[words.partition_point(|(start, _)| *start <= i) - 1].1;
+        let cut = word(at).start..word(at + q.len() - 1).end;
+        text.replace_range(cut, "");
+    }
 }
 
 /// What main and a branch each changed since the branch's base ([`Store::branch_diff`]).

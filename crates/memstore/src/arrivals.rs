@@ -602,7 +602,7 @@ fn keep_newest<'a>(
 
 /// An episode's title: its first line, or of a record kept as JSON (a thread, a call), what its type says the
 /// title is, else its first line as its type reads it.
-fn title(source: &str, body: &[u8]) -> Titled {
+pub(crate) fn title(source: &str, body: &[u8]) -> Titled {
     let text = String::from_utf8_lossy(body);
     let (mut named, mut subject) = (None, None);
     let says;

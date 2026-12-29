@@ -19600,9 +19600,11 @@ async fn facts(
         {
             if !snippets.contains_key(src.as_str()) && snippets.len() < SNIPPET_EPISODES {
                 // the reader's own access applies: an episode they can't see gives no text
-                let body = reads.episode_body(store, who, src).await?;
-                let text = body
-                    .map(|(_, b)| best_window(&String::from_utf8_lossy(&b), query, snippet_chars));
+                let ids = [src.to_string()];
+                let mut read = reads.episodes_to_answer(store, who, &ids).await?;
+                let text = read.remove(src.as_str()).map(|(_, ep)| {
+                    best_window(&String::from_utf8_lossy(&ep.body), query, snippet_chars)
+                });
                 snippets.insert(src.to_string(), text);
             }
             if let Some(Some(t)) = snippets.get(src.as_str()) {
@@ -27108,6 +27110,11 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     )
     .await?;
     let mut sources = String::new();
+    // An episode's text, less what its sayer forgot of it: the model is told nothing a search doesn't say.
+    let whole = async |id: String| -> Result<Option<Vec<u8>>> {
+        let mut read = (read.episodes_to_answer(store, who, std::slice::from_ref(&id))).await?;
+        Ok(read.remove(&id).map(|(_, ep)| ep.body))
+    };
     if args["use_sources"].as_bool().unwrap_or(true) {
         // What the question names, whole (to 6000 characters): a pull request's or ticket's best-matching text
         // is a snippet that can stop before its why, author or state, and an answer from it says what it
@@ -27116,9 +27123,8 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         for (n, i) in named.iter().chain(&items).take(5).enumerate() {
             let e = &i.episode_id;
             // the caller's own access applies, as for the cited episodes below
-            let whole = if n < named.len() {
-                session
-                    .episode_body(store, who, e)
+            let text = if n < named.len() {
+                whole(e.clone())
                     .await?
                     .map(|b| excerpt(&String::from_utf8_lossy(&b), None, 6000))
             } else {
@@ -27130,7 +27136,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
                 i.kind,
                 i.source,
                 i.title,
-                whole.as_deref().unwrap_or(&i.text)
+                text.as_deref().unwrap_or(&i.text)
             ));
         }
         let mut seen = Vec::new();
@@ -27144,7 +27150,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
                 if seen.len() < 5 && !seen.contains(&e) {
                     seen.push(e);
                     // the caller's own access applies: an episode they can't see gives no text
-                    if let Some(b) = session.episode_body(store, who, e).await? {
+                    if let Some(b) = whole(e.to_string()).await? {
                         let text = excerpt(&String::from_utf8_lossy(&b), h["quote"].as_str(), 4000);
                         sources
                             .push_str(&format!("[episode {}]\n{text}\n\n", &e[..e.len().min(12)]));
