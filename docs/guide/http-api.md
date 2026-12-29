@@ -506,6 +506,11 @@ as if it didn't exist.
   `POST /tenants/{id}/users/{user}/forget`, answer 409 `{error, "code": "written_again", "finished": false, left_for_later}` where that many
   records were still being written again as they ran: run it again to finish it. A 200 is a finished one, with
   `left_for_later` from a purge too (above).
+- A forget that stopped as its org was deleted, or made again, meanwhile answers 409 `{error, "code": "org_gone", "finished": false}`.
+  One that another run finished meanwhile answers 200 and says so in `changes`; its counts are what it deleted itself.
+- Adding someone (`add_member`, `add_to_team`, `invite`) whose forget isn't done answers 409
+  `{error, "code": "forget_unfinished"}`: run the forget again if it isn't running any more, then add them. `sync` leaves
+  them out, names them in `left_out` (`{user, why}`) and applies the rest.
 - Those and the other deletes answer 503 `{error, "code": "index_left"}` where what they found to delete is erased from
   the tables and only the old search index is left, because an update of it was still running or a file of it couldn't be
   deleted. Its files may hold some of the text until they are deleted too. No search shows erased text from it. A server deletes it at its

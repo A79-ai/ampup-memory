@@ -860,6 +860,13 @@ impl Org {
         self.removed.contains(user)
     }
 
+    /// When the forget of `user` (a [`user_id`]) that isn't done yet began (µs), if there is one: running, or stopped
+    /// before its end and to be run again.
+    pub fn forgetting(&self, user: &str) -> Option<i64> {
+        let f = self.forgot.get(user)?;
+        f.done.is_none().then_some(f.at)
+    }
+
     /// The platform it was made for, if it is a platform's tenant (`created_by` is `platform:<name>`).
     pub fn platform(&self) -> Option<&str> {
         self.created_by
@@ -2247,7 +2254,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 24;
+pub const SNAPSHOT_FORMAT: i64 = 25;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -2659,6 +2666,7 @@ impl Directory {
                             admins.remove(&u);
                         }
                     }
+                    // Only a server from before [`Org::forgetting`] adds someone whose forget is at work, and that ends it.
                     if let Some(f) = org.forgot.get_mut(&u) {
                         f.done.get_or_insert(e.at);
                     }
@@ -2702,6 +2710,7 @@ impl Directory {
                         let forgot = crate::forgets::Forgot {
                             at: e.at,
                             done: None,
+                            ended: false,
                         };
                         org.forgot.insert(u.clone(), forgot);
                     }
@@ -2753,8 +2762,11 @@ impl Directory {
                     let unsaid = crate::forgets::Forgot {
                         at: e.at,
                         done: None,
+                        ended: false,
                     };
-                    org.forgot.entry(u.clone()).or_insert(unsaid).done = Some(e.at);
+                    // Of forgets at work together, the first to end ends them all: each deletes the same.
+                    let forgot = org.forgot.entry(u.clone()).or_insert(unsaid);
+                    (forgot.done, forgot.ended) = (Some(e.at), true);
                     org.forgotten.insert(u);
                 }
                 ("member.attrs", _, Some(u)) if org.members.contains_key(&u) => {
@@ -4554,6 +4566,47 @@ impl NewKey {
     }
 }
 
+/// Someone isn't added to an org, as their forget there isn't done ([`Org::forgetting`]).
+#[derive(Debug)]
+pub struct StillForgetting {
+    pub org: String,
+    pub user: String,
+    /// When it began (µs).
+    pub since: i64,
+}
+
+impl StillForgetting {
+    /// Logs that someone wasn't added to `org`, and since when their forget there isn't done. Never who.
+    pub fn log(org: &str, since: i64) {
+        eprintln!(
+            "org {org}: someone wasn't added, as their forget, begun {}, isn't done. If it isn't running, it is to be \
+             run again",
+            utc(since)
+        );
+    }
+}
+
+impl std::fmt::Display for StillForgetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (org, user) = (&self.org, &self.user);
+        write!(
+            f,
+            "{user} can be added to {org} once their forget there is done. It began {} and isn't. If it isn't running \
+             any more, run it again, then add them",
+            utc(self.since)
+        )
+    }
+}
+
+impl std::error::Error for StillForgetting {}
+
+/// `at` (µs), as a refusal and the log say it.
+fn utc(at: i64) -> String {
+    chrono::DateTime::from_timestamp_micros(at).map_or(at.to_string(), |t| {
+        t.format("%Y-%m-%d %H:%M UTC").to_string()
+    })
+}
+
 /// A change refused to its caller: they may not make it, or the directory as it stands won't take it (an org
 /// that exists already, a team that doesn't). Its message is shown to them; a server answers it 403.
 #[derive(Debug)]
@@ -5330,6 +5383,18 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
         }
         Ok(())
     };
+    // Someone is added again only once their forget is done.
+    let not_forgetting = |user: &str| -> Result<()> {
+        match org.forgetting(user) {
+            Some(since) => Err(StillForgetting {
+                org: org_name.into(),
+                user: user.into(),
+                since,
+            }
+            .into()),
+            None => Ok(()),
+        }
+    };
     // An org admin can't take away their own admin role: someone must be left to manage the org.
     let keeps_me = |gone: bool| -> Result<()> {
         if gone && !superuser {
@@ -5357,6 +5422,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
         Change::AddMember { user, role, .. } => {
             let u = user_id(user);
             keeps_me(u == user_id(me) && *role != Role::Admin)?;
+            not_forgetting(&u)?;
             vec![ev("member.add").user(&u).role(*role)]
         }
         Change::RemoveMember { user, .. } => {
@@ -5375,6 +5441,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             let mut out = vec![];
             for u in users.iter().map(|u| user_id(u)) {
                 if !org.members.contains_key(&u) {
+                    not_forgetting(&u)?;
                     out.push(ev("member.add").user(&u).role(Role::Member));
                 }
                 out.push(ev("team.add").team(team).user(&u));
@@ -5549,7 +5616,10 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                 // An invite never demotes: an admin invited again as a member stays an admin, a member invited
                 // again as a viewer stays a member.
                 match org.members.get(&u) {
-                    None => out.push(ev("member.add").user(&u).role(m.role)),
+                    None => {
+                        not_forgetting(&u)?;
+                        out.push(ev("member.add").user(&u).role(m.role))
+                    }
                     Some(r) if m.role.rank() > r.rank() => {
                         out.push(ev("member.add").user(&u).role(m.role))
                     }
@@ -6330,6 +6400,10 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             let me_id = user_id(me);
             for (u, m) in &listed {
+                // Left for the next import ([`left_out`]).
+                if org.forgetting(u).is_some() {
+                    continue;
+                }
                 if org.members.get(u) != Some(&m.role) {
                     keeps_me(*u == me_id && m.role != Role::Admin && org.members.contains_key(u))?;
                     out.push(ev("member.add").user(u).role(m.role));
@@ -6405,21 +6479,56 @@ fn purged_names_taken(dir: &Directory, rows: &[Event]) -> BTreeSet<(String, Stri
         .collect()
 }
 
-/// The teams an import (`sync`) names that it doesn't make on `dir`: gone, with the purge of their memory not ended.
-/// Everything else in it applies, no one leaves a team or the org for it, and the next import makes them.
-pub fn teams_left_out(dir: &Directory, change: &Change) -> BTreeSet<String> {
+/// What an import (`sync`) names and leaves for the next one. Everything else in it applies, and no one leaves a team or
+/// the org for it.
+#[derive(Debug, Default)]
+pub struct LeftOut {
+    /// The teams it doesn't make: gone, with the purge of their memory not ended.
+    pub teams: BTreeSet<String>,
+    /// The people it doesn't add, each with when their forget, not done yet, began ([`Org::forgetting`]).
+    pub people: BTreeMap<String, i64>,
+}
+
+impl LeftOut {
+    pub fn is_empty(&self) -> bool {
+        self.teams.is_empty() && self.people.is_empty()
+    }
+
+    /// As an answer lists them: `{team, why}` or `{user, why}`.
+    pub async fn said(&self, store: &Store) -> Vec<Value> {
+        let mut out = vec![];
+        if !self.teams.is_empty() {
+            let why = crate::team_purge::left_out_why(store).await;
+            out.extend(self.teams.iter().map(|t| json!({"team": t, "why": why})));
+        }
+        out.extend(self.people.iter().map(|(u, since)| {
+            let why = format!(
+                "their forget, begun {}, isn't done: an import after it adds them. If it isn't running any more, run it again",
+                utc(*since)
+            );
+            json!({"user": u, "why": why})
+        }));
+        out
+    }
+}
+
+/// What `change` leaves out on `dir`, where it is an import.
+pub fn left_out(dir: &Directory, change: &Change) -> LeftOut {
     let Change::Sync { org, members, .. } = change else {
-        return BTreeSet::new();
+        return LeftOut::default();
     };
     let Some(o) = dir.orgs.get(org) else {
-        return BTreeSet::new();
+        return LeftOut::default();
     };
-    members
-        .iter()
-        .flat_map(|m| &m.teams)
-        .filter(|t| !o.teams.contains_key(*t) && o.purge_of(t).is_some())
-        .cloned()
-        .collect()
+    LeftOut {
+        teams: (members.iter().flat_map(|m| &m.teams))
+            .filter(|t| !o.teams.contains_key(*t) && o.purge_of(t).is_some())
+            .cloned()
+            .collect(),
+        people: (members.iter().map(|m| user_id(&m.user)))
+            .filter_map(|u| Some((u.clone(), o.forgetting(&u)?)))
+            .collect(),
+    }
 }
 
 /// The purges of the purged names `change` makes teams of, each done but for its end: their memory is deleted, and
@@ -6493,12 +6602,12 @@ pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<
     Ok(apply_or_leave(store, actor, change).await?.0)
 }
 
-/// [`apply`], and the teams an import left out ([`teams_left_out`]), for whoever asked to be told.
+/// [`apply`], and what an import left out ([`left_out`]), for whoever asked to be told.
 pub async fn apply_or_leave(
     store: &Store,
     actor: &Actor,
     change: &Change,
-) -> Result<(Vec<Event>, BTreeSet<String>)> {
+) -> Result<(Vec<Event>, LeftOut)> {
     // A change that makes, purges or deletes an org's memory is that org's cell's: refused elsewhere before
     // anything is written, never left halfway (the directory changed, the memory not).
     if let Change::CreateOrg { org, .. }
@@ -6539,7 +6648,7 @@ pub async fn apply_or_leave(
     }
     // Planned against the directory as it is when the change commits: if another writer commits first,
     // the change is re-read and re-planned (and refused, if it no longer holds), never committed stale.
-    let left = std::sync::Mutex::new(BTreeSet::new());
+    let left = std::sync::Mutex::new(LeftOut::default());
     let made = store
         .append_directory_with(|dir| {
             let import = matches!(change, Change::Sync { .. });
@@ -6577,8 +6686,9 @@ pub async fn apply_or_leave(
                 !(matches!(e.op.as_str(), "team.create" | "team.add")
                     && e.team.as_ref().is_some_and(|t| waits.contains(t)))
             });
-            waits.extend(teams_left_out(&after, change));
-            *left.lock().unwrap() = waits;
+            let mut out = left_out(&after, change);
+            out.teams.extend(waits);
+            *left.lock().unwrap() = out;
             rows.extend(planned);
             Ok(rows)
         })

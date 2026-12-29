@@ -9286,6 +9286,14 @@ async fn handle(
                 Err(ref e) if let Some(l) = crate::limits::LimitReached::of(e) => {
                     reply(limit_status(l), l.body())
                 }
+                Err(ref e)
+                    if let Some(f) =
+                        e.downcast_ref::<crate::people::directory::StillForgetting>() =>
+                {
+                    crate::people::directory::StillForgetting::log(&f.org, f.since);
+                    let said = json!({"error": f.to_string(), "code": "forget_unfinished"});
+                    reply(StatusCode::CONFLICT, said)
+                }
                 Err(e) => {
                     eprintln!("directory change by {} refused: {e:#}", who.user());
                     match e.downcast_ref::<crate::people::directory::Refused>() {
@@ -9354,6 +9362,9 @@ async fn handle(
                         }
                         None if let Some(w) = e.downcast_ref::<crate::offboard::WrittenAgain>() => {
                             reply(StatusCode::CONFLICT, w.answer())
+                        }
+                        None if let Some(g) = e.downcast_ref::<crate::offboard::OrgGone>() => {
+                            reply(StatusCode::CONFLICT, g.answer())
                         }
                         None if memstore_core::is_transient(&e) => {
                             let message = match e.downcast_ref::<crate::people::directory::Busy>() {
@@ -14848,7 +14859,7 @@ async fn directory_change(
     body: &[u8],
 ) -> Result<Value> {
     use crate::people::directory::{
-        Actor, Change, Directory, Invalid, Refused, apply, apply_or_leave, plan, teams_left_out,
+        Actor, Change, Directory, Invalid, Refused, apply, apply_or_leave, left_out, plan,
     };
     // A server that identifies no one manages nothing, but for `serve --local`'s caller, the admin of its org.
     if state.fixed() && via.local_admin.is_none() {
@@ -17359,15 +17370,15 @@ async fn directory_change(
             );
         }
     }
-    // The teams an import leaves for the next one.
-    let mut left = Default::default();
+    // What an import leaves for the next one.
+    let mut left = crate::people::directory::LeftOut::default();
     let events = if dry_run {
         let dir = Directory::load(&store).await?;
         let events = match plan(&dir, &actor, &change) {
             Ok(events) => events,
             Err(e) => return Err(crate::team_purge::explained(&store, e).await),
         };
-        left = teams_left_out(&dir, &change);
+        left = left_out(&dir, &change);
         events
     } else if let Some(org) = &deleting {
         // In a task of its own, as `DELETE /tenants/{id}`'s: an org's purge paced to the catalog's update rate
@@ -17399,8 +17410,8 @@ async fn directory_change(
         .map_err(crate::crash::stopped)
         .unwrap_or_else(|e| Err(anyhow::anyhow!("the delete stopped: {e}")))?
     } else {
-        let (events, not_made) = apply_or_leave(&store, &actor, &change).await?;
-        left = not_made;
+        let (events, waits) = apply_or_leave(&store, &actor, &change).await?;
+        left = waits;
         events
     };
     if !dry_run {
@@ -17452,11 +17463,10 @@ async fn directory_change(
         said[crate::offboard::FOLDER_NOT_CHECKED] = json!(why);
     }
     if !left.is_empty() {
-        let why = crate::team_purge::left_out_why(&store).await;
-        said["left_out"] = left
-            .iter()
-            .map(|t| json!({"team": t, "why": why}))
-            .collect();
+        for since in left.people.values().filter(|_| !dry_run) {
+            crate::people::directory::StillForgetting::log(change.org(), *since);
+        }
+        said["left_out"] = left.said(&store).await.into();
     }
     Ok(said)
 }

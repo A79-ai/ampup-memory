@@ -349,4 +349,7 @@ pub struct Forgot {
     /// Its last one, or, where it stopped before that, the one that let them in again. None: neither yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<i64>,
+    /// Whether a forget of theirs came to its end since (`member.forget`): all it was to delete is deleted.
+    #[serde(default)]
+    pub ended: bool,
 }
