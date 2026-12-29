@@ -1,14 +1,12 @@
 // Studio's Traces page (`#/sessions`): sessions as a list, newest first, each with what it cost, how it went and the
 // advice it was given; one picked opens its trace beside the list (`?open=<entry>`), as Skills opens a skill, and
-// from there as a page of its own. One page for its views (`whose`, the link's `show`): an org admin's two tabs,
-// Sessions and Overview, and in Sessions three views to pick in its Filter, drawn alike, from memstore's `/browse
-// {op: "agent_sessions"}`:
+// from there as a page of its own. One page for its views (`whose`, the link's `show`), an org admin's three to pick in
+// its Filter, drawn alike, from memstore's `/browse {op: "agent_sessions"}`:
 // - `mine`: the reader's own sessions with an agent (`#/sessions/<agent>`); where the server doesn't answer that op,
 //   the agent's sessions folder, each opening its episode.
 // - `all` and `team` (an org admin's): every person's sessions with every agent (`whose: "all"`), a person to pick
 //   (the link's `user`). Where the server doesn't list everyone's that way yet, the answer log's (`/admin {op:
 //   "activity"}`, Admin.tsx), as a plain list.
-// - `overview` (an org admin's, the Overview tab): the whole team side by side, TeamOverview.tsx.
 import "./traces.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
@@ -27,8 +25,7 @@ import { isListedRunning, LIST_EVERY_MS } from "./traceLive";
 import { feedbackIndex, wrongOf, type FeedbackCounts } from "./traceFeedback";
 import { useFeedbackTraces } from "./traceFeedbackUi";
 import { useRead } from "./traceMonitorsUi";
-import type { MetricsAnswer, ScoredTraces } from "./traceMonitors";
-import { TraceMetrics } from "./TraceMetrics";
+import type { ScoredTraces } from "./traceMonitors";
 import { groupBySession, type Grouped } from "./traceSession";
 import { SectionIndex } from "./traceIndex";
 import {
@@ -47,7 +44,6 @@ import {
   type TRow,
 } from "./traceTable";
 import { KIND_ORDER, SPECS, factsOfListed, specOf } from "./traceKinds";
-import { TeamOverview } from "./TeamOverview";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
   Insights,
@@ -79,7 +75,7 @@ const SESSION_COLS: HeadCol[] = [{ label: "Session" }, { label: "Topic" }, { lab
 const SESSION_COLS_WHO: HeadCol[] = [SESSION_COLS[0]!, { label: "Person" }, ...SESSION_COLS.slice(1)];
 
 /** Whose sessions: the reader's own, everyone's, the team's person by person, or the team side by side. */
-export type Whose = "mine" | "all" | "team" | "overview";
+export type Whose = "mine" | "all" | "team";
 /** The Filter opens as a dialog: its sections are many. */
 const FILTER_MODAL = { title: "Filter traces", note: "Saved filter preferences" };
 
@@ -261,6 +257,8 @@ function useSessions(
   outcome: string,
   kind: string,
   started: string,
+  /** By how many later sessions each helped, not newest first. */
+  helpful: boolean,
 ): Source {
   const req = useMemo(
     () => ({
@@ -272,8 +270,9 @@ function useSessions(
       ...(outcome ? { outcome } : {}),
       ...(kind ? { kind } : {}),
       ...(started === "all" ? {} : { automated: started === "script" }),
+      ...(helpful ? { sort: "helped" } : {}),
     }),
-    [everyone, user, agent, days, q, arm, outcome, kind, started],
+    [everyone, user, agent, days, q, arm, outcome, kind, started, helpful],
   );
   const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${JSON.stringify(req)}`;
   const [n, setN] = useState(0);
@@ -482,8 +481,7 @@ export function Traces(p: TracesProps) {
   useEffect(() => {
     if (moved) location.replace(`${location.pathname}${location.search}${moved}`);
   }, [moved]);
-  // Traces is one table and the trace it opens: no tabs. The team's figures are Memory › All (`show=overview`), a page
-  // of the sidebar's own; OpenTelemetry's figures, prompts, queues, sets and alerts are its page (Telemetry.tsx).
+  // Traces is one table and the trace it opens: no tabs. The team's figures are Usage (TeamUsage.tsx); OpenTelemetry's figures, prompts, queues, sets and alerts are its page (Telemetry.tsx).
   return <TraceSessions {...p} />;
 }
 
@@ -521,9 +519,6 @@ function TraceSessions({
   onAdvice?: (note: string) => void;
 }) {
   const mine = whose === "mine";
-  const overview = whose === "overview";
-  // Memory › All: the applications' runs over the last 30 days, shown only where the org sends any.
-  const appRuns = useRead<MetricsAnswer>(sel, useMemo(() => (overview ? { op: "otel_metrics", days: 30 } : null), [overview]));
   // The agents the reader has sessions with: the folders under `sessions/` (the ended days aside).
   const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
   const [agents, setAgents] = useState<{ key: string; names: string[] } | null>(null);
@@ -558,6 +553,9 @@ function TraceSessions({
   const [outcome, setOutcome] = useOption("outcome");
   const [kind, setKind] = useOption("topic");
   const [started, setStarted] = useOption("started");
+  // Everyone's sessions by how many later ones their notes helped (`?sort=helped`, from Usage), newest first otherwise.
+  const [order, setOrder] = useOption("sort");
+  const helpful = order === "helped" && !mine && !!onWhose;
   // The session whose trace is open beside the list (`?open=<entry>`); none, the list alone.
   const [open, setOpen] = useOption("open");
   // Narrow, the open trace takes the page; its back link returns to the list until another is picked.
@@ -579,29 +577,29 @@ function TraceSessions({
   const [group, setGroup] = useOption("group");
   // A session's OpenTelemetry traces are one row unless asked for each trace: one conversation, one row.
   const bySession = group !== "trace";
-  const otel = useOtel(sel, !overview, days);
+  const otel = useOtel(sel, true, days);
   // A search reaches the traces of the window that the list wasn't sent.
-  const otelMore = useOtelSearch(sel, !overview && otel.ok && otel.total > otel.traces.length, otel.days, q);
+  const otelMore = useOtelSearch(sel, otel.ok && otel.total > otel.traces.length, otel.days, q);
   // Which of them were given feedback (the Filter's Feedback, and each row's "1 marked wrong"): any, or only those
   // something was marked wrong in.
   const [fed, setFed] = useChoice("feedback", ["", "any", "wrong"] as const, "");
-  const feedback = useFeedbackTraces(sel, !overview && otel.ok && otel.traces.length > 0, days);
+  const feedback = useFeedbackTraces(sel, otel.ok && otel.traces.length > 0, days);
   const given = useMemo(() => feedbackIndex(feedback), [feedback]);
   // The traces the scope's scoring rules found something in (the Filter's Auto-score, and each row's mark).
   const [scored, setScored] = useChoice("scored", ["", "auto"] as const, "");
   const autoRead = useRead<ScoredTraces>(
     sel,
-    useMemo(() => (!overview && otel.ok && otel.traces.length > 0 ? { op: "otel_scores", days: Math.min(days, OTEL_DAYS) } : null), [overview, otel.ok, otel.traces.length > 0, days]),
+    useMemo(() => (otel.ok && otel.traces.length > 0 ? { op: "otel_scores", days: Math.min(days, OTEL_DAYS) } : null), [otel.ok, otel.traces.length > 0, days]),
   );
   const auto = useMemo(() => new Map((autoRead.a?.traces ?? []).map((t) => [t.trace_id, t])), [autoRead.a]);
-  const own = useSessions(sel, !overview && (mine || !!onWhose), !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started);
+  const own = useSessions(sel, mine || !!onWhose, !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started, helpful);
   // The sessions a script started, left out of the list (a person's alone is the default).
   const scripted = !started ? (own.answer?.automated_sessions ?? 0) : 0;
   // Where the server says what each session used and cost (it sends its days), the page is a table.
   const table = !!own.answer?.by_day;
   const kinds = own.answer?.kinds ?? [];
   // Everyone's from the answer log: where the server lists only the reader's own (or this reader isn't an admin).
-  const older = !mine && !overview && (own.older || !onWhose);
+  const older = !mine && (own.older || !onWhose);
   const all = useEveryone(sel, older, days, mine ? "" : user);
   const src = older ? all : own;
 
@@ -706,7 +704,8 @@ function TraceSessions({
     const hidden = new Set(listsSessions ? (own.answer?.hidden_threads ?? []) : []);
     // A trace shared by sessions is listed as each session's part: one a hook recorded reads its own part.
     const folded = (t: OtelListed) => !!t.session && (threads.has(t.session) || hidden.has(t.session));
-    const listed = otelRows.filter((t) => otelAt(t) >= floor && !bySessionPart(t).every(folded));
+    // By how many it helped, a trace of its own has no place: none is learned from.
+    const listed = helpful ? [] : otelRows.filter((t) => otelAt(t) >= floor && !bySessionPart(t).every(folded));
     // Grouped by session, a session's traces are one row, where its newest sits; a trace of no session is its own.
     const ot: Grouped[] = bySession
       ? groupBySession(listed.flatMap(bySessionPart).filter((t) => !folded(t)))
@@ -720,10 +719,10 @@ function TraceSessions({
     }
     while (j < ot.length) out.push(ot[j++]!);
     return out;
-  }, [own.raw, own.answer, own.more.next, otelRows, via, type, fed, scored, group]);
+  }, [own.raw, own.answer, own.more.next, otelRows, via, type, fed, scored, group, helpful]);
   // What the list says of the OpenTelemetry traces in it: a window cut to their 30 days, the newest 200 alone.
   const otelNote =
-    via !== "sessions" && otel.ok && otelRows.length > 0
+    !helpful && via !== "sessions" && otel.ok && otelRows.length > 0
       ? [
           days > OTEL_DAYS ? `OpenTelemetry traces go back ${OTEL_DAYS} days at most: those listed are from the last ${OTEL_DAYS}.` : "",
           otel.total > otel.traces.length
@@ -829,7 +828,7 @@ function TraceSessions({
     return { feedback: sum((c) => c.feedback), good: sum((c) => c.good), bad: sum((c) => c.bad), relabelled: sum((c) => c.relabelled) };
   };
   // The table: the columns shown and the order sorted in.
-  const view = useTableView(whose !== "mine" && !user, items.some((x) => "s" in x));
+  const view = useTableView(whose !== "mine" && !user, items.some((x) => "s" in x), helpful);
   // What each row says as a card beside an open trace (Metadata), as many fields as fit the list's width.
   const cardMeta = useCardMeta("traces", CARD_FIELDS, CARD_DEFAULTS);
   const rowOf = (x: { s: AgentRow } | Grouped): TRow =>
@@ -945,20 +944,20 @@ function TraceSessions({
     ) : null;
 
   const lede =
-    whose === "mine"
+    helpful
+      ? `${user || "Everyone"}'s sessions by how many later ones of other people their advice helped in the last ${days} days, whenever they ran.`
+      : whose === "mine"
       ? "Your sessions with your agents, newest first, with the advice each was given."
       : whose === "all"
         ? "Everyone's sessions and runs, newest first, with the advice each was given."
-        : whose === "overview"
-          ? "How your team uses its agents and memory: who runs them, what it costs, how it goes, and whose advice helps."
-          : "The team's sessions and runs, person by person, with the advice each was given.";
+        : "The team's sessions and runs, person by person, with the advice each was given.";
   const people = mine ? [] : older ? all.people : (own.answer?.people ?? []);
   // Whose each session is, a column of its own: in everyone's list, no person picked.
   const who = whose !== "mine" && !user;
 
   // The search and filter, over the table; beside an open trace, over the list's column alone.
   const bar = (
-          <ListBar title={overview ? "All memory" : "Traces"}>
+          <ListBar title="Traces">
             <SearchBox value={typed} onChange={setTyped} label={otelOffered ? "Search traces" : "Search sessions"} />
             <SortFilter
               modal={FILTER_MODAL}
@@ -1056,7 +1055,7 @@ function TraceSessions({
   // No sessions of the reader's own: an admin's Whose stays, so everyone's sessions are a click away, and the
   // OpenTelemetry traces the reader may read, with their own filters.
   const noneBar = (onWhose || otelOffered) && (
-    <ListBar title={overview ? "All memory" : "Traces"}>
+    <ListBar title="Traces">
       {otelOffered && <SearchBox value={typed} onChange={setTyped} label="Search traces" />}
       <SortFilter
         modal={FILTER_MODAL}
@@ -1101,7 +1100,7 @@ function TraceSessions({
   );
   // The list an engine without the table sends: its own filters, over its tiles.
   const legacyBar = (
-    <ListBar title={overview ? "All memory" : "Traces"}>
+    <ListBar title="Traces">
       <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
       <SortFilter
         modal={FILTER_MODAL}
@@ -1184,50 +1183,24 @@ function TraceSessions({
   );
 
   return (
-    <div className={`studio ap lr ad trc${overview ? " trc-all" : ""}`}>
+    <div className="studio ap lr ad trc">
       <header className="lv-top">
         <div>
-          <h1>{overview ? "All memory" : "Traces"}</h1>
-          <p className="ap-muted">{lede}</p>
+          <h1>Traces</h1>
+          <p className="ap-muted">
+            {lede}
+            {helpful && (
+              <>
+                {" "}
+                <button type="button" className="ap-link trc-newest" onClick={() => setOrder(null)}>
+                  Show newest first
+                </button>
+              </>
+            )}
+          </p>
         </div>
       </header>
-      {overview ? (
-        <>
-          <ListBar>
-            <SearchBox value={typed} onChange={setTyped} label="Search people" />
-            <SortFilter
-              modal={FILTER_MODAL}
-              narrowed={!!started || days !== 30}
-              onClear={() => {
-                // Every filter back to its default, what is kept for the next visit too.
-                setOptions(CLEARED);
-                setStarted(null);
-                setDays(30);
-              }}
-            >
-              <FilterSection title="Started by">
-                <Seg label="Started by" items={STARTED} on={started} set={(v) => setStarted(v || null)} />
-              </FilterSection>
-              <FilterSection title="Period">
-                <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
-              </FilterSection>
-            </SortFilter>
-          </ListBar>
-          <TeamOverview sel={sel} days={days} started={started} q={typed} onUser={onUser} onTrace={onTrace} />
-          {(appRuns.a?.total.traces ?? 0) > 0 && (
-            <section className="trc-all-apps" aria-labelledby="trc-all-apps-h">
-              <h2 id="trc-all-apps-h">Applications</h2>
-              <p className="ap-muted">
-                Runs your services send over OpenTelemetry: how many, how they failed, how long they took and what they cost.{" "}
-                <a className="ap-link" href="#/telemetry">
-                  Open OpenTelemetry
-                </a>
-              </p>
-              <TraceMetrics sel={sel} />
-            </section>
-          )}
-        </>
-      ) : mine && names && !names.length && !named ? (
+      {mine && names && !names.length && !named ? (
         otelRows.length > 0 ? (
           <ListSplit
             state={panel}
@@ -1279,6 +1252,7 @@ function TraceSessions({
             bar={bar}
             // Beside an open trace, the list keeps the height they would take.
             above={
+              !helpful &&
               !open &&
               via !== "otel" && (
                 <Insights

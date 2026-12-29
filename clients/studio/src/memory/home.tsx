@@ -26,10 +26,8 @@ const FACT_SAMPLE = 200;
 export type HrefOf = (f: Focus, options?: Record<string, string>) => string;
 
 export interface HomeProps {
-  /** Its tabs (Overview, Usage), above the rest. */
-  tabs?: React.ReactNode;
   sel: Selection;
-  /** The team the memory read is of, named under the tabs; empty for the whole org, which goes unnamed. */
+  /** The team the memory read is of, named first; empty for the whole org, which goes unnamed. */
   scope: string;
   /** The reader, as the memory names them. */
   me?: string;
@@ -378,7 +376,6 @@ export function Home({
   connect,
   onSummary,
   waiting,
-  tabs,
 }: HomeProps) {
   const key = JSON.stringify([sel.org, sel.team, sel.branch]);
 
@@ -713,7 +710,6 @@ export function Home({
 
   const header = (
     <header className="hm-head">
-      {tabs}
       <div className="hm-title">
         {(scope || updating || (why && kept)) && (
           <p className="hm-scope">

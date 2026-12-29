@@ -36,6 +36,8 @@ export type Answer = {
   team?: string;
   /** What else the reader may ask for: everyone's, and which teams' people's. A server from before doesn't say. */
   may?: { everyone: boolean; teams: string[] };
+  /** `of: "everyone"`: the ids of those on each team. A server from before doesn't say. */
+  teams?: Record<string, string[]>;
   days: number;
   /** When it was worked out (µs), which is where its window ends. */
   at: number;
@@ -125,6 +127,8 @@ export type Book = {
   names: Record<Dim, string[]>;
   people: Person[];
   prsFrom?: PrsFrom;
+  /** The teams with someone here, each with its people: someone on two is in both. Empty where the answer doesn't say. */
+  teams: { name: string; people: Person[] }[];
   /** Sessions opened by scripts and test runs, which nothing here counts. */
   scripts: number;
   /** The folders "Other folders" stands for. */
@@ -272,7 +276,7 @@ export function bookOf(all: Answer): Book {
   const harness = ranked(a.harnesses, tokens(3, a.harnesses.length), agentName);
   const names = peopleNames(a.people.map((p) => p.user));
   const initials = initialsOf(names);
-  return {
+  const book: Omit<Book, "teams"> = {
     of: a.of,
     team: a.team,
     may: { everyone: a.may?.everyone ?? a.of === "everyone", teams: a.may?.teams ?? [] },
@@ -324,6 +328,10 @@ export function bookOf(all: Answer): Book {
       plans: (p.plans ?? []).map(planOf),
     })),
   };
+  const teams = Object.entries(a.teams ?? {})
+    .map(([name, on]) => ({ name, people: book.people.filter((p) => on.includes(p.user)) }))
+    .filter((t) => t.people.length);
+  return { ...book, teams };
 }
 
 /* ---------- What the page is narrowed to ---------- */

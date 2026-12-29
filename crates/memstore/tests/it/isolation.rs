@@ -1939,6 +1939,19 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         "a team's member read its people's usage: {status} {raw}"
     );
     admin(s, leads(true)).await;
+    // Who is on which team goes with everyone's alone.
+    let teams = |raw: &str| serde_json::from_str::<Value>(raw).unwrap()["teams"].clone();
+    let (_, raw) = usage(person("alice@acme.com"), Value::Null).await;
+    assert!(
+        teams(&raw)["a1"]
+            .as_array()
+            .is_some_and(|t| t.contains(&json!("carol@acme.com"))),
+        "acme's admin reads its teams' people: {raw}"
+    );
+    for more in [Value::Null, of("a1")] {
+        let (_, raw) = usage(person("bob@acme.com"), more).await;
+        assert!(teams(&raw).is_null(), "a team's admin: {raw}");
+    }
     let (status, raw) = usage(person("bob@acme.com"), of("a1")).await;
     assert!(
         status == 200
@@ -2045,6 +2058,109 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         (400..500).contains(&status) && !raw.contains(agent_mark),
         "a member picked another person's sessions: {status} {raw}"
     );
+    // What one person's sessions taught (`taught`): a note learned from carol's session. She reads that she taught it;
+    // acme's admin reads hers by name while the org shows its people's activity; bob reads none of it, asking for hers
+    // or for his own; another org's member nothing.
+    {
+        let scope = Scope::org("acme").unwrap();
+        let map = json!({"categories": {"taught": {"description": "d", "situations": {
+                "fix-it": {"when": "fix it", "skills": []}}}},
+            "assign": {format!("{agent_sid}#0"): ["taught", "fix-it"]}, "notes": {"taught/fix-it": "h"},
+            "acl": ["*"], "linked": "",
+            "written": {"taught/fix-it": {"runs": 1, "wrong": 0, "context": "", "format": "kinds-4-general"}}});
+        let doc = crate::advice_versions::doc("advice/map", &map.to_string());
+        store.commit(&scope, "test", &[doc], &[]).await.unwrap();
+        let hers = |status: u16, raw: &str| {
+            let v: Value = serde_json::from_str(raw).unwrap_or_default();
+            status == 200 && v["user"] == "carol@acme.com" && v["taught"] == 1
+        };
+        // Everyone's sessions by how many later ones they helped: acme's admin's to ask alone, as everyone's are.
+        for (who, whose, reads) in [
+            ("alice@acme.com", "all", true),
+            ("bob@acme.com", "all", false),
+            ("bob@acme.com", "mine", false),
+            ("erin@globex.com", "all", false),
+        ] {
+            let ask = json!({"op": "agent_sessions", "whose": whose, "harness": "isocode", "sort": "helped", "days": 7});
+            let (status, raw) = post(&format!("{s}/browse?org=acme"), &person(who), &ask).await;
+            assert_eq!(status == 200, reads, "{who} asking {ask}: {status} {raw}");
+            assert!(reads || !raw.contains("carol@acme.com"), "{who}: {raw}");
+        }
+        let taught = |bearer: String, user: Value| {
+            let s = s.to_string();
+            async move {
+                let mut req = json!({"op": "taught", "days": 7});
+                if !user.is_null() {
+                    req["user"] = user;
+                }
+                post(&format!("{s}/browse?org=acme"), &bearer, &req).await
+            }
+        };
+        let start = Instant::now();
+        loop {
+            let (status, raw) = taught(person("carol@acme.com"), Value::Null).await;
+            assert_eq!(status, 200, "what carol's sessions taught: {raw}");
+            // How her teammates' sessions went is theirs, not hers to work out from counts.
+            assert!(
+                !raw.contains(r#""good""#) && !raw.contains(r#""bad""#),
+                "carol is told how others' sessions went: {raw}"
+            );
+            if hers(status, &raw) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "carol doesn't read what her session taught: {raw}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        for (who, user, reads) in [
+            ("alice@acme.com", json!("carol@acme.com"), true),
+            ("bob@acme.com", Value::Null, false),
+            ("bob@acme.com", json!("bob@acme.com"), false),
+            ("bob@acme.com", json!("carol@acme.com"), false),
+            ("bob@acme.com", json!("CAROL@acme.com"), false),
+            ("erin@globex.com", Value::Null, false),
+            ("erin@globex.com", json!("carol@acme.com"), false),
+        ] {
+            // An admin is given the last answer while the next is worked out: asked until it has the note.
+            let asked = Instant::now();
+            let (status, raw) = loop {
+                let (status, raw) = taught(person(who), user.clone()).await;
+                if !reads || hers(status, &raw) || asked.elapsed() > Duration::from_secs(30) {
+                    break (status, raw);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            };
+            assert_eq!(
+                hers(status, &raw),
+                reads,
+                "{who} asking for {user}: {status} {raw}"
+            );
+            assert!(
+                reads || !raw.contains("carol@acme.com"),
+                "{who} asking for {user}: {status} {raw}"
+            );
+        }
+        for on in [false, true] {
+            admin(
+                s,
+                json!({"op": "set_settings", "org": "acme", "settings": {"activity": on}}),
+            )
+            .await;
+            for (who, user) in [
+                ("alice@acme.com", json!("carol@acme.com")),
+                ("carol@acme.com", Value::Null),
+            ] {
+                let (status, raw) = taught(person(who), user).await;
+                assert_eq!(
+                    hers(status, &raw),
+                    on,
+                    "{who} with activity {on}: {status} {raw}"
+                );
+            }
+        }
+    }
     // The tagged member's named session is hers alone in the log, with what she ended it with: carol naming
     // its name ended a session of her own.
     let tagged_rows: Vec<_> = logged

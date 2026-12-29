@@ -196,10 +196,17 @@ code. It is everyone's (`"of": "everyone"`) for the org's admins while the org s
 caller's own alone (`"of": "you"`) for anyone else. `"members_of": "<team>"` asks for one team's people's (`"of": "team"`):
 their use wherever they worked in the org's memory, for that team's admins (`team admin`) and the org's, while the org
 shows its people's activity, refused with a 400 to anyone else. The team's people are those added to it by name, not
-those only an email domain or a provider's group admits. `may` (`{"everyone", "teams"}`) says which the caller may ask for. Where the org takes `POST /usage/local`,
+those only an email domain or a provider's group admits. `may` (`{"everyone", "teams"}`) says which the caller may ask for, and everyone's also has `teams`, the ids of those of them on each team. Where the org takes `POST /usage/local`,
 a person also has `work`, `skills` and `plans`, and their machine's count of what their agents used stands in place of their
 sessions' over the days it covers, unless the sessions counted more. A person's sessions alone, unless
-`"automated": true` asks for a program's. A path is a JSON array of segments:
+`"automated": true` asks for a program's.
+`taught` (a person's Usage page) answers what the caller's own sessions of all time taught the team's advice (`taught`, how
+many notes) and what came of it over the last `days` (30, at most 365): how many of other people's sessions those notes
+helped (`helped`) and the caller's own sessions they came from
+(`sessions`, at most 5). It names no one else and none of their sessions, and doesn't say how others' sessions went.
+`"user": "<id>"` asks for one person's, with that (`good`, `bad`), for the org's admins alone, refused with a 400 to anyone else.
+Refused to everyone while the org's activity setting is off. With `"wait": false` it may answer `{"working": true}` while
+it is worked out: ask again in a few seconds. A path is a JSON array of segments:
 
 ```bash
 curl -s localhost:8080/browse -d '{"op": "ls", "path": ["sources"]}'
