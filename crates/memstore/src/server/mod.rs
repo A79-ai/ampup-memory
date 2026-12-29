@@ -20061,6 +20061,17 @@ async fn mcp(
                         o.insert(CODEX_THREAD.into(), json!(t));
                     }
                 }
+                // An agent's own start in a host with no hooks, which names the conversation on every call (ChatGPT:
+                // [`chatgpt_thread`]), is of that conversation: the session it has open there, not one more for each
+                // start the agent makes in it. A `thread` the call gave stands.
+                if name == "start_session"
+                    && !hook
+                    && a["thread"].as_str().is_none_or(|t| t.trim().is_empty())
+                    && let Some(t) = chatgpt_thread(&req["params"])
+                    && let Some(o) = a.as_object_mut()
+                {
+                    o.insert("thread".into(), json!(t));
+                }
                 // When a session happened (a backfill of past sessions), what it used and its name are the hook
                 // client's to say: an agent's own end is dated when it ends, and says nothing of its cost or name.
                 if name == "end_session"
@@ -24740,6 +24751,13 @@ fn codex_thread(params: &Value) -> Option<String> {
     let t = params["_meta"]["x-codex-turn-metadata"]["thread_id"]
         .as_str()?
         .trim();
+    (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
+}
+
+/// The conversation a ChatGPT tool call was made in: `_meta`'s `openai/session`, its anonymized id for the
+/// conversation, the same on every call made in it. ChatGPT runs no hooks, so nothing else joins its calls.
+fn chatgpt_thread(params: &Value) -> Option<String> {
+    let t = params["_meta"]["openai/session"].as_str()?.trim();
     (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
 }
 
