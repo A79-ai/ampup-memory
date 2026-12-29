@@ -230,7 +230,7 @@ pub struct Deleted {
     pub not_deleted: BTreeMap<&'static str, usize>,
     /// Tables with nothing left from before the forget or purge that was waiting for it ([`Store::cleared_due`]).
     #[serde(skip)]
-    pub due_done: Vec<TableIdent>,
+    pub due_done: Vec<(TableIdent, i64)>,
 }
 
 /// Why a table wasn't counted, or its files not deleted, where that is no failure to read it.
@@ -576,9 +576,11 @@ impl Store {
 
     async fn mark_due(&self, ident: &TableIdent, at: i64) -> Result<()> {
         // A later one covers what an earlier one waits for.
-        let at = due(&self.load_fresh(ident).await?).unwrap_or(at).max(at);
-        self.update_props(ident, &[(DUE_PROP.into(), at.to_string())], &[])
-            .await
+        let later = |is: Option<&str>| {
+            let is = is.and_then(|v| v.parse::<i64>().ok());
+            Some(is.unwrap_or(at).max(at).to_string())
+        };
+        self.change_mark(ident, DUE_PROP, later).await
     }
 
     /// Deletes the files a count found ([`Store::count_unnamed`]) in `tables`, one scope's, a table at a time until
@@ -630,19 +632,24 @@ impl Store {
             let text = l.files.iter().filter(|f| holds_text(f.kind)).count();
             let old = (chrono::Utc::now() - LEFT_AFTER).timestamp_millis();
             // Not while a stopped rewrite's files wait for their sweep.
-            if due(&l.table).is_some_and(|at| at < old)
+            if let Some(at) = due(&l.table).filter(|at| *at < old)
                 && gone.can_hold_text() == text
                 && pass_ids(&l.table).next().is_none()
             {
-                out.due_done.push(ident.clone());
+                out.due_done.push((ident.clone(), at));
             }
         }
         out
     }
 
-    /// `ident` holds nothing more from before the forget or purge that waited for it, and that was recorded.
-    pub async fn cleared_due(&self, ident: &TableIdent) -> Result<()> {
-        self.update_props(ident, &[], &[DUE_PROP.to_string()]).await
+    /// `ident` holds nothing more from before `at`, when the forget or purge that waited for it began, and that was
+    /// recorded. A later one's mark stays.
+    pub async fn cleared_due(&self, ident: &TableIdent, at: i64) -> Result<()> {
+        let later = |is: Option<&str>| {
+            is.filter(|v| v.parse::<i64>().is_ok_and(|v| v > at))
+                .map(str::to_string)
+        };
+        self.change_mark(ident, DUE_PROP, later).await
     }
 
     /// `gone`: what was deleted, by the time this stops for any reason.
