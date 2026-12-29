@@ -17,14 +17,18 @@ export const placeOf = (url: string) =>
 
 /** A pull request's or ticket's reference and link from its source (`github:owner/repo#413`). */
 export function refOf(source: string): { ref: string; url?: string } {
-  const gh = /^(github|gitlab):([^#\s]+)#(\d+)/.exec(source);
+  const gh = /^github:([^#\s]+)#(\d+)/.exec(source);
   if (gh)
     return {
-      ref: `${gh[2]} #${gh[3]}`,
-      url:
-        gh[1] === "gitlab"
-          ? `https://gitlab.com/${gh[2]}/-/merge_requests/${gh[3]}`
-          : `https://github.com/${gh[2]}/pull/${gh[3]}`,
+      ref: `${gh[1]} #${gh[2]}`,
+      url: `https://github.com/${gh[1]}/pull/${gh[2]}`,
+    };
+  // GitLab numbers merge requests (`#!N`) apart from issues (`#N`). The source names no host: gitlab.com.
+  const gl = /^gitlab:([^#\s]+)#(!?)(\d+)/.exec(source);
+  if (gl)
+    return {
+      ref: `${gl[1]} ${gl[2] || "#"}${gl[3]}`,
+      url: `https://gitlab.com/${gl[1]}/-/${gl[2] ? "merge_requests" : "issues"}/${gl[3]}`,
     };
   // A git commit read from a GitHub remote (`git:OWNER/REPO@SHA`); local-only repos (`git:DIRNAME@SHA`) get no link.
   const commit = /^git:([^/@\s]+\/[^/@\s]+)@([0-9a-f]{7,40})$/i.exec(source);
