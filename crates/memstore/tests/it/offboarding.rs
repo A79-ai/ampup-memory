@@ -12305,6 +12305,92 @@ async fn a_delete_or_a_forget_takes_what_an_append_on_its_way_would_write() {
     );
 }
 
+/// A forget finds the orgs there are when it begins, those made on another server just before too: with no org named, and
+/// with that org named. An admin made a member on another server just before deletes no source.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forget_begins_with_the_directory_as_another_server_just_left_it() {
+    if !crate::own_process(
+        "offboarding::a_forget_begins_with_the_directory_as_another_server_just_left_it",
+    ) {
+        return;
+    }
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_LLM", "off");
+        // Neither server reads the directory again unless it asks for it as it is now.
+        std::env::set_var("AMPUP_MEMORY_MAX_STALENESS_MS", "600000");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let issuer = start_idp().await;
+    let urls = servers(&store, &issuer, vec![store.catalog(), store.catalog()]).await;
+    let (a, b) = (urls[0].as_str(), urls[1].as_str());
+    let bea = id_token(&issuer, "bea@acme.com");
+    for (org, named) in [("one", None), ("two", Some("two"))] {
+        // The first server has read the directory before the org is made.
+        admin(a, json!({"op": "show"})).await;
+        for req in [
+            json!({"op": "create_org", "org": org, "admin": "alice@acme.com"}),
+            json!({"op": "add_member", "org": org, "user": "bea@acme.com", "role": "member"}),
+        ] {
+            admin(b, req).await;
+        }
+        let word = format!("xqjust{org}x");
+        let note = json!({"source": "notes", "body": word, "for": "team"});
+        let (status, said) = post(&format!("{b}/remember?org={org}"), &bea, &note).await;
+        assert_eq!(status, 200, "{said}");
+        assert!(!files_with(dir.path(), &word).is_empty());
+        let forget = json!({"op": "forget_user", "org": named, "user": "bea@acme.com"});
+        let (status, said) = admin_as(a, ADMIN_KEY, forget).await;
+        println!("{org}: {status} {said}");
+        assert_eq!(status, 200, "{org}: {said}");
+        assert_eq!(
+            files_with(dir.path(), &word),
+            Vec::<PathBuf>::new(),
+            "{org}: {said}"
+        );
+        let now = memstore::people::directory::Directory::fresh(&store)
+            .await
+            .unwrap();
+        assert!(!now.orgs[org].members.contains_key("bea@acme.com"), "{org}");
+    }
+    // The first server knows alice as an admin of this one: it made it.
+    let (org, word) = ("three", "xqjustthreex");
+    admin(
+        a,
+        json!({"op": "create_org", "org": org, "admin": "alice@acme.com"}),
+    )
+    .await;
+    let scope = Scope::org(org).unwrap();
+    for n in ["1", "2"] {
+        let doc = Episode::new(
+            &format!("doc:rules/{n}"),
+            format!("{word} {n}").as_bytes(),
+            &["*"],
+        );
+        store.commit(&scope, "test", &[doc], &[]).await.unwrap();
+    }
+    let alice = id_token(&issuer, "alice@acme.com");
+    let delete =
+        |n: &str| json!({"op": "forget_source", "org": org, "sources": [format!("doc:rules/{n}")]});
+    let (status, said) = admin_as(a, &alice, delete("1")).await;
+    assert_eq!(status, 200, "{said}");
+    assert!(files_with(dir.path(), &format!("{word} 1")).is_empty());
+    admin(a, json!({"op": "show", "org": org})).await;
+    for (user, role) in [("dan@acme.com", "admin"), ("alice@acme.com", "member")] {
+        admin(
+            b,
+            json!({"op": "add_member", "org": org, "user": user, "role": role}),
+        )
+        .await;
+    }
+    let (status, said) = admin_as(a, &alice, delete("2")).await;
+    println!("{org}: {status} {said}");
+    assert_eq!(status, 403, "{said}");
+    assert!(!files_with(dir.path(), &format!("{word} 2")).is_empty());
+}
+
 /// Nobody is added to an org again before their forget there is done, by whichever change, on whichever server, and what
 /// they save once it is done stays: while it runs, and once it stopped, until it is run again, also by a server started
 /// since. An import leaves them out, says so and applies the rest. Someone who may not add them is told nothing of it.
