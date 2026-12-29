@@ -43,7 +43,16 @@ pub struct Swept {
     pub elsewhere: usize,
 }
 
-/// Whether anyone the episode was shared with can still read it.
+/// Whether anyone the episode was shared with can still read it: by who may read it now, never its text, which a sweep
+/// would fetch for every episode the log names.
+async fn episode_readable(store: &Store, scope: &Scope, id: &str, acl: &[String]) -> Result<bool> {
+    let now = store.pin(scope, crate::MAIN).await?;
+    Ok(crate::extract::audience(acl)
+        .iter()
+        .any(|who| now.can_read_episode(id, who)))
+}
+
+/// Whether anyone the episode was shared with can still read it, and its text is there.
 async fn episode_alive(store: &Store, scope: &Scope, id: &str, acl: &[String]) -> Result<bool> {
     for who in crate::extract::audience(acl) {
         if store.episode_body(scope, &who, id).await?.is_some() {
@@ -93,6 +102,9 @@ pub async fn sweep_with(
     let mut answered: HashMap<Scope, Option<(i64, HashSet<String>)>> = HashMap::new();
     let mut first_unknown: Option<String> = None;
     let mut marks = train_log::SessionMarks::default();
+    let mut records = train_log::Records::default();
+    // The last episode checked, as its readers then: its markers are listed one after another.
+    let mut last: Option<(Scope, String, Vec<String>, bool)> = None;
     // Each marker is checked as it is listed and let go: on a large log, reading them all first held every path and
     // marker for longer than the hour between sweeps.
     let mut markers = train_log::markers(org).await?;
@@ -102,7 +114,7 @@ pub async fn sweep_with(
             done.elsewhere += 1;
             continue;
         }
-        if !train_log::call_exists(&m).await? {
+        if !records.holds(&m).await? {
             train_log::purge_call(&m).await?;
             done.dangling += 1;
             continue;
@@ -116,7 +128,20 @@ pub async fn sweep_with(
         }
         let store = current();
         let alive: Result<bool> = match m.kind.as_str() {
-            "episode" => episode_alive(&store, &m.scope, &m.id, &m.acl).await,
+            "episode" => match &last {
+                Some((scope, id, acl, alive))
+                    if *scope == m.scope && *id == m.id && *acl == m.acl =>
+                {
+                    Ok(*alive)
+                }
+                _ => {
+                    let alive = episode_readable(&store, &m.scope, &m.id, &m.acl).await;
+                    if let Ok(alive) = alive {
+                        last = Some((m.scope.clone(), m.id.clone(), m.acl.clone(), alive));
+                    }
+                    alive
+                }
+            },
             "run" => {
                 if !answered.contains_key(&m.scope) {
                     let listed = crate::now_micros();

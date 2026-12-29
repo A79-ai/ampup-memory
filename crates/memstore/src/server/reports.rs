@@ -33,8 +33,7 @@ pub type RowKey = (DateTime<Utc>, Option<String>);
 /// A report written longer ago than this is a stopped process's: its usage counts, its readings don't.
 const FRESH: TimeDelta = TimeDelta::minutes(3);
 /// How often the place is found again (its credentials taken again; sooner where they run out sooner, as the
-/// lease's do), and stopped processes' reports read again (they are kept otherwise: a stopped process never
-/// writes again).
+/// lease's do), and, on a store whose listing doesn't date its objects, stopped processes' reports read again.
 const AGAIN: Duration = Duration::from_secs(300);
 
 /// One process's counts as it last wrote them.
@@ -245,9 +244,11 @@ async fn write_once(store: &crate::Store, report: &Report) -> Result<()> {
     Ok(())
 }
 
-/// Every other process's report, as last written. Stopped processes' reports are read once and kept (and
-/// read again every [`AGAIN`]); one whose newest hour is past [`crate::usage::KEEP_DAYS`] is deleted. A store
-/// that refused a read is asked once more with the place found again (fresh credentials).
+/// Every other process's report, as last written. A report is read once and kept until the listing says it was put
+/// again: every start leaves one, kept for [`crate::usage::KEEP_DAYS`], and an object store bills every read. Where the
+/// listing doesn't date its objects (a local directory), a stopped process's is kept for [`AGAIN`]. One whose newest
+/// hour is past `KEEP_DAYS` is deleted. A store that refused a read is asked once more with the place found again (fresh
+/// credentials).
 pub async fn others(state: &State) -> Result<Vec<Arc<Report>>> {
     let store = state.store.read().unwrap().clone();
     others_in(&store).await
@@ -265,17 +266,24 @@ async fn others_in(store: &crate::Store) -> Result<Vec<Arc<Report>>> {
 }
 
 async fn others_once(store: &crate::Store) -> Result<Vec<Arc<Report>>> {
-    /// Stopped processes' reports by name, and since when they are kept.
-    type Kept = (Instant, HashMap<String, Arc<Report>>);
-    static KEPT: LazyLock<tokio::sync::Mutex<Kept>> =
-        LazyLock::new(|| tokio::sync::Mutex::new((Instant::now(), HashMap::new())));
+    /// A report as it was read.
+    struct Kept {
+        report: Arc<Report>,
+        /// When it was put, as it was listed ([`put`]).
+        put: Option<String>,
+        read: Instant,
+    }
+    static KEPT: LazyLock<tokio::sync::Mutex<HashMap<String, Kept>>> =
+        LazyLock::new(Default::default);
+    /// When a listed object was put, and its tag: none where the listing doesn't say.
+    fn put(m: &opendal::Metadata) -> Option<String> {
+        let at = m.last_modified()?;
+        Some(format!("{at} {}", m.etag().unwrap_or_default()))
+    }
     let Some(op) = place_in(store).await? else {
         return Ok(vec![]);
     };
     let mut kept = KEPT.lock().await;
-    if kept.0.elapsed() >= AGAIN {
-        *kept = (Instant::now(), HashMap::new());
-    }
     let now = Utc::now();
     let mine = format!("{}.json", holder());
     let mut out = vec![];
@@ -285,22 +293,39 @@ async fn others_once(store: &crate::Store) -> Result<Vec<Arc<Report>>> {
         if !name.ends_with(".json") || name.starts_with('_') || name == mine {
             continue;
         }
-        listed.insert(name.clone());
-        if let Some(r) = kept.1.get(&name) {
-            out.push(r.clone());
-            continue;
-        }
-        let body = match op.read(&name).await {
-            Ok(b) => b.to_vec(),
-            // Deleted since it was listed.
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound => continue,
-            Err(e) => return Err(anyhow::Error::from(e).context(format!("read report {name}"))),
-        };
-        let r: Report = match serde_json::from_slice(&body) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("reports: {name} doesn't read, left out: {e}");
-                continue;
+        let put = put(entry.metadata());
+        let held = kept.get(&name).filter(|k| match &put {
+            Some(_) => k.put == put,
+            None => !k.report.fresh(now) && k.read.elapsed() < AGAIN,
+        });
+        let r = match held {
+            Some(k) => k.report.clone(),
+            None => {
+                let read = op.read(&name).await;
+                crate::loads::read_as("reports", read.as_ref().map_or(0, |b| b.len()));
+                let body = match read {
+                    Ok(b) => b.to_vec(),
+                    // Deleted since it was listed.
+                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(anyhow::Error::from(e).context(format!("read report {name}")));
+                    }
+                };
+                let report: Arc<Report> = match serde_json::from_slice(&body) {
+                    Ok(r) => Arc::new(r),
+                    Err(e) => {
+                        eprintln!("reports: {name} doesn't read, left out: {e}");
+                        continue;
+                    }
+                };
+                let read = Instant::now();
+                let k = Kept {
+                    report: report.clone(),
+                    put,
+                    read,
+                };
+                kept.insert(name.clone(), k);
+                report
             }
         };
         if now - r.written_at > TimeDelta::days(crate::usage::KEEP_DAYS) + TimeDelta::hours(1) {
@@ -312,13 +337,10 @@ async fn others_once(store: &crate::Store) -> Result<Vec<Arc<Report>>> {
             }
             continue;
         }
-        let r = Arc::new(r);
-        if !r.fresh(now) {
-            kept.1.insert(name, r.clone());
-        }
+        listed.insert(name);
         out.push(r);
     }
-    kept.1.retain(|name, _| listed.contains(name));
+    kept.retain(|name, _| listed.contains(name));
     Ok(out)
 }
 
