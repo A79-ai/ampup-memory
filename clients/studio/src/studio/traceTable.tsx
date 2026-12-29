@@ -4,7 +4,7 @@
 // (learned.css). The scorecard (`Card`) is the same row drawn as a card, for the looks that list traces as cards.
 import "./looks.css";
 import "./trace-table.css";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { when } from "../memory/format";
 import { useSaved } from "../memory/saved";
 import { otelId, otelSessionId, type OtelListed } from "./otelSteps";
@@ -564,7 +564,67 @@ function Card({ r, meta }: { r: TRow; scale?: Scale; meta?: Set<string> }) {
   );
 }
 
-/** A row: a button that opens it, its cells in the columns shown; on one that went wrong, a way to fix it. */
+/** What a reader may do to a row's session from the list (its More menu): delete it. */
+export type RowAction = { label: string; sub?: string; danger?: boolean; run: () => void };
+
+/** A row's More menu: closed by a pick, Escape or a click outside. */
+function RowMore({ actions }: { actions: RowAction[] }) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => {
+      if (!(e.target instanceof Node && root.current?.contains(e.target))) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  return (
+    <div className="tt-more" data-open={open || undefined} ref={root}>
+      <button
+        type="button"
+        className="tt-more-btn"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="More actions"
+        title="More actions"
+        onClick={() => setOpen((o) => !o)}
+      >
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden>
+          <path d="M3 8h.4 M7.8 8h.4 M12.6 8h.4" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" />
+        </svg>
+      </button>
+      {open && (
+        <div className="tt-more-menu" role="menu">
+          {actions.map((a) => (
+            <button
+              key={a.label}
+              type="button"
+              role="menuitem"
+              className="tt-more-item"
+              data-danger={a.danger || undefined}
+              onClick={() => {
+                setOpen(false);
+                a.run();
+              }}
+            >
+              {a.label}
+              {a.sub && <span className="tt-more-sub">{a.sub}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A row: a button that opens it, its cells in the columns shown; on one that went wrong, a way to fix it; and,
+ * where the reader may delete it, a More menu. */
 export function TableRow({
   r,
   view,
@@ -572,6 +632,7 @@ export function TableRow({
   scale,
   meta,
   pick,
+  actions,
 }: {
   r: TRow;
   view: TableView;
@@ -581,13 +642,15 @@ export function TableRow({
   /** The list's largest figures, for a card's bars. */
   scale?: Scale;
   pick: () => void;
+  /** What the reader may do to it from the list; none, no menu. */
+  actions?: RowAction[];
 }) {
   const [sending, setSending] = useState(false);
   const cells = view.cols.filter((c) => c.id !== "name" && c.id !== "started");
   const wrong = r.status.tone === "bad" || r.status.tone === "warn";
   const saved = useSaved();
   return (
-    <li className="tt-row" data-wrong={wrong || undefined}>
+    <li className="tt-row" data-wrong={wrong || undefined} data-more={(actions?.length && !saved) || undefined}>
       <button
         className={`lv-item tt-item${r.what !== "session" ? " trs-otel" : ""}${r.what === "group" ? " trs-session" : ""}${on ? " on" : ""}`}
         aria-current={on || undefined}
@@ -635,6 +698,7 @@ export function TableRow({
           Fix with Claude
         </button>
       )}
+      {!!actions?.length && !saved && <RowMore actions={actions} />}
       {sending && <SendToAgent briefs={[briefOfRow(r)]} onClose={() => setSending(false)} />}
     </li>
   );

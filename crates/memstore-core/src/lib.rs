@@ -2714,6 +2714,16 @@ pub fn conversation_of(harness: Option<&str>, thread: Option<&str>, id: &str) ->
     Some(format!("{SESSION_DOCUMENTS}{app}/{session}"))
 }
 
+/// The app a session deleted by its id is marked forgotten under ([`deleted_session`]): no harness's name.
+pub const DELETED_APP: &str = "deleted";
+
+/// What a delete of logged session `id` by its id marks forgotten (`session_delete`): the session itself, whatever
+/// conversation it ran in or none, so one a client opened with no `thread` stays deleted when the client sends more of
+/// it, and a purge takes its row.
+pub fn deleted_session(id: &str) -> String {
+    format!("{SESSION_DOCUMENTS}{DELETED_APP}/{id}")
+}
+
 /// The name session `id` was opened by, where its person named it (`<name>.<hash of who>`). None for one the server
 /// gave.
 pub fn named_session(id: &str) -> Option<&str> {

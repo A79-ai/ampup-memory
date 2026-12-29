@@ -3366,6 +3366,9 @@ impl Store {
                 }
                 let of = crate::conversation_of(apps[i].as_deref(), of[i].as_deref(), &id);
                 let whole = of.and_then(|c| crate::forgotten_as(&forgotten, &c, &asker));
+                // Or deleted by its own id, whatever conversation it ran in.
+                let deleted = crate::deleted_session(&id);
+                let whole = whole.or_else(|| crate::forgotten_as(&forgotten, &deleted, &asker));
                 let Some((app, _)) = whole.and_then(|of| of.rsplit_once('/')) else {
                     continue;
                 };

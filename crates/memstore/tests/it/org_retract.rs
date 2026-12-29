@@ -1176,6 +1176,153 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
         .await
         .unwrap();
     stays_deleted(&sid).await;
+
+    // A session deleted from Traces by its id (`session_delete`): its person deletes their own, acme's admin anyone's,
+    // and nobody else does. It stays deleted through the sweep and through its client ending it afterwards.
+    let delete = async |bearer: &str, sid: &str| {
+        let body = json!({"op": "session_delete", "org": "acme", "id": sid});
+        post(&format!("{s}/admin"), bearer, &[], &body).await
+    };
+    let end = async |bearer: &str, sid: &str| -> Value {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "end_session",
+            "arguments": {"session_id": sid, "transcript": "User: xqbench again\nAssistant: done", "outcome": "done"}}});
+        let (status, v) = post(&format!("{s}/mcp?org=acme"), bearer, &[], &call).await;
+        assert_eq!(status, 200, "{v}");
+        v
+    };
+    let (mine, admins, open_one) = (open().await, open().await, open().await);
+    end(&bob, &mine).await;
+    end(&bob, &admins).await;
+    let _ = memstore::sessions::flush().await;
+    fresh();
+    assert_eq!((kept(&mine).await, kept(&admins).await), (1, 1));
+    assert!(listed(&mine).await && listed(&admins).await && listed(&open_one).await);
+    // Alice's own session, which bob (a member) may not delete, nor may another org's admin delete anything of acme's.
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+        "arguments": {"context": "xqbench alice plans the offsite"}}});
+    let (status, v) = post(&format!("{s}/mcp?org=acme"), &alice, &[], &call).await;
+    assert_eq!(status, 200, "{v}");
+    let started: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap_or("{}")).unwrap();
+    let hers = started["session_id"].as_str().unwrap().to_string();
+    end(&alice, &hers).await;
+    let _ = memstore::sessions::flush().await;
+    fresh();
+    for (who, bearer, sid) in [
+        ("a member, another's session", bob.as_str(), hers.as_str()),
+        ("another org's admin", gary.as_str(), mine.as_str()),
+        ("a member, no such session", bob.as_str(), "no-such-session"),
+    ] {
+        let (status, v) = delete(bearer, sid).await;
+        assert_eq!(status, 403, "{who}: {v}");
+    }
+    let body = json!({"op": "session_delete", "org": "acme"});
+    let (status, v) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &body).await;
+    assert_eq!(status, 400, "no id: {v}");
+    assert!(
+        listed(&hers).await && listed(&mine).await,
+        "a refused delete took something"
+    );
+    // Bob deletes his own, acme's admin another of his, and one still open with nothing written of it yet.
+    for (bearer, sid) in [(&bob, &mine), (&alice, &admins), (&alice, &open_one)] {
+        let (status, v) = delete(bearer, sid).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(&v["sessions"], &json!(1), "{v}");
+    }
+    // Its client ends it afterwards: nothing of it is kept or listed again.
+    let v = end(&bob, &open_one).await;
+    assert!(
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("forgotten"),
+        "{v}"
+    );
+    for sid in [&mine, &admins, &open_one] {
+        stays_deleted(sid).await;
+    }
+    assert!(
+        listed(&hers).await,
+        "a delete took another person's session"
+    );
+    // Asked again (a delete whose server stopped part way), it goes on from its mark and finds nothing more; to
+    // anyone else it is still no session of theirs.
+    let (status, v) = delete(&bob, &mine).await;
+    assert_eq!((status, &v["episodes"]), (200, &json!(0)), "{v}");
+    assert_eq!(delete(&gary, &mine).await.0, 403);
+    // The purge takes their rows from the log, the one with no conversation of its own too: nothing is left to
+    // delete again. Alice's stays.
+    crate::put_long_ago(dir.path());
+    fresh();
+    store.purge_retracted_in(&acme.namespace()).await.unwrap();
+    fresh();
+    let log = store
+        .rows(&acme.namespace(), memstore::QA_LOG)
+        .await
+        .unwrap();
+    let left: Vec<String> = (log.rows.iter())
+        .flat_map(|b| memstore::strings(b, "answer_id"))
+        .collect();
+    for sid in [&mine, &admins, &open_one] {
+        let there = left.iter().any(|id| id.starts_with(sid.as_str()));
+        assert!(!there, "its row outlived the purge: {sid}");
+    }
+    assert!(left.contains(&hers), "{left:?}");
+    assert!(
+        listed(&hers).await,
+        "the purge took another person's session"
+    );
+
+    // A conversation a harness named, in two sessions (it was cut at a new task): deleted by either's id, both go.
+    // No key deletes it, nor acme's admin while acme keeps each person's activity to themselves; and once bob has
+    // left acme, the admin's delete still holds for all of it.
+    let threaded = async |task: &str| -> String {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+            "arguments": {"context": task, "harness": "claude-code", "thread": "conv-xq-1", "fresh": true}}});
+        let (status, v) = post(&format!("{s}/mcp?org=acme"), &bob, &[], &call).await;
+        assert_eq!(status, 200, "{v}");
+        let started: Value =
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap_or("{}"))
+                .unwrap();
+        started["session_id"].as_str().unwrap().to_string()
+    };
+    let one = threaded("xqbench first task").await;
+    end(&bob, &one).await;
+    let two = threaded("xqbench second task").await;
+    end(&bob, &two).await;
+    assert_ne!(one, two);
+    let _ = memstore::sessions::flush().await;
+    fresh();
+    assert!(listed(&one).await && listed(&two).await);
+    assert_ne!(
+        delete(&a_ingest, &one).await.0,
+        200,
+        "a key deleted a session"
+    );
+    let activity =
+        |on: bool| json!({"op": "set_settings", "org": "acme", "settings": {"activity": on}});
+    let (status, v) = post(&format!("{s}/admin"), &alice, &[], &activity(false)).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = delete(&alice, &one).await;
+    assert_eq!(
+        status, 403,
+        "an admin who reads no one's activity deleted it: {v}"
+    );
+    let (status, v) = post(&format!("{s}/admin"), &alice, &[], &activity(true)).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(
+        listed(&one).await && listed(&two).await,
+        "a refused delete took something"
+    );
+    let change = json!({"op": "remove_member", "org": "acme", "user": "bob@acme.com"});
+    let (status, v) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = delete(&alice, &two).await;
+    assert_eq!((status, &v["sessions"]), (200, &json!(2)), "{v}");
+    for sid in [&one, &two] {
+        stays_deleted(sid).await;
+    }
+    assert!(listed(&hers).await);
 }
 
 /// A skill's proposed revision (`/skills/review`) goes with what it rests on. It is the engine's own record, read by

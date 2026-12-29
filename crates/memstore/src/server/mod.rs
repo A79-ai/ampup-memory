@@ -62,6 +62,7 @@ mod reads;
 mod reports;
 pub(crate) use reports::standalone;
 mod routing;
+mod session_delete;
 pub(crate) mod session_reads;
 mod signin;
 pub mod studio;
@@ -14474,6 +14475,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "dream_now",
     "forget_user",
     "forget_source",
+    "session_delete",
     "forget_repo_seeds",
     "export_org",
     "purge_retracted",
@@ -17042,6 +17044,9 @@ async fn directory_change(
     }
     if req["op"] == "retract_facts" {
         return fact_retract::handle(state, &store, via, &req).await;
+    }
+    if req["op"] == "session_delete" {
+        return session_delete::handle(state, &store, who, via, superuser, &req).await;
     }
     if req["op"] == "forget_source" {
         // An import undone, or agents' notes and sessions' records by their exact sources: an org's admins in their

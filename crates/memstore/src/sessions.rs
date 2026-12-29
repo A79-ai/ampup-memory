@@ -4489,9 +4489,10 @@ pub(crate) async fn forgot_whole(
     l: &Logged,
     since: Option<std::time::Instant>,
 ) -> Result<bool> {
-    match crate::qa_log::conversation_of(l) {
-        Some(of) => forgot_conversation(store, scope, &of, &l.asker, since).await,
-        None => Ok(false),
+    let of: Vec<String> = crate::qa_log::forgotten_as(l).collect();
+    match of.is_empty() {
+        true => Ok(false),
+        false => forgot_any(store, scope, &of, &l.asker, since).await,
     }
 }
 
@@ -4502,17 +4503,18 @@ pub(crate) async fn forgot_whole_here(store: &Store, scope: &Scope, l: &Logged) 
     Ok(crate::qa_log::forgot(&vis, l))
 }
 
-/// Whether `asker` forgot their conversation `of` whole ([`forgot_whole`]).
-pub(crate) async fn forgot_conversation(
+/// Whether `asker` forgot any of the conversations `of` whole ([`forgot_whole`]): one read for all of them.
+async fn forgot_any(
     store: &Store,
     scope: &Scope,
-    of: &str,
+    of: &[String],
     asker: &str,
     since: Option<std::time::Instant>,
 ) -> Result<bool> {
     let rows = store.forget_rows_now(scope, since, forgets_whole).await?;
     let vis = store.lagging_visibility(scope, MAIN).await?;
-    if vis.forgot_conversation(of, asker) {
+    let forgot = |vis: &crate::Vis| of.iter().any(|c| vis.forgot_conversation(c, asker));
+    if forgot(&vis) {
         return Ok(true);
     }
     if rows.iter().all(|e| vis.is_forgotten(e)) {
@@ -4521,7 +4523,7 @@ pub(crate) async fn forgot_conversation(
     // One this server hasn't seen: whether it was committed.
     store.side_rows_now(crate::SYSTEM_NS, crate::LEDGER).await?;
     crate::request_wrote_to(scope);
-    Ok((store.visibility(scope, MAIN).await?).forgot_conversation(of, asker))
+    Ok(forgot(&*store.visibility(scope, MAIN).await?))
 }
 
 /// Whether a row under `document` says a conversation was forgotten whole, whoever's.
@@ -4542,7 +4544,7 @@ async fn as_flushed(
     since: std::time::Instant,
 ) -> Result<(Vec<Logged>, Arc<crate::Vis>)> {
     let mut vis = store.lagging_visibility(scope, MAIN).await?;
-    if (rows.iter()).any(|l| crate::qa_log::conversation_of(l).is_some()) {
+    if (rows.iter()).any(|l| crate::qa_log::forgotten_as(l).next().is_some()) {
         let markers = store
             .forget_rows_now(scope, Some(since), forgets_whole)
             .await?;
@@ -5523,10 +5525,13 @@ pub(crate) async fn forgotten_of(
         let forgot = vis.forgotten_by(me).chain(said.map(|(_, e)| e));
         return Ok(forgot.map(String::from).collect());
     }
+    // Deleted by its own id (`session_delete`), whatever conversation it ran in or none.
+    let deleted = memstore_core::deleted_session(id);
     let theirs = |source: &str, d: Option<&str>| {
         d.is_some_and(|d| {
             of_conversation(d, &ids)
-                || of.is_some_and(|of| memstore_core::forgets_conversation(d, source, of, asker))
+                || (of.into_iter().chain([deleted.as_str()]))
+                    .any(|of| memstore_core::forgets_conversation(d, source, of, asker))
         }) || record_session(source, asker).is_some_and(|s| ids.iter().any(|id| id == s))
     };
     let rows = store.forget_rows_now(scope, None, theirs).await?;
