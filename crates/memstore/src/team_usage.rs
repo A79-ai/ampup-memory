@@ -23,7 +23,9 @@
 //!   answer who touched it (count each once where people are summed), `{day, repo, harness}` of the first session
 //!   that touched it, `state` (`open`, `merged`, `closed`, `reverted`, `regression`), `merged`, `hours` from that
 //!   session to the merge, `standing` (merged and not undone for [`crate::session_prs::STANDING_DAYS`] days), and
-//!   `rounds` and `ci_green` where its merge reported its reviews and first-push CI.
+//!   `rounds` and `ci_green` where its merge reported its reviews and first-push CI. One on GitHub whose number is
+//!   known says which it is (`pr`, `owner/repo#12`, lower case) and whether a session of theirs opened it (`opened`):
+//!   the sessions saw only some merges, and a console that reads GitHub finds the rest by who wrote these.
 //! - `last_at`: when they last took a step in a session, and `sessions`, `with_usage` (those whose use is known).
 //! - `tools` (their most-called, with failures) and `kinds` (their most frequent kinds of task).
 
@@ -98,6 +100,10 @@ struct Seen {
     undone: Option<&'static str>,
     rounds: Option<u32>,
     ci: Option<bool>,
+    /// It is on GitHub, and its number is known.
+    github: bool,
+    /// A session of theirs opened it, not only pushed to it or spoke of it.
+    opened: bool,
 }
 
 #[derive(Default)]
@@ -238,7 +244,10 @@ impl Tally {
                 undone: None,
                 rounds: None,
                 ci: None,
+                github: pr.host.is_none() && pr.number.is_some(),
+                opened: false,
             });
+            e.opened |= pr.how == "created";
             if s.at < e.first {
                 (e.first, e.repo, e.harness) = (s.at, repo, harness);
             }
@@ -310,8 +319,8 @@ impl Tally {
                     .collect();
                 let prs: Vec<Value> = p
                     .prs
-                    .values()
-                    .map(|e| {
+                    .iter()
+                    .map(|(name, e)| {
                         let day = (e.first - first_day)
                             .div_euclid(DAY_MICROS)
                             .clamp(0, n_days as i64 - 1);
@@ -320,13 +329,18 @@ impl Tally {
                             (None, true) => "closed",
                             (None, false) => "open",
                         });
-                        json!({
+                        let mut v = json!({
                             "id": e.id, "day": day, "repo": e.repo, "harness": e.harness, "state": state,
                             "merged": e.merged.is_some(),
                             "hours": e.merged.map(|m| (m - e.first).max(0) as f64 / 3.6e9),
                             "standing": e.undone.is_none() && e.merged.is_some_and(|m| now - m >= stood),
                             "rounds": e.rounds, "ci_green": e.ci,
-                        })
+                        });
+                        if e.github {
+                            v["pr"] = json!(name);
+                            v["opened"] = json!(e.opened);
+                        }
+                        v
                     })
                     .collect();
                 json!({"user": user, "sessions": p.sessions, "with_usage": p.with_usage, "last_at": p.last,

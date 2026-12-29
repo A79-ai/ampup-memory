@@ -26,7 +26,11 @@ type PrCell = {
   rounds: number | null;
   ci_green: boolean | null;
 };
+/** Where the pull requests are from: `github` (each closed one, under who wrote it), `reading` while GitHub is still being
+ * asked, else what the sessions themselves saw, which misses merges. */
+type PrsFrom = "github" | "reading";
 export type Answer = {
+  prs_from?: PrsFrom;
   of: "everyone" | "team" | "you";
   /** `of: "team"`: whose people these are. */
   team?: string;
@@ -120,6 +124,7 @@ export type Book = {
   first: number;
   names: Record<Dim, string[]>;
   people: Person[];
+  prsFrom?: PrsFrom;
   /** Sessions opened by scripts and test runs, which nothing here counts. */
   scripts: number;
   /** The folders "Other folders" stands for. */
@@ -272,6 +277,7 @@ export function bookOf(all: Answer): Book {
     team: a.team,
     may: { everyone: a.may?.everyone ?? a.of === "everyone", teams: a.may?.teams ?? [] },
     days: a.days,
+    prsFrom: a.prs_from,
     at: a.at,
     first: Date.parse(`${a.first_day}T00:00:00Z`),
     names: { model: model.names, repo: repo.names, harness: harness.names.filter((n) => all.harnesses.some((h, i) => !scripts.has(i) && agentName(h) === n)) },
@@ -309,7 +315,7 @@ export function bookOf(all: Answer): Book {
         errors,
         known: known ?? null,
       })),
-      prs: p.prs.map((x) => ({ ...x, repo: repo.to[x.repo]!, harness: harness.to[x.harness]! })),
+      prs: p.prs.map((x) => ({ ...x, repo: repo.to[x.repo]!, harness: harness.to[x.harness] ?? NO_AGENT })),
       tools: p.tools.filter((t) => !HOUSEKEEPING.test(t.name)),
       allTools: p.tools.length,
       kinds: p.kinds,
@@ -396,6 +402,11 @@ export function comparable(now: ReturnType<typeof counting>, was: ReturnType<typ
   return Math.min(a, z) >= COMPARE_MIN && Math.abs(a - z) <= COMPARE_APART;
 }
 
+/** The agent of a pull request GitHub knows of and no session does: none of the answer's, so no agent's view has it. */
+const NO_AGENT = -1;
+/** Whether the view is one agent's while some of its pull requests can't be told by agent: counts of them would be short. */
+export const prsUnsplit = (ps: Person[], f: Filter) => f.harness != null && ps.some((p) => p.prs.some((x) => x.harness === NO_AGENT));
+
 /** How some people's sessions went. A figure with too little behind it is null. */
 export type Side = {
   name: string;
@@ -418,7 +429,7 @@ export function sideOf(name: string, ps: Person[], f: Filter, b: Book): Side {
   const prsOf = (xs: Person[]) => [
     ...new Map(xs.flatMap((p) => p.prs.filter((r) => kept(r, all)).map((r) => [r.id, r] as const))).values(),
   ];
-  const prs = prsOf(ps);
+  const prs = prsUnsplit(ps, all) ? [] : prsOf(ps);
   const merged = prs.filter((p) => p.merged).length;
   const settled = prs.filter((p) => p.state !== "open");
   const ci = prs.filter((p) => p.ci_green != null);
@@ -430,7 +441,7 @@ export function sideOf(name: string, ps: Person[], f: Filter, b: Book): Side {
       return c.known >= c.sessions * KNOWN_MIN && unpriced([p], all) <= UNPRICED_MAX && total([p], all, "spend") > 0;
     },
   );
-  const pricedMerged = prsOf(priced).filter((r) => r.merged).length;
+  const pricedMerged = prsUnsplit(ps, all) ? 0 : prsOf(priced).filter((r) => r.merged).length;
   const facts: Record<Fact, number> = {
     sessions: sum(runs, (r) => r.sessions),
     sessions_with_outcome: sum(runs, (r) => r.withOutcome),
@@ -571,7 +582,7 @@ export function useUsage(sel: Selection, days: number, team?: string, on = true)
           return setGot({ key, error: new ApiError(400, "This server doesn't count usage by team yet.") });
         }
         setGot({ key, a });
-        if (Date.now() - a.at / 1000 > OLD_MS && again.current.n++ < AGAIN)
+        if ((a.prs_from === "reading" || Date.now() - a.at / 1000 > OLD_MS) && again.current.n++ < AGAIN)
           timer = setTimeout(() => setTurn((n) => n + 1), AGAIN_MS);
       },
       (error: Error) => {

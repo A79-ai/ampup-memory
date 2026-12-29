@@ -635,7 +635,7 @@
 /* The figures are what the row is for: where someone works gives way to them. */
 .tu-roster .tu-who small {
   display: block;
-  max-width: clamp(110px, 21cqw, 280px);
+  max-width: clamp(110px, 15cqw, 280px);
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -965,7 +965,7 @@
 .tu-hh-b > span:last-child i.tu-grey {
   background: var(--faint);
 }
-@container (max-width:1060px) {
+@container (max-width:1110px) {
   .tu-roster .tu-c-spark {
     display: none;
   }

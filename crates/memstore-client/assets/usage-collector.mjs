@@ -5843,6 +5843,7 @@ at:statSync9(path2,{throwIfNoEntry:false})?.mtimeMs??0})}};list(root,0);for(cons
 "number"&&typeof w?.window_minutes==="number"?[{minutes:count3(w.window_minutes),used_percent:Math.max(0,w.used_percent),...typeof w.resets_at==="number"?{resets_at:Math.round(w.resets_at*1e6)}:{}}]:[]);
 const at=Date.parse(v?.timestamp)*1e3;if(!windows.length||!Number.isFinite(at))continue;const plan=typeof r.plan_type==="string"?r.plan_type.replace(/^./,c=>c.toUpperCase()):void 0;return{agent:"codex",
 ...plan?{plan}:{},windows,at}}}return void 0}function claude2(){const dir=process.env.CLAUDE_CONFIG_DIR;let account;try{account=JSON.parse(read(join67(dir||homedir52(),".claude.json"))??"{}").oauthAccount}catch{
-return void 0}const tier=String(account?.userRateLimitTier??account?.organizationRateLimitTier??"");const plan=[[/max_20x/,"Max 20x"],[/max_5x/,"Max 5x"],[/_pro$/,"Pro"]].find(([re])=>re.test(tier))?.[1];
-return plan?{agent:"claude-code",plan,windows:[],at:Date.now()*1e3}:void 0}var first=process.argv[2]??"";if(!/^\d{4}-\d{2}-\d{2}$/.test(first)){console.error("usage: collector.mjs <first day, YYYY-MM-\
-DD>");process.exit(2)}var plans=[codex2(),claude2()].filter(p=>p!=null);process.stdout.write(JSON.stringify({days:await days(first),plans}));
+return void 0}const tier=String(account?.userRateLimitTier??account?.organizationRateLimitTier??"");const own=[[/max_20x/,"Max 20x"],[/max_5x/,"Max 5x"],[/_pro$/,"Pro"]].find(([re])=>re.test(tier))?.[1];
+const org={claude_team:"Team",claude_enterprise:"Enterprise"}[String(account?.organizationType??"")];const plan=org?/max/.test(tier)?`${org} Premium`:org:own;return plan?{agent:"claude-code",plan,windows:[],
+at:Date.now()*1e3}:void 0}var first=process.argv[2]??"";if(!/^\d{4}-\d{2}-\d{2}$/.test(first)){console.error("usage: collector.mjs <first day, YYYY-MM-DD>");process.exit(2)}var plans=[codex2(),claude2()].
+filter(p=>p!=null);process.stdout.write(JSON.stringify({days:await days(first),plans}));

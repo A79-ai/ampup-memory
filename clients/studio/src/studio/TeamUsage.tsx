@@ -44,6 +44,7 @@ import {
   comparable,
   FOLDERS,
   counting,
+  prsUnsplit,
   medianOf,
   short,
   namesOf,
@@ -270,6 +271,9 @@ function LeftOut({ b, ps, f, unit, error }: { error?: Error; b: Book; ps: Person
   const says = [
     (old || error) && `These figures are from ${ago(b.at)}${error ? ", and couldn't be read again" : ""}.`,
     share > 0 && `The list price leaves out ${listed(models)}, ${pc(share)} of the tokens: no list price is known for ${models.length === 1 ? "it" : "them"}.`,
+    b.prsFrom === "reading" && "Still counting pull requests on GitHub: these are the ones the sessions saw.",
+    !b.prsFrom && ps.some((p) => p.prs.length) && "Pull requests are the ones the sessions saw merged or closed: there may be more.",
+    prsUnsplit(ps, f) && "GitHub doesn't say which agent wrote a pull request, so they aren't counted for one agent.",
     told < all && `Tokens are known for ${n0(told)} of ${n0(all)} sessions, so totals are at least this: the rest ran before the plugin counted them, or haven't ended.`,
     b.scripts > 0 && ps.length === b.people.length && `${n0(b.scripts)} ${b.scripts === 1 ? "session" : "sessions"} opened by scripts and test runs ${b.scripts === 1 ? "isn't" : "aren't"} counted.`,
   ].filter((x): x is string => typeof x === "string");
@@ -594,9 +598,9 @@ const COLS: { id: string; name: string; tip?: string; how?: string; num?: boolea
   { id: "spend", name: "List price", num: true, tip: TIPS.spend },
   { id: "sessions", name: "Sessions", num: true, tip: TIPS.sessions },
   { id: "merged", name: "PRs merged", num: true, tip: TIPS.merged },
-  { id: "kept", name: "Kept", num: true, how: "kept" },
+  { id: "kept", name: metric("kept").name, num: true, how: "kept" },
   { id: "green", name: "CI first time", num: true, how: "green" },
-  { id: "stepped", name: "Stepped in", num: true, how: "stepped" },
+  { id: "stepped", name: metric("stepped").name, num: true, how: "stepped" },
   { id: "plan", name: "Plan", num: true, tip: TIPS.plan },
   { id: "last", name: "Last used", num: true, tip: TIPS.last },
 ];
@@ -824,7 +828,7 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
               <b className="tu-big">{t.figures.perPr == null ? "—" : usd(t.figures.perPr)}</b>
               <span className="tu-named">
                 {t.noPrice ? "cost not fully known" : t.costed < active ? `each at list price, for the ${t.costed} people fully counted` : "each, at list price"}
-                <HowTip m={metric("perPr")} name="list price per merged PR" sides={[{ ...t, name: "Here" }]} />
+                <HowTip m={metric("perPr")} sides={[{ ...t, name: "Here" }]} />
               </span>
             </div>
           </div>
@@ -849,7 +853,7 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
               <b className="tu-big">{t.figures.stepped == null ? "—" : t.figures.stepped.toFixed(2)}</b>
               <span className="tu-named">
                 times stepped in, each
-                <HowTip m={metric("stepped")} name="stepping in" sides={[{ ...t, name: "Here" }]} />
+                <HowTip m={metric("stepped")} sides={[{ ...t, name: "Here" }]} />
               </span>
             </div>
           </div>
@@ -1022,6 +1026,8 @@ function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you:
   );
 }
 
+/** How far apart two figures are, of their scale, before one is said to be ahead: 84% beside 87% isn't. */
+const GAP = 0.1;
 function Summary({ a, mid, own, v }: { a: Side; mid?: Side; own?: boolean; v: View }) {
   const { axes } = useContext(CornersOf);
   if (!shaped(a, axes))
@@ -1048,16 +1054,16 @@ function Summary({ a, mid, own, v }: { a: Side; mid?: Side; own?: boolean; v: Vi
   if (!best || !worst) return <p className="tu-sum">Too few teammates have enough work for a team median.</p>;
   return (
     <p className="tu-sum">
-      {best.gap > 0.02 ? (
+      {best.gap > GAP ? (
         <>
-          {own ? "You're" : `${a.name} is`} furthest ahead of the team median on <b>{best.x.corner!.name}</b> {against(best.x)}.
+          {own ? "You're" : `${a.name} is`} furthest ahead of the team median on <b>{best.x.name}</b> {against(best.x)}.
         </>
       ) : (
-        <>{own ? "You're" : `${a.name} is`} close to or under the team median throughout.</>
+        <>{own ? "You're" : `${a.name} is`} not clearly ahead of the team median on anything.</>
       )}{" "}
-      {worst.gap < -0.02 ? (
+      {worst.gap < -GAP ? (
         <>
-          Furthest behind on <b>{worst.x.corner!.name}</b> {against(worst.x)}.
+          Furthest behind on <b>{worst.x.name}</b> {against(worst.x)}.
         </>
       ) : (
         "Nowhere clearly behind it."

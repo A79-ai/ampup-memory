@@ -39,6 +39,8 @@ export type Format = (typeof FORMATS)[number];
 export type Metric = {
   /** Its name in links (`?sort=-kept`): never changed once it is out. */
   id: string;
+  /** What it is called, on the chart, in the table and on the team's page alike: worded so that more of it is better
+   * where the figure itself is better low ("Few failed calls"). */
   name: string;
   /** What it says, in a sentence, and how it is worked out. */
   what: string;
@@ -59,9 +61,8 @@ export type Metric = {
    * moves because a teammate did. */
   worst: number;
   best: number;
-  /** Its corner of the spider chart, where it may have one: named so that outward is better, the unit said after the
-   * figure. With more corners than fit, those that `gives_way` go first, 1 before 2. */
-  corner?: { name: string; unit?: string; gives_way?: number };
+  /** Its corner of the spider chart, where it may have one: the unit is said after the figure. With more corners than fit, those that `gives_way` go first, 1 before 2. */
+  corner?: { unit?: string; gives_way?: number };
 };
 /** The fewest of anything behind a rate, where a metric doesn't say. */
 const AT_LEAST = 5;
@@ -82,7 +83,7 @@ const SHAPE: { [field: string]: Kind | [Kind] } = {
   format: "format",
   worst: "number",
   best: "number",
-  corner: [{ name: "text", unit: ["text"], gives_way: ["number"] }],
+  corner: [{ unit: ["text"], gives_way: ["number"] }],
 };
 
 /** `raw` as metrics, or an error naming the entry and what is wrong with it. */
