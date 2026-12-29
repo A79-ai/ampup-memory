@@ -71,6 +71,10 @@ pub const LEARNED: &str = "memstore:learn";
 /// transcript is, and its speakers, not that person, said it ([`sayer`]). Under `memstore:` too, so only the server
 /// files it.
 pub const RECORDED: &str = "memstore:recording";
+/// What follows an org admin in the source of a rule they set for the whole team (`remember_memory`'s `for`
+/// "team_rule"), before the source they named: `mcp:remember_memory:<them>:memstore:rule:<source>`. Under `memstore:`
+/// too, so only the server files it, once it has checked who asks.
+pub const RULE: &str = "memstore:rule";
 
 impl Origin {
     /// Its name, as JSON answers carry it.
@@ -98,7 +102,7 @@ impl Origin {
                 || after
                     .and_then(|s| s.strip_prefix(SHARED_FACT))
                     .is_some_and(|r| r.starts_with(":stated:"));
-            let added = added(rest) && !author_is_key(source);
+            let added = (added(rest) || rule(rest)) && !author_is_key(source);
             return match kept || shared || added {
                 true => Origin::Stated,
                 false => Origin::Agent,
@@ -200,6 +204,11 @@ pub fn learned(rest: &str) -> bool {
 /// Whether `rest`, what follows a person in a source, is a recording they added in Studio ([`RECORDED`]).
 pub fn recorded(rest: &str) -> bool {
     under(rest, RECORDED)
+}
+
+/// Whether `rest`, what follows a person in a source, is a rule an admin set for the team ([`RULE`]).
+pub fn rule(rest: &str) -> bool {
+    under(rest, RULE)
 }
 
 /// Whether `source` is a recording someone added in Studio ([`RECORDED`]): a call, though filed under their name.

@@ -13057,6 +13057,92 @@ async fn a_note_remembered_over_http_for_me_reaches_no_one_else() {
     )
     .await;
     assert_eq!(status, 400, "a key's note for itself alone: {v}");
+
+    // A rule for the whole team goes into everyone's sessions, so an org admin alone sets one: not a member, not a
+    // key, not anyone who names the source the server files it under, and never for some people only.
+    let rule = "xhttprule every openrouter call names its app";
+    let set = |body: Value| json!({"source": "llm", "body": body, "for": "team_rule"});
+    let alice = id_token(&issuer, "alice@acme.com");
+    let mut narrowed = set(json!(rule));
+    narrowed["acl"] = json!(["user:alice@acme.com"]);
+    for (what, bearer, body) in [
+        ("a member's rule", &carol, set(json!(rule))),
+        ("a key's rule", &bot, set(json!(rule))),
+        ("a rule for some people", &alice, narrowed),
+        (
+            "a rule too long to hand",
+            &alice,
+            set(json!("x".repeat(601))),
+        ),
+        (
+            "a note under a rule's source",
+            &carol,
+            json!({"source": "memstore:rule:llm", "body": rule, "for": "team"}),
+        ),
+    ] {
+        let (status, v) = remember(bearer, body).await;
+        assert_eq!(status, 400, "{what}: {v}");
+    }
+    let (status, set) = remember(&alice, set(json!(rule))).await;
+    assert_eq!(status, 200, "{set}");
+    // What Dave's session's start hands him on `task`.
+    let handed = async |task: &str| -> String {
+        let (status, raw) = mcp_call(
+            &url,
+            "?org=acme",
+            &dave,
+            "start_session",
+            json!({"context": task, "harness": "claude-code"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{raw}");
+        let (text, err) = tool_text(&raw);
+        assert!(!err, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        format!("{}{}", v["remembered_for_you"], v["team_shared"])
+    };
+    // It names what each note is about, so one left out is left out for whose it is, not for its topic.
+    let task = "add an openrouter call to the deploy window checklist";
+    let start = Instant::now();
+    let notes = loop {
+        let notes = handed(task).await;
+        if notes.contains(rule) {
+            break notes;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "dave was never handed alice's rule: {notes}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(notes.contains("Team rule: xhttprule"), "{notes}");
+    assert!(
+        !notes.contains("xhttpteam") && !notes.contains("xhttpmine"),
+        "carol's document or own note was handed to dave: {notes}"
+    );
+    let other = handed("rename the billing invoice column").await;
+    assert!(
+        !other.contains("xhttprule"),
+        "on an unrelated task: {other}"
+    );
+    // Forgotten, it is handed to no one.
+    let (_, raw) = mcp_call(
+        &url,
+        "?org=acme",
+        &alice,
+        "forget_memory",
+        json!({"episode_id": set["episode_id"]}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    let start = Instant::now();
+    while handed(task).await.contains("xhttprule") {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "a forgotten rule is still handed to dave"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// An app on this machine gives each of its users their own memory on `serve --local`'s port, naming the person in

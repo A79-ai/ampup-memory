@@ -34,8 +34,9 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
 # {"ended":true,"served":[],"session_id":"6512edd0-…"}
 ```
 
-- `/remember`: `for` is `"me"` (the caller's alone, as `"mine": true`) or `"team"` (everyone who reads the scope); a
-  caller no `user:` entry names (a service key) is refused `"me"` with a 400 rather than written for everyone. `acl`
+- `/remember`: `for` is `"me"` (the caller's alone, as `"mine": true`) or `"team"` (everyone who reads the scope), or
+  `"team_rule"` (a rule for everyone, handed to each person's sessions it bears on: an org admin's alone to set, at
+  most 600 characters, refused with an `acl`); a caller no `user:` entry names (a service key) is refused `"me"` with a 400 rather than written for everyone. `acl`
   entries must be ones the caller holds. With neither, the note is readable by everyone who reads the scope. On
   `serve --local`, which has one caller, every note is that caller's (and its keys', which read as it), and `readers`
   says so. The episode's source records its author: `source` is what was stored
