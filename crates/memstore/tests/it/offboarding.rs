@@ -12345,6 +12345,17 @@ async fn someone_is_added_again_only_once_their_forget_is_done() {
         ] {
             admin(b, req).await;
         }
+        // Until the first server, which is asked to forget her, has read of it too: of this org, where one of the name was
+        // there before, as she is a member of it.
+        let t = Instant::now();
+        loop {
+            let held = &admin(&a, json!({"op": "show", "org": org})).await["view"];
+            if !held["members"]["bea@acme.com"].is_null() {
+                return;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "{org}: {held}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     };
     // Saved by her, on the second server, once it has read that she is a member.
     let save = async |org: &str, said: &str| {
