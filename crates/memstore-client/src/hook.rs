@@ -346,10 +346,10 @@ enum Auth {
 
 /// A memstore server over HTTP.
 pub struct Client {
-    url: String,
+    pub(crate) url: String,
     auth: Auth,
     /// The org and team selected (`x-memstore-org`, `x-memstore-team`): the CLI context's, on its server.
-    org: Option<String>,
+    pub(crate) org: Option<String>,
     team: Option<String>,
     /// `AMPUP_MEMORY_SCOPE` (`mine`: the caller's own memory), sent as `?scope=`.
     scope: Option<String>,
