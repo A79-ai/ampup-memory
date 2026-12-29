@@ -53,6 +53,7 @@ use serde_json::{Value, json};
 
 use crate::qa_log::Logged;
 use crate::{Episode, Principal, Scope, Session, Store, now_micros};
+pub use memstore_client::skills::{frontmatter, import_name};
 
 /// Where a repository's skills are kept: `repo-skills/OWNER/REPO/<path of the SKILL.md>`.
 pub const PREFIX: &str = "repo-skills/";
@@ -247,50 +248,6 @@ pub fn use_in_repo(name: &str, repo: Option<&str>) -> String {
         Some(r) => format!("{name}@{r}"),
         None => name.to_string(),
     }
-}
-
-/// A skill's name and description from its frontmatter (`---` lines opening it), if it has them.
-pub fn frontmatter(md: &str) -> (Option<String>, Option<String>) {
-    let mut lines = md.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return (None, None);
-    }
-    let (mut name, mut description) = (None, None);
-    let mut lines = lines.peekable();
-    while let Some(l) = lines.next() {
-        if l.trim() == "---" {
-            break;
-        }
-        let Some((k, v)) = l.split_once(':') else {
-            continue;
-        };
-        let v = v.trim();
-        // A block scalar (`>`, `|`, `>-` …): its text is the indented lines under it, folded onto one line.
-        let block;
-        let v = if v.len() <= 2 && (v.starts_with('>') || v.starts_with('|')) {
-            let mut parts = vec![];
-            while let Some(n) = lines.next_if(|n| n.starts_with([' ', '\t']) || n.trim().is_empty())
-            {
-                if !n.trim().is_empty() {
-                    parts.push(n.trim());
-                }
-            }
-            block = parts.join(" ");
-            block.as_str()
-        } else {
-            v
-        };
-        let v = v.trim_matches('"').trim_matches('\'').trim();
-        if v.is_empty() {
-            continue;
-        }
-        match k.trim() {
-            "name" => name = Some(v.to_string()),
-            "description" => description = Some(v.to_string()),
-            _ => {}
-        }
-    }
-    (name, description)
 }
 
 /// The document key a repository's `SKILL.md` at `path` is kept under.
@@ -1913,36 +1870,6 @@ pub async fn for_connector(store: &Store, scope: &Scope) -> Result<Vec<Value>> {
         }));
     }
     Ok(out)
-}
-
-/// The name a skill is imported under, from its file: its frontmatter's `name`, else its folder's
-/// (`<name>/SKILL.md`), else the file's own (`<name>.md`). Lowercase letters, digits, `-`, `_` and `.`, at most 64,
-/// as coding agents name skills; anything else in it is a `-`.
-pub fn import_name(path: &str, body: &str) -> Option<String> {
-    let path = path.replace('\\', "/");
-    let path = path.trim_matches('/');
-    let file = path.rsplit('/').next().unwrap_or(path);
-    let named = frontmatter(body).0.or_else(|| {
-        if file.eq_ignore_ascii_case("SKILL.md") {
-            path.rsplit('/').nth(1).map(String::from)
-        } else {
-            file.strip_suffix(".md")
-                .or_else(|| file.strip_suffix(".MD"))
-                .map(String::from)
-        }
-    })?;
-    let mut name = String::new();
-    for c in named.trim().to_lowercase().chars() {
-        let c = match c {
-            'a'..='z' | '0'..='9' | '-' | '_' | '.' => c,
-            _ => '-',
-        };
-        if !(c == '-' && name.ends_with('-')) {
-            name.push(c);
-        }
-    }
-    let name = name.trim_matches(|c| c == '-' || c == '.').to_string();
-    (!name.is_empty() && name.len() <= 64).then_some(name)
 }
 
 /// The imported skills `who` may read, each in full: what a person's coding agent is given to load (the client

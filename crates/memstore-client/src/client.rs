@@ -1274,7 +1274,7 @@ pub async fn join(
                             || confirm(&format!(
                                 "{} isn't a member of any org on {server} yet. Make your own memory org now? [Y/n] ",
                                 creds.user
-                            ))?
+                            ), true)?
                             .unwrap_or(false);
                         if make {
                             chosen = true;
@@ -1414,9 +1414,23 @@ fn use_context(server: &str, org: &str, team: Option<&str>, chosen: bool) -> Res
     ctx.chosen = chosen;
     let name = ctx.default_name();
     let mut config = Config::load()?;
+    let before = config
+        .current
+        .as_ref()
+        .and_then(|n| config.contexts.get(n))
+        .cloned()
+        .unwrap_or_default();
     config.put_context(&name, ctx.clone());
     config.save()?;
     println!("Switched to context {name}");
+    if let (Some(was), Some(old)) = (before.get("org"), before.get("server"))
+        && (was, old) != (org, server)
+    {
+        println!(
+            "Active org changed from {was} at {old} to {org} at {server}, for later sessions too. To switch back: /ampup-memory:login {old} \
+             --org {was} (the CLI: join {old} --org {was})"
+        );
+    }
     let Some(url) = settings::URL.given() else {
         return Ok(());
     };
@@ -1568,8 +1582,8 @@ async fn make_own_org(
     Ok(org)
 }
 
-/// A yes or no from the person at the terminal (an empty answer is yes), or None where there is no terminal.
-fn confirm(prompt: &str) -> Result<Option<bool>> {
+/// A yes or no from the person at the terminal (an empty answer is `enter`), or None where there is no terminal.
+pub(crate) fn confirm(prompt: &str, enter: bool) -> Result<Option<bool>> {
     use std::io::{IsTerminal, Write};
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Ok(None);
@@ -1578,10 +1592,10 @@ fn confirm(prompt: &str) -> Result<Option<bool>> {
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
-    Ok(Some(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "" | "y" | "yes"
-    )))
+    Ok(Some(match line.trim().to_ascii_lowercase().as_str() {
+        "" => enter,
+        said => matches!(said, "y" | "yes"),
+    }))
 }
 
 /// A line from the person at the terminal, or None where there is no terminal (a hook, the plugin's command)

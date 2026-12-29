@@ -13,11 +13,15 @@
 //!    server opens it by that name, and a session sent before is found again, never twice), so the memory extracts
 //!    from it and learns advice from how it went, dated when it happened (its first entry's time, `occurred_at`). Not
 //!    with `AMPUP_MEMORY_CAPTURE=off`, nor `--report-only`.
+//!    First the person sees where it goes ([`going`]: the org, and each repository's sessions and skills) and leaves
+//!    out what they like (`--skip-repos`): `--estimate` says it, and at a terminal the run asks before it sends.
 //!    Then the skills of the projects those sessions ran in (each checkout's `.claude/skills/<name>/SKILL.md`, still on
-//!    this machine) are imported as the team's, read by everyone in the org, as `skills push --share org` imports
-//!    them (a member updates only those they imported, an admin any). Never one the memory wrote there (the team's) nor AmpUp Memory's own. The person's own
+//!    this machine) are imported, only where the person says who reads them (`--project-skills me`, `org`,
+//!    `group:<g>`; a member updates only those they imported, an admin any). Never one the memory wrote there (the
+//!    team's) nor AmpUp Memory's own. The person's own
 //!    skills (`~/.claude/skills`) are only listed by `--estimate`, each new to the memory or not, and imported only
 //!    when named (`--personal-skills`), read by them alone unless they share them (`--share org`, `--share group:<g>`).
+//!    Neither takes a skill from who reads it already ([`import`]).
 //! 4. Ask: the repeats get no note any more (the page lists them, with what they cost). A model is asked three
 //!    things instead ([`insights`]), only where the page is written (`--open`, `--report-only`: what they write is
 //!    shown nowhere else) and not with `--notes 0`: the advice other teams' agents could use in the person's own
@@ -79,6 +83,10 @@ pub struct Options {
     pub personal_skills: Vec<String>,
     /// Who reads those: `me`, `org` or `group:<name>`.
     pub share: String,
+    /// Who reads the skills of the projects the sessions ran in, imported only where this says.
+    pub project_skills: Option<String>,
+    /// Repositories left out, with their sessions and skills, by the name [`going`] lists them under.
+    pub skip_repos: Vec<String>,
     /// Write the report and open it in the browser: with `send` off it is written too. Only a run that writes it
     /// asks a model for its advice, fact tables and connector questions.
     pub open: bool,
@@ -254,6 +262,23 @@ pub async fn run(opts: Options) -> Result<()> {
         .filter_map(|f| read_session(f, since))
         .collect();
     sessions.sort_by(|a, b| a.start.total_cmp(&b.start));
+    if !sessions.is_empty() && !opts.skip_repos.is_empty() {
+        let repos: BTreeSet<&str> = sessions.iter().map(|s| s.repo.as_str()).collect();
+        // A name that matches nothing is a repository the person meant to keep back: stop, rather than send it.
+        if let Some(r) = opts.skip_repos.iter().find(|r| !repos.contains(r.as_str())) {
+            bail!(
+                "--skip-repos {r}: no session of the last {} days ran in a repository of that name, so nothing was \
+                 sent. There are: {}",
+                opts.days,
+                Vec::from_iter(repos).join(", ")
+            );
+        }
+        sessions.retain(|s| !opts.skip_repos.contains(&s.repo));
+        if sessions.is_empty() {
+            println!("Every repository is left out (--skip-repos): nothing to index.");
+            return Ok(());
+        }
+    }
     // A forked or branched session's file starts with a copy of the conversation it came from, the same tool calls
     // by the same ids: those are counted once, in the first session that made them, never as a repeat of themselves.
     let mut seen: HashSet<String> = HashSet::new();
@@ -287,9 +312,22 @@ pub async fn run(opts: Options) -> Result<()> {
         say_estimate(&sessions, &opts);
         return Ok(());
     }
+    let going = going(&client, &sessions, &opts);
+    if !opts.estimate
+        && opts.send
+        && crate::settings::CAPTURE.get()
+        && (sessions.iter().any(to_send) || opts.project_skills.is_some())
+        && crate::client::confirm(&format!("{going}Send these? [y/N] "), false)? == Some(false)
+    {
+        println!("Nothing was sent.");
+        return Ok(());
+    }
     let mut console = Console::of(&client).await;
     if opts.estimate {
         console.run = say_estimate(&sessions, &opts);
+        if opts.send {
+            print!("{going}");
+        }
         say_personal_skills(&client).await;
         console.tell("estimated", Value::Null).await;
         return Ok(());
@@ -327,9 +365,9 @@ pub async fn run(opts: Options) -> Result<()> {
         },
     };
     let held = coverage(held, &sessions, &indexed, since);
-    // The skills of the projects these sessions ran in, imported as the team's, where the sessions were sent.
+    // The skills of the projects these sessions ran in, where the sessions were sent and the person said who reads them.
     let skills = match &indexed.skipped {
-        None => Some(save_skills(&client, &sessions).await),
+        None => Some(save_skills(&client, &sessions, opts.project_skills.as_deref()).await),
         Some(_) => None,
     };
     // The person's own skills, only those they chose to import.
@@ -756,14 +794,23 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
 }
 
 /// The `SKILL.md` files of the projects `sessions` ran in (each checkout's `.claude/skills`, the checkout still on this
-/// machine), each as `<repo>/.claude/skills/<name>/SKILL.md` with its text: a project's own skills, never one the
-/// memory wrote there (the team's, which carry [`super::team_skills::MARK`]) nor AmpUp Memory's own.
-fn project_skills(sessions: &[Session]) -> Vec<(String, String)> {
-    let roots: std::collections::BTreeSet<&PathBuf> =
-        sessions.iter().filter_map(|s| s.root.as_ref()).collect();
+/// machine), each as `<repo>/.claude/skills/<name>/SKILL.md` with its text, once a repository however many checkouts it
+/// has: a project's own skills, never one the memory wrote there (the team's, which carry
+/// [`super::team_skills::MARK`]) nor AmpUp Memory's own, nor the person's own ([`personal_skills`]), which a session run
+/// in their home directory has there too.
+fn project_skills<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Vec<(String, String)> {
+    let roots: BTreeSet<(&PathBuf, &str)> = sessions
+        .into_iter()
+        .filter_map(|s| Some((s.root.as_ref()?, s.repo.as_str())))
+        .collect();
+    let personal = super::team_skills::skills_dir().and_then(|d| d.canonicalize().ok());
+    let mut seen = HashSet::new();
     let mut out = vec![];
-    for root in roots {
+    for (root, name) in roots {
         let dir = root.join(".claude").join("skills");
+        if personal.is_some() && dir.canonicalize().ok() == personal {
+            continue;
+        }
         let Ok(found) = crate::skills::found(&dir) else {
             continue;
         };
@@ -783,30 +830,132 @@ fn project_skills(sessions: &[Session]) -> Vec<(String, String)> {
             {
                 continue;
             }
-            out.push((format!("{repo}/.claude/skills/{shown}"), body));
+            if seen.insert((name, shown.clone())) {
+                out.push((format!("{repo}/.claude/skills/{shown}"), body));
+            }
         }
     }
     out
 }
 
-/// Imports the skills of the projects `sessions` ran in ([`project_skills`]) as the team's (`skills push`'s import,
-/// which only the memory's admins may make): the line that says what came of it. Never fails the run.
-async fn save_skills(client: &Client, sessions: &[Session]) -> String {
+/// Whether an index sends `s`: not one kept already, too short, or this very session, which is the hooks' to end.
+fn to_send(s: &Session) -> bool {
+    !s.kept && !s.short && std::env::var("CLAUDE_CODE_SESSION_ID").ok().as_ref() != Some(&s.id)
+}
+
+/// Where a run goes and what of it, for the person to say yes to: the org and its server, each repository with the
+/// sessions it would send and the skills its `.claude/skills` has, the most sessions first, and who would read those.
+fn going(client: &Client, sessions: &[Session], opts: &Options) -> String {
+    let mut by: BTreeMap<&str, Vec<&Session>> = BTreeMap::new();
+    for s in sessions {
+        by.entry(&s.repo).or_default().push(s);
+    }
+    let mut repos: Vec<(usize, usize, &str)> = by
+        .into_iter()
+        .map(|(repo, of)| {
+            let skills = project_skills(of.iter().copied()).len();
+            (of.iter().filter(|s| to_send(s)).count(), skills, repo)
+        })
+        .filter(|(send, skills, _)| send + skills > 0)
+        .collect();
+    repos.sort_by_key(|r| std::cmp::Reverse((r.0, r.1)));
+    let org = match (client.org.as_deref(), client.team.as_deref()) {
+        (Some(o), Some(t)) => format!("org {o}, team {t}, at "),
+        (Some(o), None) => format!("org {o} at "),
+        (None, _) => String::new(),
+    };
+    let mut out = format!("Goes to: {org}{}\n", client.url);
+    for (send, skills, repo) in &repos {
+        out.push_str(&format!(
+            "  {repo}: {send} sessions, {skills} project skills\n"
+        ));
+    }
+    if repos.iter().any(|r| r.1 > 0) {
+        out.push_str(&match &opts.project_skills {
+            Some(who) => format!("Project skills: read by {}.\n", crate::skills::readers(who)),
+            None => "Project skills: none is imported unless you say who reads them (--project-skills me, org or \
+                     group:<name>).\n"
+                .into(),
+        });
+    }
+    out
+}
+
+/// Imports `files` read by whom `share` says, but for the person's skills more people read already, which it names
+/// instead: an import sets who reads every version of a skill, so it would take those from everyone else. An index is
+/// never asked for that; `skills push` narrows one on purpose.
+async fn import(
+    client: &Client,
+    files: Vec<(String, String)>,
+    share: &str,
+) -> Result<(crate::skills::Imported, Vec<String>)> {
+    let there = match share {
+        "org" => vec![],
+        _ => client
+            .post("/skills/review", &json!({"op": "imported"}))
+            .await?["skills"]
+            .as_array()
+            .context("the memory didn't say which skills it has")?
+            .clone(),
+    };
+    let (mut rest, mut left) = (vec![], vec![]);
+    'files: for (path, body) in files {
+        let name = crate::skills::import_name(&path, &body).unwrap_or_default();
+        for s in there.iter().filter(|s| s["name"] == name.as_str()) {
+            let s = client
+                .post("/skills/review", &json!({"op": "get", "skill": s["key"]}))
+                .await?;
+            // Another person's isn't this import's to change: theirs is kept beside it.
+            if s["may_share"] != false && s["share"] != "me" && s["share"] != share {
+                left.push(name);
+                continue 'files;
+            }
+        }
+        rest.push((path, body));
+    }
+    let done = crate::skills::import(client, rest, false, share).await?;
+    Ok((done, left))
+}
+
+/// What an import's line says of the skills [`import`] left out, and how the person narrows one all the same.
+fn left_as_they_are(left: &[String], share: &str) -> String {
+    match left {
+        [] => String::new(),
+        _ => format!(
+            "; {} left as they are, as more people read them already ({}): to narrow one for everyone, \
+             `ampup-memory-client skills push <its folder> --share {share}`",
+            left.len(),
+            left.join(", ")
+        ),
+    }
+}
+
+/// Imports the skills of the projects `sessions` ran in ([`project_skills`]), read by whom `share` says and only where
+/// it says: the line that says what came of it. Never fails the run.
+async fn save_skills(client: &Client, sessions: &[Session], share: Option<&str>) -> String {
     let files = project_skills(sessions);
     if files.is_empty() {
         return "none in these projects' .claude/skills".into();
     }
     let found = files.len();
+    let Some(share) = share else {
+        return format!(
+            "{found} found in these projects' .claude/skills, none imported (--project-skills me, org or group:<name> \
+             imports them)"
+        );
+    };
     // One the memory has already from a connected repository (the project's own, connected), or compiled, is skipped:
     // that one is the team's already.
-    match crate::skills::import(client, files, false, "org").await {
-        Ok(done) => {
+    match import(client, files, share).await {
+        Ok((done, left)) => {
             let mut line = format!(
-                "{found} found in these projects' .claude/skills: {} imported as the team's, {} updated, {} unchanged",
+                "{found} found in these projects' .claude/skills: {} imported, {} updated, {} unchanged; read by {}",
                 done.imported.len(),
                 done.updated.len(),
-                done.unchanged.len()
+                done.unchanged.len(),
+                crate::skills::readers(done.share.as_deref().unwrap_or(share))
             );
+            line.push_str(&left_as_they_are(&left, share));
             if !done.skipped.is_empty() {
                 line.push_str(&format!(
                     ", {} skipped as the memory's already (from a connected repository, or compiled)",
@@ -874,13 +1023,18 @@ async fn say_personal_skills(client: &Client) {
                     .collect()
             })
         });
-    let names = |l: &[&str]| l.join(", ");
+    let names = |l: &[&(String, String, String)]| -> String {
+        l.iter()
+            .map(|s| s.0.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     match held {
         Some(held) => {
-            let (there, new): (Vec<&str>, Vec<&str>) = mine
-                .iter()
-                .map(|(n, _, _)| n.as_str())
-                .partition(|n| held.contains(*n));
+            // The memory's name for one is its file's, which its folder's may differ from.
+            let (there, new): (Vec<_>, Vec<_>) = mine.iter().partition(|(_, shown, body)| {
+                crate::skills::import_name(shown, body).is_some_and(|n| held.contains(&n))
+            });
             println!(
                 "Your skills in ~/.claude/skills: {} not in the memory yet ({}); {} it has a skill of that name already{}. \
                  None is imported unless you choose it (--personal-skills).",
@@ -899,7 +1053,7 @@ async fn say_personal_skills(client: &Client) {
             );
         }
         None => {
-            let all: Vec<&str> = mine.iter().map(|(n, _, _)| n.as_str()).collect();
+            let all: Vec<_> = mine.iter().collect();
             println!(
                 "Your skills in ~/.claude/skills: {} ({}). None is imported unless you choose it (--personal-skills).",
                 all.len(),
@@ -926,8 +1080,8 @@ async fn save_personal_skills(client: &Client, chosen: &[String], share: &str) -
         .collect();
     let mut line = match files.is_empty() {
         true => "none imported".to_string(),
-        false => match crate::skills::import(client, files, false, share).await {
-            Ok(done) => {
+        false => match import(client, files, share).await {
+            Ok((done, left)) => {
                 let mut l = format!(
                     "{} imported, {} updated, {} unchanged; read by {}",
                     done.imported.len(),
@@ -935,6 +1089,7 @@ async fn save_personal_skills(client: &Client, chosen: &[String], share: &str) -
                     done.unchanged.len(),
                     crate::skills::readers(done.share.as_deref().unwrap_or(share))
                 );
+                l.push_str(&left_as_they_are(&left, share));
                 if !done.skipped.is_empty() {
                     let s: Vec<&str> = done.skipped.iter().map(|(p, _)| p.as_str()).collect();
                     l.push_str(&format!(

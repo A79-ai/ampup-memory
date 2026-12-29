@@ -3169,4 +3169,72 @@ async fn an_imported_skill_is_deleted_by_its_importer_or_an_admin() {
     assert!(!listed(&carol).await);
     let (status, v) = skills(&carol, json!({"op": "get", "skill": key})).await;
     assert_eq!(status, 400, "{v}");
+
+    // `ampup-memory-client index` on Bob's machine imports a project's skills only where he says who reads them, and
+    // none of a repository he leaves out, nor his own (a session run in his home directory has them beside it).
+    let home = dir.path().join("home");
+    let started = chrono::Utc::now().to_rfc3339();
+    for (repo, skill) in [("app", "runbook"), ("side", "sideline"), ("", "mine")] {
+        let cwd = home.join(repo);
+        let folder = cwd.join(".claude/skills").join(skill);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("SKILL.md"), format!("# {skill}\n\n1. Do it.\n")).unwrap();
+        let said = |kind: &str, content: Value| {
+            json!({"type": kind, "sessionId": format!("s-{skill}"), "cwd": cwd, "timestamp": started,
+                   "message": {"role": kind, "content": content}})
+        };
+        let project = home.join(".claude/projects").join(skill);
+        std::fs::create_dir_all(&project).unwrap();
+        let ask = said("user", json!("fix the parser ".repeat(40)));
+        let reply = said(
+            "assistant",
+            json!([{"type": "text", "text": "fixed it ".repeat(200)}]),
+        );
+        std::fs::write(project.join("s.jsonl"), format!("{ask}\n{reply}\n")).unwrap();
+    }
+    // SAFETY: this process runs this test alone, and nothing reads these meanwhile.
+    unsafe {
+        std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
+        std::env::set_var("AMPUP_MEMORY_CONFIG_DIR", dir.path().join("client"));
+        std::env::set_var("AMPUP_MEMORY_URL", &s);
+        std::env::set_var("AMPUP_MEMORY_ORG", "acme");
+        std::env::set_var("AMPUP_MEMORY_TOKEN", &bob);
+    }
+    let index = async |project_skills: Option<&str>, skip: &str| {
+        memstore::hook::index::run(memstore::hook::index::Options {
+            days: 30,
+            send: true,
+            notes: 0,
+            model: String::new(),
+            notes_with: memstore::hook::index::NotesWith::Memory,
+            estimate: false,
+            local: false,
+            personal_skills: vec![],
+            share: "me".into(),
+            project_skills: project_skills.map(String::from),
+            skip_repos: vec![skip.into()],
+            open: false,
+        })
+        .await
+        .unwrap()
+    };
+    index(None, "app").await;
+    index(Some("org"), "side").await;
+    let reads = async |who: &str| skills(who, json!({"op": "imported"})).await.1.to_string();
+    let t = Instant::now();
+    while !reads(&carol).await.contains("runbook") {
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "the skill Bob shared never reached Carol"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for (who, name) in [(&carol, "Carol"), (&bob, "Bob")] {
+        let v = reads(who).await;
+        assert!(
+            !v.contains("sideline"),
+            "no one was named for it, {name}: {v}"
+        );
+        assert!(!v.contains("\"mine\""), "his own, never named, {name}: {v}");
+    }
 }
