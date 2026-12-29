@@ -1304,10 +1304,20 @@ pub async fn list_ids(store: &Store, scope: &Scope, ids: &[&str]) -> Result<Vec<
     Ok(listed(&chunks, &pass.picks(&chunks), None, |_| true))
 }
 
-/// Whether logged session `l` is of a conversation its asker forgot whole, as `vis` has it.
+/// Whether logged session `l` is of a conversation its asker forgot whole, as `vis` has it, or is a session deleted
+/// from Traces by its id ([`memstore_core::deleted_session`]).
 pub(crate) fn forgot(vis: &crate::Vis, l: &Logged) -> bool {
-    vis.forgot_conversations()
-        && conversation_of(l).is_some_and(|c| vis.forgot_conversation(&c, &l.asker))
+    vis.forgot_conversations() && forgotten_as(l).any(|c| vis.forgot_conversation(&c, &l.asker))
+}
+
+/// The conversations whose forgetting takes logged session `l` with it: the one it ran in, and the session by its own
+/// id ([`memstore_core::deleted_session`]). None for an answer or a run.
+pub(crate) fn forgotten_as(l: &Logged) -> impl Iterator<Item = String> + '_ {
+    let own = l
+        .session
+        .as_ref()
+        .map(|_| memstore_core::deleted_session(&l.answer_id));
+    conversation_of(l).into_iter().chain(own)
 }
 
 /// The conversation logged session `l` ran in ([`memstore_core::conversation_of`]); None for an answer or a run.

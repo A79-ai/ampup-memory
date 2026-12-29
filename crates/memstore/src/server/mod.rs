@@ -62,6 +62,7 @@ mod reads;
 mod reports;
 pub(crate) use reports::standalone;
 mod routing;
+mod session_delete;
 pub(crate) mod session_reads;
 mod signin;
 pub mod studio;
@@ -14474,6 +14475,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "dream_now",
     "forget_user",
     "forget_source",
+    "session_delete",
     "forget_repo_seeds",
     "export_org",
     "purge_retracted",
@@ -17042,6 +17044,9 @@ async fn directory_change(
     }
     if req["op"] == "retract_facts" {
         return fact_retract::handle(state, &store, via, &req).await;
+    }
+    if req["op"] == "session_delete" {
+        return session_delete::handle(state, &store, who, via, superuser, &req).await;
     }
     if req["op"] == "forget_source" {
         // An import undone, or agents' notes and sessions' records by their exact sources: an org's admins in their
@@ -20055,6 +20060,36 @@ async fn mcp(
                     if let Some(t) = codex_thread(&req["params"]) {
                         o.insert(CODEX_THREAD.into(), json!(t));
                     }
+                }
+                // An agent's own start in a host with no hooks, which names the conversation on every call (ChatGPT:
+                // [`chatgpt_thread`]), is of that conversation: the session it has open there, not one more for each
+                // start the agent makes in it. A `thread` the call gave stands.
+                if name == "start_session" && !hook {
+                    // Which keys a host sends with a call, never their values: what tells whether it names its
+                    // conversation, and how.
+                    let keys: Vec<&str> = (req["params"]["_meta"].as_object())
+                        .map(|m| m.keys().map(String::as_str).take(16).collect())
+                        .unwrap_or_default();
+                    let keys: Vec<String> = (keys.iter())
+                        .map(|k| {
+                            k.chars()
+                                .filter(|c| c.is_ascii_graphic())
+                                .take(48)
+                                .collect()
+                        })
+                        .collect();
+                    eprintln!(
+                        "mcp start_session: app={app} meta keys: [{}]",
+                        keys.join(", ")
+                    );
+                }
+                if name == "start_session"
+                    && !hook
+                    && a["thread"].as_str().is_none_or(|t| t.trim().is_empty())
+                    && let Some(t) = chatgpt_thread(&req["params"])
+                    && let Some(o) = a.as_object_mut()
+                {
+                    o.insert("thread".into(), json!(t));
                 }
                 // When a session happened (a backfill of past sessions), what it used and its name are the hook
                 // client's to say: an agent's own end is dated when it ends, and says nothing of its cost or name.
@@ -24735,6 +24770,13 @@ fn codex_thread(params: &Value) -> Option<String> {
     let t = params["_meta"]["x-codex-turn-metadata"]["thread_id"]
         .as_str()?
         .trim();
+    (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
+}
+
+/// The conversation a ChatGPT tool call was made in: `_meta`'s `openai/session`, its anonymized id for the
+/// conversation, the same on every call made in it. ChatGPT runs no hooks, so nothing else joins its calls.
+fn chatgpt_thread(params: &Value) -> Option<String> {
+    let t = params["_meta"]["openai/session"].as_str()?.trim();
     (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
 }
 
