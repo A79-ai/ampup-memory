@@ -17057,7 +17057,16 @@ async fn directory_change(
         return fact_retract::handle(state, &store, via, &req).await;
     }
     if req["op"] == "session_delete" {
-        return session_delete::handle(state, &store, who, via, superuser, &req).await;
+        // A delete waits its turn behind a busy memory's other writes, for minutes at worst: it runs on its own, so
+        // a caller that stops waiting (a client's timeout, a closed page) never leaves a session half deleted.
+        let (state, who, via) = (state.clone(), who.clone(), via.clone());
+        let deleting = crate::log_org::spawn(async move {
+            session_delete::handle(&state, &store, &who, &via, superuser, &req).await
+        });
+        return deleting
+            .await
+            .map_err(crate::crash::stopped)
+            .context("the delete stopped")?;
     }
     if req["op"] == "forget_source" {
         // An import undone, or agents' notes and sessions' records by their exact sources: an org's admins in their
