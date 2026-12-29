@@ -10766,7 +10766,8 @@ impl Store {
             // committed again one at a time, and only what the owner holds is refused. The same for a save to send
             // again. Each under a new id: the refused attempt's rows are in the tables under the old ones, which no
             // ledger row names. So one that may have landed is made again too, though alone in its batch: whatever
-            // landed of it is read by no one.
+            // landed of it is read by no one. Not one whose ledger row may have landed: made again, it could be there
+            // twice.
             let mut ids = ids;
             // One whose source was deleted since it arrived is left out of the ledger, as is one a check or a forget
             // refused, a check couldn't be made of or whose episodes were changed since it read them, and the others
@@ -10783,6 +10784,8 @@ impl Store {
                 Err(e)
                     if e.contains(retry::OUTCOME_UNKNOWN)
                         || batch.len() > 1
+                            && !e.contains(retry::MAY_BE_SAVED)
+                            && !e.contains(retry::NOT_SAVED)
                             && (governance::OwnerApprovalRequired::is_message(e)
                                 || retry::says_send_again(e).is_some()) =>
                 {
@@ -11023,7 +11026,8 @@ impl Store {
                 Ok::<_, anyhow::Error>(out)
             }
         }))
-        .await?;
+        .await
+        .map_err(retry::unnamed)?;
         out.extend(refused.into_iter().flatten());
         took.appends = at.elapsed();
         took.tables = *slowest.lock().unwrap();
@@ -11377,14 +11381,8 @@ impl Store {
             let at = Instant::now();
             #[cfg(debug_assertions)]
             pause_here("pause_before_ledger").await?;
-            let (appended, timed) = phases::timed(Box::pin(self.append_own(
-                SYSTEM_NS,
-                LEDGER,
-                &snap.table,
-                columns,
-                OnConflict::Fail,
-            )))
-            .await;
+            let (appended, timed) =
+                phases::timed(Box::pin(self.append_to_ledger(&snap, columns))).await;
             steps.appended(at.elapsed(), timed.marks);
             match appended {
                 Ok(()) => {
@@ -11397,7 +11395,7 @@ impl Store {
                 Err(e)
                     if attempt < 200 && {
                         let lost = is_commit_conflict(&e);
-                        let aside = !lost && self.ledger_aside().await;
+                        let aside = !lost && !retry::may_be_saved(&e) && self.ledger_aside().await;
                         if !lost {
                             checks.scopes.values_mut().for_each(|s| s.checked_at = None);
                         }
@@ -12538,10 +12536,7 @@ impl Store {
             ];
             #[cfg(debug_assertions)]
             pause_here("pause_before_ledger").await?;
-            match self
-                .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
-                .await
-            {
+            match self.append_to_ledger(&snap, columns).await {
                 Ok(()) => {
                     note_ledger_wait(started);
                     WRITTEN_TO.lock().unwrap().remove(commit_id);
@@ -12549,7 +12544,9 @@ impl Store {
                 }
                 // A lost race, or the ledger renamed aside by a rewrite under this commit.
                 Err(e)
-                    if attempt < 200 && (is_commit_conflict(&e) || self.ledger_aside().await) =>
+                    if attempt < 200
+                        && (is_commit_conflict(&e)
+                            || !retry::may_be_saved(&e) && self.ledger_aside().await) =>
                 {
                     // Jittered backoff so racing writers spread out.
                     let ms = 5
@@ -12561,6 +12558,69 @@ impl Store {
             }
         }
         unreachable!()
+    }
+
+    /// Appends the rows `columns`, worked out from `snap`, to the ledger on exactly that snapshot. Where the answer was
+    /// lost, the ledger is read for them: there, they landed. Else, on a later snapshot, they never can, which is said
+    /// as a lost race: planned again, it meets the checks any lost race does, as after an org's delete, which takes its
+    /// rows out. Still on the same one, not read, or another table by now, they may land yet or have landed:
+    /// [`retry::MAY_BE_SAVED`].
+    async fn append_to_ledger(
+        &self,
+        snap: &Snapshot,
+        columns: Vec<(&str, ArrayRef)>,
+    ) -> Result<()> {
+        let id = columns
+            .iter()
+            .find(|(name, _)| *name == "commit_id")
+            .and_then(|(_, c)| c.as_string_opt::<i32>()?.iter().flatten().next())
+            .context("a ledger row names its commit")?
+            .to_string();
+        let r = self
+            .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
+            .await;
+        let e = match r {
+            Err(e) if e.is::<MayHaveLanded>() => e,
+            r => return r,
+        };
+        let started = Instant::now();
+        for wait in LOOK_AGAIN {
+            if !wait.is_zero() && (loads::out_of_time() || started.elapsed() + wait > LOOK_FOR) {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            let now = match self.ledger_now().await {
+                Ok(now) => now,
+                Err(unread) => {
+                    eprintln!("commit {id}: the ledger wasn't read for it: {unread:#}");
+                    continue;
+                }
+            };
+            // The rows of one append land together.
+            let there = |b: &RecordBatch| {
+                let c = string_column(b, "commit_id");
+                (0..b.num_rows()).any(|i| c.value(i) == id)
+            };
+            if now.rows.iter().any(there) {
+                eprintln!("commit {id} landed, though its answer was lost: {e:#}");
+                return Ok(());
+            }
+            let (now, then) = (now.table.metadata(), snap.table.metadata());
+            if now.uuid() == then.uuid() && now.current_snapshot_id() != then.current_snapshot_id()
+            {
+                return Err(iceberg::Error::new(
+                    iceberg::ErrorKind::CatalogCommitConflicts,
+                    format!("the ledger moved on without this commit: {e:#}"),
+                )
+                .into());
+            }
+        }
+        eprintln!("commit {id}: not known whether it landed: {e:#}");
+        // As text: with a refusal in its chain it would be taken for a lost race, and sent again.
+        Err(retry::heard(anyhow::anyhow!(
+            "{}: {e:#}",
+            retry::MAY_BE_SAVED
+        )))
     }
 
     /// The ledger as it is now, read from the catalog. While an org's rows are removed from it (an org
@@ -19954,17 +20014,14 @@ async fn commit_files(
     mut parts: Vec<Written>,
     on_conflict: OnConflict,
 ) -> Result<Table> {
-    let (mut unsure, mut manifests, mut lists) = (false, vec![], vec![]);
-    let done = commit_tries(
-        catalog,
-        table,
-        &mut parts,
-        on_conflict,
-        &mut unsure,
-        &mut manifests,
-        &mut lists,
-    )
-    .await;
+    let mut tries = Tries::default();
+    let done = commit_tries(catalog, table, &mut parts, on_conflict, &mut tries).await;
+    let Tries {
+        unsure,
+        open,
+        manifests,
+        lists,
+    } = tries;
     if done.is_err() {
         let gone = is_gone(catalog, table).await.unwrap_or(false);
         if gone || !unsure {
@@ -19978,7 +20035,10 @@ async fn commit_files(
             }
         }
     }
-    done.map_err(retry::heard)
+    match done {
+        Err(e) if open && on_conflict == OnConflict::Fail => Err(e.context(MayHaveLanded)),
+        done => done.map_err(retry::heard),
+    }
 }
 
 /// Whether the memory `table` is of was deleted: the catalog, asked now, says it has no such namespace. A table missing
@@ -19989,24 +20049,61 @@ async fn is_gone(catalog: &dyn Catalog, table: &Table) -> Result<bool> {
         .await?)
 }
 
-/// [`commit_files`]' tries. `unsure`: whether one may have landed. `manifests`: the one each try wrote; one the table
-/// names shows that the append landed. `lists`: the manifest list each try sent.
+/// With an error of an append that is a compare-and-set ([`OnConflict::Fail`]): one of its tries may have landed, or may
+/// land yet.
+#[derive(Debug)]
+struct MayHaveLanded;
+
+impl std::fmt::Display for MayHaveLanded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "it may have landed")
+    }
+}
+
+/// When the ledger is read for a commit whose answer was lost, each after the one before ([`Store::append_to_ledger`]):
+/// a catalog that failed is often back within seconds.
+const LOOK_AGAIN: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(9),
+];
+
+/// No such read begins later than this after the first.
+const LOOK_FOR: Duration = Duration::from_secs(15);
+
+/// What [`commit_tries`] did.
+#[derive(Default)]
+struct Tries {
+    /// One may have landed, or was refused in a way that leaves its files in doubt: they are kept.
+    unsure: bool,
+    /// One that was sent may have landed, or may land yet.
+    open: bool,
+    /// The manifest each wrote; one the table names shows that the append landed.
+    manifests: Vec<String>,
+    /// The manifest list each sent.
+    lists: Vec<String>,
+}
+
+/// [`commit_files`]' tries.
 async fn commit_tries(
     catalog: &dyn Catalog,
     table: &Table,
     parts: &mut [Written],
     on_conflict: OnConflict,
-    unsure: &mut bool,
-    manifests: &mut Vec<String>,
-    lists: &mut Vec<String>,
+    tries: &mut Tries,
 ) -> Result<Table> {
+    let Tries {
+        unsure,
+        open,
+        manifests,
+        lists,
+    } = tries;
     // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
     // the table still has (not only the current one: a rewrite may have replaced it since).
     let append_id = uuid::Uuid::new_v4().to_string();
     let props = HashMap::from([(APPEND_ID_PROP.to_string(), append_id.clone())]);
     let uuid = table.metadata().uuid();
-    // Whether a try that was sent may have landed, or land yet.
-    let mut open = false;
     // The tries refused whose files are still there.
     let mut refused_tries: Vec<Refused> = vec![];
     let load = || async { Ok(catalog.load_table(table.identifier()).await?) };
@@ -20095,6 +20192,8 @@ async fn commit_tries(
         if !(conflict || is_transient(&e) || commit_state_unknown(&e)) {
             return Err(e);
         }
+        // Until the table, read again below, says otherwise.
+        let open_before = std::mem::replace(open, true);
         // The catalog may have applied a commit whose response was lost (a 5xx, or "commit
         // state unknown"). Resolve that before retrying, or a retry could commit twice.
         // A lost race waits as the library's own retries do: 100, 200, 400 and 800 ms, then a short wait and again.
@@ -20103,7 +20202,14 @@ async fn commit_tries(
             _ => 10 + (uuid::Uuid::new_v4().as_u128() % 40) as u64 * (attempt.min(8) as u64 + 1),
         };
         tokio::time::sleep(Duration::from_millis(ms)).await;
-        let fresh = with_retries(load).await?;
+        let fresh = match with_retries(load).await {
+            Ok(fresh) => fresh,
+            // Nothing says whether it landed. The ledger's caller looks for it itself ([`Store::append_to_ledger`]).
+            Err(e) if on_conflict == OnConflict::Recommit => {
+                anyhow::bail!("{}: {e:#}", retry::MAY_BE_SAVED)
+            }
+            Err(e) => return Err(e),
+        };
         mark_ledger(&table, "read again");
         if tagged(&fresh, APPEND_ID_PROP, &append_id) {
             return Ok(fresh);
@@ -20135,10 +20241,10 @@ async fn commit_tries(
             }
             delete_refused(&fresh, &append_id, None, &mut refused_tries).await;
         }
-        open |= !(unsent || refused && landed == Some(false));
+        *open = open_before || !(unsent || refused && landed == Some(false));
         // Committed again, the rows could be there twice. (Made again: said above, with the table loaded.)
         if landed.is_none()
-            && open
+            && *open
             && on_conflict == OnConflict::Recommit
             && fresh.metadata().uuid() == uuid
         {
@@ -20152,10 +20258,6 @@ async fn commit_tries(
             return Err(e);
         }
         match (conflict, on_conflict) {
-            // An append whose time is up wasn't sent again, so nothing says that a try before it can't land yet.
-            (true, OnConflict::Fail) if open && loads::out_of_time() => {
-                anyhow::bail!(retry::OUTCOME_UNKNOWN)
-            }
             // The ledger's compare-and-set lost a race: the caller recomputes parents and writes new files.
             (true, OnConflict::Fail) => return Err(e),
             // Data appends commute: re-commit the same files onto the newer snapshot.
@@ -20446,7 +20548,12 @@ pub(crate) fn data_files_writer(
 /// Whether a commit that failed with `e`, and that the ledger doesn't list, may land yet: a store that answers again, or
 /// didn't say.
 pub(crate) fn may_have_landed(e: &anyhow::Error) -> bool {
-    is_transient(e) || commit_state_unknown(e) || format!("{e:#}").contains(retry::OUTCOME_UNKNOWN)
+    let said = format!("{e:#}");
+    is_transient(e)
+        || commit_state_unknown(e)
+        || [retry::OUTCOME_UNKNOWN, retry::MAY_BE_SAVED]
+            .iter()
+            .any(|m| said.contains(m))
 }
 
 /// The catalog could not tell whether a commit was applied.
