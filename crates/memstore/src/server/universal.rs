@@ -3,7 +3,8 @@
 //!
 //! 1. By name ([`by_name`]): what the query names exactly (a pull request or ticket by its number, a session by its
 //!    id, a skill by its name, an advice note by its title) comes back as its own row, ahead of every other, never
-//!    cut.
+//!    cut. So does a pull request or ticket whose whole title the query is, once the hybrid list has found it
+//!    ([`lists`]).
 //! 2. The hybrid list ([`source_text`], `Reads::passages`): one search of the episodes' text by keyword and by
 //!    meaning, merged by rank, the best [`ITEMS`] episodes, each one row of its kind ([`kind_of`]) shown by its best
 //!    passage: a pull request, a ticket, a thread, a session, an advice note, a skill. A match on meaning alone
@@ -108,8 +109,9 @@ impl Item {
 /// the entities the first [`WALK_FROM`] hybrid rows are about, in the hybrid search's own order. Before the hybrid
 /// list is cut ([`cut`]), a fact whose source episode is a hybrid row is left out, whichever hybrid row it is: that
 /// episode's row already says it. Then the graph list is cut to [`GRAPH_ROWS`]. A hybrid row that the query names
-/// is left out too: it is a named row already. `facts`: whether the search asks for facts; if not, nothing is
-/// walked.
+/// is left out too: it is a named row already. A pull request or ticket whose whole title the query is ([`titled`]) is
+/// moved to the named rows, ahead of the others: a title names one thing more exactly than a number in it does.
+/// `facts`: whether the search asks for facts; if not, nothing is walked.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn lists(
     reads: &Reads,
@@ -117,7 +119,7 @@ pub(super) async fn lists(
     who: &Principal,
     plan: &fact_search::Plan<'_>,
     rank: search::Rank,
-    named: &Named,
+    named: &mut Named,
     hybrid: impl Future<Output = Vec<Item>>,
     facts: bool,
 ) -> anyhow::Result<(fact_search::Found, Vec<Item>)> {
@@ -155,6 +157,23 @@ pub(super) async fn lists(
     }
     found.hits.items.truncate(GRAPH_ROWS);
     items.retain(|i| !named.items.iter().any(|n| n.episode_id == i.episode_id));
+    let whole = titled(
+        reads,
+        store,
+        who,
+        plan.query,
+        named.items.iter().chain(&items),
+    )
+    .await?;
+    let is_titled = |i: &Item| whole.contains(&i.episode_id);
+    let (mut first, items): (Vec<Item>, Vec<Item>) = items.into_iter().partition(is_titled);
+    for i in &mut first {
+        i.named = true;
+    }
+    let (already, rest): (Vec<Item>, Vec<Item>) = std::mem::take(&mut named.items)
+        .into_iter()
+        .partition(is_titled);
+    named.items = already.into_iter().chain(first).chain(rest).collect();
     Ok((found, items))
 }
 
@@ -368,8 +387,13 @@ impl About {
         query.contains(|c: char| c.is_ascii_digit() || c == ':')
     }
 
-    /// The first pull request or ticket `named` holds with a title: None when it holds none.
-    pub fn of(named: &Named) -> Option<About> {
+    /// The first pull request or ticket `named` holds with a title: None when it holds none, or when `query` says
+    /// enough of its own to be searched as it is ([`own_words`]): a pull request's title that starts with its ticket
+    /// (`[PDE-6329] test: a save just after …`) asks for that pull request, not for what the ticket is titled.
+    pub fn of(named: &Named, query: &str) -> Option<About> {
+        if own_words(query) >= OWN_WORDS {
+            return None;
+        }
         named
             .items
             .iter()
@@ -378,6 +402,70 @@ impl About {
                 title: i.title.clone(),
             })
     }
+}
+
+/// Informative words a query that names a pull request or ticket has beside the name, from which it is searched by
+/// them rather than by the title of what it names ([`About::of`]).
+const OWN_WORDS: usize = 4;
+
+/// How many different informative words `query` has beside the numbers, ids and URLs that name something.
+fn own_words(query: &str) -> usize {
+    let words = query
+        .split_whitespace()
+        .filter(|w| !w.contains(|c: char| c.is_ascii_digit()) && !w.contains("://"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut terms = search::terms(&words);
+    terms.retain(|t| search::informative(t));
+    terms.len()
+}
+
+/// The pull requests and tickets among `items` whose whole title `query` is, whatever its case and punctuation, by
+/// episode id. A row's title is cut, and two long ones can start alike, so those that start as the query does are
+/// compared by their record's first line. One that can't be read isn't one.
+async fn titled(
+    reads: &Reads,
+    store: &Store,
+    who: &Principal,
+    query: &str,
+    items: impl Iterator<Item = &Item>,
+) -> anyhow::Result<HashSet<String>> {
+    let asked = slug(query);
+    if !asked.contains('-') {
+        return Ok(HashSet::new());
+    }
+    let alike = |title: &str| {
+        let start: String = slug(title).chars().take(TITLE_START).collect();
+        !start.is_empty() && asked.starts_with(&start)
+    };
+    let ids: Vec<String> = items
+        .filter(|i| (i.kind == "pr" || i.kind == "ticket") && alike(&i.title))
+        .map(|i| i.episode_id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let found = reads.episodes(store, who, &ids).await?;
+    Ok(found
+        .into_iter()
+        .filter(|(_, (_, ep))| slug(whole_title(&String::from_utf8_lossy(&ep.body))) == asked)
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// How much of a row's title (as [`slug`] writes it) a query must start with for its record to be read ([`titled`]).
+const TITLE_START: usize = 30;
+
+/// A record's title, uncut: its first line, less the `(pr OWNER/REPO#N, …)` or `(linear …)` that ends it.
+fn whole_title(body: &str) -> &str {
+    let first = body.trim_start().lines().next().unwrap_or_default();
+    let first = first.trim_start_matches('#').trim();
+    [" (pr ", " (mr ", " (linear "]
+        .iter()
+        .filter_map(|t| first.rfind(t))
+        .max()
+        .filter(|_| first.ends_with(')'))
+        .map_or(first, |i| &first[..i])
 }
 
 /// What `query` names exactly, as far as the reader may read it:
