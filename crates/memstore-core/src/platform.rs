@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use iceberg::io::{
     FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
@@ -716,6 +717,77 @@ impl Storage for OwnTokenStorage {
     }
 }
 
+/// Tables' manifests as read, by path: a manifest never changes once written, and a table loaded again (each look-up
+/// among an application's stored spans loads it) read every one of its manifests again, a request each: hundreds on a
+/// table that gains one with each commit. A manifest is asked for only by a manifest list that names it, so one no
+/// snapshot names any more is answered to nobody. One deleted here is dropped; one deleted by another process is held
+/// for [`manifests::TTL`] at most.
+mod manifests {
+    use std::sync::LazyLock;
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+
+    /// How long a manifest read is answered from memory.
+    const TTL: Duration = Duration::from_secs(3600);
+    /// The most bytes the manifests held take.
+    const CAPACITY: u64 = 8 << 20;
+    /// The largest one held: the small ones are the many.
+    const LARGEST: usize = 64 << 10;
+
+    /// A manifest, and when it was read.
+    type Held = (Instant, Bytes);
+
+    #[derive(Clone)]
+    struct Weigh;
+    impl quick_cache::Weighter<String, Held> for Weigh {
+        fn weight(&self, k: &String, v: &Held) -> u64 {
+            (k.len() + v.1.len()).max(1) as u64
+        }
+    }
+
+    static HELD: LazyLock<quick_cache::sync::Cache<String, Held, Weigh>> =
+        LazyLock::new(|| quick_cache::sync::Cache::with_weighter(1_024, CAPACITY, Weigh));
+
+    /// Whether `path` is a manifest's: not a manifest list's (`snap-..`), which each commit writes anew.
+    fn is(path: &str) -> bool {
+        path.rsplit_once("/metadata/")
+            .is_some_and(|(_, name)| name.ends_with(".avro") && !name.starts_with("snap-"))
+    }
+
+    /// The manifest at `path`, read less than [`TTL`] ago.
+    pub(super) fn get(path: &str) -> Option<Bytes> {
+        if !is(path) {
+            return None;
+        }
+        let (at, held) = HELD.get(path)?;
+        if at.elapsed() < TTL {
+            return Some(held);
+        }
+        HELD.remove(path);
+        None
+    }
+
+    /// Holds `read`, just read at `path`, if it is a manifest.
+    pub(super) fn put(path: &str, read: &Bytes) {
+        if is(path) && read.len() <= LARGEST {
+            // Copied: what was read may be a part of a larger buffer, which it would keep.
+            let held = Bytes::copy_from_slice(read);
+            HELD.insert(path.to_string(), (Instant::now(), held));
+        }
+    }
+
+    /// Drops the manifest at `path`: deleted.
+    pub(super) fn forget(path: &str) {
+        HELD.remove(path);
+    }
+
+    /// Drops every manifest under `prefix`: deleted.
+    pub(super) fn forget_under(prefix: &str) {
+        HELD.retain(|path, _| !path.starts_with(prefix));
+    }
+}
+
 /// A storage whose every request waits for a [`STORAGE_REQUESTS`] permit. Readers, writers and the input and
 /// output files it hands out go through it too.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -735,9 +807,15 @@ impl Storage for BoundedStorage {
     }
 
     async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
+        if let Some(held) = manifests::get(path) {
+            return Ok(held);
+        }
         let _turn = turn().await;
         let read = self.0.read(path).await;
         crate::loads::read(path, read.as_ref().map_or(0, |b| b.len()));
+        if let Ok(b) = &read {
+            manifests::put(path, b);
+        }
         read
     }
 
@@ -761,17 +839,20 @@ impl Storage for BoundedStorage {
     }
 
     async fn delete(&self, path: &str) -> iceberg::Result<()> {
+        manifests::forget(path);
         let _turn = turn().await;
         self.0.delete(path).await
     }
 
     async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
+        manifests::forget_under(path);
         let _turn = turn().await;
         self.0.delete_prefix(path).await
     }
 
     async fn delete_stream(&self, paths: BoxStream<'static, String>) -> iceberg::Result<()> {
         let _turn = turn().await;
+        let paths = paths.inspect(|p| manifests::forget(p)).boxed();
         self.0.delete_stream(paths).await
     }
 
