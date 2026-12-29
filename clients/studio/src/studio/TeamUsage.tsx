@@ -1060,7 +1060,7 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
         <Ranked rows={rowsOf("repo", b.people, f, unit, b)} say={say} />
       </Panel>
       <Panel title="Tools" cls={kinds.length ? "tu-w4" : "tu-w6"} tip={TIPS.tools} end={<Whole v={v} />}>
-        <Ranked rows={toolRows(b.people)} say={(x) => `${count(x)} calls`} />
+        <Ranked rows={toolRows(b.people)} say={(x) => `${count(x)} ${x === 1 ? "call" : "calls"}`} />
       </Panel>
       {kinds.length > 0 && (
         <Panel title="Kinds of task" cls="tu-w4" tip={TIPS.kinds} end={<Whole v={v} />}>
@@ -1417,7 +1417,7 @@ function Profile({ sel, b, p, vs, own, v, unit }: { sel: Selection; b: Book; p: 
         </Panel>
       )}
       <Panel title="Tools" tip={TIPS.tools} cls="tu-w4" end={<Whole v={v} />}>
-        <Ranked rows={toolRows([p], vs)} two={!!vs} say={(x) => (vs ? count(x) : `${count(x)} calls`)} />
+        <Ranked rows={toolRows([p], vs)} two={!!vs} say={(x) => (vs ? count(x) : `${count(x)} ${x === 1 ? "call" : "calls"}`)} />
       </Panel>
       <Panel title="Repos" tip={TIPS.repos} cls="tu-w4">
         <Ranked rows={of("repo")} two={!!vs} say={say} />
