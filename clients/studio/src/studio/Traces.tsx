@@ -855,7 +855,7 @@ function TraceSessions({
       : [
           {
             label: "Delete…",
-            sub: "Its transcript and record, for everyone",
+            sub: "Its transcript, record and facts, for everyone",
             danger: true,
             run: async () => {
               if (
@@ -863,8 +863,8 @@ function TraceSessions({
                   title: "Delete this trace for everyone?",
                   body: (
                     <>
-                      <b>{r.name}</b> is deleted from this memory, with its transcript and its record. It can't be
-                      brought back, and nothing more of it is kept if it is sent again.
+                      <b>{r.name}</b> is deleted from this memory, with its transcript, its record and the facts
+                      learned from it. It can't be brought back, and nothing more of it is kept if it is sent again.
                     </>
                   ),
                   action: "Delete for everyone",
