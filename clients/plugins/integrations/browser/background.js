@@ -66,7 +66,13 @@ async function call(method, path, body, opts = {}) {
   try {
     data = JSON.parse(text);
   } catch {
-    data = undefined;
+    if (r.ok) {
+      throw new MemoryError(
+        "This isn't an AmpUp Memory server.",
+        "Check the server address in the options.",
+        r.status,
+      );
+    }
   }
   if (!r.ok) {
     const said = (data && data.error) || text || r.statusText;
