@@ -32,6 +32,7 @@ import { review, type Conflict } from "./review-api";
 import { RepoSkills } from "./repoSkills";
 import { audience, Connections, Disputes, DreamDecisions, EntityFacts, type EntityPage } from "./entity";
 import { groupOf, placeOf, refOf } from "./sourceLinks";
+import { useCanWrite, usePeopleDecide } from "./writes";
 
 type State<T> =
   | { status: "loading" }
@@ -833,6 +834,71 @@ function EntityPane({
   );
 }
 
+/** A person's note of their own, by its source: written by them through `remember_memory`, and no session's (whose
+ * note holds all that was said in it). The server decides; this only says where to offer it. */
+const ownNote = (source: string, me?: string) => {
+  const own = `mcp:remember_memory:${me ?? ""}:`;
+  return (
+    !!me &&
+    source.toLowerCase().startsWith(own.toLowerCase()) &&
+    !/:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(source)
+  );
+};
+
+/** Makes a note of the reader's own the team's, or theirs alone again, where the org lets its people. */
+function ShareNote({ e, sel, me, onDone }: { e: EpisodeView; sel: Selection; me?: string; onDone: () => void }) {
+  const offered = useCanWrite() && usePeopleDecide();
+  const [sure, setSure] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const readers = e.readers ?? [];
+  const shared = readers.length === 1 && readers[0] === "*";
+  const alone = readers.length === 1 && readers[0]!.toLowerCase() === `user:${me ?? ""}`.toLowerCase();
+  if (!offered || !ownNote(e.source, me) || !(shared || alone)) return null;
+  const go = () => {
+    setBusy(true);
+    setErr(null);
+    review
+      .shareNote(sel, e.episode_id, !shared)
+      .then(
+        () => {
+          setSure(false);
+          onDone();
+        },
+        (x: unknown) => setErr(x instanceof Error ? x.message : String(x)),
+      )
+      .finally(() => setBusy(false));
+  };
+  return (
+    <span className="ep-share">
+      {" "}
+      {sure ? (
+        <>
+          <span className="muted">
+            {shared ? "Only you will read it, and what was drawn from it." : "Everyone here will read it, and what was drawn from it."}
+          </span>{" "}
+          <button className="link" disabled={busy} onClick={go}>
+            {busy ? "Saving…" : shared ? "Make it private" : "Share it"}
+          </button>{" "}
+          <button className="link" disabled={busy} onClick={() => setSure(false)}>
+            Cancel
+          </button>
+        </>
+      ) : (
+        <button className="link" onClick={() => setSure(true)}>
+          {shared ? "Make private" : "Share with the team"}
+        </button>
+      )}
+      {err && (
+        <span className="error-text" role="alert">
+          {" "}
+          {err}
+        </span>
+      )}
+    </span>
+  );
+}
+
 function EpisodePane({
   id,
   sel,
@@ -847,7 +913,7 @@ function EpisodePane({
   listed?: boolean;
   me?: string;
 }) {
-  const [s, retry] = useLoad(
+  const [s, retry, reload] = useLoad(
     () => browse<EpisodeView>({ op: "episode", id }, sel),
     [id, sel],
     () => keptBrowse<EpisodeView>({ op: "episode", id }, sel),
@@ -900,6 +966,7 @@ function EpisodePane({
                     <dt>Who can see it</dt>
                     <dd>
                       {!who.open && <Icon name="lock" size={13} />} {who.label}
+                      <ShareNote e={e} sel={sel} me={me} onDone={reload} />
                     </dd>
                   </>
                 )}

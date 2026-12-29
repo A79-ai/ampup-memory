@@ -10,7 +10,7 @@ import { Vote, type Votes } from "../memory/vote";
 import { ActivityCard, counted, Diff, type Day } from "../memory/repoSkills";
 import { useChoice, useOption } from "../memory/hashOptions";
 import { useSaved } from "../memory/saved";
-import { useCanWrite } from "../memory/writes";
+import { useCanWrite, usePeopleDecide } from "../memory/writes";
 import { useOrgLabel } from "../memory/orgLabel";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
@@ -2007,7 +2007,10 @@ function Detail({
   };
   // An admin's to ratify: a note on the list Serving waits on (`needsReview`: a team note served in the window,
   // neither ratified nor held), and no other.
-  const toRatify = writes && admin && needsReview(l);
+  // Or, where the org lets its people decide between themselves, one of those whose sessions taught it: as it is, since
+  // only an admin changes the team's text.
+  const taught = usePeopleDecide() && !admin && f.trail.some((t) => !!t.user && same(t.user, me));
+  const toRatify = writes && (admin || taught) && needsReview(l);
   const ratify = async (on: boolean) => {
     setBusy(true);
     try {
@@ -2059,8 +2062,8 @@ function Detail({
               </button>
             )}
             {toRatify ? (
-              <button className="lv-cta" onClick={() => setReview(true)}>
-                Review to ratify <span aria-hidden>→</span>
+              <button className="lv-cta" disabled={busy} onClick={() => (admin ? setReview(true) : ratify(true))}>
+                {admin ? "Review to ratify" : "Ratify what you taught"} <span aria-hidden>→</span>
               </button>
             ) : !mine && ratified ? (
               <span className="lv-chip lv-chip-ok lv-head-chip">

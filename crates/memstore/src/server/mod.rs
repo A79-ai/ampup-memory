@@ -55,6 +55,7 @@ mod lens_adopt;
 mod lenses;
 mod lobby;
 pub mod maintenance;
+mod note_share;
 mod purpose;
 pub mod ratelimit;
 mod reads;
@@ -9499,6 +9500,8 @@ async fn handle(
         //   platform's operator, or a super admin, signed in as themselves, who read all of the org's memory.
         // - `about`: the caller's own About you (`/about`): a person signed in as themselves, in the org;
         // - `context`: the org's and its teams' context (`/browse` `context`): whoever reads the org.
+        // - `member_decisions`: the org lets its people decide between themselves (the setting): a person ratifies the
+        //   advice their sessions taught (`ratify_advice`) and shares a note of their own (`share_note`).
         // - `open_traces`: every member's traces, unnamed (`/browse` `open_traces`): the org's members, while it opens them.
         // A server before these says none of them, so a host hides those pages there.
         // `/admin` itself is refused to every key (a directory key manages its org's members only), to a provisioner
@@ -9521,6 +9524,7 @@ async fn handle(
                         "advice_everyone": reads_all && reads,
                         "about": themselves(&state, &via) && member,
                         "context": reads && member,
+                        "member_decisions": manages && member && d.member_decisions(o),
                         "open_traces": signed_in_themselves(&via) && member && d.opens_traces(o),
                     });
                     (o.clone(), can)
@@ -14454,6 +14458,9 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "check_conflicts",
     "list_conflicts",
     "resolve_conflict",
+    "list_resolutions",
+    "reopen_conflict",
+    "share_note",
     "dream_decisions",
     "undo_dream_decision",
     "dismiss_dream_decision",
@@ -15068,6 +15075,9 @@ async fn directory_change(
                 | "check_conflicts"
                 | "list_conflicts"
                 | "resolve_conflict"
+                | "list_resolutions"
+                | "reopen_conflict"
+                | "share_note"
         )
     ) {
         // A malformed request stays one (400); anything else is refused (403) with its reason.
@@ -16338,7 +16348,16 @@ async fn directory_change(
         let dir = Directory::load(&store).await?;
         let ratifying = req["op"] == "ratify_advice";
         let verb = if ratifying { "ratify" } else { "hold" };
-        if !superuser && !dir.is_admin(who.user(), via, org) {
+        // A person ratifies what their own sessions taught, where the org lets its people decide between themselves
+        // (`crate::advice::check_taught`, below): never holds or releases a note, nor withdraws a ratification.
+        let member = !superuser && !dir.is_admin(who.user(), via, org);
+        let teaches = ratifying
+            && req["ratify"].as_bool() != Some(false)
+            && req["acl"].is_null()
+            && dir.member_decisions(org)
+            && via.person
+            && via.key.is_none();
+        if member && !teaches {
             return Err(Refused(format!(
                 "{} may not {verb} advice in org {org} (only its admins may)",
                 who.user()
@@ -16350,8 +16369,18 @@ async fn directory_change(
             Some(t) => dir
                 .resolve(who.user(), via, Some(org), Some(t))
                 .map_err(|e| Refused(format!("{e:#}")))?,
+            None if member => dir
+                .resolve(who.user(), via, Some(org), None)
+                .map_err(|e| Refused(format!("{e:#}")))?,
             None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
         };
+        if member && dir.reads_only(who.user(), via, &scope) {
+            return Err(Refused(format!(
+                "{} only reads: they are a viewer of org {org}",
+                who.user()
+            ))
+            .into());
+        }
         let keys: std::collections::BTreeSet<String> = serde_json::from_value(req["keys"].clone())
             .ok()
             .filter(|k: &std::collections::BTreeSet<String>| !k.is_empty())
@@ -16368,6 +16397,14 @@ async fn directory_change(
                 "{org} is served by its own cell: select it (?org={org} or x-memstore-org) to {verb} its advice"
             ))
             .into());
+        }
+        if member {
+            crate::advice::check_taught(&store, &scope, &acl, &keys, who.user())
+                .await
+                .map_err(|e| match e.downcast_ref::<crate::extract::Refused>() {
+                    Some(r) => Refused(r.to_string()).into(),
+                    None => e,
+                })?;
         }
         // Not the server doing the background writing (a serving pod, whose cell's worker writes): checked here, so a
         // key with no note is refused now, and queued for the writer (`crate::advice_requests`).
@@ -16392,6 +16429,7 @@ async fn directory_change(
                 force: false,
                 note: None,
                 own: false,
+                member,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             let doing = match (ratifying, if ratifying { ratify } else { hold }) {
@@ -16423,7 +16461,7 @@ async fn directory_change(
         };
         if ratifying {
             let ratified =
-                crate::advice::ratify(&state.writing_store(), &scope, &acl, &keys, ratify)
+                crate::advice::ratify(&state.writing_store(), &scope, &acl, &keys, ratify, member)
                     .await
                     .map_err(refused)?;
             eprintln!(
@@ -16574,6 +16612,7 @@ async fn directory_change(
                 force: false,
                 note: Some(note),
                 own: true,
+                member: false,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             return Ok(json!({"org": org, "scope": scope.to_string(), "queued": id,
@@ -16698,6 +16737,7 @@ async fn directory_change(
                 force: false,
                 note: Some(note),
                 own: false,
+                member: false,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             eprintln!(
@@ -16822,6 +16862,7 @@ async fn directory_change(
                 force,
                 note: None,
                 own: false,
+                member: false,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             eprintln!(
@@ -22562,15 +22603,17 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                             r.keys
                         )
                     }),
-                "ratify" => crate::advice::ratify(store, scope, &r.acl, &r.keys, r.ratify)
-                    .await
-                    .map(|ratified| {
-                        format!(
-                            "{} {:?}; ratified now {ratified:?}",
-                            if r.ratify { "ratified" } else { "withdrew" },
-                            r.keys
-                        )
-                    }),
+                "ratify" => {
+                    crate::advice::ratify(store, scope, &r.acl, &r.keys, r.ratify, r.member)
+                        .await
+                        .map(|ratified| {
+                            format!(
+                                "{} {:?}; ratified now {ratified:?}",
+                                if r.ratify { "ratified" } else { "withdrew" },
+                                r.keys
+                            )
+                        })
+                }
                 "learn" => match crate::extract::Extractor::advice_from_env() {
                     Ok(Some(cx)) => {
                         // The org's (or team's) learning model, where the operator chose one.

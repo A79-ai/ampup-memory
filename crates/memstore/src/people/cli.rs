@@ -476,6 +476,12 @@ pub enum OrgCmd {
         /// recorded for the owners to review, who may still approve what it rejected (default true)
         #[arg(long)]
         auto_review: Option<bool>,
+        /// Whether people settle between themselves the facts their own notes disagree on, where nobody owns the
+        /// thing, without an admin: either one alone, and the other may open it again. With it they also review the
+        /// dream's decisions resting on their notes, share a note of their own and ratify advice their sessions
+        /// taught (default false)
+        #[arg(long)]
+        member_decisions: Option<bool>,
         /// Whether the org's skills are reviewed by the learning model on their own: a skill with new evidence since
         /// its last review gets a revision proposed, for its readers to take or leave (default true)
         #[arg(long)]
@@ -1402,6 +1408,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             open_traces,
             session_branches,
             auto_review,
+            member_decisions,
             skill_review,
             schema_growth,
             pii,
@@ -1479,6 +1486,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 open_traces: *open_traces,
                 session_branches: *session_branches,
                 auto_review: *auto_review,
+                member_decisions: *member_decisions,
                 skill_review: *skill_review,
                 schema_growth: *schema_growth,
                 pii: *pii,

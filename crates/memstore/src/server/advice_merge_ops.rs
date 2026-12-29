@@ -99,6 +99,7 @@ pub(super) async fn handle(
             force: false,
             note: None,
             own,
+            member: false,
         };
         let id = crate::advice_requests::queue(store, &scope, &r).await?;
         eprintln!(

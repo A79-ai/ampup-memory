@@ -1,6 +1,10 @@
 //! The dream's decisions as an org's builders review them (`/admin` ops, an org admin's, beside owner review in
-//! [`super::governance`]). The dream applies what it is sure of and records each decision ([`crate::dream`]); a
-//! builder sees what it did and why, and takes back any one of them:
+//! [`super::governance`]), and as each person reviews their own: a member lists, applies, dismisses and undoes the
+//! decisions made in their own pass, over their own memory for them alone ([`Decision::is_of`]), and with the org's
+//! `member_decisions` on, those over what the team reads that rest on their own notes or what they own ([`theirs`]:
+//! one of them decides, another may take that back, and from then on it is an admin's). No other. The
+//! dream applies what it is sure of and records each decision ([`crate::dream`]); a builder sees what it did and why,
+//! and takes back any one of them:
 //!
 //! - `dream_decisions`: the scope's decisions, newest first, in pages (`limit`, `after`), filtered by `kind` (`end`,
 //!   `link`, `name`, `merge`, `share`, `prune`), `status` (`applied`, `waiting`, `undone`, `dismissed`, `released`),
@@ -71,7 +75,16 @@ pub(super) async fn handle(
         false => Directory::load(store).await?,
     };
     crate::phases::mark("dream directory");
-    if !dir.is_admin(who.user(), via, org) {
+    // A member who is no admin reviews what the dream decided over their own memory, and nothing else: a person signed
+    // in (a key has no memory of its own), asking for no more than their own (never the org's view, its passes'
+    // outcomes, or a pass).
+    let admin = dir.is_admin(who.user(), via, org);
+    let own = via.person
+        && via.key.is_none()
+        && req["op"] != "dream_now"
+        && View::of(req)? == View::Mine
+        && req["passes"].is_null();
+    if !admin && !own {
         return Err(Refused(format!(
             "{} may not review org {org}'s dream (only its admins may)",
             who.user()
@@ -84,17 +97,34 @@ pub(super) async fn handle(
         Some(org),
         req["team"].as_str().filter(|t| !t.is_empty()),
     )?;
+    if !admin && dir.reads_only(who.user(), via, &scope) {
+        return Err(Refused(format!(
+            "{} only reads: they are a viewer of org {org}",
+            who.user()
+        ))
+        .into());
+    }
     // A list reads the view asked for; a review acts as the org's, so an admin acts on any decision either view shows.
-    let reader = match req["op"] == "dream_decisions" {
-        true => reader_of(who, org, View::of(req)?),
-        false => reader_of(who, org, View::Org),
+    // A member reads and acts as themselves, on their own alone.
+    let reader = match admin && req["op"] != "dream_decisions" {
+        true => reader_of(who, org, View::Org),
+        false => reader_of(who, org, View::of(req)?),
     };
+    let only = (!admin).then(|| Member {
+        user: crate::auth::norm_id(who.user()),
+        shared: dir.member_decisions(org),
+    });
+    let only = only.as_ref();
     let id = req["id"].as_str().unwrap_or_default();
     let result = match req["op"].as_str().unwrap_or_default() {
-        "dream_decisions" => list(store, &scope, &reader, req).await,
-        "undo_dream_decision" => review(store, &scope, who, &reader, id, Action::Undo).await,
-        "dismiss_dream_decision" => review(store, &scope, who, &reader, id, Action::Dismiss).await,
-        "apply_dream_decision" => review(store, &scope, who, &reader, id, Action::Apply).await,
+        "dream_decisions" => list(store, &scope, &reader, only, req).await,
+        "undo_dream_decision" => review(store, &scope, who, &reader, only, id, Action::Undo).await,
+        "dismiss_dream_decision" => {
+            review(store, &scope, who, &reader, only, id, Action::Dismiss).await
+        }
+        "apply_dream_decision" => {
+            review(store, &scope, who, &reader, only, id, Action::Apply).await
+        }
         "dream_now" => now(state, store, &scope, who).await,
         _ => unreachable!(),
     };
@@ -231,7 +261,128 @@ struct Decision {
     bytes: usize,
 }
 
+/// A member who is no admin, reviewing the decisions that are theirs.
+struct Member {
+    /// Their id, normalized.
+    user: String,
+    /// Whether the org lets its people decide between themselves (`member_decisions`): those over what the team reads
+    /// are theirs too, where [`theirs`] says so.
+    shared: bool,
+}
+
+impl Member {
+    /// Whether `d`, theirs to see, is theirs to take `action` on. Their own always. One over what the team reads: until
+    /// someone else decided it, and then only to take back what another member applied, so two people never undo each
+    /// other in turns, and what an admin decided stands.
+    fn may(&self, d: &Decision, action: Action) -> bool {
+        let Some(r) = d.review.as_ref().filter(|_| !d.is_of(&self.user)) else {
+            return true;
+        };
+        let by = |u: &Value| u.as_str().map(crate::auth::norm_id).as_deref() == Some(&*self.user);
+        r["auto"] == true
+            || by(&r["by"])
+            || (action == Action::Undo && r["member"] == true && r["action"] == "apply")
+    }
+}
+
+/// The decisions of `ds` that are `m`'s, by id: their own ([`Decision::is_of`]), and where the org lets its people
+/// decide between themselves, one over what the team reads whose facts they may all read, that is about
+///
+/// - things with owners: where every one of those is theirs, and no one else's;
+/// - things without: where what it changes (the fact it ends, the link, the name) is from their own note, or every fact
+///   it rests on is from people's own notes and one of them is theirs. A note never ends what a connector brought or a
+///   key wrote by its own author's word: that stays an admin's.
+async fn theirs(
+    store: &Store,
+    scope: &Scope,
+    reader: &Principal,
+    m: &Member,
+    ds: &[Decision],
+) -> Result<HashSet<String>> {
+    let mut out: HashSet<String> = ds
+        .iter()
+        .filter(|d| d.is_of(&m.user))
+        .map(|d| d.id.clone())
+        .collect();
+    let shared: Vec<&Decision> = ds
+        .iter()
+        .filter(|d| {
+            d.readable
+                && !d.facts.is_empty()
+                && matches!(d.kind, "end" | "link" | "merge" | "name")
+                && !d.audience.starts_with("user:")
+        })
+        .collect();
+    if !m.shared || shared.is_empty() {
+        return Ok(out);
+    }
+    let owners: HashMap<String, String> = store
+        .entity_owners_held(scope)
+        .await?
+        .into_iter()
+        .map(|o| (o.entity, crate::auth::norm_id(&o.user)))
+        .collect();
+    let cited: HashSet<String> = shared
+        .iter()
+        .flat_map(|d| &d.facts)
+        .flat_map(|(_, f, _)| f.source_episodes.iter().map(|e| e.to_string()))
+        .collect();
+    let sources = store
+        .pin(scope, MAIN)
+        .await?
+        .episode_sources(store, reader, &cited.into_iter().collect::<Vec<_>>())
+        .await?;
+    // Who wrote a fact: every person whose note it cites, the dream's own records aside. None where it cites anything
+    // else, or something the member can't read.
+    let writers = |d: &Decision, f: &Fact| -> Option<HashSet<String>> {
+        let mut by = HashSet::new();
+        for e in f.source_episodes.iter().filter(|e| **e != d.id) {
+            let (source, _) = sources.get(e.as_str())?;
+            if !source.starts_with(dream::SOURCE) {
+                by.insert(super::conflict_ops::person_of(source)?);
+            }
+        }
+        (!by.is_empty()).then_some(by)
+    };
+    for d in shared {
+        let owned: Vec<&String> = d
+            .facts
+            .iter()
+            .filter_map(|(_, f, _)| owners.get(f.entity.as_str()))
+            .collect();
+        let is = match owned.is_empty() {
+            false => owned.iter().all(|o| **o == m.user),
+            true => {
+                let by: Vec<(bool, Option<HashSet<String>>)> = d
+                    .facts
+                    .iter()
+                    .map(|(role, f, _)| (!matches!(*role, "by" | "keep" | "copy"), writers(d, f)))
+                    .collect();
+                let mine =
+                    |w: &Option<HashSet<String>>| w.as_ref().is_some_and(|w| w.contains(&m.user));
+                by.iter().any(|(changed, w)| *changed && mine(w))
+                    || (by.iter().all(|(_, w)| w.is_some()) && by.iter().any(|(_, w)| mine(w)))
+            }
+        };
+        if is {
+            out.insert(d.id.clone());
+        }
+    }
+    Ok(out)
+}
+
 impl Decision {
+    /// Whether it is `user`'s own to review: decided over their memory for them alone (their own pass), so it applies
+    /// to no one else. Never a share (the team's) or a prune (the storage's). Read from its record, which says so
+    /// whoever its ACL lets read it now: one waiting, or taken back, is theirs still.
+    fn is_of(&self, user: &str) -> bool {
+        !matches!(self.kind, "share" | "prune")
+            && self
+                .audience
+                .strip_prefix("user:")
+                .is_some_and(|u| crate::auth::norm_id(u) == user)
+    }
+
     /// What may be done with it now: as its status allows, except that a released share stays released. A share is
     /// released when what it rests on was forgotten or deleted, and applying one isn't checked against its parts.
     fn allows(&self, action: Action) -> bool {
@@ -965,7 +1116,9 @@ async fn reasons(
     .collect())
 }
 
-fn view(d: &Decision, why: Option<&Reason>, shared_at: usize) -> Value {
+/// `d` as the page shows it: what may be done with it, by `only` where the reader is no admin.
+fn view(d: &Decision, why: Option<&Reason>, shared_at: usize, only: Option<&Member>) -> Value {
+    let can = |a: Action| d.allows(a) && only.is_none_or(|m| m.may(d, a));
     let facts: Vec<Value> = d
         .facts
         .iter()
@@ -1001,13 +1154,21 @@ fn view(d: &Decision, why: Option<&Reason>, shared_at: usize) -> Value {
         })),
         "undo_until": d.pruned["until"],
         "prune_class": d.pruned["class"],
-        "can_undo": d.allows(Action::Undo),
-        "can_apply": d.allows(Action::Apply),
-        "can_dismiss": d.allows(Action::Dismiss),
+        "can_undo": can(Action::Undo),
+        "can_apply": can(Action::Apply),
+        "can_dismiss": can(Action::Dismiss),
     })
 }
 
-async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> Result<Value> {
+/// The decisions `reader` reads, as `req` filters them; with `only`, that member's alone ([`theirs`]),
+/// counts and passes included.
+async fn list(
+    store: &Store,
+    scope: &Scope,
+    reader: &Principal,
+    only: Option<&Member>,
+    req: &Value,
+) -> Result<Value> {
     use crate::people::directory::Invalid;
     let kind = req["kind"].as_str().filter(|k| !k.is_empty());
     if let Some(k) = kind
@@ -1046,12 +1207,21 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     let at = crate::kept_answers::At::of(mark, &vis);
     let kept = kept_list(store, scope, reader, at.clone()).await?;
     crate::phases::mark("dream decisions kept");
-    let all = &kept.decisions;
+    let theirs = match only {
+        Some(m) => Some(theirs(store, scope, reader, m, &kept.decisions).await?),
+        None => None,
+    };
+    let all: Vec<&Decision> = kept
+        .decisions
+        .iter()
+        .filter(|d| theirs.as_ref().is_none_or(|t| t.contains(&d.id)))
+        .collect();
     // The newest pass that decided something, for the banner: the decisions that name it. Records from before
     // passes were named name none: theirs are those decided within an hour of the newest of them (the gate keeps
     // passes a day apart), a pass being minutes.
     let dreamt: Vec<&Decision> = all
         .iter()
+        .copied()
         .filter(|d| d.kind != "share" && d.kind != "prune")
         .collect();
     let newest = dreamt.iter().filter_map(|d| d.pass).max();
@@ -1107,6 +1277,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     };
     let shown: Vec<&Decision> = all
         .iter()
+        .copied()
         .filter(filtered)
         .filter(|d| statuses.is_empty() || statuses.contains(&d.status.as_str()))
         .collect();
@@ -1149,7 +1320,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     let shared_at = crate::keep::people_in(store, scope).await;
     crate::phases::mark("dream people");
     let mut out = json!({
-        "decisions": page.iter().map(|d| view(d, reasons.get(&d.id), shared_at)).collect::<Vec<_>>(),
+        "decisions": page.iter().map(|d| view(d, reasons.get(&d.id), shared_at, only)).collect::<Vec<_>>(),
         "next_page": next.flatten(),
         "total": total,
         "counts": counts,
@@ -1160,6 +1331,15 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     });
     if let Some(p) = outcomes {
         out["passes"] = p;
+    }
+    // Whose decisions these are: the whole org's, or what the reader reads or owns.
+    out["view"] = json!(match View::of(req)? {
+        View::Org => "org",
+        View::Mine => "mine",
+    });
+    // A pass's own counts are the whole org's, and a pass an admin's to start.
+    if only.is_some() {
+        out["dreaming"] = json!({"available": false, "running": out["dreaming"]["running"], "last": null, "failed": null});
     }
     Ok(out)
 }
@@ -1333,6 +1513,7 @@ async fn review(
     scope: &Scope,
     who: &Principal,
     reader: &Principal,
+    only: Option<&Member>,
     id: &str,
     action: Action,
 ) -> Result<Value> {
@@ -1341,7 +1522,16 @@ async fn review(
         return Err(Invalid("id names the decision".into()).into());
     }
     let read = decisions(store, scope, reader, true, MAX_READ, None).await?;
-    let Some(d) = read.decisions.iter().find(|d| d.id == id && d.readable) else {
+    let theirs = match only {
+        Some(m) => Some(theirs(store, scope, reader, m, &read.decisions).await?),
+        None => None,
+    };
+    // One that isn't the member's is refused as one that isn't there.
+    let Some(d) = read
+        .decisions
+        .iter()
+        .find(|d| d.id == id && d.readable && theirs.as_ref().is_none_or(|t| t.contains(id)))
+    else {
         return Err(Refused(format!(
             "no decision {id:?} in {scope} whose facts you may read"
         ))
@@ -1359,7 +1549,13 @@ async fn review(
         ))
         .into());
     }
-    act(store, scope, who.user(), &read, d, action).await?;
+    if only.is_some_and(|m| !m.may(d, action)) {
+        return Err(Refused(
+            "someone else already decided this one: an org admin decides it from here".into(),
+        )
+        .into());
+    }
+    act(store, scope, who.user(), &read, d, action, only.is_some()).await?;
     let after = decisions(store, scope, reader, true, MAX_READ, None)
         .await?
         .decisions;
@@ -1368,7 +1564,7 @@ async fn review(
     Ok(after
         .iter()
         .find(|x| x.id == id)
-        .map(|x| view(x, reasons.get(id), shared_at))
+        .map(|x| view(x, reasons.get(id), shared_at, only))
         .unwrap_or(json!({"id": id})))
 }
 
@@ -1396,14 +1592,23 @@ fn may_apply(vis: &crate::Vis, d: &Decision) -> Result<()> {
     Ok(())
 }
 
-/// The record of `by` taking `action` on `d` ([`act`]).
-fn review_of(by: &str, d: &Decision, action: Action, waited_days: Option<u64>) -> Episode {
+/// The record of `by` taking `action` on `d` ([`act`]), as a `member` who is no admin where they did.
+fn review_of(
+    by: &str,
+    d: &Decision,
+    action: Action,
+    waited_days: Option<u64>,
+    member: bool,
+) -> Episode {
     let now = crate::now_micros();
     let mut body = json!({
         "action": action.word(), "decision": d.id, "key": d.key,
         "block": if action == Action::Apply { None } else { d.block.clone() },
         "by": by, "at": now,
     });
+    if member {
+        body["member"] = json!(true);
+    }
     if let Some(days) = waited_days {
         body["auto"] = json!(true);
         body["waited_days"] = json!(days);
@@ -1444,6 +1649,7 @@ async fn act(
     read: &Read,
     d: &Decision,
     action: Action,
+    member: bool,
 ) -> Result<()> {
     use crate::people::directory::Refused;
     // The owners of what it rests on must approve first: neither is written, and it stays as it was.
@@ -1454,7 +1660,7 @@ async fn act(
         )),
         false => e,
     };
-    let mark = review_of(by, d, action, None);
+    let mark = review_of(by, d, action, None, member);
     match action {
         // The ACL and the review in one commit: a record its audience reads stands as `applied`, whatever its review.
         // Changed first, a list read between the two (another server's, or one behind the tables) found it applied
@@ -1718,7 +1924,7 @@ async fn apply_together(
         let changes: Vec<AclChange> = ds
             .iter()
             .map(|d| {
-                let review = review_of(AUTO_BY, d, Action::Apply, Some(days));
+                let review = review_of(AUTO_BY, d, Action::Apply, Some(days), false);
                 change_of(read, d, &d.audience, review)
             })
             .collect();

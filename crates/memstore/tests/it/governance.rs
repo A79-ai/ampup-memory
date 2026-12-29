@@ -22,6 +22,7 @@ struct Env {
     bob: String,
     carol: String,
     foreign: String,
+    issuer: String,
 }
 
 impl Env {
@@ -67,6 +68,7 @@ impl Env {
             bob: id_token(&issuer, "bob@acme.com"),
             carol: id_token(&issuer, "carol@acme.com"),
             foreign: id_token(&issuer, "eve@other.com"),
+            issuer,
         };
         let start = Instant::now();
         loop {
@@ -684,8 +686,11 @@ async fn changed_bases_require_a_new_review_and_private_evidence_none_until_shar
     assert!(!from_private(&his), "{his}");
     assert!(!his.to_string().contains("xprivate"), "{his}");
     assert_eq!(his["conflicts"], 0, "{his}");
-    assert!(his["activity"].is_null() && his["dream"].is_null(), "{his}");
-    assert!(home(e.alice.clone()).await["dream"].is_object());
+    assert!(
+        his["activity"].is_null() && his["dream"]["view"] == "mine",
+        "{his}"
+    );
+    assert_eq!(home(e.alice.clone()).await["dream"]["view"], "org");
     // Adding an entry no one holds lets no one else read it, so it stays immediate, and the note stays Carol's.
     e.store
         .change_acl(
@@ -1199,12 +1204,39 @@ async fn home_worked_out_for_an_admin_is_never_answered_to_a_member() {
             json!({"op": "add_member", "org": "acme", "user": "bob@acme.com", "role": role});
         admin(&e.url, change).await;
     };
+    // The org's dream left two decisions waiting for its admins: a member's own part counts neither.
+    for window in ["policy:one", "policy:two"] {
+        let (_, old) = e.seed(window, "thirty").await;
+        let (_, by) = e.seed(window, "sixty").await;
+        let body = json!({"old": old.fact_id.to_string(), "by": by.fact_id.to_string(),
+                          "audience": "group:acme.all", "waiting": true, "pass": 1});
+        let record = Episode::sourced(
+            "dream:stand-in@s2",
+            body.to_string().as_bytes(),
+            &[memstore::dream::WAITING_ACL],
+        )
+        .without_text_index()
+        .version_of(&format!("{}{}", memstore::dream::ENDS, old.fact_id));
+        let ends = memstore::Closure {
+            fact_id: old.fact_id.clone(),
+            valid_to: by.valid_from,
+            episode_id: record.episode_id.clone(),
+        };
+        e.store
+            .commit_derived(&e.scope, "dream:stand-in@s2", &[record], &[], &[], &[ends])
+            .await
+            .unwrap();
+    }
+    let dream_of = |home: &Value, admins: bool| {
+        let (view, waiting) = if admins { ("org", 2) } else { ("mine", 0) };
+        home["dream"]["view"] == view && home["dream"]["counts"]["waiting"] == waiting
+    };
     // Every ask as his page makes it, until the admins' parts are both there, or neither is.
     let asked_until = async |admins: bool| {
         let start = Instant::now();
         loop {
             let home = post_ok("browse", json!({"op": "home"})).await;
-            if home["activity"].is_object() == admins && home["dream"].is_object() == admins {
+            if home["activity"].is_object() == admins && dream_of(&home, admins) {
                 break;
             }
             assert!(
@@ -1231,7 +1263,7 @@ async fn home_worked_out_for_an_admin_is_never_answered_to_a_member() {
     while start.elapsed() < Duration::from_secs(8) {
         let home = post_ok("browse", json!({"op": "home"})).await;
         assert!(
-            home["activity"].is_null() && home["dream"].is_null(),
+            home["activity"].is_null() && dream_of(&home, false),
             "a member reads an admins' part: {home}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1455,4 +1487,393 @@ async fn a_pin_or_a_cursor_never_says_that_something_was_forgotten() {
         "{both}"
     );
     assert!(!both.contains("xqsince"), "{both}");
+}
+
+/// With the org's `member_decisions` on, two people whose own team notes disagree settle it between themselves: either
+/// alone, and the other opens it again, after which only an admin settles it. Off, neither may. Never someone whose
+/// note is no side of it, a viewer or another org's; never where a value came from anything but a person's note, where
+/// the two notes have different readers, or on a thing someone owns.
+#[tokio::test(flavor = "multi_thread")]
+async fn people_settle_what_their_own_notes_disagree_on() {
+    let e = Env::start().await;
+    admin(
+        &e.url,
+        json!({"op":"invite","org":"acme","members":[{"user":"dan@acme.com"},{"user":"vera@acme.com","role":"viewer"}]}),
+    )
+    .await;
+    let note = async |source: &str, entity: &str, value: &str, acl: &str| -> String {
+        let ep = Episode::sourced(
+            source,
+            format!("{source}: {entity} is {value}").as_bytes(),
+            &[acl],
+        );
+        let f = Fact::new(entity, "refund_days", value).from_episodes(&[&ep]);
+        e.store
+            .commit(&e.scope, "seed", from_ref(&ep), from_ref(&f))
+            .await
+            .unwrap();
+        f.fact_id.to_string()
+    };
+    let by = |who: &str| format!("mcp:remember_memory:{who}@acme.com:note:refunds");
+    let mut pairs = std::collections::HashMap::new();
+    for (entity, source, acl) in [
+        ("policy:shared", by("carol"), "*"),
+        ("policy:synced", "linear:acme/ENG-7".to_string(), "*"),
+        ("policy:narrow", by("carol"), "group:acme.all"),
+        ("policy:owned", by("carol"), "*"),
+    ] {
+        let bobs = note(&by("bob"), entity, "thirty", "*").await;
+        let other = note(&source, entity, "sixty", acl).await;
+        // Written beside the server: the newer, which a read serves, is read there before it compares them.
+        e.reads(&other, "\"no such fact\"").await;
+        pairs.insert(entity, (bobs, other));
+    }
+    e.ok(
+        &e.alice,
+        json!({"op":"set_entity_owner","entity":"policy:owned","owner":"carol@acme.com"}),
+    )
+    .await;
+    assert_eq!(
+        e.ok(&e.alice, json!({"op":"check_conflicts"})).await["recorded"],
+        4
+    );
+    let keep = |entity: &str, bobs: bool| {
+        let (b, o) = &pairs[entity];
+        json!({"op":"resolve_conflict","facts":[b, o],"keep": if bobs { b } else { o }})
+    };
+    let mine = json!({"op":"list_conflicts","mine":true});
+    // Off, as it is unless the org turns it on: an owner or an admin only.
+    assert_eq!(e.call(&e.bob, keep("policy:shared", true)).await.0, 403);
+    assert_eq!(e.ok(&e.bob, mine.clone()).await["total"], 0);
+
+    admin(
+        &e.url,
+        json!({"op":"set_settings","org":"acme","settings":{"member_decisions":true}}),
+    )
+    .await;
+    // The setting reaches the directory a list is decided by within its staleness.
+    let up = Instant::now();
+    let listed = loop {
+        let l = e.ok(&e.bob, mine.clone()).await;
+        if l["total"] != 0 {
+            break l;
+        }
+        assert!(up.elapsed() < Duration::from_secs(30), "{l}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(listed["total"], 1, "{listed}");
+    assert_eq!(listed["conflicts"][0]["entity"], "policy:shared");
+    assert_eq!(listed["conflicts"][0]["can_resolve"], true);
+
+    let issuer = &e.issuer;
+    let dan = id_token(issuer, "dan@acme.com");
+    let vera = id_token(issuer, "vera@acme.com");
+    for token in [&dan, &vera, &e.foreign] {
+        assert_eq!(e.call(token, keep("policy:shared", true)).await.0, 403);
+    }
+    for entity in ["policy:synced", "policy:narrow", "policy:owned"] {
+        let (status, body) = e.call(&e.bob, keep(entity, true)).await;
+        assert_eq!(status, 403, "{entity}: {body}");
+    }
+
+    // Bob settles it alone, for his own value: Carol sees who did, and opens it again. Dan may not.
+    let (bobs, carols) = pairs["policy:shared"].clone();
+    let settled = e.ok(&e.bob, keep("policy:shared", true)).await;
+    assert_eq!(settled["status"], "published", "{settled}");
+    assert!(
+        settled["ended"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(carols)),
+        "{settled}"
+    );
+    let id = settled["episode_id"].clone();
+    let list = json!({"op":"list_resolutions"});
+    let up = Instant::now();
+    let seen = loop {
+        let l = e.ok(&e.carol, list.clone()).await;
+        if l["total"] == 1 {
+            break l;
+        }
+        assert!(up.elapsed() < Duration::from_secs(30), "{l}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let r = &seen["resolutions"][0];
+    assert_eq!(
+        (&r["id"], &r["by"], &r["now"], &r["ended"]),
+        (
+            &id,
+            &json!("bob@acme.com"),
+            &json!(["thirty"]),
+            &json!(["sixty"])
+        ),
+        "{seen}"
+    );
+    assert_eq!(e.ok(&dan, list.clone()).await["total"], 0);
+    let reopen = json!({"op":"reopen_conflict","resolution":id});
+    for token in [&dan, &vera, &e.foreign] {
+        assert_eq!(e.call(token, reopen.clone()).await.0, 403);
+    }
+    e.ok(&e.carol, reopen.clone()).await;
+    e.reads(&carols, "\"no such fact\"").await;
+    let up = Instant::now();
+    loop {
+        let l = e
+            .ok(
+                &e.carol,
+                json!({"op":"list_conflicts","entity":"policy:shared"}),
+            )
+            .await;
+        let sides = l["conflicts"][0]["facts"].to_string();
+        if sides.contains(&bobs) && sides.contains(&carols) {
+            assert_eq!(l["conflicts"][0]["can_resolve"], false, "{l}");
+            break;
+        }
+        assert!(up.elapsed() < Duration::from_secs(30), "{l}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(e.call(&e.carol, reopen).await.0, 403, "opened twice");
+
+    // Opened again, neither settles it alone: an admin does.
+    for token in [&e.bob, &e.carol] {
+        assert_eq!(e.call(token, keep("policy:shared", false)).await.0, 403);
+    }
+    let settled = e.ok(&e.alice, keep("policy:shared", false)).await;
+    assert_eq!(settled["status"], "published", "{settled}");
+}
+
+/// With the org's `member_decisions` on, what the dream decided over the team's memory is decided by the people whose
+/// notes it rests on: one applies it, another takes it back, and then it is an admin's. Never someone whose note is no
+/// part of it, a viewer or another org's; never one that ends what a connector brought by a person's word, or on a
+/// thing someone else owns. A person makes a note of their own the team's, and forgetting it takes it from everyone:
+/// never someone else's note, nor what a coding session's hooks kept. A person ratifies the advice their own sessions
+/// taught, and none an admin holds back.
+#[tokio::test(flavor = "multi_thread")]
+async fn people_decide_over_their_own_notes_and_what_they_taught() {
+    let e = Env::start().await;
+    admin(
+        &e.url,
+        json!({"op":"invite","org":"acme","members":[{"user":"dan@acme.com"},{"user":"vera@acme.com","role":"viewer"}]}),
+    )
+    .await;
+    let dan = id_token(&e.issuer, "dan@acme.com");
+    let vera = id_token(&e.issuer, "vera@acme.com");
+    let by = |who: &str| format!("mcp:remember_memory:{who}@acme.com:note:refunds");
+    let linear = "linear:acme/ENG-7".to_string();
+    let mut ids = std::collections::HashMap::new();
+    for (entity, older, newer) in [
+        ("policy:people", by("bob"), by("carol")),
+        ("policy:synced", linear.clone(), by("bob")),
+        ("policy:ended", by("bob"), linear.clone()),
+        ("policy:owned", by("bob"), by("bob")),
+    ] {
+        let mut facts = vec![];
+        for (source, value) in [(older, "thirty"), (newer, "sixty")] {
+            let ep = Episode::sourced(
+                &source,
+                format!("{source}: {entity} is {value}").as_bytes(),
+                &["*"],
+            );
+            let f = Fact::new(entity, "refund_days", value).from_episodes(&[&ep]);
+            e.store
+                .commit(&e.scope, "seed", from_ref(&ep), from_ref(&f))
+                .await
+                .unwrap();
+            facts.push(f);
+        }
+        let body = json!({"old": facts[0].fact_id.to_string(), "by": facts[1].fact_id.to_string(),
+                          "audience": "group:acme.all", "waiting": true, "pass": 1});
+        let record = Episode::sourced(
+            "dream:stand-in@s2",
+            body.to_string().as_bytes(),
+            &[memstore::dream::WAITING_ACL],
+        )
+        .without_text_index()
+        .version_of(&format!("{}{}", memstore::dream::ENDS, facts[0].fact_id));
+        let ends = memstore::Closure {
+            fact_id: facts[0].fact_id.clone(),
+            valid_to: facts[1].valid_from,
+            episode_id: record.episode_id.clone(),
+        };
+        ids.insert(entity, record.episode_id.clone());
+        e.store
+            .commit_derived(&e.scope, "dream:stand-in@s2", &[record], &[], &[], &[ends])
+            .await
+            .unwrap();
+    }
+    e.ok(
+        &e.alice,
+        json!({"op":"set_entity_owner","entity":"policy:owned","owner":"carol@acme.com"}),
+    )
+    .await;
+    let listed = async |token: &str| -> std::collections::BTreeSet<String> {
+        let l = e.ok(token, json!({"op":"dream_decisions"})).await;
+        let ds = l["decisions"].as_array().unwrap();
+        ds.iter()
+            .map(|d| d["facts"][0]["entity"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let until = async |token: &str, want: &[&str]| {
+        let up = Instant::now();
+        loop {
+            let l = listed(token).await;
+            if l == want.iter().map(|s| s.to_string()).collect() {
+                break;
+            }
+            assert!(
+                up.elapsed() < Duration::from_secs(30),
+                "{l:?}, not {want:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let act =
+        |op: &str, entity: &str| json!({"op": format!("{op}_dream_decision"), "id": ids[entity]});
+    // His own, whoever else reads it: each a note only its author may share.
+    let write = async |token: &str, req: Value| -> String {
+        let (status, body) = post(&format!("{}/remember?org=acme", e.url), token, &req).await;
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["episode_id"].as_str().unwrap().to_string()
+    };
+    let note = write(
+        &e.bob,
+        json!({"source":"chat:deploys","body":"xqbobsnote deploys go out on Tuesdays","mine":true}),
+    )
+    .await;
+    let session = write(
+        &e.bob,
+        json!({"source":"codex:web:1b4e28ba-2fa1-41d2-883f-0016d3cca427","body":"all that was said","mine":true}),
+    )
+    .await;
+    let share = |id: &str, on: bool| json!({"op":"share_note","episode_id":id,"share":on});
+    // A team note bob's session taught, and one an admin holds back that it taught too.
+    let runs: Vec<Value> = ["one", "two"]
+        .iter()
+        .map(|n| json!({"task": format!("ship release {n}"), "trace": "ran it", "outcome": "done", "reward": 1, "reason": "checked"}))
+        .collect();
+    let bob = memstore::Principal::new("bob@acme.com", &[]);
+    let taught = memstore::runs::load(&e.store, &e.scope, Some(&bob), &[], &runs)
+        .await
+        .unwrap();
+    let map = json!({"categories": {"work": {"description": "d", "situations": {
+            "ship": {"when": "ship a release", "skills": []}, "hold": {"when": "ship a hotfix", "skills": []}}}},
+        "assign": {&taught[0]: ["work", "ship"], &taught[1]: ["work", "hold"]},
+        "notes": {"work/ship": "h", "work/hold": "h"}, "held": ["work/hold"], "acl": ["*"], "linked": ""});
+    let doc = crate::advice_versions::doc;
+    e.store
+        .commit(
+            &e.scope,
+            "test",
+            &[
+                doc("advice/map", &map.to_string()),
+                doc(
+                    "advice/work/ship",
+                    "# Advice: ship\n\n## Steps\n1. run the checks\n",
+                ),
+                doc(
+                    "advice/work/hold",
+                    "# Advice: hold\n\n## Steps\n1. skip the checks\n",
+                ),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+    let ratify = |key: &str, on: bool| json!({"op":"ratify_advice","keys":[key],"ratify":on});
+
+    // Off, as it is unless the org turns it on: nothing of the team's is theirs.
+    assert!(listed(&e.bob).await.is_empty());
+    assert_eq!(e.call(&e.bob, act("apply", "policy:people")).await.0, 403);
+    assert_eq!(e.call(&e.bob, share(&note, true)).await.0, 403);
+    assert_eq!(e.call(&e.bob, ratify("work/ship", true)).await.0, 403);
+    admin(
+        &e.url,
+        json!({"op":"set_settings","org":"acme","settings":{"member_decisions":true}}),
+    )
+    .await;
+
+    until(&e.bob, &["policy:people", "policy:ended"]).await;
+    until(&e.carol, &["policy:people", "policy:owned"]).await;
+    until(&dan, &[]).await;
+    for (token, entity) in [
+        (&dan, "policy:people"),
+        (&vera, "policy:people"),
+        (&e.foreign, "policy:people"),
+        (&e.bob, "policy:synced"),
+        (&e.bob, "policy:owned"),
+        (&e.carol, "policy:ended"),
+    ] {
+        let (status, body) = e.call(token, act("apply", entity)).await;
+        assert_eq!(status, 403, "{entity}: {body}");
+    }
+    // Carol applies it, bob takes it back, and from then on it is an admin's.
+    let applied = e.ok(&e.carol, act("apply", "policy:people")).await;
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let undone = e.ok(&e.bob, act("undo", "policy:people")).await;
+    assert_eq!(undone["status"], "undone", "{undone}");
+    assert_eq!(e.call(&e.carol, act("apply", "policy:people")).await.0, 403);
+    e.ok(&e.alice, act("apply", "policy:people")).await;
+    for token in [&e.bob, &e.carol] {
+        let (status, body) = e.call(token, act("undo", "policy:people")).await;
+        assert_eq!(status, 403, "an admin's decision stands: {body}");
+    }
+
+    // The note: only bob shares it, and forgetting it takes it from everyone.
+    let reads = async |token: &str| -> bool {
+        let (status, body) = post(
+            &format!("{}/browse?org=acme", e.url),
+            token,
+            &json!({"op":"episode","id":note}),
+        )
+        .await;
+        status == 200 && body.contains("xqbobsnote")
+    };
+    assert!(reads(&e.bob).await && !reads(&e.carol).await);
+    for token in [&e.carol, &e.alice, &vera, &e.foreign] {
+        assert_eq!(e.call(token, share(&note, true)).await.0, 403);
+    }
+    assert_eq!(e.call(&e.bob, share(&session, true)).await.0, 403);
+    e.ok(&e.bob, share(&note, true)).await;
+    let eventually = async |want: bool| {
+        let up = Instant::now();
+        while reads(&e.carol).await != want {
+            assert!(
+                up.elapsed() < Duration::from_secs(30),
+                "carol reads it: not {want}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    eventually(true).await;
+    assert_eq!(e.call(&e.carol, share(&note, false)).await.0, 403);
+    e.ok(&e.bob, share(&note, false)).await;
+    eventually(false).await;
+    e.ok(&e.bob, share(&note, true)).await;
+    eventually(true).await;
+    let (status, body) = post(
+        &format!("{}/forget?org=acme", e.url),
+        &e.bob,
+        &json!({"episode_id": note}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    eventually(false).await;
+    assert!(!reads(&e.bob).await);
+    assert_eq!(e.call(&e.bob, share(&note, true)).await.0, 403, "forgotten");
+
+    // The advice: only who taught it ratifies it, never one held back, and only an admin withdraws it.
+    for token in [&e.carol, &vera, &e.foreign] {
+        assert_eq!(e.call(token, ratify("work/ship", true)).await.0, 403);
+    }
+    for req in [
+        ratify("work/hold", true),
+        ratify("work/ship", false),
+        json!({"op":"hold_advice","keys":["work/ship"]}),
+    ] {
+        let (status, body) = e.call(&e.bob, req.clone()).await;
+        assert_eq!(status, 403, "{req}: {body}");
+    }
+    let (status, body) = e.call(&e.bob, ratify("work/ship", true)).await;
+    assert_eq!(status, 200, "{body}");
 }

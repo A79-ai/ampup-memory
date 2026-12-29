@@ -17,8 +17,8 @@
 //!   last 30 days (`by_day`);
 //! - `proposals`: those that wait on the caller, and all that wait for review; `conflicts`: those on what the
 //!   caller owns;
-//! - `dream` (an org's admins): its last pass, what waits and what it applied (as `dream_decisions` answers, with
-//!   no decisions);
+//! - `dream`: its last pass, what waits and what it applied (as `dream_decisions` answers, with no decisions): the
+//!   whole org's for its admins, and for a member what it decided over their own memory;
 //! - `branches`: the memory's branches with their skills (`branches`), a branch whose state isn't built with none
 //!   known; `schema`: how many types it declares.
 //!
@@ -676,11 +676,9 @@ async fn answer(
         c.map(|c| c["result"]["total"].clone())
     };
     let dream = async {
-        if !admins.dream {
-            return None;
-        }
+        let view = if admins.dream { "org" } else { "mine" };
         let d = admin(
-            json!({"op": "dream_decisions", "view": "org", "status": "applied", "since": since, "limit": 1}),
+            json!({"op": "dream_decisions", "view": view, "status": "applied", "since": since, "limit": 1}),
         )
         .await;
         crate::phases::mark("home dream");
@@ -840,8 +838,8 @@ fn ahead_key(reader: crate::browse::Reader<'_>, standing: &str) -> String {
     format!("{}{standing}", crate::kept_answers::reader_key(reader.who))
 }
 
-/// The parts that only an org's admins read, as a reader stands: what the org's people did, only while the org shows
-/// it, and what the dream did.
+/// What only an org's admins read, as a reader stands: what the org's people did, only while the org shows it, and
+/// what the dream did over the whole org (a member reads what it did over their own memory).
 #[derive(Clone, Copy)]
 struct Admins {
     activity: bool,

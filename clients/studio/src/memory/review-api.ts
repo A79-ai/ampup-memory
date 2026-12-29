@@ -124,7 +124,8 @@ export interface Conflict {
   entity: string;
   predicate: string;
   owner: string | null;
-  /** The caller is the entity's owner or an org admin. */
+  /** The caller is the entity's owner or an org admin; or, where the org lets its people settle what their own notes
+   * disagree on (`member_decisions`), one of those people. */
   can_resolve: boolean;
   /** The older first. */
   facts: [ConflictSide, ConflictSide];
@@ -179,6 +180,19 @@ export interface Resolution {
   review?: Review | null;
 }
 
+/** `list_resolutions`: a conflict settled lately on a thing nobody owns, that the caller may open again. */
+export interface Settled {
+  id: string;
+  entity: string;
+  predicate: string;
+  /** Who settled it, and when (µs). */
+  by: string | null;
+  at: number;
+  /** What holds now, and the values it ended. */
+  now: string[];
+  ended: string[];
+}
+
 /** `add_fact`: the fact, its episode, and its review (none when it went straight to main). */
 export interface AddedFact {
   fact_id: string;
@@ -201,7 +215,8 @@ export type DreamKind = "end" | "link" | "name" | "merge" | "share" | "prune";
 /** `applied`: in force; `waiting`: the dream was unsure and waits for a builder; `undone` / `dismissed`: a builder
  * took it back (the dream won't make it again); `released`: the dream let it go (what it rested on is gone). */
 export type DreamStatus = "applied" | "waiting" | "undone" | "dismissed" | "released";
-/** Whose of the dream's decisions a list reads: the admin's own (`mine`) or the whole org's (`org`). */
+/** Whose of the dream's decisions a list reads: the reader's own (`mine`) or, an admin's to ask, the whole org's
+ * (`org`). */
 export type DreamView = "mine" | "org";
 
 /** A fact a decision rests on, with its part in it (`old`/`by` for an ending, `keep`/`dup` for a link,
@@ -362,7 +377,15 @@ export const review = {
         next: r.next ?? null,
       }),
     ),
-  /** How many conflicts there are (only those on what the caller owns, with `mine`). */
+  /** What was settled lately that the caller may open again. */
+  settled: (sel: Selection) =>
+    op<{ resolutions: Settled[]; total: number }>(sel, { op: "list_resolutions" }).then((r) => r.resolutions),
+  /** Take a resolution back: the facts are in conflict again, and an admin settles them. */
+  reopen: (sel: Selection, resolution: string) => op<unknown>(sel, { op: "reopen_conflict", resolution }),
+  /** Make a note of the caller's own the team's, or theirs alone again (`share: false`). */
+  shareNote: (sel: Selection, episode_id: string, share: boolean) =>
+    op<unknown>(sel, { op: "share_note", episode_id, share }),
+  /** How many conflicts there are (only those the caller settles themselves, with `mine`). */
   conflictCount: (sel: Selection, opts: { mine?: boolean } = {}) =>
     op<{ total?: number; conflicts?: unknown[] }>(sel, {
       op: "list_conflicts",
@@ -383,9 +406,10 @@ export const review = {
   resolve: (sel: Selection, facts: [string, string], how: { keep: string } | { value: string }) =>
     op<Resolution>(sel, { op: "resolve_conflict", facts, ...how }),
   /**
-   * The dream's decisions (an org admin's), newest first: those resting on a fact about `entity`, and decided at
+   * The dream's decisions, newest first: those resting on a fact about `entity`, and decided at
    * `since` (µs) or later, where given. The whole org's (`view` `org`, the default: an admin reviews all of it), or
-   * only those resting on what the admin reads as a member (`mine`).
+   * only those resting on what the admin reads as a member (`mine`; a member's, those over their own memory, and
+   * where the org lets its people decide, those resting on their own notes, is the only view they may ask).
    */
   dream: (
     sel: Selection,
