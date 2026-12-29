@@ -1273,6 +1273,47 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
         "the purge took another person's session"
     );
 
+    // Its client ends one after the purge took its row: still nothing of it is kept or listed.
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "end_session",
+        "arguments": {"session_id": open_one, "transcript": "User: xqbench once more\nAssistant: done"}}});
+    let (status, v) = post(&format!("{s}/mcp?org=acme"), &bob, &[], &call).await;
+    assert_eq!(status, 200, "{v}");
+    stays_deleted(&open_one).await;
+
+    // A team's memory is its members' alone: acme's admin, a member of it too, deletes no teammate's session there,
+    // and its person does.
+    for change in [
+        json!({"op": "create_team", "org": "acme", "team": "xq"}),
+        json!({"op": "add_to_team", "org": "acme", "team": "xq", "users": ["bob@acme.com", "alice@acme.com"]}),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+        "arguments": {"context": "xqbench a team task"}}});
+    let (status, v) = post(&format!("{s}/mcp?org=acme&team=xq"), &bob, &[], &call).await;
+    assert_eq!(status, 200, "{v}");
+    let started: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap_or("{}")).unwrap();
+    let teams = started["session_id"].as_str().unwrap().to_string();
+    let xq = Scope::team("acme", "xq").unwrap();
+    let in_team = async || {
+        let _ = memstore::sessions::flush().await;
+        store.invalidate(memstore::SYSTEM_NS, memstore::LEDGER);
+        store.invalidate(&xq.namespace(), memstore::QA_LOG);
+        (memstore::sessions::list(&store, &xq).await.unwrap().iter()).any(|l| l.answer_id == teams)
+    };
+    assert!(in_team().await, "the session isn't the team's");
+    let body = json!({"op": "session_delete", "org": "acme", "team": "xq", "id": teams});
+    let (status, v) = post(&format!("{s}/admin"), &alice, &[], &body).await;
+    assert_eq!(
+        status, 403,
+        "an org admin deleted a teammate's session in a team: {v}"
+    );
+    assert!(in_team().await, "a refused delete took something");
+    let (status, v) = post(&format!("{s}/admin"), &bob, &[], &body).await;
+    assert_eq!((status, &v["sessions"]), (200, &json!(1)), "{v}");
+
     // A conversation a harness named, in two sessions (it was cut at a new task): deleted by either's id, both go.
     // No key deletes it, nor acme's admin while acme keeps each person's activity to themselves; and once bob has
     // left acme, the admin's delete still holds for all of it.

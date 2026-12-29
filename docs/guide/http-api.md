@@ -504,7 +504,8 @@ as if it didn't exist.
   even where the send was answered as saved.
 - `/admin {"op": "session_delete", "org": "...", "id": "..."}` deletes one session by the id Traces lists it under,
   with the rest of its conversation: its records, its transcript and what its agent sent of it. Its person deletes
-  their own and an org's admin anyone's (where the org shows its admins its activity); a service key deletes none. It is
+  their own and an org's admin anyone's in the org's own memory, not a team's (where the org shows its admins its
+  activity); a service key deletes none. It is
   hidden from every read at once, nothing sent of it later is kept, and the next purge takes its rows from storage.
   Asked again after it stopped part way, it finishes.
 - `/admin` `purge_retracted`, `forget_source`, `forget_repo_seeds` and `forget_user`, and

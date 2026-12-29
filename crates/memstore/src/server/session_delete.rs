@@ -2,7 +2,7 @@
 //! conversation (the sessions a compaction or an idle gap split it into share a `thread`, and one transcript).
 //!
 //! Who may: the person whose session it is, signed in as themselves, and their org's admins (where the org shows its
-//! admins each person's activity) or the operator for anyone's. Never a service key. A session that isn't there and
+//! admins each person's activity) in the org's own memory, never a team's, or the operator for anyone's. Never a service key. A session that isn't there and
 //! one the caller may not delete are refused alike.
 //!
 //! What goes, for every reader, from their next read. Each session is marked forgotten by its own id first
@@ -97,9 +97,9 @@ pub(super) async fn handle(
             .filter(|l| {
                 l.asker == first.asker
                     && !crate::qa_log::internal(l)
-                    && l.session.as_ref().is_some_and(|s| {
-                        s.thread.as_deref() == Some(t) && app_of(s) == app_of(session)
-                    })
+                    && l.session
+                        .as_ref()
+                        .is_some_and(|s| s.thread.as_deref() == Some(t))
             })
             .collect(),
     };
@@ -116,10 +116,15 @@ pub(super) async fn handle(
         .into());
     }
     // The conversation a harness named. One whose name a harness could not have sent a transcript under has none.
-    let app = app_of(session);
-    let named = (app.filter(|a| !a.is_empty() && *a != "named"))
-        .zip(thread)
-        .filter(|(a, t)| names(a, t));
+    // Under each app its sessions were kept by: an agent may name its client differently from one start to the next.
+    let apps: std::collections::BTreeSet<String> = (parts.iter())
+        .filter_map(|p| app_of(p.session.as_ref()?))
+        .filter(|a| !a.is_empty() && a != "named")
+        .collect();
+    let named: Vec<(String, &str)> = (apps.into_iter())
+        .filter_map(|a| Some((a, thread?)))
+        .filter(|(a, t)| names(a, t))
+        .collect();
     // Said before the first change, so a delete that stops part way is on record too.
     store
         .append_audit(&[crate::audit::Entry {
@@ -172,7 +177,7 @@ pub(super) async fn handle(
         crate::sessions::unlog(&scope, &p.answer_id).await;
     }
     // And what the harness sent of the conversation: its transcript, its note, its OpenTelemetry copies.
-    if let Some((app, t)) = &named {
+    for (app, t) in &named {
         let of = (app.as_str(), *t);
         forget_listed(store, &scope, &author, &signed, copies_of, of).await?;
     }
