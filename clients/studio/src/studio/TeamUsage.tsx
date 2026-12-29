@@ -3,7 +3,6 @@
 // `/browse {op: "team_usage"}` (usageData.ts), which answers everyone's to an org's admin while the org shows its
 // people's activity, and the reader's own alone to anyone else.
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
-import { browse } from "../memory/api";
 import { ago, when } from "../memory/format";
 import { useOption } from "../memory/hashOptions";
 import { InfoTip } from "../memory/InfoTip";
@@ -73,6 +72,7 @@ import {
 } from "./usageData";
 import { MemoryWork, TaughtBy, helpShares, useContributors, type Contrib } from "./usageMemory";
 import { METRICS, type Metric } from "./usageMetrics";
+import { UndoneList, WorkDetail, useUndone, type Work } from "./usageWork";
 import { count } from "./traceStats";
 import "./learned.css";
 import "./usage.css";
@@ -489,16 +489,22 @@ const useCorners = (b?: Book) => useMemo(() => (b ? cornersOf(b) : { axes: [], t
 
 /* ---------- Team usage ---------- */
 
-function Meter({ s, id, was }: { s: Side; id: string; was?: Side }) {
+function Meter({ s, id, was, onOpen }: { s: Side; id: string; was?: Side; onOpen?: () => void }) {
   const m = metric(id);
   const say = (v: number) => sayOf(m, v);
   const [v, v0] = [s.figures[id], was?.figures[id]];
   const up = m.best > m.worst;
   const moved = v != null && v0 != null && say(v) !== say(v0);
   return (
-    <div className="tu-meter">
+    <div className={`tu-meter${onOpen ? " tu-opens" : ""}`}>
       <span className="tu-named">
-        {m.name}
+        {onOpen ? (
+          <button type="button" className="tu-open" onClick={onOpen}>
+            {m.name}
+          </button>
+        ) : (
+          m.name
+        )}
         <HowTip m={m} sides={[{ ...s, name: "Here" }]} />
       </span>
       <b>{v == null ? "—" : say(v)}</b>
@@ -876,8 +882,13 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
   };
   const looks = useMemo(() => looksOf(b, b.people.map((p) => ({ p, s: sideOf(p.name, [p], {}, b) })), roster), [b]);
   const kinds = kindRows(b.people);
+  // The figure open in the side panel, if any: how the work went, or one of the memory's.
+  const [detail, setDetail] = useState<{ work: Work } | { memory: string } | null>(null);
   return (
     <div className="tu-grid">
+      {detail && "work" in detail && (
+        <WorkDetail id={detail.work} sel={sel} b={b} before={before} f={f} v={v} now={t} was={t0} onClose={() => setDetail(null)} />
+      )}
       <Panel cls="tu-hero">
         <div className="tu-cell tu-cell-big">
           <h2>
@@ -925,10 +936,12 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
         <div className="tu-cell">
           <h2>Did the work land?</h2>
           <div className="tu-two">
-            <div>
+            <div className="tu-opens">
               <b className="tu-big">{n0(t.merged)}</b>
               <span className="tu-named">
-                {t.merged === 1 ? "PR merged" : "PRs merged"}
+                <button type="button" className="tu-open" onClick={() => setDetail({ work: "merged" })}>
+                  {t.merged === 1 ? "PR merged" : "PRs merged"}
+                </button>
                 <InfoTip label="About PRs merged">{TIPS.merged}</InfoTip>
               </span>
             </div>
@@ -940,7 +953,7 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
               </span>
             </div>
           </div>
-          <Meter s={t} id="well" was={t0} />
+          <Meter s={t} id="well" was={t0} onOpen={() => setDetail({ work: "well" })} />
           <Meter s={t} id="kept" was={t0} />
           {t.figures.green != null && <Meter s={t} id="green" was={t0} />}
         </div>
@@ -1004,7 +1017,14 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
             <h2>What the memory did</h2>
             <span className="tu-aside">{narrowedBy(v.on) ? `All sessions, ${v.days} days` : `Last ${v.days} days`}</span>
           </header>
-          <MemoryWork sel={sel} b={b} days={v.days} contrib={contrib} />
+          <MemoryWork
+            sel={sel}
+            b={b}
+            days={v.days}
+            contrib={contrib}
+            open={detail && "memory" in detail ? detail.memory : null}
+            onOpen={(id) => setDetail(id ? { memory: id } : null)}
+          />
         </>
       )}
       <header className="tu-part">
@@ -1049,39 +1069,13 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
   );
 }
 
-type Undone = { repo: string; number: number | null; branch?: string | null; kind: "reverted" | "regression"; at: number; by: number | null; user: string; session: string };
-
-/** The newest reverts and regressions, each opening the session behind it: an org admin's, read only where the page
- * already counts some. */
+/** The newest reverts and regressions, each opening the session behind it. */
 function Undone({ sel, b, v }: { sel: Selection; b: Book; v: View }) {
-  const some = b.of === "everyone" && b.people.some((p) => p.prs.some((r) => r.state === "reverted" || r.state === "regression"));
-  const [got, setGot] = useState<{ days: number; rows: Undone[] } | null>(null);
-  useEffect(() => {
-    if (!some) return;
-    let live = true;
-    browse<{ prs?: { reverts?: Undone[] } | null }>({ op: "agent_sessions", whose: "all", days: v.days, limit: 1, automated: false }, sel).then(
-      (a) => live && setGot({ days: v.days, rows: a.prs?.reverts ?? [] }),
-      () => live && setGot(null),
-    );
-    return () => {
-      live = false;
-    };
-  }, [some, v.days, sel]);
-  if (!some || got?.days !== v.days || !got.rows.length) return null;
+  const rows = useUndone(sel, b, v.days);
+  if (!rows.length) return null;
   return (
     <Panel title="Reverts and regressions" tip={TIPS.undone} cls="tu-w12" end={<span className="tu-aside">{narrowedBy(v.on) ? `All sessions, ${v.days} days` : "From agent sessions"}</span>}>
-      <ul className="tu-undone">
-        {got.rows.map((r) => (
-          <li key={`${r.repo}${r.number ?? r.branch}${r.kind}`}>
-            <a href={`#/sessions?${new URLSearchParams({ show: "all", open: r.session })}`}>
-              <b>{r.number != null ? `${r.repo}#${r.number}` : `${r.repo} (${r.branch ?? "branch"})`}</b>
-              <span>{r.kind === "reverted" ? `Reverted${r.by != null ? ` by #${r.by}` : ""}` : `Broke something${r.by != null ? `, fixed by #${r.by}` : ""}`}</span>
-              <span>{b.people.find((p) => same(p.user, r.user))?.name ?? r.user}</span>
-              <time title={when(r.at)}>{ago(r.at)}</time>
-            </a>
-          </li>
-        ))}
-      </ul>
+      <UndoneList b={b} rows={rows} />
     </Panel>
   );
 }

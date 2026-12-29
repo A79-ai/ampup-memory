@@ -163,7 +163,7 @@ function useWorkedOut<T>(key: string, read: () => Promise<T | { working: true }>
 const pct = (a: number, b: number) => `${Math.round((100 * a) / b)}%`;
 const day = (us: number) => new Date(us / 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
-function Dash() {
+export function Dash() {
   return <span className="ap-muted">—</span>;
 }
 
@@ -413,16 +413,19 @@ const spanOf = (step: number, from: number, to: number) => (step === 1 ? day(fro
 
 /** One or two lines over a trend's points on a scale from 0 in round steps, each point's numbers on hover; a point
  * with too few sessions leaves a gap. */
-function TrendChart({
+export function TrendChart({
   unit,
   labels,
   lines,
   show,
+  of = "sessions",
 }: {
   unit: string;
   labels: string[];
   lines: { name: string; cls: string; values: (number | null)[]; sessions: number[] }[];
   show: (v: number) => string;
+  /** What a point's count is of. */
+  of?: string;
 }) {
   const [at, setAt] = useState<number | null>(null);
   const all = lines.flatMap((l) => l.values).filter((v): v is number => v != null);
@@ -519,7 +522,7 @@ function TrendChart({
               <span key={l.name}>
                 <i className={l.cls} />
                 {l.name}: <b>{l.values[at] != null ? show(l.values[at]!) : "—"}</b>{" "}
-                <span className="ap-muted">({count(l.sessions[at] ?? 0)} sessions)</span>
+                <span className="ap-muted">({count(l.sessions[at] ?? 0)} {of})</span>
               </span>
             ))}
           </span>
@@ -723,7 +726,7 @@ function Leaders({ rows, unit, more }: { more?: { href: string; say: string }; r
 
 /** The panel a figure opens in, over the Overview's right side as a trace opens beside its list, the table still in
  * view: closed by its button or Escape. */
-function MetricPanel({ label, onClose, children }: { label: string; onClose: () => void; children: React.ReactNode }) {
+export function MetricPanel({ label, onClose, children }: { label: string; onClose: () => void; children: React.ReactNode }) {
   useEffect(() => {
     const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     document.addEventListener("keydown", esc);
@@ -1000,7 +1003,7 @@ function MetricDetail({
 }
 
 /** A small table of counts: a label and one value, or a value for each group. */
-function PartsTable({ rows, two, head }: { rows: string[][]; two?: boolean; head?: string[] }) {
+export function PartsTable({ rows, two, head }: { rows: string[][]; two?: boolean; head?: string[] }) {
   const h = head ?? (two ? ["Count", "Served", "Held out"] : ["Count", ""]);
   return (
     <div className="tov-scroll">
@@ -1040,7 +1043,7 @@ type Col<T> = {
   by?: (r: T) => number | string;
 };
 
-function Table<T>({
+export function Table<T>({
   rows,
   cols,
   sort: first,
@@ -1234,10 +1237,9 @@ export function helpShares(c: Contrib): Map<string, { share: number; taught: num
 
 /** What the memory did over the page's period, for the whole org: nothing where its people's activity is off, or while
  * it is read. */
-export function MemoryWork({ sel, b, days, contrib }: { sel: Selection; b: Book; days: number; contrib: Contrib }) {
+/** `open` is the figure open in its side panel, if any: the page's to hold, as it has one panel. */
+export function MemoryWork({ sel, b, days, contrib, open, onOpen }: { sel: Selection; b: Book; days: number; contrib: Contrib; open: string | null; onOpen: (id: string | null) => void }) {
   const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
-  // The figure open in its side panel, if any.
-  const [open, onOpen] = useState<string | null>(null);
   const sessions = useRead<Sessions>(`${scope}:${days}`, () =>
     browse<Sessions>({ op: "agent_sessions", whose: "all", days, limit: 1, automated: false }, sel),
   );

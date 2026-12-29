@@ -1785,3 +1785,58 @@
     min-width: 0;
   }
 }
+
+/* A figure of the top card that opens in the side panel: all of it is the button, but for its info button. */
+.tu-opens {
+  position: relative;
+}
+.tu .tu-open {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tu .tu-open::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 6px;
+}
+.tu-opens:hover .tu-open {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.tu .tu-open:focus-visible {
+  outline: none;
+}
+.tu .tu-open:focus-visible::after {
+  outline: 2px solid var(--tu-a);
+  outline-offset: 2px;
+}
+.tu-opens .hm-info {
+  z-index: 1;
+}
+/* In that panel: a person or repo to go to, and the sessions that went wrong. */
+.tu .tu-detail .tu-open-name {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+.tu .tu-detail .tu-open-name:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.tu-wrong b {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
