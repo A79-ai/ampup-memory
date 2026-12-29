@@ -1821,17 +1821,13 @@
   position: relative;
   z-index: 1;
 }
-.tu .tu-head-n {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
+.tu-ran {
+  margin-bottom: 16px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
 }
-.tu .tu-head-n:hover {
-  text-decoration: underline;
-  text-underline-offset: 3px;
+.tu-ran:hover .tu-open {
+  text-decoration: none;
 }
 /* How the work went, in full: one figure's panel, its parts ruled apart. */
 .tov-panel-bar:has(> .hm-info) {
