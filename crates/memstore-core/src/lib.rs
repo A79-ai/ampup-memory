@@ -1206,6 +1206,53 @@ pub struct Ledger {
     /// Its rows' digest ([`Ledger::fingerprint`]), worked out on first use: a sort and hash of every row, asked at
     /// each attempt of a commit's compare-and-set, where the ledger held is the same one until the scope's moves.
     print: std::sync::OnceLock<[u8; 32]>,
+    /// The heads of each branch asked for ([`Ledger::heads`]), carried to the ledger read after this one
+    /// ([`BranchHeads::carry`]): a server whose commits are all that ask for them never works out a graph.
+    kept_heads: Mutex<HashMap<String, BranchHeads>>,
+}
+
+/// A branch's heads in a ledger, in the order of their rows, and when the branch's newest row was recorded.
+#[derive(Clone)]
+struct BranchHeads {
+    heads: Vec<String>,
+    newest: i64,
+}
+
+impl BranchHeads {
+    /// These heads of `branch` once `added` rows are appended to its ledger: those no added row of the branch names as
+    /// a parent, then the added rows none of them names. None where only a pass over every row tells.
+    ///
+    /// A head is dropped only when a row of its branch names it, which is what makes it no head: that must stay so,
+    /// since a head missed is a commit its readers lose. An added row that an older one names would come back as a
+    /// head, so each must be later than every row of the branch held, and no second row of a commit: of a head's, of
+    /// another added row's or, on main, of any main saw. `main_carried` says the last: what main sees was carried
+    /// across the same rows ([`Ledger::extend_main_visible`]), which a row of a commit it saw refuses. Off main, a
+    /// second row of a commit that is no head any more isn't told apart: a head too many, which is on the branch all
+    /// the same and which the next commit names as a parent.
+    fn carry(mut self, branch: &str, added: &[LedgerRow], main_carried: bool) -> Option<Self> {
+        let rows = || added.iter().filter(|r| r.branch == branch);
+        if rows().next().is_none() {
+            return Some(self);
+        }
+        if branch == MAIN && !main_carried {
+            return None;
+        }
+        let mut ids: HashSet<&str> = self.heads.iter().map(String::as_str).collect();
+        if !rows().all(|r| ids.insert(&r.commit_id) && r.recorded_at > self.newest) {
+            return None;
+        }
+        let named: HashSet<&str> = rows()
+            .flat_map(|r| r.parents.iter().map(String::as_str))
+            .collect();
+        self.heads.retain(|h| !named.contains(h.as_str()));
+        self.heads.extend(
+            rows()
+                .filter(|r| !named.contains(r.commit_id.as_str()))
+                .map(|r| r.commit_id.clone()),
+        );
+        self.newest = rows().map(|r| r.recorded_at).fold(self.newest, i64::max);
+        Some(self)
+    }
 }
 
 /// A ledger's commit graph with each commit numbered ([`Ledger::graph`]): a walk of a branch's history over it copies
@@ -1448,7 +1495,35 @@ impl Ledger {
             }
             return heads;
         }
-        self.heads_scanned(branch)
+        let kept = self.kept_heads.lock().unwrap().get(branch).cloned();
+        if let Some(BranchHeads { heads, .. }) = kept {
+            if governance::governance_oracle() {
+                assert_eq!(
+                    heads,
+                    self.heads_scanned(branch),
+                    "governance oracle: heads of {branch} carried across appends"
+                );
+            }
+            return heads;
+        }
+        let heads = self.heads_scanned(branch);
+        // Not a branch this scope doesn't have, which any reader may ask for.
+        if heads.is_empty() {
+            return heads;
+        }
+        let newest = running::cpu(self.big(), || {
+            let on_branch = self.rows.iter().filter(|r| r.branch == branch);
+            on_branch.map(|r| r.recorded_at).fold(i64::MIN, i64::max)
+        });
+        let keep = BranchHeads {
+            heads: heads.clone(),
+            newest,
+        };
+        self.kept_heads
+            .lock()
+            .unwrap()
+            .insert(branch.to_string(), keep);
+        heads
     }
 
     /// The heads `branch` had at `t` (µs): of its commits recorded by then, those none of them names as a parent.
@@ -11243,6 +11318,7 @@ impl Store {
                     ledger.base.get_mut().unwrap().take();
                     ledger.main.take();
                     ledger.print.take();
+                    ledger.kept_heads.get_mut().unwrap().clear();
                     ledger.rows.push(LedgerRow {
                         commit_id: id.to_string(),
                         branch: branch.to_string(),
@@ -18146,18 +18222,29 @@ impl Store {
                         }
                         // Its digest from the one before's, when that one's was taken (a commit's check takes it).
                         let print = l.print.get().map(|&p| Ledger::chained(p, &added));
-                        let (mut all, graph, base) = match Arc::try_unwrap(l) {
-                            Ok(l) => (l.rows, l.graph.into_inner(), l.base.into_inner().unwrap()),
+                        let (mut all, graph, base, heads) = match Arc::try_unwrap(l) {
+                            Ok(l) => (
+                                l.rows,
+                                l.graph.into_inner(),
+                                l.base.into_inner().unwrap(),
+                                l.kept_heads.into_inner().unwrap(),
+                            ),
                             Err(l) => {
                                 let mut all = Vec::with_capacity(l.rows.len() + added.len());
                                 all.extend(l.rows.iter().cloned());
                                 let base = l.base.lock().unwrap().clone();
-                                (all, l.graph.get().cloned(), base)
+                                let heads = l.kept_heads.lock().unwrap().clone();
+                                (all, l.graph.get().cloned(), base, heads)
                             }
                         };
+                        let main_carried = visible.is_some();
+                        let heads = (heads.into_iter())
+                            .filter_map(|(b, h)| h.carry(&b, &added, main_carried).map(|h| (b, h)))
+                            .collect();
                         let had = all.len();
                         all.extend(added);
                         let ledger = Ledger::of(all);
+                        *ledger.kept_heads.lock().unwrap() = heads;
                         if let Some(p) = print {
                             let _ = ledger.print.set(p);
                         }
@@ -18385,6 +18472,7 @@ impl Ledger {
             base: Default::default(),
             main: Default::default(),
             print: Default::default(),
+            kept_heads: Default::default(),
         }
     }
 }
