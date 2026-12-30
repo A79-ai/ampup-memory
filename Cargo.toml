@@ -122,6 +122,8 @@ fastembed = { version = "7.1.1", default-features = false, features = ["hf-hub-r
 ort = { version = "=2.0.0-rc.13", default-features = false }
 lance-linalg = "13"
 lance-core = "13"
+# The one lance reads its files through (crates/memstore-core/src/search/whole.rs).
+object_store = { version = "0.14.2", default-features = false }
 roaring = "0.11.5"
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 # The crypto reqsign (storage request signing for GCS, S3 and Azure) uses, from the same revision as its
