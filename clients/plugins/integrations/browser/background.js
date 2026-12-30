@@ -56,6 +56,22 @@ async function call(method, path, body, opts = {}) {
       cache: "no-store",
     });
   } catch (e) {
+    if (e && e.name === "TimeoutError") {
+      const seconds = TIMEOUT_MS / 1000;
+      const isRemember = path === "/remember";
+      throw new MemoryError(
+        `The server did not answer in ${seconds} seconds.`,
+        isRemember
+          ? "The note may still have been kept. Search for it before trying again."
+          : "Check that the server is running, or check the URL in the options.",
+      );
+    }
+    if (key && /[^\x20-\x7E]/.test(key)) {
+      throw new MemoryError(
+        "The API key contains invalid characters.",
+        "Check or re-paste it in Options.",
+      );
+    }
     throw new MemoryError(
       `Nothing answers at ${s.url}.`,
       "Start your memory (ampup-memory serve org <port> --local), or check the URL in the options.",
