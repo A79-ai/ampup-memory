@@ -1,4 +1,4 @@
-//! The search indexes' vector files, read by the block.
+//! The search indexes' vector and bitmap files, read by the block.
 //!
 //! Lance reads a vector segment's codes (its `auxiliary.idx`) one partition at a time, whatever the file's size, and
 //! each partition's row ids and factors, a few KB, with requests of their own. An update's delta holds a few rows to a
@@ -8,6 +8,9 @@
 //! its small columns, and 8,000 for a merge of it. So the object store the indexes are read through
 //! ([`params`]) reads a file's block ([`BLOCK`]; a smaller file is one) whole the second time it is asked for a small
 //! part of it, and answers the rest of the reads from that copy.
+//!
+//! So it does a bitmap index's one file ([`BY_BLOCK`]): a compaction gives each value's rows their new addresses one
+//! value at a time, a request each, 12,000 of them one after another for a file of under 1 MB.
 //!
 //! A copy is no cache to size: it is held for the merge or the warm-up at hand, [`HELD_FOR`] at most (looked at as the
 //! next such file is read), all of them together at most [`HELD_BYTES`], past which the one longest unused goes. They
@@ -32,6 +35,8 @@ use object_store::{
     Result, list::PaginatedListStore, path::Path,
 };
 
+/// The files read by the block: a vector segment's codes, and a bitmap index's values.
+const BY_BLOCK: [&str; 2] = ["auxiliary.idx", "bitmap_page_lookup.lance"];
 /// A block, from a multiple of this on. A day's updates merge into one delta until the night's merge, and at some
 /// hundred bytes a row it stays within one for tens of thousands of new rows.
 const BLOCK: u64 = 4 << 20;
@@ -57,7 +62,7 @@ struct Block {
 
 type Blocks = HashMap<(Arc<str>, Path, u64), Block>;
 
-/// The blocks of vector files read in the last [`HELD_FOR`], by store, path and where they start.
+/// The blocks of such files read in the last [`HELD_FOR`], by store, path and where they start.
 static BLOCKS: LazyLock<Mutex<Blocks>> = LazyLock::new(Default::default);
 
 /// Requests (and bytes) the stores counted that object storage didn't get, since [`saved`] was last asked.
@@ -152,7 +157,7 @@ impl std::fmt::Display for Whole {
     }
 }
 
-/// The range a plain read asks for, of a vector segment's codes; none for any other read (a conditional one, a file's
+/// The range a plain read asks for, of a file read by the block; none for any other read (a conditional one, a file's
 /// end, its metadata alone).
 fn part_of(at: &Path, o: &GetOptions) -> Option<Range<u64>> {
     let plain = !o.head
@@ -162,7 +167,9 @@ fn part_of(at: &Path, o: &GetOptions) -> Option<Range<u64>> {
         && o.if_modified_since.is_none()
         && o.if_unmodified_since.is_none();
     match &o.range {
-        Some(GetRange::Bounded(r)) if plain && at.filename() == Some("auxiliary.idx") => {
+        Some(GetRange::Bounded(r))
+            if plain && at.filename().is_some_and(|f| BY_BLOCK.contains(&f)) =>
+        {
             Some(r.clone())
         }
         _ => None,
