@@ -17529,9 +17529,6 @@ async fn directory_change(
         Some("delete_org") => req["org"].as_str().map(String::from),
         _ => None,
     };
-    if deleting.is_some() && req["dry_run"] != true {
-        before_org_delete(state, &store).await;
-    }
     let mut change: Change = match serde_json::from_value(req.clone()) {
         Ok(change) => change,
         // The operator and the named org's admins hear what is wrong with it; anyone else is refused, as
@@ -17659,6 +17656,8 @@ async fn directory_change(
         // each retry stopping in its turn. This server's caches of the org go even when the purge stops.
         // One at a time: a caller asking again while it runs here is told so, not given a second purge. Only a
         // caller who may delete the org hears it is under way (`apply` checks again, inside its CAS).
+        // Everything after that check is the task's, this server's audit rows written first too: from there on the
+        // delete no longer needs its caller.
         plan(&Directory::load(&store).await?, &actor, &change)?;
         if !ORGS_DELETING.lock().unwrap().insert(org.clone()) {
             let msg =
@@ -17675,6 +17674,7 @@ async fn directory_change(
         );
         crate::log_org::spawn(async move {
             let _held = held;
+            before_org_delete(&st, &store).await;
             let done = apply(&store, &actor, &change).await;
             after_org_delete(&st, &org).await;
             done
