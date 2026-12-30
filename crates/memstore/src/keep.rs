@@ -1620,8 +1620,10 @@ pub(crate) fn stems(text: &str) -> HashSet<String> {
 /// How many of each a session is handed: the newest.
 pub(crate) const HANDED: usize = 20;
 /// The most of the team's shared rules read for a session, newest first: each is checked against its task
-/// ([`bearing_on`]), not only the newest [`HANDED`]. A rule older than the newest 20 was never handed.
-pub(crate) const TEAM_READ: usize = 100;
+/// ([`bearing_on`]), not only the newest [`HANDED`]. A rule older than the newest 20 was never handed. At 100, a
+/// team with 120 rules never had its oldest 20 checked: replayed on its repeated corrections, 34 of 178 needed one
+/// of them. The rules are asked [`crate::decide::QUESTIONS_PER_REQUEST`] to a request, all requests at once.
+pub(crate) const TEAM_READ: usize = 300;
 /// The longest note of their own a session is handed: a session's own note (a hook's) is longer, and isn't one.
 pub(crate) const HANDED_CHARS: usize = 600;
 /// What a rule an admin set for the team ([`crate::origin::RULE`]) starts with as handed, after its day.
