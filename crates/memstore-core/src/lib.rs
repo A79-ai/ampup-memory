@@ -72,6 +72,7 @@ mod stored_bodies;
 pub mod team_purge;
 pub mod usage;
 pub mod usage_days;
+pub mod whole_files;
 pub mod workspace;
 pub mod writer;
 

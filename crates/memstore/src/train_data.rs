@@ -97,6 +97,7 @@ pub async fn sweep_with(
     current: &(dyn Fn() -> Store + Send + Sync),
     org: Option<&str>,
 ) -> Result<Swept> {
+    train_log::clear().await?;
     let mut done = Swept::default();
     // With when each was listed.
     let mut answered: HashMap<Scope, Option<(i64, HashSet<String>)>> = HashMap::new();

@@ -1011,3 +1011,81 @@ async fn a_call_that_cannot_be_marked_is_not_logged() {
     extract::run(&store, &Scope::Org, &ex, 100).await.unwrap();
     assert!(train_log::calls(&Scope::Org).await.unwrap().is_empty());
 }
+
+/// A write that never finished leaves nothing of its call in the log: one that fails takes its file along, and one cut
+/// off by a server that stopped goes at the next start, forget or sweep, or once it is old enough to be no one's.
+#[tokio::test]
+async fn what_an_unfinished_write_left_goes_with_a_forget() {
+    if !crate::own_process("train_log::what_an_unfinished_write_left_goes_with_a_forget") {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let beside = log.join(".tmp");
+    std::fs::create_dir_all(&beside).unwrap();
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", &log);
+        std::env::set_var("AMPUP_MEMORY_TEST", "left_for_secs=4");
+    }
+    let left = |name: &str, secs: u64| {
+        let f = std::fs::File::create_new(beside.join(name)).unwrap();
+        std::io::Write::write_all(&mut &f, b"xleft").unwrap();
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        f.set_modified(at).unwrap();
+    };
+    let there = || {
+        let files = std::fs::read_dir(&beside).unwrap();
+        let mut names: Vec<_> =
+            (files.map(|f| f.unwrap().file_name().into_string().unwrap())).collect();
+        names.sort();
+        names
+    };
+    // At the start: an older server's, and one of a name no write here gives.
+    left("record.json.aB3dE6g8", 60);
+    left("notes", 60);
+    assert!(train_log::enabled());
+    assert_eq!(there(), ["notes"]);
+
+    // With each path that takes calls out, even where it finds none of its own.
+    let store = crate::local_store(&dir.path().join("store")).await;
+    let scope = Scope::parse("org:acme").unwrap();
+    store.ensure_scope(&scope).await.unwrap();
+    let mine = "0b7a3b1e-6a55-4c0e-9d5e-0d6a4f1c2b3a";
+    for by in ["forget", "purge", "delete", "sweep"] {
+        left(mine, 60);
+        match by {
+            "forget" => drop(
+                train_log::purge_ref(&scope, "episode", "none")
+                    .await
+                    .unwrap(),
+            ),
+            "purge" => drop(train_log::purge_scope(&scope).await.unwrap()),
+            "delete" => train_log::purge_org("acme").await.unwrap(),
+            _ => drop(memstore::train_data::sweep(&store, None).await.unwrap()),
+        }
+        assert_eq!(there(), ["notes"], "{by}");
+    }
+
+    // One that may be another process's still stays, and goes by itself.
+    left(mine, 0);
+    train_log::purge_ref(&scope, "episode", "none")
+        .await
+        .unwrap();
+    assert_eq!(there(), [mine, "notes"]);
+    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+    assert_eq!(there(), ["notes"]);
+
+    // A write that can't be put in place.
+    let files = memstore::whole_files::Folder::open(log.to_str().unwrap()).unwrap();
+    files
+        .put("v1/a/one", b"xleft".to_vec(), false)
+        .await
+        .unwrap();
+    let mode = |m| std::fs::set_permissions(log.join("v1/a"), std::fs::Permissions::from_mode(m));
+    mode(0o555).unwrap();
+    let put = files.put("v1/a/two", b"xleft".to_vec(), false).await;
+    mode(0o755).unwrap();
+    assert!(put.is_err());
+    assert_eq!(there(), ["notes"]);
+}
