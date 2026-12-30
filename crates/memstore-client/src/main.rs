@@ -244,7 +244,7 @@ enum Cmd {
         /// --report-only), and do nothing
         #[arg(long)]
         estimate: bool,
-        /// With --estimate: tell and ask the memory nothing
+        /// With --estimate: tell the console nothing, and ask the memory only which sessions it had
         #[arg(long, hide = true, requires = "estimate")]
         local: bool,
         /// Your own skills (~/.claude/skills) to import, by folder name, comma-separated (`all`: every one, those the

@@ -1203,7 +1203,9 @@ pub async fn opened(
 /// session `who` named `id` (a harness's own session id, say), opened now if it isn't yet. A name is its caller's
 /// own: kept as the name and a hash of who named it, so no one else naming it reaches or takes it. A session someone
 /// else opened is left alone, and [`find`] refuses the caller. One opened `backfill` (at the end of a session sent
-/// long after it ran) is marked so ([`BACKFILL`]). With what it read of the log, which kept the session it stands for
+/// long after it ran) is marked so ([`BACKFILL`]). For a `past` session (`ampup-memory-client index` sends it, dated)
+/// none is opened where `who` had it here already ([`had`]): it would bring back one they forgot, or keep it twice.
+/// With what it read of the log, which kept the session it stands for
 /// ([`find_in`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn open_named(
@@ -1215,6 +1217,7 @@ pub async fn open_named(
     context: &str,
     harness: Option<&str>,
     thread: Option<&str>,
+    past: bool,
     backfill: bool,
 ) -> Result<(String, Read)> {
     let own = named_copy(id, who.user());
@@ -1249,6 +1252,17 @@ pub async fn open_named(
             name_conversation(store, scope, who, copy, t);
         }
         return Ok((own, read));
+    }
+    if past {
+        let app = harness
+            .and_then(|h| h.split(':').next())
+            .unwrap_or_default();
+        match had(store, scope, who, app, &[id]).await?.get(id) {
+            // Every client reads "has ended" as there already, and sends it no more.
+            Some(true) => return Err(refuse(format!("session {id} has ended"))),
+            Some(false) => return Err(refuse(format!("session {id} has ended, and isn't kept"))),
+            None => {}
+        }
     }
     // Opened under the harness its caller says it is (a hook says, `claude-code:sdk` for a program), so a program's
     // session reopened by its id is still known as one ([`automated`]); `named` when it doesn't say.
@@ -4747,6 +4761,72 @@ pub async fn find_in(
     // says so ([`memstore_core::genai_trace::session`]).
     memstore_core::genai_trace::session(&found.answer_id);
     Ok(found)
+}
+
+/// Those of `names` (sessions' ids, or a harness's own ids for its conversations) that `who` ever had a session of
+/// `harness` under here, each with whether anything of it is still kept: one forgotten, discarded or run with saving
+/// off is had, not kept. Read from every row, listed or not, and those held for the next flush. One an index opened and
+/// never ended is not had: it may send it again.
+pub async fn had(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    harness: &str,
+    names: &[&str],
+) -> Result<BTreeMap<String, bool>> {
+    let user = who.user();
+    let wanted: BTreeSet<&str> = names.iter().copied().collect();
+    let named = |l: &Logged| -> Vec<&str> {
+        let thread = l.session.as_ref().and_then(|s| s.thread.as_deref());
+        [Some(l.answer_id.as_str()), copy_of(l), thread]
+            .into_iter()
+            .flatten()
+            .filter_map(|n| wanted.get(n).copied())
+            .collect()
+    };
+    let mine =
+        |l: &Logged| l.kind.as_deref() == Some(KIND) && l.asker == user && !named(l).is_empty();
+    let rows: Vec<Arc<Logged>> = {
+        let _settling = SETTLING.read().await;
+        let (held, _) = held_now(store, scope, mine);
+        let logged = crate::qa_log::rows_where(store, scope, |_, l| mine(l)).await?;
+        held.into_iter().map(Arc::new).chain(logged).collect()
+    };
+    let ids: Vec<&str> = rows.iter().map(|l| l.answer_id.as_str()).collect();
+    let listed = match ids.is_empty() {
+        true => vec![],
+        false => read_where(store, scope, Some(&ids), mine, mine).await?.0,
+    };
+    let mut out = BTreeMap::new();
+    for l in &rows {
+        let shown = listed.iter().find(|s| s.answer_id == l.answer_id);
+        // An index names a session by its conversation's id. One the hooks go on with by the memory's own id, reopened as
+        // the server that held it stopped, is theirs to end.
+        let index_left = |s: &Logged| {
+            let thread = s.session.as_ref().and_then(|p| p.thread.as_deref());
+            !ended_final(s) && copy_of(s).is_some_and(|name| backfilled(s) || thread == Some(name))
+        };
+        if shown.is_some_and(|s| index_left(s)) {
+            continue;
+        }
+        let kept = shown.is_some_and(|s| {
+            let open = s.session.as_ref().is_some_and(|p| p.ended_at.is_none());
+            !discarded(s) && (open || !s.episodes.is_empty())
+        });
+        for n in named(l) {
+            *out.entry(n.to_string()).or_insert(false) |= kept;
+        }
+    }
+    // One forgotten whole may have no row left.
+    let vis = store.lagging_visibility(scope, MAIN).await?;
+    for n in wanted {
+        if memstore_core::conversation_of(Some(harness), Some(n), n)
+            .is_some_and(|c| vis.forgot_conversation(&c, user))
+        {
+            out.insert(n.to_string(), false);
+        }
+    }
+    Ok(out)
 }
 
 /// What a caller names session `id` by ([`open_named`]), where this server holds its row for the next flush: until then

@@ -24168,6 +24168,7 @@ async fn get_advice_step(
                 // The conversation its hooks say they are in, else its own where it is opened by the conversation's id.
                 args["thread"].as_str().or(thread.filter(|t| *t == i)),
                 false,
+                false,
             )
             .await
             .map_err(runs_error)?;
@@ -24618,6 +24619,7 @@ async fn end_session(
         task,
         args["harness"].as_str(),
         args["thread"].as_str(),
+        ran.is_some(),
         backfill,
     )
     .await?;
@@ -24668,7 +24670,7 @@ async fn end_session(
 /// gave it, opened on its first step or its end, so a harness can use its own session id and skip start_session. A
 /// caller whose sessions can't be kept to it (a key) opens nothing, and is refused by the step as before. A session
 /// it opens takes the `harness` the call names, if any, marked backfilled when `backfill`
-/// ([`crate::sessions::BACKFILL`]). With what it read of the log, for the session's row to be read from
+/// ([`crate::sessions::BACKFILL`]); a `past` one had here before isn't opened. With what it read of the log, for the session's row to be read from
 /// ([`crate::sessions::find_in`]).
 #[allow(clippy::too_many_arguments)]
 async fn open_named(
@@ -24681,6 +24683,7 @@ async fn open_named(
     context: &str,
     harness: Option<&str>,
     thread: Option<&str>,
+    past: bool,
     backfill: bool,
 ) -> Result<(String, Option<crate::sessions::Read>)> {
     if !via.may_write() {
@@ -24699,7 +24702,7 @@ async fn open_named(
         .then(|| crate::sessions::recorded_harness(harness));
     let harness = marked.as_deref().or(harness);
     crate::sessions::open_named(
-        store, scope, who, &acl, id, context, harness, thread, backfill,
+        store, scope, who, &acl, id, context, harness, thread, past, backfill,
     )
     .await
     .map(|(id, read)| (id, Some(read)))
