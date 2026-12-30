@@ -176,6 +176,25 @@ static REFRESHING: LazyLock<Mutex<HashSet<(String, u64)>>> = LazyLock::new(Defau
 /// The scopes (namespaces) whose extraction spend is being read again in the background.
 static SPEND_REFRESHING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
+/// A scope's place in [`SPEND_REFRESHING`], freed when its read ends, however it ends (an error, a panic, a server
+/// stopping): left there, its spend would never be read again in the background.
+struct SpendRefresh(String);
+
+impl SpendRefresh {
+    /// None while the scope's spend is being read again already.
+    fn begin(ns: &str) -> Option<SpendRefresh> {
+        let mut all = SPEND_REFRESHING.lock().unwrap();
+        all.insert(ns.to_string())
+            .then(|| SpendRefresh(ns.to_string()))
+    }
+}
+
+impl Drop for SpendRefresh {
+    fn drop(&mut self) {
+        SPEND_REFRESHING.lock().unwrap().remove(&self.0);
+    }
+}
+
 /// This process's section name: its host and when it started.
 static SECTION: LazyLock<String> = LazyLock::new(|| {
     let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "local".into());
@@ -371,18 +390,28 @@ async fn spend_of(store: &Store, scope: &Scope) -> Result<crate::reuse::Extracti
     let kept = SPEND.lock().unwrap().get(&ns).copied();
     if let Some(k) = kept.filter(|k| k.losses == crate::losses(&ns) && k.read.elapsed() < STALE_FOR)
     {
-        if k.read.elapsed() >= ANSWER_FOR && SPEND_REFRESHING.lock().unwrap().insert(ns.clone()) {
+        if k.read.elapsed() >= spend_again_after()
+            && let Some(refresh) = SpendRefresh::begin(&ns)
+        {
             let (store, scope) = (store.clone(), scope.clone());
             tokio::spawn(crate::loads::by("fact_reuse", async move {
+                let _refresh = refresh;
                 if let Err(e) = read_spend(&store, &scope).await {
                     eprintln!("extraction spend of {scope}: not read again: {e:#}");
                 }
-                SPEND_REFRESHING.lock().unwrap().remove(&scope.namespace());
             }));
         }
         return Ok(k.spend);
     }
     read_spend(store, scope).await
+}
+
+/// How old a kept spend is when an ask for it has it read again in the background: [`ANSWER_FOR`].
+fn spend_again_after() -> Duration {
+    Duration::from_secs(crate::settings::fixed(
+        "extraction_spend_secs",
+        ANSWER_FOR.as_secs(),
+    ))
 }
 
 /// Reads `scope`'s extraction spend ([`spend_of`]) and keeps it.
