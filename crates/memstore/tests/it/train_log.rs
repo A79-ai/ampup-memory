@@ -796,11 +796,11 @@ async fn an_acl_narrowed_since_closes_the_export() {
         "shared with everyone when it was read"
     );
 
-    // Two dreams' calls that showed the episode, as they were once kept: an audience in the record, no ACL on the marker.
+    // Three dreams' calls that showed the episode, as they were once kept: an audience in the record, no ACL on the marker.
     let log = dir.path().join("log/v1/default");
     let by = std::fs::read_dir(log.join("_by")).unwrap().next().unwrap();
     let marks = by.unwrap().path().join("episode").join(&id);
-    let dreamt = [("*", "aa01"), ("user:alice", "bb02")];
+    let dreamt = [("*", "aa01"), ("user:alice", "bb02"), ("user:bob", "cc03")];
     for (audience, call) in dreamt {
         let at = log.join("dream_sweep").join(&call[..2]).join(call);
         std::fs::create_dir_all(&at).unwrap();
@@ -813,18 +813,18 @@ async fn an_acl_narrowed_since_closes_the_export() {
     }
     let kept = || dreamt.map(|(_, c)| log.join("dream_sweep").join(&c[..2]).join(c).exists());
     memstore::train_data::sweep(&store, None).await.unwrap();
-    assert_eq!(kept(), [true, true], "both audiences may read it");
-    store
-        .change_acl(
-            &scope,
-            "alice",
-            &AclTarget::Episode(id.clone()),
-            &["user:alice".to_string()],
-        )
-        .await
-        .unwrap();
+    assert_eq!(kept(), [true; 3], "every audience may read it");
+    // The org's now, by its group and no longer by name: where the directory admits every reader, each holds it.
+    extract::readers_through_directory();
+    let episode = AclTarget::Episode(id.clone());
+    let org = format!("group:{}.all", scope.org_name().unwrap());
+    (store.change_acl(&scope, "alice", &episode, &[org]).await).unwrap();
     memstore::train_data::sweep(&store, None).await.unwrap();
-    assert_eq!(kept(), [false, true], "only alice may read it now");
+    assert_eq!(kept(), [true; 3], "alice and bob read what the org shares");
+    let alice = ["user:alice".to_string()];
+    (store.change_acl(&scope, "alice", &episode, &alice).await).unwrap();
+    memstore::train_data::sweep(&store, None).await.unwrap();
+    assert_eq!(kept(), [false, true, false], "only alice may read it now");
     let (ids, report) = exported(&store, &scope, false, &file).await;
     assert!(ids.is_empty(), "alice's alone now: {report:?}");
     assert_eq!(report.left_out["read what not every reader may"], 1);
