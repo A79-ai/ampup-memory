@@ -1524,6 +1524,8 @@ function SkillPage({
         // every 3 s until the proposal says it has (3 minutes at most), so the button's "Opening a pull request…" or
         // "Updating the pull request…" turns into what came of it without a reload.
         const approvedAt = r.proposal.approved?.at ?? 0;
+        // Answered with it already: reading again now would show it opening until memstore's reads have it.
+        if ((r.proposal.pr?.at ?? -1) >= approvedAt) return;
         let tries = 0;
         const poll = () =>
           call<Detail>(sel, "skills", { op: "get", skill })
