@@ -51,7 +51,9 @@ type Graded = {
   /** Sessions in the last 7 days. */
   recent?: number;
 };
-type Change = { what?: string; why?: string };
+/** One change of a revision: its short `title` (none on one made before titles), its full text, why, and the sessions
+ * it came from (their ids in the skill's `uses`). */
+type Change = { title?: string | null; what?: string; why?: string; sessions?: string[] };
 type Proposal = {
   verdict: "revise" | "keep";
   summary: string;
@@ -1048,17 +1050,48 @@ function VersionModal({
   );
 }
 
+/** The sessions a change came from that the reader may read, opened from a small "Source": each opens its trace. */
+function Source({
+  d,
+  ids,
+  onTrace,
+}: {
+  d: Detail;
+  ids?: string[];
+  onTrace: (id: string) => void;
+}) {
+  const from = yoursToRead(d).filter((u) => ids?.includes(u.id));
+  if (!from.length) return null;
+  return (
+    <details className="rs-source rs-small">
+      <summary>Source</summary>
+      <ul>
+        {from.map((u) => (
+          <li key={u.id}>
+            <button type="button" className="link" onClick={() => onTrace(u.id)}>
+              {u.task}
+            </button>
+            <span className="muted">{when(u.at)}</span>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 /** The revision its newest review proposes: why, each change, the diff, and the way to a pull request. */
 function ReviewModal({
   d,
   onClose,
   approve,
   opening,
+  onTrace,
 }: {
   d: Detail;
   onClose: () => void;
   approve: () => void;
   opening: boolean;
+  onTrace: (id: string) => void;
 }) {
   const p = d.proposal!;
   const revised = p.skill_md ?? "";
@@ -1162,8 +1195,9 @@ function ReviewModal({
             <li key={i}>
               <span className="rs-num">{i + 1}</span>
               <div>
-                <strong>{c.what}</strong>
+                <strong className="rs-change">{c.title ?? c.what}</strong>
                 {c.why && <div className="muted rs-small">{c.why}</div>}
+                <Source d={d} ids={c.sessions} onTrace={onTrace} />
               </div>
             </li>
           ))}
@@ -1195,7 +1229,7 @@ function ReviewModal({
       {tab === "diff" ? (
         <Diff before={d.body} after={revised} />
       ) : (
-        <div className="rs-md rs-file">
+        <div className="rs-md">
           <SkillFile body={tab === "proposed" ? revised : d.body} />
         </div>
       )}
@@ -1671,6 +1705,7 @@ function SkillPage({
           onClose={() => setShowReview(false)}
           approve={approve}
           opening={opening}
+          onTrace={onTrace}
         />
       )}
     </div>
