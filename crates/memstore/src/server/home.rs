@@ -49,7 +49,9 @@
 //! for it ([`crate::Store::main_lost_nothing`]). Its numbers may then lag what was added since: the asker's next answer is
 //! worked out in the background meanwhile once it is old enough ([`due`]), for the next open. Where it can't be told without a build,
 //! the ask goes on as below. An ask that works its parts out itself keeps its whole answer the same way, or, with
-//! parts pending, has the whole worked out in the background for its ask again.
+//! parts pending, has the whole worked out in the background for its ask again. An ask for named parts alone doesn't:
+//! a page that asks for each part on its own would have the whole worked out beside them, so its reader's whole answer
+//! is left to be worked out ahead (below).
 //!
 //! Worked out ahead: whoever asks for Home is watched for [`WATCHED_FOR`] after, and their whole answer is worked out
 //! again in the background once main's state moved (the answer log growing alone doesn't count: the parts that read it
@@ -497,8 +499,8 @@ pub(super) async fn run(
         ),
     )
     .await?;
-    // On main: a whole answer is the reader's kept answer, for their next ask; one with parts still pending has
-    // its whole worked out in the background, for the ask again and the next open.
+    // On main: a whole answer is the reader's kept answer, for their next ask; one for every part with some still
+    // pending has its whole worked out in the background, for the ask again and the next open.
     if let Some((ns, key, at, generation)) = keep {
         let whole =
             wanted.len() == PARTS.len() && out["pending"].as_array().is_none_or(|p| p.is_empty());
@@ -510,6 +512,10 @@ pub(super) async fn run(
                     AHEAD.put(&ns, &key, at, generation, out.clone());
                 }
             }
+            // An ask for some parts alone (a page asks for each on its own) is one of several under way: the whole,
+            // begun as the first of them ended, worked the parts out beside the others. The loop makes it, the asker
+            // being watched ([`ahead_loop`]): their first on this server once the page's reads end ([`FIRST_PUT_OFF`]).
+            false if req["parts"].is_array() => {}
             false => refresh(&ns, &key),
         }
     }
