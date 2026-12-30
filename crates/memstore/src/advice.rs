@@ -7717,6 +7717,10 @@ async fn learn_space_with(
         false => vec![],
     };
     let team_rules = team_rules.as_slice();
+    // No more calls under way, with those ended and not handled yet, than run at once.
+    let at_once = cx.parallel(PARALLEL);
+    let slots = tokio::sync::Semaphore::new(at_once);
+    let slots = &slots;
     let mut calls = vec![];
     let judged = &tally;
     // The team's notes promoted from people's own ([`promotes`]); a person's own are learned from their runs.
@@ -7724,6 +7728,7 @@ async fn learn_space_with(
     for (k, h, w, c, s, when, procedures, rs, old, min_people, (served, avoid)) in jobs {
         let ids: Vec<String> = rs.iter().map(|r| r.id.clone()).collect();
         calls.push(async move {
+            let slot = slots.acquire().await;
             let (n, (input, output)) = crate::extract::CALL_TOKENS
                 .scope(std::cell::Cell::new((0, 0)), async {
                     let n = match &old {
@@ -7782,7 +7787,7 @@ async fn learn_space_with(
                     (n, crate::extract::CALL_TOKENS.with(|t| t.get()))
                 })
                 .await;
-            (k, h, w, ids, n, Tokens { input, output })
+            (slot, k, h, w, ids, n, Tokens { input, output })
         });
     }
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
@@ -7826,272 +7831,289 @@ async fn learn_space_with(
         progress.save(&mut map, std::mem::take(&mut docs)).await?;
     }
     let mut notes_refused = 0;
-    let mut written = futures::stream::iter(calls).buffer_unordered(cx.parallel(PARALLEL));
-    while let Some((k, h, w, ids, n, tokens)) = written.next().await {
-        let mut docs = vec![];
-        // Some of what it was written from forgotten since the runs were read: it may say it, so it isn't kept. The
-        // note stays as it was, and the next learn asks for it again from what is left.
-        if matches!(n, Ok(Some(_))) {
-            let from = ids.iter().filter_map(|id| by_id.get(id.as_str()));
-            let from: Vec<String> = from.flat_map(|r| r.read.iter().cloned()).collect();
-            if !store.forgotten_now(scope, &from).await?.is_empty() {
-                eprintln!(
-                    "advice {}{k}: something it was written from was forgotten meanwhile: not kept, asked for again \
-                     at the next learn",
-                    space.tag()
-                );
-                done.dropped += 1;
-                continue;
-            }
+    // The calls run on while a note is handled, never only between two: each reads the memory its note is written
+    // from, and one left standing while it loads a table (or is next to) would keep that table's turn from every
+    // reader, this handling too.
+    let (tx, mut written) = tokio::sync::mpsc::unbounded_channel();
+    let mut running = futures::stream::iter(calls).buffer_unordered(at_once);
+    let calling = async move {
+        while let Some(call) = running.next().await {
+            // Not taken once the handling failed, which ends the calls too.
+            let _ = tx.send(call);
         }
-        if n.is_ok() {
-            map.refused_notes.remove(&k);
-        }
-        match n {
-            // An edit that changed nothing: the note stands as it is, and waits for new runs again.
-            Ok(Some((_, Some(edits), _))) if !edits.changed() => {
-                if let Some(cur) = done.curation.as_mut() {
-                    cur.unchanged += 1;
-                }
-                map.written.insert(k.clone(), w);
-                map.notes.insert(k, h);
-            }
-            // The shrink guard: an update that drops more than a quarter of what the note said is refused, and the
-            // note stays as it was (until enough new runs ask again).
-            Ok(Some((_, Some(edits), _))) if edits.dropped > curate::SHRINK_MAX => {
-                eprintln!(
-                    "advice {k}: an update that drops {:.0}% of the note was refused (at most {:.0}%): the note stays as it was ({} added, {} modified, {} removed)",
-                    edits.dropped * 100.0,
-                    curate::SHRINK_MAX * 100.0,
-                    edits.added,
-                    edits.modified,
-                    edits.removed
-                );
-                if let Some(cur) = done.curation.as_mut() {
-                    cur.refused.push(curate::Refusal {
-                        key: k.clone(),
-                        edits,
-                    });
-                }
-                // The note never took these runs in: the next edit is told they are new to it still.
-                let shown = map
-                    .written
-                    .get(&k)
-                    .map(|o| o.shown.clone())
-                    .unwrap_or_default();
-                map.written.insert(k.clone(), Written { shown, ..w });
-                map.notes.insert(k, h);
-            }
-            // Nothing written rests on enough people, and none is asked for again until enough new runs come in
-            // ([`rewrite`]). A team note that had one keeps serving it, not ratified ([`REWRITE_UNBACKED`]) unless
-            // outcomes or people's runs back it already, and gives a rewrite that keeps a backed step the chance to
-            // ratify it.
-            Ok(Some((text, _, _)))
-                if text.is_empty() && space.owner.is_none() && map.notes.contains_key(&k) =>
-            {
-                eprintln!(
-                    "advice {k}: its rewrite kept no step resting on runs of enough people; the note before stays, \
-                     served: {REWRITE_UNBACKED}"
-                );
-                if !map.needs_backing.contains_key(&k) {
-                    done.needs_backing += 1;
-                    map.needs_backing.insert(k.clone(), REWRITE_UNBACKED.into());
-                }
-                map.written.insert(k, w);
-                done.unbacked += 1;
-            }
-            Ok(Some((text, _, _))) if text.is_empty() => {
-                eprintln!(
-                    "advice {k}: no lesson rests on runs of enough people, so the situation has no note"
-                );
-                map.notes.remove(&k);
-                map.written.insert(k, w);
-                done.unbacked += 1;
-            }
-            // A rewrite of a note there is goes on trial against it ([`trials`]): kept as a candidate, served to
-            // part of the sessions, while the note stays as it was.
-            // A note retired as redundant ([`Map::redundant`]) is served to no one, so a trial could never compare its
-            // runs with the rewrite's: the rewrite replaces it, as a note written again whole does.
-            Ok(Some((text, _, _)))
-                if trials()
-                    && map.notes.contains_key(&k)
-                    && !map.redundant.contains(&k)
-                    && !pass.rewrite.contains(&k)
-                    && !pass.written_now.contains(&k) =>
-            {
-                let text = tag_repos(&stamp_ids(&text, &k), &by_id);
-                let (text, cut) = curb(
-                    &text,
-                    &format!("{}{k}", space.tag()),
-                    &tally,
-                    &map.spared(&k),
-                    today,
-                    Some(map.budget(&k)),
-                );
-                if cut.spent {
+        anyhow::Ok(())
+    };
+    let handling = async {
+        while let Some((slot, k, h, w, ids, n, tokens)) = written.recv().await {
+            drop(slot);
+            let mut docs = vec![];
+            // Some of what it was written from forgotten since the runs were read: it may say it, so it isn't kept. The
+            // note stays as it was, and the next learn asks for it again from what is left.
+            if matches!(n, Ok(Some(_))) {
+                let from = ids.iter().filter_map(|id| by_id.get(id.as_str()));
+                let from: Vec<String> = from.flat_map(|r| r.read.iter().cloned()).collect();
+                if !store.forgotten_now(scope, &from).await?.is_empty() {
                     eprintln!(
-                        "advice {}{k}: written again, but every step of the rewrite is one agents took anyway: no trial, \
-                         the note stays",
+                        "advice {}{k}: something it was written from was forgotten meanwhile: not kept, asked for again \
+                     at the next learn",
                         space.tag()
                     );
-                    map.written.insert(k, w);
-                    progress.save(&mut map, docs).await?;
+                    done.dropped += 1;
                     continue;
                 }
-                docs.push(
-                    Episode::sourced(&space.source, text.as_bytes(), &entries)
-                        .version_of(&space.trial_note(&k)),
-                );
-                eprintln!(
-                    "advice {}{k}: written again from {} runs; the rewrite goes on trial against the note, which stays",
-                    space.tag(),
-                    w.runs
-                );
-                map.trials.insert(
-                    k,
-                    Trial {
-                        hash: h,
-                        written: w,
-                        since: crate::now_micros(),
-                        earlier: vec![],
-                    },
-                );
-                done.trials_begun += 1;
             }
-            Ok(Some((text, edits, backed_step))) => {
-                let whole = edits.is_none();
-                // Each item keeps its id, and a new one gets its own.
-                let text = tag_repos(&stamp_ids(&text, &k), &by_id);
-                // Within its budget, without the items agents kept doing anyway ([`curb`]).
-                let (text, cut) = curb(
-                    &text,
-                    &format!("{}{k}", space.tag()),
-                    &tally,
-                    &map.spared(&k),
-                    today,
-                    Some(map.budget(&k)),
-                );
-                map.redundant_now(&k, cut.spent, space);
-                if cut.redundant + cut.over_budget > 0 {
-                    eprintln!(
-                        "advice {}{k}: written, curbed: {} redundant items and {} past the budget dropped ({} → {} characters served)",
-                        space.tag(),
-                        cut.redundant,
-                        cut.over_budget,
-                        cut.before,
-                        cut.after
-                    );
+            if n.is_ok() {
+                map.refused_notes.remove(&k);
+            }
+            match n {
+                // An edit that changed nothing: the note stands as it is, and waits for new runs again.
+                Ok(Some((_, Some(edits), _))) if !edits.changed() => {
+                    if let Some(cur) = done.curation.as_mut() {
+                        cur.unchanged += 1;
+                    }
+                    map.written.insert(k.clone(), w);
+                    map.notes.insert(k, h);
                 }
-                docs.push(
-                    Episode::sourced(&space.source, text.as_bytes(), &entries)
-                        .version_of(&space.note(&k)),
-                );
-                stamped.insert(k.clone());
-                map.wrote.insert(
-                    k.clone(),
-                    LastWrite::now(if whole { "learned" } else { "edited" }, w.runs),
-                );
-                done.written.push(Wrote {
-                    key: k.clone(),
-                    new: !map.notes.contains_key(&k),
-                    runs: w.runs,
-                    right: w.runs - w.wrong,
-                    wrong: w.wrong,
-                    tokens,
-                    edits,
-                });
-                // Whether outcomes or people's responses back the note now (a team's: a person's own is theirs): a note
-                // whose runs they don't back stays unratified as its situation is; a note written whole, once a step
-                // rests on backed runs; an edited one, once an edit adds or changes such a step (else it stays as it
-                // was).
-                if space.owner.is_none() {
-                    let was = map.needs_backing.get(&k).cloned();
-                    let carried = was.as_deref().is_some_and(rewrite_unbacked);
-                    if was.is_none() || carried {
-                        if !backed_step && (whole || carried) {
-                            if !carried {
-                                eprintln!("advice {k}: served, not ratified: {REWRITE_UNBACKED}");
-                                done.needs_backing += 1;
+                // The shrink guard: an update that drops more than a quarter of what the note said is refused, and the
+                // note stays as it was (until enough new runs ask again).
+                Ok(Some((_, Some(edits), _))) if edits.dropped > curate::SHRINK_MAX => {
+                    eprintln!(
+                        "advice {k}: an update that drops {:.0}% of the note was refused (at most {:.0}%): the note stays as it was ({} added, {} modified, {} removed)",
+                        edits.dropped * 100.0,
+                        curate::SHRINK_MAX * 100.0,
+                        edits.added,
+                        edits.modified,
+                        edits.removed
+                    );
+                    if let Some(cur) = done.curation.as_mut() {
+                        cur.refused.push(curate::Refusal {
+                            key: k.clone(),
+                            edits,
+                        });
+                    }
+                    // The note never took these runs in: the next edit is told they are new to it still.
+                    let shown = map
+                        .written
+                        .get(&k)
+                        .map(|o| o.shown.clone())
+                        .unwrap_or_default();
+                    map.written.insert(k.clone(), Written { shown, ..w });
+                    map.notes.insert(k, h);
+                }
+                // Nothing written rests on enough people, and none is asked for again until enough new runs come in
+                // ([`rewrite`]). A team note that had one keeps serving it, not ratified ([`REWRITE_UNBACKED`]) unless
+                // outcomes or people's runs back it already, and gives a rewrite that keeps a backed step the chance to
+                // ratify it.
+                Ok(Some((text, _, _)))
+                    if text.is_empty() && space.owner.is_none() && map.notes.contains_key(&k) =>
+                {
+                    eprintln!(
+                        "advice {k}: its rewrite kept no step resting on runs of enough people; the note before stays, \
+                     served: {REWRITE_UNBACKED}"
+                    );
+                    if !map.needs_backing.contains_key(&k) {
+                        done.needs_backing += 1;
+                        map.needs_backing.insert(k.clone(), REWRITE_UNBACKED.into());
+                    }
+                    map.written.insert(k, w);
+                    done.unbacked += 1;
+                }
+                Ok(Some((text, _, _))) if text.is_empty() => {
+                    eprintln!(
+                        "advice {k}: no lesson rests on runs of enough people, so the situation has no note"
+                    );
+                    map.notes.remove(&k);
+                    map.written.insert(k, w);
+                    done.unbacked += 1;
+                }
+                // A rewrite of a note there is goes on trial against it ([`trials`]): kept as a candidate, served to
+                // part of the sessions, while the note stays as it was.
+                // A note retired as redundant ([`Map::redundant`]) is served to no one, so a trial could never compare its
+                // runs with the rewrite's: the rewrite replaces it, as a note written again whole does.
+                Ok(Some((text, _, _)))
+                    if trials()
+                        && map.notes.contains_key(&k)
+                        && !map.redundant.contains(&k)
+                        && !pass.rewrite.contains(&k)
+                        && !pass.written_now.contains(&k) =>
+                {
+                    let text = tag_repos(&stamp_ids(&text, &k), &by_id);
+                    let (text, cut) = curb(
+                        &text,
+                        &format!("{}{k}", space.tag()),
+                        &tally,
+                        &map.spared(&k),
+                        today,
+                        Some(map.budget(&k)),
+                    );
+                    if cut.spent {
+                        eprintln!(
+                            "advice {}{k}: written again, but every step of the rewrite is one agents took anyway: no trial, \
+                         the note stays",
+                            space.tag()
+                        );
+                        map.written.insert(k, w);
+                        progress.save(&mut map, docs).await?;
+                        continue;
+                    }
+                    docs.push(
+                        Episode::sourced(&space.source, text.as_bytes(), &entries)
+                            .version_of(&space.trial_note(&k)),
+                    );
+                    eprintln!(
+                        "advice {}{k}: written again from {} runs; the rewrite goes on trial against the note, which stays",
+                        space.tag(),
+                        w.runs
+                    );
+                    map.trials.insert(
+                        k,
+                        Trial {
+                            hash: h,
+                            written: w,
+                            since: crate::now_micros(),
+                            earlier: vec![],
+                        },
+                    );
+                    done.trials_begun += 1;
+                }
+                Ok(Some((text, edits, backed_step))) => {
+                    let whole = edits.is_none();
+                    // Each item keeps its id, and a new one gets its own.
+                    let text = tag_repos(&stamp_ids(&text, &k), &by_id);
+                    // Within its budget, without the items agents kept doing anyway ([`curb`]).
+                    let (text, cut) = curb(
+                        &text,
+                        &format!("{}{k}", space.tag()),
+                        &tally,
+                        &map.spared(&k),
+                        today,
+                        Some(map.budget(&k)),
+                    );
+                    map.redundant_now(&k, cut.spent, space);
+                    if cut.redundant + cut.over_budget > 0 {
+                        eprintln!(
+                            "advice {}{k}: written, curbed: {} redundant items and {} past the budget dropped ({} → {} characters served)",
+                            space.tag(),
+                            cut.redundant,
+                            cut.over_budget,
+                            cut.before,
+                            cut.after
+                        );
+                    }
+                    docs.push(
+                        Episode::sourced(&space.source, text.as_bytes(), &entries)
+                            .version_of(&space.note(&k)),
+                    );
+                    stamped.insert(k.clone());
+                    map.wrote.insert(
+                        k.clone(),
+                        LastWrite::now(if whole { "learned" } else { "edited" }, w.runs),
+                    );
+                    done.written.push(Wrote {
+                        key: k.clone(),
+                        new: !map.notes.contains_key(&k),
+                        runs: w.runs,
+                        right: w.runs - w.wrong,
+                        wrong: w.wrong,
+                        tokens,
+                        edits,
+                    });
+                    // Whether outcomes or people's responses back the note now (a team's: a person's own is theirs): a note
+                    // whose runs they don't back stays unratified as its situation is; a note written whole, once a step
+                    // rests on backed runs; an edited one, once an edit adds or changes such a step (else it stays as it
+                    // was).
+                    if space.owner.is_none() {
+                        let was = map.needs_backing.get(&k).cloned();
+                        let carried = was.as_deref().is_some_and(rewrite_unbacked);
+                        if was.is_none() || carried {
+                            if !backed_step && (whole || carried) {
+                                if !carried {
+                                    eprintln!(
+                                        "advice {k}: served, not ratified: {REWRITE_UNBACKED}"
+                                    );
+                                    done.needs_backing += 1;
+                                }
+                                map.needs_backing.insert(k.clone(), REWRITE_UNBACKED.into());
+                            } else {
+                                map.needs_backing.remove(&k);
                             }
-                            map.needs_backing.insert(k.clone(), REWRITE_UNBACKED.into());
-                        } else {
-                            map.needs_backing.remove(&k);
+                        }
+                    }
+                    map.written.insert(k.clone(), w);
+                    map.notes.insert(k, h);
+                    done.notes += 1;
+                }
+                Ok(None) => done.dropped += 1,
+                // A note refused for its form ([`malformed`]), or because every step written was generic practice
+                // ([`Generic`]): the one before stays as it was, and none is asked for again until enough new runs come
+                // in ([`rewrite`]), as after the shrink guard.
+                Err(e)
+                    if e.downcast_ref::<Malformed>().is_some()
+                        || e.downcast_ref::<Generic>().is_some() =>
+                {
+                    eprintln!("advice {k}: refused: {e}; the note stays as it was");
+                    match e.downcast_ref::<Generic>().is_some() {
+                        true => done.generic_notes += 1,
+                        false => done.malformed += 1,
+                    }
+                    match map.notes.contains_key(&k) {
+                        true => {
+                            let shown = map
+                                .written
+                                .get(&k)
+                                .map(|o| o.shown.clone())
+                                .unwrap_or_default();
+                            map.written.insert(k.clone(), Written { shown, ..w });
+                            map.notes.insert(k, h);
+                        }
+                        false => {
+                            map.written.insert(k, w);
                         }
                     }
                 }
-                map.written.insert(k.clone(), w);
-                map.notes.insert(k, h);
-                done.notes += 1;
-            }
-            Ok(None) => done.dropped += 1,
-            // A note refused for its form ([`malformed`]), or because every step written was generic practice
-            // ([`Generic`]): the one before stays as it was, and none is asked for again until enough new runs come
-            // in ([`rewrite`]), as after the shrink guard.
-            Err(e)
-                if e.downcast_ref::<Malformed>().is_some()
-                    || e.downcast_ref::<Generic>().is_some() =>
-            {
-                eprintln!("advice {k}: refused: {e}; the note stays as it was");
-                match e.downcast_ref::<Generic>().is_some() {
-                    true => done.generic_notes += 1,
-                    false => done.malformed += 1,
-                }
-                match map.notes.contains_key(&k) {
-                    true => {
-                        let shown = map
-                            .written
-                            .get(&k)
-                            .map(|o| o.shown.clone())
-                            .unwrap_or_default();
-                        map.written.insert(k.clone(), Written { shown, ..w });
-                        map.notes.insert(k, h);
+                // A note the model refused (a content filter) is set aside for this learn, and asked for again at the next;
+                // refused [`NOTE_TRIES`] times for the same runs, it waits for them to change.
+                Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                    let r = map
+                        .refused_notes
+                        .entry(k.clone())
+                        .or_insert_with(|| NoteRefused {
+                            hash: h.clone(),
+                            tries: 0,
+                            parked: None,
+                        });
+                    if r.hash != h {
+                        *r = NoteRefused {
+                            hash: h.clone(),
+                            tries: 0,
+                            parked: None,
+                        };
                     }
-                    false => {
-                        map.written.insert(k, w);
+                    r.tries += 1;
+                    if r.tries >= NOTE_TRIES {
+                        r.parked = Some(format!("{e:#}"));
                     }
+                    eprintln!(
+                        "advice {}{k}: the note was refused (refusal {} for these runs{}), set aside for this learn (runs {}): {e:#}",
+                        space.tag(),
+                        r.tries,
+                        if r.parked.is_some() {
+                            "; parked until its runs change"
+                        } else {
+                            ""
+                        },
+                        ids.join(", ")
+                    );
+                    done.dropped += 1;
+                    notes_refused += 1;
                 }
+                Err(e) => return Err(e),
             }
-            // A note the model refused (a content filter) is set aside for this learn, and asked for again at the next;
-            // refused [`NOTE_TRIES`] times for the same runs, it waits for them to change.
-            Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                let r = map
-                    .refused_notes
-                    .entry(k.clone())
-                    .or_insert_with(|| NoteRefused {
-                        hash: h.clone(),
-                        tries: 0,
-                        parked: None,
-                    });
-                if r.hash != h {
-                    *r = NoteRefused {
-                        hash: h.clone(),
-                        tries: 0,
-                        parked: None,
-                    };
-                }
-                r.tries += 1;
-                if r.tries >= NOTE_TRIES {
-                    r.parked = Some(format!("{e:#}"));
-                }
-                eprintln!(
-                    "advice {}{k}: the note was refused (refusal {} for these runs{}), set aside for this learn (runs {}): {e:#}",
-                    space.tag(),
-                    r.tries,
-                    if r.parked.is_some() {
-                        "; parked until its runs change"
-                    } else {
-                        ""
-                    },
-                    ids.join(", ")
-                );
-                done.dropped += 1;
-                notes_refused += 1;
-            }
-            Err(e) => return Err(e),
+            progress.save(&mut map, docs).await?;
         }
-        progress.save(&mut map, docs).await?;
-    }
-    drop(written);
+        anyhow::Ok(())
+    };
+    tokio::try_join!(calling, handling)?;
     if let Some(g) = &gate {
         done.generic = g.dropped.load(std::sync::atomic::Ordering::Relaxed);
         done.generic_corrected = g.corrected.load(std::sync::atomic::Ordering::Relaxed);
