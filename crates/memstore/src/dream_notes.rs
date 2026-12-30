@@ -25,7 +25,9 @@
 //! From the moment a person forgets such a note, or it is deleted, the suggestion is shown to no one and can't be acted on
 //! ([`resting_on_gone`]). The forget then takes back what it did without that note, and deletes it ([`settle`]); what a
 //! forget that stopped left, each night does, on every scope, whether or not this step runs there. A note past its org's
-//! retention was taken away by no one: a suggestion about it goes the same way, and what applying it did stays.
+//! retention was taken away by no one: a suggestion about it goes the same way, and what applying it did stays. A change
+//! to a task note quotes the version it was made from, the one it wrote and the standing rules it names: once one of them is
+//! gone it goes too ([`changes_on_gone`]), and the note stays as it is.
 //!
 //! **When.** In the dream's step, once a night as the dream's gate counts nights, and only over what changed since it
 //! last looked ([`RECORD`]: a fingerprint per person and each task note's version, with [`VERSION`], so a changed
@@ -489,7 +491,7 @@ async fn task_step(
     r: &mut Report,
 ) -> Result<()> {
     use futures::StreamExt;
-    let rules = crate::dream_rules::standing_texts(store, scope).await?;
+    let rules = crate::dream_rules::standing(store, scope).await?;
     let notes: Vec<crate::advice::TeamNote> = crate::advice::team_notes(store, scope)
         .await?
         .into_iter()
@@ -502,7 +504,7 @@ async fn task_step(
     let listed_rules = rules
         .iter()
         .enumerate()
-        .map(|(i, t)| format!("S{}: {t}", i + 1))
+        .map(|(i, (_, t))| format!("S{}: {t}", i + 1))
         .collect::<Vec<_>>()
         .join("\n");
     let parsed: Vec<crate::advice_curate::Note> = notes
@@ -618,21 +620,22 @@ async fn task_step(
         if made.contains(&key) {
             continue;
         }
-        // What `with` names, as text: another item of the note, or a rule.
-        let with_text = |w: &str| -> Option<String> {
+        // What `with` names, as text: another item of the note, or a rule, with its id.
+        let with_text = |w: &str| -> Option<(String, Option<&str>)> {
             match w
                 .strip_prefix('S')
                 .and_then(|n| n.parse::<usize>().ok())
                 .and_then(|n| n.checked_sub(1))
             {
-                Some(k) => rules.get(k).cloned(),
-                None => note.item_text_in(w, &SECTIONS),
+                Some(k) => rules.get(k).map(|(id, t)| (t.clone(), Some(id.as_str()))),
+                None => note.item_text_in(w, &SECTIONS).map(|t| (t, None)),
             }
         };
         let mut sure = vec![];
         let mut unsure = vec![];
         for (item, kind, with, why) in items {
-            let (Some(text), Some(other)) = (note.item_text_in(&item, &SECTIONS), with_text(&with))
+            let (Some(text), Some((other, rule))) =
+                (note.item_text_in(&item, &SECTIONS), with_text(&with))
             else {
                 r.refused += 1;
                 continue;
@@ -650,8 +653,8 @@ async fn task_step(
                 r.refused += 1;
                 continue;
             }
-            let entry =
-                json!({"item": item, "kind": kind, "text": text, "with": other, "why": why});
+            let entry = json!({"item": item, "kind": kind, "text": text, "with": other,
+                "rule": rule, "why": why});
             // Only a repeat goes on its own: it loses nothing. An item a rule seems to contradict waits for a person,
             // as a clash does: a loose rule read against a safety step (read production only) would take the step.
             match kind {
@@ -746,8 +749,17 @@ async fn task_step(
         .version_of(&doc);
         e.occurred_at = crate::now_micros();
         eps.push(e);
-        r.task_waiting += 1;
     }
+    // A note or a rule may have been deleted while the model read it.
+    let bodies: Vec<Value> = (eps.iter())
+        .map(|e| serde_json::from_slice(&e.body).unwrap_or_default())
+        .collect();
+    let vis = store.fresh_visibility(scope, crate::MAIN).await?;
+    let ids = eps.iter().map(|e| e.episode_id.as_str());
+    let gone = changes_on_gone(store, scope, &vis, ids.zip(&bodies)).await?;
+    eps.retain(|e| !gone.contains(&e.episode_id));
+    let waits = |e: &&Episode| e.acl == [crate::dream::WAITING_ACL];
+    r.task_waiting += eps.iter().filter(waits).count();
     if !eps.is_empty() {
         store.commit(scope, ACTOR, &eps, &[]).await?;
         crate::kept_answers::changed(&scope.namespace(), "the dream changed team notes");
@@ -839,6 +851,98 @@ pub async fn resting_on_gone<'a>(
         .collect())
 }
 
+/// Which of `changes` (id, body), changes to the team's task notes, hold the words of what is gone: the version of the note
+/// one was made from or the one it wrote, or a rule it names, deleted or past its retention; or a rule that a person took
+/// back. Not a version or a rule that a newer one replaced. Shown to no one, and none may be applied, dismissed or undone.
+pub async fn changes_on_gone<'a>(
+    store: &Store,
+    scope: &Scope,
+    vis: &Vis,
+    changes: impl Iterator<Item = (&'a str, &'a Value)>,
+) -> Result<HashSet<String>> {
+    let of: Vec<(&str, &Value)> = changes.collect();
+    if of.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let items = |b: &'a Value| b["items"].as_array().into_iter().flatten();
+    let rules = |b: &'a Value| items(b).filter_map(|x| x["rule"].as_str());
+    let versions = |b: &'a Value| [&b["from"], &b["to"]].into_iter().filter_map(Value::as_str);
+    let ids = (of.iter())
+        .flat_map(|(_, b)| versions(b).chain(rules(b)))
+        .map(String::from)
+        .collect();
+    let now = store.standing(scope, vis, &ids).await?;
+    let lost = |id: &str| match now.now.get(id) {
+        Some(s) => s.forgot,
+        None => !vis.superseded().contains_key(id),
+    };
+    let unread = (of.iter().flat_map(|(_, b)| rules(b)))
+        .filter(|r| now.now.get(*r).is_some_and(|s| hidden(&s.episode.acl)))
+        .map(String::from)
+        .collect::<HashSet<_>>();
+    let back = match unread.is_empty() {
+        true => vec![],
+        false => crate::dream_rules::taken_back(store, scope, unread).await?,
+    };
+    // One recorded before it named the rule's id: by the rule's text, which is no item of the note.
+    let line = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let named = |b: &'a Value| -> Vec<String> {
+        let note = line(b["before"].as_str().unwrap_or_default());
+        (items(b).filter(|x| x.get("rule").is_none()))
+            .filter_map(|x| x["with"].as_str().map(line))
+            .filter(|w| !note.contains(w))
+            .collect()
+    };
+    let mut standing = HashSet::new();
+    if of.iter().any(|(_, b)| !named(b).is_empty()) {
+        let texts = crate::dream_rules::standing_texts(store, scope).await?;
+        standing.extend(texts);
+    }
+    Ok(of
+        .into_iter()
+        .filter(|(_, b)| {
+            versions(b).chain(rules(b)).any(lost)
+                || rules(b).any(|r| back.iter().any(|b| b == r))
+                || named(b).iter().any(|w| !standing.contains(w))
+        })
+        .map(|(id, _)| id.to_string())
+        .collect())
+}
+
+/// Deletes the changes to task notes of `scope` that hold the words of what is gone ([`changes_on_gone`]), whoever deleted
+/// it, the text at the next purge. The notes stay as they are.
+pub async fn settle_changes(store: &Store, scope: &Scope) -> Result<()> {
+    let vis = store.fresh_visibility(scope, crate::MAIN).await?;
+    let of = records_in(store, scope, &vis, TASK).await?;
+    if of.is_empty() {
+        return Ok(());
+    }
+    let ids = of.into_keys().collect();
+    let bodies = crate::server::dream_review::held_bodies(store, scope, ids, false).await?;
+    let bodies: Vec<(&String, Value)> = (bodies.iter())
+        .filter_map(|(id, b)| Some((id, serde_json::from_slice(b).ok()?)))
+        .collect();
+    let each = bodies.iter().map(|(id, b)| (id.as_str(), b));
+    let gone = changes_on_gone(store, scope, &vis, each).await?;
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let targets: Vec<AclTarget> = gone.iter().cloned().map(AclTarget::Episode).collect();
+    store.retract_all(scope, ACTOR, &targets).await?;
+    crate::server::dream_review::let_go(scope, gone.iter().map(String::as_str));
+    for id in &gone {
+        if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", id).await {
+            eprintln!("training log: not purged of episode {id}: {e:#}");
+        }
+    }
+    crate::kept_answers::changed(&scope.namespace(), "changes to task notes deleted");
+    eprintln!(
+        "dream notes {scope}: {} changes to a task note deleted, what they quote being gone",
+        gone.len()
+    );
+    Ok(())
+}
+
 /// What [`settle`] did.
 #[derive(Default, Debug)]
 pub struct Settled {
@@ -901,7 +1005,7 @@ pub async fn settle(
 ) -> Result<Settled> {
     let mut done = Settled::default();
     let vis = store.visibility(scope, crate::MAIN).await?;
-    if suggestions_in(store, scope, &vis).await?.is_empty() {
+    if records_in(store, scope, &vis, OWN).await?.is_empty() {
         return Ok(done);
     }
     for _ in 0..TRIES {
@@ -914,15 +1018,17 @@ pub async fn settle(
     anyhow::bail!("the notes keep changing")
 }
 
-/// The suggestions about people's own notes that `vis` of `scope` holds, by id.
-async fn suggestions_in(
+/// The step's decisions under `prefix` ([`OWN`], [`TASK`]) that `vis` of `scope` holds, by id.
+async fn records_in(
     store: &Store,
     scope: &Scope,
     vis: &Vis,
+    prefix: &str,
 ) -> Result<HashMap<String, Episode>> {
-    let own =
-        |source: &str, d: Option<&str>| source == SOURCE && d.is_some_and(|d| d.starts_with(OWN));
-    store.current_episodes_seen_where(scope, vis, own).await
+    let these = |source: &str, d: Option<&str>| {
+        source == SOURCE && d.is_some_and(|d| d.starts_with(prefix))
+    };
+    store.current_episodes_seen_where(scope, vis, these).await
 }
 
 async fn settle_once(
@@ -933,7 +1039,7 @@ async fn settle_once(
     done: &mut Settled,
 ) -> Result<()> {
     let vis = store.fresh_visibility(scope, crate::MAIN).await?;
-    let records = suggestions_in(store, scope, &vis).await?;
+    let records = records_in(store, scope, &vis, OWN).await?;
     if records.is_empty() {
         return Ok(());
     }

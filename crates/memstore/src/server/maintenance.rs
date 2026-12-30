@@ -327,6 +327,9 @@ pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Resul
     if let Err(e) = crate::dream_notes::settle(store, scope, None, false).await {
         eprintln!("dream notes {scope}: suggestions about notes that are gone not deleted: {e:#}");
     }
+    if let Err(e) = crate::dream_notes::settle_changes(store, scope).await {
+        eprintln!("dream notes {scope}: changes that quote what is gone not deleted: {e:#}");
+    }
     if !crate::dream::internal_scheduler() {
         return Ok(json!({"result":"external_scheduler"}));
     }

@@ -249,7 +249,9 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
     note: the note it wrote goes, and the others it had put aside are theirs again. A note they saved again or changed
     since stays, and the answer names it. A suggestion about a note past its retention is deleted too, by the next night,
     and what the person had applied stays as it is: forgetting another of the notes it was about, later on, leaves the
-    note it wrote, which is theirs to forget as well.
+    note it wrote, which is theirs to forget as well. A change dreaming made or suggested to a team task note goes the same
+    way once a version of the note it quotes, or a team rule it names, is deleted: shown to no one from then on, and
+    deleted by the next night. The task note stays as it is.
   - What stays: one row that says who forgot the record and when, which keeps the same text out if it is sent again. A
     note's source, document and subjects are cleared from it, so it says nothing of the note but its author. One of a
     conversation still says which conversation and which messages. The tables' older versions, which held the rest, go

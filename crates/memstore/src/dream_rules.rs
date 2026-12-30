@@ -180,15 +180,32 @@ fn shared_source() -> String {
 /// The texts of the team's standing rules in `scope`, oldest first: what a task note need not say again
 /// (`crate::advice`'s note writers leave them out of the team's notes).
 pub async fn standing_texts(store: &Store, scope: &Scope) -> Result<Vec<String>> {
-    Ok(read_rules(store, scope, false)
-        .await?
-        .standing
-        .into_iter()
-        .map(|r| r.text)
+    let rules = standing(store, scope).await?.into_iter();
+    Ok(rules.map(|(_, text)| text).collect())
+}
+
+/// The team's standing rules in `scope` (id, text), oldest first.
+pub(crate) async fn standing(store: &Store, scope: &Scope) -> Result<Vec<(String, String)>> {
+    let rules = read_rules(store, scope, false).await?.standing.into_iter();
+    Ok(rules.map(|r| (r.id, r.text)).collect())
+}
+
+/// Those of `hidden`, rules no one reads, that someone took back. Not one ended for want of people (the share pass may
+/// share it again), nor one this step replaced.
+pub(crate) async fn taken_back(
+    store: &Store,
+    scope: &Scope,
+    hidden: HashSet<String>,
+) -> Result<Vec<String>> {
+    let changers = store.episode_changers(scope, &hidden).await?;
+    let ended = |by: &String| by == crate::keep::UNBACKER || by == ACTOR;
+    let back = hidden.into_iter();
+    Ok(back
+        .filter(|id| !changers.get(id).is_some_and(ended))
         .collect())
 }
 
-async fn read_rules(store: &Store, scope: &Scope, taken_back: bool) -> Result<Rules> {
+async fn read_rules(store: &Store, scope: &Scope, with_taken_back: bool) -> Result<Rules> {
     use crate::aggregate::StoreAggregates;
     let view = store.aggregation_view(scope).await?;
     let source = shared_source();
@@ -202,21 +219,12 @@ async fn read_rules(store: &Store, scope: &Scope, taken_back: bool) -> Result<Ru
     }
     drop(view);
     standing.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-    // Taken back by someone: not ended for want of people (the share pass may share those again) nor by this step.
-    let mut back: Vec<String> = vec![];
-    if taken_back && !gone.is_empty() {
-        let changers = store.episode_changers(scope, &gone).await?;
-        back = gone
-            .into_iter()
-            .filter(|id| {
-                changers
-                    .get(id)
-                    .is_none_or(|by| by != crate::keep::UNBACKER && by != ACTOR)
-            })
-            .collect();
-    }
+    let back = match with_taken_back && !gone.is_empty() {
+        true => taken_back(store, scope, gone).await?,
+        false => vec![],
+    };
     // And those someone deleted, as the share pass reads them.
-    let deleted = match taken_back {
+    let deleted = match with_taken_back {
         true => {
             let vis = store.visibility(scope, crate::MAIN).await?;
             crate::keep::removed_shares(store, scope, &vis, &source).await
