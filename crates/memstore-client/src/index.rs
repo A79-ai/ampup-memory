@@ -774,8 +774,13 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
                               "transcript": seg.trace,
                               "occurred_at": (start * 1e6) as i64});
         // The repository it ran in, as the hooks name it: the skills it loaded are that repository's, and what is
-        // learned from it lands on that repository's entity. A checkout gone since says none.
-        if let Some(r) = super::github_slug(&json!({ "cwd": cwd })) {
+        // learned from it lands on that repository's entity. One not on GitHub goes by its name alone, as the hooks
+        // open a session with. A checkout gone since says none, and so does a session with no folder recorded: an empty
+        // one would be read as the folder `index` runs in.
+        let at = json!({ "cwd": home });
+        if !home.is_empty()
+            && let Some(r) = super::github_slug(&at).or_else(|| super::git_repo(&at))
+        {
             args["repo"] = json!(r);
         }
         if let Some(t) = seg.prompts.first() {

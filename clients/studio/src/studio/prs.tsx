@@ -145,8 +145,7 @@ export function RepoChip({ repo, host }: { repo: string; host?: string | null })
       {repo}
     </a>
   ) : (
-    <span className="tr-repo" title="Only the repository's name was kept, not its owner">
-      {mark}
+    <span className="tr-repo" title="Only its name is known">
       {repo}
     </span>
   );

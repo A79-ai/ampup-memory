@@ -9156,6 +9156,12 @@ pub async fn end(
     if let Some(n) = name_arg(args).filter(|_| s.replaces.is_empty()) {
         s.name = Some(n.into());
     }
+    // The repository it ran in, where it wasn't opened with one (`index`'s past sessions open at their end).
+    if s.repo.is_none() {
+        s.repo = crate::advice_route::repo_arg(args)
+            .and_then(|r| crate::advice::repo_key(&r))
+            .map(crate::SharedStr::from);
+    }
     // What memory's reads stood in for in it: its person's reads this server served from its start to its end
     // (`crate::fact_reuse::of_session`). None where it holds none: they may have gone to another server, or before
     // a restart, and no figure says so better than a nought. One backfilled ran long before any read here. An end
