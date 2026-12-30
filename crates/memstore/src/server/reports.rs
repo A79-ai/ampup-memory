@@ -10,7 +10,8 @@
 //! Beside them, `_delivered.json`: each hour's usage (per org, for a hosted deployment) as the control plane last
 //! took it, so the sender sends a row again only when it changed (a report written after the hour closed, a
 //! restart). And `_org_limits.json`: what the control plane last stopped for each org (`crate::limits::PlanStop`),
-//! which only the sender hears: written by it, read by every process each round.
+//! which only the sender hears: written by it, read by every process each round. And `_stopped.jsonl.gz`: the reports
+//! of stopped processes together, for a process that starts to read at once ([`together`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
@@ -27,6 +28,9 @@ use crate::usage::{Bucket, HourOrg, Usage};
 const DIR: &str = "_reports";
 const DELIVERED: &str = "_delivered.json";
 const ORG_LIMITS: &str = "_org_limits.json";
+const STOPPED: &str = "_stopped.jsonl.gz";
+/// The stopped processes' reports a starting process had to read one at a time past which it writes [`STOPPED`] again.
+const APART: usize = 25;
 
 /// A row the control plane took: its hour, and its org (none: the whole deployment's).
 pub type RowKey = (DateTime<Utc>, Option<String>);
@@ -265,14 +269,128 @@ async fn others_in(store: &crate::Store) -> Result<Vec<Arc<Report>>> {
     }
 }
 
-async fn others_once(store: &crate::Store) -> Result<Vec<Arc<Report>>> {
-    /// A report as it was read.
-    struct Kept {
-        report: Arc<Report>,
-        /// When it was put, as it was listed ([`put`]).
-        put: Option<String>,
-        read: Instant,
+/// A report as it was read.
+struct Kept {
+    report: Arc<Report>,
+    /// When it was put, as it was listed.
+    put: Option<String>,
+    read: Instant,
+}
+
+/// A line of [`STOPPED`]: a report's file, when that file was put as it was listed, and what it holds, as written.
+#[derive(Serialize, Deserialize)]
+struct Line<'a> {
+    name: std::borrow::Cow<'a, str>,
+    put: std::borrow::Cow<'a, str>,
+
+    report: std::borrow::Cow<'a, serde_json::value::RawValue>,
+}
+
+/// Each line of `packed` ([`STOPPED`]'s bytes) to `take`, one at a time: they are some ten times the file's size.
+fn unpack(packed: &[u8], mut take: impl FnMut(&str, Line) -> Result<()>) -> Result<()> {
+    use std::io::BufRead;
+    let mut lines = std::io::BufReader::new(flate2::read::GzDecoder::new(packed));
+    let mut line = String::new();
+    while lines.read_line(&mut line)? > 0 {
+        take(&line, serde_json::from_str(&line)?)?;
+        line.clear();
     }
+    Ok(())
+}
+
+/// The stopped processes' reports as [`STOPPED`] has them, and its bytes. Every start leaves a report, kept for
+/// [`crate::usage::KEEP_DAYS`], and a process that starts reads every one: thousands of requests a start, for each of a
+/// deployment's servers. Each is used only while the listing dates its file as it was dated when it was read, as one
+/// this process read itself is, so the file never stands for a report since written again or deleted. None when there is
+/// no such file; one that doesn't read is said, and the reports are read one at a time.
+async fn together(op: &opendal::Operator) -> Option<(Vec<u8>, HashMap<String, Kept>)> {
+    let read = async {
+        let packed = match op.read(STOPPED).await {
+            Ok(b) => b.to_vec(),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(anyhow::Error::from(e)),
+        };
+        crate::loads::read_as("reports", packed.len());
+        tokio::task::spawn_blocking(move || {
+            let mut all = HashMap::new();
+            unpack(&packed, |_, l| {
+                // One this process can't read is read, and said, as a file of its own.
+                if let Ok(report) = serde_json::from_str(l.report.get()) {
+                    let k = Kept {
+                        report: Arc::new(report),
+                        put: Some(l.put.into_owned()),
+                        read: Instant::now(),
+                    };
+                    all.insert(l.name.into_owned(), k);
+                }
+                Ok(())
+            })?;
+            Ok(Some((packed, all)))
+        })
+        .await?
+    };
+    read.await.unwrap_or_else(|e| {
+        eprintln!(
+            "reports: {STOPPED} not read, each report read instead: {}",
+            super::writer::redacted(&e)
+        );
+        None
+    })
+}
+
+/// Writes [`STOPPED`] again: the lines of `packed` (as it was) that `listed` still has as they were put, and `apart`,
+/// the reports read one at a time (name, when put, body). Two processes may write it at once: either's is whole.
+async fn put_together(
+    op: &opendal::Operator,
+    packed: Vec<u8>,
+    listed: HashMap<String, String>,
+    apart: Vec<(String, String, Vec<u8>)>,
+) -> Result<()> {
+    let n = apart.len();
+    let packed = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut to = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        let new: std::collections::HashSet<&str> =
+            apart.iter().map(|(name, ..)| name.as_str()).collect();
+        if !packed.is_empty() {
+            unpack(&packed, |line, l| {
+                if listed.get(&*l.name).is_some_and(|put| *put == l.put) && !new.contains(&*l.name)
+                {
+                    to.write_all(line.as_bytes())?;
+                }
+                Ok(())
+            })?;
+        }
+        for (name, put, body) in &apart {
+            let report: Box<serde_json::value::RawValue> = serde_json::from_slice(body)?;
+            let line = Line {
+                name: name.into(),
+                put: put.into(),
+                report: std::borrow::Cow::Owned(report),
+            };
+            serde_json::to_writer(&mut to, &line)?;
+            to.write_all(b"\n")?;
+        }
+        anyhow::Ok(to.finish()?)
+    })
+    .await??;
+    let bytes = packed.len();
+    op.write(STOPPED, packed).await?;
+    eprintln!(
+        "reports: {n} more put together in {STOPPED} ({} KB)",
+        bytes >> 10
+    );
+    Ok(())
+}
+
+async fn others_once(store: &crate::Store) -> Result<Vec<Arc<Report>>> {
+    match place_in(store).await? {
+        Some(op) => others_at(op).await,
+        None => Ok(vec![]),
+    }
+}
+
+async fn others_at(op: opendal::Operator) -> Result<Vec<Arc<Report>>> {
     static KEPT: LazyLock<tokio::sync::Mutex<HashMap<String, Kept>>> =
         LazyLock::new(Default::default);
     /// When a listed object was put, and its tag: none where the listing doesn't say.
@@ -280,11 +398,17 @@ async fn others_once(store: &crate::Store) -> Result<Vec<Arc<Report>>> {
         let at = m.last_modified()?;
         Some(format!("{at} {}", m.etag().unwrap_or_default()))
     }
-    let Some(op) = place_in(store).await? else {
-        return Ok(vec![]);
-    };
     let mut kept = KEPT.lock().await;
     let now = Utc::now();
+    // A process that has read none yet starts from the stopped ones' together.
+    let mut start = None;
+    if kept.is_empty() {
+        let (packed, all) = together(&op).await.unwrap_or_default();
+        *kept = all;
+        start = Some(packed);
+    }
+    let mut apart = vec![];
+    let mut puts = HashMap::new();
     let mine = format!("{}.json", holder());
     let mut out = vec![];
     let mut listed = std::collections::HashSet::new();
@@ -294,6 +418,9 @@ async fn others_once(store: &crate::Store) -> Result<Vec<Arc<Report>>> {
             continue;
         }
         let put = put(entry.metadata());
+        if let (Some(put), true) = (&put, start.is_some()) {
+            puts.insert(name.clone(), put.clone());
+        }
         let held = kept.get(&name).filter(|k| match &put {
             Some(_) => k.put == put,
             None => !k.report.fresh(now) && k.read.elapsed() < AGAIN,
@@ -318,6 +445,9 @@ async fn others_once(store: &crate::Store) -> Result<Vec<Arc<Report>>> {
                         continue;
                     }
                 };
+                if let (Some(put), true, false) = (&put, start.is_some(), report.fresh(now)) {
+                    apart.push((name.clone(), put.clone(), body));
+                }
                 let read = Instant::now();
                 let k = Kept {
                     report: report.clone(),
@@ -341,6 +471,20 @@ async fn others_once(store: &crate::Store) -> Result<Vec<Arc<Report>>> {
         out.push(r);
     }
     kept.retain(|name, _| listed.contains(name));
+    drop(kept);
+    puts.retain(|name, _| listed.contains(name));
+    apart.retain(|(name, ..)| listed.contains(name));
+    if let Some(packed) = start.filter(|_| apart.len() > APART) {
+        // In the background: what was read is in use already.
+        tokio::spawn(async move {
+            if let Err(e) = put_together(&op, packed, puts, apart).await {
+                eprintln!(
+                    "reports: {STOPPED} not written: {}",
+                    super::writer::redacted(&e)
+                );
+            }
+        });
+    }
     Ok(out)
 }
 
