@@ -2283,3 +2283,367 @@ mod deleted_sources {
             .await;
     }
 }
+
+/// Org acme on a server, as a person of it uses it, with what the dream suggested about their notes.
+struct Reviewed {
+    dir: tempfile::TempDir,
+    store: Store,
+    s: String,
+    issuer: String,
+    acme: Scope,
+}
+
+impl Reviewed {
+    fn key(&self, person: &str) -> String {
+        id_token(&self.issuer, &format!("{person}@acme.com"))
+    }
+
+    /// `person`'s notes, kept as the server keeps them, one of each of `texts`.
+    async fn keep<const N: usize>(&self, person: &str, texts: [&str; N]) -> [Episode; N] {
+        let notes = texts.map(|t| self.own(person, t));
+        self.store
+            .commit(&self.acme, "server", &notes, &[])
+            .await
+            .unwrap();
+        notes
+    }
+
+    fn own(&self, person: &str, text: &str) -> Episode {
+        Episode::sourced(
+            &format!("mcp:remember_memory:{person}@acme.com:keep:style:work"),
+            text.as_bytes(),
+            &[&format!("user:{person}@acme.com")],
+        )
+    }
+
+    /// Records a suggestion about `notes` as the dream's step does: to write `text` in place of them, or that `by`
+    /// replaced them.
+    async fn suggest(
+        &self,
+        person: &str,
+        notes: &[&Episode],
+        write: Result<&str, &Episode>,
+    ) -> String {
+        let words = |e: &Episode| String::from_utf8(e.body.clone()).unwrap();
+        let by = write.err();
+        let body = json!({
+            "kind": "own", "audience": format!("user:{person}@acme.com"), "at": memstore::now_micros(),
+            "change": if by.is_some() { "end" } else { "merge" },
+            "notes": notes.iter().map(|n| &n.episode_id).collect::<Vec<_>>(),
+            "texts": notes.iter().map(|n| words(n)).collect::<Vec<_>>(),
+            "source": notes[0].source, "text": write.ok(),
+            "by": by.map(|b| &b.episode_id), "by_text": by.map(words), "why": "",
+        });
+        let e = Episode::sourced(
+            memstore::NOTE_REVIEW_SOURCE,
+            body.to_string().as_bytes(),
+            &[memstore::dream::WAITING_ACL],
+        )
+        .without_text_index()
+        .version_of(&format!(
+            "{}{}",
+            memstore::NOTE_SUGGESTIONS,
+            notes[0].episode_id
+        ));
+        let made = std::slice::from_ref(&e);
+        self.store
+            .commit(&self.acme, "server", made, &[])
+            .await
+            .unwrap();
+        e.episode_id
+    }
+
+    /// [`Reviewed::suggest`], applied by its person: the note it wrote, which they read, as they no longer do the others.
+    async fn applied(&self, person: &str, notes: &[&Episode], text: &str) -> (String, Episode) {
+        let id = self.suggest(person, notes, Ok(text)).await;
+        assert_eq!(self.act(person, "apply", &id).await, 200);
+        let written = self.own(person, text);
+        self.reads(person, &[&written], notes).await;
+        (id, written)
+    }
+
+    async fn act(&self, person: &str, op: &str, id: &str) -> u16 {
+        let req = json!({"op": format!("{op}_dream_decision"), "org": "acme", "id": id});
+        post(&format!("{}/admin", self.s), &self.key(person), &req)
+            .await
+            .0
+    }
+
+    async fn forget(&self, person: &str, note: &Episode) -> String {
+        let id = json!({"episode_id": note.episode_id});
+        let (_, raw) = mcp_call(&self.s, "?org=acme", &self.key(person), "forget_memory", id).await;
+        tool_text(&raw).0
+    }
+
+    /// Whether `person`'s Review lists suggestion `id`.
+    async fn lists(&self, person: &str, id: &str) -> bool {
+        let req = json!({"op": "dream_decisions", "org": "acme", "limit": 200});
+        let (status, body) = post(&format!("{}/admin", self.s), &self.key(person), &req).await;
+        assert_eq!(status, 200, "{body}");
+        body.contains(id)
+    }
+
+    async fn gone_from_review(&self, person: &str, id: &str) {
+        eventually!("in Review still", {
+            (!self.lists(person, id).await, id.to_string())
+        });
+    }
+
+    /// Waits until `person` reads each of `these`, then sees that they read none of `not`.
+    async fn reads(&self, person: &str, these: &[&Episode], not: &[&Episode]) {
+        let key = self.key(person);
+        for e in these {
+            let words = String::from_utf8(e.body.clone()).unwrap();
+            eventually!("not read", {
+                let got = episode(&self.s, &key, &e.episode_id).await;
+                (got.contains(&words), format!("{words}: {got}"))
+            });
+        }
+        for e in not {
+            let words = String::from_utf8(e.body.clone()).unwrap();
+            let got = episode(&self.s, &key, &e.episode_id).await;
+            assert!(!got.contains(&words), "read still: {got}");
+        }
+    }
+
+    async fn night(&self) {
+        let step = memstore::server::maintenance::dream_step;
+        step(&self.store, &self.acme, Duration::from_secs(60))
+            .await
+            .unwrap();
+    }
+
+    /// Forgets `note` while `op` on suggestion `id` has read how everything stands and written nothing yet.
+    async fn forget_during(&self, op: &str, id: &str, note: &Episode) -> String {
+        let held = self.dir.path().join("held");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("together"), "").unwrap();
+        tests_ask(&format!("hold_changes={}", held.display()));
+        let forgot = async {
+            while !held.join("together.at").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let ids = std::collections::HashSet::from([note.episode_id.clone()]);
+            let recorded = async {
+                loop {
+                    let vis = self.store.fresh_visibility(&self.acme, MAIN).await.unwrap();
+                    let now = self.store.standing(&self.acme, &vis, &ids).await.unwrap();
+                    if now.now[&note.episode_id].forgot {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                std::fs::remove_file(held.join("together")).unwrap();
+            };
+            tokio::join!(self.forget("bob", note), recorded).0
+        };
+        let both = async { tokio::join!(self.act("bob", op, id), forgot) };
+        let (status, said) = tokio::time::timeout(Duration::from_secs(60), both)
+            .await
+            .unwrap();
+        assert_ne!(status, 200, "{op} landed over a forget");
+        assert!(said.starts_with("forgot"), "{said}");
+        std::fs::remove_file(held.join("together.at")).unwrap();
+        tests_ask("");
+        said
+    }
+}
+
+/// What the test asks of the server's debug build.
+fn tests_ask(more: &str) {
+    // SAFETY: alone in its process.
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", more) };
+}
+
+/// The dream suggests changes to a person's notes, quoting them, and one they apply writes their words into another note.
+/// A note they forget is in none of that any more, whatever became of the suggestion, however far the forget came, and
+/// whatever they do in Review meanwhile. One that only aged out takes the suggestions with it and nothing they kept. And
+/// forgetting a person takes the suggestions made to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_note_is_not_kept_or_given_back_by_a_suggestion_about_it() {
+    if !crate::own_process(
+        "dream_prune::a_forgotten_note_is_not_kept_or_given_back_by_a_suggestion_about_it",
+    ) {
+        return;
+    }
+    let (dir, store, s, issuer) = serve_acme().await;
+    let acme = Scope::org("acme").unwrap();
+    let r = Reviewed {
+        dir,
+        store,
+        s,
+        issuer,
+        acme,
+    };
+
+    // Waiting: gone from Review with the note, and neither applied nor dismissed. Another about other notes stays.
+    let [a, b, c, d] = r
+        .keep(
+            "bob",
+            ["waits zqaa", "waits zqab", "stays zqac", "stays zqad"],
+        )
+        .await;
+    let waits = r.suggest("bob", &[&a, &b], Ok("waits zqam")).await;
+    let other = r.suggest("bob", &[&c, &d], Ok("stays zqan")).await;
+    r.reads("bob", &[&a, &b, &c, &d], &[]).await;
+    assert!(r.lists("bob", &waits).await && r.lists("bob", &other).await);
+    r.forget("bob", &a).await;
+    assert!(!r.lists("bob", &waits).await, "it quotes a forgotten note");
+    assert_ne!(r.act("bob", "apply", &waits).await, 200);
+    r.reads("bob", &[&b], &[&a, &r.own("bob", "waits zqam")])
+        .await;
+
+    // Undone by a person who forgot nothing: every note back. One forgotten since is not.
+    assert_eq!(r.act("bob", "apply", &other).await, 200);
+    assert_eq!(r.act("bob", "undo", &other).await, 200);
+    r.reads("bob", &[&c, &d], &[&r.own("bob", "stays zqan")])
+        .await;
+
+    // Applied: the note it wrote goes, and the other is theirs again. Also what a later suggestion made of that note.
+    let [a, b, c] = r.keep("bob", ["done zqba", "done zqbb", "done zqbc"]).await;
+    let (first, one) = r.applied("bob", &[&a, &b], "done zqbm").await;
+    let (second, two) = r.applied("bob", &[&one, &c], "done zqbn").await;
+    // Stopped before they are deleted, which forgetting it again does.
+    tests_ask("stop_settle=last");
+    let said = r.forget("bob", &a).await;
+    assert!(said.contains("isn't finished"), "{said}");
+    tests_ask("");
+    r.reads("bob", &[], &[&a, &one, &two]).await;
+    r.reads("bob", &[&b, &c], &[]).await;
+    r.forget("bob", &a).await;
+    assert_ne!(r.act("bob", "undo", &first).await, 200);
+    assert_ne!(r.act("bob", "undo", &second).await, 200);
+    r.reads("bob", &[], &[&a, &one, &two]).await;
+
+    // Its person saved the written note again since: that is theirs, and the answer names it.
+    let [a, b] = r.keep("bob", ["again zqca", "again zqcb"]).await;
+    let (id, wrote) = r.applied("bob", &[&a, &b], "again zqcm").await;
+    r.keep("bob", ["again zqcm"]).await;
+    let said = r.forget("bob", &a).await;
+    r.reads("bob", &[&wrote], &[&a, &b]).await;
+    assert!(said.contains(&wrote.episode_id), "{said}");
+    assert!(!r.lists("bob", &id).await);
+
+    // Its person forgot the written note, which said what the others did: none of them comes back.
+    let [a, b] = r.keep("bob", ["whole zqja", "whole zqjb"]).await;
+    let (id, wrote) = r.applied("bob", &[&a, &b], "whole zqjm").await;
+    r.forget("bob", &wrote).await;
+    assert_ne!(r.act("bob", "undo", &id).await, 200);
+    r.reads("bob", &[], &[&a, &b, &wrote]).await;
+
+    // An ending writes no note: the one it ended stays forgotten, and comes back only where it was the newer that went.
+    let [a, b, c, d] = r
+        .keep("bob", ["ends zqda", "ends zqdb", "ends zqdc", "ends zqdd"])
+        .await;
+    let ended = r.suggest("bob", &[&a], Err(&b)).await;
+    let newer = r.suggest("bob", &[&c], Err(&d)).await;
+    assert_eq!(r.act("bob", "apply", &ended).await, 200);
+    assert_eq!(r.act("bob", "apply", &newer).await, 200);
+    r.reads("bob", &[&b, &d], &[&a, &c]).await;
+    r.forget("bob", &a).await;
+    assert_ne!(r.act("bob", "undo", &ended).await, 200);
+    r.forget("bob", &d).await;
+    r.reads("bob", &[&b, &c], &[&a, &d]).await;
+
+    // Stopped right after the forget is recorded, twice: hidden from then on, and the night finishes both.
+    let [a, b, c] = r
+        .keep("bob", ["stops zqea", "stops zqeb", "stops zqec"])
+        .await;
+    let (id, wrote) = r.applied("bob", &[&a, &b, &c], "stops zqem").await;
+    tests_ask("stop_settle=first");
+    for n in [&a, &c] {
+        let said = r.forget("bob", n).await;
+        assert!(said.contains("isn't finished"), "{said}");
+    }
+    tests_ask("");
+    assert!(!r.lists("bob", &id).await);
+    assert_ne!(r.act("bob", "undo", &id).await, 200);
+    r.reads("bob", &[&wrote], &[&a, &b, &c]).await;
+    r.night().await;
+    r.reads("bob", &[&b], &[&a, &c]).await;
+    r.reads("bob", &[], &[&wrote]).await;
+
+    // Forgotten while an Apply, and an Undo, is about to be written: neither lands.
+    let [a, b] = r.keep("bob", ["races zqfa", "races zqfb"]).await;
+    let id = r.suggest("bob", &[&a, &b], Ok("races zqfm")).await;
+    r.reads("bob", &[&a, &b], &[]).await;
+    r.forget_during("apply", &id, &a).await;
+    r.reads("bob", &[&b], &[&a, &r.own("bob", "races zqfm")])
+        .await;
+    let [a, b] = r.keep("bob", ["races zqga", "races zqgb"]).await;
+    let (id, wrote) = r.applied("bob", &[&a, &b], "races zqgm").await;
+    let said = r.forget_during("undo", &id, &a).await;
+    r.reads("bob", &[&b], &[&a, &wrote]).await;
+    assert!(said.contains("is gone too"), "{said}");
+
+    // Deleted by an admin, the written note: as where its person forgot it.
+    let [a, b] = r.keep("bob", ["taken zqla", "taken zqlb"]).await;
+    let (id, wrote) = r.applied("bob", &[&a, &b], "taken zqlm").await;
+    let target = AclTarget::Episode(wrote.episode_id.clone());
+    let deleted = r.store.retract_all(&r.acme, "admin", &[target]).await;
+    assert_eq!(deleted.unwrap(), [wrote.episode_id.as_str()]);
+    r.gone_from_review("bob", &id).await;
+    r.night().await;
+    r.reads("bob", &[], &[&a, &b, &wrote]).await;
+
+    // Past the org's retention, a note was taken away by no one: every suggestion about it goes, and what one did stays,
+    // but for the one that another of its notes, forgotten, takes back.
+    let mut old = ["ages zqka", "ages zqkb"].map(|t| r.own("bob", t));
+    for e in &mut old {
+        e.occurred_at = memstore::now_micros() - 100 * 86_400_000_000;
+    }
+    r.store.commit(&r.acme, "server", &old, &[]).await.unwrap();
+    let [c, d, e, f] = r
+        .keep("bob", ["ages zqkc", "ages zqkd", "ages zqke", "ages zqkf"])
+        .await;
+    let (did, stays) = r.applied("bob", &[&old[0], &c], "ages zqkm").await;
+    let (both, goes) = r.applied("bob", &[&old[1], &d, &e], "ages zqkn").await;
+    let waits = r.suggest("bob", &[&f, &old[0]], Ok("ages zqko")).await;
+    let policy = memstore::retention::Retention::parse(&["mcp:=30d".into()]).unwrap();
+    r.store
+        .set_retention(&r.acme, "admin", &policy)
+        .await
+        .unwrap();
+    for id in [&did, &both, &waits] {
+        r.gone_from_review("bob", id).await;
+    }
+    assert_ne!(r.act("bob", "undo", &did).await, 200);
+    assert_ne!(r.act("bob", "apply", &waits).await, 200);
+    r.forget("bob", &d).await;
+    r.night().await;
+    r.reads("bob", &[&stays, &e, &f], &[&old[0], &old[1], &c, &d, &goes])
+        .await;
+    let now = r.store.current_episodes(&r.acme).await.unwrap();
+    assert!(
+        [&did, &both, &waits]
+            .iter()
+            .all(|id| !now.contains_key(*id))
+    );
+
+    // A purge deletes every suggestion about a forgotten note, and what each wrote (its last letter an m or an n). Not what
+    // a refused commit put, which no reader sees.
+    let operator = |op: &str| json!({"op": op, "org": "acme", "user": "bob@acme.com"});
+    crate::put_long_ago(r.dir.path());
+    admin(&r.s, json!({"op": "purge_retracted", "org": "acme"})).await;
+    for t in ["zqam", "zqbm", "zqbn", "zqem", "zqka", "zqkn", "zqko"] {
+        assert_eq!(files_with(r.dir.path(), t), Vec::<PathBuf>::new(), "{t}");
+    }
+    assert!(
+        !files_with(r.dir.path(), "zqan").is_empty(),
+        "about notes that stand"
+    );
+
+    // A person forgotten: the suggestions made to them too, no one else's; and the night takes one that was left.
+    let [a, b] = r.keep("carol", ["hers zqha", "hers zqhb"]).await;
+    let hers = r.suggest("carol", &[&a, &b], Ok("hers zqhm")).await;
+    admin(&r.s, operator("forget_user")).await;
+    assert_eq!(files_with(r.dir.path(), "zqan"), Vec::<PathBuf>::new());
+    let gone = [r.own("bob", "left zqia"), r.own("bob", "left zqib")];
+    let left = r
+        .suggest("bob", &[&gone[0], &gone[1]], Ok("left zqim"))
+        .await;
+    r.night().await;
+    let now = r.store.current_episodes(&r.acme).await.unwrap();
+    assert!(!now.contains_key(&left) && now.contains_key(&hers));
+    assert!(r.lists("carol", &hers).await);
+}

@@ -118,6 +118,12 @@ pub const ABOUT_SOURCE_TAIL: &str = "memstore:about";
 /// quote a session, so a purge of any of them takes it, as it takes a profile version ([`is_profile_source`]).
 pub const NOTES_DREAM_SOURCE_TAIL: &str = "memstore:dream";
 
+/// The source of the dream's decisions about notes (`memstore::dream_notes`).
+pub const NOTE_REVIEW_SOURCE: &str = "dream:note-review";
+/// The documents of those among them that suggest a change to a person's own notes: each quotes the notes it is about,
+/// and names whose they are (`audience`).
+pub const NOTE_SUGGESTIONS: &str = "dream/notes/own/";
+
 /// The source of the retired counts of how often a lesson was said again (`memstore::advice_recur`). They name
 /// sessions without saying whose, so forgetting anyone deletes them.
 pub const RECURRENCE_SOURCE: &str = "advice:recurrence";
@@ -5200,6 +5206,13 @@ impl Vis {
     /// written again.
     pub fn superseded(&self) -> &HashMap<String, String> {
         &self.superseded
+    }
+
+    /// Whether a delete took `episode` ([`Store::retract_all`], [`Store::release_all`]), which names each one it takes. Not
+    /// one past its retention, nor one only a newer version superseded.
+    pub fn is_deleted(&self, episode: &str) -> bool {
+        self.retraction_targets.contains(&format!("id:{episode}"))
+            || self.released.contains_key(episode)
     }
 
     /// The version of `document` this reader sees at `at` (microseconds since the epoch; `None` is
@@ -16952,7 +16965,28 @@ impl Store {
         if let Err(e) = made {
             self.forgot_all_the_same(scope, &targets, e).await?;
         }
+        self.say_forgot(scope, actor, episode_id).await?;
         Ok(Some(flags))
+    }
+
+    /// Records that the author of `id`, hidden already by something else (a change they applied to their notes), forgot it:
+    /// its ACL being that of a forgotten one, the forget wrote no row, and what hid it would give it back.
+    async fn say_forgot(&self, scope: &Scope, actor: &str, id: &str) -> Result<()> {
+        let ids = HashSet::from([id.to_string()]);
+        let vis = self.visibility(scope, MAIN).await?;
+        let said = |s: Option<&NoteState>| s.is_none_or(|s| s.forgot);
+        if said(self.standing(scope, &vis, &ids).await?.now.get(id)) {
+            return Ok(());
+        }
+        let (_, mut now) = self.standing_now(scope, &ids).await?;
+        let Some(e) = now.remove(id).filter(|s| !s.forgot) else {
+            return Ok(());
+        };
+        let table = self.rows(&scope.namespace(), EPISODES).await?.table;
+        let e = under(e.episode, &[FORGOTTEN.to_string()]);
+        let eps = with_bodies(&table, &[e]).await?;
+        self.commit_why(scope, actor, &eps, Why::Forgot).await?;
+        Ok(())
     }
 
     /// Whether a forget of the episodes `targets` name, whose commits failed with `e`, was made all the same, asked of
@@ -17332,27 +17366,16 @@ impl Store {
         changes: &[AclChange],
     ) -> Result<Vec<String>> {
         let _losing = Losing::of(scope.namespace());
-        let ns = scope.namespace();
         anyhow::ensure!(changes.len() <= 500, "more changes than one commit holds");
-        {
-            let mut sent = self.sent_here.lock().unwrap();
-            for c in changes {
-                sent.rows.remove(&(ns.clone(), c.id.clone()));
-            }
-        }
-        let vis = self.fresh_visibility(scope, MAIN).await?;
-        // Read from the catalog once the state is made, so they hold every commit it does. The rows held here may be of
-        // an earlier snapshot: what a commit the state holds wrote would then be neither read nor, as the state holds
-        // it, found when this one lands.
-        let (rows, seen) = (self.side_rows_now(&ns, EPISODES).await?, vis.clone());
-        let mut now = crate::cpu::run(move || newest_episodes(&rows, &seen)).await;
+        let ids = changes.iter().map(|c| c.id.clone()).collect();
+        let (vis, mut now) = self.standing_now(scope, &ids).await?;
         let (mut todo, mut records) = (vec![], vec![]);
         for c in changes {
             anyhow::ensure!(!c.to.is_empty(), "an episode needs at least one ACL entry");
-            let Some(e) = now.remove(&c.id).filter(|e| e.acl == c.from) else {
+            let Some(e) = now.remove(&c.id).filter(|s| s.episode.acl == c.from) else {
                 continue;
             };
-            let e = under(e, &c.to);
+            let e = under(e.episode, &c.to);
             // Its record ranks as it does: past the record of what it replaces.
             records.push(Episode {
                 recorded_at: e.recorded_at,
@@ -17364,13 +17387,99 @@ impl Store {
             return Ok(vec![]);
         }
         let ids = todo.iter().map(|e| e.episode_id.clone()).collect();
-        let table = self.rows(&ns, EPISODES).await?.table;
-        let bodies = with_bodies(&table, &todo).await;
+        self.commit_unchanged(scope, actor, vis, &todo, records)
+            .await?;
+        Ok(ids)
+    }
+
+    /// Gives each of `changes` (its id, its ACL as the caller read it, and the one it gets) and commits `with` beside them,
+    /// in one commit or not at all: [`ChangedSince`] where one is no longer under the ACL the caller read, where its author
+    /// forgot it or one of `with` ([`NoteState::forgot`]), or where another commit, on any server, writes or takes away one
+    /// of them before this lands. So what a person forgets is never given back by a change that was read before.
+    pub async fn change_acls_together(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        changes: &[(String, Vec<String>, Vec<String>)],
+        with: &[Episode],
+    ) -> Result<()> {
+        episode_types::check_stored(with)?;
+        let _losing = Losing::of(scope.namespace());
+        let named = changes.iter().map(|c| &c.0);
+        let ids = named.chain(with.iter().map(|e| &e.episode_id));
+        let (vis, mut now) = self.standing_now(scope, &ids.cloned().collect()).await?;
+        #[cfg(debug_assertions)]
+        held("hold_changes", "together").await;
+        let mut todo = vec![];
+        for (id, from, to) in changes {
+            anyhow::ensure!(!to.is_empty(), "an episode needs at least one ACL entry");
+            let read = now.remove(id).filter(|s| s.episode.acl == *from);
+            let e = read.filter(|s| !s.forgot).ok_or(ChangedSince)?.episode;
+            todo.push(under(e, to));
+        }
+        let mut new = with.to_vec();
+        for e in &mut new {
+            // One that stands already is written again past the row it has.
+            if let Some(was) = now.get(&e.episode_id) {
+                anyhow::ensure!(!was.forgot, ChangedSince);
+                e.recorded_at = under(was.episode.clone(), &e.acl).recorded_at;
+            }
+        }
+        self.commit_unchanged(scope, actor, vis, &todo, new).await?;
+        self.content_written(scope);
+        Ok(())
+    }
+
+    /// Main's state as the tables are now, and how each of `ids` stands in it. The rows are read once the state is made, so
+    /// they hold every commit it does. Those held here may be of an earlier snapshot: what a commit the state holds wrote
+    /// would then be neither read nor, as the state holds it, found when a commit worked out from this lands.
+    async fn standing_now(
+        &self,
+        scope: &Scope,
+        ids: &HashSet<String>,
+    ) -> Result<(Arc<Vis>, HashMap<String, NoteState>)> {
+        let ns = scope.namespace();
+        {
+            let mut sent = self.sent_here.lock().unwrap();
+            for id in ids {
+                sent.rows.remove(&(ns.clone(), id.clone()));
+            }
+        }
+        let vis = self.fresh_visibility(scope, MAIN).await?;
+        let rows = self.side_rows_now(&ns, EPISODES).await?;
+        let (seen, ids) = (vis.clone(), ids.clone());
+        let now = crate::cpu::run(move || standing(&rows, &seen, &ids)).await;
+        Ok((vis, now?.now))
+    }
+
+    /// How each of `ids` stands on main as `vis` sees it.
+    pub async fn standing(
+        &self,
+        scope: &Scope,
+        vis: &Vis,
+        ids: &HashSet<String>,
+    ) -> Result<NoteStates> {
+        let rows = self.rows(&scope.namespace(), EPISODES).await?.rows;
+        standing(&rows, vis, ids)
+    }
+
+    /// Commits `todo` (stored episodes, no bodies, under the ACL each gets) and `new`, only where nothing `vis` doesn't hold
+    /// wrote or took away one of them, or a version of a document one is a version of ([`ChangedSince`]).
+    async fn commit_unchanged(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        vis: Arc<Vis>,
+        todo: &[Episode],
+        new: Vec<Episode>,
+    ) -> Result<()> {
+        let table = self.rows(&scope.namespace(), EPISODES).await?.table;
+        let bodies = with_bodies(&table, todo).await;
         let mut eps = bodies.map_err(|e| match retry::is_swept(&e) {
             true => e.context(Unwritable),
             false => e,
         })?;
-        eps.extend(records);
+        eps.extend(new);
         validate_write(&eps, &[]).context(Unwritable)?;
         let arrived = Some(Arrival::of(Since::Unchanged(vis)));
         self.commit_shared_full(
@@ -17387,7 +17496,7 @@ impl Store {
             Why::Unsaid,
         )
         .await?;
-        Ok(ids)
+        Ok(())
     }
 
     /// Takes the records of the engine's queues ([`ENGINE_QUEUES`]) that `targets` name off their queue once done:
@@ -22669,6 +22778,107 @@ pub(crate) fn body_path(episodes: &Table, episode_id: &str) -> String {
         episodes.metadata().location().trim_end_matches('/'),
         episode_id
     )
+}
+
+/// Waits at `point` while a test holds it: while that file is in the directory `AMPUP_MEMORY_TEST` gives as `key`.
+/// `<point>.at` there says that something waits. Where the file says `stop`, what waits ends there, as a server's stop ends
+/// it. Debug builds only.
+#[cfg(debug_assertions)]
+pub async fn held(key: &str, point: &str) {
+    let Some(dir) = crate::settings::test(key) else {
+        return;
+    };
+    let at = std::path::Path::new(&dir).join(point);
+    while at.exists() {
+        std::fs::write(at.with_extension("at"), "").expect("the directory a test holds it by");
+        let stop = std::fs::read(&at).is_ok_and(|b| b == b"stop");
+        assert!(!stop, "stopped at {point}, as the test asks");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// An episode as its newest committed row has it ([`Store::standing`]).
+#[derive(Clone, Debug)]
+pub struct NoteState {
+    /// No body.
+    pub episode: Episode,
+    /// Whether its author forgot it ([`Store::forget_with`]), rather than something else that hid it.
+    pub forgot: bool,
+}
+
+/// How some episodes stand ([`Store::standing`]).
+#[derive(Default)]
+pub struct NoteStates {
+    /// Those main holds. One that was deleted, aged out, or never was, isn't here.
+    pub now: HashMap<String, NoteState>,
+    /// Those that only aged out: past the scope's retention, their row still stored or purged since. Nobody took them away:
+    /// one its author forgot, or a delete took, before or after, isn't here.
+    pub aged: HashSet<String>,
+}
+
+/// How each of `ids` stands among the episodes table's `rows`, as `vis` sees them ([`Store::standing`]).
+fn standing(rows: &[RecordBatch], vis: &Vis, ids: &HashSet<String>) -> Result<NoteStates> {
+    let mut theirs = vec![];
+    // Those with a row, and those a delete of their source took.
+    let (mut stored, mut taken) = (HashSet::new(), HashSet::new());
+    // When each last changed, and whether a forget did it: of rows of one time, any.
+    let mut last: HashMap<String, (i64, bool)> = HashMap::new();
+    for b in rows {
+        let id = string_column(b, "episode_id");
+        let mask: arrow_array::BooleanArray = (0..b.num_rows())
+            .map(|i| Some(ids.contains(id.value(i))))
+            .collect();
+        if mask.true_count() == 0 {
+            continue;
+        }
+        let b = arrow_select::filter::filter_record_batch(b, &mask)?;
+        let (commit, id, source) = (
+            string_column(&b, "commit_id"),
+            string_column(&b, "episode_id"),
+            string_column(&b, "source"),
+        );
+        let at = timestamps(&b, "recorded_at");
+        let erased: HashSet<usize> = offboard::forgotten::erased(&b).collect();
+        for (i, at) in at.iter().enumerate() {
+            stored.insert(id.value(i).to_string());
+            if !vis.committed.contains(commit.value(i)) {
+                continue;
+            }
+            let deleted = vis.source_deletes.get(source.value(i));
+            if deleted.is_some_and(|until| at.is_none_or(|at| at <= *until)) {
+                taken.insert(id.value(i).to_string());
+            }
+            let now = (
+                at.unwrap_or(i64::MIN),
+                commit.value(i).starts_with(FORGOT) || erased.contains(&i),
+            );
+            let was = last.entry(id.value(i).to_string()).or_insert(now);
+            if (now.0, now.1) > (was.0, was.1) {
+                *was = now;
+            }
+        }
+        theirs.push(b);
+    }
+    let newest = newest_episodes(&theirs, vis).into_iter();
+    let now: HashMap<String, NoteState> = newest
+        .map(|(id, episode)| {
+            let forgot = last.get(&id).is_some_and(|l| l.1);
+            (id, NoteState { episode, forgot })
+        })
+        .collect();
+    // Nothing else takes an episode out of the state: a delete names each one it takes.
+    let (past, _) = expired(&theirs, &vis.retention, now_micros());
+    let only_aged = |id: &&String| {
+        let purged = !stored.contains(*id);
+        let kept_until_then = past.contains(*id) && last.get(*id).is_some_and(|l| !l.1);
+        !now.contains_key(*id)
+            && (purged || kept_until_then)
+            && !taken.contains(*id)
+            && !vis.is_deleted(id)
+            && !vis.superseded.contains_key(*id)
+    };
+    let aged = ids.iter().filter(only_aged).cloned().collect();
+    Ok(NoteStates { now, aged })
 }
 
 /// Each committed, unretracted episode's newest row among the episodes table's `rows`, as `vis` sees them

@@ -21,6 +21,12 @@
 //! **Words.** A note it writes in place of others uses only words of the notes it replaces ([`own_words`]), and an
 //! item it rewrites only words of its note and the rules: a suggestion never brings in a detail of its own.
 //!
+//! **A note forgotten.** A suggestion holds the words of the notes it is about, and an applied one wrote them into another.
+//! From the moment a person forgets such a note, or it is deleted, the suggestion is shown to no one and can't be acted on
+//! ([`resting_on_gone`]). The forget then takes back what it did without that note, and deletes it ([`settle`]); what a
+//! forget that stopped left, each night does, on every scope, whether or not this step runs there. A note past its org's
+//! retention was taken away by no one: a suggestion about it goes the same way, and what applying it did stays.
+//!
 //! **When.** In the dream's step, once a night as the dream's gate counts nights, and only over what changed since it
 //! last looked ([`RECORD`]: a fingerprint per person and each task note's version, with [`VERSION`], so a changed
 //! prompt reads everything again). A suggestion made once (by its notes) is never made again, applied, dismissed or
@@ -35,15 +41,17 @@ use serde_json::{Value, json};
 
 use crate::extract::Extractor;
 use crate::keep::checked;
-use crate::{AclTarget, Episode, FORGOTTEN, Scope, Store};
+use crate::{
+    AclTarget, ChangedSince, Episode, FORGOTTEN, NoteState, NoteStates, Scope, Store, Vis,
+};
 
 /// Who the step's records and writes are by.
 pub const ACTOR: &str = "memstore:dream-notes";
 /// The source of its decisions' records: a dream's, apart from every dreamer of facts ([`crate::dream::pass_actor`])
 /// and from the retired notes dream's reserved names ([`crate::notes_dream`]).
-pub const SOURCE: &str = "dream:note-review";
+pub const SOURCE: &str = crate::NOTE_REVIEW_SOURCE;
 /// Where a suggestion about a person's own notes is recorded, `dream/notes/own/<hash of the notes>`.
-pub const OWN: &str = "dream/notes/own/";
+pub const OWN: &str = crate::NOTE_SUGGESTIONS;
 /// Where a change to a team task note is recorded, `dream/notes/task/<key>/<version it changed>`.
 pub const TASK: &str = "dream/notes/task/";
 /// Where the note an applied suggestion wrote is filed, `dream/notes/written/<decision>`, so Undo finds it.
@@ -456,6 +464,15 @@ async fn own_step(
         }
         seen.people.insert(who, fp);
     }
+    // A note may have been forgotten while the model read it.
+    let bodies: Vec<Value> = (eps.iter())
+        .map(|e| serde_json::from_slice(&e.body).unwrap_or_default())
+        .collect();
+    let vis = store.fresh_visibility(scope, crate::MAIN).await?;
+    let ids = eps.iter().map(|e| e.episode_id.as_str());
+    let gone = resting_on_gone(store, scope, &vis, ids.zip(&bodies)).await?;
+    r.suggested -= gone.len();
+    eps.retain(|e| !gone.contains(&e.episode_id));
     if !eps.is_empty() {
         store.commit(scope, ACTOR, &eps, &[]).await?;
     }
@@ -749,100 +766,430 @@ async fn task_step(
     Ok(())
 }
 
+/// The ids in `body`'s `notes`: what a suggestion merges, ends or rewrites.
+fn notes_of(body: &Value) -> impl Iterator<Item = &str> {
+    let notes = body["notes"].as_array().into_iter().flatten();
+    notes.filter_map(Value::as_str)
+}
+
+/// The notes a suggestion quotes: those it is about, and the one that replaced them.
+fn quoted(body: &Value) -> impl Iterator<Item = &str> {
+    notes_of(body).chain(body["by"].as_str())
+}
+
+/// The id of the note suggestion `decision` wrote, or would.
+fn writes(decision: &str, body: &Value) -> Option<String> {
+    let note = note_of(decision, body).ok().flatten();
+    note.map(|e| e.episode_id)
+}
+
+/// The note suggestion `decision` writes once applied, as `body` says it. None for an ending, which writes none.
+fn note_of(decision: &str, body: &Value) -> Result<Option<Episode>> {
+    let Some(text) = body["text"].as_str() else {
+        return Ok(None);
+    };
+    let audience = body["audience"].as_str().context("no audience")?;
+    let source = body["source"].as_str().context("no source")?;
+    let mut e = Episode::sourced(source, text.as_bytes(), &[audience])
+        .version_of(&format!("{WRITTEN}{decision}"));
+    e.occurred_at = crate::now_micros();
+    Ok(Some(e))
+}
+
+/// Whether someone took note `id` away: its author forgot it, or it was deleted. Not one that only aged out
+/// ([`NoteStates::aged`]), nor one that a newer version replaced or a suggestion took out of what they are handed.
+fn is_gone(of: &NoteStates, vis: &Vis, id: &str) -> bool {
+    match of.now.get(id) {
+        Some(s) => s.forgot,
+        None => !of.aged.contains(id) && !vis.superseded().contains_key(id),
+    }
+}
+
+/// Whether someone took away the note a suggestion wrote. One that isn't there may never have been: not applied yet.
+fn written_gone(of: &NoteStates, vis: &Vis, id: &str) -> bool {
+    of.now.get(id).map_or(vis.is_deleted(id), |s| s.forgot)
+}
+
+/// Which of `suggestions` (id, body) hold the words of a note that is gone ([`is_gone`]) or aged out, or of one they wrote
+/// that is gone: shown to no one, and none may be applied, dismissed or undone.
+pub async fn resting_on_gone<'a>(
+    store: &Store,
+    scope: &Scope,
+    vis: &Vis,
+    suggestions: impl Iterator<Item = (&'a str, &'a Value)>,
+) -> Result<HashSet<String>> {
+    let of: Vec<(&str, &Value, Option<String>)> = suggestions
+        .map(|(id, body)| (id, body, writes(id, body)))
+        .collect();
+    if of.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids = (of.iter())
+        .flat_map(|(_, b, w)| quoted(b).chain(w.as_deref()))
+        .map(String::from)
+        .collect();
+    let now = store.standing(scope, vis, &ids).await?;
+    Ok(of
+        .into_iter()
+        .filter(|(_, b, w)| {
+            quoted(b).any(|n| now.aged.contains(n) || is_gone(&now, vis, n))
+                || w.as_ref().is_some_and(|w| written_gone(&now, vis, w))
+        })
+        .map(|(id, _, _)| id.to_string())
+        .collect())
+}
+
+/// What [`settle`] did.
+#[derive(Default, Debug)]
+pub struct Settled {
+    /// Suggestions deleted.
+    pub suggestions: usize,
+    /// The notes applied suggestions wrote that were taken out with them.
+    pub written: BTreeSet<String>,
+    /// The notes those had taken in that are their person's again.
+    pub back: BTreeSet<String>,
+    /// The notes they wrote that their person changed since: left as they are.
+    pub left: BTreeSet<String>,
+}
+
+/// One suggestion about a person's own notes, as [`settle`] reads it.
+struct Own {
+    id: String,
+    acl: Vec<String>,
+    audience: String,
+    body: Value,
+    /// The note it wrote, or would: not one of those it is about, whose words it may keep as they were.
+    writes: Option<String>,
+}
+
+impl Own {
+    /// Whether the note it wrote is as applying it left it, or as something took it out since: under its own document, for
+    /// its person alone. One its person saved again or shared is theirs.
+    fn as_written(&self, s: &NoteState) -> bool {
+        let document = s
+            .episode
+            .document
+            .as_deref()
+            .and_then(|d| d.strip_prefix(WRITTEN));
+        document == Some(self.id.as_str())
+            && (s.episode.acl == [self.audience.as_str()] || hidden(&s.episode.acl))
+    }
+}
+
+fn hidden(acl: &[String]) -> bool {
+    !acl.is_empty() && acl.iter().all(|a| a == FORGOTTEN)
+}
+
+/// How many times what another commit changed first is read and worked out again.
+const TRIES: usize = 5;
+
+/// Finishes what forgetting or deleting a note leaves of the suggestions about it in `scope` ([`resting_on_gone`]). An
+/// applied one is taken back without that note: the note it wrote goes, with what later suggestions made of that one, and
+/// the others it took in are their person's again, but for those forgotten too. A note it wrote that its person forgot, or
+/// changed since, stands for the others: they stay out. One about a note that only aged out is deleted, and nothing it did
+/// is taken back, unless another note it is about, or the one it wrote, is gone too. Then the suggestions and the notes they wrote are deleted, the
+/// text at the next purge. In that order, so one that stops midway is found again by the next. Where this server knows of no
+/// suggestion, that is all it reads: one another server made a moment ago is shown to no one all the same, and is found by
+/// the next.
+///
+/// `person`: theirs alone, as what it did is told to them. `one_caller`: as [`crate::profile::forgotten`] takes it.
+pub async fn settle(
+    store: &Store,
+    scope: &Scope,
+    person: Option<&str>,
+    one_caller: bool,
+) -> Result<Settled> {
+    let mut done = Settled::default();
+    let vis = store.visibility(scope, crate::MAIN).await?;
+    if suggestions_in(store, scope, &vis).await?.is_empty() {
+        return Ok(done);
+    }
+    for _ in 0..TRIES {
+        match settle_once(store, scope, person, one_caller, &mut done).await {
+            Err(e) if e.is::<ChangedSince>() => continue,
+            Err(e) => return Err(e),
+            Ok(()) => return Ok(done),
+        }
+    }
+    anyhow::bail!("the notes keep changing")
+}
+
+/// The suggestions about people's own notes that `vis` of `scope` holds, by id.
+async fn suggestions_in(
+    store: &Store,
+    scope: &Scope,
+    vis: &Vis,
+) -> Result<HashMap<String, Episode>> {
+    let own =
+        |source: &str, d: Option<&str>| source == SOURCE && d.is_some_and(|d| d.starts_with(OWN));
+    store.current_episodes_seen_where(scope, vis, own).await
+}
+
+async fn settle_once(
+    store: &Store,
+    scope: &Scope,
+    person: Option<&str>,
+    one_caller: bool,
+    done: &mut Settled,
+) -> Result<()> {
+    let vis = store.fresh_visibility(scope, crate::MAIN).await?;
+    let records = suggestions_in(store, scope, &vis).await?;
+    if records.is_empty() {
+        return Ok(());
+    }
+    let ids = records.keys().cloned().collect();
+    let bodies = crate::server::dream_review::held_bodies(store, scope, ids).await?;
+    let mut all: Vec<Own> = vec![];
+    for (id, e) in records {
+        let body = bodies.get(&id).and_then(|b| serde_json::from_slice(b).ok());
+        let Some(body): Option<Value> = body else {
+            continue;
+        };
+        let Some(audience) = body["audience"].as_str().map(String::from) else {
+            continue;
+        };
+        let whose = audience.strip_prefix("user:").map(crate::auth::norm_id);
+        if person.is_some_and(|p| whose != Some(crate::auth::norm_id(p))) {
+            continue;
+        }
+        all.push(Own {
+            writes: writes(&id, &body).filter(|w| !notes_of(&body).any(|n| n == w)),
+            acl: e.acl,
+            id,
+            audience,
+            body,
+        });
+    }
+    let ids = (all.iter())
+        .flat_map(|o| quoted(&o.body).chain(o.writes.as_deref()))
+        .map(String::from)
+        .collect();
+    let now = store.standing(scope, &vis, &ids).await?;
+    let mut gone: HashSet<&str> = (all.iter())
+        .flat_map(|o| quoted(&o.body))
+        .filter(|n| is_gone(&now, &vis, n))
+        .collect();
+    let written = all.iter().filter_map(|o| o.writes.as_deref());
+    gone.extend(written.filter(|w| written_gone(&now, &vis, w)));
+    // A note one of them wrote may be what another is about: found in rounds, until no more is.
+    let mut goes: Vec<&Own> = vec![];
+    loop {
+        let more: Vec<&Own> = (all.iter())
+            .filter(|o| !goes.iter().any(|g| g.id == o.id))
+            .filter(|o| (quoted(&o.body).chain(o.writes.as_deref())).any(|n| gone.contains(n)))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        for o in more {
+            goes.push(o);
+            let theirs = o
+                .writes
+                .as_deref()
+                .zip(o.writes.as_ref().and_then(|w| now.now.get(w)));
+            if let Some((w, s)) = theirs
+                && o.as_written(s)
+            {
+                gone.insert(w);
+            }
+        }
+    }
+    // About a note that only aged out: what applying it did stays.
+    let lapsed: Vec<&Own> = (all.iter())
+        .filter(|o| !goes.iter().any(|g| g.id == o.id))
+        .filter(|o| quoted(&o.body).any(|n| now.aged.contains(n)))
+        .collect();
+    if goes.is_empty() && lapsed.is_empty() {
+        return Ok(());
+    }
+    let standing: HashSet<&str> = (all.iter())
+        .filter(|o| o.acl == [o.audience.as_str()] && !goes.iter().any(|g| g.id == o.id))
+        .flat_map(|o| notes_of(&o.body))
+        .collect();
+    #[cfg(debug_assertions)]
+    if crate::settings::test("stop_settle").is_some_and(|w| w == "first") {
+        anyhow::bail!("stopped before anything was taken back (stop_settle)");
+    }
+    let no_one = vec![FORGOTTEN.to_string()];
+    let (mut written, mut suggestions) = (vec![], vec![]);
+    for o in &goes {
+        let theirs = vec![o.audience.clone()];
+        let mut changes = vec![];
+        let wrote = o.writes.as_ref().and_then(|w| now.now.get(w));
+        let live = wrote.is_some_and(|s| !hidden(&s.episode.acl));
+        let applied = o.acl == theirs || live;
+        // Whether the others stay out of what they are handed: the note that holds them stays, or was forgotten itself.
+        let deleted = o.writes.as_ref().is_some_and(|w| vis.is_deleted(w));
+        let mut stay = wrote.is_none() && deleted;
+        if let Some(s) = wrote {
+            let id = s.episode.episode_id.clone();
+            match o.as_written(s) {
+                _ if s.forgot => stay = true,
+                true => {
+                    if live {
+                        changes.push((id.clone(), theirs.clone(), no_one.clone()));
+                        done.written.insert(id.clone());
+                    }
+                    written.push(AclTarget::Episode(id));
+                }
+                false => {
+                    stay = true;
+                    if live {
+                        done.left.insert(id);
+                    }
+                }
+            }
+        }
+        let mut back = vec![];
+        for n in notes_of(&o.body).filter(|n| applied && !stay && !gone.contains(n)) {
+            if now.now.get(n).is_some_and(|s| hidden(&s.episode.acl)) && !standing.contains(n) {
+                changes.push((n.to_string(), no_one.clone(), theirs.clone()));
+                back.push(n.to_string());
+            }
+        }
+        if !hidden(&o.acl) {
+            changes.push((o.id.clone(), o.acl.clone(), no_one.clone()));
+        }
+        if !changes.is_empty() {
+            store
+                .change_acls_together(scope, ACTOR, &changes, &[])
+                .await?;
+            done.back.extend(back);
+        }
+        // Before what they came from is deleted, which nothing would lead back to.
+        if let Some(w) = o.writes.as_ref().filter(|w| gone.contains(w.as_str()))
+            && let Some(person) = o.audience.strip_prefix("user:")
+        {
+            crate::profile::forgotten(store, scope, person, one_caller, w).await?;
+        }
+        suggestions.push(AclTarget::Episode(o.id.clone()));
+    }
+    for o in &lapsed {
+        // Undone: the note it wrote, which no one reads, holds the words of the one that aged out.
+        if let Some(s) = o.writes.as_ref().and_then(|w| now.now.get(w))
+            && !s.forgot
+            && hidden(&s.episode.acl)
+            && o.as_written(s)
+        {
+            written.push(AclTarget::Episode(s.episode.episode_id.clone()));
+        }
+        suggestions.push(AclTarget::Episode(o.id.clone()));
+    }
+    #[cfg(debug_assertions)]
+    if crate::settings::test("stop_settle").is_some_and(|w| w == "last") {
+        anyhow::bail!("stopped before the suggestions were deleted (stop_settle)");
+    }
+    // The person may save the words of a note it wrote again, as their own. The suggestions go last: they lead back here.
+    store.release_all(scope, ACTOR, &written).await?;
+    store.retract_all(scope, ACTOR, &suggestions).await?;
+    let both = goes.iter().chain(&lapsed);
+    crate::server::dream_review::let_go(scope, both.map(|o| o.id.as_str()));
+    for t in written.iter().chain(&suggestions) {
+        if let AclTarget::Episode(id) = t
+            && let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", id).await
+        {
+            eprintln!("training log: not purged of episode {id}: {e:#}");
+        }
+    }
+    done.suggestions += suggestions.len();
+    crate::kept_answers::changed(&scope.namespace(), "suggestions about notes deleted");
+    eprintln!(
+        "dream notes {scope}: {} suggestions about a note that is gone deleted",
+        suggestions.len()
+    );
+    Ok(())
+}
+
 /// Applies a suggestion about a person's own notes, `body` its record's, as `by` (the person): the note it writes,
-/// theirs alone and filed where the first of the old ones was, and the old ones taken out of what they are handed
-/// (their ACL to no one: kept, restorable).
+/// theirs alone and filed where the first of the old ones was, the old ones taken out of what they are handed
+/// (their ACL to no one: kept, restorable), and the suggestion theirs, with its `review`. In one commit, only where the
+/// suggestion is still under `from` and nothing it changes was changed since, a note forgotten meanwhile among them
+/// ([`ChangedSince`]).
 pub async fn apply_own(
     store: &Store,
     scope: &Scope,
     by: &str,
-    decision: &str,
+    (decision, from): (&str, Vec<String>),
     body: &Value,
+    review: Episode,
 ) -> Result<()> {
-    let audience = body["audience"].as_str().context("no audience")?;
+    let audience = vec![
+        body["audience"]
+            .as_str()
+            .context("no audience")?
+            .to_string(),
+    ];
     // A note whose words the merge kept as they are is that note itself (an episode's id is its source and words):
     // it stays, and only the others go.
-    let mut kept = None;
-    if let Some(text) = body["text"].as_str() {
-        let source = body["source"].as_str().context("no source")?;
-        let mut e = Episode::sourced(source, text.as_bytes(), &[audience])
-            .version_of(&format!("{WRITTEN}{decision}"));
-        e.occurred_at = crate::now_micros();
-        let same = body["notes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|n| n.as_str() == Some(e.episode_id.as_str()));
-        kept = Some(e.episode_id.clone());
-        if !same {
-            store.commit(scope, by, &[e], &[]).await?;
+    let written = note_of(decision, body)?;
+    let kept = written.as_ref().map(|e| e.episode_id.clone());
+    let now = standing_notes(store, scope, decision, body).await?;
+    let no_one = vec![FORGOTTEN.to_string()];
+    let mut changes = vec![(decision.to_string(), from, audience)];
+    for n in notes_of(body).filter(|n| Some(*n) != kept.as_deref()) {
+        if let Some(s) = now.get(n).filter(|s| !hidden(&s.episode.acl)) {
+            changes.push((n.to_string(), s.episode.acl.clone(), no_one.clone()));
         }
     }
-    for id in body["notes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|id| Some(*id) != kept.as_deref())
-    {
-        store
-            .change_acl(
-                scope,
-                by,
-                &AclTarget::Episode(id.to_string()),
-                &[FORGOTTEN.to_string()],
-            )
-            .await?;
-    }
-    Ok(())
+    let same = notes_of(body).any(|n| Some(n) == kept.as_deref());
+    let with: Vec<Episode> = (written.filter(|_| !same).into_iter())
+        .chain([review])
+        .collect();
+    store.change_acls_together(scope, by, &changes, &with).await
 }
 
-/// Takes back [`apply_own`]: the old notes theirs again, the one it wrote taken out.
+/// Takes back [`apply_own`] in one commit, with its `review`: the old notes theirs again, the one it wrote taken out.
 pub async fn undo_own(
     store: &Store,
     scope: &Scope,
     by: &str,
-    decision: &str,
+    (decision, from): (&str, Vec<String>),
     body: &Value,
+    review: Episode,
 ) -> Result<()> {
-    let audience = body["audience"].as_str().context("no audience")?;
-    for id in body["notes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        store
-            .change_acl(
-                scope,
-                by,
-                &AclTarget::Episode(id.to_string()),
-                &[audience.to_string()],
-            )
-            .await?;
+    let audience = vec![
+        body["audience"]
+            .as_str()
+            .context("no audience")?
+            .to_string(),
+    ];
+    let now = standing_notes(store, scope, decision, body).await?;
+    let no_one = vec![FORGOTTEN.to_string()];
+    let mut changes = vec![(decision.to_string(), from, no_one.clone())];
+    for n in notes_of(body) {
+        if let Some(s) = now.get(n).filter(|s| s.episode.acl != audience) {
+            changes.push((n.to_string(), s.episode.acl.clone(), audience.clone()));
+        }
     }
     let doc = format!("{WRITTEN}{decision}");
-    let written: Vec<String> = store
-        .current_episodes(scope)
-        .await?
-        .into_values()
-        .filter(|e| e.document.as_deref() == Some(doc.as_str()))
-        .map(|e| e.episode_id)
-        // One of the old notes, kept as it was by the merge, stays theirs.
-        .filter(|id| {
-            !body["notes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|n| n.as_str() == Some(id.as_str()))
-        })
-        .collect();
-    for id in written {
-        store
-            .change_acl(scope, by, &AclTarget::Episode(id), &[FORGOTTEN.to_string()])
-            .await?;
+    // One of the old notes, kept as it was by the merge, stays theirs.
+    let written = writes(decision, body);
+    if let Some(w) = written.filter(|w| !notes_of(body).any(|n| n == w))
+        && let Some(s) = now.get(&w).filter(|s| !hidden(&s.episode.acl))
+        && s.episode.document.as_deref() == Some(doc.as_str())
+    {
+        changes.push((w, s.episode.acl.clone(), no_one));
     }
-    Ok(())
+    store
+        .change_acls_together(scope, by, &changes, &[review])
+        .await
+}
+
+/// How the notes of a suggestion about to be applied or undone stand now, and the one it writes: [`ChangedSince`] where
+/// one of them is gone ([`resting_on_gone`]).
+async fn standing_notes(
+    store: &Store,
+    scope: &Scope,
+    decision: &str,
+    body: &Value,
+) -> Result<HashMap<String, NoteState>> {
+    let vis = store.fresh_visibility(scope, crate::MAIN).await?;
+    let one = std::iter::once((decision, body));
+    let gone = resting_on_gone(store, scope, &vis, one).await?;
+    anyhow::ensure!(gone.is_empty(), ChangedSince);
+    let written = writes(decision, body);
+    let ids = quoted(body).map(String::from).chain(written).collect();
+    Ok(store.standing(scope, &vis, &ids).await?.now)
 }
 
 /// Applies a change to a task note that waited for a person (`body` its record's), as `by`: the note's text after

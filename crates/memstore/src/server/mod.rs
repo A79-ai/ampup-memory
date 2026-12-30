@@ -26294,6 +26294,10 @@ async fn forget(
                  done yet. Forget it again: that is safe, and finishes it"
             ))
         };
+        // First what the dream made of it, which others words of it may still be read in.
+        let settled = crate::dream_notes::settle(store, scope, Some(me), state.fixed()).await;
+        let settled = settled.map_err(unfinished)?;
+        crate::phases::mark("forget: suggestions");
         let rest = crate::sessions::forget_rest(store, scope, episode_id, me).await;
         rest.map_err(unfinished)?;
         crate::phases::mark("forget: the rest of its session");
@@ -26349,6 +26353,19 @@ async fn forget(
                 if n == 1 { "s" } else { "" },
                 if n == 1 { "s" } else { "" },
                 if n == 1 { "it" } else { "them" },
+            );
+        }
+        if !settled.written.is_empty() {
+            said += ". A suggestion you applied had put its words in another note of yours: that note is gone too";
+        }
+        match settled.back.len() {
+            0 => {}
+            1 => said += ". The other note it had put aside is yours again",
+            n => said += &format!(". The {n} other notes it had put aside are yours again"),
+        }
+        for id in &settled.left {
+            said += &format!(
+                ". Note {id} was made from it and changed since, so it stays: forget it too if it should go"
             );
         }
         if note.into_inner().unwrap() {
