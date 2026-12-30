@@ -546,16 +546,7 @@ pub(crate) async fn replayed(backend: &str, model: &str, body: &str) -> Option<S
 /// a server's stop ends it. Debug builds only.
 #[cfg(debug_assertions)]
 pub(crate) async fn held(point: &str) {
-    let Some(dir) = crate::settings::test("train_log_hold") else {
-        return;
-    };
-    let at = std::path::Path::new(&dir).join(point);
-    while at.exists() {
-        std::fs::write(at.with_extension("at"), "").expect("the directory a test holds the log by");
-        let stop = std::fs::read(&at).is_ok_and(|b| b == b"stop");
-        assert!(!stop, "stopped at {point}, as the test asks");
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    memstore_core::held("train_log_hold", point).await;
 }
 
 /// Logs one call made inside a [`Ctx`]; one made outside any isn't logged.

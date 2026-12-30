@@ -3165,6 +3165,7 @@ impl Store {
         let (mut theirs_ids, mut others) = (HashSet::new(), HashSet::new());
         // The retired recurrence counts, which may name their sessions: gone whoever is forgotten.
         let mut counts = HashSet::new();
+        let mut suggested = HashSet::new();
         // Ids with a row only they may read, and ids with a row someone else may read too.
         let (mut sole, mut shared) = (HashSet::new(), HashSet::new());
         for b in &rows {
@@ -3189,8 +3190,22 @@ impl Store {
                 };
             }
         }
+        // What the dream suggested about their notes quotes them, under a source of its own.
+        for b in &rows {
+            let documents = optional_strings(b, "document");
+            let ids = strings(b, "episode_id").into_iter();
+            for ((id, source), document) in ids.zip(strings(b, "source")).zip(documents) {
+                if source == crate::NOTE_REVIEW_SOURCE
+                    && document.is_some_and(|d| d.starts_with(crate::NOTE_SUGGESTIONS))
+                {
+                    suggested.insert(id);
+                }
+            }
+        }
+        let suggested = self.suggested_to(ns, suggested, &theirs).await?;
         // Theirs alone in every row: gone whoever wrote it.
         let sole: HashSet<String> = sole.difference(&shared).cloned().collect();
+        counts.extend(suggested);
         let theirs = theirs_ids;
         if theirs.is_empty() && sole.is_empty() && counts.is_empty() {
             return Ok(Forgotten {
@@ -3214,6 +3229,33 @@ impl Store {
         out.feedback += voted;
         out.quotes += sentences;
         Ok(out)
+    }
+
+    /// Those of `suggestions` ([`crate::NOTE_SUGGESTIONS`]) made to one of `readers`, as each one's text says. One with no
+    /// text left names no one, and quotes nothing.
+    async fn suggested_to(
+        &self,
+        ns: &str,
+        suggestions: HashSet<String>,
+        readers: &[String],
+    ) -> Result<HashSet<String>> {
+        use futures::{StreamExt, TryStreamExt};
+        if suggestions.is_empty() {
+            return Ok(suggestions);
+        }
+        let scope = crate::Scope::of_namespace(ns).context("not a memory's namespace")?;
+        let scope = &scope;
+        let read = suggestions.into_iter().map(|id| async move {
+            let body = self.stored_body(scope, &id).await?;
+            let body = body.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            let whose = body.and_then(|b| b["audience"].as_str().map(String::from));
+            anyhow::Ok(whose.filter(|w| readers.contains(w)).map(|_| id))
+        });
+        let found: Vec<Option<String>> = futures::stream::iter(read)
+            .buffer_unordered(16)
+            .try_collect()
+            .await?;
+        Ok(found.into_iter().flatten().collect())
     }
 
     /// Every governance row of `ns` as (commit id, body), or none when the scope predates the table.

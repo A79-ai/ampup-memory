@@ -323,6 +323,10 @@ impl Config {
 /// what it did as counts for the night's line. Whatever it returns, or however long it takes, the rewrite and the
 /// sweep run after it ([`run_dream`] catches its failure).
 pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Result<Value> {
+    // What a forget that stopped left of the suggestions about a note, whether or not anything dreams here: no model call.
+    if let Err(e) = crate::dream_notes::settle(store, scope, None, false).await {
+        eprintln!("dream notes {scope}: suggestions about notes that are gone not deleted: {e:#}");
+    }
     if !crate::dream::internal_scheduler() {
         return Ok(json!({"result":"external_scheduler"}));
     }

@@ -580,7 +580,7 @@ async fn listed(store: &Store, scope: &Scope, reader: &Principal, named: i64) ->
 static BODIES: LazyLock<Mutex<HashMap<String, Bodies>>> = LazyLock::new(Default::default);
 
 /// Episode bodies by id.
-type Bodies = HashMap<String, Arc<Vec<u8>>>;
+pub(crate) type Bodies = HashMap<String, Arc<Vec<u8>>>;
 
 /// The record bodies [`BODIES`] holds, for the server's memory log.
 pub(super) fn memory_report() -> String {
@@ -621,6 +621,41 @@ async fn record_bodies(store: &Store, scope: &Scope, want: &[String]) -> Result<
     let held = all.entry(key).or_default();
     held.retain(|id, _| wanted.contains(id.as_str()));
     Ok(held.iter().map(|(id, b)| (id.clone(), b.clone())).collect())
+}
+
+/// The bodies of `ids`, suggestions of the dream's: those [`BODIES`] holds, the rest from storage, holding no more. One
+/// with no text stored is left out; one that can't be read is an error.
+pub(crate) async fn held_bodies(store: &Store, scope: &Scope, ids: Vec<String>) -> Result<Bodies> {
+    use futures::{StreamExt, TryStreamExt};
+    let mut out = Bodies::new();
+    let mut unread = vec![];
+    {
+        let all = BODIES.lock().unwrap();
+        let held = all.get(&scope.namespace());
+        for id in ids {
+            match held.and_then(|h| h.get(&id)) {
+                Some(b) => drop(out.insert(id, b.clone())),
+                None => unread.push(id),
+            }
+        }
+    }
+    let read = unread.into_iter().map(|id| async move {
+        let body = store.stored_body(scope, &id).await?;
+        anyhow::Ok(body.map(|b| (id, Arc::new(b))))
+    });
+    let read: Vec<Option<_>> = futures::stream::iter(read)
+        .buffer_unordered(64)
+        .try_collect()
+        .await?;
+    out.extend(read.into_iter().flatten());
+    Ok(out)
+}
+
+/// Lets go of the bodies held of `ids`, deleted now.
+pub(crate) fn let_go<'a>(scope: &Scope, ids: impl Iterator<Item = &'a str>) {
+    if let Some(held) = BODIES.lock().unwrap().get_mut(&scope.namespace()) {
+        ids.for_each(|id| drop(held.remove(id)));
+    }
 }
 
 /// Of a facts batch, the rows a list needs: facts named by id (`ids`), or citing one of `records` (a name a dream
@@ -883,8 +918,19 @@ async fn decisions(
                 .iter()
                 .all(|e| eps.get(e.as_str()).is_some_and(decided) || vis.can_see_episode(e, reader))
     };
+    // A suggestion about a person's notes goes with any of them they forgot, for every reader and every action.
+    let own: Vec<(&str, Value)> = (records.iter())
+        .filter(|e| key_of(e).starts_with(crate::dream_notes::OWN))
+        .map(|e| (e.episode_id.as_str(), json_of(&e.episode_id)))
+        .filter(|(_, b)| !b.is_null())
+        .collect();
+    let own = own.iter().map(|(id, b)| (*id, b));
+    let gone_notes = crate::dream_notes::resting_on_gone(store, scope, &vis, own).await?;
     let mut out = vec![];
     for e in records {
+        if gone_notes.contains(&e.episode_id) {
+            continue;
+        }
         let b = json_of(&e.episode_id);
         let acl = &e.acl;
         let gone = !acl.is_empty() && acl.iter().all(|a| a == FORGOTTEN);
@@ -1849,6 +1895,23 @@ async fn act(
         false => e,
     };
     let mark = review_of(by, d, action, None, member);
+    // About a person's own notes: what it does to them, its record and the review go in one commit, and none of it where a
+    // note was forgotten, or anything else of it changed, since.
+    if d.kind == "own" && action != Action::Dismiss {
+        let from = change_of(read, d, FORGOTTEN, mark.clone()).from;
+        let (this, body) = ((d.id.as_str(), from), &d.pruned);
+        let done = match action {
+            Action::Undo => crate::dream_notes::undo_own(store, scope, by, this, body, mark).await,
+            _ => crate::dream_notes::apply_own(store, scope, by, this, body, mark).await,
+        };
+        return match done {
+            Err(e) if e.is::<ChangedSince>() => Err(Refused(
+                "it, or a note it is about, changed meanwhile: nothing was done".into(),
+            )
+            .into()),
+            done => done.map_err(waits),
+        };
+    }
     match action {
         // The ACL and the review in one commit: a record its audience reads stands as `applied`, whatever its review.
         // Changed first, a list read between the two (another server's, or one behind the tables) found it applied
@@ -1857,12 +1920,8 @@ async fn act(
         Action::Apply => {
             may_apply(&read.vis, d)?;
             // What it suggests is done first: one failing leaves it waiting, to be applied again.
-            match d.kind {
-                "own" => crate::dream_notes::apply_own(store, scope, by, &d.id, &d.pruned)
-                    .await
-                    .context("the notes are as they were: apply it again")?,
-                "task" => crate::dream_notes::apply_task(store, scope, by, &d.pruned).await?,
-                _ => {}
+            if d.kind == "task" {
+                crate::dream_notes::apply_task(store, scope, by, &d.pruned).await?;
             }
             let change = change_of(read, d, &d.audience, mark);
             let changed = store.change_acls_recorded(scope, by, &[change]).await;
@@ -1909,12 +1968,8 @@ async fn act(
             // A prune undone brings its versions (or its passages) back before its record says so: one failing between
             // them leaves the record standing, to be undone again (and the review keeps the next pass from pruning them
             // again).
-            match d.kind {
-                "own" => crate::dream_notes::undo_own(store, scope, by, &d.id, &d.pruned)
-                    .await
-                    .context("the notes are not back yet: undo it again")?,
-                "task" => crate::dream_notes::undo_task(store, scope, by, &d.pruned).await?,
-                _ => {}
+            if d.kind == "task" {
+                crate::dream_notes::undo_task(store, scope, by, &d.pruned).await?;
             }
             if d.kind == "prune" {
                 let record = store
