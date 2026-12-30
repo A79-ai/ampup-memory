@@ -15,7 +15,8 @@
 //!    Where two rules can't both be followed (one says to do what the other says not to), the same call names the
 //!    pair, and it is shown for review: the older rule's share, as the dream's decisions list it
 //!    (`crate::server::dream_review`), says which newer rule it conflicts with, and a person undoes the one the team
-//!    no longer wants. Neither ends on its own: two such rules are as often two people's own ways as a change of
+//!    no longer wants. Until then a session is handed the newer alone ([`waiting`]), so an agent is never told both;
+//!    undo the newer and the older is handed again. Neither ends on its own: two such rules are as often two people's own ways as a change of
 //!    mind (one works in the main checkout, another in a worktree), and keeping the newer would hand one person
 //!    another's way.
 //! 2. **Task notes.** One model call per batch of the team's task notes names each item that only says what a
@@ -108,6 +109,9 @@ pub struct Report {
     /// rule it conflicts with, and a person undoes the one the team no longer wants.
     #[serde(skip_serializing_if = "is_zero")]
     pub conflicts: usize,
+    /// Those pairs by id (older, newer), for the step's record.
+    #[serde(skip)]
+    held: Vec<(String, String)>,
     /// What the code refused, by why: the share's check of whose words a sentence uses among them.
     pub refused_by: BTreeMap<&'static str, usize>,
     /// Team task notes read, those trimmed, and the items taken out of them.
@@ -273,6 +277,8 @@ struct Seen {
     fingerprint: u64,
     at: i64,
     wrote: Vec<String>,
+    /// Pairs of standing rules found to conflict (older, newer), waiting for review ([`waiting`]).
+    held: Vec<(String, String)>,
 }
 
 async fn last_seen(store: &Store, scope: &Scope) -> Option<Seen> {
@@ -283,14 +289,32 @@ async fn last_seen(store: &Store, scope: &Scope) -> Option<Seen> {
         fingerprint: v["fingerprint"].as_u64()?,
         at: v["at"].as_i64()?,
         wrote: serde_json::from_value(v["wrote"].clone()).unwrap_or_default(),
+        held: serde_json::from_value(v["held"].clone()).unwrap_or_default(),
     })
 }
 
-async fn record(store: &Store, scope: &Scope, fingerprint: u64, wrote: &[String]) -> Result<()> {
+/// The pairs of standing rules in `scope` the step last found can't both be followed (older, newer), as its record
+/// keeps them: while a person hasn't undone either, a session is handed the newer alone
+/// ([`crate::keep::with_about`]). The older stays shared and listed for review with what it conflicts with; once the
+/// newer is undone it is handed again.
+pub async fn waiting(store: &Store, scope: &Scope) -> Vec<(String, String)> {
+    last_seen(store, scope)
+        .await
+        .map(|s| s.held)
+        .unwrap_or_default()
+}
+
+async fn record(
+    store: &Store,
+    scope: &Scope,
+    fingerprint: u64,
+    wrote: &[String],
+    held: &[(String, String)],
+) -> Result<()> {
     let now = crate::now_micros();
     let wrote = &wrote[wrote.len().saturating_sub(WROTE_KEPT)..];
-    let body =
-        json!({"kind": "dream_rules", "fingerprint": fingerprint, "at": now, "wrote": wrote});
+    let body = json!({"kind": "dream_rules", "fingerprint": fingerprint, "at": now, "wrote": wrote,
+        "held": held});
     let mut e = Episode::sourced(
         ACTOR,
         body.to_string().as_bytes(),
@@ -366,6 +390,7 @@ pub async fn step(
     r.result = "done";
     r.people = n;
     r.rules = rules.standing.len();
+    let held_before = last.as_ref().map(|s| s.held.clone()).unwrap_or_default();
     let mut wrote = last.map(|s| s.wrote).unwrap_or_default();
     // The task notes first, against the rules as they stand: a few short calls, in parallel.
     if let Err(e) = trim_notes(
@@ -412,7 +437,17 @@ pub async fn step(
         ),
         false => 0,
     };
-    record(store, scope, after, &wrote).await?;
+    // The conflicts found now, and those found before whose two rules both still stand: a pass that doesn't name a
+    // pair again hasn't settled it, a person has, by undoing one.
+    let still: HashSet<&str> = standing.iter().map(|x| x.id.as_str()).collect();
+    let mut held: Vec<(String, String)> = std::mem::take(&mut r.held);
+    for p in held_before {
+        if still.contains(p.0.as_str()) && still.contains(p.1.as_str()) && !held.contains(&p) {
+            held.push(p);
+        }
+    }
+    held.retain(|(o, n)| still.contains(o.as_str()) && still.contains(n.as_str()));
+    record(store, scope, after, &wrote, &held).await?;
     done(r)
 }
 
@@ -914,7 +949,7 @@ async fn merge(
             question: format!("{}{}", crate::keep::SHARED_KEY, standing[*old].id).into(),
             answer: Some(
                 format!(
-                    "Conflicts with a newer team rule: \"{}\". Both are handed until one is undone.",
+                    "Conflicts with a newer team rule: \"{}\". Only the newer is handed until one is undone.",
                     standing[*new].text.trim_end_matches('.')
                 )
                 .into(),
@@ -933,6 +968,8 @@ async fn merge(
             standing[*old].id, standing[*new].id
         );
         r.conflicts += 1;
+        r.held
+            .push((standing[*old].id.clone(), standing[*new].id.clone()));
     }
     Ok(standing
         .iter()
