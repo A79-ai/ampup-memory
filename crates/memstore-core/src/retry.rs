@@ -67,6 +67,18 @@ pub(crate) const OUTCOME_UNKNOWN: &str = "it isn't known whether this was saved.
 pub(crate) const MAY_BE_SAVED: &str =
     "it isn't known whether this was saved, and it may be yet. Send it again";
 
+/// An append to a table some of whose files are gone, as while its memory is being deleted ([`send_again`]).
+pub(crate) const FILES_GONE: &str =
+    "nothing was saved: files of this memory are gone, as while it is being deleted. Send it again";
+
+/// Whether `e` is [`FILES_GONE`].
+pub fn files_gone(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(FILES_GONE)
+}
+
+/// A read that met [`FILES_GONE`]'s table ([`is_swept`]) after the tries a compaction needs.
+pub const UNREADABLE: &str = "this memory can't be read just now: files of it are gone, as while it is being deleted. Send it again";
+
 /// A commit one of whose tables may hold its rows ([`MAY_BE_SAVED`]): it never got to the ledger, so nothing names them
 /// and no one reads them. Not made again here either, for the same reason.
 pub(crate) const NOT_SAVED: &str = "nothing was saved: the storage failed. Send it again";
@@ -113,6 +125,7 @@ pub(crate) fn says_send_again(text: &str) -> Option<&'static str> {
         OUTCOME_UNKNOWN,
         MAY_BE_SAVED,
         NOT_SAVED,
+        FILES_GONE,
         NAMES_FORGOTTEN,
         NOT_CHECKED,
     ]
