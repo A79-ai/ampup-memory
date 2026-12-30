@@ -1594,6 +1594,7 @@ const LATEST_HOMES: usize = 3;
 /// first calls are over, and a visit until then worked out every part of its Home itself. One at a time, each once no
 /// read is under way (or a moment later, [`crate::priority::pause_for_reads`]), and none while memory is short. The
 /// rest, and every reader's other reads, are [`prime_readers`]'s as before, which leaves out the Homes still kept.
+/// The caller bounds the whole of it.
 pub(super) async fn prime_latest(state: &Arc<State>, scope: &Scope) {
     let t = Instant::now();
     match latest_homes(state, scope).await {
@@ -1633,7 +1634,7 @@ async fn latest_homes(state: &Arc<State>, scope: &Scope) -> Result<usize> {
         .filter(|(who, via)| {
             once.insert(format!("{}\n{via:?}", crate::kept_answers::reader_key(who)))
         })
-        .take(LATEST_HOMES);
+        .take(crate::settings::fixed("latest_homes", LATEST_HOMES));
     let mut made = 0;
     for (who, via) in readers {
         let _turn = crate::priority::heavy_turn().await;
@@ -1793,7 +1794,7 @@ pub(super) async fn prime_readers(
                 teams: &[],
             };
             // Made right after readiness ([`prime_latest`]).
-            if home::made_already(&store, scope, reader, via, false).await {
+            if home::made_already(state, &store, scope, reader, via, false).await {
                 return Ok(true);
             }
             home::prime(state, scope, reader, via, false).await

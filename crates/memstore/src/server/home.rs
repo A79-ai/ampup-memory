@@ -1207,8 +1207,10 @@ pub(super) async fn prime(
 
 /// Whether an ask of this reader's would be answered from their whole answer as it is kept, every part in it: a
 /// start's later pass leaves out those its first one made ([`super::home_readers::prime_latest`]), which the loop works
-/// out again as main moves.
+/// out again as main moves. Watched from now on all the same, as [`prime`] has them: their other reads are made again
+/// ahead only while they are ([`watched_users`]).
 pub(super) async fn made_already(
+    state: &Arc<State>,
     store: &Store,
     scope: &Scope,
     reader: crate::browse::Reader<'_>,
@@ -1216,6 +1218,7 @@ pub(super) async fn made_already(
     superuser: bool,
 ) -> bool {
     let key = standing(store, scope, reader, via, superuser).await.key;
+    watch(state, scope, reader, via, superuser, &key);
     let ns = scope.namespace();
     if AHEAD.may_peek(&ns, &key, KEPT_FOR).is_err() {
         return false;

@@ -6114,9 +6114,15 @@ async fn warm_studio(st: Arc<State>, plan: StudioWarmup) {
     // requests still load on demand. Hold no turn or store during this delay.
     if !st.standalone && !memstore_core::cell::is_default() {
         let rest = tokio::time::Instant::now() + Duration::from_secs(90);
-        // But the Homes of the few people most likely to open the console next, whose data is loaded.
-        for scope in &plan.home_loaded {
-            crate::loads::by("home_prime", home_readers::prime_latest(&st, scope)).await;
+        // But the Homes of the few people most likely to open the console next, whose data is loaded. Never past this
+        // delay: a read of theirs that never ends holds up nothing below.
+        let latest = async {
+            for scope in &plan.home_loaded {
+                crate::loads::by("home_prime", home_readers::prime_latest(&st, scope)).await;
+            }
+        };
+        if tokio::time::timeout_at(rest, latest).await.is_err() {
+            eprintln!("warm-up: the latest readers' Homes stopped: their time was up");
         }
         tokio::time::sleep_until(rest).await;
         if *st.closing.borrow() {
