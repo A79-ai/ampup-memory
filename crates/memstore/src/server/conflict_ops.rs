@@ -11,7 +11,9 @@
 //!   whether the caller may settle it, a page at a time (`limit`, at most 200; `after`, the last page's `next`)
 //!   with the `total`, and `total_groups` and `total_pairs` beside it; `by: "pair"` lists one per pair instead;
 //!   `view: "rows"` lists each as a list's row shows it (its first two values, shortened, and how many values
-//!   disagree), `view: "count"` answers only the `total`, and `predicate` (with `entity`) one attribute's;
+//!   disagree), `view: "count"` answers only the `total`, and `predicate` (with `entity`) one attribute's. Where no
+//!   model reads the scope for facts any more ([`crate::extract::model_reads_in`]), one whose every value a model read
+//!   is left out ([`model_read`]), unless asked for by its `entity`;
 //! - `resolve_conflict` (the thing's owner, or an org admin): keep one fact, or state the value, which ends both.
 //!   What loses is ended, not deleted: history keeps it. The ending cites the engine's record of the resolution (ids
 //!   only), and where the thing is owned it goes through owner review, approved by the one resolving it. Where the
@@ -260,10 +262,12 @@ async fn add_fact(
 async fn check(store: &Store, who: &Principal, scope: &Scope) -> Result<Value> {
     let session = store.pin(scope, MAIN).await?;
     let schema = session.schema();
+    let extracting = crate::extract::model_reads_in(store, scope).await;
     // Every fact the admin may read, valid now: a read of every fact as the Explorer's listings are, so it waits its
     // turn as they do ([`crate::browse::whole_listing_turn`]), and holds each fact shared with the store's decoded
     // rows rather than a copy of every one ([`crate::Session::read_decoded`]).
-    let facts: Vec<Arc<Fact>> = {
+    // Beside them, where no model reads the scope any more, those a model read: two of them are not set in conflict.
+    let (facts, read_by_model): (Vec<Arc<Fact>>, HashSet<FactId>) = {
         // An admin's check is not shed while memory is short (`crate::running::shed`): it runs without a turn then.
         let _turn = crate::browse::whole_listing_turn().await.ok();
         let rows = store.fact_rows(&scope.namespace()).await?;
@@ -272,7 +276,24 @@ async fn check(store: &Store, who: &Principal, scope: &Scope) -> Result<Value> {
             facts.retain(|f| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
             facts.sort_by(|a, b| (b.valid_from, &b.fact_id).cmp(&(a.valid_from, &a.fact_id)));
             facts.truncate(MAX_CHECKED);
-            facts
+            let read_by_model = match extracting {
+                true => HashSet::new(),
+                false => {
+                    // As the admin reads them: a quote added since is on the fact read, not on its row.
+                    let quoted: HashSet<&FactId> = facts
+                        .iter()
+                        .filter(|f| f.quote.is_some())
+                        .map(|f| &f.fact_id)
+                        .collect();
+                    rows.iter()
+                        .filter(|(c, f)| {
+                            quoted.contains(&f.fact_id) && by_extraction(session.vis(), c)
+                        })
+                        .map(|(_, f)| f.fact_id.clone())
+                        .collect()
+                }
+            };
+            (facts, read_by_model)
         })
     };
     let ids: Vec<String> = facts
@@ -309,6 +330,9 @@ async fn check(store: &Store, who: &Principal, scope: &Scope) -> Result<Value> {
                     continue;
                 };
                 if s1 == s2 || vis.conflicts_of(&old.fact_id).contains(&new.fact_id) {
+                    continue;
+                }
+                if read_by_model.contains(&old.fact_id) && read_by_model.contains(&new.fact_id) {
                     continue;
                 }
                 let key = format!("{}{}/{}", conflicts::PREFIX, old.fact_id, new.fact_id);
@@ -466,6 +490,21 @@ async fn list(
             pairs.push((key, a, b));
         }
     }
+    // Where no model reads the scope for facts any more, a dispute among what one read is no one's to settle: only
+    // those with a value from elsewhere (a record's field, a person's or an admin's word) are listed. A thing's own
+    // page asks by `entity`, and shows every dispute over it, as reads mark them.
+    let extracting = crate::extract::model_reads_in(store, scope).await;
+    if !extracting && entity.is_none() {
+        let from_elsewhere: HashSet<(&str, &str)> = pairs
+            .iter()
+            .flat_map(|(_, a, b)| [*a, *b])
+            .filter(|f| !facts.read_by_model.contains(&f.fact_id))
+            .map(|f| (f.entity.as_str(), f.predicate.as_str()))
+            .collect();
+        pairs.retain(|(_, a, _)| {
+            from_elsewhere.contains(&(a.entity.as_str(), a.predicate.as_str()))
+        });
+    }
     pairs.sort_by(|x, y| x.0.cmp(&y.0));
     // One conflict per thing and attribute, whatever how many values disagree on it: an attribute nine sources
     // give nine values of is one dispute to settle, not the 36 pairs among them (`by: "pair"` lists the pairs).
@@ -512,7 +551,7 @@ async fn list(
     let total = listed.len();
     // The Review page's count, and Home's: the number, without a page.
     if view == View::Count {
-        return Ok(json!({"total": total}));
+        return Ok(json!({"total": total, "extracting": extracting}));
     }
     let from = after.map_or(0, |a| listed.partition_point(|p| p.0.as_str() <= a));
     let to = (from + limit).min(total);
@@ -528,7 +567,9 @@ async fn list(
                     "count": sides.len()})
             })
             .collect();
-        return Ok(json!({"conflicts": rows, "total": total, "next": next}));
+        return Ok(
+            json!({"conflicts": rows, "total": total, "next": next, "extracting": extracting}),
+        );
     }
     // Where each side was said, for the page's facts only.
     let eps: Vec<String> = page
@@ -558,8 +599,10 @@ async fn list(
             })
         })
         .collect();
-    Ok(json!({"conflicts": out, "total": total, "next": next,
-        "total_groups": total_groups, "total_pairs": total_pairs}))
+    Ok(
+        json!({"conflicts": out, "total": total, "next": next, "extracting": extracting,
+        "total_groups": total_groups, "total_pairs": total_pairs}),
+    )
 }
 
 /// Each reader's open facts recorded in conflict, by memory state: the Review page's list and count, answered at
@@ -585,13 +628,29 @@ static CONFLICTED: std::sync::LazyLock<crate::kept_answers::Kept<Conflicted>> =
                             crate::fact_rows::fact_heap_bytes(f).div_ceil(Arc::strong_count(f))
                         })
                         .sum::<usize>()
+                    + c.read_by_model.capacity() * std::mem::size_of::<FactId>()
             })
     });
+
+/// Whether a model read `f`, which `commit` wrote, out of a text: extraction's write, with the words it was read
+/// from. Extraction keeps no fact a model gives without them, and what it writes from a record's own fields (a CRM
+/// change, a meeting's title) has none, though the same writer commits it.
+fn model_read(vis: &crate::Vis, commit: &str, f: &Fact) -> bool {
+    f.quote.is_some() && by_extraction(vis, commit)
+}
+
+/// Whether extraction wrote `commit`.
+fn by_extraction(vis: &crate::Vis, commit: &str) -> bool {
+    vis.actor(commit)
+        .is_some_and(|a| a.starts_with("extract:") || a.starts_with("backfill:"))
+}
 
 /// An answer worked out for [`CONFLICTED`].
 struct Conflicted {
     /// The caller's open facts in conflict.
     facts: Vec<Arc<Fact>>,
+    /// Of those, the ones a model read ([`model_read`]).
+    read_by_model: HashSet<FactId>,
     /// Whether the facts table's rows it read are of the snapshot the state it was asked at names
     /// ([`crate::kept_answers::Mark`]) or a later one; true when it read no rows (none in conflict, or through the
     /// index). The state names the snapshot of the table's plan, and the rows held are refreshed apart from it, only
@@ -647,15 +706,15 @@ async fn open_conflicted(
     named: i64,
 ) -> Result<Conflicted> {
     let ns = session.scope().namespace();
-    let (mut facts, caught_up) = match store.holds(&ns, crate::FACTS) {
+    let (mut read, caught_up) = match store.holds(&ns, crate::FACTS) {
         true => from_rows(store, session, who, named).await?,
         false => (from_index(store, session, who).await?, true),
     };
     if conflicts_oracle() {
         let from_index = from_index(store, session, who).await?;
-        let key = |f: &Arc<Fact>| format!("{f:?}");
+        let key = |f: &(bool, Arc<Fact>)| format!("{f:?}");
         let (mut a, mut b): (Vec<String>, Vec<String>) = (
-            facts.iter().map(key).collect(),
+            read.iter().map(key).collect(),
             from_index.iter().map(key).collect(),
         );
         a.sort_unstable();
@@ -666,12 +725,20 @@ async fn open_conflicted(
                 a.len(),
                 b.len()
             );
-            facts = from_index;
+            read = from_index;
         }
     }
     let schema = session.schema();
-    facts.retain(|f| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
-    Ok(Conflicted { facts, caught_up })
+    read.retain(|(_, f)| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
+    Ok(Conflicted {
+        read_by_model: read
+            .iter()
+            .filter(|(by_model, _)| *by_model)
+            .map(|(_, f)| f.fact_id.clone())
+            .collect(),
+        facts: read.into_iter().map(|(_, f)| f).collect(),
+        caught_up,
+    })
 }
 
 /// Whether [`open_conflicted`] checks what it read from the facts table's rows against the search index, and serves
@@ -680,30 +747,42 @@ fn conflicts_oracle() -> bool {
     cfg!(debug_assertions)
 }
 
-/// The facts recorded in conflict, open now, that `who` may read, through the search index.
-async fn from_index(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Arc<Fact>>> {
+/// The facts recorded in conflict, open now, that `who` may read, through the search index, each with whether a
+/// model read it ([`model_read`]).
+async fn from_index(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+) -> Result<Vec<(bool, Arc<Fact>)>> {
+    let vis = session.vis();
     let ids: Vec<String> = session.vis().conflicted().map(String::from).collect();
-    let reads = ids
-        .chunks(CHUNK)
-        .map(|chunk| session.read_in(store, who, search::Col::FactId, chunk, Some(i64::MAX)));
+    let reads = ids.chunks(CHUNK).map(|chunk| async move {
+        let ids = chunk.iter().map(|v| search::Lit::Str(v.clone())).collect();
+        let only = search::Filter::In(search::Col::FactId, ids);
+        search::scan(store, session.scope(), &only, false).await
+    });
     Ok(futures::future::try_join_all(reads)
         .await?
         .into_iter()
         .flatten()
-        .map(Arc::new)
+        .filter(|(commit, f)| vis.allows(commit, f, who, Some(i64::MAX)))
+        .map(|(commit, f)| {
+            let f = vis.annotate(f, who);
+            (model_read(vis, &commit, &f), Arc::new(f))
+        })
         .collect())
 }
 
 /// The facts recorded in conflict, open now, that `who` may read, from the facts table's rows this server holds: each
 /// the rows' decoded fact where it holds them ([`crate::fact_rows::shed_rows`]), as [`Session::read_decoded`] reads
-/// them. The rows of the table's snapshot `at_least` or a later one ([`crate::Store::rows_at_least`]); also whether
-/// those it read are (true when none in conflict, and none read).
+/// them, with whether a model read it ([`model_read`]). The rows of the table's snapshot `at_least` or a later one
+/// ([`crate::Store::rows_at_least`]); also whether those it read are (true when none in conflict, and none read).
 async fn from_rows(
     store: &Store,
     session: &Session,
     who: &Principal,
     at_least: i64,
-) -> Result<(Vec<Arc<Fact>>, bool)> {
+) -> Result<(Vec<(bool, Arc<Fact>)>, bool)> {
     use arrow_array::{Array, cast::AsArray};
     // As text: matched against each row's stored id where it is read in place, below.
     let ids: HashSet<String> = session.vis().conflicted().map(String::from).collect();
@@ -763,7 +842,10 @@ async fn from_rows(
     let facts = found
         .into_iter()
         .filter(|(commit, f)| f.valid_to.is_none() && vis.allows(commit, f, who, Some(i64::MAX)))
-        .map(|(_, f)| vis.annotate_shared(&f, who))
+        .map(|(commit, f)| {
+            let f = vis.annotate_shared(&f, who);
+            (model_read(vis, &commit, &f), f)
+        })
         .collect();
     Ok((facts, caught_up))
 }
