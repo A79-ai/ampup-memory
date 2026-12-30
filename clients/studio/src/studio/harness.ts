@@ -31,9 +31,13 @@ export const NAMES: Record<string, string> = {
 /** A program's run, not a person's: Claude Code started by `claude -p` or an SDK (a reviewer, CI, an eval). */
 const HEADLESS = ":sdk";
 
+/** Codex through OpenAI's connector, with none of our hooks running: its agent's own account, not the whole chat. */
+const CONNECTOR = "codex:connector";
+
 /** The agent a session ran in, as people say it: `claude-code:sdk` is "Claude Code (headless)". */
 export function harnessName(h: string | null | undefined): string {
   if (!h) return "";
+  if (h === CONNECTOR) return "Codex (connector)";
   const headless = h.endsWith(HEADLESS);
   const name = headless ? h.slice(0, -HEADLESS.length) : h;
   const said = NAMES[name] ?? plain(name, false);

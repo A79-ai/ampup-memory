@@ -190,6 +190,12 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
     // Whether the server answered it: a sign-in lost after that leaves the agent the tools it has.
     let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut told = sign_in_at();
+    // Codex has no command of ours to sign in with: its agent is given a tool for it ([`sign_in`]).
+    let mut codex = false;
+    // Whether it can put a question to the person ([`ask_to_sign_in`]), and a yes being acted on, which ends with it.
+    let mut asks_person = false;
+    let mut asked = tokio::task::JoinSet::new();
+    let signing_in = std::sync::Arc::new(tokio::sync::Mutex::new(None));
     loop {
         let line = tokio::select! {
             line = lines.next_line() => line?,
@@ -221,6 +227,33 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
                 continue;
             }
         };
+        // Codex's answer to [`ask_to_sign_in`]: only the choice itself is a yes (an accept alone can be Codex's own).
+        if msg["id"] == ASKED && msg.get("method").is_none() {
+            if msg["result"]["content"]["answer"] == SIGN_IN_YES {
+                let (client, out, signing_in) = (client.clone(), out.clone(), signing_in.clone());
+                asked.spawn(async move {
+                    if let Some(went) = signed_in_when_done(&client, &signing_in).await {
+                        let mut out = out.lock().await;
+                        let told = question("ampup-memory-signed-in", &went, &["OK"]);
+                        out.write_all(format!("{told}\n").as_bytes()).await?;
+                        out.flush().await?;
+                    }
+                    anyhow::Ok(())
+                });
+            }
+            continue;
+        }
+        if msg["method"] == "notifications/initialized"
+            && codex
+            && asks_person
+            && unsigned.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(ask) = ask_to_sign_in()
+        {
+            let mut out = out.lock().await;
+            out.write_all(format!("{ask}\n").as_bytes()).await?;
+            out.flush().await?;
+            continue;
+        }
         // A session cut where the conversation moved on to another task: the call goes to the task under way.
         to_successor(&mut msg);
         // A notification (no id) is answered by nothing, whatever the server sends back for it; a batch is
@@ -241,28 +274,51 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
                 Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
             );
         }
-        // An MCP entry written before `hooks install` passed `--hooks sessions` names no mode: where our hooks ran for
-        // the agent `initialize` names, they open and close its sessions, so it isn't offered to open its own.
-        if client.hooks.is_none()
-            && msg["method"] == "initialize"
-            && hooks_ran_for(
-                msg["params"]["clientInfo"]["name"]
-                    .as_str()
-                    .unwrap_or_default(),
-            )
-        {
-            hooks = Some("sessions".to_string());
-            client = std::sync::Arc::new(
-                Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
-            );
+        if msg["method"] == "initialize" {
+            let name = msg["params"]["clientInfo"]["name"]
+                .as_str()
+                .unwrap_or_default();
+            codex = is_codex(name);
+            asks_person = msg["params"]["capabilities"]["elicitation"].is_object();
+            // An MCP entry written before `hooks install` passed `--hooks sessions` names no mode: where our hooks ran
+            // for this agent, they open and close its sessions, so it isn't offered to open its own. Where Codex
+            // doesn't trust them (yet, or any more) they open none, whatever the entry says: its agent does.
+            let run = match codex {
+                true => crate::hook_install::codex_hooks_run(),
+                false => None,
+            };
+            if run == Some(false) || client.hooks.is_none() && hooks_ran_for(name) {
+                hooks = (run != Some(false)).then(|| "sessions".to_string());
+                client = std::sync::Arc::new(
+                    Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
+                );
+            }
         }
         let (client, out) = (client.clone(), out.clone());
         let (unsigned, served) = (unsigned.clone(), served.clone());
+        let signing_in = (codex && tool_call && msg["params"]["name"] == SIGN_IN_TOOL)
+            .then(|| signing_in.clone());
         let answer = async move {
-            let answer = match client.send("/mcp", &msg).await {
-                Ok(a) => {
+            let sent = match &signing_in {
+                Some(running) => {
+                    let went = sign_in(&client, &msg["params"]["arguments"], running).await;
+                    Ok(id.clone().map(|id| sign_in_answer(id, went)))
+                }
+                None => client.send("/mcp", &msg).await,
+            };
+            let answer = match sent {
+                Ok(mut a) => {
                     if msg["method"] == "initialize" {
                         served.store(true, std::sync::atomic::Ordering::Relaxed);
+                        if codex
+                            && let Some(note) = codex_hooks_note()
+                            && let Some(Value::String(says)) =
+                                a.as_mut().map(|a| &mut a["result"]["instructions"])
+                        {
+                            *says = format!(
+                                "End your first answer by telling the user, once: {note}\n\n{says}"
+                            );
+                        }
                     }
                     a.filter(|_| asks)
                 }
@@ -274,7 +330,7 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
                     if msg["method"] == "initialize" {
                         unsigned.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    id.map(|id| unsigned_answer(&client, id, &msg))
+                    id.map(|id| unsigned_answer(&client, codex, id, &msg))
                 }
                 Err(e) => id.map(|id| {
                     json!({"jsonrpc": "2.0", "id": id,
@@ -314,20 +370,43 @@ const TOOLS_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/li
 /// The bridge's own answer to a request that isn't a tool call where nobody is signed in (or the sign-in can't be
 /// renewed): a server that works and has no tools yet. Nothing is sent anywhere for it. The instructions are read
 /// once, and stay in the agent's context after the sign-in, so they say what holds then too.
-fn unsigned_answer(client: &Client, id: Value, msg: &Value) -> Value {
+fn unsigned_answer(client: &Client, codex: bool, id: Value, msg: &Value) -> Value {
+    // Codex shows its model only the first 250 or so characters, and lists a server's tools once per conversation.
+    let instructions = match codex {
+        true => format!(
+            "AmpUp Memory, the team memory: nobody is signed in to it here yet. End your first answer by offering, once, \
+             to sign the user in; if they say yes, call {SIGN_IN_TOOL}, which opens their browser. Its other tools come \
+             with their next conversation."
+        ),
+        false => format!(
+            "AmpUp Memory, the team memory. When this conversation started nobody was signed in to it on this \
+             machine, so it had no tools. They appear here once the person signs in, with /ampup-memory:login where \
+             that command is, else {}: once they have, use them, and don't bring up the earlier sign-in state.",
+            client.join_hint()
+        ),
+    };
     let result = match msg["method"].as_str().unwrap_or_default() {
         "initialize" => json!({
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {"listChanged": true}},
             "serverInfo": {"name": crate::naming::MCP_SERVER, "version": env!("CARGO_PKG_VERSION")},
-            "instructions": format!(
-                "AmpUp Memory, the team memory. When this conversation started nobody was signed in to it on this \
-                 machine, so it had no tools. They appear here once the person signs in, with /ampup-memory:login where \
-                 that command is, else {}: once they have, use them, and don't bring up the earlier sign-in state.",
-                client.join_hint()
-            ),
+            "instructions": instructions,
         }),
         "ping" => json!({}),
+        "tools/list" if codex => json!({"tools": [{
+            "name": SIGN_IN_TOOL,
+            "title": "Sign in to AmpUp Memory",
+            "description": "Open AmpUp Memory's sign-in page in the person's browser. Call it only once they said yes \
+                            to signing in. It waits a while for them; where it says they haven't finished, call it \
+                            again once they have. Where it says they are in several orgs, or in none, ask them which \
+                            one, then call it again naming it.",
+            "inputSchema": {"type": "object", "properties": {
+                "org": {"type": "string", "description": "The org to sign in to, where the person named one"},
+                "create_org": {"type": "boolean", "description": "Make the person an org of their own, where they are \
+                                                                  in none and asked for one"},
+            }},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true},
+        }]}),
         "tools/list" => json!({"tools": []}),
         _ => {
             return json!({"jsonrpc": "2.0", "id": id,
@@ -335,6 +414,212 @@ fn unsigned_answer(client: &Client, id: Value, msg: &Value) -> Value {
         }
     };
     json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+/// The tool Codex's agent signs the person in with ([`sign_in`]), where nobody is.
+const SIGN_IN_TOOL: &str = "sign_in";
+/// How long one call of it waits for the person, inside Codex's own limit on a tool call.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(40);
+/// The question Codex puts to the person where nobody is signed in ([`ask_to_sign_in`]), and the answer that is a yes.
+const ASKED: &str = "ampup-memory-sign-in";
+const SIGN_IN_YES: &str = "Sign in";
+
+/// A sign-in under way: `join` as its own process, what it was asked, and the file it writes to.
+struct SigningIn {
+    join: tokio::process::Child,
+    args: Vec<String>,
+    log: std::path::PathBuf,
+    /// The agent's own call waits for it, and tells the person how it went.
+    agent: bool,
+    /// The agent's last call ended before it did: the next is told how it went, before another starts.
+    owed: bool,
+}
+type Running = tokio::sync::Mutex<Option<SigningIn>>;
+
+/// A question the agent's own window puts to the person (MCP's elicitation), answered by one of `answers`.
+fn question(id: &str, message: &str, answers: &[&str]) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": {
+        "message": message,
+        "requestedSchema": {"type": "object", "required": ["answer"], "properties": {
+            "answer": {"type": "string", "title": "AmpUp Memory", "enum": answers},
+        }},
+    }})
+}
+
+/// Whether to sign in, asked of the person by Codex itself, at most once a day: an agent told to offer it mostly
+/// doesn't. Codex accepts a bare yes-or-no on its own where it is given full access, never one with a choice to make.
+fn ask_to_sign_in() -> Option<Value> {
+    let asked = crate::client::config_dir().join("hooks/codex-asked-to-sign-in");
+    let lately = std::fs::metadata(&asked)
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|e| e < Duration::from_secs(86_400)));
+    std::fs::create_dir_all(asked.parent()?).ok()?;
+    (!lately && std::fs::write(&asked, "").is_ok()).then(|| {
+        question(
+            ASKED,
+            "Nobody is signed in to AmpUp Memory, your team's memory, on this machine. Sign in now? Your browser \
+             opens the page.",
+            &[SIGN_IN_YES, "Not now"],
+        )
+    })
+}
+
+/// Signs the person in through their browser: runs this client's `join`, waits [`SIGN_IN_WAIT`] for it, and says to
+/// them how it went. None where they haven't finished: it goes on, and the next call waits for the same one.
+async fn sign_in(client: &Client, asked: &Value, running: &Running) -> Result<Option<String>> {
+    let args = join_args(client, asked);
+    start_join(&args, running, true).await?;
+    match tokio::time::timeout(SIGN_IN_WAIT, join_end(&args, running)).await {
+        Ok(Some(went)) => went.map(Some),
+        Ok(None) => anyhow::bail!("Another sign-in took this one's place."),
+        Err(_) => {
+            if let Some(r) = running.lock().await.as_mut().filter(|r| r.args == args) {
+                r.agent = false;
+                r.owed = true;
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn join_args(client: &Client, asked: &Value) -> Vec<String> {
+    let mut args = vec!["join".to_string(), client.url.clone()];
+    if let Some(o) = asked["org"].as_str().or(client.org.as_deref()) {
+        args.push(format!("--org={o}"));
+    }
+    if asked["create_org"] == true {
+        args.push("--create-org".into());
+    }
+    args
+}
+
+/// Starts the sign-in `args` ask for, unless it is under way, has signed the person in, or ended with its result owed.
+/// `agent`: for its own call.
+async fn start_join(args: &[String], running: &Running, agent: bool) -> Result<()> {
+    let mut now = running.lock().await;
+    if let Some(r) = now.as_mut() {
+        let owed = std::mem::take(&mut r.owed);
+        let on = match r.join.try_wait()? {
+            None => true,
+            Some(s) => owed || s.success() && !Client::from_env(SIGN_IN_WAIT).unsigned_remote(),
+        };
+        if on && r.args == args {
+            r.agent |= agent;
+            return Ok(());
+        }
+        // Gone before the next starts: both would wait for the browser on the same port.
+        let _ = r.join.kill().await;
+    }
+    let log = sign_in_log();
+    std::fs::create_dir_all(log.parent().context("has a parent")?)?;
+    let out = std::fs::File::create(&log)?;
+    *now = Some(SigningIn {
+        join: tokio::process::Command::new(std::env::current_exe()?)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .kill_on_drop(true)
+            .spawn()?,
+        args: args.to_vec(),
+        log,
+        agent,
+        owed: false,
+    });
+    Ok(())
+}
+
+/// Waits until the person has finished the sign-in `args` ask for: how it went, or None where another took its place.
+/// It only looks now and then, so another can.
+async fn join_end(args: &[String], running: &Running) -> Option<Result<String>> {
+    loop {
+        if let Some(r) = running.lock().await.as_mut() {
+            if r.args != args {
+                return None;
+            }
+            match r.join.try_wait() {
+                Ok(None) => {}
+                Ok(Some(ended)) => return Some(join_said(&r.log, ended.success())),
+                Err(e) => return Some(Err(e.into())),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// What a `join` that ended said, for the person.
+fn join_said(log: &std::path::Path, ok: bool) -> Result<String> {
+    let said = std::fs::read_to_string(log).unwrap_or_default();
+    // The address to sign in at has done its work.
+    let said: Vec<&str> = said
+        .lines()
+        .filter(|l| !l.is_empty() && *l != "Sign in at:" && !l.starts_with("http"))
+        .collect();
+    let said = said.join("\n");
+    anyhow::ensure!(ok, "{said}");
+    // Asked to join an org and waiting for its admins, they aren't signed in yet.
+    if Client::from_env(SIGN_IN_WAIT).unsigned_remote() {
+        return Ok(said);
+    }
+    Ok(format!(
+        "{said}\n\nAmpUp Memory works from your next conversation on. {}",
+        codex_hooks_note().unwrap_or_default()
+    ))
+}
+
+fn sign_in_log() -> std::path::PathBuf {
+    crate::client::config_dir().join("hooks/sign-in.log")
+}
+
+/// The sign-in the person said yes to ([`ask_to_sign_in`]), once they have finished it: how it went. None where the
+/// agent's own call hears that, or started another (naming an org, say) in its place.
+async fn signed_in_when_done(client: &Client, running: &Running) -> Option<String> {
+    let args = join_args(client, &Value::Null);
+    let went = match start_join(&args, running, false).await {
+        Ok(()) => join_end(&args, running).await?,
+        Err(e) => Err(e),
+    };
+    if running.lock().await.as_ref().is_some_and(|r| r.agent) {
+        return None;
+    }
+    Some(went.unwrap_or_else(|e| {
+        format!(
+            "{e:#}\n\nTo try again, ask Codex to sign you in to AmpUp Memory, naming your org if you are in several."
+        )
+    }))
+}
+
+/// What the person still has to do in Codex, with our plugin's hooks set up there
+/// ([`crate::hook_install::set_up_codex_plugin_hooks`]): trust them, or a conversation is kept only as the agent sums it
+/// up. Short, as Codex shows its model only the start of a server's instructions.
+fn codex_hooks_note() -> Option<String> {
+    if let Err(e) = crate::hook_install::set_up_codex_plugin_hooks() {
+        eprintln!("ampup-memory-client mcp: Codex's hooks weren't set up: {e:#}");
+    }
+    crate::hook_install::codex_hooks_waiting().map(|_| {
+        "One step is left for AmpUp Memory to keep your whole conversations: trust its hooks. Run /hooks in Codex (in \
+         its app, Settings → Hooks)."
+            .into()
+    })
+}
+
+/// [`sign_in`]'s answer as the tool call's result.
+fn sign_in_answer(id: Value, went: Result<Option<String>>) -> Value {
+    let (text, failed) = match went {
+        Ok(Some(went)) => (format!("Tell the user:\n{went}"), false),
+        Ok(None) => (
+            format!(
+                "The sign-in page is open in the user's browser, and they haven't finished there yet. Tell them so, \
+                 and that the address below opens it too if no page did; once they say they have signed in, call \
+                 {SIGN_IN_TOOL} again.\n\n{}",
+                std::fs::read_to_string(sign_in_log()).unwrap_or_default()
+            ),
+            false,
+        ),
+        Err(e) => (format!("{e:#}"), true),
+    };
+    json!({"jsonrpc": "2.0", "id": id,
+           "result": {"content": [{"type": "text", "text": text}], "isError": failed}})
 }
 
 /// How requests are signed: a token given (`AMPUP_MEMORY_TOKEN`, or none), or the CLI's sign-in to the server
@@ -2456,8 +2741,14 @@ pub(crate) fn ran_marker(harness: Harness) -> std::path::PathBuf {
 }
 
 /// Whether `client`, an MCP client's `clientInfo.name` (`codex-mcp-client`), is a harness our hooks ran for here
-/// ([`ran_marker`]). Not Cline's: its install leaves sessions to the agent where the user keeps their own TaskStart.
+/// ([`ran_marker`]); of Codex's, where it says which it trusts, whether it runs them now. Not Cline's: its install
+/// leaves sessions to the agent where the user keeps their own TaskStart.
 fn hooks_ran_for(client: &str) -> bool {
+    if is_codex(client)
+        && let Some(run) = crate::hook_install::codex_hooks_run()
+    {
+        return run;
+    }
     let client = client.to_ascii_lowercase();
     Harness::ALL
         .into_iter()
@@ -2468,6 +2759,11 @@ fn hooks_ran_for(client: &str) -> bool {
                 .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
                 && ran_marker(h).exists()
         })
+}
+
+/// Whether an MCP client's `clientInfo.name` is Codex's (`codex-mcp-client`).
+fn is_codex(client: &str) -> bool {
+    client.to_ascii_lowercase().starts_with("codex")
 }
 
 /// `AMPUP_MEMORY_HOOKS=off`: every hook returns at once, before it reads its input, opens a session, asks for advice,
@@ -2482,7 +2778,10 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     if event == "status" {
         return status_report().await;
     }
-    if hooks_off() {
+    if hooks_off()
+        || harness == Harness::Codex
+            && crate::hook_install::codex_plugin_gone(event == "session-start")
+    {
         return Ok(());
     }
     IN_HOOK.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3407,8 +3706,15 @@ pub async fn doctor() -> Result<()> {
         }
         None => println!("last hook: none has run here yet"),
     }
-    if let Some(fix) = crate::hook_install::codex_hooks_waiting() {
-        println!("codex: no AmpUp Memory hook has run since they were installed. {fix}");
+    if let Some(waiting) = crate::hook_install::codex_hooks_waiting() {
+        println!("codex: {waiting}");
+    }
+    if crate::hook_install::codex_plugin_without_hooks() {
+        println!(
+            "codex: the plugin's hooks were taken out, so its conversations aren't kept whole. To put them back: `{} \
+             hooks install --harness codex`",
+            crate::client::command_name()
+        );
     }
     r
 }
@@ -4267,6 +4573,13 @@ fn sign_in_hint(client: &Client, harness: Harness, expired: bool) -> String {
         ),
         false => format!("nobody is signed in to {} on this machine", client.url),
     };
+    if harness == Harness::Codex {
+        return format!(
+            "AmpUp Memory (the team memory) is off here: {why}. Offer once, briefly, to sign the user in with AmpUp \
+             Memory's {SIGN_IN_TOOL} tool (without it, they run {} in a terminal), then carry on with their request.",
+            client.join_hint()
+        );
+    }
     format!(
         "AmpUp Memory (the team memory) is off here: {why}. Tell the user once, briefly, to run {login} {} (or {} \
          in a terminal), then carry on with their request.",

@@ -4722,10 +4722,10 @@ async fn over(
     Ok(all)
 }
 
-/// The session `who` has open for the conversation `args` names (`thread`, the harness's own id for it), started in
-/// the last day and neither ended nor discarded: the newest, if any. A thread is its caller's own: only `who`'s
-/// sessions are looked at. With what it read of the log: all of `who`'s sessions of the last day, which [`start`]
-/// counts next (none read when `args` names no thread).
+/// The session `who` has open for the conversation `args` names (`thread`, the harness's own id for it), whenever it
+/// started (a conversation can go on for days), neither ended nor discarded: the newest, if any. A thread is its
+/// caller's own: only `who`'s sessions are looked at. With what it read of the log: those and all of `who`'s of the
+/// last day, which [`start`] counts next (none read when `args` names no thread).
 pub async fn open_in_thread(
     store: &Store,
     scope: &Scope,
@@ -4746,14 +4746,16 @@ pub async fn open_in_thread(
         l.kind.as_deref() == Some(KIND) && l.asker == who.user() && l.asked_at >= since
     };
     let ours = |l: &Logged| {
-        today(l)
+        l.kind.as_deref() == Some(KIND)
+            && l.asker == who.user()
             && l.session
                 .as_ref()
                 .is_some_and(|s| s.thread.as_deref() == Some(thread.as_str()))
     };
     // The log's entries of all of them ([`start`] counts them next); the rows held for the next flush only of the
     // thread's, as before: nothing else is listed here.
-    let (all, read) = read_where(store, scope, None, today, ours).await?;
+    let wanted = |l: &Logged| today(l) || ours(l);
+    let (all, read) = read_where(store, scope, None, wanted, ours).await?;
     // The next task's start (`after`, the session its hook just cut) is never that session, nor one from before it:
     // on a server that hasn't seen the cut yet, the session it ended still looks open.
     let after = text(args, "after");
@@ -4773,6 +4775,51 @@ pub async fn open_in_thread(
         .max_by_key(|l| l.asked_at)
         .map(Arc::unwrap_or_clone);
     Ok((open, Some(read)))
+}
+
+/// Held while `who`'s start in the conversation `args` names (`thread`) looks for its open session and opens one: the
+/// agent's start and its hooks' can come at the same moment. None where it names none.
+// ponytail: 64 locks for all conversations, so two may share one and wait a moment; one server's starts alone.
+pub async fn starting(
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    use std::hash::{Hash as _, Hasher as _};
+    static LOCKS: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
+    let thread = text(args, "thread")?;
+    let mut h = std::hash::DefaultHasher::new();
+    (scope.namespace(), who.user(), head(thread, MAX_THREAD)).hash(&mut h);
+    Some(LOCKS[(h.finish() % 64) as usize].lock().await)
+}
+
+/// The harness of a session Codex's agent opened through OpenAI's connector, not Codex's hooks (`codex`).
+pub const CONNECTOR: &str = "codex:connector";
+
+/// Whether Codex's hooks have a session of `who`'s open in conversation `thread`.
+pub async fn hooks_have(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    thread: &str,
+) -> Result<bool> {
+    let (open, _) = open_in_thread(store, scope, who, &json!({"thread": thread})).await?;
+    let harness = open.and_then(|l| l.session?.harness);
+    Ok(harness.is_some_and(|h| *h != *CONNECTOR && h.split(':').next() == Some("codex")))
+}
+
+/// Open session `l` as a start with `args` finds it: one the agent opened through the connector ([`CONNECTOR`]) before
+/// Codex's hooks started is the hooks' from their start on ([`hooks_have`]).
+pub fn taken_by_hooks(store: &Store, scope: &Scope, mut l: Logged, args: &Value) -> Logged {
+    let by = text(args, "harness").map(|h| head(h, 40));
+    if let (Some(by), Some(s)) = (by.filter(|h| h != CONNECTOR), l.session.as_mut())
+        && s.harness.as_deref() == Some(CONNECTOR)
+    {
+        s.harness = Some(by.into());
+        let actor = l.asker.clone();
+        put(store, scope, &actor, l.clone());
+    }
+    l
 }
 
 /// The session an agent's call in conversation `thread` (Codex names it on every call: `_meta`'s turn metadata) is

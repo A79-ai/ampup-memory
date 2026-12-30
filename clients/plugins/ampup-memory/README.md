@@ -7,7 +7,7 @@ skills in [`skills/`](skills):
 |---|---|---|---|---|
 | Manifest | `.claude-plugin/plugin.json` | `.cursor-plugin/plugin.json` | `plugin.json` (Agent Plugins 1.0) | `plugin.json` (the same) |
 | MCP server | `ampup-memory-client mcp` (stdio, signed in as the CLI is; `ampup-memory mcp` where only AmpUp Memory is installed) | `ampup-memory mcp` | `mcp.json`'s: `ampup-memory-client mcp`, signed in as the CLI is | a team's server over HTTPS, OAuth sign-in |
-| Hooks | every session event, below | session start, stop, compaction, end | through `ampup-memory hooks install --harness codex` | none |
+| Hooks | every session event, below | session start, stop, compaction, end | set up in `~/.codex/hooks.json`; you trust them once | none |
 | Commands | `/ampup-memory:login`, `good`, `bad`, `outcome`, `remember`, `search`, `forget`, `facts`, `advises`, `stats`, `index`, `status`; `+` or `-` alone rates the session | `ampup-memory-search`, `ampup-memory-remember` | none | none |
 
 The skills:
@@ -234,13 +234,25 @@ Codex reads the portable manifest (`plugin.json`, `mcp.json`, `skills/`):
 ```bash
 codex plugin marketplace add A79-ai/ampup-memory  # .agents/plugins/marketplace.json
 codex plugin add ampup-memory@ampup-memory
-~/.local/bin/ampup-memory-client join <server>     # sign in once (the plugin installs the client)
 ```
 
+Open Codex: it asks whether to sign in to AmpUp Memory, and your browser opens the page (or ask Codex to sign you in, or
+run `~/.local/bin/ampup-memory-client join <server>`). Open it again and it says hooks need review: choose **Trust all and
+continue** (or `/hooks`; in its app, **Settings → Hooks**). From then on each conversation is kept whole, gets advice at its
+first prompt, and is rated with a typed `+` or `-`. Until you trust them the agent opens and ends each session itself, and
+keeps only its own short summary.
+
 `mcp.json` runs `ampup-memory-client mcp`, which reaches the server you signed in to (with none, `https://memory-api.ampup.ai`,
-or in personal mode the local server), and the agent opens and ends each session itself. The plugin declares no hooks (Codex runs a plugin's hooks only in
-its desktop app, after you trust them). For
-sessions recorded as runs, advice at the first prompt and rating a session with `+` or `-`, also run `ampup-memory hooks install --harness codex`.
+or in personal mode the local server). Once you are signed in it adds the hooks to `~/.codex/hooks.json`, after any of
+yours. The plugin declares none itself: Codex trusts a plugin's hooks for the plugin's exact files, so every update would
+stop them until you trusted them again, while in `hooks.json` one trust lasts across updates.
+
+- Codex trusts a hook by its place in the list, so another tool that puts its hook before ours stops ours until you trust
+  it again. Codex and `ampup-memory-client doctor` say so.
+- With OpenAI's connector to AmpUp Memory on in Codex too, a conversation is still one session, kept whole by the hooks.
+  With the connector alone, only what the agent writes of it is kept: no hook runs.
+- Remove the plugin (or turn it off) and the hooks do nothing, and the next session takes them out.
+- `ampup-memory-client hooks uninstall --harness codex` takes them out and keeps them out; `hooks install` puts them back.
 
 ## In ChatGPT
 

@@ -659,25 +659,36 @@ fn set_events(
     add: &[(&str, Value)],
     path: &Path,
 ) -> Result<()> {
-    for list in hooks.values_mut() {
+    // Ours goes back where it was: Codex trusts a hook at its place in the list, ours and any after it.
+    let mut add: Vec<_> = add.iter().map(|(event, e)| (*event, Some(e))).collect();
+    for (event, list) in hooks.iter_mut() {
         let Some(a) = list.as_array_mut() else {
             continue;
         };
+        let mut new = add.iter_mut().find(|(e, _)| e == event).map(|(_, n)| n);
+        let mut put_back = |e: &mut Value| match new.as_mut().and_then(|n| n.take()) {
+            Some(n) => {
+                *e = n.clone();
+                true
+            }
+            None => false,
+        };
         a.retain_mut(|e| {
             if command_of(e).is_some_and(ours_command) {
-                return false;
+                return put_back(e);
             }
             // A group (Codex, Gemini): its own commands, ours taken out; gone only if ours were all it had.
             if let Some(inner) = e.get_mut("hooks").and_then(Value::as_array_mut) {
                 let before = inner.len();
                 inner.retain(|h| !command_of(h).is_some_and(ours_command));
-                return !(inner.is_empty() && before > 0);
+                return !(inner.is_empty() && before > 0) || put_back(e);
             }
             true
         });
     }
     hooks.retain(|_, v| v.as_array().is_none_or(|a| !a.is_empty()));
     for (event, entry) in add {
+        let Some(entry) = entry else { continue };
         let list = hooks.entry(event.to_string()).or_insert_with(|| json!([]));
         match list.as_array_mut() {
             Some(a) => a.push(entry.clone()),
@@ -813,18 +824,200 @@ pub fn mark_codex_mcp_hooked() -> Result<bool> {
 const CODEX_TRUST: &str = "Codex skips new hooks until you trust them: run /hooks in Codex (in its app, Settings → \
                            Hooks) and trust AmpUp Memory's";
 
-/// For `doctor`: [`CODEX_TRUST`] when AmpUp Memory's Codex hooks are installed but none has run since they were
-/// written, so Codex is likely still waiting for the person to trust them.
-pub fn codex_hooks_waiting() -> Option<&'static str> {
-    let hooks = home().ok()?.join(".codex/hooks.json");
-    let ours = std::fs::read_to_string(&hooks)
-        .ok()?
-        .contains(" hook session-start --harness codex");
-    let written = std::fs::metadata(&hooks).and_then(|m| m.modified()).ok()?;
-    let ran = std::fs::metadata(crate::hook::ran_marker(Harness::Codex))
-        .and_then(|m| m.modified())
-        .ok();
-    (ours && ran.is_none_or(|r| r < written)).then_some(CODEX_TRUST)
+/// `~/.codex/config.toml`: Codex's plugins and the hooks trusted there. None where it can't be read.
+fn codex_config() -> Option<toml_edit::DocumentMut> {
+    let text = std::fs::read_to_string(home().ok()?.join(".codex/config.toml")).ok()?;
+    text.parse().ok()
+}
+
+/// Our hooks in `~/.codex/hooks.json`, by event, and what Codex's config says of each: `Some(true)` it is trusted,
+/// `Some(false)` the person turned it off, None it waits for their trust. Codex keeps trust under the hook's place in
+/// the list, so another tool's hook put in front of ours leaves ours waiting again, at a place with no trust or with
+/// the other hook's.
+fn codex_hooks() -> Vec<(String, Option<bool>)> {
+    let Ok(path) = home().map(|h| h.join(".codex/hooks.json")) else {
+        return vec![];
+    };
+    let doc = read_json(&path).unwrap_or_default();
+    let config = codex_config();
+    let state = config
+        .as_ref()
+        .and_then(|c| c.get("hooks")?.get("state")?.as_table_like());
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    // Each of ours: its event, whether it is off, the fingerprint Codex trusts at its place, and its own.
+    let mut ours = vec![];
+    for (event, groups) in doc["hooks"].as_object().into_iter().flatten() {
+        // `UserPromptSubmit` in the file is `user_prompt_submit` in the config.
+        let mut snake = String::new();
+        for c in event.chars() {
+            if c.is_ascii_uppercase() && !snake.is_empty() {
+                snake.push('_');
+            }
+            snake.push(c.to_ascii_lowercase());
+        }
+        for (g, group) in list(groups).iter().enumerate() {
+            for (h, hook) in list(&group["hooks"]).iter().enumerate() {
+                if !command_of(hook).is_some_and(ours_command) {
+                    continue;
+                }
+                let place = format!(":{snake}:{g}:{h}");
+                let said = state.and_then(|s| {
+                    s.iter().find(|(key, _)| {
+                        key.strip_suffix(&place)
+                            .is_some_and(|file| resolve(Path::new(file)) == resolve(&path))
+                    })
+                });
+                let of = |k: &str| said.and_then(|(_, s)| s.get(k));
+                let off = of("enabled").and_then(|e| e.as_bool()) == Some(false);
+                let trusted = of("trusted_hash").and_then(|t| t.as_str().map(String::from));
+                ours.push((event.clone(), off, trusted, codex_hash(&snake, hook)));
+            }
+        }
+    }
+    // A Codex that works its fingerprints out in another way matches none of them: any it trusts there counts.
+    let known = ours.iter().any(|(_, _, t, own)| t.as_ref() == Some(own));
+    ours.into_iter()
+        .map(|(event, off, trusted, own)| {
+            let trust = match off {
+                true => Some(false),
+                false => trusted.filter(|t| !known || *t == own).map(|_| true),
+            };
+            (event, trust)
+        })
+        .collect()
+}
+
+/// The fingerprint Codex (0.150 to 0.180) trusts one of our hooks by: the hook as written, its defaults filled in.
+fn codex_hash(event: &str, hook: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut handler = json!({"async": false});
+    if let (Some(all), Some(given)) = (handler.as_object_mut(), hook.as_object()) {
+        all.extend(given.clone());
+    }
+    let mut v = json!({"event_name": event, "hooks": [handler]});
+    v.sort_all_objects();
+    let hex: String = Sha256::digest(v.to_string())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256:{hex}")
+}
+
+/// Whether our hooks open Codex's sessions, by its own record of what is trusted; None where `hooks.json` holds none
+/// of ours (an administrator's config may).
+pub fn codex_hooks_run() -> Option<bool> {
+    let ours = codex_hooks();
+    let start =
+        |(event, trust): &(String, Option<bool>)| event == "SessionStart" && *trust == Some(true);
+    (!ours.is_empty()).then(|| ours.iter().any(start) && !codex_hooks_off())
+}
+
+/// Codex's own switch for every hook (`[features] hooks = false`).
+fn codex_hooks_off() -> bool {
+    codex_config()
+        .and_then(|c| c.get("features")?.get("hooks")?.as_bool())
+        .is_some_and(|on| !on)
+}
+
+/// Which of our Codex hooks wait for the person's trust, and what to do about it.
+pub fn codex_hooks_waiting() -> Option<String> {
+    let waiting: Vec<String> = codex_hooks()
+        .into_iter()
+        .filter(|(_, trust)| trust.is_none())
+        .map(|(event, _)| event)
+        .collect();
+    (!waiting.is_empty() && !codex_hooks_off()).then(|| {
+        format!(
+            "AmpUp Memory's hooks in Codex wait for your trust ({}). {CODEX_TRUST}",
+            waiting.join(", ")
+        )
+    })
+}
+
+/// For `doctor`: our plugin is on in Codex without its hooks, which the person took out.
+pub fn codex_plugin_without_hooks() -> bool {
+    codex_plugin_on() == Some(true)
+        && codex_hooks().is_empty()
+        && [BY_PLUGIN, BY_PERSON].contains(&plugin_hooks().as_str())
+}
+
+/// Who put our hooks in `~/.codex/hooks.json`, where our Codex plugin has to know: [`BY_PLUGIN`], [`WITH_PLUGIN`] or
+/// [`BY_PERSON`]; no file, an install by hand or none.
+fn plugin_hooks_file() -> PathBuf {
+    crate::client::config_dir().join("hooks/codex-plugin")
+}
+/// The plugin set them up: they go when it does.
+const BY_PLUGIN: &str = "set up";
+/// They went with the plugin: set up again if it comes back.
+const WITH_PLUGIN: &str = "removed with the plugin";
+/// The person took them out: the plugin leaves them out.
+const BY_PERSON: &str = "uninstalled";
+
+fn plugin_hooks() -> String {
+    std::fs::read_to_string(plugin_hooks_file()).unwrap_or_default()
+}
+
+fn note_plugin_hooks(how: &str) -> Result<()> {
+    let path = plugin_hooks_file();
+    create_dir(path.parent().context("has a parent")?)?;
+    std::fs::write(&path, how).with_context(|| format!("write {}", path.display()))
+}
+
+/// Whether our plugin is installed and on in Codex; None where its config can't say.
+fn codex_plugin_on() -> Option<bool> {
+    let config = codex_config()?;
+    let plugins = config.get("plugins").and_then(|p| p.as_table_like());
+    Some(plugins.is_some_and(|p| {
+        p.iter().any(|(name, plugin)| {
+            name.starts_with("ampup-memory@")
+                && plugin.get("enabled").and_then(|e| e.as_bool()) != Some(false)
+        })
+    }))
+}
+
+/// Our Codex plugin's hooks, put in `~/.codex/hooks.json` by the MCP server it starts, once someone is signed in. The
+/// plugin itself declares none: Codex trusts a plugin's hooks for the plugin's exact files, so each update would stop
+/// them until they are trusted again; there, it trusts the command alone, which an update doesn't change. Nothing of
+/// ours already there is touched, and hooks the person took out stay out.
+pub fn set_up_codex_plugin_hooks() -> Result<()> {
+    if crate::hook::hooks_off()
+        || codex_plugin_on() != Some(true)
+        // Set up before (and there, or taken out by hand since), or uninstalled.
+        || [BY_PLUGIN, BY_PERSON].contains(&plugin_hooks().as_str())
+        || !codex_hooks().is_empty()
+        // An update may be replacing this program: a later start names it.
+        || !Path::new(&exe()).is_file()
+    {
+        return Ok(());
+    }
+    let path = home()?.join(".codex/hooks.json");
+    let mut doc = read_json(&path)?;
+    set_hooks(&mut doc, &hooks_for(Harness::Codex, None, None), &path)?;
+    write(&path, &format!("{doc:#}\n"), false, false)?;
+    note_plugin_hooks(BY_PLUGIN)
+}
+
+/// Whether the plugin that set up Codex's hooks is gone (or off): they do nothing from then on, and the next session's
+/// start (`start`) takes them out of `~/.codex/hooks.json`.
+pub fn codex_plugin_gone(start: bool) -> bool {
+    if ![BY_PLUGIN, WITH_PLUGIN].contains(&plugin_hooks().as_str())
+        || codex_plugin_on() != Some(false)
+    {
+        return false;
+    }
+    if start && let Err(e) = remove_codex_plugin_hooks() {
+        eprintln!("ampup-memory-client: Codex's hooks weren't taken out: {e:#}");
+    }
+    true
+}
+
+fn remove_codex_plugin_hooks() -> Result<()> {
+    let path = home()?.join(".codex/hooks.json");
+    let mut doc = read_json(&path)?;
+    set_hooks(&mut doc, &[], &path)?;
+    write(&path, &format!("{doc:#}\n"), false, false)?;
+    let _ = std::fs::remove_file(crate::hook::ran_marker(Harness::Codex));
+    note_plugin_hooks(WITH_PLUGIN)
 }
 
 /// How the agent reaches the memory's MCP server.
@@ -1538,6 +1731,16 @@ pub fn cli(
         );
     }
     let changes = apply_with(h, url, org, mcp, remove, dry)?;
+    if h == Harness::Codex && !dry {
+        // Installed by hand they are the person's, whatever becomes of the plugin; uninstalled, it leaves them out.
+        let _ = std::fs::remove_file(plugin_hooks_file());
+        if remove {
+            let _ = std::fs::remove_file(crate::hook::ran_marker(h));
+            if codex_plugin_on() == Some(true) {
+                note_plugin_hooks(BY_PERSON)?;
+            }
+        }
+    }
     if dry
         && !remove
         && let Some(block) = hooks_block(h, url.filter(|_| named), org.filter(|_| named))

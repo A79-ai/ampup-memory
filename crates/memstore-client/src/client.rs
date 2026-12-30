@@ -1035,14 +1035,23 @@ fn wait_for_code(
     listener: std::net::TcpListener,
     state: &str,
 ) -> Result<(String, std::net::TcpStream)> {
-    listener.set_nonblocking(false)?;
+    // Looked at rather than waited on, so a sign-in nobody finishes ends, and frees its port for the next one.
+    listener.set_nonblocking(true)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(300);
     loop {
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
             "no sign-in within five minutes"
         );
-        let (mut conn, _) = listener.accept()?;
+        let mut conn = match listener.accept() {
+            Ok((conn, _)) => conn,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        conn.set_nonblocking(false)?;
         conn.set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut line = String::new();
         BufReader::new(&conn).read_line(&mut line)?;

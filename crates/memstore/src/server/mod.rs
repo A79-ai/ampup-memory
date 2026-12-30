@@ -20331,8 +20331,14 @@ async fn mcp(
             let name = req["params"]["name"].as_str().unwrap_or_default();
             let _running = crate::running::running(format!("tool {name}"));
             // The advice and session tools carry what a person typed: masked before anything reads it.
+            // The Codex conversation a call through OpenAI's connector is made in.
+            let connector = connector_thread(app, &req["params"]);
             let said = matches!(name, "get_advice" | "start_session" | "end_session").then(|| {
                 let mut a = said_redacted(req["params"]["arguments"].clone());
+                // Never `codex` alone, whatever the agent says: that is a session Codex's own hooks opened.
+                if connector.is_some() && a.is_object() {
+                    a["harness"] = json!(crate::sessions::CONNECTOR);
+                }
                 // A session an agent opens without naming its client is kept under the app the call came from.
                 if a.is_object()
                     && a["harness"].as_str().is_none_or(|h| h.trim().is_empty())
@@ -20356,13 +20362,14 @@ async fn mcp(
                     && let Some(o) = a.as_object_mut()
                 {
                     o.remove(CODEX_THREAD);
-                    if let Some(t) = codex_thread(&req["params"]) {
+                    if let Some(t) = codex_thread(&req["params"]).or(connector.clone()) {
                         o.insert(CODEX_THREAD.into(), json!(t));
                     }
                 }
-                // An agent's own start in a host with no hooks, which names the conversation on every call (ChatGPT:
-                // [`chatgpt_thread`]), is of that conversation: the session it has open there, not one more for each
-                // start the agent makes in it. A `thread` the call gave stands.
+                // An agent's own start through a connector, whose host names the conversation on every call (ChatGPT:
+                // [`chatgpt_thread`]; Codex: [`connector_thread`]), is of that conversation: the session it has open
+                // there (Codex's hooks', where they run), not one more for each start the agent makes in it. A `thread`
+                // the call gave stands.
                 if name == "start_session" && !hook {
                     // Which keys a host sends with a call, never their values: what tells whether it names its
                     // conversation, and how.
@@ -20385,7 +20392,7 @@ async fn mcp(
                 if name == "start_session"
                     && !hook
                     && a["thread"].as_str().is_none_or(|t| t.trim().is_empty())
-                    && let Some(t) = chatgpt_thread(&req["params"])
+                    && let Some(t) = connector.clone().or(chatgpt_thread(&req["params"]))
                     && let Some(o) = a.as_object_mut()
                 {
                     o.insert("thread".into(), json!(t));
@@ -21168,10 +21175,20 @@ async fn mcp(
                     Err(ToolError(reads_only_why(who, via, None)).into())
                 }
                 "end_session" if writes == Writes::Scope => {
-                    end_session(state, &store, scope, who, via, args)
-                        .await
-                        .map(|v| v.to_string())
-                        .map_err(runs_error)
+                    // Codex's hooks end the session they opened, with the whole conversation: ended by the agent's
+                    // call through a connector first, theirs would be refused, and the conversation lost.
+                    let hooks = match &connector {
+                        Some(t) => crate::sessions::hooks_have(&store, scope, who, t).await,
+                        None => Ok(false),
+                    };
+                    match hooks {
+                        Ok(false) => end_session(state, &store, scope, who, via, args)
+                            .await
+                            .map(|v| v.to_string())
+                            .map_err(runs_error),
+                        Ok(true) => Ok(HOOKS_END.into()),
+                        Err(e) => Err(e),
+                    }
                 }
                 "get_advice" => {
                     // Routed to the note of the repository the session runs in, when its hook said.
@@ -22716,8 +22733,12 @@ async fn open_session(
     // A start naming a conversation the caller has a session open for (the agent's own start, where the hooks
     // opened one before their line reached it, or the hooks' start after the agent's) is that session: one
     // conversation is one session, recorded and read for facts once. Its advice is the next get_advice's.
+    // One start of a conversation at a time, until its session is held: two at once would each find none open.
+    let one = crate::sessions::starting(session.scope(), who, args).await;
     let (open, today) = crate::sessions::open_in_thread(store, session.scope(), who, args).await?;
     if let Some(l) = open {
+        drop(one);
+        let l = crate::sessions::taken_by_hooks(store, session.scope(), l, args);
         // A hook's start with the first prompt that finds the session already opened without one (the harness's
         // session-start hook, whose open in a copy reached the memory first: a program types its prompt at once) is
         // that prompt's lookup: otherwise the task's advice is never routed, and the prompt goes without it.
@@ -22747,6 +22768,7 @@ async fn open_session(
     // person's sessions of the day from the log as the thread's look read it.
     let l =
         crate::sessions::start(store, session.scope(), who, &acl, args, None, false, today).await?;
+    drop(one);
     crate::phases::mark("session opened");
     let context = args["context"].as_str().unwrap_or_default().trim();
     // Nothing for a request the harness made for itself ([`crate::sessions::harness_own_request`]); the request
@@ -25087,6 +25109,17 @@ fn chatgpt_thread(params: &Value) -> Option<String> {
     let t = params["_meta"]["openai/session"].as_str()?.trim();
     (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
 }
+
+/// The conversation a call through OpenAI's connector was made in where the agent is Codex: `_meta`'s `sessionId`, the
+/// `session_id` Codex gives its hooks. The connector passes on no turn metadata ([`codex_thread`]).
+fn connector_thread(app: &str, params: &Value) -> Option<String> {
+    let t = params["_meta"]["sessionId"].as_str()?.trim();
+    (app == "openai-mcp" && !t.is_empty() && t.len() <= 128).then(|| t.to_string())
+}
+
+/// What an agent's end of a session Codex's hooks have open is answered.
+const HOOKS_END: &str = "AmpUp Memory's hooks end this session themselves, with the whole conversation, when it ends: \
+    there is nothing to end now.";
 
 /// A session's advice step with nothing new to serve.
 const NO_NEW_ADVICE: &str =
