@@ -874,15 +874,17 @@ pub(super) async fn search(
     let reserve = 400 + arrived.len();
     // The source text that matches, ahead of the results: as many of the passages as the answer has room for.
     let mut also = String::new();
+    let mut lines_of: Vec<String> = vec![];
     let mut texts = named_rows.len();
     for p in &passages {
         let (refs, named) = (out.refs.clone(), out.named.clone());
-        let text = out.passage(p);
+        let text = out.passage(p, false);
         if also.len() + text.len() + 80 * out.refs.len() + reserve > ask.max_chars {
             (out.refs, out.named) = (refs, named);
             break;
         }
         also.push_str(&text);
+        lines_of.push(text);
         texts += 1;
     }
     let mut body = String::new();
@@ -905,10 +907,25 @@ pub(super) async fn search(
         shown += 1;
     }
     // What the query names, ahead of every other row.
-    let mut first = String::new();
-    for p in &named_rows {
-        first.push_str(&out.passage(p));
+    let mut firsts: Vec<String> = named_rows.iter().map(|p| out.passage(p, false)).collect();
+    // Every row has its place: the room left shows the best of them whole, or of a long one its matching part,
+    // rather than one line. So no text shown whole takes another row's place.
+    let mut spare = ask.max_chars.saturating_sub(
+        firsts.iter().map(String::len).sum::<usize>()
+            + also.len()
+            + body.len()
+            + 80 * out.refs.len()
+            + reserve,
+    );
+    let rows = named_rows.iter().zip(&mut firsts);
+    for (p, line) in rows.chain(passages.iter().zip(&mut lines_of)) {
+        let whole = out.passage(p, true);
+        if whole.len() <= line.len() + spare {
+            spare = spare + line.len() - whole.len();
+            *line = whole;
+        }
     }
+    let (first, also) = (firsts.concat(), lines_of.concat());
 
     let mut lines = vec![];
     let passages_match = |n: usize| {
@@ -1451,8 +1468,9 @@ impl<'a> Text<'a> {
         text
     }
 
-    /// An item's episode (`universal::Item`), its kind and title, with its best-matching line.
-    fn passage(&mut self, p: &universal::Item) -> String {
+    /// An item's episode (`universal::Item`), its kind and title, with its best-matching line, or (`whole`) with its
+    /// text: all of it, or the part the search shows of a long one, said to be a part.
+    fn passage(&mut self, p: &universal::Item, whole: bool) -> String {
         let e = &p.episode_id;
         let r = self.eref(e);
         let s = self.sources.get(e);
@@ -1472,17 +1490,24 @@ impl<'a> Text<'a> {
             first.push_str(&format!(" · {subject}"));
         }
         first.push_str(&format!(" [{r}]\n"));
-        let line = match self.best_unit(e) {
-            Some(u) => self.said(e, u),
-            None => {
-                let text = one_line(&p.text);
-                let title = s.and_then(|s| s.header.title.as_deref()).map(one_line);
-                let text = title
-                    .and_then(|t| text.strip_prefix(t.as_str()).map(str::trim_start))
-                    .filter(|rest| !rest.is_empty())
-                    .unwrap_or(&text);
-                format!("said: \"{}\"", excerpt(text, self.query, SNIPPET_CHARS))
-            }
+        let text = || {
+            let text = one_line(&p.text);
+            let title = s.and_then(|s| s.header.title.as_deref()).map(one_line);
+            title
+                .and_then(|t| text.strip_prefix(t.as_str()).map(str::trim_start))
+                .filter(|rest| !rest.is_empty())
+                .map_or(text.clone(), String::from)
+        };
+        let line = match (whole, p.cut_from) {
+            (true, None) => format!("text: \"{}\"", text()),
+            (true, Some(n)) => format!(
+                "part of its {n} characters (get_episode reads all): \"…{}…\"",
+                text()
+            ),
+            (false, _) => match self.best_unit(e) {
+                Some(u) => self.said(e, u),
+                None => format!("said: \"{}\"", excerpt(&text(), self.query, SNIPPET_CHARS)),
+            },
         };
         format!("{first}   {line}\n")
     }
