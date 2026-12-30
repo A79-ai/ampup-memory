@@ -18268,7 +18268,7 @@ fn telemetry_state(state: &State) -> Result<crate::telemetry::Envelope> {
     })
 }
 
-/// The inventory payload this server would send now (`crate::telemetry::inventory`), counting it
+/// The inventory payload this server would send now (`crate::telemetry::holdings`), counting it
 /// only when none was counted yet: the count reads every scope's episode sources.
 async fn latest_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
     if let Some(e) = state.inventory.lock().unwrap().clone() {
@@ -18283,7 +18283,12 @@ async fn latest_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
 async fn telemetry_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
     use crate::telemetry::{CONTRACT, DeploymentId, Envelope, Payload};
     let store = state.store.read().unwrap().clone();
-    let (inventory, by_org) = crate::telemetry::holdings(&store).await?;
+    let mut counted = reports::counted(state).await;
+    let last = counted.clone();
+    let (inventory, by_org) = crate::telemetry::holdings(&store, &mut counted).await?;
+    if counted != last {
+        reports::keep_counted(state, &counted).await;
+    }
     crate::usage::METER.gauges(by_org);
     Ok(Envelope {
         contract: CONTRACT,
