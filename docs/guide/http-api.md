@@ -307,7 +307,8 @@ What was learned from the conversation stays: advice, and the notes its author a
 from their messages. A fact that cites only its records goes with them, and so does one that cites anything else too, since
 a fact is read only by who may read all it cites. `forget_memory` forgets a note or a fact. The next purge
 (`purge_retracted`, or the nightly one) deletes the text of a conversation forgotten whole and its sessions' rows from
-storage, and with `AMPUP_MEMORY_PURGE_FORGOTTEN=on` that of single messages and notes forgotten too.
+storage, and with `AMPUP_MEMORY_PURGE_FORGOTTEN=on` that of single messages and notes forgotten too, but for what
+[Deletion](security-model.md#deletion) lists as not erased yet, such as a note the server wrote from what someone typed.
 
 ### What it learned: `/lessons`
 
