@@ -28,6 +28,7 @@ use crate::usage::{Bucket, HourOrg, Usage};
 const DIR: &str = "_reports";
 const DELIVERED: &str = "_delivered.json";
 const ORG_LIMITS: &str = "_org_limits.json";
+const COUNTED: &str = "_counted.json";
 const STOPPED: &str = "_stopped.jsonl.gz";
 /// The stopped processes' reports a starting process had to read one at a time past which it writes [`STOPPED`] again.
 const APART: usize = 25;
@@ -531,6 +532,47 @@ pub async fn keep_org_limits(
         .await
         .with_context(|| format!("write {ORG_LIMITS}"))?;
     Ok(())
+}
+
+/// Each scope's episodes by type and connector as the last inventory counted them ([`crate::telemetry::Counted`]), this
+/// process's or another's. None kept, or not read, everything is counted again.
+pub async fn counted(state: &State) -> crate::telemetry::Counted {
+    let read = async {
+        let Some(op) = place(state).await? else {
+            return Ok(Default::default());
+        };
+        match op.read(COUNTED).await {
+            Ok(b) => serde_json::from_slice(&b.to_vec()).with_context(|| format!("read {COUNTED}")),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(anyhow::Error::from(e).context(format!("read {COUNTED}"))),
+        }
+    };
+    read.await.unwrap_or_else(|e| {
+        eprintln!(
+            "telemetry: the last inventory's counts not read, every scope is counted again: {}",
+            super::writer::redacted(&e)
+        );
+        Default::default()
+    })
+}
+
+/// Keep `counts` for the next inventory ([`counted`]). Unkept, the next one counts again.
+pub async fn keep_counted(state: &State, counts: &crate::telemetry::Counted) {
+    let write = async {
+        let Some(op) = place(state).await? else {
+            return Ok(());
+        };
+        op.write(COUNTED, serde_json::to_vec(counts)?)
+            .await
+            .with_context(|| format!("write {COUNTED}"))?;
+        anyhow::Ok(())
+    };
+    if let Err(e) = write.await {
+        eprintln!(
+            "telemetry: the inventory's counts not kept: {}",
+            super::writer::redacted(&e)
+        );
+    }
 }
 
 /// Read what the control plane last stopped for each org, as the sender kept it, into `crate::limits`. Unread
