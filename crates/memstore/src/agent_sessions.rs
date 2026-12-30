@@ -1097,12 +1097,18 @@ pub async fn team_usage(
     // What people's own machines sent ([`crate::local_usage`]), read apart from the kept answer: a machine's send
     // then costs no one a second pass over the log. Never beside a program's sessions alone, and only while the org
     // takes it: turned off, what was sent before is no longer shown.
-    let takes = match session.scope().org_name() {
-        Some(org) => store.directory().await?.dir.takes_local_usage(org),
-        None => false,
+    let (takes, since) = match session.scope().org_name() {
+        Some(org) => {
+            let dir = &store.directory().await?.dir;
+            (
+                dir.takes_local_usage(org),
+                crate::local_usage::since(dir, org),
+            )
+        }
+        None => (false, 0),
     };
     if takes && !automated {
-        let rows = store.usage_days(session.scope()).await?;
+        let rows = store.usage_days(session.scope(), since).await?;
         let repos = crate::local_usage::Repos::read(store, session.scope()).await?;
         crate::local_usage::add_to(&mut usage, rows, &repos, of);
     }

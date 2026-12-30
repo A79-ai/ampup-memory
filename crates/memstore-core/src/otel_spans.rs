@@ -588,9 +588,9 @@ impl Store {
             return Ok(());
         }
         let ns = scope.namespace();
-        self.ensure_table(&ns, OTEL_SPANS, otel_spans_schema()?)
+        let (table, _) = self
+            .own_target(scope, OTEL_SPANS, otel_spans_schema)
             .await?;
-        let table = self.write_target(&ns, OTEL_SPANS).await?;
         let now = now_micros();
         let text = |f: &dyn Fn(&SpanRow) -> &str| -> ArrayRef {
             Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))

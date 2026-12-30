@@ -113,9 +113,13 @@ pub(crate) fn may_be_saved(e: &anyhow::Error) -> bool {
 /// A write in the name of someone forgotten since it began ([`crate::forgets`]), to them.
 pub const FORGOTTEN: &str = "nothing was saved: you were removed from this org while this was being saved. If you have been invited again, send it again";
 
-/// A write to an org or a team deleted since it began ([`crate::offboard::Making`]). Not to be sent again: one of the
-/// same name made since is another's.
+/// A write to an org or a team deleted since it began ([`crate::offboard::Making`]), or cleared
+/// ([`crate::own_rows`]). Not to be sent again: one of the same name made since is another's.
 pub const DELETED: &str = "nothing was saved: this memory was deleted while this was being saved";
+
+/// A write to an org whose memory is being cleared ([`crate::own_rows`]).
+pub(crate) const CLEARING: &str =
+    "nothing was saved: this memory is being cleared. Send it again in a minute";
 
 /// Whether `e` is a refusal that sending again doesn't change: [`FORGOTTEN`] or [`DELETED`], as its sender is told.
 pub fn refused_for_good(e: &anyhow::Error) -> Option<&'static str> {
@@ -149,6 +153,7 @@ pub(crate) fn says_send_again(text: &str) -> Option<&'static str> {
         FILES_GONE,
         NAMES_FORGOTTEN,
         NOT_CHECKED,
+        CLEARING,
         TABLE_GONE,
     ]
     .into_iter()

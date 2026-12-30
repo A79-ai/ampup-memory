@@ -912,6 +912,7 @@ impl Metrics {
         self.register(Box::new(MEMORY_SHED.clone()));
         self.register(Box::new(crate::silence::SILENT.clone()));
         self.register(Box::new(crate::silence::GIVEN_UP.clone()));
+        self.register(Box::new(crate::own_rows::GIVEN_UP.clone()));
     }
 
     /// Set what is read when scraped: the memory in use and the limit.
