@@ -948,7 +948,7 @@ export function Home({
 
             {/* What memory saved, one box: against the sessions held out from it, and by reuse. Two figures worked
                 out differently, side by side, never added together. */}
-            {admin && ((savingsGot.done && effect) || reused || cold) && (
+            {admin && ((savingsGot.done && (effect || cold)) || reused) && (
               <section className="hm-box" aria-labelledby="hm-effect">
                 <h3 className="hm-box-h" id="hm-effect">
                   Saved
