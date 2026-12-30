@@ -16,7 +16,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use serde_json::Value;
 
-use super::{Conversation, Found, Item, Turn, files_in, read_json, time};
+use super::{Conversation, Found, Item, NOTHING_SAID, Reason, Turn, files_in, read_json, time};
 
 /// Whether `name` is in a folder of Gemini Apps activity (`…/Gemini Apps/MyActivity.json`, or its translation:
 /// the folder's name starts with "Gemini" in every language Takeout writes).
@@ -69,7 +69,10 @@ pub fn read(path: &Path) -> Result<Found> {
         };
         for r in list {
             let Some(at) = r["time"].as_str().and_then(time::parse) else {
-                found.skip("records with no time");
+                found.skip(Reason {
+                    one: "record with no time",
+                    many: "records with no time",
+                });
                 continue;
             };
             let title = r["title"].as_str().unwrap_or_default();
@@ -84,7 +87,10 @@ pub fn read(path: &Path) -> Result<Found> {
             let prompt = title.strip_prefix("Prompted ");
             if prompt.is_none() && answer.is_empty() {
                 // Other activity: a cleared history, feedback given, a feature used.
-                found.skip("records of other activity (not a prompt)");
+                found.skip(Reason {
+                    one: "record of other activity (not a prompt)",
+                    many: "records of other activity (not a prompt)",
+                });
                 continue;
             }
             let mut prompt = prompt.unwrap_or(title).trim().to_string();
@@ -144,7 +150,7 @@ pub fn read(path: &Path) -> Result<Found> {
             }
         }
         if turns.is_empty() {
-            found.skip("with nothing said in them");
+            found.skip(NOTHING_SAID);
             continue;
         }
         found.items.push(Item::Conversation(Conversation {

@@ -612,7 +612,8 @@ fn enc(s: &str) -> String {
     out
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
+/// `n` with the word for it: `one` for 1, `many` for any other number.
+pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
