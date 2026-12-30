@@ -1263,26 +1263,6 @@ async fn whole(
         None => first_day,
     };
 
-    let log = crate::sessions::list(store, scope).await?;
-    crate::phases::mark("agent sessions log read");
-    // The reader's own parts of this agent's sessions (everyone's, of every agent unless one is named), by
-    // conversation, which is its person's: another's that names the same one is a row of its own.
-    let mut by: BTreeMap<(&str, &str), Vec<&Logged>> = BTreeMap::new();
-    for l in log.iter().map(|l| &**l) {
-        let theirs = match among {
-            Some(people) => people.contains(&crate::people::directory::user_id(&l.asker)),
-            None => everyone || crate::auth::acl::norm_id(&l.asker) == me,
-        };
-        if !theirs || !shown(l, harness) {
-            continue;
-        }
-        let key = l
-            .session
-            .as_ref()
-            .and_then(|s| s.thread.as_deref())
-            .unwrap_or(&l.answer_id);
-        by.entry((l.asker.as_str(), key)).or_default().push(l);
-    }
     // Begun before the window, and used in it: their use alone counts, by person ([`crate::team_usage`]).
     let first_date = date_of(first_day);
     let went_on = |r: &Row| {
@@ -1292,34 +1272,66 @@ async fn whole(
                 u.is_some_and(|u| u.days.keys().next_back().is_some_and(|d| *d >= first_date))
             })
     };
-    let mut rows: Vec<Row> = by
-        .into_values()
-        .flat_map(|mut parts| {
-            parts.sort_by(|a, b| (a.asked_at, &a.answer_id).cmp(&(b.asked_at, &b.answer_id)));
-            // A conversation cut into one session per task ([`crate::task_turns`]): a row per task, from each part
-            // that follows a cut on.
-            let mut tasks: Vec<Vec<&Logged>> = vec![];
-            for p in parts {
-                let follows = p
-                    .session
-                    .as_ref()
-                    .and_then(|s| s.span.as_ref())
-                    .is_some_and(|s| s.after.is_some());
-                match tasks.last_mut() {
-                    Some(t) if !follows => t.push(p),
-                    _ => tasks.push(vec![p]),
-                }
+    // What the sessions were about is read beside them: neither read needs the other, and both wait on storage.
+    let listed = std::sync::OnceLock::new();
+    let sessions = async {
+        let got = crate::sessions::list(store, scope).await?;
+        let log: &[std::sync::Arc<Logged>] = listed.get_or_init(|| got);
+        crate::phases::mark("agent sessions log read");
+        // The reader's own parts of this agent's sessions (everyone's, of every agent unless one is named), by
+        // conversation, which is its person's: another's that names the same one is a row of its own.
+        let mut by: BTreeMap<(&str, &str), Vec<&Logged>> = BTreeMap::new();
+        for l in log.iter().map(|l| &**l) {
+            let theirs = match among {
+                Some(people) => people.contains(&crate::people::directory::user_id(&l.asker)),
+                None => everyone || crate::auth::acl::norm_id(&l.asker) == me,
+            };
+            if !theirs || !shown(l, harness) {
+                continue;
             }
-            tasks.into_iter().map(|parts| Row {
-                at: parts[0].asked_at,
-                parts,
+            let key = l
+                .session
+                .as_ref()
+                .and_then(|s| s.thread.as_deref())
+                .unwrap_or(&l.answer_id);
+            by.entry((l.asker.as_str(), key)).or_default().push(l);
+        }
+        let rows: Vec<Row> = by
+            .into_values()
+            .flat_map(|mut parts| {
+                parts.sort_by(|a, b| (a.asked_at, &a.answer_id).cmp(&(b.asked_at, &b.answer_id)));
+                // A conversation cut into one session per task ([`crate::task_turns`]): a row per task, from each part
+                // that follows a cut on.
+                let mut tasks: Vec<Vec<&Logged>> = vec![];
+                for p in parts {
+                    let follows = p
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.span.as_ref())
+                        .is_some_and(|s| s.after.is_some());
+                    match tasks.last_mut() {
+                        Some(t) if !follows => t.push(p),
+                        _ => tasks.push(vec![p]),
+                    }
+                }
+                tasks.into_iter().map(|parts| Row {
+                    at: parts[0].asked_at,
+                    parts,
+                })
             })
-        })
-        .filter(|r| r.at >= since || went_on(r))
-        .collect();
-    // A backfilled one began when it ran, before it was sent: the window is the days it ran in.
-    let ran = ran_at(store, scope, rows.iter().map(|r| r.first())).await?;
-    crate::phases::mark("agent sessions run times read");
+            .filter(|r| r.at >= since || went_on(r))
+            .collect();
+        // A backfilled one began when it ran, before it was sent: the window is the days it ran in.
+        let ran = ran_at(store, scope, rows.iter().map(|r| r.first())).await?;
+        crate::phases::mark("agent sessions run times read");
+        anyhow::Ok((log, rows, ran))
+    };
+    let topics = async {
+        let topics = crate::advice::topics(session, store, who).await?;
+        crate::phases::mark("agent sessions topics read");
+        anyhow::Ok(topics)
+    };
+    let ((log, mut rows, ran), topics) = tokio::try_join!(sessions, topics)?;
     for r in &mut rows {
         if let Some(t) = ran.get(r.first().answer_id.as_str()) {
             r.at = *t;
@@ -1376,13 +1388,11 @@ async fn whole(
     }
     rows.sort_by(|a, b| (rank(b), &b.first().answer_id).cmp(&(rank(a), &a.first().answer_id)));
 
-    let topics = crate::advice::topics(session, store, who).await?;
-    crate::phases::mark("agent sessions topics read");
     let named = |k: &str| crate::session_topics::named(&topics, k);
     // Rules told and repeated, over every session kept (an earlier teller may be before the window): everyone's only,
     // where every teller is the reader's to count.
     let told = match everyone {
-        true => crate::repeat_rules::of(&log),
+        true => crate::repeat_rules::of(log),
         false => HashMap::new(),
     };
     crate::phases::mark("agent sessions rules told");
