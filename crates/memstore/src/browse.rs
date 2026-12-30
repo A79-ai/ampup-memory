@@ -2267,7 +2267,8 @@ pub(crate) fn title(text: &str) -> String {
                         .trim()
                 }),
         )
-        .find(|l| !l.is_empty())
+        // Not the tag that opens what the person pasted.
+        .find(|l| !l.is_empty() && !l.starts_with("<pasted_content"))
         .unwrap_or_default();
     let mut title: String = line.chars().take(90).collect();
     if line.chars().count() > 90 {

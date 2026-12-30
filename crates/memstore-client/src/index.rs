@@ -719,7 +719,14 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
         {
             server_names(&v["attachment"], &mut servers);
         }
-        if line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"") {
+        if [
+            "\"type\":\"user\"",
+            "\"type\":\"assistant\"",
+            "\"type\":\"queued_command\"",
+        ]
+        .iter()
+        .any(|t| line.contains(t))
+        {
             text.push_str(&line);
             text.push('\n');
         }
