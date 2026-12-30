@@ -404,6 +404,10 @@ though they are invited again before it lands; one begun once they are back is s
   Neither stops the other sooner, so a request sent again and again never keeps the first from its end. A server from
   before this doesn't look, and adds people while their forget is at work.
 - **An org deleted, or made again, during a forget:** the forget stops in the same places: 409, `code: org_gone`.
+- **A save to an org or a team that is deleted:** the tables a write needs are made only once the directory, read just
+  before and again just after, says the org or team isn't deleted (`offboard::Making`). If it is, the save is refused:
+  403, and not to be sent again, as one of the same name made since is another's. 503 where the directory can't be read.
+  A name the directory doesn't know is let through.
 - **Why no order slips through:** the ledger takes a row only on the snapshot it was checked against. A mark that lands
   between the two moves the ledger, and the write is checked again. A write that lands before the mark is in the ledger
   as the forget starts to read.

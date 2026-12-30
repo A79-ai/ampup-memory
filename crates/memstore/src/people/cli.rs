@@ -224,7 +224,8 @@ pub enum OrgCmd {
     },
     /// Empty an org's memory and keep the org (the operator only): every episode, fact, session, note and piece of
     /// advice of it and its teams goes, with their search indexes; its members, teams, keys and settings stay, so the
-    /// same people sign in to an empty memory. For an org nobody is using while it runs
+    /// same people sign in to an empty memory. For an org nobody is using while it runs: what is written to it
+    /// meanwhile may outlive the clear, and may go with it, even where its sender was told that it was saved
     Clear {
         org: String,
         /// The org's name again: there is no undo
