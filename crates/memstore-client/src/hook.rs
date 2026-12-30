@@ -6955,13 +6955,15 @@ fn asked(steps: &mut Vec<Step>, said: &str) {
 
 /// What the person typed while the agent worked, from Claude Code's transcript: not a user turn but an attachment
 /// (`queued_command`) the running turn is handed, its text or (with an image) its blocks. A queued shell command
-/// (`!…`) is not something they said, nor is what another agent sent (`isMeta`, or a sub-agent's own line).
+/// (`!…`) is not something they said, nor is what another agent sent (`isMeta`, an `origin` that isn't `human`, or a
+/// sub-agent's own line).
 fn queued(v: &Value) -> Option<String> {
     let a = &v["attachment"];
     let theirs = v["type"] == "attachment"
         && a["type"] == "queued_command"
         && a["commandMode"].as_str().is_none_or(|m| m == "prompt")
         && a["isMeta"] != true
+        && a["origin"]["kind"].as_str().is_none_or(|k| k == "human")
         && v["isSidechain"] != true;
     if !theirs {
         return None;
@@ -6972,20 +6974,37 @@ fn queued(v: &Value) -> Option<String> {
 }
 
 /// A message with what the person wrote before what they pasted (`<pasted_content>` blocks, each marked `[pasted]`):
-/// a trace keeps a message's start, and the server takes its first line for the request and a title.
+/// a trace keeps a message's start, and the server takes its first line for the request and a title. Only the tags are
+/// left out: words on a tag's own line are kept.
 pub fn words_first(text: &str) -> String {
     let (mut own, mut pasted, mut pasting) = (String::new(), String::new(), false);
-    for line in text.lines() {
-        if line.starts_with("<pasted_content") {
+    for mut line in text.lines() {
+        if !pasting
+            && line.starts_with("<pasted_content")
+            && let Some((_, rest)) = line.split_once('>')
+        {
             pasting = true;
             pasted.push_str("[pasted] ");
-        } else if line.starts_with("</pasted_content") {
-            pasting = false;
-        } else {
-            let part = if pasting { &mut pasted } else { &mut own };
-            part.push_str(line);
-            part.push('\n');
+            line = rest.trim_start();
+            if line.is_empty() {
+                continue;
+            }
         }
+        if pasting
+            && let Some((end, tag)) = line.split_once("</pasted_content")
+            && let Some((_, rest)) = tag.split_once('>')
+        {
+            pasting = false;
+            pasted.push_str(end);
+            pasted.push('\n');
+            line = rest.trim_start();
+            if line.is_empty() {
+                continue;
+            }
+        }
+        let part = if pasting { &mut pasted } else { &mut own };
+        part.push_str(line);
+        part.push('\n');
     }
     format!("{}\n{pasted}", own.trim()).trim().to_string()
 }
