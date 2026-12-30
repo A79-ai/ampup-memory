@@ -5863,6 +5863,8 @@ async fn warm_needed(st: &State) -> Result<()> {
 struct StudioWarmup {
     warmed: Vec<Scope>,
     quiet: Vec<Scope>,
+    /// Those of `warmed`, the cell's own org, whose Home's data was loaded in time too.
+    home_loaded: Vec<Scope>,
 }
 
 /// Retry the whole pass so a directory change during backoff is picked up. Successful
@@ -5984,11 +5986,10 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
         let Some(warmed) = unless_missing(&scope, warmed)? else {
             continue;
         };
-        if !loaded
-            && tokio::time::timeout(HOME_AFTER_SERVING, home)
-                .await
-                .is_err()
-        {
+        loaded = loaded || tokio::time::timeout(HOME_AFTER_SERVING, home).await.is_ok();
+        if loaded {
+            studio.home_loaded.push(warmed.clone());
+        } else {
             eprintln!(
                 "warm-up: {scope}'s Home not loaded {}s after its serving data: serving without it, its reads load the rest",
                 HOME_AFTER_SERVING.as_secs()
@@ -6114,10 +6115,8 @@ async fn warm_studio(st: Arc<State>, plan: StudioWarmup) {
     if !st.standalone && !memstore_core::cell::is_default() {
         let rest = tokio::time::Instant::now() + Duration::from_secs(90);
         // But the Homes of the few people most likely to open the console next, whose data is loaded.
-        for scope in &plan.warmed {
-            if matches!(scope, Scope::NamedOrg(_)) && scope.org_name().is_some_and(own_org) {
-                crate::loads::by("home_prime", home_readers::prime_latest(&st, scope)).await;
-            }
+        for scope in &plan.home_loaded {
+            crate::loads::by("home_prime", home_readers::prime_latest(&st, scope)).await;
         }
         tokio::time::sleep_until(rest).await;
         if *st.closing.borrow() {
