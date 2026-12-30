@@ -157,6 +157,96 @@ function claudeTool(tool: string, input: any): { name: string; input: any } {
   }
 }
 
+// GPT models get OpenCode's `apply_patch` tool instead of `edit`/`write`, and one patch can touch several
+// files while one transcript line names one file. So a completed patch is written as one Edit/Write/MultiEdit
+// line per file it touches, in the shapes the client already reads. Anything we can't read (a failed patch,
+// a malformed one) is passed on raw, exactly as before: the session must never stop because of it.
+type PatchEdit = { old_string: string; new_string: string }
+
+function applyPatchTools(patchText: unknown): { name: string; input: any }[] | null {
+  if (typeof patchText !== "string") return null
+  const lines = patchText.replace(/\r\n/g, "\n").split("\n")
+  while (lines.length && lines[lines.length - 1] === "") lines.pop()
+  if (lines[0] !== "*** Begin Patch" || lines[lines.length - 1] !== "*** End Patch") return null
+
+  const tools: { name: string; input: any }[] = []
+  let i = 1
+  const header = (line: string, kind: string) =>
+    line.startsWith(`*** ${kind} File: `) ? line.slice(kind.length + 11).trim() : null
+
+  while (i < lines.length - 1) {
+    const line = lines[i]
+    const added = header(line, "Add")
+    const updated = header(line, "Update")
+    const deleted = header(line, "Delete")
+    if (added !== null) {
+      if (!added) return null
+      const content: string[] = []
+      i++
+      while (i < lines.length - 1 && !lines[i].startsWith("*** ")) {
+        if (!lines[i].startsWith("+")) return null
+        content.push(lines[i].slice(1))
+        i++
+      }
+      tools.push({ name: "Write", input: { file_path: added, content: content.length ? content.join("\n") + "\n" : "" } })
+    } else if (deleted !== null) {
+      if (!deleted) return null
+      i++
+      // A deletion carries no new text; an Edit with an empty new_string records the path in "Files changed"
+      // without inventing content the model wrote.
+      tools.push({ name: "Edit", input: { file_path: deleted, old_string: "", new_string: "" } })
+    } else if (updated !== null) {
+      if (!updated) return null
+      i++
+      let path = updated
+      if (i < lines.length - 1 && lines[i].startsWith("*** Move to: ")) {
+        path = lines[i].slice("*** Move to: ".length).trim()
+        if (!path) return null
+        i++
+      }
+      const edits: PatchEdit[] = []
+      while (i < lines.length - 1 && lines[i].startsWith("@@")) {
+        i++
+        const oldLines: string[] = []
+        const newLines: string[] = []
+        while (i < lines.length - 1 && !lines[i].startsWith("@@") && !lines[i].startsWith("*** ")) {
+          const hunk = lines[i]
+          if (hunk.startsWith(" ")) {
+            oldLines.push(hunk.slice(1))
+            newLines.push(hunk.slice(1))
+          } else if (hunk.startsWith("-")) {
+            oldLines.push(hunk.slice(1))
+          } else if (hunk.startsWith("+")) {
+            newLines.push(hunk.slice(1))
+          } else if (hunk === "") {
+            // A blank context line some models emit without its leading space.
+            oldLines.push("")
+            newLines.push("")
+          } else {
+            return null
+          }
+          i++
+        }
+        if (i < lines.length - 1 && lines[i] === "*** End of File") i++
+        if (!oldLines.length && !newLines.length) return null
+        edits.push({ old_string: oldLines.join("\n"), new_string: newLines.join("\n") })
+      }
+      if (!edits.length && path === updated) return null
+      if (edits.length === 1) {
+        tools.push({ name: "Edit", input: { file_path: path, ...edits[0] } })
+      } else if (edits.length > 1) {
+        tools.push({ name: "MultiEdit", input: { file_path: path, edits } })
+      } else {
+        // A pure rename: record the new path, with no invented text.
+        tools.push({ name: "Edit", input: { file_path: path, old_string: "", new_string: "" } })
+      }
+    } else {
+      return null
+    }
+  }
+  return tools.length ? tools : null
+}
+
 function resultText(output: unknown): string {
   if (typeof output === "string") return output
   if (output == null) return ""
@@ -212,17 +302,27 @@ async function writeTranscript(sdk: any, s: Session, cwd: string): Promise<void>
       if (p?.type === "text" && typeof p.text === "string" && p.text.trim() && !p.synthetic) {
         line(uuid, "assistant", [{ type: "text", text: p.text }], info.time?.created)
       } else if (p?.type === "tool" && (p.state?.status === "completed" || p.state?.status === "error")) {
-        const t = claudeTool(p.tool, p.state.input)
-        line(uuid, "assistant", [{ type: "tool_use", id: p.callID, name: t.name, input: t.input }], info.time?.created)
         const failed = p.state.status === "error"
-        line(`${uuid}:result`, "user", [
-          {
-            type: "tool_result",
-            tool_use_id: p.callID,
-            content: failed ? resultText(p.state.error) : resultText(p.state.output),
-            ...(failed ? { is_error: true } : {}),
-          },
-        ])
+        // One apply_patch call can change several files: one (tool_use, tool_result) pair per file, with
+        // deterministic ids (the first keeps the ids the raw line had, so a transcript written before this
+        // change doesn't gain a duplicate; the rest are suffixed by position). Lines are written once by
+        // uuid and reloaded from disk on restart, so a restarted OpenCode writes none of them again.
+        const expanded =
+          p.tool === "apply_patch" && !failed ? applyPatchTools(p.state.input?.patchText) : null
+        const tools = expanded ?? [claudeTool(p.tool, p.state.input)]
+        tools.forEach((t, idx) => {
+          const lineUuid = idx === 0 ? uuid : `${uuid}:${idx}`
+          const callID = idx === 0 ? p.callID : `${p.callID}:${idx}`
+          line(lineUuid, "assistant", [{ type: "tool_use", id: callID, name: t.name, input: t.input }], info.time?.created)
+          line(`${lineUuid}:result`, "user", [
+            {
+              type: "tool_result",
+              tool_use_id: callID,
+              content: failed ? resultText(p.state.error) : resultText(p.state.output),
+              ...(failed ? { is_error: true } : {}),
+            },
+          ])
+        })
       }
     })
   }
