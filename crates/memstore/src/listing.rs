@@ -199,6 +199,12 @@ pub async fn facts(
     crate::phases::mark("episode files read");
     let many_episodes = crate::browse::many_rows(&files);
 
+    // Narrowed by nothing but when the facts began.
+    let only_dated = !from.is_empty()
+        && predicates.is_empty()
+        && entities.is_empty()
+        && tags.is_empty()
+        && prefixes.is_empty();
     // What the index can narrow on goes into one filter; the rest is checked on what comes back.
     let mut all = vec![];
     if !predicates.is_empty() {
@@ -252,6 +258,14 @@ pub async fn facts(
             session.read_decoded(&rows, who, None)
         });
         (found, Some(turn))
+    } else if only_dated && store.fact_rows_held(&session.scope().namespace()) {
+        // The index would read a month of facts from storage, hundreds of requests for each reader's Home, each time
+        // it is worked out. Where every fact is in memory already, they are picked out of those.
+        let rows = store.fact_rows(&session.scope().namespace()).await?;
+        let found = crate::running::cpu(rows.len() >= crate::running::CPU_ROWS, || {
+            session.read_decoded_where(&rows, who, None, |f| holds(f.valid_from, &from))
+        });
+        (found, None)
     } else {
         let found = session
             .read_where(store, who, &Filter::And(all), None)
