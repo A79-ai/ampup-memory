@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use super::State;
 use crate::mail;
 use crate::people::directory::{
-    Actor, Change, Directory, Role, SignIn, SyncMember, apply, user_id,
+    Actor, Change, Directory, Role, SignIn, StillForgetting, SyncMember, apply, user_id,
 };
 
 /// How long an approval link works.
@@ -474,10 +474,13 @@ pub(super) async fn approve(state: &State, token: Option<&str>) -> Shown {
             )
         }
         Err(e) => {
-            eprintln!(
-                "join request: approval of {} in {} by {} refused: {e:#}",
-                a.user, a.org, a.admin
-            );
+            match e.downcast_ref::<StillForgetting>() {
+                Some(f) => StillForgetting::log(&f.org, f.since),
+                None => eprintln!(
+                    "join request: approval of {} in {} by {} refused: {e:#}",
+                    a.user, a.org, a.admin
+                ),
+            }
             shown(
                 403,
                 "AmpUp Memory",

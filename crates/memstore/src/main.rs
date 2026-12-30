@@ -2576,6 +2576,11 @@ async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) 
     let ex =
         memstore::extract::Extractor::dream_from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
     let scope = Scope::parse(scope)?;
+    anyhow::ensure!(
+        dry_run || memstore::extract::model_reads_in(store, &scope).await,
+        "extraction is off for {scope}, so the dream leaves its facts as they are (set_settings {{extract: true}} \
+         turns it on here, AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 everywhere); --dry-run prints what a pass would do"
+    );
     let mut budget = memstore::dream::Budget::default();
     if let Some(n) = calls {
         anyhow::ensure!(n > 0, "--calls is a whole number above 0");

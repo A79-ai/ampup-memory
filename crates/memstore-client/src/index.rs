@@ -1062,6 +1062,11 @@ fn going(client: &Client, sessions: &[Session], opts: &Options) -> String {
                 .into(),
         });
     }
+    if repos.len() > 1 {
+        out.push_str(
+            "To leave some out, run this again with --skip-repos and their names (--skip-repos a,b).\n",
+        );
+    }
     if excerpts(opts) {
         out.push_str(
             "Memory Replay: Claude on this server reads your messages that read as corrections, and samples of your \

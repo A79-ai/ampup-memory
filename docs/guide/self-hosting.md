@@ -280,8 +280,11 @@ Any number of servers may share a catalog.
   on one server per catalog at a time: the holder of a lease kept beside the system tables. A commit is refused
   once the lease is lost. `AMPUP_MEMORY_WRITER_LEASE=off` skips it, for a catalog no other server shares. Alert on
   `sum(memstore_writer_lease_held) == 0` for 5 minutes.
-- **Freshness.** A server reads other servers' writes within `AMPUP_MEMORY_MAX_STALENESS_MS` (1000); a read blocks only
-  on a cold cache, right after its own write, or once what it holds is six times that old, a minute at least.
+- **Freshness.** A read is answered from what the server holds. Once that is `AMPUP_MEMORY_MAX_STALENESS_MS` (1000) old,
+  a read refreshes it in the background, so a server in steady use sees another server's saves and deletes about a
+  second later. After a quiet spell the first read can be up to a minute behind (six times the setting, if that is
+  longer), and the reads after the refresh are current. A read waits for fresh rows only on a cold cache, right after
+  the server's own write, or once what it holds is older than that minute.
 - **Stopping.** On SIGTERM a server answers `/ready` with 503 but keeps answering for
   5 seconds, then finishes in-flight requests for up to 60.
   A Kubernetes `terminationGracePeriodSeconds` must cover both plus about 30 seconds.

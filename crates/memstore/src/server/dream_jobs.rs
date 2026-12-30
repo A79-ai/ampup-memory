@@ -158,6 +158,11 @@ pub(super) async fn handle(
     {
         return Err(l.into());
     }
+    if matches!(req["op"].as_str(), Some("create_dream" | "run_dream"))
+        && !crate::extract::model_reads_by(&dir, &scope)
+    {
+        return Err(Refused(super::dream_review::OFF.into()).into());
+    }
     let launcher = if req["op"] == "cancel_dream" {
         None
     } else {

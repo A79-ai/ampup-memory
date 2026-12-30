@@ -694,35 +694,73 @@ static TASK_SEEN: std::sync::LazyLock<Mutex<HashMap<String, (u64, Vec<u8>, Insta
 /// Most task leases [`TASK_SEEN`] remembers; past it, it starts again.
 const TASK_SEEN_MAX: usize = 10_000;
 
+/// The lease of task `key`, with what was last read of its holder ([`TASK_SEEN`]).
+fn task_lease(key: &str) -> Arc<Lease> {
+    use sha2::Digest;
+    let hash = crate::auth::hex(&sha2::Sha256::digest(key.as_bytes()));
+    let directory = format!("_task-{hash}");
+    let lease = Lease::named(directory.clone());
+    *lease.seen.lock().unwrap() = TASK_SEEN.lock().unwrap().get(&directory).cloned();
+    lease
+}
+
+/// An attempt at `lease` ends: what it read of the holder is kept for the next (none once it holds the lease).
+fn keep(lease: &Lease) {
+    let directory = lease.directory();
+    let mut kept = TASK_SEEN.lock().unwrap();
+    match lease.seen.lock().unwrap().clone() {
+        Some(s) if !lease.holds() => {
+            if kept.len() >= TASK_SEEN_MAX {
+                kept.clear();
+            }
+            kept.insert(directory, s);
+        }
+        _ => {
+            kept.remove(&directory);
+        }
+    }
+}
+
 impl Turn {
+    /// The turn of `key` if no one has it now, asked for once: None while another does. What was read of a holder
+    /// that stopped without letting go counts at the next attempt, as it does for [`Turn::acquire`].
+    pub async fn at_once(store: &Store, key: &str) -> Result<Option<Self>> {
+        store.check_fence()?;
+        let lease = task_lease(key);
+        let place = match tokio::time::timeout(BEAT, locate(store, &lease.directory())).await {
+            Ok(Ok(Located::At(place))) => place,
+            Ok(Ok(Located::Never(why))) => return Err(Unavailable(why).into()),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => anyhow::bail!("finding the task lease took over {}s", BEAT.as_secs()),
+        };
+        *lease.place.lock().unwrap() = Some(place);
+        let asked = lease.beat_once().await;
+        keep(&lease);
+        if !lease.holds() {
+            // One cut short may have taken it: let go, or the next to ask waits for it to lapse.
+            lease.release().await;
+            return asked.map(|()| None);
+        }
+        let source = store.clone();
+        let heartbeat = tokio::spawn(lease.clone().run(move || source.clone()));
+        let turn = Self {
+            lease,
+            commits: Arc::default(),
+            heartbeat,
+            monitor: None,
+        };
+        Ok(Some(turn.watched()))
+    }
+
     pub async fn acquire(
         store: &Store,
         key: &str,
         deadline: chrono::DateTime<chrono::Utc>,
     ) -> Result<Self> {
-        use sha2::Digest;
-        let hash = crate::auth::hex(&sha2::Sha256::digest(key.as_bytes()));
-        let directory = format!("_task-{hash}");
-        let lease = Lease::named(directory.clone());
-        *lease.seen.lock().unwrap() = TASK_SEEN.lock().unwrap().get(&directory).cloned();
-        // Waiting ends: what this attempt read of the holder is kept for the next (none once it holds the lease).
-        let keep = |lease: &Lease| {
-            let mut kept = TASK_SEEN.lock().unwrap();
-            match lease.seen.lock().unwrap().clone() {
-                Some(s) if !lease.holds() => {
-                    if kept.len() >= TASK_SEEN_MAX {
-                        kept.clear();
-                    }
-                    kept.insert(directory.clone(), s);
-                }
-                _ => {
-                    kept.remove(&directory);
-                }
-            }
-        };
+        let lease = task_lease(key);
         let source = store.clone();
         let heartbeat = tokio::spawn(lease.clone().run(move || source.clone()));
-        let mut turn = Self {
+        let turn = Self {
             lease,
             commits: Arc::default(),
             heartbeat,
@@ -743,15 +781,19 @@ impl Turn {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         keep(&turn.lease);
-        // A lost task lease is never reacquired by this operation; a new attempt gets a new Turn.
-        let lease = turn.lease.clone();
-        turn.monitor = Some(tokio::spawn(async move {
+        Ok(turn.watched())
+    }
+
+    /// Of a lease that is held: never reacquired by this operation once lost; a new attempt gets a new Turn.
+    fn watched(mut self) -> Self {
+        let lease = self.lease.clone();
+        self.monitor = Some(tokio::spawn(async move {
             while lease.holds() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             lease.stop();
         }));
-        Ok(turn)
+        self
     }
 
     /// `store` for what is done under the turn: every commit made under it goes through this one.

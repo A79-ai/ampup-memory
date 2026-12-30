@@ -62,6 +62,7 @@ mod reads;
 mod reports;
 pub(crate) use reports::standalone;
 mod routing;
+mod session_delete;
 pub(crate) mod session_reads;
 mod signin;
 pub mod studio;
@@ -2777,6 +2778,10 @@ async fn flush_buffers(state: &State) {
         Ok(Ok(n)) => eprintln!("sessions: wrote {n} held rows"),
         Ok(Err(e)) => eprintln!("sessions: held rows lost at shutdown: {e:#}"),
         Err(_) => eprintln!("sessions: held rows lost at shutdown: the catalog took over 20s"),
+    }
+    let left = crate::sessions::rows_held();
+    if left > 0 {
+        eprintln!("sessions: {left} session rows not written at shutdown");
     }
     let left = crate::sessions::records_held();
     if left > 0 {
@@ -9286,6 +9291,14 @@ async fn handle(
                 Err(ref e) if let Some(l) = crate::limits::LimitReached::of(e) => {
                     reply(limit_status(l), l.body())
                 }
+                Err(ref e)
+                    if let Some(f) =
+                        e.downcast_ref::<crate::people::directory::StillForgetting>() =>
+                {
+                    crate::people::directory::StillForgetting::log(&f.org, f.since);
+                    let said = json!({"error": f.to_string(), "code": "forget_unfinished"});
+                    reply(StatusCode::CONFLICT, said)
+                }
                 Err(e) => {
                     eprintln!("directory change by {} refused: {e:#}", who.user());
                     match e.downcast_ref::<crate::people::directory::Refused>() {
@@ -9354,6 +9367,16 @@ async fn handle(
                         }
                         None if let Some(w) = e.downcast_ref::<crate::offboard::WrittenAgain>() => {
                             reply(StatusCode::CONFLICT, w.answer())
+                        }
+                        None if let Some(g) = e.downcast_ref::<crate::offboard::OrgGone>() => {
+                            reply(StatusCode::CONFLICT, g.answer())
+                        }
+                        // Nothing changed, or what is left is done by the same request later, as it says.
+                        None if let Some(b) = (e
+                            .downcast_ref::<crate::people::directory::Busy>())
+                        .filter(|_| !memstore_core::is_transient(&e)) =>
+                        {
+                            in_a_while(&b.0, 60)
                         }
                         None if memstore_core::is_transient(&e) => {
                             let message = match e.downcast_ref::<crate::people::directory::Busy>() {
@@ -10818,6 +10841,10 @@ async fn handle(
         }
         Err(e) => {
             eprintln!("refused {path}: {e:#} (app {app})");
+            // A past state named by the caller may be gone for good: that isn't one to send again.
+            if view.at.is_none() && crate::retry::is_swept(&e) {
+                return Ok(send_again_reply(crate::retry::UNREADABLE));
+            }
             return Ok(reply(
                 StatusCode::BAD_REQUEST,
                 json!({"error": e.to_string()}),
@@ -14474,6 +14501,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "dream_now",
     "forget_user",
     "forget_source",
+    "session_delete",
     "forget_repo_seeds",
     "export_org",
     "purge_retracted",
@@ -14848,7 +14876,7 @@ async fn directory_change(
     body: &[u8],
 ) -> Result<Value> {
     use crate::people::directory::{
-        Actor, Change, Directory, Invalid, Refused, apply, apply_or_leave, plan, teams_left_out,
+        Actor, Change, Directory, Invalid, Refused, apply, apply_or_leave, left_out, plan,
     };
     // A server that identifies no one manages nothing, but for `serve --local`'s caller, the admin of its org.
     if state.fixed() && via.local_admin.is_none() {
@@ -17015,20 +17043,15 @@ async fn directory_change(
                     "sessions held here couldn't be written before the clear: nothing cleared",
                 )?;
             }
-            let done = crate::offboard::clear_org(&store, &actor, &org, confirm.as_deref()).await;
+            let clear = crate::offboard::clear_org(&store, &actor, &org, confirm.as_deref()).await;
             // Not held through the training log's purge below: the store is replaced, and its caches go with it.
             drop(store);
             // Nothing of what was there is served from this server's caches, nor kept in the training log: also
-            // after a clear that stopped partway (run again, it finishes). Not after a refusal, which changed nothing.
-            let refused = done.as_ref().err().is_some_and(|e| {
-                e.downcast_ref::<crate::people::directory::Invalid>()
-                    .is_some()
-                    || e.downcast_ref::<crate::people::directory::Refused>()
-                        .is_some()
-            });
-            if superuser && !refused {
+            // after a clear that stopped partway (run again, it finishes). One that never began changed nothing.
+            if clear.begun {
                 after_org_delete(&state, &org).await;
             }
+            let done = clear.done;
             match &done {
                 Ok(v) => eprintln!("clear_org {org}: done: {v}"),
                 Err(e) => eprintln!("clear_org {org}: failed: {e:#}"),
@@ -17042,6 +17065,18 @@ async fn directory_change(
     }
     if req["op"] == "retract_facts" {
         return fact_retract::handle(state, &store, via, &req).await;
+    }
+    if req["op"] == "session_delete" {
+        // A delete waits its turn behind a busy memory's other writes, for minutes at worst: it runs on its own, so
+        // a caller that stops waiting (a client's timeout, a closed page) never leaves a session half deleted.
+        let (state, who, via) = (state.clone(), who.clone(), via.clone());
+        let deleting = crate::log_org::spawn(async move {
+            session_delete::handle(&state, &store, &who, &via, superuser, &req).await
+        });
+        return deleting
+            .await
+            .map_err(crate::crash::stopped)
+            .context("the delete stopped")?;
     }
     if req["op"] == "forget_source" {
         // An import undone, or agents' notes and sessions' records by their exact sources: an org's admins in their
@@ -17359,15 +17394,15 @@ async fn directory_change(
             );
         }
     }
-    // The teams an import leaves for the next one.
-    let mut left = Default::default();
+    // What an import leaves for the next one.
+    let mut left = crate::people::directory::LeftOut::default();
     let events = if dry_run {
         let dir = Directory::load(&store).await?;
         let events = match plan(&dir, &actor, &change) {
             Ok(events) => events,
             Err(e) => return Err(crate::team_purge::explained(&store, e).await),
         };
-        left = teams_left_out(&dir, &change);
+        left = left_out(&dir, &change);
         events
     } else if let Some(org) = &deleting {
         // In a task of its own, as `DELETE /tenants/{id}`'s: an org's purge paced to the catalog's update rate
@@ -17399,8 +17434,8 @@ async fn directory_change(
         .map_err(crate::crash::stopped)
         .unwrap_or_else(|e| Err(anyhow::anyhow!("the delete stopped: {e}")))?
     } else {
-        let (events, not_made) = apply_or_leave(&store, &actor, &change).await?;
-        left = not_made;
+        let (events, waits) = apply_or_leave(&store, &actor, &change).await?;
+        left = waits;
         events
     };
     if !dry_run {
@@ -17452,11 +17487,10 @@ async fn directory_change(
         said[crate::offboard::FOLDER_NOT_CHECKED] = json!(why);
     }
     if !left.is_empty() {
-        let why = crate::team_purge::left_out_why(&store).await;
-        said["left_out"] = left
-            .iter()
-            .map(|t| json!({"team": t, "why": why}))
-            .collect();
+        for since in left.people.values().filter(|_| !dry_run) {
+            crate::people::directory::StillForgetting::log(change.org(), *since);
+        }
+        said["left_out"] = left.said(&store).await.into();
     }
     Ok(said)
 }
@@ -19585,9 +19619,11 @@ async fn facts(
         {
             if !snippets.contains_key(src.as_str()) && snippets.len() < SNIPPET_EPISODES {
                 // the reader's own access applies: an episode they can't see gives no text
-                let body = reads.episode_body(store, who, src).await?;
-                let text = body
-                    .map(|(_, b)| best_window(&String::from_utf8_lossy(&b), query, snippet_chars));
+                let ids = [src.to_string()];
+                let mut read = reads.episodes_to_answer(store, who, &ids).await?;
+                let text = read.remove(src.as_str()).map(|(_, ep)| {
+                    best_window(&String::from_utf8_lossy(&ep.body), query, snippet_chars)
+                });
                 snippets.insert(src.to_string(), text);
             }
             if let Some(Some(t)) = snippets.get(src.as_str()) {
@@ -20055,6 +20091,36 @@ async fn mcp(
                     if let Some(t) = codex_thread(&req["params"]) {
                         o.insert(CODEX_THREAD.into(), json!(t));
                     }
+                }
+                // An agent's own start in a host with no hooks, which names the conversation on every call (ChatGPT:
+                // [`chatgpt_thread`]), is of that conversation: the session it has open there, not one more for each
+                // start the agent makes in it. A `thread` the call gave stands.
+                if name == "start_session" && !hook {
+                    // Which keys a host sends with a call, never their values: what tells whether it names its
+                    // conversation, and how.
+                    let keys: Vec<&str> = (req["params"]["_meta"].as_object())
+                        .map(|m| m.keys().map(String::as_str).take(16).collect())
+                        .unwrap_or_default();
+                    let keys: Vec<String> = (keys.iter())
+                        .map(|k| {
+                            k.chars()
+                                .filter(|c| c.is_ascii_graphic())
+                                .take(48)
+                                .collect()
+                        })
+                        .collect();
+                    eprintln!(
+                        "mcp start_session: app={app} meta keys: [{}]",
+                        keys.join(", ")
+                    );
+                }
+                if name == "start_session"
+                    && !hook
+                    && a["thread"].as_str().is_none_or(|t| t.trim().is_empty())
+                    && let Some(t) = chatgpt_thread(&req["params"])
+                    && let Some(o) = a.as_object_mut()
+                {
+                    o.insert("thread".into(), json!(t));
                 }
                 // When a session happened (a backfill of past sessions), what it used and its name are the hook
                 // client's to say: an agent's own end is dated when it ends, and says nothing of its cost or name.
@@ -20912,6 +20978,12 @@ async fn mcp(
                 Err(e) if let Some(why) = crate::retry::send_again(&e) => {
                     eprintln!("mcp tool failed: {e:#}");
                     let mut answer = text(why.into(), true);
+                    answer["_meta"] = json!({"retry_after_secs": crate::retry::SEND_AGAIN_SECS, "send_again": true});
+                    ok(answer)
+                }
+                Err(e) if name == "start_session" && crate::retry::is_swept(&e) => {
+                    eprintln!("mcp tool failed: {e:#}");
+                    let mut answer = text(crate::retry::UNREADABLE.into(), true);
                     answer["_meta"] = json!({"retry_after_secs": crate::retry::SEND_AGAIN_SECS, "send_again": true});
                     ok(answer)
                 }
@@ -24741,6 +24813,13 @@ fn codex_thread(params: &Value) -> Option<String> {
     (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
 }
 
+/// The conversation a ChatGPT tool call was made in: `_meta`'s `openai/session`, its anonymized id for the
+/// conversation, the same on every call made in it. ChatGPT runs no hooks, so nothing else joins its calls.
+fn chatgpt_thread(params: &Value) -> Option<String> {
+    let t = params["_meta"]["openai/session"].as_str()?.trim();
+    (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
+}
+
 /// A session's advice step with nothing new to serve.
 const NO_NEW_ADVICE: &str =
     "No new advice for this kind of question (any given earlier in this session still applies).";
@@ -24894,6 +24973,11 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
             eprintln!("sessions throttled: {e:#}");
             crate::report::failure("sessions", &e);
             throttled_reply(&e)
+        }
+        None if crate::retry::is_swept(&e) => {
+            eprintln!("sessions failed: {e:#}");
+            crate::report::failure("sessions", &e);
+            send_again_reply(crate::retry::UNREADABLE)
         }
         None => {
             eprintln!("sessions failed: {e:#}");
@@ -27059,6 +27143,11 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     )
     .await?;
     let mut sources = String::new();
+    // An episode's text, less what its sayer forgot of it: the model is told nothing a search doesn't say.
+    let whole = async |id: String| -> Result<Option<Vec<u8>>> {
+        let mut read = (read.episodes_to_answer(store, who, std::slice::from_ref(&id))).await?;
+        Ok(read.remove(&id).map(|(_, ep)| ep.body))
+    };
     if args["use_sources"].as_bool().unwrap_or(true) {
         // What the question names, whole (to 6000 characters): a pull request's or ticket's best-matching text
         // is a snippet that can stop before its why, author or state, and an answer from it says what it
@@ -27067,9 +27156,8 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         for (n, i) in named.iter().chain(&items).take(5).enumerate() {
             let e = &i.episode_id;
             // the caller's own access applies, as for the cited episodes below
-            let whole = if n < named.len() {
-                session
-                    .episode_body(store, who, e)
+            let text = if n < named.len() {
+                whole(e.clone())
                     .await?
                     .map(|b| excerpt(&String::from_utf8_lossy(&b), None, 6000))
             } else {
@@ -27081,7 +27169,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
                 i.kind,
                 i.source,
                 i.title,
-                whole.as_deref().unwrap_or(&i.text)
+                text.as_deref().unwrap_or(&i.text)
             ));
         }
         let mut seen = Vec::new();
@@ -27095,7 +27183,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
                 if seen.len() < 5 && !seen.contains(&e) {
                     seen.push(e);
                     // the caller's own access applies: an episode they can't see gives no text
-                    if let Some(b) = session.episode_body(store, who, e).await? {
+                    if let Some(b) = whole(e.to_string()).await? {
                         let text = excerpt(&String::from_utf8_lossy(&b), h["quote"].as_str(), 4000);
                         sources
                             .push_str(&format!("[episode {}]\n{text}\n\n", &e[..e.len().min(12)]));

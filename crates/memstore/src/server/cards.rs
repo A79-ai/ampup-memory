@@ -179,7 +179,7 @@ async fn read_more(
         return Ok(HashMap::new());
     }
     Ok(reads
-        .episodes(store, who, &todo)
+        .episodes_to_answer(store, who, &todo)
         .await?
         .into_iter()
         .map(|(id, (i, ep))| {
@@ -187,7 +187,7 @@ async fn read_more(
             // What its sayer forgot is shown from none of their words: a unit, title or subject holding it is left
             // out, as a passage holding it is (`Vis::holds_forgotten`).
             let vis = reads.session_at(i).vis();
-            let forgot = |t: &str| vis.holds_forgotten(&ep.source, t);
+            let forgot = |t: &str| vis.holds_forgotten(&id, &ep.source, t);
             source.units.retain(|u| !forgot(&u.text));
             for h in [&mut source.header.title, &mut source.header.subject] {
                 if h.as_deref().is_some_and(forgot) {

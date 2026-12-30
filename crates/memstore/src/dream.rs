@@ -127,6 +127,10 @@
 //! every batch, is one actor, `dream:<model>@<version>`, and `retract-facts --extractor dream:<model>@<version>`
 //! takes back its endings, links, aliases and records at once. `memstore dream <scope> --dry-run` prints what a pass would do and commits nothing.
 //!
+//! Only where a model reads the scope for facts ([`crate::extract::model_reads_in`]). Where extraction is off the
+//! server's step weighs no facts and applies none that waited ([`EXTRACTION_OFF`]), and Review lists none waiting; it
+//! still releases what rests on something gone, and tidies the standing rules. Turned on again, both go on.
+//!
 //! Applied with undo, one decision at a time. What the model is sure of applies at once, as above; one it marks
 //! `unsure` is recorded for no reader ([`WAITING_ACL`]), so it applies to no one until a person applies it. Each
 //! record names its pass, and the model's reason is kept in the answer log ([`REASON_KIND`]), citing the episodes
@@ -582,6 +586,9 @@ pub struct Report {
     /// What the step over the team's standing rules did in the same look ([`crate::dream_rules`]), as counts: None
     /// where it doesn't run (a pass by hand).
     pub rules: Option<Value>,
+    /// What the step over people's own notes and the team's task notes did in the same look
+    /// ([`crate::dream_notes`]), as counts: None where it doesn't run.
+    pub notes: Option<Value>,
     /// What the night's look at the decisions that waited for a person did in the same look ([`waited_step`]), as
     /// counts: None where it doesn't run (a pass by hand, or decisions that wait however long).
     pub waited: Option<Value>,
@@ -627,6 +634,8 @@ pub async fn pass_with(
 pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Result<Report> {
     // The team's standing rules first, on a gate of their own: the facts' pass may take the night step's whole time.
     let rules = rules_step(store, scope, ex, gate).await;
+    // Then the notes: each person's own, and the team's task notes, against the rules as they now stand.
+    let notes = notes_step(store, scope, ex, gate).await;
     // Then what waited long enough for a person, before the pass weighs anything new: no model call, and due whether
     // or not new facts wait.
     let waited = waited_step(store, scope, gate).await;
@@ -641,6 +650,7 @@ pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> 
     )
     .await?;
     report.rules = rules;
+    report.notes = notes;
     report.waited = waited;
     Ok(report)
 }
@@ -654,6 +664,9 @@ async fn waited_step(store: &Store, scope: &Scope, gate: &Gate) -> Option<Value>
     let now = now_micros();
     if gate.held(now) {
         return Some(json!({"result": "skipped", "skipped_for": "window"}));
+    }
+    if !crate::extract::model_reads_in(store, scope).await {
+        return Some(json!({"result": "skipped", "skipped_for": EXTRACTION_OFF}));
     }
     let turn = match crate::server::writer::Turn::acquire(
         store,
@@ -679,7 +692,36 @@ async fn waited_step(store: &Store, scope: &Scope, gate: &Gate) -> Option<Value>
 /// The step over the team's standing rules ([`crate::dream_rules::step`]) in a look at `scope`: at most once a night
 /// as `gate` counts them ([`Gate::since`]), never while the window is open for a look that only falls back on it, under
 /// a task lease of its own, and never failing the look: what it did, or why it didn't, as counts.
-async fn rules_step(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Option<Value> {
+/// The notes step ([`crate::dream_notes`]) in a look at `scope`: never while the window is open for a look that only
+/// falls back on it, and never failing the look.
+pub(crate) async fn notes_step(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    gate: &Gate,
+) -> Option<Value> {
+    let now = now_micros();
+    if gate.held(now) {
+        return Some(json!({"result": "skipped", "skipped_for": "window"}));
+    }
+    if !crate::settings::DREAM_NOTES.get() {
+        return Some(json!({"result": "skipped", "skipped_for": "off"}));
+    }
+    match crate::dream_notes::step(store, scope, ex, gate.since(now), gate.budget.until).await {
+        Ok(r) => Some(r.counts()),
+        Err(e) => {
+            eprintln!("dream notes {scope}: failed: {e:#}");
+            Some(json!({"result": "failed", "error": crate::server::writer::redacted(&e)}))
+        }
+    }
+}
+
+pub(crate) async fn rules_step(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    gate: &Gate,
+) -> Option<Value> {
     let now = now_micros();
     if gate.held(now) {
         return Some(json!({"result": "skipped", "skipped_for": "window"}));
@@ -729,7 +771,7 @@ impl Report {
             "refused": self.refused,
             "refused_by": self.refused_by, "released": self.released,
             "recorded": self.recorded, "commits": self.commits, "duration_ms": self.duration_ms,
-            "rules": self.rules, "waited": self.waited,
+            "rules": self.rules, "notes": self.notes, "waited": self.waited,
         })
     }
 
@@ -1046,6 +1088,7 @@ pub(crate) fn pass_actor(a: &str) -> bool {
         && a != REVIEW_SOURCE
         && a != crate::prune::RECORD_SOURCE
         && !a.starts_with(crate::notes_dream::ACTOR)
+        && a != crate::dream_notes::SOURCE
         && !a.ends_with(&format!("/{RELEASE}"))
 }
 
@@ -1998,9 +2041,10 @@ const RELEASE_EVERY: Duration = DAY;
 /// A gated look at a scope, from what is cheap to read (its visibility state, as the store holds it; the ledger as
 /// held; [`Known`]): whether a pass is due, and whether a release is.
 ///
-/// A pass is due once no commit of this dreamer's is at or after [`Gate::since`], or the day's passes since haven't
-/// finished with nothing left and have calls left ([`Day::done`]); the gate doesn't hold it for the night step
-/// ([`Gate::held`]); and the last pass that found too few new facts didn't find so at this version.
+/// No pass is due where no model reads the scope for facts ([`EXTRACTION_OFF`]). Else one is once no commit of this
+/// dreamer's is at or after [`Gate::since`], or the day's passes since haven't finished with nothing left and have
+/// calls left ([`Day::done`]); the gate doesn't hold it for the night step ([`Gate::held`]); and the last pass that
+/// found too few new facts didn't find so at this version.
 ///
 /// A release is due once something may have been taken from under a record: memory lost something since the last
 /// release found nothing to release, which the state's removals mark says (an episode or fact retracted, forgotten or
@@ -2018,6 +2062,10 @@ struct Look {
     /// When the day the gate counts calls in began ([`Gate::day`]).
     day: i64,
 }
+
+/// Why a look weighs no facts, and applies none that waited, where no model reads the scope for facts
+/// ([`Report::skipped_for`]).
+pub const EXTRACTION_OFF: &str = "extraction_off";
 
 async fn look(store: &Store, scope: &Scope, actor: &str, gate: &Gate) -> Result<Look> {
     let vis = store.visibility(scope, MAIN).await?;
@@ -2067,7 +2115,9 @@ async fn look(store: &Store, scope: &Scope, actor: &str, gate: &Gate) -> Result<
         .map(|d| d.on(day))
         .and_then(|d| d.done(gate.daily))
         .filter(|why| ran || *why == "daily_budget");
-    let not_due = if done.is_some() {
+    let not_due = if !crate::extract::model_reads_in(store, scope).await {
+        Some(EXTRACTION_OFF)
+    } else if done.is_some() {
         done
     } else if gate.held(now) {
         Some("window")
@@ -2617,10 +2667,11 @@ async fn release(
         };
         // A person's review rests on no fact and is never released: it is what keeps a pass from deciding again.
         // Nor is a prune's record (`crate::prune`): it rests on no fact, and it is what undoes the prune; nor when the
-        // prune last planned.
+        // prune last planned. Nor a decision about notes (`crate::dream_notes`): it rests on notes, not facts.
         if source == REVIEW_SOURCE
             || key.starts_with(crate::prune::PRUNED)
             || key == crate::prune::PLANNED
+            || source == crate::dream_notes::SOURCE
         {
             continue;
         }
@@ -2839,7 +2890,7 @@ impl Audience<'_> {
         let log = train_log::Ctx::new(
             role,
             self.scope,
-            json!({"audience": self.entry, "dreamer": self.reader}),
+            json!({"audience": self.entry, "acl": [self.entry], "dreamer": self.reader}),
         );
         let name = match role {
             "dream_names" => "dream.names",

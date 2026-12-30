@@ -37,6 +37,7 @@ pub mod forgets;
 pub mod freshness;
 pub mod genai_trace;
 pub mod governance;
+pub mod late;
 pub mod limits;
 pub mod loads;
 pub mod log_org;
@@ -249,6 +250,7 @@ pub fn dream_name(f: &Fact) -> bool {
 use people::directory;
 use query::schema;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1932,6 +1934,11 @@ pub struct Vis {
     /// Each committed episode's type (`sales_call`, `slack_thread`, …), origin ([`origin::Origin::of_source`]) and
     /// who said it (a hash of [`origin::sayer`]), as its source names them.
     kinds: shared::Layered<String, (&'static str, origin::Origin, u64)>,
+    /// Everyone whose words an episode is ([`origin::sayer_id`]), sorted, where its committed rows name more than one:
+    /// people who wrote the same text. Held here or on main, whichever order their rows are read in. A row whose commit
+    /// never landed, or was withdrawn, names no one; one a purge emptied still does. Only what is hidden goes by it
+    /// ([`Vis::holds_forgotten`], [`Vis::quotes_forgotten`]), never who may forget what ([`Vis::episode_sayer`]).
+    sayers: shared::Shared<HashMap<String, Vec<u64>>>,
     /// The episodes of each type, as ordinals of `index` ([`Vis::episode_type_counts`]): made the first time a
     /// reader's counts are asked of this state, and carried into the next one with its new episodes added.
     kind_ordinals: Arc<std::sync::OnceLock<KindOrdinals>>,
@@ -2714,6 +2721,16 @@ pub fn conversation_of(harness: Option<&str>, thread: Option<&str>, id: &str) ->
     Some(format!("{SESSION_DOCUMENTS}{app}/{session}"))
 }
 
+/// The app a session deleted by its id is marked forgotten under ([`deleted_session`]): no harness's name.
+pub const DELETED_APP: &str = "deleted";
+
+/// What a delete of logged session `id` by its id marks forgotten (`session_delete`): the session itself, whatever
+/// conversation it ran in or none, so one a client opened with no `thread` stays deleted when the client sends more of
+/// it, and a purge takes its row.
+pub fn deleted_session(id: &str) -> String {
+    format!("{SESSION_DOCUMENTS}{DELETED_APP}/{id}")
+}
+
 /// The name session `id` was opened by, where its person named it (`<name>.<hash of who>`). None for one the server
 /// gave.
 pub fn named_session(id: &str) -> Option<&str> {
@@ -3253,6 +3270,29 @@ impl Documents {
     }
 }
 
+/// The episodes found to be several people's words, each with whose ([`Vis::sayers`]).
+#[derive(Default)]
+struct Sayers(HashMap<String, BTreeSet<u64>>);
+
+impl Sayers {
+    /// A row says `episode` is `sayer`'s words, and one before it that it is `before`'s.
+    fn also(&mut self, episode: &str, before: Option<u64>, sayer: u64) {
+        if let Some(before) = before.filter(|b| *b != sayer) {
+            let all = self.0.entry(episode.to_string()).or_default();
+            all.extend([before, sayer]);
+        }
+    }
+
+    /// These, with what `held` has.
+    fn put(self, held: &mut HashMap<String, Vec<u64>>) {
+        for (e, mut all) in self.0 {
+            let of = held.entry(e).or_default();
+            all.extend(of.iter());
+            *of = all.into_iter().collect();
+        }
+    }
+}
+
 impl Vis {
     /// Count the heap bytes this state holds of its own ([`Vis::own`]), outside the parts it shares: once it is
     /// made.
@@ -3462,29 +3502,7 @@ impl Vis {
         // ways the state alone can't rule out. A new file's row of a commit main doesn't hold (its ledger row comes
         // after it, or never) changes only when its episode ages out ([`retimed`]): a build reads nothing else of it but
         // the conversation it names, where that was forgotten.
-        let known = |e: &str| {
-            self.acls.contains_key(e)
-                || self.retracted.contains(e)
-                || self.documents.of.contains_key(e)
-        };
-        let mut again: Vec<(&RecordBatch, usize)> = vec![];
-        let look = |b: &'_ RecordBatch, all: bool| {
-            let (commit, id) = (
-                string_column(b, "commit_id"),
-                string_column(b, "episode_id"),
-            );
-            (0..b.num_rows())
-                .filter(|&i| (all || commits.contains(commit.value(i))) && known(id.value(i)))
-                .collect::<Vec<_>>()
-        };
-        for &b in &episodes {
-            again.extend(look(b, true).into_iter().map(|i| (b, i)));
-        }
-        if !commits.is_empty() {
-            for b in now[1].iter() {
-                again.extend(look(b, false).into_iter().map(|i| (b, i)));
-            }
-        }
+        let again = self.rows_again(&episodes, &now[1], &commits);
         let mut under_deleted = UnderDeleted::of(&self.source_deletes, &ledger, &now[0], &|c| {
             commits.contains(c)
         });
@@ -3712,6 +3730,42 @@ impl Vis {
         Ok(added)
     }
 
+    /// The rows written since of episodes this state knows, for main's state ([`Vis::added_since`]) and a branch's
+    /// ([`Vis::branch_unchanged`]) alike: every such row of the files `added` since, and those of the new `commits`
+    /// in every file of `now`. The ledger and the episodes are read apart, so a row can be read before the commit it
+    /// is of: it counts once that lands, in whichever file it is.
+    fn rows_again<'a>(
+        &self,
+        added: &[&'a RecordBatch],
+        now: &'a [RecordBatch],
+        commits: &HashSet<&str>,
+    ) -> Vec<(&'a RecordBatch, usize)> {
+        let known = |e: &str| {
+            self.acls.contains_key(e)
+                || self.retracted.contains(e)
+                || self.documents.of.contains_key(e)
+        };
+        let look = |b: &RecordBatch, all: bool| {
+            let (commit, id) = (
+                string_column(b, "commit_id"),
+                string_column(b, "episode_id"),
+            );
+            (0..b.num_rows())
+                .filter(|&i| (all || commits.contains(commit.value(i))) && known(id.value(i)))
+                .collect::<Vec<_>>()
+        };
+        let mut again = vec![];
+        for &b in added {
+            again.extend(look(b, true).into_iter().map(|i| (b, i)));
+        }
+        if !commits.is_empty() {
+            for b in now {
+                again.extend(look(b, false).into_iter().map(|i| (b, i)));
+            }
+        }
+        again
+    }
+
     /// Why this state of a branch other than main, built from the tables `built_from`, must be built again for the
     /// tables `now`; Ok when a build of `now` gives this same state, so it is served as it is. A branch reads main
     /// for what takes memory away (a delete, a retraction, a narrowed ACL, retention: main's word holds on every
@@ -3720,10 +3774,11 @@ impl Vis {
     /// before its commit landed), but for retraction rows whose commit isn't in the ledger yet
     /// ([`only_uncommitted_rows`]); the ledger and episodes were only appended to; none of the scope's new commits
     /// is on this branch; each new commit on main follows only main's commits (no merge brings another branch's
-    /// commits to main, where its deletes would hold here); and no new episode row is one of a commit this state
-    /// holds (read after its commit), is one this state knows under readers other than those it holds it under (a
-    /// row written again can narrow its ACL, which main's newest row governs here), carries a deleted source, or
-    /// ages out under retention before this state would. Anything else is built.
+    /// commits to main, where its deletes would hold here); no row since of an episode this state knows
+    /// ([`Vis::rows_again`], as main's state looks for them) names readers other than those it holds it under (main's
+    /// newest row governs them here) or is of someone else's words ([`Vis::sayers`]); and no new episode row is one
+    /// of a commit this state holds (read after its commit), carries a deleted source, or ages out under retention
+    /// before this state would. Anything else is built.
     fn branch_unchanged(
         &self,
         ns: &str,
@@ -3786,15 +3841,9 @@ impl Vis {
                 return Err("a merge brings another branch's commits to main");
             }
         }
-        let known = |e: &str| {
-            self.acls.contains_key(e)
-                || self.retracted.contains(e)
-                || self.documents.of.contains_key(e)
-        };
         for b in &episodes {
             let text = |c: &str| crate::text(b, c).expect(c);
-            let (id, source) = (text("episode_id"), text("source"));
-            let (commit, acl) = (text("commit_id"), text("acl"));
+            let (commit, source) = (text("commit_id"), text("source"));
             for i in 0..b.num_rows() {
                 // The ledger and the episodes are read apart, so a state can be built from a ledger that holds a
                 // commit and episodes that don't hold its rows yet: they arrive later, as new rows of a commit
@@ -3802,24 +3851,38 @@ impl Vis {
                 if self.committed.contains(commit.value(i)) {
                     return Err("rows of a commit the branch holds, read after it");
                 }
-                // A row written again on main governs the branch's readers of it by its ACL alone (its document,
-                // kind and time count only on the commits the branch holds, which this one isn't): one naming the
-                // readers the branch holds it under (a record sent again) changes nothing here. Its source and
-                // its age are looked at below, as a new episode's are.
-                if known(id.value(i))
-                    && !self
-                        .acls
-                        .get(id.value(i))
-                        .is_some_and(|held| same_readers(held, &split_list(acl.value(i))))
-                {
-                    return Err("an episode written again");
-                }
                 // A delete naming a source takes what was written under it until then ([`retracted`]): a build says.
                 if self
                     .retraction_targets
                     .contains(&format!("source:{}", source.value(i)))
                 {
                     return Err("an episode of a deleted source");
+                }
+            }
+        }
+        // A row written again on main governs the branch's readers of it by its ACL, and adds whose words it is (its
+        // document, kind and time count only on the commits the branch holds, which this one isn't): one naming the
+        // readers and the person the branch holds it under (a record sent again) changes nothing here. Its age is
+        // looked at below, as a new episode's is.
+        for (b, i) in self.rows_again(&episodes, &now[1], &commits) {
+            let e = string_column(b, "episode_id").value(i);
+            let acl = split_list(string_column(b, "acl").value(i));
+            if !(self.acls.get(e)).is_some_and(|held| same_readers(held, &acl)) {
+                return Err(WRITTEN_AGAIN);
+            }
+            let source = string_column(b, "source").value(i);
+            if self
+                .retraction_targets
+                .contains(&format!("source:{source}"))
+            {
+                return Err("an episode of a deleted source");
+            }
+            if episode_types::name_of_source(source).is_some()
+                && let Some((_, _, said)) = self.kinds.get(e)
+            {
+                let sayer = origin::sayer_id(source);
+                if *said != sayer && !(self.sayers.get(e)).is_some_and(|all| all.contains(&sayer)) {
+                    return Err("an episode someone else said too");
                 }
             }
         }
@@ -4117,6 +4180,8 @@ impl Vis {
         let replaced_sources: HashSet<&String> = self.superseded.values().collect();
         // Kinds, merges and the ACLs of replaced sources: shared with this state, but for what was added.
         let mut new_kinds = vec![];
+        let mut new_sayers = Sayers::default();
+        let mut said: HashMap<&str, u64> = HashMap::new();
         let (mut new_merges, mut new_source_acls) = (vec![], vec![]);
         let mut records: BTreeSet<&str> = BTreeSet::new();
         // A version written more than once counts once, as a build counts it.
@@ -4126,14 +4191,10 @@ impl Vis {
                 continue;
             };
             if let Some(t) = episode_types::name_of_source(source) {
-                new_kinds.push((
-                    e.clone(),
-                    (
-                        t,
-                        origin::Origin::of_source(source),
-                        origin::sayer_id(source),
-                    ),
-                ));
+                let sayer = origin::sayer_id(source);
+                let before = said.insert(e, sayer).or_else(|| self.episode_sayer(e));
+                new_sayers.also(e, before, sayer);
+                new_kinds.push((e.clone(), (t, origin::Origin::of_source(source), sayer)));
             }
             if source.starts_with(MERGE_SOURCE) {
                 new_merges.push(e.clone());
@@ -4146,6 +4207,10 @@ impl Vis {
             }
         }
         let kinds = self.kinds.with(new_kinds);
+        let mut sayers = self.sayers.clone();
+        if !new_sayers.0.is_empty() {
+            shared::edit(&mut sayers, |s| new_sayers.put(s));
+        }
         let mut merges = self.merges.clone();
         if !new_merges.is_empty() {
             shared::edit(&mut merges, |m| m.extend(new_merges));
@@ -4257,6 +4322,7 @@ impl Vis {
             restated,
             documents,
             kinds,
+            sayers,
             kind_ordinals,
             forgotten_by,
             retracted,
@@ -4581,6 +4647,9 @@ impl Vis {
         self.acls = self.acls.without(gone.iter().copied());
         self.index = shared::shared(self.index.without(gone.iter().copied()));
         self.kinds = self.kinds.without(gone.iter().copied());
+        if gone.iter().any(|e| self.sayers.contains_key(*e)) {
+            shared::edit(&mut self.sayers, |s| s.retain(|e, _| !gone.contains(&e)));
+        }
         self.kind_ordinals = match self.kind_ordinals.get() {
             None => Arc::default(),
             Some(by_kind) => {
@@ -4781,6 +4850,7 @@ impl Vis {
                 "document versions",
             ),
             (self.kinds != full.kinds, "kinds"),
+            (self.sayers != full.sayers, "sayers"),
             (self.retracted != full.retracted, "retracted"),
             (self.superseded != full.superseded, "superseded"),
             (self.revived != full.revived, "revived"),
@@ -4896,6 +4966,7 @@ impl Vis {
             restated: part!(restated),
             documents,
             kinds,
+            sayers: part!(sayers),
             kind_ordinals,
             // Numbered by the index, whichever it took: made again.
             forgotten_by: Arc::default(),
@@ -5320,7 +5391,8 @@ impl Vis {
 
     /// Whether `f`, drawn only from one person's words, quotes a sentence they forgot ([`Store::forget_fact`]),
     /// or its value holds one (a note's own fact holds the whole note): a copy of a forgotten fact, extracted again
-    /// from another record of the same words, stays hidden like the fact. A fact others' words support too stays.
+    /// from another record of the same words, stays hidden like the fact. A fact others' words support too stays. A
+    /// text several people wrote is the words of each of them ([`Vis::said_by`]).
     pub fn quotes_forgotten(&self, f: &Fact) -> bool {
         self.forgotten_in(&f.fact_id, &f.source_episodes, &f.value, f.quote.as_deref())
     }
@@ -5330,8 +5402,8 @@ impl Vis {
     pub fn may_be_forgotten(&self, episode: &str) -> bool {
         !self.forgotten.is_empty()
             && self
-                .episode_sayer(episode)
-                .is_some_and(|s| self.forgotten.contains_key(&s))
+                .sayers_of(episode)
+                .any(|s| self.forgotten.contains_key(&s))
     }
 
     /// Whether the sayer of the episodes a fact cites forgot what it says ([`Store::forget_fact`]), as
@@ -5376,25 +5448,35 @@ impl Vis {
         }
         // An episode of no sayer (the engine's own record, a dream's) speaks for no one: skipped. One no reader may
         // see already keeps the fact from them ([`Vis::allows`]).
-        let mut by = None;
-        for e in sources {
-            let Some(s) = self.episode_sayer(e.as_ref()) else {
-                continue;
-            };
-            if by.is_some_and(|b| b != s) {
-                return false;
-            }
-            by = Some(s);
-        }
-        let Some(theirs) = by.and_then(|b| self.forgotten.get(&b)) else {
+        let mut cited = sources
+            .iter()
+            .map(|e| e.as_ref())
+            .filter(|e| self.episode_sayer(e).is_some());
+        let Some(first) = cited.next() else {
             return false;
         };
+        let by: Vec<u64> = self
+            .sayers_of(first)
+            .filter(|s| self.forgotten.contains_key(s))
+            .collect();
+        if by.is_empty() {
+            return false;
+        }
+        let rest: Vec<&str> = cited.collect();
+        let mut theirs = by
+            .iter()
+            .filter(|s| rest.iter().all(|e| self.said_by(e, **s)))
+            .flat_map(|s| &self.forgotten[s])
+            .peekable();
+        if theirs.peek().is_none() {
+            return false;
+        }
         let value = forgettable(value);
         let quote = quote
             .or_else(|| self.quotes.get(fact_id).map(String::as_str))
             .map(forgettable)
             .filter(|q| q.len() >= MIN_FORGOTTEN);
-        theirs.iter().any(|q| {
+        theirs.any(|q| {
             value.contains(q.as_str())
                 || quote
                     .as_deref()
@@ -5402,23 +5484,83 @@ impl Vis {
         })
     }
 
-    /// Whether `text`, from an episode with `source`, holds a sentence its sayer forgot ([`Store::forget_fact`]):
+    /// Whether `text`, from `episode` as `source` has it, holds a sentence its sayer forgot ([`Store::forget_fact`]):
     /// a passage holding one is left out of search.
-    pub fn holds_forgotten(&self, source: &str, text: &str) -> bool {
-        if self.forgotten.is_empty() {
+    pub fn holds_forgotten(&self, episode: &str, source: &str, text: &str) -> bool {
+        if !self.may_hold_forgotten(episode, source) {
             return false;
         }
-        let Some(theirs) = self.forgotten.get(&origin::sayer_id(source)) else {
-            return false;
+        let theirs: Vec<&str> = self.forgotten_of(episode, source).collect();
+        let holds = |text: &str| {
+            let text = forgettable(text);
+            theirs.iter().any(|q| text.contains(q))
         };
-        let text = forgettable(text);
-        theirs.iter().any(|q| text.contains(q.as_str()))
+        // Read as a record kept as JSON writes it too: a passage may be such a record as it is stored.
+        holds(text) || unescaped(text).is_some_and(|text| holds(&text))
     }
 
-    /// Whether a text from `source` may hold a sentence its sayer forgot ([`Vis::holds_forgotten`]): its sayer forgot
-    /// something. Of any other source no text does, whatever it says, so it is shown without reading it to know.
-    pub fn may_hold_forgotten(&self, source: &str) -> bool {
-        !self.forgotten.is_empty() && self.forgotten.contains_key(&origin::sayer_id(source))
+    /// `text`, from `episode` as `source` has it, less every sentence its sayer forgot ([`Vis::holds_forgotten`]):
+    /// borrowed where it holds none. What a search shows of an episode beside a passage it found (its title, an
+    /// excerpt of the whole) is taken from this, so that no part of one is left where what is shown is cut.
+    pub fn without_forgotten<'a>(
+        &self,
+        episode: &str,
+        source: &str,
+        text: &'a str,
+    ) -> Cow<'a, str> {
+        if !self.holds_forgotten(episode, source, text) {
+            return Cow::Borrowed(text);
+        }
+        let theirs: Vec<&str> = self.forgotten_of(episode, source).collect();
+        // A record kept as JSON (a call, a thread) stays one: each of its strings without them, and as it was where
+        // none of its strings holds one alone.
+        let record = || {
+            let was: serde_json::Value = serde_json::from_str(text).ok()?;
+            let mut now = was.clone();
+            strings_less(&mut now, &theirs);
+            (now != was).then(|| now.to_string())
+        };
+        // Else the text itself, then as it reads unescaped; nothing of it where even that holds one.
+        let plain = || Some(less(text, &theirs));
+        let read = || Some(less(&unescaped(text)?, &theirs));
+        let ways: [&dyn Fn() -> Option<String>; 3] = [&record, &plain, &read];
+        let left = (ways.iter().filter_map(|way| way()))
+            .find(|left| !self.holds_forgotten(episode, source, left))
+            .unwrap_or_default();
+        Cow::Owned(left.trim_start().into())
+    }
+
+    /// The sentences forgotten by whoever says what `episode` holds, as `source` has it.
+    fn forgotten_of(&self, episode: &str, source: &str) -> impl Iterator<Item = &str> {
+        std::iter::once(origin::sayer_id(source))
+            .chain(self.sayers_of(episode))
+            .filter_map(|s| self.forgotten.get(&s))
+            .flatten()
+            .map(String::as_str)
+    }
+
+    /// Whether a text of `episode`, as `source` has it, may hold a sentence its sayer forgot ([`Vis::holds_forgotten`]):
+    /// its sayer forgot something. Of any other no text does, whatever it says, so it is shown without reading it to
+    /// know.
+    pub fn may_hold_forgotten(&self, episode: &str, source: &str) -> bool {
+        !self.forgotten.is_empty()
+            && (self.forgotten.contains_key(&origin::sayer_id(source))
+                || self.may_be_forgotten(episode))
+    }
+
+    /// Whether what `episode` holds is `sayer`'s words, others' too or not.
+    fn said_by(&self, episode: &str, sayer: u64) -> bool {
+        self.sayers_of(episode).any(|s| s == sayer)
+    }
+
+    /// Everyone whose words `episode` holds ([`Vis::sayers`]).
+    fn sayers_of(&self, episode: &str) -> impl Iterator<Item = u64> {
+        let several = match self.sayers.is_empty() {
+            true => None,
+            false => self.sayers.get(episode),
+        };
+        let one = several.is_none().then(|| self.episode_sayer(episode));
+        several.into_iter().flatten().copied().chain(one.flatten())
     }
 
     pub fn episode_sayer(&self, episode: &str) -> Option<u64> {
@@ -7114,6 +7256,11 @@ pub enum Checked {
 static LANDED_NOWHERE: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Whether this process knows `commit` landed nowhere.
+pub(crate) fn landed_nowhere(commit: &str) -> bool {
+    LANDED_NOWHERE.lock().unwrap().contains(commit)
+}
+
 /// How often [`Store::commit_checked`] reads main again when others keep committing to the scope.
 const CHECKED_TRIES: usize = 40;
 
@@ -7190,6 +7337,8 @@ struct PendingCommit {
     leave_if_gone: bool,
     /// When its episodes arrived, where a delete of their source since then takes them ([`Store::commit_arrived`]).
     arrived: Option<Arrival>,
+    /// Named each id it is written under, until it ends ([`late::Landing`]).
+    landing: Option<late::Writing>,
     /// When it began, as the forgets of its org are told from it ([`forgets`]).
     began: Option<i64>,
     /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
@@ -7207,6 +7356,15 @@ struct PendingCommit {
 }
 
 impl PendingCommit {
+    /// An id for a try at it, named before anything is written under it.
+    fn new_id(&self) -> String {
+        let id = self.why.new_id(self.episodes.iter());
+        if let Some(l) = &self.landing {
+            l.name(&id);
+        }
+        id
+    }
+
     /// What it holds of people ([`forgets`]).
     fn names(&self) -> forgets::Names<'_> {
         forgets::Names {
@@ -7218,7 +7376,7 @@ impl PendingCommit {
     }
 
     fn check(&self) -> Option<&Check> {
-        match &self.arrived.as_ref()?.0 {
+        match &self.arrived.as_ref()?.since {
             Since::Check(c) => Some(c),
             Since::Deletes(_) | Since::Unchanged(_) => None,
         }
@@ -7536,8 +7694,9 @@ struct DirState {
     writes: tokio::sync::Mutex<()>,
     /// Changes covered by the newest snapshot this server knows of.
     snapshot_events: std::sync::atomic::AtomicU64,
-    /// What [`Store::check_rewrites`] last answered on this server, false until then.
-    ends_rewrites: std::sync::atomic::AtomicBool,
+    /// Whether the catalog can end a rewrite, as [`Store::check_rewrites`] last found on this server. None until then,
+    /// or where it couldn't tell; with when a sweep last asked ([`Store::ends_rewrites`]).
+    ends_rewrites: std::sync::Mutex<(Option<bool>, Option<Instant>)>,
     /// Load latency, commit retries, and whether the log holds a change this engine can't read.
     metrics: metrics::DirMetrics,
     /// The key snapshots are sealed with and checked against (`AMPUP_MEMORY_SECRET_KEY`, or the server's own:
@@ -10132,6 +10291,9 @@ impl Store {
                 caller: crate::loads::caller(),
                 request: crate::loads::is_request(),
                 leave_if_gone,
+                landing: arrived
+                    .as_ref()
+                    .and_then(|a| Some(a.landing.as_ref()?.writing())),
                 arrived,
                 began: self.place(),
             });
@@ -10662,10 +10824,7 @@ impl Store {
                 true => "request",
                 false => batch[0].caller,
             };
-            let ids: Vec<String> = batch
-                .iter()
-                .map(|p| p.why.new_id(p.episodes.iter()))
-                .collect();
+            let ids: Vec<String> = batch.iter().map(PendingCommit::new_id).collect();
             running.step(format!("group commit of {}", batch.len()));
             for p in &batch {
                 crate::phases::mark_for(p.marks.as_ref(), "commit: its batch begun");
@@ -10690,7 +10849,8 @@ impl Store {
             // committed again one at a time, and only what the owner holds is refused. The same for a save to send
             // again. Each under a new id: the refused attempt's rows are in the tables under the old ones, which no
             // ledger row names. So one that may have landed is made again too, though alone in its batch: whatever
-            // landed of it is read by no one.
+            // landed of it is read by no one. Not one whose ledger row may have landed: made again, it could be there
+            // twice.
             let mut ids = ids;
             // One whose source was deleted since it arrived is left out of the ledger, as is one a check or a forget
             // refused, a check couldn't be made of or whose episodes were changed since it read them, and the others
@@ -10707,17 +10867,25 @@ impl Store {
                 Err(e)
                     if e.contains(retry::OUTCOME_UNKNOWN)
                         || batch.len() > 1
+                            && !e.contains(retry::MAY_BE_SAVED)
+                            && !e.contains(retry::NOT_SAVED)
                             && (governance::OwnerApprovalRequired::is_message(e)
                                 || retry::says_send_again(e).is_some()) =>
                 {
                     let mut each = Vec::with_capacity(batch.len());
+                    // Memory whose files are gone ([`retry::FILES_GONE`]): found so once, not by each of its commits.
+                    let mut files_gone = HashSet::new();
                     for (p, id) in batch.iter().zip(ids.iter_mut()) {
+                        if files_gone.contains(&p.scope.namespace()) {
+                            each.push(Err(retry::FILES_GONE.to_string()));
+                            continue;
+                        }
                         // Allowed in the memory that was deleted: only its sender can send it to the new one.
                         if made_again_since(&p.scope.namespace(), started) {
                             each.push(Err(retry::MADE_AGAIN.to_string()));
                             continue;
                         }
-                        *id = p.why.new_id(p.episodes.iter());
+                        *id = p.new_id();
                         each.push(
                             crate::loads::committing(
                                 caller,
@@ -10731,6 +10899,11 @@ impl Store {
                             .map_err(|e| format!("{e:#}"))
                             .and_then(|out| hear(id, &out)),
                         );
+                        if let Some(Err(e)) = each.last()
+                            && e.contains(retry::FILES_GONE)
+                        {
+                            files_gone.insert(p.scope.namespace());
+                        }
                     }
                     each
                 }
@@ -10781,6 +10954,7 @@ impl Store {
                 // (once in the catalog, once still held).
                 drop(p._workspace.take());
                 p.under.clear();
+                drop(p.landing.take());
                 let _ = p.done.send(result.map(|_| id));
             }
             for (ns, refused) in refused {
@@ -10947,7 +11121,8 @@ impl Store {
                 Ok::<_, anyhow::Error>(out)
             }
         }))
-        .await?;
+        .await
+        .map_err(retry::unnamed)?;
         out.extend(refused.into_iter().flatten());
         took.appends = at.elapsed();
         took.tables = *slowest.lock().unwrap();
@@ -11077,7 +11252,7 @@ impl Store {
                 }
                 let main = ledgers[ns].main_visible();
                 for (id, _, episodes, at) in its() {
-                    let Since::Unchanged(read) = &at.0 else {
+                    let Since::Unchanged(read) = &at.since else {
                         continue;
                     };
                     let mut since: HashSet<&str> = (main.iter().map(String::as_str))
@@ -11301,14 +11476,8 @@ impl Store {
             let at = Instant::now();
             #[cfg(debug_assertions)]
             pause_here("pause_before_ledger").await?;
-            let (appended, timed) = phases::timed(Box::pin(self.append_own(
-                SYSTEM_NS,
-                LEDGER,
-                &snap.table,
-                columns,
-                OnConflict::Fail,
-            )))
-            .await;
+            let (appended, timed) =
+                phases::timed(Box::pin(self.append_to_ledger(&snap, columns))).await;
             steps.appended(at.elapsed(), timed.marks);
             match appended {
                 Ok(()) => {
@@ -11321,7 +11490,7 @@ impl Store {
                 Err(e)
                     if attempt < 200 && {
                         let lost = is_commit_conflict(&e);
-                        let aside = !lost && self.ledger_aside().await;
+                        let aside = !lost && !retry::may_be_saved(&e) && self.ledger_aside().await;
                         if !lost {
                             checks.scopes.values_mut().for_each(|s| s.checked_at = None);
                         }
@@ -12462,10 +12631,7 @@ impl Store {
             ];
             #[cfg(debug_assertions)]
             pause_here("pause_before_ledger").await?;
-            match self
-                .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
-                .await
-            {
+            match self.append_to_ledger(&snap, columns).await {
                 Ok(()) => {
                     note_ledger_wait(started);
                     WRITTEN_TO.lock().unwrap().remove(commit_id);
@@ -12473,7 +12639,9 @@ impl Store {
                 }
                 // A lost race, or the ledger renamed aside by a rewrite under this commit.
                 Err(e)
-                    if attempt < 200 && (is_commit_conflict(&e) || self.ledger_aside().await) =>
+                    if attempt < 200
+                        && (is_commit_conflict(&e)
+                            || !retry::may_be_saved(&e) && self.ledger_aside().await) =>
                 {
                     // Jittered backoff so racing writers spread out.
                     let ms = 5
@@ -12485,6 +12653,69 @@ impl Store {
             }
         }
         unreachable!()
+    }
+
+    /// Appends the rows `columns`, worked out from `snap`, to the ledger on exactly that snapshot. Where the answer was
+    /// lost, the ledger is read for them: there, they landed. Else, on a later snapshot, they never can, which is said
+    /// as a lost race: planned again, it meets the checks any lost race does, as after an org's delete, which takes its
+    /// rows out. Still on the same one, not read, or another table by now, they may land yet or have landed:
+    /// [`retry::MAY_BE_SAVED`].
+    async fn append_to_ledger(
+        &self,
+        snap: &Snapshot,
+        columns: Vec<(&str, ArrayRef)>,
+    ) -> Result<()> {
+        let id = columns
+            .iter()
+            .find(|(name, _)| *name == "commit_id")
+            .and_then(|(_, c)| c.as_string_opt::<i32>()?.iter().flatten().next())
+            .context("a ledger row names its commit")?
+            .to_string();
+        let r = self
+            .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
+            .await;
+        let e = match r {
+            Err(e) if e.is::<MayHaveLanded>() => e,
+            r => return r,
+        };
+        let started = Instant::now();
+        for wait in LOOK_AGAIN {
+            if !wait.is_zero() && (loads::out_of_time() || started.elapsed() + wait > LOOK_FOR) {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            let now = match self.ledger_now().await {
+                Ok(now) => now,
+                Err(unread) => {
+                    eprintln!("commit {id}: the ledger wasn't read for it: {unread:#}");
+                    continue;
+                }
+            };
+            // The rows of one append land together.
+            let there = |b: &RecordBatch| {
+                let c = string_column(b, "commit_id");
+                (0..b.num_rows()).any(|i| c.value(i) == id)
+            };
+            if now.rows.iter().any(there) {
+                eprintln!("commit {id} landed, though its answer was lost: {e:#}");
+                return Ok(());
+            }
+            let (now, then) = (now.table.metadata(), snap.table.metadata());
+            if now.uuid() == then.uuid() && now.current_snapshot_id() != then.current_snapshot_id()
+            {
+                return Err(iceberg::Error::new(
+                    iceberg::ErrorKind::CatalogCommitConflicts,
+                    format!("the ledger moved on without this commit: {e:#}"),
+                )
+                .into());
+            }
+        }
+        eprintln!("commit {id}: not known whether it landed: {e:#}");
+        // As text: with a refusal in its chain it would be taken for a lost race, and sent again.
+        Err(retry::heard(anyhow::anyhow!(
+            "{}: {e:#}",
+            retry::MAY_BE_SAVED
+        )))
     }
 
     /// The ledger as it is now, read from the catalog. While an org's rows are removed from it (an org
@@ -12835,7 +13066,7 @@ impl Store {
         if last.fresh_until.is_some_and(|t| now_micros() >= t) {
             return Ok(None);
         }
-        let (_, tables, _) = self.vis_tables(&ns).await?;
+        let (_, tables, _) = self.vis_tables_of(&key).await?;
         let (ledger, episodes, quotes, schemas, closures, retractions, retention, decisions) =
             tables;
         let stamp: VisStamp = [
@@ -14341,6 +14572,50 @@ impl Store {
         Ok((read_at, tables, Instant::now()))
     }
 
+    /// [`Store::vis_tables`], for the state held or built for `key`. Another branch's than main: where the ledger names
+    /// commits of the scope since the state held was made, every other table is read again unless it was read after
+    /// that ledger. A commit's rows are written before it, so none it names is missing from what is read then. Main's
+    /// is made from the tables as they were last read, and made up to the rest as they come.
+    async fn vis_tables_of(&self, key: &(String, String)) -> Result<(Instant, VisTables, Instant)> {
+        let ns = key.0.as_str();
+        let (read_at, mut tables, read) = self.vis_tables(ns).await?;
+        if !side_state(&key.1) {
+            return Ok((read_at, tables, read));
+        }
+        let held = self.held_vis(key).map(|(built_from, _)| built_from);
+        let added = held.as_ref().map(|h| added_batches(&h[0], &tables.0.rows));
+        if let Some(Some(added)) = added
+            && !added.iter().any(|b| {
+                let scope = string_column(b, "scope");
+                (0..b.num_rows()).any(|i| scope.value(i) == ns)
+            })
+        {
+            return Ok((read_at, tables, read));
+        }
+        // The ledger may have been read again since: its later time asks for no less.
+        let ledger = format!("{SYSTEM_NS}.{LEDGER}");
+        let since = (self.cache.entries.lock().unwrap().get(&ledger)).map_or(read, |e| e.loaded);
+        let again = |name: &'static str| self.rows_read_since(ns, name, since);
+        let (episodes, quotes, schemas, closures, retractions, retention, decisions) = tokio::try_join!(
+            again(EPISODES),
+            again(QUOTES),
+            again(SCHEMAS),
+            again(CLOSURES),
+            again(RETRACTIONS),
+            again(RETENTION),
+            again(governance::TABLE)
+        )?;
+        tables.1 = episodes.unwrap_or(tables.1);
+        tables.2 = quotes.unwrap_or(tables.2);
+        // One that isn't there stays the empty one read above: a state goes by the very tables it was built from.
+        tables.3 = schemas.map_or(tables.3, |s| s.rows);
+        tables.4 = closures.map_or(tables.4, |s| s.rows);
+        tables.5 = retractions.map_or(tables.5, |s| s.rows);
+        tables.6 = retention.map_or(tables.6, |s| s.rows);
+        tables.7 = decisions.map_or(tables.7, |s| s.rows);
+        Ok((read_at, tables, Instant::now()))
+    }
+
     /// [`Store::view_of`] without the request's state.
     async fn view_read(
         &self,
@@ -14350,7 +14625,12 @@ impl Store {
         may_lag: bool,
     ) -> Result<(Arc<Vis>, Arc<Added>)> {
         let ns = scope.namespace();
-        let (mut read_at, tables, read_done) = self.vis_tables(&ns).await?;
+        let key = match pinned {
+            None => (ns.clone(), branch.to_string()),
+            // No branch name holds '@'.
+            Some((pin, _)) => (ns.clone(), format!("{branch}@{pin}")),
+        };
+        let (mut read_at, tables, read_done) = self.vis_tables_of(&key).await?;
         // A pin that waited on a table's load (one written here since, or past the hard limit) says so in its
         // slow-request line, apart from a build it waited on.
         if read_done.duration_since(read_at) >= Duration::from_millis(100) {
@@ -14383,11 +14663,6 @@ impl Store {
             (&ledger, &episodes, &quotes),
             [&schemas, &closures, &retractions, &retention, &decisions],
         );
-        let key = match pinned {
-            None => (ns.clone(), branch.to_string()),
-            // No branch name holds '@'.
-            Some((pin, _)) => (ns.clone(), format!("{branch}@{pin}")),
-        };
         // Episodes age out with no write to mark it: past `fresh_until` the state is rebuilt.
         let cached = |stamp: &VisStamp| {
             self.held_vis(&key)
@@ -14409,7 +14684,7 @@ impl Store {
         // table that shrank since: a team's memory purged), the state is built from what was read, as before.
         if behind_held(&self.vis, &key, &stamp) {
             let tables;
-            (read_at, tables, _) = self.vis_tables(&ns).await?;
+            (read_at, tables, _) = self.vis_tables_of(&key).await?;
             (
                 ledger,
                 episodes,
@@ -14623,7 +14898,7 @@ impl Store {
             // and every reader queued here with it): it builds what it read.
             if VIS_BACKGROUND.try_with(|_| ()).is_err() {
                 let tables;
-                (read_at, tables, _) = self.vis_tables(&ns).await?;
+                (read_at, tables, _) = self.vis_tables_of(&key).await?;
                 (
                     ledger,
                     episodes,
@@ -15136,6 +15411,7 @@ impl Store {
             step("acls");
             let documents = Documents::build(&episodes.rows, &committed);
             let mut kinds = HashMap::new();
+            let mut sayers = Sayers::default();
             let mut merges = HashSet::new();
             let mut conflict_records = HashSet::new();
             let replaced_sources: HashSet<&String> = superseded.values().collect();
@@ -15153,14 +15429,10 @@ impl Store {
                         continue;
                     }
                     if let Some(t) = episode_types::name_of_source(&source[i]) {
-                        kinds.insert(
-                            id[i].clone(),
-                            (
-                                t,
-                                origin::Origin::of_source(&source[i]),
-                                origin::sayer_id(&source[i]),
-                            ),
-                        );
+                        let sayer = origin::sayer_id(&source[i]);
+                        let kind = (t, origin::Origin::of_source(&source[i]), sayer);
+                        let before = kinds.insert(id[i].clone(), kind);
+                        sayers.also(&id[i], before.map(|(_, _, s)| s), sayer);
                     }
                     if source[i].starts_with(MERGE_SOURCE) {
                         merges.insert(id[i].clone());
@@ -15176,6 +15448,28 @@ impl Store {
                     }
                 }
             }
+            // On a branch, who wrote it on main since counts too, as it does for who may read it.
+            for b in episodes.rows.iter().filter(|_| on_main.is_some()) {
+                let (commit, id, source) = (
+                    strings(b, "commit_id"),
+                    strings(b, "episode_id"),
+                    strings(b, "source"),
+                );
+                for i in 0..b.num_rows() {
+                    if let Some((_, _, before)) = kinds.get(&id[i])
+                        && !committed.contains(&commit[i])
+                        && on_main.as_ref().is_some_and(|m| m.contains(&commit[i]))
+                        && episode_types::name_of_source(&source[i]).is_some()
+                    {
+                        sayers.also(&id[i], Some(*before), origin::sayer_id(&source[i]));
+                    }
+                }
+            }
+            let sayers = {
+                let mut of = HashMap::new();
+                sayers.put(&mut of);
+                of
+            };
             step("documents and kinds");
             let conflicts = conflicts::recorded(documents.versions.iter(), &conflict_records);
             let restated = corroboration::recorded(documents.versions.iter(), &conflict_records);
@@ -15203,12 +15497,18 @@ impl Store {
                 let (commit, q) = (strings(b, "commit_id"), strings(b, "quote"));
                 for i in 0..b.num_rows() {
                     if let Some(user) = forgetters.get(commit[i].as_str()) {
-                        let q = forgettable(&q[i]);
-                        if q.len() >= MIN_FORGOTTEN {
-                            forgotten
-                                .entry(origin::sayer_id(&format!("{REMEMBER_SOURCE}:{user}")))
-                                .or_default()
-                                .push(q);
+                        // One copied from a record kept as JSON may be as it is written there: hidden as it reads too.
+                        let said = [
+                            Some(forgettable(&q[i])),
+                            unescaped(&q[i]).map(|q| forgettable(&q)),
+                        ];
+                        for q in said.into_iter().flatten() {
+                            if q.len() >= MIN_FORGOTTEN {
+                                forgotten
+                                    .entry(origin::sayer_id(&format!("{REMEMBER_SOURCE}:{user}")))
+                                    .or_default()
+                                    .push(q);
+                            }
                         }
                     }
                 }
@@ -15252,6 +15552,7 @@ impl Store {
                 restated: shared::shared(restated),
                 documents: shared::shared(documents),
                 kinds: kinds.into(),
+                sayers: shared::shared(sayers),
                 kind_ordinals: Arc::default(),
                 forgotten_by: Arc::default(),
                 retracted: shared::shared(retracted),
@@ -15513,7 +15814,18 @@ impl Store {
     /// that runs on every commit (the publication gate) then kept an org's tables from ever serving warm. Calls that
     /// come while one loads wait for one load between them, begun after they came.
     pub async fn side_rows_now(&self, ns: &str, name: &str) -> Result<Arc<Vec<RecordBatch>>> {
+        let snap = self.rows_read_since(ns, name, Instant::now()).await?;
+        Ok(snap.map(|s| s.rows).unwrap_or_default())
+    }
+
+    /// A table as a load begun at `at` or later read it: the one cached where it was, else one made now, as
+    /// [`Store::side_rows_now`] makes it. None when the table doesn't exist.
+    async fn rows_read_since(&self, ns: &str, name: &str, at: Instant) -> Result<Option<Snapshot>> {
         let key = format!("{ns}.{name}");
+        let since = |e: &&CacheEntry| e.fetched.is_some() && e.began.is_some_and(|b| b >= at);
+        if let Some(e) = self.cache.entries.lock().unwrap().get(&key).filter(since) {
+            return Ok(Some(e.snap.clone()));
+        }
         let known = self.cache.entries.lock().unwrap().contains_key(&key);
         if !known {
             let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
@@ -15522,7 +15834,7 @@ impl Store {
                     .lock()
                     .unwrap()
                     .insert(key, Instant::now());
-                return Ok(Arc::default());
+                return Ok(None);
             }
             self.forget_missing(ns, name);
         }
@@ -15533,9 +15845,8 @@ impl Store {
         let loading = self.cache.loading(&key);
         let _turn = loading.lock().await;
         let waited = started.elapsed();
-        let since = |e: &&CacheEntry| e.fetched.is_some() && e.began.is_some_and(|b| b >= started);
         if let Some(e) = self.cache.entries.lock().unwrap().get(&key).filter(since) {
-            return Ok(e.snap.rows.clone());
+            return Ok(Some(e.snap.clone()));
         }
         let loading_at = Instant::now();
         let snap = refresh(&*self.catalog(), &self.cache, ns, name).await?;
@@ -15546,7 +15857,7 @@ impl Store {
             Some(loading_at.elapsed()),
         );
         self.trim(ns);
-        Ok(snap.rows)
+        Ok(Some(snap))
     }
 
     /// [`Store::side_rows_now`], shared by the callers whose store waits between reads ([`Store::reads_apart`]): a read
@@ -17026,7 +17337,7 @@ impl Store {
         })?;
         eps.extend(records);
         validate_write(&eps, &[]).context(Unwritable)?;
-        let arrived = Some(Arrival(Since::Unchanged(vis)));
+        let arrived = Some(Arrival::of(Since::Unchanged(vis)));
         self.commit_shared_full(
             scope,
             MAIN,
@@ -17387,7 +17698,7 @@ impl Store {
     /// [`Store::source_deleted_at`] as the tables are now: a delete of `source` later than this one lands after what is
     /// arriving as this is asked.
     pub async fn source_deleted_now(&self, scope: &Scope, source: &str) -> Result<Option<i64>> {
-        Ok(match self.arrival(scope, |s| s == source).await?.0 {
+        Ok(match self.arrival(scope, |s| s == source).await?.since {
             Since::Deletes(at) => at.get(source).copied(),
             Since::Check(_) | Since::Unchanged(_) => None,
         })
@@ -17414,7 +17725,7 @@ impl Store {
         }
         let ledger = self.ledger_now().await?;
         let ledger = self.ledger_at(&scope.namespace(), &ledger.rows).await;
-        Ok(Arrival(Since::Deletes(last_deletes(&deletes, &ledger))))
+        Ok(Arrival::of(Since::Deletes(last_deletes(&deletes, &ledger))))
     }
 
     /// Retract one fact by id, or withdraw every commit an extractor (an actor prefix such as
@@ -18817,7 +19128,11 @@ pub struct Retracted {
 ///
 /// Or what is committed comes with a [`Check`], asked as it is committed.
 #[derive(Clone)]
-pub struct Arrival(Since);
+pub struct Arrival {
+    since: Since,
+    /// Whose commits these are, where they may be taken back ([`Arrival::landing`]).
+    landing: Option<late::Landing>,
+}
 
 #[derive(Clone)]
 enum Since {
@@ -18837,7 +19152,7 @@ type Refuses = dyn Fn(&Vis, &HashMap<String, i64>) -> HashSet<String> + Send + S
 
 impl Default for Arrival {
     fn default() -> Self {
-        Arrival(Since::Deletes(HashMap::new()))
+        Arrival::of(Since::Deletes(HashMap::new()))
     }
 }
 
@@ -18847,12 +19162,27 @@ impl Arrival {
     pub fn checked(
         refuses: impl Fn(&Vis, &HashMap<String, i64>) -> HashSet<String> + Send + Sync + 'static,
     ) -> Arrival {
-        Arrival(Since::Check(Check(Arc::new(refuses))))
+        Arrival::of(Since::Check(Check(Arc::new(refuses))))
+    }
+
+    fn of(since: Since) -> Arrival {
+        Arrival {
+            since,
+            landing: None,
+        }
+    }
+
+    /// `landing` is named the commits made of it, and told when the last has ended.
+    pub fn landing(self, landing: &late::Landing) -> Arrival {
+        Arrival {
+            landing: Some(landing.clone()),
+            ..self
+        }
     }
 
     /// Whether `last`, when `source` was last deleted, is a delete that landed after this.
     pub fn before(&self, source: &str, last: Option<i64>) -> bool {
-        match &self.0 {
+        match &self.since {
             Since::Deletes(at) => last > at.get(source).copied(),
             Since::Check(_) | Since::Unchanged(_) => false,
         }
@@ -19858,17 +20188,14 @@ async fn commit_files(
     mut parts: Vec<Written>,
     on_conflict: OnConflict,
 ) -> Result<Table> {
-    let (mut unsure, mut manifests, mut lists) = (false, vec![], vec![]);
-    let done = commit_tries(
-        catalog,
-        table,
-        &mut parts,
-        on_conflict,
-        &mut unsure,
-        &mut manifests,
-        &mut lists,
-    )
-    .await;
+    let mut tries = Tries::default();
+    let done = commit_tries(catalog, table, &mut parts, on_conflict, &mut tries).await;
+    let Tries {
+        unsure,
+        open,
+        manifests,
+        lists,
+    } = tries;
     if done.is_err() {
         let gone = is_gone(catalog, table).await.unwrap_or(false);
         if gone || !unsure {
@@ -19882,7 +20209,10 @@ async fn commit_files(
             }
         }
     }
-    done.map_err(retry::heard)
+    match done {
+        Err(e) if open && on_conflict == OnConflict::Fail => Err(e.context(MayHaveLanded)),
+        done => done.map_err(retry::heard),
+    }
 }
 
 /// Whether the memory `table` is of was deleted: the catalog, asked now, says it has no such namespace. A table missing
@@ -19893,26 +20223,70 @@ async fn is_gone(catalog: &dyn Catalog, table: &Table) -> Result<bool> {
         .await?)
 }
 
-/// [`commit_files`]' tries. `unsure`: whether one may have landed. `manifests`: the one each try wrote; one the table
-/// names shows that the append landed. `lists`: the manifest list each try sent.
+/// With an error of an append that is a compare-and-set ([`OnConflict::Fail`]): one of its tries may have landed, or may
+/// land yet.
+#[derive(Debug)]
+struct MayHaveLanded;
+
+impl std::fmt::Display for MayHaveLanded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "it may have landed")
+    }
+}
+
+/// Tries in a row an append makes on a table that goes on naming files the store says aren't there, before it fails as
+/// [`retry::FILES_GONE`]: about 2 seconds. A table loaded after a compaction names none of those the compaction deleted,
+/// so one try more would tell; the rest are for a catalog that shows a commit late.
+const FILES_GONE_TRIES: u32 = 5;
+
+/// When the ledger is read for a commit whose answer was lost, each after the one before ([`Store::append_to_ledger`]):
+/// a catalog that failed is often back within seconds.
+const LOOK_AGAIN: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(9),
+];
+
+/// No such read begins later than this after the first.
+const LOOK_FOR: Duration = Duration::from_secs(15);
+
+/// What [`commit_tries`] did.
+#[derive(Default)]
+struct Tries {
+    /// One may have landed, or was refused in a way that leaves its files in doubt: they are kept.
+    unsure: bool,
+    /// One that was sent may have landed, or may land yet.
+    open: bool,
+    /// The manifest each wrote; one the table names shows that the append landed.
+    manifests: Vec<String>,
+    /// The manifest list each sent.
+    lists: Vec<String>,
+}
+
+/// [`commit_files`]' tries.
 async fn commit_tries(
     catalog: &dyn Catalog,
     table: &Table,
     parts: &mut [Written],
     on_conflict: OnConflict,
-    unsure: &mut bool,
-    manifests: &mut Vec<String>,
-    lists: &mut Vec<String>,
+    tries: &mut Tries,
 ) -> Result<Table> {
+    let Tries {
+        unsure,
+        open,
+        manifests,
+        lists,
+    } = tries;
     // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
     // the table still has (not only the current one: a rewrite may have replaced it since).
     let append_id = uuid::Uuid::new_v4().to_string();
     let props = HashMap::from([(APPEND_ID_PROP.to_string(), append_id.clone())]);
     let uuid = table.metadata().uuid();
-    // Whether a try that was sent may have landed, or land yet.
-    let mut open = false;
     // The tries refused whose files are still there.
     let mut refused_tries: Vec<Refused> = vec![];
+    // Tries in a row that found files the table names gone, and the table as it was.
+    let mut files_gone = 0;
     let load = || async { Ok(catalog.load_table(table.identifier()).await?) };
     let mut table = match on_conflict {
         // `table` may be a cached copy: as the catalog has it now.
@@ -19999,6 +20373,8 @@ async fn commit_tries(
         if !(conflict || is_transient(&e) || commit_state_unknown(&e)) {
             return Err(e);
         }
+        // Until the table, read again below, says otherwise.
+        let open_before = std::mem::replace(open, true);
         // The catalog may have applied a commit whose response was lost (a 5xx, or "commit
         // state unknown"). Resolve that before retrying, or a retry could commit twice.
         // A lost race waits as the library's own retries do: 100, 200, 400 and 800 ms, then a short wait and again.
@@ -20007,7 +20383,14 @@ async fn commit_tries(
             _ => 10 + (uuid::Uuid::new_v4().as_u128() % 40) as u64 * (attempt.min(8) as u64 + 1),
         };
         tokio::time::sleep(Duration::from_millis(ms)).await;
-        let fresh = with_retries(load).await?;
+        let fresh = match with_retries(load).await {
+            Ok(fresh) => fresh,
+            // Nothing says whether it landed. The ledger's caller looks for it itself ([`Store::append_to_ledger`]).
+            Err(e) if on_conflict == OnConflict::Recommit => {
+                anyhow::bail!("{}: {e:#}", retry::MAY_BE_SAVED)
+            }
+            Err(e) => return Err(e),
+        };
         mark_ledger(&table, "read again");
         if tagged(&fresh, APPEND_ID_PROP, &append_id) {
             return Ok(fresh);
@@ -20039,10 +20422,10 @@ async fn commit_tries(
             }
             delete_refused(&fresh, &append_id, None, &mut refused_tries).await;
         }
-        open |= !(unsent || refused && landed == Some(false));
+        *open = open_before || !(unsent || refused && landed == Some(false));
         // Committed again, the rows could be there twice. (Made again: said above, with the table loaded.)
         if landed.is_none()
-            && open
+            && *open
             && on_conflict == OnConflict::Recommit
             && fresh.metadata().uuid() == uuid
         {
@@ -20052,14 +20435,32 @@ async fn commit_tries(
             );
             anyhow::bail!(retry::OUTCOME_UNKNOWN);
         }
+        // Both as the catalog had them when asked. Any commit moves the table on, a compaction's too, which deletes only
+        // what it replaced. So files gone of a table that stays as it was are gone for good: a delete took them.
+        let of = |t: &Table| {
+            let m = t.metadata();
+            let at = t.metadata_location().map(str::to_string);
+            (m.uuid(), m.current_snapshot_id(), at)
+        };
+        files_gone = match unsent && of(&fresh) == of(&table) {
+            true => files_gone + 1,
+            false => 0,
+        };
+        if files_gone >= FILES_GONE_TRIES && on_conflict == OnConflict::Recommit {
+            eprintln!(
+                "an append to {} failed: files the table names are gone",
+                table.identifier()
+            );
+            // One of the tries before these may have landed.
+            anyhow::bail!(match *unsure {
+                true => retry::OUTCOME_UNKNOWN,
+                false => retry::FILES_GONE,
+            });
+        }
         if attempt >= 400 {
             return Err(e);
         }
         match (conflict, on_conflict) {
-            // An append whose time is up wasn't sent again, so nothing says that a try before it can't land yet.
-            (true, OnConflict::Fail) if open && loads::out_of_time() => {
-                anyhow::bail!(retry::OUTCOME_UNKNOWN)
-            }
             // The ledger's compare-and-set lost a race: the caller recomputes parents and writes new files.
             (true, OnConflict::Fail) => return Err(e),
             // Data appends commute: re-commit the same files onto the newer snapshot.
@@ -20350,7 +20751,12 @@ pub(crate) fn data_files_writer(
 /// Whether a commit that failed with `e`, and that the ledger doesn't list, may land yet: a store that answers again, or
 /// didn't say.
 pub(crate) fn may_have_landed(e: &anyhow::Error) -> bool {
-    is_transient(e) || commit_state_unknown(e) || format!("{e:#}").contains(retry::OUTCOME_UNKNOWN)
+    let said = format!("{e:#}");
+    is_transient(e)
+        || commit_state_unknown(e)
+        || [retry::OUTCOME_UNKNOWN, retry::MAY_BE_SAVED]
+            .iter()
+            .any(|m| said.contains(m))
 }
 
 /// The catalog could not tell whether a commit was applied.
@@ -21476,6 +21882,77 @@ fn forgettable(text: &str) -> String {
         .join(" ")
         .trim_matches(|c: char| ".,;:!?\"'\u{201c}\u{201d}\u{2018}\u{2019}".contains(c))
         .to_string()
+}
+
+/// `text` with what JSON escapes in a string read as it is said (`\"`, `\n`, `\u00e9`): None where it has no such
+/// escape. Read without parsing, as a passage may be a part of a record.
+fn unescaped(text: &str) -> Option<String> {
+    let (first, _) = text.split_once('\\')?;
+    let mut out = String::with_capacity(text.len());
+    out.push_str(first);
+    let mut rest = &text[first.len()..];
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // The code unit a `\uXXXX` that `s` starts with writes.
+        let unit = |s: &str| {
+            let hex = s.strip_prefix("\\u")?.get(..4)?;
+            let all = hex.bytes().all(|b| b.is_ascii_hexdigit());
+            all.then(|| u16::from_str_radix(hex, 16).ok())?
+        };
+        let (said, taken) = match (rest.as_bytes().get(1), unit(rest)) {
+            (_, Some(a)) => {
+                let pair = rest.get(6..).and_then(unit);
+                match pair.and_then(|b| String::from_utf16(&[a, b]).ok()) {
+                    Some(two) if (0xD800..0xDC00).contains(&a) => (two, 12),
+                    _ => (String::from_utf16_lossy(&[a]), 6),
+                }
+            }
+            (Some(b'n' | b'r' | b't' | b'b' | b'f'), _) => (" ".into(), 2),
+            (Some(c @ (b'"' | b'\\' | b'/')), _) => ((*c as char).into(), 2),
+            _ => ("\\".into(), 1),
+        };
+        out.push_str(&said);
+        rest = &rest[taken..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Every string of `v`, each as [`less`] leaves it.
+fn strings_less(v: &mut serde_json::Value, sentences: &[&str]) {
+    match v {
+        serde_json::Value::String(s) => *s = less(s, sentences),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|v| strings_less(v, sentences)),
+        serde_json::Value::Object(o) => o.values_mut().for_each(|v| strings_less(v, sentences)),
+        _ => {}
+    }
+}
+
+/// `text` less each of `sentences` (as [`forgettable`] gives them), every word any part of one is in taken whole.
+fn less(text: &str, sentences: &[&str]) -> String {
+    let mut text = text.to_string();
+    loop {
+        // The text as they are matched against it, and where each of its words starts in both.
+        let (mut plain, mut words) = (String::new(), vec![]);
+        for w in text.split_whitespace() {
+            if !plain.is_empty() {
+                plain.push(' ');
+            }
+            let at = w.as_ptr() as usize - text.as_ptr() as usize;
+            words.push((plain.len(), at..at + w.len()));
+            plain.push_str(&w.to_lowercase());
+        }
+        let Some((at, q)) = (sentences.iter())
+            .filter(|q| !q.is_empty())
+            .find_map(|q| Some((plain.find(*q)?, q)))
+        else {
+            return text;
+        };
+        let word = |i: usize| &words[words.partition_point(|(start, _)| *start <= i) - 1].1;
+        let cut = word(at).start..word(at + q.len() - 1).end;
+        text.replace_range(cut, "");
+    }
 }
 
 /// What main and a branch each changed since the branch's base ([`Store::branch_diff`]).

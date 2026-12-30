@@ -777,7 +777,8 @@ async fn list(sink: &Sink, prefix: &str) -> Result<Vec<String>> {
 /// The markers of `org` (every org with `None`), for the sweep, read one at a time as they are listed
 /// ([`Markers::next`]). Only the orgs' marker directories are listed, not the calls' records and outcomes beside them,
 /// and nothing listed is kept: a log of millions of objects once held every path and then every marker for the whole
-/// sweep, which on a large log outlasted the hour between sweeps.
+/// sweep, which on a large log outlasted the hour between sweeps. With `None`, an org whose every scope is another
+/// cell's isn't listed: that cell's servers sweep it.
 pub async fn markers(org: Option<&str>) -> Result<Markers> {
     let sink = sink()?;
     let orgs = match org {
@@ -796,7 +797,11 @@ pub async fn markers(org: Option<&str>) -> Result<Markers> {
                 .with_context(|| format!("list {top}"))?;
             while let Some(e) = it.try_next().await? {
                 let p: Vec<&str> = e.path().split('/').collect();
-                if e.metadata().is_dir() && p.len() == 3 && !p[1].is_empty() {
+                if e.metadata().is_dir()
+                    && p.len() == 3
+                    && !p[1].is_empty()
+                    && crate::server::cell::mine_in(p[1])
+                {
                     orgs.push(p[1].to_string());
                 }
             }
@@ -807,6 +812,7 @@ pub async fn markers(org: Option<&str>) -> Result<Markers> {
         sink,
         orgs: orgs.into_iter(),
         listing: None,
+        bodies: Default::default(),
     })
 }
 
@@ -817,6 +823,10 @@ pub struct Markers {
     orgs: std::vec::IntoIter<String>,
     /// The listing of the org under way.
     listing: Option<opendal::Lister>,
+    /// What markers read before said, by the MD5 the store lists each object with (one that lists none, as a local
+    /// directory, has each read). Most say one of a few things, a scope and an ACL, and an object store bills every
+    /// read. One with a time of its own (`at`) is like no other, and isn't kept.
+    bodies: std::collections::HashMap<String, Value>,
 }
 
 impl Markers {
@@ -855,11 +865,24 @@ impl Markers {
             let Some((role, call)) = p[6].split_once('.') else {
                 continue;
             };
-            let read = self.sink.op.read(path).await;
-            crate::loads::read_as("training log markers", read.as_ref().map_or(0, |b| b.len()));
-            let body: Value = match read {
-                Ok(b) => serde_json::from_slice(&b.to_vec()).unwrap_or_default(),
-                Err(_) => continue,
+            let md5 = e.metadata().content_md5().filter(|m| !m.is_empty());
+            let body: Value = match md5.and_then(|m| self.bodies.get(m)) {
+                Some(said) => said.clone(),
+                None => {
+                    let read = self.sink.op.read(path).await;
+                    crate::loads::read_as(
+                        "training log markers",
+                        read.as_ref().map_or(0, |b| b.len()),
+                    );
+                    let body: Value = match read {
+                        Ok(b) => serde_json::from_slice(&b.to_vec()).unwrap_or_default(),
+                        Err(_) => continue,
+                    };
+                    if let Some(m) = md5.filter(|_| body["at"].is_null()) {
+                        self.bodies.insert(m.to_string(), body.clone());
+                    }
+                    body
+                }
             };
             let Some(scope) = body["scope"].as_str().and_then(|s| Scope::parse(s).ok()) else {
                 continue;
@@ -884,6 +907,30 @@ impl Markers {
     }
 }
 
+impl Marker {
+    /// Where the call's record is.
+    fn record(&self) -> String {
+        format!(
+            "{RECIPE}/{}/{}/{}/{}/record.json",
+            self.org,
+            self.role,
+            &self.call[..2.min(self.call.len())],
+            self.call
+        )
+    }
+
+    fn path(&self) -> String {
+        marker(
+            &self.org,
+            &self.scope.to_string(),
+            &self.kind,
+            &self.id,
+            &self.role,
+            &self.call,
+        )
+    }
+}
+
 /// Removes a call: its directory (record and outcomes) and the marker `m`. The call's other markers, under what else it
 /// read, are left for the sweep, which removes a marker whose call is gone.
 pub async fn purge_call(m: &Marker) -> Result<()> {
@@ -898,16 +945,7 @@ pub async fn purge_call(m: &Marker) -> Result<()> {
     sink.op.delete_with(&dir).recursive(true).await?;
     #[cfg(debug_assertions)]
     held("purge").await;
-    sink.op
-        .delete(&marker(
-            &m.org,
-            &m.scope.to_string(),
-            &m.kind,
-            &m.id,
-            &m.role,
-            &m.call,
-        ))
-        .await?;
+    sink.op.delete(&m.path()).await?;
     // Again, for a record put since: one put after this finds its marker gone ([`record`]).
     sink.op.delete_with(&dir).recursive(true).await?;
     Ok(())
@@ -915,15 +953,97 @@ pub async fn purge_call(m: &Marker) -> Result<()> {
 
 /// Whether the call a marker names still has its record.
 pub async fn call_exists(m: &Marker) -> Result<bool> {
-    let sink = sink()?;
-    let rec = format!(
-        "{RECIPE}/{}/{}/{}/{}/record.json",
-        m.org,
-        m.role,
-        &m.call[..2.min(m.call.len())],
-        m.call
-    );
-    Ok(sink.op.exists(&rec).await?)
+    Ok(sink()?.op.exists(&m.record()).await?)
+}
+
+/// Who could read what a call showed when it was made, by its record's `refs`: the ACL, or the audience a dream's call
+/// was for (its calls once kept no ACL). None where the record says neither, which is not an ACL of nobody.
+pub fn readers(refs: &Value) -> Option<Vec<String>> {
+    if let Some(acl) = refs["acl"].as_array() {
+        let entries = acl.iter().filter_map(|a| a.as_str().map(String::from));
+        return Some(entries.collect());
+    }
+    refs["audience"].as_str().map(|a| vec![a.to_string()])
+}
+
+/// [`readers`] of the call the marker `m` names, read from its record: for a marker that says nobody.
+pub async fn call_readers(m: &Marker) -> Result<Vec<String>> {
+    let body = sink()?.op.read(&m.record()).await?.to_vec();
+    let record: Value = serde_json::from_slice(&body)?;
+    readers(&record["refs"])
+        .ok_or_else(|| anyhow::anyhow!("its record doesn't say who could read it"))
+}
+
+/// A path, by its hash: what a pass over many calls keeps of a listing.
+fn hash(path: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    path.hash(&mut h);
+    h.finish()
+}
+
+/// The calls that have their record, each role's listed once, for a pass over many markers: a call has as many markers
+/// as things it read, and asking the store about each is a request a marker.
+#[derive(Default)]
+pub struct Records(std::collections::HashMap<(String, String), Listed>);
+
+/// A role's calls as they were listed, by the hash of their ids.
+#[derive(Default)]
+struct Listed {
+    recorded: std::collections::HashSet<u64>,
+    /// Those with other files and no record: an outcome written after its call was removed.
+    left: std::collections::HashSet<u64>,
+}
+
+impl Records {
+    /// [`call_exists`], by the listing. One removed since it was listed is said to be there: its marker goes at the next
+    /// pass.
+    pub async fn holds(&mut self, m: &Marker) -> Result<bool> {
+        let role = (m.org.clone(), m.role.clone());
+        if !self.0.contains_key(&role) {
+            let prefix = format!("{RECIPE}/{}/{}/", m.org, m.role);
+            let mut calls = Listed::default();
+            let mut it = sink()?
+                .op
+                .lister_with(&prefix)
+                .recursive(true)
+                .await
+                .with_context(|| format!("list {prefix}"))?;
+            while let Some(e) = it.try_next().await? {
+                // v1/<org>/<role>/<first byte>/<call>/<file>
+                let p: Vec<&str> = e.path().split('/').collect();
+                if p.len() != 6 || !e.metadata().is_file() {
+                    continue;
+                }
+                match p[5] {
+                    "record.json" => calls.recorded.insert(hash(p[4])),
+                    _ => calls.left.insert(hash(p[4])),
+                };
+            }
+            calls.left.retain(|c| !calls.recorded.contains(c));
+            self.0.insert(role.clone(), calls);
+        }
+        // One not listed may have been recorded since.
+        Ok(self.0[&role].recorded.contains(&hash(&m.call)) || call_exists(m).await?)
+    }
+
+    /// Removes the marker `m` of a call [`Records::holds`] found no record of. [`purge_call`] lists the call's directory
+    /// twice, and a removed call leaves a marker under each thing it read: only a directory listed with files in it, or
+    /// recorded in since, is gone over.
+    pub async fn purge_marker(&self, m: &Marker) -> Result<()> {
+        let role = (m.org.clone(), m.role.clone());
+        let left = (self.0.get(&role)).is_none_or(|l| l.left.contains(&hash(&m.call)));
+        if !left {
+            sink()?.op.delete(&m.path()).await?;
+            #[cfg(debug_assertions)]
+            held("purge").await;
+            // One put after this finds its marker gone ([`record`]).
+            if !call_exists(m).await? {
+                return Ok(());
+            }
+        }
+        purge_call(m).await
+    }
 }
 
 /// The calls marked under each session whose words they show ([`said_in`]), listed once a session, for a pass over many
@@ -941,12 +1061,6 @@ impl SessionMarks {
         };
         let sink = sink()?;
         let at = marker(&org, &scope.to_string(), "run", id, role, call);
-        let hash = |path: &str| {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::hash::DefaultHasher::new();
-            path.hash(&mut h);
-            h.finish()
-        };
         let key = (scope.clone(), id.to_string());
         if !self.0.contains_key(&key) {
             let under = &at[..=at.rfind('/').expect("a marker is in a directory")];

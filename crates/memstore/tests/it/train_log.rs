@@ -276,6 +276,20 @@ async fn forgotten_memory_leaves_the_training_log() {
         BTreeSet::from([b_id.clone(), c_id.clone()])
     );
 
+    // Two more calls that read `c`, each under readers of its own: the sweep judges each by its own readers, though
+    // their markers are listed one after another and name the same episode.
+    let scope_dir = std::fs::read_dir(log.join("v1/default/_by"))
+        .unwrap()
+        .map(|d| d.unwrap().path().join("episode").join(&c_id))
+        .find(|d| d.is_dir())
+        .expect("c's markers");
+    let of_reader = |call: &str| log.join(format!("v1/default/extract/{}/{call}", &call[..2]));
+    for (call, reader) in [("00carol", "user:carol"), ("00bob", "user:bob")] {
+        std::fs::create_dir_all(of_reader(call)).unwrap();
+        std::fs::write(of_reader(call).join("record.json"), "{}").unwrap();
+        let body = serde_json::json!({"scope": default.to_string(), "acl": [reader]});
+        std::fs::write(scope_dir.join(format!("extract.{call}")), body.to_string()).unwrap();
+    }
     // An ACL narrowed to someone who wasn't a reader leaves no original reader of the episode: its calls go too.
     store
         .change_acl(
@@ -287,6 +301,15 @@ async fn forgotten_memory_leaves_the_training_log() {
         .await
         .unwrap();
     memstore::train_data::sweep(&store, None).await.unwrap();
+    assert!(
+        !of_reader("00carol").join("record.json").exists(),
+        "a call whose reader can no longer read the episode is kept"
+    );
+    assert!(
+        of_reader("00bob").join("record.json").exists(),
+        "a call whose reader still reads the episode is gone"
+    );
+    std::fs::remove_dir_all(of_reader("00bob")).unwrap();
     assert_eq!(logged(&default).await, BTreeSet::from([b_id.clone()]));
 
     // What the server does when `forget_memory` forgets one: purge its calls on the spot.
@@ -772,6 +795,25 @@ async fn an_acl_narrowed_since_closes_the_export() {
         BTreeSet::from([id.clone()]),
         "shared with everyone when it was read"
     );
+
+    // Two dreams' calls that showed the episode, as they were once kept: an audience in the record, no ACL on the marker.
+    let log = dir.path().join("log/v1/default");
+    let by = std::fs::read_dir(log.join("_by")).unwrap().next().unwrap();
+    let marks = by.unwrap().path().join("episode").join(&id);
+    let dreamt = [("*", "aa01"), ("user:alice", "bb02")];
+    for (audience, call) in dreamt {
+        let at = log.join("dream_sweep").join(&call[..2]).join(call);
+        std::fs::create_dir_all(&at).unwrap();
+        let record = serde_json::json!({"id": call, "role": "dream_sweep", "scope": scope.to_string(),
+            "refs": {"audience": audience, "also_read": [&id]}});
+        std::fs::write(at.join("record.json"), record.to_string()).unwrap();
+        let marker = serde_json::json!({"scope": scope.to_string(), "acl": null});
+        let name = format!("dream_sweep.{call}");
+        std::fs::write(marks.join(name), marker.to_string()).unwrap();
+    }
+    let kept = || dreamt.map(|(_, c)| log.join("dream_sweep").join(&c[..2]).join(c).exists());
+    memstore::train_data::sweep(&store, None).await.unwrap();
+    assert_eq!(kept(), [true, true], "both audiences may read it");
     store
         .change_acl(
             &scope,
@@ -781,6 +823,8 @@ async fn an_acl_narrowed_since_closes_the_export() {
         )
         .await
         .unwrap();
+    memstore::train_data::sweep(&store, None).await.unwrap();
+    assert_eq!(kept(), [false, true], "only alice may read it now");
     let (ids, report) = exported(&store, &scope, false, &file).await;
     assert!(ids.is_empty(), "alice's alone now: {report:?}");
     assert_eq!(report.left_out["read what not every reader may"], 1);

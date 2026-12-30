@@ -344,6 +344,17 @@ pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Resul
             gate.window = running();
             Ok(crate::dream::tick(store, scope, &ex, &gate).await?.counts())
         }
+        // Where the dream is off, the team's standing rules are still tidied (`AMPUP_MEMORY_DREAM_RULES`): rewordings
+        // and conflicts stood, and were handed, for as long as nothing named the scope.
+        (false, Some(ex)) if crate::settings::DREAM_RULES.get() => {
+            let mut gate = crate::dream::Gate::from_env();
+            gate.budget.until = Some(Instant::now() + budget.mul_f64(0.85));
+            gate.window = running();
+            Ok(
+                json!({"result": "rules_only", "rules": crate::dream::rules_step(store, scope, &ex, &gate).await,
+                    "notes": crate::dream::notes_step(store, scope, &ex, &gate).await}),
+            )
+        }
         _ => Ok(json!({"result": "none"})),
     }
 }
@@ -787,7 +798,7 @@ async fn delete_unnamed(
     if let Some(scope) = scope
         && !done.due_done.is_empty()
     {
-        let names: Vec<&str> = done.due_done.iter().map(|t| t.name()).collect();
+        let names: Vec<&str> = done.due_done.iter().map(|(t, _)| t.name()).collect();
         let detail = format!(
             "clean-up after a forget or a purge finished: no data file or manifest from before it is left that {} doesn't name",
             names.join(", ")
@@ -797,8 +808,8 @@ async fn delete_unnamed(
             return Some(v);
         }
     }
-    for ident in &done.due_done {
-        if let Err(e) = store.cleared_due(ident).await {
+    for (ident, at) in &done.due_done {
+        if let Err(e) = store.cleared_due(ident, *at).await {
             v["mark_error"] = json!(super::writer::redacted(&e));
         }
     }

@@ -217,7 +217,8 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   citing one, and their quotes and closures, by rewriting each table so nothing is left in any snapshot, or in any file
   a snapshot named.
   A note, message, question, session or vote of theirs still being saved is refused, and its sender told that nothing
-  was saved, also if they are invited again before it ends. What they save once they are back is kept.
+  was saved, also if they are invited again before it ends. What they save once they are back is kept. Someone can be
+  added to the org again once their forget is done; one that stopped is run again first.
   The search indexes are dropped and rebuilt. A tombstone records who forgot whom and how much went, never what.
   What their machines sent of their agents' usage goes too, and so do the traces and logs their own personal keys sent
   over OpenTelemetry, by a key revoked before as well.
