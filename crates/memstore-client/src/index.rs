@@ -258,6 +258,11 @@ struct Repeat<'a> {
 }
 
 impl Repeat<'_> {
+    /// How many times it was done again: once in each session after the first.
+    fn times(&self) -> usize {
+        self.sessions.len() - 1
+    }
+
     /// What the sessions after the first paid for it again.
     fn respent(&self) -> u64 {
         self.sessions.iter().skip(1).map(|s| s.1).sum()
@@ -455,7 +460,7 @@ pub async fn run(opts: Options) -> Result<()> {
             "sent": indexed.sent,
             "failed": indexed.failed,
             "replay": {
-                "repeats": repeats.len(),
+                "repeats": repeats.iter().map(Repeat::times).sum::<usize>(),
                 "tokens": data["respent_tokens"].as_u64().unwrap_or(0),
                 // Per kind (files re-read, commands re-run, ...): counts alone, never what was read or run.
                 "kinds": KINDS
@@ -464,7 +469,7 @@ pub async fn run(opts: Options) -> Result<()> {
                         let mine = repeats.iter().filter(|r| r.kind == *k);
                         json!({
                             "kind": k,
-                            "repeats": mine.clone().map(|r| r.sessions.len() - 1).sum::<usize>(),
+                            "repeats": mine.clone().map(Repeat::times).sum::<usize>(),
                             "tokens": mine.map(Repeat::respent).sum::<u64>(),
                         })
                     })

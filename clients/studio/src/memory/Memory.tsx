@@ -1850,7 +1850,7 @@ export function MemoryStudio({
                         toTraces({ show, user, days: now.get("days"), sort: now.get("sort") });
                       }}
                       onAgent={(a) =>
-                        go({ kind: "folder", path: ["sessions", a] })
+                        go({ kind: "folder", path: a ? ["sessions", a] : ["sessions"] })
                       }
                       onWhose={admin ? tracesWhose : undefined}
                       onAdvice={(lesson) => go({ kind: "learned", lesson })}

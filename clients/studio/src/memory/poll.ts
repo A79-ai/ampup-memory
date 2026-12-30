@@ -1,5 +1,10 @@
 import { useEffect, useRef } from "react";
 
+/** How often an answer from before what came since (`refreshing`: the server works out the next) is read again. */
+export const AGAIN_TRIES = 4;
+/** How long before read `tries` again: 3 s, then twice as long each time. */
+export const againIn = (tries: number) => 3000 * 2 ** tries;
+
 /**
  * Calls `tick` every `every` ms while `on`, gently on a server that is struggling:
  *
