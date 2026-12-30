@@ -364,16 +364,13 @@ const ADMIN: Section[] = ["gaps", "branches", "owners"];
 /**
  * The sections that show the org's schema (its types, on an entity or a proposal), so open only there: anywhere else it
  * is read only for the Studio's own sidebar's count beside Schema, which a host drawing the sections doesn't show.
+ * Traces, Episodes, Search and a skill's page show none of it.
  */
 const SHOWS_SCHEMA: ReadonlySet<Section> = new Set([
   "explorer",
   "facts",
-  "episodes",
-  "search",
   "review",
   "schema",
-  "skills",
-  "sessions",
 ]);
 
 /** The sections that need more of the transport than reading the memory: each hidden where it lacks it. */
@@ -1272,7 +1269,6 @@ export function MemoryStudio({
             sel={sel}
             admin={admin}
             me={me?.user}
-            schema={schema?.types}
             episode={focus?.kind === "episode" ? focus.id : undefined}
             canImport={learns}
             // The list beside it keeps its tab and filters, in the link (`#/episodes?tab=…`).
