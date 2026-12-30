@@ -1620,8 +1620,10 @@ pub(crate) fn stems(text: &str) -> HashSet<String> {
 /// How many of each a session is handed: the newest.
 pub(crate) const HANDED: usize = 20;
 /// The most of the team's shared rules read for a session, newest first: each is checked against its task
-/// ([`bearing_on`]), not only the newest [`HANDED`]. A rule older than the newest 20 was never handed.
-pub(crate) const TEAM_READ: usize = 100;
+/// ([`bearing_on`]), not only the newest [`HANDED`]. A rule older than the newest 20 was never handed. At 100, a
+/// team with 120 rules never had its oldest 20 checked: replayed on its repeated corrections, 34 of 178 needed one
+/// of them. The rules are asked [`crate::decide::QUESTIONS_PER_REQUEST`] to a request, all requests at once.
+pub(crate) const TEAM_READ: usize = 300;
 /// The longest note of their own a session is handed: a session's own note (a hook's) is longer, and isn't one.
 pub(crate) const HANDED_CHARS: usize = 600;
 /// What a rule an admin set for the team ([`crate::origin::RULE`]) starts with as handed, after its day.
@@ -2214,7 +2216,20 @@ pub async fn bearing_on(
         false => None,
     };
     let (kept_mine, kept_team) = match judgement {
-        Some(k) => k,
+        // The team's that apply, the likeliest first: newest first, the right rule passed the judge and was cut
+        // behind newer ones that passed too. Replayed on a team's repeated corrections, the rule each one expected
+        // passed in 72 of 163 and was handed in 16; in 12 of the rest it was the likeliest of all.
+        Some((mine_kept, likely)) => {
+            let mut applies: Vec<(f64, String)> = likely
+                .into_iter()
+                .zip(team)
+                .filter(|(p, _)| *p >= APPLIES_AT)
+                .collect();
+            // Stable: of two as likely, the newer first.
+            applies.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let team = applies.into_iter().map(|(_, t)| t).take(BEARING).collect();
+            return (pick_newest(mine, &mine_kept), team);
+        }
         None => {
             let words = task_words(task);
             let by_words = |notes: &[String]| -> Vec<bool> {
@@ -2223,16 +2238,18 @@ pub async fn bearing_on(
             (by_words(&mine), by_words(&team))
         }
     };
-    let pick = |notes: Vec<String>, keep: &[bool]| -> Vec<String> {
-        notes
-            .into_iter()
-            .zip(keep)
-            .filter(|(_, k)| **k)
-            .map(|(n, _)| n)
-            .take(BEARING)
-            .collect()
-    };
-    (pick(mine, &kept_mine), pick(team, &kept_team))
+    (pick_newest(mine, &kept_mine), pick_newest(team, &kept_team))
+}
+
+/// Of `notes`, the newest [`BEARING`] that `keep` keeps, in their order.
+fn pick_newest(notes: Vec<String>, keep: &[bool]) -> Vec<String> {
+    notes
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| **k)
+        .map(|(n, _)| n)
+        .take(BEARING)
+        .collect()
 }
 
 /// What the decisions model is asked of each note ([`judged`]), the note after it. Asked whether the agent "should
@@ -2271,7 +2288,7 @@ const JUDGE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// ([`APPLIES`]), as a decisions model judges them; none with no model, or when it fails or is slow. Only the
 /// decisions model on the route extraction takes reads them ([`crate::decide::Decider::on_extraction_route`]): a
 /// person's own notes go where the organization's other data goes, never to another provider because its key is set.
-async fn judged(task: &str, mine: &[String], team: &[String]) -> Option<(Vec<bool>, Vec<bool>)> {
+async fn judged(task: &str, mine: &[String], team: &[String]) -> Option<(Vec<bool>, Vec<f64>)> {
     let d = match crate::decide::Decider::on_extraction_route() {
         Ok(d) => d?,
         Err(e) => {
@@ -2324,7 +2341,9 @@ async fn judged(task: &str, mine: &[String], team: &[String]) -> Option<(Vec<boo
             };
             Some((
                 passed("note", mine.len(), BEARS_AT),
-                passed("rule", team.len(), APPLIES_AT),
+                (0..team.len())
+                    .map(|i| a.get(&format!("rule{i}")).map_or(0.0, |a| a.likely()))
+                    .collect(),
             ))
         }
         Ok(Err(e)) => {
