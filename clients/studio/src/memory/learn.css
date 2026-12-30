@@ -1197,6 +1197,16 @@
     -webkit-line-clamp: 2;
     overflow: hidden;
   }
+  .rs-tab-btn {
+    margin-bottom: var(--s2);
+    padding: 4px 10px;
+  }
+  textarea.rs-edit {
+    /* As tall as the panel shows; it scrolls inside. */
+    flex: none;
+    resize: vertical;
+    font: 12px / 1.55 var(--mono, ui-monospace, monospace);
+  }
   .rs-source summary {
     width: fit-content;
     cursor: pointer;

@@ -1803,11 +1803,10 @@ where
     }
 }
 
-/// An imported skill the dream revised (`crate::skill_dream`) is served revised to the agents that load it, and the
-/// revision goes with the sessions it rests on: hidden the moment one is deleted (the skill served as imported
+/// An imported skill the dream revised (`crate::skill_dream`) is served revised to the agents that load it once it is
+/// approved (rejected, what was approved before it stays), and the revision goes with the sessions it rests on: hidden the moment one is deleted (the skill served as imported
 /// again); the next revision keeps only the rules that rest on none of them, and the purge erases the rest from
-/// storage, its bytes with it. An admin's undo serves it as imported too, and later revisions wait for an admin to
-/// apply them; only an admin undoes or applies one.
+/// storage, its bytes with it. An admin's undo serves it as imported too. Neither is for another member.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_imported_skill_s_revision_goes_with_its_sessions() {
     if !crate::own_process("org_retract::an_imported_skill_s_revision_goes_with_its_sessions") {
@@ -1927,14 +1926,21 @@ async fn an_imported_skill_s_revision_goes_with_its_sessions() {
     };
     until(&bob, &|md| !md.is_empty()).await;
     assert!(!served(&bob).await.contains(tag));
-    // Bob's session used it and was corrected; the dream's revision of it (an admin's, now) is applied at once.
+    // Bob's session used it and was corrected; the dream's revision of it (an admin's, now) waits until it is approved.
     let (alpha, beta) = (format!("{tag}alpha"), format!("{tag}beta"));
     let first = used_skill_for(&s, &bob, "ship", "ship the release alpha").await;
     let (status, v) = skills(&bob, json!({"op": "review", "skill": "ship"})).await;
     assert_eq!(status, 400, "only an admin asks for a revision: {v}");
     let v = revised(|| skills(&alice, json!({"op": "review", "skill": "ship"}))).await;
-    assert!(v["proposal"]["applied"].is_object(), "{v}");
+    assert!(v["proposal"]["applied"].is_null(), "{v}");
     assert!(!v.to_string().contains("rests_on"), "{v}");
+    assert!(!served(&bob).await.contains(tag));
+    for op in ["approve", "reject"] {
+        let (status, v) = skills(&bob, json!({"op": op, "skill": "ship"})).await;
+        assert_eq!(status, 400, "another member decides nothing: {v}");
+    }
+    let (status, v) = skills(&alice, json!({"op": "approve", "skill": "ship"})).await;
+    assert_eq!(status, 200, "{v}");
     for who in [&alice, &bob] {
         until(who, &|md| md.contains(&alpha) && md.contains("1. Build.")).await;
     }
@@ -1946,41 +1952,78 @@ async fn an_imported_skill_s_revision_goes_with_its_sessions() {
     assert_eq!(status, 200, "{v}");
     assert!(!v.to_string().contains("rests_on"), "{v}");
     until(&bob, &|md| !md.contains(tag) && md.contains("1. Build.")).await;
-    // Revised again after the undo: kept, but not served until an admin applies it.
-    let v = revised(|| skills(&alice, json!({"op": "review", "skill": "ship"}))).await;
-    assert!(
-        v["proposal"]["held"].is_object() && v["proposal"]["applied"].is_null(),
-        "{v}"
-    );
-    let (status, got) = skills(&alice, json!({"op": "get", "skill": "ship"})).await;
-    assert_eq!(status, 200, "{got}");
-    assert!(got["proposal"]["held"].is_object(), "{got}");
+    // Revised again after the undo, and approved.
+    revised(|| skills(&alice, json!({"op": "review", "skill": "ship"}))).await;
     assert!(!served(&bob).await.contains(tag));
-    let (status, v) = skills(&bob, json!({"op": "approve", "skill": "ship"})).await;
-    assert_eq!(status, 400, "only an admin applies a revision: {v}");
     let (status, v) = skills(&alice, json!({"op": "approve", "skill": "ship"})).await;
     assert_eq!(status, 200, "{v}");
     until(&bob, &|md| md.contains(&alpha)).await;
-    // A second session; the next revision (applied by itself again) holds a rule from each.
+    // A second session; the next revision holds a rule from each. While it waits, and once it is rejected, the one
+    // approved before it is served.
     let second = used_skill_for(&s, &bob, "ship", "ship the release beta").await;
-    let t = Instant::now();
-    loop {
-        let (status, v) = skills(&alice, json!({"op": "review", "skill": "ship"})).await;
-        assert_eq!(status, 200, "{v}");
-        if v["proposal"]["skill_md"]
-            .as_str()
-            .is_some_and(|md| md.contains(&beta))
-        {
-            assert!(v["proposal"]["applied"].is_object(), "{v}");
-            break;
+    let mut waits = Value::Null;
+    for reject in [true, false] {
+        let t = Instant::now();
+        loop {
+            let (status, v) = skills(&alice, json!({"op": "review", "skill": "ship"})).await;
+            assert_eq!(status, 200, "{v}");
+            let changes = v["proposal"]["changes"].as_array().unwrap();
+            if changes.iter().any(|c| c.to_string().contains(&beta)) {
+                assert_eq!(changes.len(), 1, "what was approved isn't listed: {v}");
+                assert!(v["proposal"]["applied"].is_null(), "{v}");
+                assert!(!v.to_string().contains("rests_on"), "{v}");
+                waits = v["proposal"].clone();
+                break;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "never read the second session: {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "never read the second session: {v}"
-        );
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let md = served(&bob).await;
+        assert!(md.contains(&alpha) && !md.contains(&beta), "{md}");
+        if reject {
+            let mut no = json!({"op": "reject", "skill": "ship", "at": 1});
+            let (status, v) = skills(&alice, no.clone()).await;
+            assert_eq!(status, 400, "not the revision they saw: {v}");
+            no["at"] = waits["proposed_at"].clone();
+            let (status, v) = skills(&alice, no).await;
+            assert_eq!(status, 200, "{v}");
+            assert!(!v.to_string().contains(&beta), "nothing is kept of it: {v}");
+            assert!(v["proposal"]["applied"].is_object(), "{v}");
+            let md = served(&bob).await;
+            assert!(md.contains(&alpha) && !md.contains(&beta), "{md}");
+        }
     }
-    until(&bob, &|md| md.contains(&alpha) && md.contains(&beta)).await;
+    // Edited before it is approved, a rule and the skill's own text both, it is served as the person wrote it.
+    let said = format!("Before shipping, run the {beta} check.");
+    let rule = format!("- Run the {beta} check before you ship.");
+    let md = waits["skill_md"].as_str().unwrap();
+    assert!(md.contains(&rule) && md.contains("name: ship\n"), "{md}");
+    let text = md.replace(&rule, &format!("- {said}"));
+    // The first session's rule split in two: the new half goes with that session too.
+    let first_rule = format!("- Run the {alpha} check before you ship.");
+    assert!(text.contains(&first_rule), "{text}");
+    let text = text.replace(
+        &first_rule,
+        &format!("{first_rule}\n- Read what {alpha} prints."),
+    );
+    let text = text.replacen("name: ship\n", "name: ship\nowner: release\n", 1);
+    let change = json!({"op": "edit", "skill": "ship", "at": waits["proposed_at"], "text": text});
+    let (status, v) = skills(&bob, change.clone()).await;
+    assert_eq!(status, 400, "{v}");
+    let (status, v) = skills(&alice, change.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["proposal"]["skill_md"], text.as_str(), "{v}");
+    let (status, v) = skills(&alice, change).await;
+    assert_eq!(status, 400, "a newer revision isn't written over: {v}");
+    let (status, v) = skills(&alice, json!({"op": "approve", "skill": "ship"})).await;
+    assert_eq!(status, 200, "{v}");
+    until(&bob, &|md| {
+        md.contains(&alpha) && md.contains(&said) && md.contains("owner: release")
+    })
+    .await;
     // The first session deleted: the revision is served as imported again the moment it goes.
     let source = format!("mcp:remember_memory:bob@acme.com:memstore:session:{first}");
     let (status, v) = post(
@@ -2000,11 +2043,15 @@ async fn an_imported_skill_s_revision_goes_with_its_sessions() {
         assert!(!v.to_string().contains(tag), "{v}");
     }
     // The next revision, the model proposing nothing new, keeps the rule resting on the second session alone, and
-    // nothing drawn from the first (its rule, the revision undone before), and is served again.
+    // nothing drawn from the first (its rule, the revision undone before), and is served again, as it was approved already.
     QUIET.store(true, std::sync::atomic::Ordering::SeqCst);
     let v = revised(|| skills(&alice, json!({"op": "review", "skill": "ship"}))).await;
     let kept = v.to_string();
     assert!(kept.contains(&beta) && !kept.contains(&alpha), "{v}");
+    assert!(
+        kept.contains("owner: release"),
+        "drawn from no session: {v}"
+    );
     for who in [&alice, &bob] {
         until(who, &|md| md.contains(&beta) && !md.contains(&alpha)).await;
     }

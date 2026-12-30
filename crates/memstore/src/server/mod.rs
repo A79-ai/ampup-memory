@@ -13255,12 +13255,14 @@ async fn skill_review_op(
             v["versions"] = json!(rs::versions(session, store, &reader, &s).await?);
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
+            v["may_approve"] = json!(may_review);
             if s.origin == rs::Origin::Imported {
                 let me = crate::auth::norm_id(who.user());
                 let by = rs::importer(session, store, &s).await?;
                 let identified = by.as_deref().is_some_and(crate::auth::is_user_id);
                 let mine = by.map(|u| crate::auth::norm_id(&u)) == Some(me);
                 v["may_delete"] = json!(!as_admin && (may_review || mine));
+                v["may_approve"] = json!(!as_admin && (may_review || (identified && mine)));
                 // Who reads it, and whether this reader may change that (by importing it again): its importer.
                 v["share"] = json!(rs::shared_with(session, &s));
                 v["readers"] = json!(rs::readers(session, &s));
@@ -13437,18 +13439,41 @@ async fn skill_review_op(
             crate::kept_answers::changed(&scope.namespace(), "a skill's revision undone");
             Ok(json!({"proposal": p}))
         }
-        "approve" => {
-            if !may_review {
-                return Err(bad("a revision is approved by the memory's admins"));
-            }
+        // A person decides on a waiting revision: approves it, edits its text first, or rejects it. The
+        // memory's admins, and whoever imported the skill (they may import any text of it anyway).
+        "approve" | "edit" | "reject" => {
             let s = one().await?;
-            let p = rs::approve(store, scope, who, &s).await.map_err(refused)?;
-            // The Skills lists (kept answers) show it approved at once.
-            crate::kept_answers::changed(&scope.namespace(), "a skill's pull request approved");
+            let mine = s.origin == rs::Origin::Imported
+                && rs::importer(session, store, &s).await?.is_some_and(|by| {
+                    crate::auth::is_user_id(&by)
+                        && crate::auth::norm_id(&by) == crate::auth::norm_id(who.user())
+                });
+            if !may_review && !mine {
+                return Err(bad(
+                    "a revision is decided by the memory's admins, or whoever imported the skill",
+                ));
+            }
+            // The revision they saw. An approval by name alone (`admin skills approve`) is of the newest.
+            let at = args["at"].as_i64();
+            let p = match (op, at, args["text"].as_str()) {
+                ("approve", at, _) => rs::approve(store, scope, who, &s, at).await,
+                ("edit", Some(at), Some(text)) => {
+                    crate::skill_dream::edit(store, scope, &s, at, text).await
+                }
+                ("reject", Some(at), _) => crate::skill_dream::reject(store, scope, &s, at).await,
+                _ => {
+                    return Err(bad(
+                        "edit and reject take at, the revision's proposed_at, and edit its text, the whole SKILL.md",
+                    ));
+                }
+            }
+            .map_err(refused)?;
+            // The Skills lists (kept answers) show it at once.
+            crate::kept_answers::changed(&scope.namespace(), "a skill's revision decided");
             Ok(json!({"proposal": p}))
         }
         op => Err(bad(&format!(
-            "op is list, get, review, approve, undo, import, from_repo, imported, delete, retire_copy or merge_copy, not {op:?}"
+            "op is list, get, review, approve, edit, reject, undo, import, from_repo, imported, delete, retire_copy or merge_copy, not {op:?}"
         ))),
     }
 }
