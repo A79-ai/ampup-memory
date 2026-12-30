@@ -44,7 +44,11 @@ pub fn parse(s: &str) -> Option<i64> {
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
         return None;
     }
-    let mut micros = days_from_civil(y, mo, d) * 86_400 * 1_000_000;
+    let days = days_from_civil(y, mo, d);
+    if civil_from_days(days) != (y, mo, d) {
+        return None;
+    }
+    let mut micros = days * 86_400 * 1_000_000;
     let rest = &s[10..];
     if rest.is_empty() {
         return Some(micros);
@@ -126,4 +130,19 @@ fn split(us: i64) -> (String, i64, i64) {
         in_day / 3600,
         in_day / 60 % 60,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn parse_rejects_nonexistent_calendar_dates() {
+        assert_eq!(parse("2026-02-31"), None);
+        assert_eq!(parse("2026-04-31"), None);
+        assert_eq!(parse("2026-02-29"), None);
+        assert!(parse("2024-02-29").is_some());
+        assert!(parse("2026-01-31").is_some());
+        assert!(parse("2024-03-14T09:12:33+02:00").is_some());
+    }
 }
