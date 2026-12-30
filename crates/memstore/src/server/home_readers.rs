@@ -1,5 +1,6 @@
 //! Recent Studio readers ([`crate::recent_readers`]) whose pages the server prepares in the background
-//! after readiness. A visit that gets there first works out its answer on demand.
+//! after readiness. A visit that gets there first works out its answer on demand. On an org's own cell the latest
+//! readers' Homes are worked out before readiness, for [`BEFORE_READY`] at most ([`prime_first`]).
 //!
 //! - **Written down.** Each Home ask on main notes its reader ([`seen`]): who they are and how they signed in, as the
 //!   ask had them ([`ReadsAs`]): not their groups, worked out again when they are read. Only a person's own sign-in (or
@@ -1582,6 +1583,98 @@ async fn make_ahead(state: &Arc<State>, scope: &Scope) -> Result<(usize, usize, 
         }
     }
     Ok((readers, made, asked))
+}
+
+/// The most a start waits for its latest readers' Homes ([`prime_first`]), whatever they meet: a server started after
+/// a crash, when no other may answer, waits no longer than this either.
+const BEFORE_READY: Duration = Duration::from_secs(20);
+
+/// Before readiness, the Homes of the latest readers of `scopes` (the cell's own org, what its Home reads loaded):
+/// [`prime_readers`] begins only once the agents' first calls after readiness are over ([`super::warm_studio`]), and a
+/// visit until then worked out every part of its Home itself. One reader at a time, the latest first, as many as
+/// [`BEFORE_READY`] has time for, and none while memory is short. The rest, and every reader's other reads, are
+/// [`prime_readers`]'s as before.
+///
+/// On a task of its own, so neither a panic nor a read that never ends keeps the server from being ready: past the
+/// time the task is stopped, and the Home it was on is worked out when it is asked for.
+pub(super) async fn prime_first(state: &Arc<State>, scopes: Vec<Scope>) {
+    if scopes.is_empty() || crate::running::shed("home_prime") {
+        return;
+    }
+    let t = Instant::now();
+    let primed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (of, n) = (state.clone(), primed.clone());
+    let mut job = tokio::spawn(crate::loads::by("home_prime", async move {
+        // Held throughout, so the loop that works watched readers' Homes out again waits until this is done.
+        let _turn = crate::priority::heavy_turn().await;
+        for scope in scopes {
+            if let Err(e) = prime_homes(&of, &scope, &n).await {
+                let e = crate::writer::redacted(&e);
+                eprintln!(
+                    "warm-up: {scope}'s latest readers' Homes not worked out before ready: {e}"
+                );
+            }
+        }
+    }));
+    let ended = match tokio::time::timeout(BEFORE_READY, &mut job).await {
+        Ok(Ok(())) => "",
+        Ok(Err(_)) => " (stopped by a panic)",
+        Err(_) => {
+            job.abort();
+            " (its time was up)"
+        }
+    };
+    eprintln!(
+        "warm-up: worked out {} readers' Homes before ready in {} ms{ended}",
+        primed.load(std::sync::atomic::Ordering::Relaxed),
+        t.elapsed().as_millis()
+    );
+}
+
+/// The Homes of `scope`'s readers written down who still read it as they did ([`reader_of`], with the directory as it
+/// is now), the latest first, one after another, counted in `primed` ([`prime_first`]).
+async fn prime_homes(
+    state: &Arc<State>,
+    scope: &Scope,
+    primed: &std::sync::atomic::AtomicUsize,
+) -> Result<()> {
+    let store = state.store.read().unwrap().clone();
+    let mut written = store.recent_readers_held(scope).await?;
+    written.sort_by_key(|r| std::cmp::Reverse(r.seen));
+    sync_closures(state).await?;
+    let dir = crate::people::directory::Directory::behind(&store).await?;
+    let mut once = HashSet::new();
+    for r in &written {
+        let Some((who, via)) = reader_of(state, Some(&dir), scope, r) else {
+            continue;
+        };
+        if !once.insert(format!(
+            "{}\n{via:?}",
+            crate::kept_answers::reader_key(&who)
+        )) {
+            continue;
+        }
+        if *state.closing.borrow() || crate::running::shed("home_prime") {
+            break;
+        }
+        // No one written down reads as a superuser.
+        let every_session = every_session(&store, scope, &who, &via, false).await;
+        let reader = crate::browse::Reader {
+            who: &who,
+            every_session,
+            teams: &[],
+        };
+        match home::prime(state, scope, reader, &via, false).await {
+            Ok(_) => {
+                primed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(e) => eprintln!(
+                "warm-up: a Home of {scope} not worked out before ready: {}",
+                crate::writer::redacted(&e)
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Prime recent readers who still have access. Skip new batches for other cells' scopes once their shared

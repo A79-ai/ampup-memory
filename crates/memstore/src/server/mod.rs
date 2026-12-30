@@ -5795,7 +5795,7 @@ struct StudioWarmup {
 
 /// Retry the whole pass so a directory change during backoff is picked up. Successful
 /// loads are cached. A panic or cancellation cannot publish a partial pass as ready.
-async fn warm_up(st: &State) -> StudioWarmup {
+async fn warm_up(st: &Arc<State>) -> StudioWarmup {
     let mut wait = Duration::from_secs(1);
     loop {
         match warm_serving(st).await {
@@ -5817,7 +5817,7 @@ async fn warm_up(st: &State) -> StudioWarmup {
     }
 }
 
-async fn warm_serving(st: &State) -> Result<StudioWarmup> {
+async fn warm_serving(st: &Arc<State>) -> Result<StudioWarmup> {
     crate::loads::by("start", warm_needed(st)).await?;
     let mut studio = StudioWarmup::default();
     // Workers take no query traffic and never need the serving indexes.
@@ -5871,6 +5871,8 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
     });
     // The cell's own org and teams first. Preserve that order for Studio.
     scopes.sort_by_key(|s| !s.org_name().is_some_and(own_org));
+    // The cell's own org, once what its Home reads is loaded.
+    let mut homes = vec![];
     // One at a time: each loads every one of its tables, and the servers on a catalog share its read quota, so a
     // rolling deploy's new servers each warming several scopes at once spent it beside the old servers' reads.
     for scope in scopes {
@@ -5912,11 +5914,10 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
         let Some(warmed) = unless_missing(&scope, warmed)? else {
             continue;
         };
-        if !loaded
-            && tokio::time::timeout(HOME_AFTER_SERVING, home)
-                .await
-                .is_err()
-        {
+        loaded = loaded || tokio::time::timeout(HOME_AFTER_SERVING, home).await.is_ok();
+        if loaded {
+            homes.push(warmed.clone());
+        } else {
             eprintln!(
                 "warm-up: {scope}'s Home not loaded {}s after its serving data: serving without it, its reads load the rest",
                 HOME_AFTER_SERVING.as_secs()
@@ -5924,6 +5925,8 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
         }
         studio.warmed.push(warmed);
     }
+    // Last, every scope's serving data being loaded: bounded, and nothing it meets fails the start.
+    home_readers::prime_first(st, homes).await;
     Ok(studio)
 }
 
