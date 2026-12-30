@@ -2428,6 +2428,7 @@ async fn a_dream_decision_left_waiting_applies_on_its_own() {
         std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    crate::dream_prune::extracts(&s, true).await;
     let acme = Scope::org("acme").unwrap();
     let everyone = format!("group:{}", auth::acl::org_wide("acme"));
     for (day, value) in [("2026-03-02", "gke-a"), ("2026-06-10", "gke-b")] {
@@ -2560,6 +2561,7 @@ async fn the_dream_step_applies_what_waited_once_a_night() {
     use memstore::dream::Gate;
     use memstore::server::dream_review::AUTO_BY;
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    crate::dream_prune::extracts(&s, true).await;
     let acme = Scope::org("acme").unwrap();
     let everyone = format!("group:{}", auth::acl::org_wide("acme"));
     let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
@@ -2685,6 +2687,42 @@ async fn the_dream_step_applies_what_waited_once_a_night() {
         .await
         .unwrap();
     assert!(r.waited.is_none(), "{r:?}");
+
+    // With extraction off, one waiting is neither applied nor listed, and those applied still are; what rests on a
+    // forgotten note is let go all the same.
+    let r = deploys("2026-11-01", "gke-d").await;
+    assert_eq!(r.waiting, 1, "{r:?}");
+    review(2, 1).await;
+    crate::dream_prune::extracts(&s, false).await;
+    review(2, 0).await;
+    let newer = store
+        .current_episodes(&acme)
+        .await
+        .unwrap()
+        .into_values()
+        .find(|e| e.source == "note:2026-09-01")
+        .unwrap();
+    store
+        .change_acl(
+            &acme,
+            "admin",
+            &memstore::AclTarget::Episode(newer.episode_id),
+            &[memstore::FORGOTTEN.to_string()],
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let off = Gate {
+        waited: Some(0),
+        ..never
+    };
+    let r = memstore::dream::tick(&store, &acme, &ex, &off)
+        .await
+        .unwrap();
+    let why = memstore::dream::EXTRACTION_OFF;
+    assert_eq!(r.waited.as_ref().unwrap()["skipped_for"], why, "{r:?}");
+    assert_eq!((r.skipped_for, r.calls), (Some(why), 0), "{r:?}");
+    assert!(r.released > 0, "{r:?}");
 }
 
 /// An ending of acme for each of `things` that waits for a person: of what an older note says of `thing-<i>` by a newer
@@ -2759,6 +2797,7 @@ async fn decisions_that_waited_apply_together_each_once_and_none_with_another() 
     }
     use memstore::server::dream_review::{AUTO_BY, apply_waited, apply_waited_by};
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    crate::dream_prune::extracts(&s, true).await;
     let acme = Scope::org("acme").unwrap();
     let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
     let ask = |req: Value| {
@@ -2967,6 +3006,7 @@ async fn a_dream_decision_waiting_behind_many_newer_ones_still_applies() {
         std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    crate::dream_prune::extracts(&s, true).await;
     let acme = Scope::org("acme").unwrap();
     let everyone = format!("group:{}", auth::acl::org_wide("acme"));
     for (day, value) in [("2026-03-02", "gke-a"), ("2026-06-10", "gke-b")] {
@@ -3076,6 +3116,7 @@ async fn an_org_admin_reviews_the_whole_orgs_dream_and_a_member_their_own() {
         std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    crate::dream_prune::extracts(&s, true).await;
     let acme = Scope::org("acme").unwrap();
     let everyone = format!("group:{}", auth::acl::org_wide("acme"));
     let bob_acl = "user:bob@acme.com";
@@ -3407,6 +3448,8 @@ async fn a_dream_merges_an_id_spelled_two_ways_for_its_audience_alone() {
         .await
         .unwrap();
     assert!(asked.lock().unwrap().is_empty(), "the model was asked");
+    // Review lists what waits, and applies it, only where extraction is on.
+    crate::dream_prune::extracts(&s, true).await;
     // The pull request, at once; the billing topic waits for a person; the two search topics are named apart.
     assert_eq!((r.merged, r.waiting), (1, 1), "{r:?}");
     assert_eq!(r.refused_by.get("merge.names"), Some(&1), "{r:?}");

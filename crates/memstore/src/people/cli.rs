@@ -1279,7 +1279,9 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
         PeopleCmd::Org(OrgCmd::Clear { org, confirm }) => {
             let v = match to.store {
                 Some(store) => {
-                    crate::offboard::clear_org(store, &owner(), org, confirm.as_deref()).await?
+                    crate::offboard::clear_org(store, &owner(), org, confirm.as_deref())
+                        .await
+                        .done?
                 }
                 None => {
                     let body = json!({"op": "clear_org", "org": org, "confirm": confirm});
@@ -2277,7 +2279,7 @@ impl Target<'_> {
 
     /// Make (or with `dry_run`, show) a change and print what changed.
     async fn change(&self, mut change: Change, dry_run: bool) -> Result<Vec<String>> {
-        let (changes, left): (Vec<String>, Vec<(String, String)>) = match self.store {
+        let (changes, left): (Vec<String>, Vec<Value>) = match self.store {
             Some(store) => {
                 // Straight to the catalog: this machine seals a client secret, with the server's key.
                 let key = crate::auth::secret::SecretKey::from_env()?;
@@ -2293,17 +2295,13 @@ impl Target<'_> {
                         Ok(events) => events,
                         Err(e) => return Err(crate::team_purge::explained(store, e).await),
                     };
-                    (events, directory::teams_left_out(&dir, &change))
+                    (events, directory::left_out(&dir, &change))
                 } else {
                     directory::apply_or_leave(store, &actor, &change).await?
                 };
-                let why = match left.is_empty() {
-                    true => "",
-                    false => crate::team_purge::left_out_why(store).await,
-                };
                 (
                     events.iter().map(|e| e.describe()).collect(),
-                    left.into_iter().map(|t| (t, why.into())).collect(),
+                    left.said(store).await,
                 )
             }
             None => {
@@ -2316,15 +2314,8 @@ impl Target<'_> {
                     }
                     None => client::call("POST", "/admin", Some(body)).await?,
                 };
-                let left = v["left_out"].as_array().into_iter().flatten();
-                (
-                    strings(&v["changes"]),
-                    left.filter_map(|l| {
-                        let why = l["why"].as_str().unwrap_or_default();
-                        Some((l["team"].as_str()?.into(), why.into()))
-                    })
-                    .collect(),
-                )
+                let left = v["left_out"].as_array().cloned();
+                (strings(&v["changes"]), left.unwrap_or_default())
             }
         };
         if changes.is_empty() && left.is_empty() {
@@ -2333,8 +2324,13 @@ impl Target<'_> {
         for c in &changes {
             println!("{}{c}", if dry_run { "would: " } else { "" });
         }
-        for (t, why) in &left {
-            println!("left out: team {t}: {why}");
+        for l in &left {
+            let why = l["why"].as_str().unwrap_or_default();
+            match (l["team"].as_str(), l["user"].as_str()) {
+                (Some(t), _) => println!("left out: team {t}: {why}"),
+                (_, Some(u)) => println!("left out: {u}: {why}"),
+                _ => {}
+            }
         }
         Ok(changes)
     }

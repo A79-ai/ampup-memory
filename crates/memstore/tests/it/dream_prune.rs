@@ -345,6 +345,15 @@ pub(crate) async fn serve_acme() -> (tempfile::TempDir, Store, String, String) {
     (dir, store, s, issuer)
 }
 
+/// Turns acme's `extract` setting on or off on the server at `s`: off (the default), the dream leaves its facts alone.
+pub(crate) async fn extracts(s: &str, on: bool) {
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "settings": {"extract": on}}),
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pruned_version_is_served_to_no_one_undone_exactly_and_its_copy_goes_with_its_person_and_org()
  {

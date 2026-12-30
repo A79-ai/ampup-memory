@@ -61,6 +61,44 @@ pub(crate) const MADE_AGAIN: &str = "nothing was saved: this memory was deleted 
 /// rewritten ([`send_again`]).
 pub(crate) const OUTCOME_UNKNOWN: &str = "it isn't known whether this was saved. Send it again";
 
+/// An append that may have landed, or may land yet, where its table couldn't be read to tell: the ledger's row of a
+/// commit, or a table's rows. Apart from [`OUTCOME_UNKNOWN`], after which a commit is made again here under a new id:
+/// the ledger may name this one, and a catalog that doesn't answer isn't asked again for each commit of a batch.
+pub(crate) const MAY_BE_SAVED: &str =
+    "it isn't known whether this was saved, and it may be yet. Send it again";
+
+/// An append to a table some of whose files are gone, as while its memory is being deleted ([`send_again`]).
+pub(crate) const FILES_GONE: &str =
+    "nothing was saved: files of this memory are gone, as while it is being deleted. Send it again";
+
+/// Whether `e` is [`FILES_GONE`].
+pub fn files_gone(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(FILES_GONE)
+}
+
+/// A read that met [`FILES_GONE`]'s table ([`is_swept`]) after the tries a compaction needs.
+pub const UNREADABLE: &str = "this memory can't be read just now: files of it are gone, as while it is being deleted. Send it again";
+
+/// A commit one of whose tables may hold its rows ([`MAY_BE_SAVED`]): it never got to the ledger, so nothing names them
+/// and no one reads them. Not made again here either, for the same reason.
+pub(crate) const NOT_SAVED: &str = "nothing was saved: the storage failed. Send it again";
+
+/// `e`, of a commit's rows, before its ledger row: [`NOT_SAVED`] where it is [`MAY_BE_SAVED`].
+pub(crate) fn unnamed(e: anyhow::Error) -> anyhow::Error {
+    match may_be_saved(&e) {
+        true => heard(anyhow::anyhow!(
+            "{NOT_SAVED}: {}",
+            format!("{e:#}").replace(MAY_BE_SAVED, "its rows may be written")
+        )),
+        false => e,
+    }
+}
+
+/// Whether `e` is [`MAY_BE_SAVED`].
+pub(crate) fn may_be_saved(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(MAY_BE_SAVED)
+}
+
 /// A write in the name of someone forgotten since it began ([`crate::forgets`]), to them.
 pub const FORGOTTEN: &str = "nothing was saved: you were removed from this org while this was being saved. If you have been invited again, send it again";
 
@@ -82,9 +120,17 @@ pub fn send_again(e: &anyhow::Error) -> Option<&'static str> {
 
 /// [`send_again`] of an error's text.
 pub(crate) fn says_send_again(text: &str) -> Option<&'static str> {
-    [MADE_AGAIN, OUTCOME_UNKNOWN, NAMES_FORGOTTEN, NOT_CHECKED]
-        .into_iter()
-        .find(|m| text.contains(m))
+    [
+        MADE_AGAIN,
+        OUTCOME_UNKNOWN,
+        MAY_BE_SAVED,
+        NOT_SAVED,
+        FILES_GONE,
+        NAMES_FORGOTTEN,
+        NOT_CHECKED,
+    ]
+    .into_iter()
+    .find(|m| text.contains(m))
 }
 
 tokio::task_local! {

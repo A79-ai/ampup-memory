@@ -23,8 +23,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, StringArray};
 
 use crate::people::directory::{Directory, Folded, Org, forgets};
 use crate::{
-    EPISODES, Episode, Fact, LEDGER, OnConflict, SYSTEM_NS, Scope, Store, is_commit_conflict,
-    retry, strings, timestamps, ts,
+    EPISODES, Episode, Fact, Scope, Store, is_commit_conflict, retry, strings, timestamps, ts,
 };
 
 /// When a piece of work began, as a forget is told from it.
@@ -90,13 +89,12 @@ impl Store {
                 ("recorded_at", ts([Some(at)])),
                 ("parents", s("")),
             ];
-            match self
-                .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
-                .await
-            {
+            match self.append_to_ledger(&snap, columns).await {
                 Ok(()) => return Ok(()),
                 Err(e)
-                    if attempt < 200 && (is_commit_conflict(&e) || self.ledger_aside().await) =>
+                    if attempt < 200
+                        && (is_commit_conflict(&e)
+                            || !retry::may_be_saved(&e) && self.ledger_aside().await) =>
                 {
                     let ms = 5
                         + (uuid::Uuid::new_v4().as_u128() % 50) as u64
@@ -171,7 +169,8 @@ impl Store {
         self.place_of(crate::log_org::begun()?)
     }
 
-    fn place_of(&self, began: Begun) -> Option<i64> {
+    /// The place in the directory's log `began` stands for. None: too long ago for this server to say.
+    pub fn place_of(&self, began: Begun) -> Option<i64> {
         match began {
             Begun::At(at) => Some(at),
             Begun::Round(t) => self.stood_at(t),
@@ -349,4 +348,7 @@ pub struct Forgot {
     /// Its last one, or, where it stopped before that, the one that let them in again. None: neither yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<i64>,
+    /// Whether a forget of theirs came to its end since (`member.forget`): all it was to delete is deleted.
+    #[serde(default)]
+    pub ended: bool,
 }

@@ -299,10 +299,11 @@ fn file_kind(path: &str) -> String {
 
 /// The requests that read object storage since the last report, as one line (none when there were none): the tables'
 /// files and the engine's own, the most by caller and by kind of file, then the search indexes', which Lance counts
-/// without saying whose they are. Counting starts again.
+/// without saying whose they are, by kind of file. Counting starts again.
 pub fn report_reads() -> Option<String> {
     let reads = std::mem::take(&mut *READS.lock().unwrap());
     let (index, index_bytes) = crate::search::index_reads();
+    let index_by = crate::search::index_reads_by_file();
     let (total, bytes) = reads.values().fold((0, 0), |(n, b), r| (n + r.0, b + r.1));
     if total + index == 0 {
         return None;
@@ -319,8 +320,18 @@ pub fn report_reads() -> Option<String> {
     if more > 0 {
         top += &format!("; and {more} more");
     }
+    let index_top = index_by
+        .iter()
+        .take(12)
+        .map(|(what, n)| format!("{what} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let index_top = match index_top.is_empty() {
+        true => index_top,
+        false => format!(" ({index_top})"),
+    };
     Some(format!(
-        "{total} reads, {} MB ({top}); and {index} of search indexes, {} MB",
+        "{total} reads, {} MB ({top}); and {index} of search indexes, {} MB{index_top}",
         bytes >> 20,
         index_bytes >> 20
     ))
@@ -383,7 +394,7 @@ impl Catalog for Counted {
     async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
         wait_turn().await;
         count(table);
-        let r = self.inner.load_table(table).await;
+        let r = answered(table, || self.inner.load_table(table)).await;
         throttled(&r);
         r
     }
@@ -396,7 +407,7 @@ impl Catalog for Counted {
     async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
         wait_turn().await;
         count(table);
-        let r = self.inner.table_exists(table).await;
+        let r = answered(table, || self.inner.table_exists(table)).await;
         throttled(&r);
         r
     }
@@ -410,6 +421,37 @@ impl Catalog for Counted {
         let table = commit.identifier().clone();
         paced(&table, self.inner.update_table(commit)).await
     }
+}
+
+/// How long the catalog has to answer one read of a table's metadata ([`answered`]): far past a slow answer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+
+/// `read`, a read of `table` from the catalog, asked once more when no answer came within [`ANSWER_WITHIN`], then
+/// failed. The catalog's HTTP client has no limit of its own, and a table's load holds the table's load lock
+/// meanwhile: one request never answered would hold up every later read of the table, and every save, until the
+/// server restarted. Reads only: a commit given up on may have landed.
+async fn answered<T, F: Future<Output = iceberg::Result<T>>>(
+    table: &TableIdent,
+    read: impl Fn() -> F,
+) -> iceberg::Result<T> {
+    for tries_left in [1, 0] {
+        if let Ok(r) = tokio::time::timeout(ANSWER_WITHIN, read()).await {
+            return r;
+        }
+        eprintln!(
+            "memstore: the catalog gave no answer about {table} in {} s: {}",
+            ANSWER_WITHIN.as_secs(),
+            match tries_left {
+                0 => "given up",
+                _ => "asking again",
+            }
+        );
+    }
+    // Worded as a lost connection is, which callers take for transient ([`crate::retry::is_transient`]).
+    Err(iceberg::Error::new(
+        iceberg::ErrorKind::Unexpected,
+        format!("connection error: the catalog gave no answer about {table}"),
+    ))
 }
 
 /// `update`, an update of `table`, in its turn ([`pace_update`]) and noted if refused for the rate. Once per

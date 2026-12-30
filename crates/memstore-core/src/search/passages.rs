@@ -2635,13 +2635,14 @@ async fn search_once(
             && filter.matches(p)
             && vis.is_current(&p.episode_id, who, filter.occurred_to)
     };
-    let seen = |p: &Passage, text: &str| wanted(p) && !vis.holds_forgotten(&p.source, text);
+    let seen =
+        |p: &Passage, text: &str| wanted(p) && !vis.holds_forgotten(&p.episode_id, &p.source, text);
     let visible = |p: &Passage| seen(p, &p.text);
     // An index row's place, every check but its text's own: its file current and held, and `wanted`.
     let placed = |at: &Place, p: &Passage| held(at) && wanted(p);
     // An index row's place the reader sees: placed, and no sentence of its text forgotten by its source.
     let shown = |at: &Place, p: &Passage, text: &str| {
-        placed(at, p) && !vis.holds_forgotten(&p.source, text)
+        placed(at, p) && !vis.holds_forgotten(&p.episode_id, &p.source, text)
     };
     let reading_tail = Stage::Tail.start();
     let (tail, left_out) = tail(store, scope, &files, &index.held, &covered, &wanted).await?;
@@ -2820,7 +2821,7 @@ async fn search_once(
     // What reading the rows needs besides them ([`Asked`]): ranking and access take their keys and occurrences alone;
     // the texts of the hits returned are read once those are known.
     let occurrence_filter = filter.to_sql();
-    let forgotten = |p: &Passage| vis.may_hold_forgotten(&p.source);
+    let forgotten = |p: &Passage| vis.may_hold_forgotten(&p.episode_id, &p.source);
     let asked = Asked {
         occurrences: occurrence_filter.as_deref(),
         text_decides: &forgotten,

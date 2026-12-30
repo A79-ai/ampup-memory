@@ -81,6 +81,7 @@ uuid.workspace = true
 fastembed.workspace = true
 ort.workspace = true
 lance-linalg.workspace = true
+object_store.workspace = true
 lance-core.workspace = true
 roaring.workspace = true
 jsonwebtoken.workspace = true
