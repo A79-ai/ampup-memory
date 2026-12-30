@@ -127,6 +127,10 @@
 //! every batch, is one actor, `dream:<model>@<version>`, and `retract-facts --extractor dream:<model>@<version>`
 //! takes back its endings, links, aliases and records at once. `memstore dream <scope> --dry-run` prints what a pass would do and commits nothing.
 //!
+//! Only where a model reads the scope for facts ([`crate::extract::model_reads_in`]). Where extraction is off the
+//! server's step weighs no facts and applies none that waited ([`EXTRACTION_OFF`]), and Review lists none waiting; it
+//! still releases what rests on something gone, and tidies the standing rules. Turned on again, both go on.
+//!
 //! Applied with undo, one decision at a time. What the model is sure of applies at once, as above; one it marks
 //! `unsure` is recorded for no reader ([`WAITING_ACL`]), so it applies to no one until a person applies it. Each
 //! record names its pass, and the model's reason is kept in the answer log ([`REASON_KIND`]), citing the episodes
@@ -654,6 +658,9 @@ async fn waited_step(store: &Store, scope: &Scope, gate: &Gate) -> Option<Value>
     let now = now_micros();
     if gate.held(now) {
         return Some(json!({"result": "skipped", "skipped_for": "window"}));
+    }
+    if !crate::extract::model_reads_in(store, scope).await {
+        return Some(json!({"result": "skipped", "skipped_for": EXTRACTION_OFF}));
     }
     let turn = match crate::server::writer::Turn::acquire(
         store,
@@ -2003,9 +2010,10 @@ const RELEASE_EVERY: Duration = DAY;
 /// A gated look at a scope, from what is cheap to read (its visibility state, as the store holds it; the ledger as
 /// held; [`Known`]): whether a pass is due, and whether a release is.
 ///
-/// A pass is due once no commit of this dreamer's is at or after [`Gate::since`], or the day's passes since haven't
-/// finished with nothing left and have calls left ([`Day::done`]); the gate doesn't hold it for the night step
-/// ([`Gate::held`]); and the last pass that found too few new facts didn't find so at this version.
+/// No pass is due where no model reads the scope for facts ([`EXTRACTION_OFF`]). Else one is once no commit of this
+/// dreamer's is at or after [`Gate::since`], or the day's passes since haven't finished with nothing left and have
+/// calls left ([`Day::done`]); the gate doesn't hold it for the night step ([`Gate::held`]); and the last pass that
+/// found too few new facts didn't find so at this version.
 ///
 /// A release is due once something may have been taken from under a record: memory lost something since the last
 /// release found nothing to release, which the state's removals mark says (an episode or fact retracted, forgotten or
@@ -2023,6 +2031,10 @@ struct Look {
     /// When the day the gate counts calls in began ([`Gate::day`]).
     day: i64,
 }
+
+/// Why a look weighs no facts, and applies none that waited, where no model reads the scope for facts
+/// ([`Report::skipped_for`]).
+pub const EXTRACTION_OFF: &str = "extraction_off";
 
 async fn look(store: &Store, scope: &Scope, actor: &str, gate: &Gate) -> Result<Look> {
     let vis = store.visibility(scope, MAIN).await?;
@@ -2072,7 +2084,9 @@ async fn look(store: &Store, scope: &Scope, actor: &str, gate: &Gate) -> Result<
         .map(|d| d.on(day))
         .and_then(|d| d.done(gate.daily))
         .filter(|why| ran || *why == "daily_budget");
-    let not_due = if done.is_some() {
+    let not_due = if !crate::extract::model_reads_in(store, scope).await {
+        Some(EXTRACTION_OFF)
+    } else if done.is_some() {
         done
     } else if gate.held(now) {
         Some("window")

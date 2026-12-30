@@ -77,6 +77,7 @@ impl Rig {
             ("AMPUP_MEMORY_EMBED_CACHE", "off"),
             ("AMPUP_MEMORY_MODEL_CACHE", "off"),
             ("AMPUP_MEMORY_DREAM_ON", "org:acme,org:globex"),
+            ("AMPUP_MEMORY_EXTRACT_GOAL_BLIND", "1"),
             ("AMPUP_MEMORY_DREAM_SCHEDULER", "kubernetes"),
             (
                 "AMPUP_MEMORY_DREAM_JOB_TEMPLATE",
@@ -411,7 +412,10 @@ async fn model(prompts: Arc<Mutex<Vec<String>>>) -> String {
                             } else {
                                 let prompt =
                                     body["messages"][0]["content"].as_str().unwrap().to_string();
-                                prompts.lock().unwrap().push(prompt);
+                                // The dream's alone: the server's extraction, on here, asks too.
+                                if prompt.contains("You are tidying a team's memory") {
+                                    prompts.lock().unwrap().push(prompt);
+                                }
                                 json!({"choices":[{"message":{"content":"{\"ends\":[],\"same\":[]}"},"finish_reason":"stop"}],
                                     "usage":{"prompt_tokens":41,"completion_tokens":5}})
                             };

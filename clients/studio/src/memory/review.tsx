@@ -1028,11 +1028,13 @@ function NeedsYou({
   if (!loading && mine.length + waiting.length + mineToSettle.length === 0)
     return (
       <EmptyState icon="check" title={org ? "Nothing waits for the org's review" : "Nothing needs you"}>
-        {org
-          ? "When the dream isn't sure of something anywhere in the org, it waits here for an admin."
-          : othersN > 0
-            ? others
-            : "When a change waits for your approval, the dream isn't sure of something, or two sources disagree about what you own, it shows here."}
+        {org && dream.data?.extracting === false
+          ? "Fact extraction is off for this memory, so the dream leaves its facts as they are."
+          : org
+            ? "When the dream isn't sure of something anywhere in the org, it waits here for an admin."
+            : othersN > 0
+              ? others
+              : "When a change waits for your approval, the dream isn't sure of something, or two sources disagree about what you own, it shows here."}
       </EmptyState>
     );
   // Everything waiting, by the thing it changes: what waits on the reader as an owner first, then what disagrees about
@@ -1294,6 +1296,9 @@ function DreamBanner({
     [sel.org, sel.team],
   );
   if (!list) return null;
+  // Where extraction is off the dream leaves facts alone: only the skills it revised have anything to say here.
+  const off = list.extracting === false;
+  if (off && !live && !skills) return null;
   const st = dreamState(list);
   const start = () => {
     setBusy(true);
@@ -1318,13 +1323,13 @@ function DreamBanner({
         {live ? (
           <b>Dreaming over this memory…</b>
         ) : (
-          <DreamSaid st={st} whenClass="muted" />
+          !off && <DreamSaid st={st} whenClass="muted" />
         )}
         {!live && !!skills && <span> {revisionsSaid(skills)}.</span>}
-        {!live && st.applied > 0 && (
+        {!live && !off && st.applied > 0 && (
           <span className="muted"> Applied on its own: {appliedSaid(st)}.</span>
         )}
-        {list.dreaming.failed && !live && (
+        {list.dreaming.failed && !live && !off && (
           <span className="error-text rv-small"> The last pass failed: {list.dreaming.failed.error}</span>
         )}
         {err && (

@@ -14656,6 +14656,7 @@ async fn a_decision_dismissed_as_another_server_applies_it_stays_dismissed() {
         return;
     }
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    crate::dream_prune::extracts(&s, true).await;
     let acme = Scope::org("acme").unwrap();
     let alice = id_token(&issuer, "alice@acme.com");
     let catalog = store.catalog();
