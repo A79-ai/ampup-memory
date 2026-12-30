@@ -77,6 +77,7 @@ type Pr = {
   number?: number;
   url?: string;
   state: "open" | "merged" | "closed";
+  /** Why its reviewers closed it; for an open one, why the approved revision wasn't written to it. */
   reason?: string;
   /** When it was last opened or updated (µs). */
   at?: number;
@@ -1160,7 +1161,9 @@ function ReviewModal({
   const holds =
     p.pr?.state === "open" && p.pr.holds?.proposed_at === p.proposed_at;
   const waiting = awaitingPr(p);
-  const canPr = d.may_review && d.origin === "repo" && !p.stale && !holds && prs;
+  // Approved, and not written to the open pull request: someone else's commits are in the way.
+  const leftOut = p.approved && !holds && !waiting && p.pr?.state === "open" ? p.pr.reason : undefined;
+  const canPr = d.may_review && d.origin === "repo" && !p.stale && !holds && !leftOut && prs;
   const canOpen = canPr && !waiting && p.pr?.state !== "open";
   return (
     <Modal
@@ -1180,8 +1183,10 @@ function ReviewModal({
       }
       footer={
         <>
-          <span className="muted rs-small rs-grow">
-            {d.origin === "repo" ? (
+          <span className={`${leftOut ? "rs-error" : "muted"} rs-small rs-grow`} role={leftOut ? "alert" : undefined}>
+            {leftOut ? (
+              leftOut
+            ) : d.origin === "repo" ? (
               prs ? (
                 <>
                   {canOpen ? "Opens" : "Nothing changes without"} a{" "}
@@ -1216,8 +1221,8 @@ function ReviewModal({
               <Icon name="check" size={13} /> {opening ? "Saving…" : "Approve"}
             </button>
           )}
-          {/* Its pull request already holds this revision: nothing to update, only to see. */}
-          {holds && p.pr?.url && (
+          {/* Its pull request already holds this revision, or can't take it: nothing to update, only to see. */}
+          {(holds || leftOut) && p.pr?.url && (
             <a
               className="btn btn-primary"
               href={p.pr.url}
