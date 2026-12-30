@@ -1596,7 +1596,8 @@ const BEFORE_READY: Duration = Duration::from_secs(20);
 /// [`prime_readers`]'s as before.
 ///
 /// On a task of its own, so neither a panic nor a read that never ends keeps the server from being ready: past the
-/// time the task is stopped, and the Home it was on is worked out when it is asked for.
+/// time the task is stopped and no other Home begun. What the one it was on had already started may still end, as it
+/// does when an ask stops waiting for it ([`crate::kept_answers`]).
 pub(super) async fn prime_first(state: &Arc<State>, scopes: Vec<Scope>) {
     if scopes.is_empty() || crate::running::shed("home_prime") {
         return;
