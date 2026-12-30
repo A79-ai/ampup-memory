@@ -463,8 +463,8 @@ pub async fn revise(
          ticket unless the person asks for a new one\", not \"Check the request\").\n\
          - \"because\": one or two short sentences: what happened in the sessions, then why that calls for this change \
          (\"In 4 sessions the skill loaded but nobody wanted a new ticket. Filing one would have been noise.\").\n\n\
-         Reply with only a JSON object: {{\"summary\": \"one short sentence for the skill's owners, in general \
-         terms\", \"ops\": [...]}}\n\n\
+         Reply with only a JSON object: {{\"summary\": \"two short sentences for the skill's owners, at most 35 words \
+         in all, in general terms\", \"ops\": [...]}}\n\n\
          The ledger's live rules and amendments:\n{f}\n{ledger_text}\n{f}\n\n\
          The skill as served ({described}):\n{f}\n{served}\n{f}\n\n\
          The reconciliation of its sessions:\n{f}\n{note}\n{f}\n\n\
