@@ -108,14 +108,16 @@ fn correction(l: &Logged) -> Option<Correction> {
 /// `scope`'s corrections made after `after` (µs), newest first, whose episodes are all still there.
 pub async fn corrections(store: &Store, scope: &Scope, after: i64) -> Result<Vec<Correction>> {
     let session = store.pin(scope, crate::MAIN).await?;
-    let mut out: Vec<Correction> = crate::qa_log::list_where(store, scope, None, |l| {
+    let log = crate::qa_log::list_where(store, scope, None, |l| {
         l.updated_at.max(l.asked_at) > after && correction(l).is_some()
-    })
-    .await?
-    .iter()
-    .filter_map(|l| correction(l))
-    .filter(|c| !session.vis().is_gone(&c.rests_on))
-    .collect();
+    });
+    // A model reads them: the scope's own alone.
+    let log = crate::sessions::own_of(store, scope, log.await?).await?;
+    let mut out: Vec<Correction> = log
+        .iter()
+        .filter_map(|l| correction(l))
+        .filter(|c| !session.vis().is_gone(&c.rests_on))
+        .collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.at));
     out.truncate(MAX_CORRECTIONS);
     Ok(out)

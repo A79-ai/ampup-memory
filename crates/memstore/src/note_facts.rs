@@ -490,7 +490,8 @@ pub async fn renote(
     }
     let dir = store.directory().await?;
     let mut by_person: BTreeMap<String, Vec<ToRead>> = BTreeMap::new();
-    for l in crate::sessions::list(store, scope).await? {
+    let log = crate::sessions::list(store, scope).await?;
+    for l in crate::sessions::own_of(store, scope, log).await? {
         if which.person.as_ref().is_some_and(|p| *p != l.asker) {
             continue;
         }

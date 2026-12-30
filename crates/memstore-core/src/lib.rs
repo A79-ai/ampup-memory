@@ -37,6 +37,7 @@ pub mod forgets;
 pub mod freshness;
 pub mod genai_trace;
 pub mod governance;
+pub mod late;
 pub mod limits;
 pub mod loads;
 pub mod log_org;
@@ -7232,6 +7233,11 @@ pub enum Checked {
 static LANDED_NOWHERE: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Whether this process knows `commit` landed nowhere.
+pub(crate) fn landed_nowhere(commit: &str) -> bool {
+    LANDED_NOWHERE.lock().unwrap().contains(commit)
+}
+
 /// How often [`Store::commit_checked`] reads main again when others keep committing to the scope.
 const CHECKED_TRIES: usize = 40;
 
@@ -7308,6 +7314,8 @@ struct PendingCommit {
     leave_if_gone: bool,
     /// When its episodes arrived, where a delete of their source since then takes them ([`Store::commit_arrived`]).
     arrived: Option<Arrival>,
+    /// Named each id it is written under, until it ends ([`late::Landing`]).
+    landing: Option<late::Writing>,
     /// When it began, as the forgets of its org are told from it ([`forgets`]).
     began: Option<i64>,
     /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
@@ -7325,6 +7333,15 @@ struct PendingCommit {
 }
 
 impl PendingCommit {
+    /// An id for a try at it, named before anything is written under it.
+    fn new_id(&self) -> String {
+        let id = self.why.new_id(self.episodes.iter());
+        if let Some(l) = &self.landing {
+            l.name(&id);
+        }
+        id
+    }
+
     /// What it holds of people ([`forgets`]).
     fn names(&self) -> forgets::Names<'_> {
         forgets::Names {
@@ -7336,7 +7353,7 @@ impl PendingCommit {
     }
 
     fn check(&self) -> Option<&Check> {
-        match &self.arrived.as_ref()?.0 {
+        match &self.arrived.as_ref()?.since {
             Since::Check(c) => Some(c),
             Since::Deletes(_) | Since::Unchanged(_) => None,
         }
@@ -10251,6 +10268,9 @@ impl Store {
                 caller: crate::loads::caller(),
                 request: crate::loads::is_request(),
                 leave_if_gone,
+                landing: arrived
+                    .as_ref()
+                    .and_then(|a| Some(a.landing.as_ref()?.writing())),
                 arrived,
                 began: self.place(),
             });
@@ -10781,10 +10801,7 @@ impl Store {
                 true => "request",
                 false => batch[0].caller,
             };
-            let ids: Vec<String> = batch
-                .iter()
-                .map(|p| p.why.new_id(p.episodes.iter()))
-                .collect();
+            let ids: Vec<String> = batch.iter().map(PendingCommit::new_id).collect();
             running.step(format!("group commit of {}", batch.len()));
             for p in &batch {
                 crate::phases::mark_for(p.marks.as_ref(), "commit: its batch begun");
@@ -10839,7 +10856,7 @@ impl Store {
                             each.push(Err(retry::MADE_AGAIN.to_string()));
                             continue;
                         }
-                        *id = p.why.new_id(p.episodes.iter());
+                        *id = p.new_id();
                         each.push(
                             crate::loads::committing(
                                 caller,
@@ -10903,6 +10920,7 @@ impl Store {
                 // (once in the catalog, once still held).
                 drop(p._workspace.take());
                 p.under.clear();
+                drop(p.landing.take());
                 let _ = p.done.send(result.map(|_| id));
             }
             for (ns, refused) in refused {
@@ -11200,7 +11218,7 @@ impl Store {
                 }
                 let main = ledgers[ns].main_visible();
                 for (id, _, episodes, at) in its() {
-                    let Since::Unchanged(read) = &at.0 else {
+                    let Since::Unchanged(read) = &at.since else {
                         continue;
                     };
                     let mut since: HashSet<&str> = (main.iter().map(String::as_str))
@@ -17231,7 +17249,7 @@ impl Store {
         })?;
         eps.extend(records);
         validate_write(&eps, &[]).context(Unwritable)?;
-        let arrived = Some(Arrival(Since::Unchanged(vis)));
+        let arrived = Some(Arrival::of(Since::Unchanged(vis)));
         self.commit_shared_full(
             scope,
             MAIN,
@@ -17592,7 +17610,7 @@ impl Store {
     /// [`Store::source_deleted_at`] as the tables are now: a delete of `source` later than this one lands after what is
     /// arriving as this is asked.
     pub async fn source_deleted_now(&self, scope: &Scope, source: &str) -> Result<Option<i64>> {
-        Ok(match self.arrival(scope, |s| s == source).await?.0 {
+        Ok(match self.arrival(scope, |s| s == source).await?.since {
             Since::Deletes(at) => at.get(source).copied(),
             Since::Check(_) | Since::Unchanged(_) => None,
         })
@@ -17619,7 +17637,7 @@ impl Store {
         }
         let ledger = self.ledger_now().await?;
         let ledger = self.ledger_at(&scope.namespace(), &ledger.rows).await;
-        Ok(Arrival(Since::Deletes(last_deletes(&deletes, &ledger))))
+        Ok(Arrival::of(Since::Deletes(last_deletes(&deletes, &ledger))))
     }
 
     /// Retract one fact by id, or withdraw every commit an extractor (an actor prefix such as
@@ -19022,7 +19040,11 @@ pub struct Retracted {
 ///
 /// Or what is committed comes with a [`Check`], asked as it is committed.
 #[derive(Clone)]
-pub struct Arrival(Since);
+pub struct Arrival {
+    since: Since,
+    /// Whose commits these are, where they may be taken back ([`Arrival::landing`]).
+    landing: Option<late::Landing>,
+}
 
 #[derive(Clone)]
 enum Since {
@@ -19042,7 +19064,7 @@ type Refuses = dyn Fn(&Vis, &HashMap<String, i64>) -> HashSet<String> + Send + S
 
 impl Default for Arrival {
     fn default() -> Self {
-        Arrival(Since::Deletes(HashMap::new()))
+        Arrival::of(Since::Deletes(HashMap::new()))
     }
 }
 
@@ -19052,12 +19074,27 @@ impl Arrival {
     pub fn checked(
         refuses: impl Fn(&Vis, &HashMap<String, i64>) -> HashSet<String> + Send + Sync + 'static,
     ) -> Arrival {
-        Arrival(Since::Check(Check(Arc::new(refuses))))
+        Arrival::of(Since::Check(Check(Arc::new(refuses))))
+    }
+
+    fn of(since: Since) -> Arrival {
+        Arrival {
+            since,
+            landing: None,
+        }
+    }
+
+    /// `landing` is named the commits made of it, and told when the last has ended.
+    pub fn landing(self, landing: &late::Landing) -> Arrival {
+        Arrival {
+            landing: Some(landing.clone()),
+            ..self
+        }
     }
 
     /// Whether `last`, when `source` was last deleted, is a delete that landed after this.
     pub fn before(&self, source: &str, last: Option<i64>) -> bool {
-        match &self.0 {
+        match &self.since {
             Since::Deletes(at) => last > at.get(source).copied(),
             Since::Check(_) | Since::Unchanged(_) => false,
         }

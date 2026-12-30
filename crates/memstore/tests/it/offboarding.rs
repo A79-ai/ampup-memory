@@ -6684,7 +6684,7 @@ pub(crate) async fn gate(
 }
 
 /// The grader's answer: a request that says "always" sets its own words as a rule.
-fn rule_said(prompt: &str) -> String {
+pub(crate) fn rule_said(prompt: &str) -> String {
     let said = prompt
         .lines()
         .filter_map(|l| l.trim().strip_prefix("\"request\": \""));

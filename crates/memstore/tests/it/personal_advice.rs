@@ -655,6 +655,12 @@ async fn a_promoted_team_note_holds_only_what_enough_peoples_notes_say() {
 /// What [`quoting`] was asked.
 static PROMPTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
 
+/// The grader's answer ([`crate::offboarding::rule_said`]) to what [`PROMPTS`] keeps.
+fn ruling(prompt: &str) -> String {
+    PROMPTS.lock().unwrap().push(prompt.to_string());
+    crate::offboarding::rule_said(prompt)
+}
+
 /// [`answer`], its note saying again what of the runs it was shown is planted there.
 fn quoting(prompt: &str) -> String {
     PROMPTS.lock().unwrap().push(prompt.to_string());
@@ -773,4 +779,402 @@ async fn a_note_written_from_what_was_forgotten_meanwhile_is_not_kept() {
         note.len() == 1 && note[0].1.contains("check first") && !note[0].1.contains("xforgotten"),
         "{note:?}"
     );
+}
+
+/// Session rows and records whose commit lands once their org was made again, or emptied, are taken back by it, with
+/// nothing the org has saved since; and until they are, what they say is shown to no model. An org that had
+/// none before it learns from its sessions, though they are as old as it is. A record that a commit of
+/// the org's own has too stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_lands_late_in_an_org_made_again_is_taken_back_and_taught_to_no_one() {
+    use crate::offboarding::files_with;
+    use serde_json::{Value, json};
+    use std::time::{Duration, Instant};
+    if !crate::own_process(
+        "personal_advice::what_lands_late_in_an_org_made_again_is_taken_back_and_taught_to_no_one",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let hold = dir.path().join("hold");
+    let url = stub(quoting).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_MODEL_CACHE", "off"),
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", url.as_str()),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+            ("AMPUP_MEMORY_DECIDE", "off"),
+            ("AMPUP_MEMORY_ADVICE_EVIDENCE", "0"),
+            ("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0"),
+            (
+                "AMPUP_MEMORY_TEST",
+                &format!("pause_before_bodies={}", hold.display()),
+            ),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let store = crate::local_store(&dir.path().join("store")).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let ex = extract::Extractor::from_env().unwrap().unwrap();
+    let operator = Actor {
+        user: "svc:platform".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    let change = async |c: Value| {
+        let c: Change = serde_json::from_value(c).unwrap();
+        directory::apply(&store, &operator, &c).await.unwrap();
+    };
+    let alice = "alice@acme.com";
+    let who = Principal::new(alice, &[]);
+    let acl = [format!("user:{alice}")];
+    let make = async |org: &str| {
+        change(json!({"op": "create_org", "org": org, "admin": alice})).await;
+        let on = json!({"advice_eval": true});
+        change(json!({"op": "set_settings", "org": org, "settings": on})).await;
+    };
+    // Four sessions that teach, and one for the judge, held for a flush: one of them says another word.
+    let sessions = async |scope: &Scope| {
+        for n in 0..5 {
+            let said = if n == 3 { "xshared" } else { "xforgotten" };
+            let task = format!("Rank accounts by churn for {said} {n}");
+            let mut args = json!({"context": task, "task": task});
+            let mut ends = json!({"outcome": "the wrong table",
+                "transcript": format!("User: rank them by {said} {n}\nAssistant: queried the table")});
+            if n < 4 {
+                args["split"] = json!("train");
+                ends["reward"] = json!(-1);
+                ends["reason"] = json!("checked");
+            } else {
+                // Answered in the session itself: one of a single request waits for the person's next.
+                ends["transcript"] = json!(format!(
+                    "User: rank them by {said} {n}\n\
+                    Assistant: queried the table\nUser: by {said}, not by name\nAssistant: done"
+                ));
+            }
+            let l = memstore::sessions::start(&store, scope, &who, &acl, &args, None, false, None);
+            let l = l.await.unwrap();
+            let signed = format!("mcp:remember_memory:{alice}:");
+            memstore::sessions::end(&store, scope, alice, &signed, l, &ends, None)
+                .await
+                .unwrap();
+        }
+    };
+    let learn = async |scope: &Scope| {
+        PROMPTS.lock().unwrap().clear();
+        let by = Store::new(store.catalog());
+        let done = memstore::advice::learn_in(&by, scope, &ex, &[], 1, &Space::mine(alice)).await;
+        done.unwrap();
+        let asked = PROMPTS.lock().unwrap();
+        asked.iter().filter(|p| p.contains("xforgotten")).count()
+    };
+    let judge = async |scope: &Scope| {
+        PROMPTS.lock().unwrap().clear();
+        let by = Store::new(store.catalog());
+        let hour = Duration::from_secs(3600);
+        let signed = |a: &str| format!("mcp:remember_memory:{a}:");
+        memstore::sessions::sweep(&by, scope, Some(&ex), true, hour, signed)
+            .await
+            .unwrap();
+        let asked = PROMPTS.lock().unwrap();
+        asked.iter().filter(|p| p.contains("xforgotten")).count()
+    };
+    let all = dir.path().join("store");
+    let in_files = |of: &Scope, tag: &str| {
+        let folder = all.join("warehouse").join(of.namespace());
+        assert!(folder.is_dir(), "the folders are elsewhere");
+        files_with(&folder, tag).len()
+    };
+
+    // The control: an org with no memory before its own, its sessions no newer than it is as far as clocks tell.
+    let zeta = Scope::org("zeta").unwrap();
+    make("zeta").await;
+    store.ensure_scope(&zeta).await.unwrap();
+    sessions(&zeta).await;
+    memstore::sessions::flush().await.unwrap();
+    assert!(judge(&zeta).await > 0, "an ordinary org's are judged");
+    assert!(learn(&zeta).await > 0, "an ordinary org learns");
+
+    for (org, again) in [("acme", true), ("beta", false)] {
+        let scope = Scope::org(org).unwrap();
+        make(org).await;
+        store.ensure_scope(&scope).await.unwrap();
+        sessions(&scope).await;
+        std::fs::write(&hold, "").unwrap();
+        let flush = tokio::spawn(memstore::sessions::flush());
+        let up = Instant::now();
+        while !hold.with_extension("reached").exists() {
+            assert!(up.elapsed() < Duration::from_secs(60), "never written");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        match again {
+            true => {
+                change(json!({"op": "delete_org", "org": org, "confirm": org})).await;
+                make(org).await;
+                store.ensure_scope(&scope).await.unwrap();
+            }
+            false => {
+                memstore::offboard::clear_org(&store, &operator, org, Some(org))
+                    .await
+                    .unwrap();
+            }
+        }
+        // While something else is deleting the org's memory, nothing is taken back.
+        let key = format!("purge:{scope}");
+        let deadline = chrono::Utc::now() + Duration::from_secs(30);
+        let turn = memstore::writer::Turn::acquire(&store, &key, deadline)
+            .await
+            .unwrap();
+        std::fs::remove_file(&hold).unwrap();
+        std::fs::remove_file(hold.with_extension("reached")).unwrap();
+        flush.await.unwrap().unwrap();
+        let by = Store::new(store.catalog());
+        let listed = memstore::sessions::list(&by, &scope).await.unwrap();
+        assert_eq!(listed.len(), 5, "{org}: they landed late");
+        assert!(in_files(&scope, "xforgotten") > 0, "{org}");
+
+        // Of the org's own since: her note, and the record of one of those sessions, sent again.
+        let source = format!("{}:{alice}:note:new", memstore::REMEMBER_SOURCE);
+        let note = memstore::Episode::new(&source, b"xnew note", &["*"]);
+        store.commit(&scope, alice, &[note], &[]).await.unwrap();
+        let there = store.current_episodes(&scope).await.unwrap();
+        let ids = there.keys().cloned().collect();
+        let bodies = store.episode_bodies(&scope, ids).await.unwrap();
+        let shared = bodies
+            .iter()
+            .find(|(_, b)| String::from_utf8_lossy(b).contains("xshared"));
+        let (shared, body) = shared.expect("its record landed late");
+        let sent = memstore::Episode {
+            body: body.clone(),
+            ..there[shared].clone()
+        };
+        store.commit(&scope, alice, &[sent], &[]).await.unwrap();
+
+        assert_eq!(learn(&scope).await, 0, "{org}: shown to a model");
+        assert_eq!(judge(&scope).await, 0, "{org}: shown to the judge");
+
+        turn.finish().await;
+        let up = Instant::now();
+        while in_files(&scope, "xforgotten") > 0 {
+            assert!(
+                up.elapsed() < Duration::from_secs(60),
+                "{org}: never taken back"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            memstore::sessions::flush().await.unwrap();
+        }
+        let now = Store::new(store.catalog());
+        let there = now.current_episodes(&scope).await.unwrap();
+        assert!(there.contains_key(shared), "{org}: the org's own record");
+        // But for what a learn writes of itself.
+        let own = |e: &&memstore::Episode| !e.source.starts_with("advice");
+        let own = there.values().filter(own).count();
+        assert_eq!(own, 2, "{org}: and her note");
+        assert_eq!(in_files(&scope, "xnew"), 1, "{org}");
+        let ids = [shared.clone()].into();
+        let text = now.episode_bodies(&scope, ids).await.unwrap();
+        assert_eq!(&text[shared], body, "{org}: with its text");
+        let listed = memstore::sessions::list(&now, &scope).await.unwrap();
+        assert_eq!(listed.len(), 0, "{org}: the sessions are gone");
+    }
+
+    // One record by two late commits, taken back together, or by each its own.
+    let dir = directory::Directory::fresh(&store).await.unwrap();
+    for (tag, together) in [("xtwice", true), ("xeach", false)] {
+        let one = memstore::Episode::new(tag, tag.as_bytes(), &["*"]);
+        let mut commits = vec![];
+        for _ in 0..2 {
+            let id = store.commit(&zeta, alice, std::slice::from_ref(&one), &[]);
+            commits.push(id.await.unwrap());
+        }
+        let takes = async |of: &[String]| {
+            let late = memstore::late::WrittenLate {
+                records: [one.episode_id.clone()].into(),
+                commits: of.iter().cloned().collect(),
+                ..Default::default()
+            };
+            store.take_late(&zeta, &dir, &late).await.unwrap().unwrap()
+        };
+        match together {
+            true => assert!(!takes(&commits).await.again),
+            false => {
+                takes(&commits[..1]).await;
+                assert!(in_files(&zeta, tag) > 0, "the other's");
+                takes(&commits[1..]).await;
+            }
+        }
+        assert_eq!(in_files(&zeta, tag), 0, "{tag}");
+    }
+}
+
+/// What an org's log still has from before it was emptied, or of someone from before they were forgotten and added
+/// again, is shown to no model, and becomes no note of anyone's: not a session's messages left unread, the rules its
+/// requests set, its transcript beside the facts it was served, or its words read again for the notes in them, nor a
+/// run nobody graded or a reviewer's correction of one. An org where neither happened has each of them read.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_from_before_an_org_was_emptied_or_its_person_forgotten_is_read_by_no_model() {
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    if !crate::own_process(
+        "personal_advice::what_is_from_before_an_org_was_emptied_or_its_person_forgotten_is_read_by_no_model",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = stub(ruling).await;
+    let at = |point: &str| dir.path().join(point);
+    let held = format!("train_log_hold={};read_again_ms=0", dir.path().display());
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_MODEL_CACHE", "off"),
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", url.as_str()),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+            ("AMPUP_MEMORY_DECIDE", "openai"),
+            ("AMPUP_MEMORY_DECIDE_URL", url.as_str()),
+            ("AMPUP_MEMORY_DECIDE_KEY", "none"),
+            ("AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS", "0"),
+            ("AMPUP_MEMORY_TEST", &held),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let store = crate::local_store(&dir.path().join("store")).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let ex = extract::Extractor::from_env().unwrap().unwrap();
+    let operator = Actor {
+        user: "svc:platform".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    let alice = "alice@acme.com";
+    let who = Principal::new(alice, &[]);
+    let acl = [format!("user:{alice}")];
+    let signed = |a: &str| format!("mcp:remember_memory:{a}:");
+    let sweep = async |scope: &Scope| {
+        let by = Store::new(store.catalog());
+        let hour = Duration::from_secs(3600);
+        memstore::sessions::sweep(&by, scope, Some(&ex), true, hour, signed)
+            .await
+            .unwrap()
+    };
+    let started = async |scope: &Scope, task: &str| {
+        let args = json!({"context": task, "task": task});
+        let l = memstore::sessions::start(&store, scope, &who, &acl, &args, None, false, None);
+        l.await.unwrap()
+    };
+    let end = async |scope: &Scope, l, talk: &str| {
+        let ends = json!({"outcome": "done", "transcript": talk});
+        memstore::sessions::end(&store, scope, alice, &signed(alice), l, &ends, None)
+            .await
+            .unwrap();
+        memstore::sessions::flush().await.unwrap();
+    };
+    let marked = async |scope: &Scope, id: &str, mark: &str| {
+        let up = Instant::now();
+        loop {
+            memstore::sessions::flush().await.unwrap();
+            let all = memstore::sessions::list(&store, scope).await.unwrap();
+            let l = all.iter().find(|l| l.answer_id == id).unwrap();
+            let v = l.session.as_ref().unwrap().verdicts.as_deref();
+            if v.is_some_and(|v| v.contains(mark)) {
+                return;
+            }
+            assert!(up.elapsed() < Duration::from_secs(60), "never {mark}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+
+    let cleared = vec![("org.cleared", None)];
+    let forgotten = vec![
+        ("member.remove", Some(directory::FORGET)),
+        ("member.forget", None),
+        ("member.add", None),
+    ];
+    for (org, since) in [("zeta", vec![]), ("acme", cleared), ("beta", forgotten)] {
+        let scope = Scope::org(org).unwrap();
+        let c: Change =
+            serde_json::from_value(json!({"op": "create_org", "org": org, "admin": alice}))
+                .unwrap();
+        directory::apply(&store, &operator, &c).await.unwrap();
+        store.ensure_scope(&scope).await.unwrap();
+        // A server stopped before it kept what one set, and before it read what was typed into the other.
+        std::fs::write(at("rules"), "stop").unwrap();
+        std::fs::write(at("reading"), "stop").unwrap();
+        let l = started(&scope, "Rank the accounts").await;
+        let ruled = l.answer_id.clone();
+        let talk = format!(
+            "User: always rank them by {org} xrule\nAssistant: done\nUser: no\nAssistant: ok"
+        );
+        end(&scope, l, &talk).await;
+        sweep(&scope).await;
+        marked(&scope, &ruled, "to_keep").await;
+        let l = started(&scope, "Draft the renewal").await;
+        let id = l.answer_id.clone();
+        let talk = format!(
+            "User: I like {org} xunread in every draft\nAssistant: done\nUser: thanks\nAssistant: ok"
+        );
+        memstore::sessions::keep_later(&store, &scope, &l, &signed(alice), &talk, true);
+        marked(&scope, &id, "unread").await;
+        memstore::served_checks::note(&scope, alice, &["a fact".into()]);
+        let l = memstore::sessions::find(&store, &scope, &who, &id).await;
+        end(&scope, l.unwrap(), &talk).await;
+        let run =
+            |n: &str| json!({"task": format!("Sum {org} {n}"), "trace": "added", "outcome": n});
+        let runs = [run("xrun"), run("xreviewed")];
+        let ids = memstore::runs::load(&store, &scope, Some(&who), &[], &runs);
+        let ids = ids.await.unwrap();
+        memstore::qa_log::review(&store, &scope, alice, &ids[1], -1.0, Some("a wrong sum"))
+            .await
+            .unwrap();
+        std::fs::remove_file(at("rules")).unwrap();
+        std::fs::remove_file(at("reading")).unwrap();
+        let own = usize::from(since.is_empty());
+        // Said in the directory's log alone, so every row is still there.
+        for (op, detail) in since {
+            let mut e = directory::Event::new("svc:platform", op, org);
+            e.detail = detail.map(String::from);
+            match op == "org.cleared" {
+                true => e.version = directory::OPS_VERSION,
+                false => e.user = Some(alice.into()),
+            }
+            if op == "member.add" {
+                e.role = Some("admin".into());
+            }
+            store.append_directory(&[e]).await.unwrap();
+        }
+
+        PROMPTS.lock().unwrap().clear();
+        let swept = sweep(&scope).await;
+        let judged = memstore::advice_loop::judge(&store, &scope, &ex, 0, 10).await;
+        let corrected = memstore::context_review::corrections(&store, &scope, 0).await;
+        let which = memstore::note_facts::Renote::default();
+        let by = Store::new(store.catalog());
+        let again = memstore::note_facts::renote(&by, &scope, alice, None, true, which).await;
+        let read = [
+            ("sessions for notes", again.unwrap().sessions.min(1)),
+            ("unread messages", swept.unread),
+            ("rules", swept.rules_waiting),
+            (
+                "facts",
+                usize::from(!memstore::served_checks::holds(&scope, alice)),
+            ),
+            ("runs", judged.unwrap().unsure),
+            ("corrections", corrected.unwrap().len()),
+        ];
+        assert_eq!(read, read.map(|(what, _)| (what, own)), "{org}");
+        if own == 0 {
+            let asked = PROMPTS.lock().unwrap();
+            let old = |p: &&String| {
+                ["xrule", "xunread", "xrun"]
+                    .iter()
+                    .any(|w| p.contains(&format!("{org} {w}")))
+            };
+            assert_eq!(asked.iter().find(old), None, "{org}");
+        }
+    }
 }

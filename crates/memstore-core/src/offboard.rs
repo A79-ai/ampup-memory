@@ -1125,7 +1125,7 @@ impl Store {
         .await
     }
 
-    async fn load_fresh(&self, ident: &TableIdent) -> Result<iceberg::table::Table> {
+    pub(crate) async fn load_fresh(&self, ident: &TableIdent) -> Result<iceberg::table::Table> {
         crate::with_retries(|| async { Ok(self.catalog().load_table(ident).await?) })
             .await
             .with_context(|| format!("load {ident}"))
@@ -3789,7 +3789,7 @@ impl Store {
     /// still written again in the last keeps its rows, for the next purge to find, and the answer is
     /// [`WrittenAgain`]. Those of [`Erasure::released`]
     /// are new records then, and stay.
-    async fn erase_in(
+    pub(crate) async fn erase_in(
         &self,
         ns: &str,
         mut erasure: Erasure<'_>,
@@ -3831,6 +3831,13 @@ impl Store {
             };
             rows.retain(|id, _| !released.contains(id));
             again.extend(rows.keys().cloned());
+            // Another commit's by now: it is left to it, whole.
+            if let Some(by) = &erasure.written_by {
+                again.retain(|id| {
+                    rows.get(id)
+                        .is_none_or(|of| of.iter().all(|c| by.contains(c)))
+                });
+            }
             if again.is_empty() {
                 break;
             }
@@ -3880,7 +3887,7 @@ impl Store {
     }
 
     /// Those of `commits` the ledger holds now.
-    async fn landed(&self, commits: &HashSet<String>) -> Result<HashSet<String>> {
+    pub(crate) async fn landed(&self, commits: &HashSet<String>) -> Result<HashSet<String>> {
         if commits.is_empty() {
             return Ok(HashSet::new());
         }
@@ -4687,6 +4694,8 @@ pub struct Erasure<'a> {
     /// The review proposals citing a gone episode, read when the governance table is rewritten: they go, with
     /// the decisions on them.
     gone_proposals: HashSet<String>,
+    /// Where only what these commits wrote is to go ([`Erasure::written_by`]).
+    written_by: Option<HashSet<String>>,
     /// The commits of the rows it takes of the episodes table, read before the first table is rewritten: only rows of
     /// these go.
     seen: Option<HashSet<String>>,
@@ -4736,6 +4745,7 @@ impl<'a> Erasure<'a> {
             there: HashMap::new(),
             gone_answers: HashMap::new(),
             gone_proposals: HashSet::new(),
+            written_by: None,
             seen: None,
             pending: HashMap::new(),
             kept: HashSet::new(),
@@ -4758,6 +4768,7 @@ impl<'a> Erasure<'a> {
         again.retain(|id| !self.emptied.contains_key(id));
         Erasure {
             rows: self.rows,
+            written_by: self.written_by.clone(),
             index_wait: self.index_wait,
             ..Erasure::of(again)
         }
@@ -4827,6 +4838,12 @@ impl<'a> Erasure<'a> {
             rows: Some(rows),
             ..Erasure::of(gone)
         }
+    }
+
+    /// The episodes were these `commits`' alone: one another commit writes meanwhile is let go, not taken by a pass more.
+    pub(crate) fn written_by(mut self, commits: HashSet<String>) -> Self {
+        self.written_by = Some(commits);
+        self
     }
 
     /// And the facts `facts` names, whatever they cite.
