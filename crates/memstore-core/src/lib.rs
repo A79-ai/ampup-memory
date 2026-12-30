@@ -6810,6 +6810,37 @@ impl Session {
         }
     }
 
+    /// The bodies of those of `ids` the session sees committed and the principal may read, by id: each held one
+    /// ([`bodies`]) from memory, the rest read concurrently and held. One that can't be read is left out. For small
+    /// bodies read again and again (the notes a session is handed): a long one would push the rest out.
+    pub async fn held_bodies(
+        &self,
+        store: &Store,
+        who: &Principal,
+        ids: impl IntoIterator<Item = &String>,
+    ) -> Result<HashMap<String, Vec<u8>>> {
+        let table = &store.rows(&self.scope.namespace(), EPISODES).await?.table;
+        let (mut out, mut rest) = (HashMap::new(), vec![]);
+        for id in ids {
+            if !self.vis.can_see_episode(id, who) {
+                continue;
+            }
+            match bodies::get(&body_path(table, id)) {
+                Some(b) => {
+                    out.insert(id.clone(), b);
+                }
+                None => rest.push(id.clone()),
+            }
+        }
+        if !rest.is_empty() {
+            for (id, b) in store.episode_bodies(&self.scope, rest).await? {
+                bodies::put(&body_path(table, &id), &b);
+                out.insert(id, b);
+            }
+        }
+        Ok(out)
+    }
+
     /// These episodes as the principal may read them: their source, when they happened and their bodies, read
     /// concurrently. What search shows a result's source as. One this session doesn't see committed, that the
     /// principal may not read, or whose body is gone is left out. The rest of each row (ACL, `about`) is empty.
@@ -22691,13 +22722,13 @@ pub fn timestamps(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
 }
 
 /// Bodies read through a session's check that its reader may see them ([`Session::episode_body`],
-/// [`Session::engine_document`]), by path, for [`bodies::ttl`]: an episode's body never changes once written (a new
-/// version is a new episode), and every advice lookup reads the same ones again (the team's map, 3 MB on a busy org,
-/// and its notes: one org's lookups read some 1,500 bodies 400,000 times an hour). Only a read that passed the check
-/// is answered from it, so an episode taken away is not served once a session's view has it gone; one deleted in
-/// another process (a purge, offboarding) still answers from here until its entry is [`bodies::ttl`] old: no longer
-/// than a session's view may lag by default ([`Store::hard_staleness`]). An erasure in this process drops
-/// the entries of the bodies it deletes.
+/// [`Session::held_bodies`], [`Session::engine_document`]), by path, for [`bodies::ttl`]: an episode's body never
+/// changes once written (a new version is a new episode), and every advice lookup reads the same ones again (the
+/// team's map, 3 MB on a busy org, and its notes: one org's lookups read some 1,500 bodies 400,000 times an hour).
+/// Only a read that passed the check is answered from it, so an episode taken away is not served once a session's
+/// view has it gone; one deleted in another process (a purge, offboarding) still answers from here until its entry
+/// is [`bodies::ttl`] old: no longer than a session's view may lag by default ([`Store::hard_staleness`]). An
+/// erasure in this process drops the entries of the bodies it deletes.
 pub(crate) mod bodies {
     use std::sync::{Arc, LazyLock};
     use std::time::{Duration, Instant};

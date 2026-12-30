@@ -1852,16 +1852,8 @@ pub async fn with_about(
     }
     let team = newest(team, TEAM_READ);
     let rules = newest(rules, TEAM_READ);
-    let bodies = store
-        .episode_bodies(
-            session.scope(),
-            raw.iter()
-                .chain(&team)
-                .chain(&rules)
-                .map(|(id, _)| id.clone())
-                .collect(),
-        )
-        .await?;
+    let ids = raw.iter().chain(&team).chain(&rules).map(|(id, _)| id);
+    let bodies = session.held_bodies(store, who, ids).await?;
     crate::phases::mark("notes: bodies");
     let day = |at: i64| {
         chrono::DateTime::from_timestamp_micros(at)
