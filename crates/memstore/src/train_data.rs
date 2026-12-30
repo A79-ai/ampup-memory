@@ -117,7 +117,7 @@ pub async fn sweep_with(
             continue;
         }
         if !records.holds(&m).await? {
-            train_log::purge_call(&m).await?;
+            records.purge_marker(&m).await?;
             done.dangling += 1;
             continue;
         }
