@@ -1173,6 +1173,11 @@ function ReviewModal({
       }
       sub={p.proposed_at ? `Proposed ${when(p.proposed_at)}` : undefined}
       onClose={() => onClose(editing !== null && editing !== revised)}
+      actions={
+        <a className="btn" href={`#/repo-skills/${encodeURIComponent(d.key)}`} target="_blank" rel="noreferrer">
+          View skill <Icon name="external" size={13} />
+        </a>
+      }
       footer={
         <>
           <span className="muted rs-small rs-grow">

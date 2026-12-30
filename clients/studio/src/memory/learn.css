@@ -601,6 +601,7 @@
   }
   .rs-tabs {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 4px;
     border-bottom: 1px solid var(--line);
@@ -1114,6 +1115,11 @@
     gap: var(--s2);
     padding: var(--s4) var(--s4) var(--s3);
     border-bottom: 1px solid var(--line);
+  }
+  /* As tall as the close button beside it. */
+  .rs-modal-head > .btn {
+    height: 28px;
+    text-decoration: none;
   }
   .rs-modal-title {
     flex: 1;

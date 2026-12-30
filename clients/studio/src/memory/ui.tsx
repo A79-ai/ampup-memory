@@ -61,6 +61,7 @@ const PATHS: Record<string, string> = {
   play: "M5 3.5v9l7-4.5z",
   refresh: "M13 8A5 5 0 1 1 11.5 4.5 M13 2v3h-3",
   arrow: "M3 8h10 M9 4l4 4-4 4",
+  external: "M12.5 9v4.5h-10v-10H7 M9.5 2.5h4v4 M13.5 2.5 7.5 8.5",
   up: "M8 13V3 M4 7l4-4 4 4",
   plus: "M8 3v10 M3 8h10",
   edit: "M11 2.5 13.5 5 6 12.5 2.5 13.5 3.5 10z M9.5 4l2.5 2.5",
