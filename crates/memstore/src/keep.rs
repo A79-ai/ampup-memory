@@ -1843,6 +1843,13 @@ pub async fn with_about(
         Some(_) => vec![],
         None => newest(mine, HANDED),
     };
+    // A rule found to conflict with a newer standing one waits for review unhanded: the newer is handed alone
+    // ([`crate::dream_rules::waiting`]). Undo the newer, and the older is handed again.
+    for (old, new) in crate::dream_rules::waiting(store, session.scope()).await {
+        if team.contains_key(&new) {
+            team.remove(&old);
+        }
+    }
     let team = newest(team, TEAM_READ);
     let rules = newest(rules, TEAM_READ);
     let bodies = store
