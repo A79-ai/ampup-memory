@@ -848,6 +848,8 @@ function TraceSessions({
   // everyone's to an org admin: both may.
   const [ask, askDialog] = useConfirm();
   const [actError, setActError] = useState<unknown>(null);
+  // The rows being deleted, or deleted since the list was last read.
+  const [deleting, setDeleting] = useState<ReadonlySet<string>>(new Set());
   const actionsOf = (r: TRow): RowAction[] | undefined =>
     // A person's own, or anyone's to an org's admin: whom the server lets delete it.
     r.what !== "session" || !(mine || onWhose)
@@ -874,12 +876,26 @@ function TraceSessions({
                 return;
               setActError(null);
               if (open === r.key) setOpen(null);
-              call(sel, "admin", { op: "session_delete", id: r.key }).then(own.retry, setActError);
+              // Out of the table at once: a busy memory takes its time over the delete. Back only if it failed.
+              setDeleting((d) => new Set(d).add(r.key));
+              call(sel, "admin", { op: "session_delete", id: r.key }).then(own.retry, (e) => {
+                setDeleting((d) => {
+                  const left = new Set(d);
+                  left.delete(r.key);
+                  return left;
+                });
+                setActError(e);
+                own.retry();
+              });
             },
           },
         ];
   const tableOf = (who: boolean, list: ({ s: AgentRow } | Grouped)[], tail?: React.ReactNode) => {
-    const rows = sortRows(list.map(rowOf), (r) => r, view.sort);
+    const rows = sortRows(
+      list.map(rowOf).filter((r) => !deleting.has(r.key)),
+      (r) => r,
+      view.sort,
+    );
     const scale = scaleOf(rows);
     return (
       <>
