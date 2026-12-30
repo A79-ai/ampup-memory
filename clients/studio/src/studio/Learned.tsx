@@ -578,17 +578,47 @@ function lastDays(n = 30): number[] {
   });
 }
 
+/** The days a note's activity charts, and the most entries of a trail the server lists: all of them are charted. */
+const ACTIVITY_DAYS = 30;
+const ACTIVITY_LIMIT = 200;
+/** The most entries of a trail the note's tabs list. */
+const TRAIL = 50;
+
+/** `l` with at most [`TRAIL`] entries in each trail, the newest, the rest counted: as a read of that many answers. */
+function trimmed(l: Lesson): Lesson {
+  const cut = <T extends { trail: unknown[]; more: number }>(s: T): T =>
+    s.trail.length > TRAIL
+      ? { ...s, trail: s.trail.slice(0, TRAIL), more: s.more + s.trail.length - TRAIL }
+      : s;
+  return { ...l, learned_from: cut(l.learned_from), served_in: cut(l.served_in) };
+}
+
 /**
  * How the sessions a note was served in went over the last 30 days, as a skill's page charts its uses: the counts,
- * then a bar a day split by how they went. Read on its own (the note's served-in trail over 30 days, as many entries
- * as the server lists); sessions it counts and doesn't list (another person's, past its 200) are counted, not charted.
+ * then a bar a day split by how they went. From the note's served-in trail over 30 days, as many entries as the server
+ * lists: `read`, where the page has it (it shows the same 30 days; null where that read failed, undefined while it is
+ * out), else read on its own (`own`). Sessions it counts and doesn't list (another person's, past its 200) are counted,
+ * not charted.
  */
-function NoteActivity({ sel, l, person }: { sel: Selection; l: Lesson; person: string }) {
+function NoteActivity({
+  sel,
+  l,
+  person,
+  own,
+  read,
+}: {
+  sel: Selection;
+  l: Lesson;
+  person: string;
+  own: boolean;
+  read?: Lesson | null;
+}) {
   const [got, setGot] = useState<{ key: string; l: Lesson | null } | null>(null);
   const key = JSON.stringify([sel.org, sel.team, sel.branch, l.key, l.owner, person]);
   useEffect(() => {
+    if (!own) return;
     let live = true;
-    call<Lessons>(sel, "lessons", { key: l.key, limit: 200, ...scoped(30, person) }).then(
+    call<Lessons>(sel, "lessons", { key: l.key, limit: ACTIVITY_LIMIT, ...scoped(ACTIVITY_DAYS, person) }).then(
       (w) =>
         live &&
         setGot({ key, l: w.lessons.find((x) => x.key === l.key && same(x.owner, l.owner)) ?? null }),
@@ -597,8 +627,8 @@ function NoteActivity({ sel, l, person }: { sel: Selection; l: Lesson; person: s
     return () => {
       live = false;
     };
-  }, [key]);
-  const n = got?.key === key ? got.l : undefined;
+  }, [key, own]);
+  const n = own ? (got?.key === key ? got.l : undefined) : read;
   if (!n) return null;
   const s = n.served_in;
   const starts = lastDays();
@@ -1872,10 +1902,12 @@ function Detail({
   const [said, setSaid] = useState<{ text: string; error?: boolean } | null>(
     null,
   );
-  const [whole, setWhole] = useState<{ id: string; l?: Lesson } | null>(null);
+  const [whole, setWhole] = useState<{ id: string; days: number | null; l?: Lesson; all?: Lesson } | null>(null);
   const [editing, setEditing] = useState(false);
   const [versions, setVersions] = useState<number | null>(null);
   const [rev, setRev] = useState(0);
+  // Whether the window shown is the one its activity charts.
+  const charted = days === ACTIVITY_DAYS;
   useEffect(() => {
     setTab("overview");
     setReview(false);
@@ -1884,21 +1916,21 @@ function Detail({
   }, [id]);
   useEffect(() => {
     let live = true;
-    // The lesson whole: every trail entry it lists, read as the list reads it.
+    // The lesson whole: every trail entry it lists, read as the list reads it. Over the days its activity charts, one
+    // read is both's: the server works every lesson out anew for each length of trail asked for.
     call<Lessons>(sel, "lessons", {
       key: listed.key,
-      limit: 50,
+      limit: charted ? ACTIVITY_LIMIT : TRAIL,
       ...scoped(days, person),
     }).then(
-      (w) =>
-        live &&
-        setWhole({
-          id,
-          l: w.lessons.find(
-            (x) => x.key === listed.key && x.owner === listed.owner,
-          ),
-        }),
-      () => live && setWhole({ id }),
+      (w) => {
+        const all = w.lessons.find(
+          (x) => x.key === listed.key && x.owner === listed.owner,
+        );
+        // A saved page lists every entry it was saved with.
+        if (live) setWhole({ id, days, all, l: all && !saved ? trimmed(all) : all });
+      },
+      () => live && setWhole({ id, days }),
     );
     return () => {
       live = false;
@@ -2153,7 +2185,13 @@ function Detail({
             {tab === "overview" && (
               <>
                 <Overview key={id} l={l} />
-                <NoteActivity sel={sel} l={l} person={person} />
+                <NoteActivity
+                  sel={sel}
+                  l={l}
+                  person={person}
+                  own={!charted}
+                  read={whole?.id === id && whole.days === days ? (whole.all ?? null) : undefined}
+                />
               </>
             )}
             {tab === "learned" && repo && (
@@ -2329,9 +2367,14 @@ export function Learned({
   // What each advice card says beside an open note (Metadata).
   const adviceMeta = useCardMeta("advice", ADVICE_FIELDS, ADVICE_FIELDS.map((f) => f.id));
   // The lesson picked with its text: read on its own when the list came without it (an engine that reads lists light).
-  const [whole, setWhole] = useState<{ id: string; at: Lesson; l: Lesson } | null>(null);
+  // Its text is the note's (`note_id`: a new version is another), so a list read again behind an open note leaves it be.
+  const [text, setText] = useState<{ of: string; l?: Lesson } | null>(null);
+  const textOf =
+    picked && picked.lesson == null
+      ? JSON.stringify([view, lessonId(picked), picked.note_id])
+      : null;
   useEffect(() => {
-    if (!picked || picked.lesson != null) return;
+    if (!picked || textOf == null) return;
     let live = true;
     call<Lessons>(sel, "lessons", {
       key: picked.key,
@@ -2341,16 +2384,23 @@ export function Learned({
     }).then(
       (w) => {
         const got = w.lessons.find((x) => x.key === picked.key && same(x.owner, picked.owner));
-        if (live) setWhole({ id: lessonId(picked), at: picked, l: { ...picked, ...(got ?? {}), lesson: got?.lesson ?? "" } });
+        if (live) setText({ of: textOf, l: got });
       },
-      () => live && setWhole({ id: lessonId(picked), at: picked, l: { ...picked, lesson: "" } }),
+      () => live && setText({ of: textOf }),
     );
     return () => {
       live = false;
     };
-  }, [picked]);
-  const shownLesson =
-    picked && picked.lesson != null ? picked : whole && whole.at === picked ? whole.l : undefined;
+  }, [textOf]);
+  const shownLesson = useMemo(() => {
+    if (!picked || picked.lesson != null) return picked;
+    if (!text || text.of !== textOf) return undefined;
+    const { l } = text;
+    // The list's own trails are cut to what a row says: the lesson's are shown.
+    return l
+      ? { ...l, ...picked, lesson: l.lesson ?? "", learned_from: l.learned_from, served_in: l.served_in }
+      : { ...picked, lesson: "" };
+  }, [picked, text, textOf]);
 
   const groups = v?.groups ?? [];
   const whose = (owner: string | null) =>
