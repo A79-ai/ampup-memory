@@ -2,7 +2,7 @@
 // advice it was given; one picked opens its trace beside the list (`?open=<entry>`), as Skills opens a skill, and
 // from there as a page of its own. One page for its views (`whose`, the link's `show`), an org admin's three to pick in
 // its Filter, drawn alike, from memstore's `/browse {op: "agent_sessions"}`:
-// - `mine`: the reader's own sessions with an agent (`#/sessions/<agent>`); where the server doesn't answer that op,
+// - `mine`: the reader's own sessions, every agent's or one's (`#/sessions/<agent>`); where the server doesn't answer that op,
 //   the agent's sessions folder, each opening its episode.
 // - `all` and `team` (an org admin's): every person's sessions with every agent (`whose: "all"`), a person to pick
 //   (the link's `user`). Where the server doesn't list everyone's that way yet, the answer log's (`/admin {op:
@@ -14,6 +14,7 @@ import { browse, call, keptBrowse } from "../memory/api";
 import { useConfirm } from "../memory/modal";
 import { ago, humanize, when } from "../memory/format";
 import { optionsOf, setOptions, useChoice, useOption, useStickyOptions } from "../memory/hashOptions";
+import { AGAIN_TRIES, againIn } from "../memory/poll";
 import type { Listing, Selection } from "../memory/types";
 import { noteName, PanelBar, Trace } from "./Trace";
 import { OtelTrace } from "./OtelTrace";
@@ -125,6 +126,8 @@ type Answer = {
   insights?: Insight[];
   rows: AgentRow[];
   next: string | null;
+  /** An answer from before a session or an outcome that came since, while the server works out the next. */
+  refreshing?: boolean;
   /** How many of the window's sessions a script started, whichever the request kept (a server before it sent
    * none, and listed them with a person's). */
   automated_sessions?: number;
@@ -243,16 +246,22 @@ type Source = {
   raw?: AgentRow[];
   /** Everyone's, from a server that lists only the reader's own: read from the answer log instead. */
   older?: boolean;
+  /** The agent whose sessions are listed; "", every agent's. */
+  agent?: string;
+  /** The reader's own, from a server that lists them an agent at a time. */
+  oneAgent?: boolean;
 };
 
-/** The reader's own sessions with an agent (`agent_sessions`), or that agent's folder where the server has no op; or,
- * an admin's (`everyone`), every person's with every agent, or the one picked (`user`). */
+/** The reader's own sessions with every agent (`agent_sessions`), or the one named, or that agent's folder where the
+ * server has no op; or, an admin's (`everyone`), every person's with every agent, or the one picked (`user`). */
 function useSessions(
   sel: Selection,
   on: boolean,
   everyone: boolean,
   user: string,
-  agent: string,
+  named: string,
+  /** The first agent the reader has sessions with: listed where the server wants an agent named. */
+  first: string,
   days: Days,
   q: string,
   arm: string,
@@ -262,10 +271,12 @@ function useSessions(
   /** By how many later sessions each helped, not newest first. */
   helpful: boolean,
 ): Source {
+  const [oneAgent, setOneAgent] = useState(false);
+  const agent = named || (oneAgent ? first : "");
   const req = useMemo(
     () => ({
       op: "agent_sessions",
-      ...(everyone ? { whose: "all", ...(user ? { user } : {}) } : { harness: agent }),
+      ...(everyone ? { whose: "all", ...(user ? { user } : {}) } : agent ? { harness: agent } : {}),
       days,
       ...(q ? { q } : {}),
       ...(arm ? { arm } : {}),
@@ -286,16 +297,30 @@ function useSessions(
     /** Everyone's, where the server lists only the reader's own: the answer log lists them instead. */
     older?: boolean;
   } | null>(null);
+  const paged = useRef(false);
+  const tries = useRef(0);
   useEffect(() => {
-    if (!on || (!everyone && !agent)) return;
+    tries.current = 0;
+  }, [key]);
+  useEffect(() => {
+    if (!on || (!everyone && !agent && oneAgent)) return;
     let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     browse<Answer>(req, sel).then(
-      (data) =>
+      (data) => {
+        // Once more pages were read, the first stays the one they follow.
+        if (!live || paged.current) return;
         // A server before `whose` lists the reader's own whatever was asked: not everyone's.
-        live && setGot(everyone && data.of !== "everyone" ? { key, older: true } : { key, data }),
+        setGot(everyone && data.of !== "everyone" ? { key, older: true } : { key, data });
+        if (data.refreshing && tries.current < AGAIN_TRIES)
+          timer = setTimeout(() => setN((x) => x + 1), againIn(tries.current++));
+      },
       (error: unknown) =>
-        everyone
+        // A read again that fails leaves the list as it was.
+        got?.key === key && got.data ? undefined : everyone
           ? live && setGot(error instanceof ApiError && error.status === 400 ? { key, older: true } : { key, error })
+          : !agent
+          ? live && (error instanceof ApiError && error.status === 400 ? setOneAgent(true) : setGot({ key, error }))
           :
         browse<Listing>({ op: "ls", path: ["sessions", agent], limit: 1000 }, sel).then(
           (l) =>
@@ -318,11 +343,12 @@ function useSessions(
     );
     return () => {
       live = false;
+      clearTimeout(timer);
     };
   }, [key, n, on]);
   // Until read, what this page last read of it (the pages after its first wait for the read).
   const last = useMemo(() => {
-    const data = on && (everyone || agent) ? keptBrowse<Answer>(req, sel) : undefined;
+    const data = on ? keptBrowse<Answer>(req, sel) : undefined;
     return data && (!everyone || data.of === "everyone") ? { key, data, last: true } : null;
   }, [key, on]);
   const cur: (typeof got & { last?: boolean }) | null = got?.key === key ? got : last;
@@ -330,6 +356,7 @@ function useSessions(
   const [more, setMore] = useState<{ key: string; rows: AgentRow[]; next: string | null } | null>(null);
   const [busy, setBusy] = useState(false);
   const extra = more?.key === key ? more : null;
+  paged.current = !!extra || busy;
   const next = extra ? extra.next : (data?.next ?? null);
   const raw = useMemo(() => [...(data?.rows ?? []), ...(extra?.rows ?? [])], [data, extra]);
   const rows = useMemo(
@@ -350,10 +377,15 @@ function useSessions(
   );
   const t = data?.totals;
   return {
+    agent,
+    oneAgent,
     rows,
     ready: !!cur,
     error: cur?.error,
-    retry: () => setN((x) => x + 1),
+    retry: () => {
+      tries.current = 0;
+      setN((x) => x + 1);
+    },
     more: {
       next: !!next,
       busy,
@@ -501,7 +533,7 @@ function TraceSessions({
 }: {
   sel: Selection;
   whose: Whose;
-  /** `mine`: the agent the link names (`sessions/<agent>`); none, the first the reader has sessions with. */
+  /** `mine`: the agent the link names (`sessions/<agent>`); none, every agent's. */
   agent?: string;
   /** `all` and `team`: the person picked (the link's `user`); none, everyone. */
   user?: string;
@@ -510,7 +542,7 @@ function TraceSessions({
   onUser: (user: string | undefined) => void;
   /** Opens a session's trace, as a page of its own. */
   onTrace: (id: string) => void;
-  /** Lists another agent's sessions (`mine`). */
+  /** Lists another agent's sessions (`mine`); "", every agent's. */
   onAgent: (agent: string) => void;
   /**
    * An org admin's: lists another's sessions (the Filter's Whose), or opens the Overview (its tab). None, the reader
@@ -545,7 +577,6 @@ function TraceSessions({
     return l ? foldersOf(l) : null;
   }, [scope, mine]);
   const names = agents?.key === scope ? agents.names : lastAgents;
-  const agent = named || names?.[0] || "";
 
   // The Filter's choices are kept between visits: a link naming none of them opens on the reader's last.
   // A topic isn't kept: it is where a "Worth a look" card went, and the sidebar's Traces starts from none.
@@ -594,7 +625,12 @@ function TraceSessions({
     useMemo(() => (otel.ok && otel.traces.length > 0 ? { op: "otel_scores", days: Math.min(days, OTEL_DAYS) } : null), [otel.ok, otel.traces.length > 0, days]),
   );
   const auto = useMemo(() => new Map((autoRead.a?.traces ?? []).map((t) => [t.trace_id, t])), [autoRead.a]);
-  const own = useSessions(sel, mine || !!onWhose, !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started, helpful);
+  const own = useSessions(sel, mine || !!onWhose, !mine, mine ? "" : user, named ?? "", names?.[0] ?? "", days, q, arm, outcome, kind, started, helpful);
+  const agent = own.agent;
+  // A trace opened is read as it stands, and may have been graded since the list was: the list is read again then.
+  useEffect(() => {
+    if (open && own.answer) own.retry();
+  }, [open]);
   // The sessions a script started, left out of the list (a person's alone is the default).
   const scripted = !started ? (own.answer?.automated_sessions ?? 0) : 0;
   // Where the server says what each session used and cost (it sends its days), the page is a table.
@@ -1025,7 +1061,7 @@ function TraceSessions({
                 !!started ||
                 days !== 30 ||
                 !!user ||
-                (!!named && named !== names?.[0]) ||
+                !!named ||
                 !!via ||
                 !!service ||
                 !!scored
@@ -1044,7 +1080,7 @@ function TraceSessions({
                 // Everyone's, as the list's Clear: the person and the agent go with the view.
                 if (onWhose && whose !== "all") return onWhose("all");
                 if (user) return onUser(undefined);
-                if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
+                if (mine && named) onAgent("");
               }}
             >
               {sourceFilter}
@@ -1067,8 +1103,8 @@ function TraceSessions({
                 <FilterSection title="Agent">
                   <Pick
                     label="Agent"
-                    items={names!.map((a): [string, string] => [a, humanize(a)])}
-                    on={agent}
+                    items={[...(own.oneAgent ? [] : [["", "Any"] as [string, string]]), ...names!.map((a): [string, string] => [a, humanize(a)])]}
+                    on={agent ?? ""}
                     set={onAgent}
                   />
                 </FilterSection>
@@ -1164,7 +1200,7 @@ function TraceSessions({
           (!mine && !!kind) ||
           days !== 30 ||
           !!user ||
-          (!!named && named !== names?.[0])
+          !!named
         }
         onClear={() => {
           // Every filter back to its default, what is kept for the next visit too.
@@ -1176,7 +1212,7 @@ function TraceSessions({
           // Everyone's, as Advice's Clear: the person and the agent go with the view.
           if (onWhose && whose !== "all") return onWhose("all");
           if (user) onUser(undefined);
-          if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
+          if (mine && named) onAgent("");
         }}
       >
         {onWhose && (
@@ -1198,8 +1234,8 @@ function TraceSessions({
           <FilterSection title="Agent">
             <Pick
               label="Agent"
-              items={names!.map((a): [string, string] => [a, humanize(a)])}
-              on={agent}
+              items={[...(own.oneAgent ? [] : [["", "Any"] as [string, string]]), ...names!.map((a): [string, string] => [a, humanize(a)])]}
+              on={agent ?? ""}
               set={onAgent}
             />
           </FilterSection>
@@ -1263,7 +1299,7 @@ function TraceSessions({
           </button>
         </p>
       ) : null}
-      {mine && names && !names.length && !named ? (
+      {mine && names && !names.length && !named && own.oneAgent ? (
         otelRows.length > 0 ? (
           <ListSplit
             state={panel}
@@ -1349,7 +1385,7 @@ function TraceSessions({
                   ? "Nothing matches."
                   : via === "otel"
                     ? `No OpenTelemetry traces in the last ${Math.min(days, OTEL_DAYS)} days.`
-                    : `No ${otel.ok ? "traces" : "sessions"} in the last ${days} days.`}
+                    : `No ${otel.ok ? "traces" : "sessions"} in the last ${days} days.${mine ? " A session shows here once an agent with AmpUp Memory's hooks ends one, or once you import past ones." : ""}`}
               </p>
             )}
             {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}

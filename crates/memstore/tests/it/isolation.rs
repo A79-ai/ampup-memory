@@ -1455,20 +1455,21 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     .await;
     assert!(!tool_text(&raw).1, "{raw}");
     flush_sessions(dir.path()).await;
-    let listed = |bearer: String| {
+    // One agent's, or every agent's (null).
+    let listed = |bearer: String, harness: Value| {
         let s = s.to_string();
         async move {
             post(
                 &format!("{s}/browse?org=acme"),
                 &bearer,
-                &json!({"op": "agent_sessions", "harness": "isocode", "days": 7}),
+                &json!({"op": "agent_sessions", "harness": harness, "days": 7}),
             )
             .await
         }
     };
     let start = Instant::now();
     loop {
-        let (status, raw) = listed(carol.clone()).await;
+        let (status, raw) = listed(carol.clone(), json!("isocode")).await;
         assert_eq!(status, 200, "carol's own agent sessions: {raw}");
         if raw.contains(name_mark) {
             break;
@@ -1479,19 +1480,23 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    for who in ["bob@acme.com", "alice@acme.com"] {
-        let (status, raw) = listed(person(who)).await;
-        assert_eq!(status, 200, "{who}: {raw}");
+    let (_, raw) = listed(carol.clone(), Value::Null).await;
+    assert!(raw.contains(name_mark), "carol's own of every agent: {raw}");
+    for harness in [json!("isocode"), Value::Null] {
+        for who in ["bob@acme.com", "alice@acme.com"] {
+            let (status, raw) = listed(person(who), harness.clone()).await;
+            assert_eq!(status, 200, "{who}: {raw}");
+            assert!(
+                !raw.contains(agent_mark) && !raw.contains(name_mark),
+                "{who} read carol's agent session: {raw}"
+            );
+        }
+        let (status, raw) = listed(person("erin@globex.com"), harness).await;
         assert!(
-            !raw.contains(agent_mark) && !raw.contains(name_mark),
-            "{who} read carol's agent session: {raw}"
+            (400..500).contains(&status) && !raw.contains(agent_mark) && !raw.contains(name_mark),
+            "another org's member read acme's agent sessions: {status} {raw}"
         );
     }
-    let (status, raw) = listed(person("erin@globex.com")).await;
-    assert!(
-        (400..500).contains(&status) && !raw.contains(agent_mark) && !raw.contains(name_mark),
-        "another org's member read acme's agent sessions: {status} {raw}"
-    );
     // Everyone's sessions (`whose: "all"`, of every agent, or one person's): acme's admin reads carol's there, each
     // row saying whose, while the org shows its people's activity; not once it keeps it to themselves. A member and
     // another org's member never do.

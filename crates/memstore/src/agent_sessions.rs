@@ -1,4 +1,4 @@
-//! One agent's sessions as a list: `/browse {op: "agent_sessions", harness}`, Studio's page for `sessions/<agent>`.
+//! Sessions with agents as a list: `/browse {op: "agent_sessions", harness?}`, Studio's Traces (`harness`: one agent's).
 //!
 //! A row per conversation the reader had with that agent (a harness ends a session at a compaction or when idle and
 //! opens the next for the same conversation: those parts share a `thread` and make one row), and per task where the
@@ -783,8 +783,9 @@ fn insights(
     out
 }
 
-/// The answer to `/browse {op: "agent_sessions", harness, days?, automated?, q?, outcome?, arm?, kind?, limit?, after?,
-/// whose?, user?}`: `reader`'s own sessions, or everyone's for a memory's admin (`whose: "all"`, `harness` optional).
+/// The answer to `/browse {op: "agent_sessions", harness?, days?, automated?, q?, outcome?, arm?, kind?, limit?, after?,
+/// whose?, user?}`: `reader`'s own sessions, or everyone's for a memory's admin (`whose: "all"`), with
+/// every agent unless `harness` names one.
 pub async fn run(
     store: &Store,
     session: &Session,
@@ -804,7 +805,7 @@ pub async fn run(
         return Err(bad("only this memory's admins read everyone's sessions"));
     }
     let harness = match &req["harness"] {
-        Value::Null if everyone => None,
+        Value::Null => None,
         v => Some(
             v.as_str()
                 .filter(|h| {
@@ -887,7 +888,11 @@ pub async fn run(
         automated,
         narrow,
     };
-    let whole = whole_kept(store, session, reader, asked).await?;
+    // Whether it is the list as the log stands now: an older one is answered while the next is worked out, and the page
+    // reads it again shortly (`refreshing`), as the skills list's does.
+    let (whole, now) =
+        crate::kept_answers::sharable(whole_kept(store, session, reader, asked)).await;
+    let whole = whole?;
 
     // The page: past the last row the one before showed.
     let start = match &after {
@@ -919,6 +924,7 @@ pub async fn run(
     let mut out = whole.head.clone();
     out["rows"] = json!(rows);
     out["next"] = json!(next);
+    out["refreshing"] = json!(!now);
     Ok(out)
 }
 
@@ -1169,7 +1175,7 @@ async fn whole_kept(
         reader.every_session,
     );
     let lag = asked.everyone;
-    // A reader's own of every agent is only [`team_usage`]'s to ask: `agent_sessions` names an agent for those.
+    // A reader's own of every agent: [`team_usage`]'s and Traces' share one.
     let kept: &crate::kept_answers::Kept<Whole> = match (&asked.among, &asked.harness) {
         _ if asked.helped.is_some() => &HELPED,
         (Some(_), _) => &TEAMS,

@@ -200,7 +200,7 @@ const ROOTS: Record<
     kind: "k-doc",
     title: "Sources",
     note: "Everything remembered, by where it came from",
-    unit: "episodes",
+    unit: "records",
   },
   entities: {
     icon: "entity",
@@ -214,7 +214,7 @@ const ROOTS: Record<
     kind: "k-skill",
     title: "Skills",
     note: "Procedures compiled for each goal",
-    unit: "skills",
+    unit: "compiled skills",
   },
   advice: {
     icon: "skill",
@@ -228,7 +228,7 @@ const ROOTS: Record<
     kind: "k-doc",
     title: "Sessions",
     note: "Your sessions: ended records by day, and what each tool's hooks kept by repo",
-    unit: "sessions",
+    unit: "records",
   },
 };
 

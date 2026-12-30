@@ -207,6 +207,7 @@
     font-size: var(--t-xs);
     color: var(--muted);
   }
+  .hm-line a,
   .hm-small a,
   .hm-keys a {
     color: inherit;
