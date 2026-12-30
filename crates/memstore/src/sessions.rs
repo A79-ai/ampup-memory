@@ -2392,6 +2392,11 @@ pub async fn flush_last() -> Result<usize> {
     }
 }
 
+/// How many session rows are held for the next [`flush`].
+pub fn rows_held() -> usize {
+    BUFFER.lock().len()
+}
+
 /// How many session records are held for the next [`flush`].
 pub fn records_held() -> usize {
     TRANSCRIPTS.lock().by_id.len()
@@ -2533,7 +2538,13 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
         }
     }
     let (mut written, mut waits) = (0, false);
+    // Those whose files are gone ([`crate::retry::files_gone`]): not tried for each of their people, as every other
+    // org's rows wait. Theirs stay held.
+    let mut gone = std::collections::HashSet::new();
     for ((at, ns, actor), (store, scope, rows, keys, started)) in groups {
+        if gone.contains(&(at, ns.clone())) {
+            continue;
+        }
         let stood = catalogs[at].1.as_ref().map(|d| d.last_at);
         // One org's commit failing, a panic included, leaves the others' to land.
         let mut wait = None;
@@ -2588,7 +2599,14 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
                     "memstore: {} session rows in {ns} not written yet (kept): {e:#}",
                     rows.len()
                 );
-                failed = Some(e);
+                let files_gone = crate::retry::files_gone(&e);
+                if files_gone {
+                    gone.insert((at, ns));
+                }
+                // Who asked for these rows alone goes on only once they are written.
+                if !files_gone || only.is_some() {
+                    failed = Some(e);
+                }
             }
         }
     }
@@ -2780,8 +2798,21 @@ async fn flush_transcripts(
             gone.len()
         );
     }
-    let done: Vec<(Key, HeldTranscript, Result<()>)> = futures::stream::iter(groups.into_values())
-        .map(commit_held)
+    // The memories (catalog and namespace) whose files are gone: found so once, not by each of their people's.
+    let files_gone = parking_lot::Mutex::new(std::collections::HashSet::new());
+    let done: Vec<(Key, HeldTranscript, Result<()>)> = futures::stream::iter(groups)
+        .map(async |((at, ns, _), group)| {
+            if files_gone.lock().contains(&(at, ns.clone())) {
+                return vec![];
+            }
+            let done = commit_held(group).await;
+            let is_gone =
+                |(_, _, r): &(_, _, Result<()>)| r.as_ref().is_err_and(crate::retry::files_gone);
+            if done.iter().any(is_gone) {
+                files_gone.lock().insert((at, ns));
+            }
+            done
+        })
         .buffer_unordered(TRANSCRIPT_GROUPS_AT_ONCE)
         .flat_map(futures::stream::iter)
         .collect()
@@ -2810,7 +2841,9 @@ async fn flush_transcripts(
                 {
                     h.rounds += 1;
                 }
-                *failed = Some(e);
+                if !crate::retry::files_gone(&e) {
+                    *failed = Some(e);
+                }
             }
         }
     }
@@ -2880,6 +2913,10 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
         Err(e) if e.is::<NotChecked>() => group
             .into_iter()
             .map(|(k, t)| (k, t, Err(NotChecked.into())))
+            .collect(),
+        Err(e) if crate::retry::files_gone(&e) => group
+            .into_iter()
+            .map(|(k, t)| (k, t, Err(anyhow::anyhow!("{e:#}"))))
             .collect(),
         Err(e) if group.len() == 1 => {
             let (k, t) = group.into_iter().next().expect("one");
@@ -3291,6 +3328,8 @@ type LateIn = (WrittenLate, Vec<Arc<Wrote>>);
 async fn recheck() {
     let all: Vec<Arc<Wrote>> = RECHECK.lock().clone();
     let mut ended = vec![];
+    // Tables that couldn't be read just now: not read again for each write to them.
+    let mut unreadable = std::collections::HashSet::new();
     for w in all {
         let now = std::time::Instant::now();
         if w.waits.lock().until.is_some_and(|t| now < t) {
@@ -3307,6 +3346,11 @@ async fn recheck() {
         if !w.answered.load(Ordering::Relaxed) {
             let mut stood = w.waits.lock().table;
             let ns = w.scope.namespace();
+            let table = (w.store.server_id(), ns.clone(), w.table);
+            if unreadable.contains(&table) {
+                w.wait("their table can't be read");
+                continue;
+            }
             let look = w.store.in_table(&ns, w.table, &commits, &mut stood);
             let there = crate::rounds::tried("session_flush", &w.scope, look).await;
             w.waits.lock().table = stood;
@@ -3322,6 +3366,7 @@ async fn recheck() {
                 }
                 Err(e) => {
                     w.wait(&format!("their table can't be read: {e:#}"));
+                    unreadable.insert(table);
                     continue;
                 }
             }
@@ -3374,8 +3419,9 @@ async fn recheck() {
                 }
             }
             Err(e) => {
-                // The store is slow to say so: not asked at every flush. A take that was begun is made again by the next.
-                if e.is::<NotAsked>() {
+                // The store is slow to say either: not asked at every flush. A table whose files are gone has none of theirs
+                // to take. Any other take that was begun is made again by the next.
+                if e.is::<NotAsked>() || crate::retry::is_swept(&e) {
                     let until = Some(std::time::Instant::now() + RECHECK_UNASKED);
                     of.iter().for_each(|w| w.waits.lock().until = until);
                 }

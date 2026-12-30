@@ -2779,6 +2779,10 @@ async fn flush_buffers(state: &State) {
         Ok(Err(e)) => eprintln!("sessions: held rows lost at shutdown: {e:#}"),
         Err(_) => eprintln!("sessions: held rows lost at shutdown: the catalog took over 20s"),
     }
+    let left = crate::sessions::rows_held();
+    if left > 0 {
+        eprintln!("sessions: {left} session rows not written at shutdown");
+    }
     let left = crate::sessions::records_held();
     if left > 0 {
         crate::metrics::RECORDS_UNWRITTEN.inc_by(left as u64);
@@ -10830,6 +10834,10 @@ async fn handle(
         }
         Err(e) => {
             eprintln!("refused {path}: {e:#} (app {app})");
+            // A past state named by the caller may be gone for good: that isn't one to send again.
+            if view.at.is_none() && crate::retry::is_swept(&e) {
+                return Ok(send_again_reply(crate::retry::UNREADABLE));
+            }
             return Ok(reply(
                 StatusCode::BAD_REQUEST,
                 json!({"error": e.to_string()}),
@@ -20971,6 +20979,12 @@ async fn mcp(
                     answer["_meta"] = json!({"retry_after_secs": crate::retry::SEND_AGAIN_SECS, "send_again": true});
                     ok(answer)
                 }
+                Err(e) if name == "start_session" && crate::retry::is_swept(&e) => {
+                    eprintln!("mcp tool failed: {e:#}");
+                    let mut answer = text(crate::retry::UNREADABLE.into(), true);
+                    answer["_meta"] = json!({"retry_after_secs": crate::retry::SEND_AGAIN_SECS, "send_again": true});
+                    ok(answer)
+                }
                 Err(e) if format!("{e:#}").contains(crate::retry::FORGOTTEN) => {
                     eprintln!("mcp tool failed: {e:#}");
                     ok(text(crate::retry::FORGOTTEN.into(), true))
@@ -24954,6 +24968,11 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
             eprintln!("sessions throttled: {e:#}");
             crate::report::failure("sessions", &e);
             throttled_reply(&e)
+        }
+        None if crate::retry::is_swept(&e) => {
+            eprintln!("sessions failed: {e:#}");
+            crate::report::failure("sessions", &e);
+            send_again_reply(crate::retry::UNREADABLE)
         }
         None => {
             eprintln!("sessions failed: {e:#}");

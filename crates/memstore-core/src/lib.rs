@@ -10873,7 +10873,13 @@ impl Store {
                                 || retry::says_send_again(e).is_some()) =>
                 {
                     let mut each = Vec::with_capacity(batch.len());
+                    // Memory whose files are gone ([`retry::FILES_GONE`]): found so once, not by each of its commits.
+                    let mut files_gone = HashSet::new();
                     for (p, id) in batch.iter().zip(ids.iter_mut()) {
+                        if files_gone.contains(&p.scope.namespace()) {
+                            each.push(Err(retry::FILES_GONE.to_string()));
+                            continue;
+                        }
                         // Allowed in the memory that was deleted: only its sender can send it to the new one.
                         if made_again_since(&p.scope.namespace(), started) {
                             each.push(Err(retry::MADE_AGAIN.to_string()));
@@ -10893,6 +10899,11 @@ impl Store {
                             .map_err(|e| format!("{e:#}"))
                             .and_then(|out| hear(id, &out)),
                         );
+                        if let Some(Err(e)) = each.last()
+                            && e.contains(retry::FILES_GONE)
+                        {
+                            files_gone.insert(p.scope.namespace());
+                        }
                     }
                     each
                 }
@@ -20223,6 +20234,11 @@ impl std::fmt::Display for MayHaveLanded {
     }
 }
 
+/// Tries in a row an append makes on a table that goes on naming files the store says aren't there, before it fails as
+/// [`retry::FILES_GONE`]: about 2 seconds. A table loaded after a compaction names none of those the compaction deleted,
+/// so one try more would tell; the rest are for a catalog that shows a commit late.
+const FILES_GONE_TRIES: u32 = 5;
+
 /// When the ledger is read for a commit whose answer was lost, each after the one before ([`Store::append_to_ledger`]):
 /// a catalog that failed is often back within seconds.
 const LOOK_AGAIN: [Duration; 4] = [
@@ -20269,6 +20285,8 @@ async fn commit_tries(
     let uuid = table.metadata().uuid();
     // The tries refused whose files are still there.
     let mut refused_tries: Vec<Refused> = vec![];
+    // Tries in a row that found files the table names gone, and the table as it was.
+    let mut files_gone = 0;
     let load = || async { Ok(catalog.load_table(table.identifier()).await?) };
     let mut table = match on_conflict {
         // `table` may be a cached copy: as the catalog has it now.
@@ -20416,6 +20434,28 @@ async fn commit_tries(
                 table.identifier()
             );
             anyhow::bail!(retry::OUTCOME_UNKNOWN);
+        }
+        // Both as the catalog had them when asked. Any commit moves the table on, a compaction's too, which deletes only
+        // what it replaced. So files gone of a table that stays as it was are gone for good: a delete took them.
+        let of = |t: &Table| {
+            let m = t.metadata();
+            let at = t.metadata_location().map(str::to_string);
+            (m.uuid(), m.current_snapshot_id(), at)
+        };
+        files_gone = match unsent && of(&fresh) == of(&table) {
+            true => files_gone + 1,
+            false => 0,
+        };
+        if files_gone >= FILES_GONE_TRIES && on_conflict == OnConflict::Recommit {
+            eprintln!(
+                "an append to {} failed: files the table names are gone",
+                table.identifier()
+            );
+            // One of the tries before these may have landed.
+            anyhow::bail!(match *unsure {
+                true => retry::OUTCOME_UNKNOWN,
+                false => retry::FILES_GONE,
+            });
         }
         if attempt >= 400 {
             return Err(e);
