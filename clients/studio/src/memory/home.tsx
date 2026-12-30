@@ -285,13 +285,19 @@ type Got<T> = { key: string; data?: T; failed?: boolean };
 /**
  * One read for Home, again when `key` changes; none when `on` is false. A failure leaves its numbers out. `done`:
  * it answered, failed, or isn't made. With a `name`, what this page last read under it shows until then. An answer the
- * server is working out again (`refreshing`) is read again shortly.
+ * server is working out again (`refreshing`) is read again shortly. While `held`, it isn't asked yet (`useHeld`).
  */
-function useGot<T>(key: string, on: boolean, load: () => Promise<T>, name?: string): { data?: T; done: boolean } {
+function useGot<T>(
+  key: string,
+  on: boolean,
+  load: () => Promise<T>,
+  name?: string,
+  held = false,
+): { data?: T; done: boolean } {
   const as = name && `home:${name}:${key}`;
   const [got, setGot] = useState<Got<T> | null>(null);
   useEffect(() => {
-    if (!on) return;
+    if (!on || held) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const ask = (tries: number) =>
@@ -310,10 +316,41 @@ function useGot<T>(key: string, on: boolean, load: () => Promise<T>, name?: stri
       live = false;
       clearTimeout(timer);
     };
-  }, [key, on]);
+  }, [key, on, held]);
   const last = as && on ? keptAs<T>(as) : undefined;
   const mine = got?.key === key ? got : last ? { data: last } : null;
   return { data: mine?.data, done: !on || mine !== null };
+}
+
+/** How long the reads Home holds back wait at most, for what they are held for. */
+const HOLD_MS = 3000;
+
+/**
+ * NOT FOR MERGE: how the held reads go out, from the page's address, to compare them on one build
+ * (`/studio/?home-hold=two#/home`). `all`: the four together (the default); `two`: the sessions' and the episodes'
+ * counts, then the other two; `off`: none held, as before.
+ */
+const HOLD: "all" | "two" | "off" = (() => {
+  const v = new URLSearchParams(globalThis.location?.search ?? "").get("home-hold");
+  return v === "two" || v === "off" ? v : "all";
+})();
+
+/**
+ * Whether reads still wait for others: from when `on`, until those have `landed` or [`HOLD_MS`] has passed, whichever
+ * is first. Once let go they stay so for this `key`.
+ */
+function useHeld(key: string, on: boolean, landed: boolean): boolean {
+  const [letGo, setLetGo] = useState<string | null>(null);
+  useEffect(() => {
+    if (!on) return;
+    if (landed) {
+      setLetGo(key);
+      return;
+    }
+    const t = setTimeout(() => setLetGo(key), HOLD_MS);
+    return () => clearTimeout(t);
+  }, [key, on, landed]);
+  return on && !landed && letGo !== key;
 }
 
 /** How often, and how many times, Home asks again for the root's counts while the server is still counting them. */
@@ -573,15 +610,6 @@ export function Home({
   // What memory changed for cost and outcomes, advice against the sessions held out from it (the admins').
   const savingsGot = useGot(key, admin, () => browse<Savings>({ op: "savings", days: MONTH_DAYS }, sel), "savings");
   const savings = savingsGot.data;
-  // What reuse saved (the admins'): its own read, not a Home part, so a server without it only leaves the panel out.
-  const reuseGot = useGot(key, admin, () => browse<Reuse>({ op: "reuse", days: REUSE_DAYS }, sel), "reuse");
-  const reuse = reuseGot.data;
-  // What agents paid connectors to read: its own read, so a server without it only leaves the panel out.
-  const paidGot = useGot(key, true, () =>
-    browse<ConnectorAnswers>({ op: "connector_answers", days: REUSE_DAYS }, sel),
-    "paid",
-  );
-  const paid = paidGot.data;
   const proposalsGot = useGot(key, each && can.review, () => review.proposals(sel));
   const proposals = proposalsGot.data;
   // Only the count: one conflict and the total.
@@ -612,6 +640,10 @@ export function Home({
   );
   const listedSkills = can.repoSkills ? skillsGot.data : undefined;
   const revisions = admin && can.review ? skillsGot.data?.attention_total : undefined;
+  // A first open, with no kept answer to show (the server may have started just now): the reads that fill one number or
+  // the page's foot wait for Home's parts, so as not to be worked out beside them. What they fill shows as loading.
+  const cold = HOLD !== "off" && !kept && !each;
+  const held = useHeld(key, cold, !!fresh && !fresh.pending?.length);
   // The episodes as the Episodes page counts them. The root's count is its folder's, which holds sessions' records and
   // imported skills too.
   const episodesGot = useGot(
@@ -619,10 +651,30 @@ export function Home({
     true,
     () => browse<{ count: number }>({ op: "episodes", grouped: true, limit: 1 }, sel),
     "episodes",
+    held,
   );
   // The month's sessions as Traces opens on them: everyone's for an admin, else the reader's own.
-  const tracesGot = useGot(`${key}:${admin}`, true, () => (admin ? everyTrace(sel) : ownTraces(sel)), "traces");
+  const tracesGot = useGot(
+    `${key}:${admin}`,
+    true,
+    () => (admin ? everyTrace(sel) : ownTraces(sel)),
+    "traces",
+    held,
+  );
   const traces = tracesGot.data;
+  // In twos, the other two wait for those (a wait of its own, from when those went out).
+  const heldToo = useHeld(key, cold && HOLD === "two" && !held, tracesGot.done && episodesGot.done);
+  const heldLast = held || heldToo;
+  // What reuse saved (the admins'): its own read, not a Home part, so a server without it only leaves the panel out.
+  const reuseGot = useGot(key, admin, () => browse<Reuse>({ op: "reuse", days: REUSE_DAYS }, sel), "reuse", heldLast);
+  const reuse = reuseGot.data;
+  // What agents paid connectors to read: its own read, so a server without it only leaves the panel out.
+  const paidGot = useGot(key, true, () =>
+    browse<ConnectorAnswers>({ op: "connector_answers", days: REUSE_DAYS }, sel),
+    "paid",
+    heldLast,
+  );
+  const paid = paidGot.data;
 
   const count = (name: string) => counts?.[name] ?? 0;
   // Empty only once counted: a folder the server is still counting has no count, and never reads as 0.
@@ -845,6 +897,7 @@ export function Home({
                   adviceAt={adviceAt}
                   skillsAt={skillsAt}
                   traces={traces?.sessions}
+                  held={cold ? { traces: tracesGot.done, episodes: episodesGot.done } : undefined}
                   tracesAt={href({ kind: "folder", path: ["sessions"] }, { days: String(MONTH_DAYS), source: "sessions" })}
                   episodes={episodesGot.data?.count}
                   entities={counts.entities ?? undefined}
@@ -880,7 +933,11 @@ export function Home({
                       </>
                     ) : null}
                   </p>
-                  {daily && <Bars what={daily.what} days={daily.days} />}
+                  {daily ? (
+                    <Bars what={daily.what} days={daily.days} />
+                  ) : (
+                    cold && admin && !tracesGot.done && <BarsSkeleton />
+                  )}
                 </>
               ) : monthGot.done ? (
                 <p className="hm-quiet-line">Couldn't count what was served</p>
@@ -891,13 +948,18 @@ export function Home({
 
             {/* What memory saved, one box: against the sessions held out from it, and by reuse. Two figures worked
                 out differently, side by side, never added together. */}
-            {admin && ((savingsGot.done && effect) || reused) && (
+            {admin && ((savingsGot.done && effect) || reused || cold) && (
               <section className="hm-box" aria-labelledby="hm-effect">
                 <h3 className="hm-box-h" id="hm-effect">
                   Saved
                 </h3>
                 {savingsGot.done && effect && <Effect e={effect} />}
-                {reused && reuse && <ByReuse r={reuse} />}
+                {reused && reuse ? (
+                  <ByReuse r={reuse} />
+                ) : (
+                  // On a first open its place is held while it is read, and kept when there is nothing to put in it.
+                  cold && <ReuseHeld done={reuseGot.done} />
+                )}
               </section>
             )}
           </aside>
@@ -944,6 +1006,15 @@ export function Home({
             )}
           </section>
 
+          {cold && !paidGot.done && (
+            <div className="hm-rest" aria-hidden="true">
+              <div className="hm-panel hm-paid hm-paid-sk">
+                {[0, 1, 2].map((i) => (
+                  <span key={i} className="sk hm-source-sk" />
+                ))}
+              </div>
+            </div>
+          )}
           {paid && paid.connectors.length > 0 && (
             <div className="hm-rest">
               <ConnectorsPaid
@@ -1010,6 +1081,16 @@ function useRailFits(on: boolean): { rail: React.RefObject<HTMLElement>; short: 
 
 /** Below this the figure is too small to mean much, so the panel stays off the page until reuse has saved it. */
 const SHOWN_FROM_USD = 1;
+
+/** The reuse line's place, as tall as it, while it is read; then that there is nothing to say. */
+function ReuseHeld({ done }: { done: boolean }) {
+  return (
+    <div className="hm-reuse" aria-hidden={!done}>
+      <span className="hm-label-tip">By reuse{done ? ": nothing to show yet" : ": re-reading avoided"}</span>
+      <span className={done ? "hm-reuse-n" : "hm-reuse-n sk hm-reuse-sk"}>{"\u00a0"}</span>
+    </div>
+  );
+}
 
 /**
  * What reuse saved in the window, a line in the Saved box: the episodes agents didn't read again because memory served
@@ -1281,6 +1362,7 @@ function InMemory({
   weekFacts,
   episodesAt,
   factsAt,
+  held,
 }: {
   advice: number;
   skills: number;
@@ -1295,6 +1377,9 @@ function InMemory({
   weekFacts?: number;
   episodesAt?: string;
   factsAt: string;
+  /** On an open that held these two counts back: whether each has answered (or failed). Until then a shimmer has its
+   * place, and one that failed keeps it, so nothing under them moves. */
+  held?: { traces: boolean; episodes: boolean };
 }) {
   const all = advice + skills;
   const share = all ? (advice / all) * 100 : 0;
@@ -1321,6 +1406,17 @@ function InMemory({
           {imported > 0 && ` (${imported.toLocaleString()} imported)`}
         </a>
       </p>
+      {traces == null && held && (
+        <p className="hm-line" aria-hidden={!held.traces}>
+          {held.traces ? (
+            "Couldn't count the sessions"
+          ) : (
+            <>
+              <span className="sk hm-fig-sk" /> sessions in the last {MONTH_DAYS} days
+            </>
+          )}
+        </p>
+      )}
       {traces != null && (
         <p className="hm-line">
           <a href={tracesAt}>
@@ -1329,7 +1425,12 @@ function InMemory({
           in the last {MONTH_DAYS} days
         </p>
       )}
-      <p className="hm-small">
+      <p className={held ? "hm-small hm-small-held" : "hm-small"}>
+        {episodes == null && held && !held.episodes && (
+          <>
+            <span className="sk hm-fig-sk" aria-hidden="true" /> episodes{" · "}
+          </>
+        )}
         {episodes != null && (
           <>
             {episodesAt ? <a href={episodesAt}>{episodes.toLocaleString()} {episodes === 1 ? "episode" : "episodes"}</a> : `${episodes.toLocaleString()} ${episodes === 1 ? "episode" : "episodes"}`}
@@ -1340,6 +1441,20 @@ function InMemory({
         {weekFacts != null && <> {"·"} {weekFacts.toLocaleString()} {weekFacts === 1 ? "new fact" : "new facts"} this week</>}
       </p>
     </>
+  );
+}
+
+/** The bars' place while their days are read, as tall as they and their dates. */
+function BarsSkeleton() {
+  return (
+    <div className="hm-bars" aria-hidden="true">
+      <div className="hm-bars-cols">
+        <span className="sk hm-bars-sk" />
+      </div>
+      <div className="hm-bars-axis">
+        <span>&nbsp;</span>
+      </div>
+    </div>
   );
 }
 

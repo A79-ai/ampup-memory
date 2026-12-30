@@ -741,6 +741,29 @@
   .hm-source-sk {
     height: 28px;
   }
+  /* A count's place in its line, and the reuse figure's. */
+  .hm-fig-sk {
+    display: inline-block;
+    width: 4ch;
+    height: 0.8em;
+    vertical-align: baseline;
+  }
+  /* Room for the line to wrap once its count is in. */
+  .hm-small-held {
+    min-height: 2lh;
+  }
+  .hm-reuse-sk {
+    width: 5ch;
+  }
+  .hm-bars-sk {
+    flex: 1;
+    height: 100%;
+  }
+  .hm-paid-sk {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s3);
+  }
   .hm-lede-sk {
     display: block;
     height: 34px;
