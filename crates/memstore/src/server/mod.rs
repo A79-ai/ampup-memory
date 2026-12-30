@@ -5993,13 +5993,35 @@ async fn warm_selected(st: &State, store: &Store, scope: Scope) -> Result<Scope>
             .await
             .with_context(|| format!("check {scope}'s tables"))?;
     }
-    if st.standalone {
-        search::warm(store, &scope).await
+    // The advice lines and the extractions need main's state and nothing of the indexes, so a start loads them beside
+    // the index files instead of after them. Within a background loop's share of the storage turns, for the index files
+    // not to be held up by them; main's state, which all of them wait on, is built as the start's own. Both futures are
+    // polled together until they end ([`tokio::try_join!`]), so neither holds a table's load turn while it stands still.
+    // After readiness ([`warm_studio`]) one thing at a time: it runs beside the agents' calls.
+    let beside = !st.standalone && !crate::loads::is_loop();
+    let index = async {
+        if st.standalone {
+            search::warm(store, &scope).await
+        } else {
+            search::warm_for_serving(store, &scope).await
+        }
+        .with_context(|| format!("warm search for {scope}"))
+    };
+    let (advice, extractions) = if beside {
+        let rest = async {
+            // A failure here is no answer of its own: the index step and the advice lines each read the state again.
+            let _ = store.pin(&scope, crate::MAIN).await;
+            let read = crate::loads::by("studio_warm", async {
+                let advice = warm_advice(store, &scope).await;
+                (advice, Some(warm_extractions(store, &scope).await))
+            });
+            anyhow::Ok(read.await)
+        };
+        tokio::try_join!(index, rest)?.1
     } else {
-        search::warm_for_serving(store, &scope).await
-    }
-    .with_context(|| format!("warm search for {scope}"))?;
-    let advice = warm_advice(store, &scope).await;
+        index.await?;
+        (warm_advice(store, &scope).await, None)
+    };
     unless_missing(
         &scope,
         advice.with_context(|| format!("warm advice for {scope}")),
@@ -6009,7 +6031,10 @@ async fn warm_selected(st: &State, store: &Store, scope: Scope) -> Result<Scope>
         &scope,
         sessions.with_context(|| format!("warm sessions for {scope}")),
     )?;
-    let extractions = warm_extractions(store, &scope).await;
+    let extractions = match extractions {
+        Some(read) => read,
+        None => warm_extractions(store, &scope).await,
+    };
     unless_missing(
         &scope,
         extractions.with_context(|| format!("warm extractions for {scope}")),
