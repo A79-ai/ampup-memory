@@ -20,9 +20,9 @@
 //!   - the ledger ([`Config::ledger`]): 500 files or a day, up to 100,000 files and 256 MiB ([`MAX_BYTES`]);
 //!   - every other table (facts, episodes, quotes, closures, extractions, schemas, retention, retractions, the answer
 //!     log, feedback, summaries and their requests, workspace snapshots; the directory and its snapshots,
-//!     installations, key usage, the audit log and the usage book): 200, by files alone ([`Config::tables`]), up to
-//!     `AMPUP_MEMORY_COMPACT_MAX_FILES` (20,000) and `AMPUP_MEMORY_COMPACT_MAX_BYTES` (256 MiB of data files,
-//!     [`MAX_BYTES`]: a rewrite's time grows with them). The audit log's rows are kept whole: merged, never dropped;
+//!     installations, key usage, the audit log and the usage book): 200, or 16 of a table of 8 MiB at most, by files
+//!     alone ([`Config::tables`]), up to `AMPUP_MEMORY_COMPACT_MAX_FILES` (20,000) and
+//!     `AMPUP_MEMORY_COMPACT_MAX_BYTES` (256 MiB of data files, [`MAX_BYTES`]: a rewrite's time grows with them). The audit log's rows are kept whole: merged, never dropped;
 //!   - past a ceiling it is left alone and logged (`"result":"needs_cli"`; the ledger's sets
 //!     `memstore_ledger_compaction_cli_needed`): `memstore compact-ledger` once;
 //! - a run interrupted (the server killed, the lease lost) after its swap is finished by the next night's look at
@@ -58,6 +58,9 @@ pub struct Config {
     pub on: bool,
     /// Compact once the table holds more data files than this...
     pub files: u64,
+    /// ...or more than [`SMALL_FILES`] and is no larger than this: next to nothing to rewrite, yet each server's start
+    /// and each first read of the scope reads every file. 0: never.
+    pub small_bytes: u64,
     /// ...or its last compaction is older than this (and there are files to merge). None: by files alone.
     pub every: Option<Duration>,
     /// Never in the window past this many data files: `memstore compact-ledger` once.
@@ -72,6 +75,10 @@ pub struct Config {
 /// batch at a time now (`offboard`), so the ceiling bounds how long one rewrite runs and reads back, not what it holds.
 const MAX_BYTES: u64 = 256 << 20;
 
+/// The most files a small table ([`Config::small_bytes`]) is left with. At 200, as a large one, a quiet scope kept up to
+/// 200 files of a few rows in each table for good.
+const SMALL_FILES: u64 = 16;
+
 impl Config {
     /// The ledger's. Its ceiling is a day's commits and more: every write is a ledger commit and a file, a busy
     /// deployment's day is thousands (dev: 1,200 to 6,000), and a ceiling under that (2,000, set when it was compacted
@@ -81,6 +88,7 @@ impl Config {
         Config {
             on: on(),
             files: crate::settings::fixed("ledger_compact_files", 500),
+            small_bytes: 0,
             every: Some(Duration::from_secs(24 * 3600)),
             max_files: 100_000,
             max_bytes: MAX_BYTES,
@@ -88,13 +96,15 @@ impl Config {
     }
 
     /// Every other table's, a scope's or the system's. By files alone: a rewrite of a scope's facts or episodes makes
-    /// every file new to its search indexes, which are then rebuilt, so it isn't done every night for a few files. Its
-    /// ceilings are settings (`AMPUP_MEMORY_COMPACT_MAX_FILES`, `AMPUP_MEMORY_COMPACT_MAX_BYTES`): raising them for a
-    /// night is the only way to compact a table past them ([`Target::by_hand`]).
+    /// every file new to its search indexes, which are then rebuilt, so it isn't done every night for a few files, but
+    /// for a small table's, where that is little too. Its ceilings are settings (`AMPUP_MEMORY_COMPACT_MAX_FILES`,
+    /// `AMPUP_MEMORY_COMPACT_MAX_BYTES`): raising them for a night is the only way to compact a table past them
+    /// ([`Target::by_hand`]).
     pub fn tables() -> Self {
         Config {
             on: on(),
             files: 200,
+            small_bytes: 8 << 20,
             every: None,
             max_files: crate::settings::COMPACT_MAX_FILES.get() as u64,
             max_bytes: crate::settings::COMPACT_MAX_BYTES.get(),
@@ -106,6 +116,7 @@ impl Config {
         Config {
             on: on(),
             files: 100,
+            small_bytes: 0,
             every: None,
             max_files: 20_000,
             max_bytes: MAX_BYTES,
@@ -118,6 +129,7 @@ impl Config {
         Config {
             on: on(),
             files: 200,
+            small_bytes: 0,
             every: None,
             max_files: 20_000,
             max_bytes: 64 << 20,
@@ -146,7 +158,8 @@ pub fn plan(c: &Config, s: &LedgerStatus, now_ms: i64) -> Plan {
     if s.data_files <= s.data_files_after().max(1) {
         return Plan::Nothing;
     }
-    let by_files = s.data_files > c.files;
+    let small = s.bytes <= c.small_bytes && s.data_files > SMALL_FILES;
+    let by_files = small || s.data_files > c.files;
     let by_age = c.every.is_some_and(|every| {
         s.compacted_at_ms
             .is_none_or(|at| now_ms - at > every.as_millis() as i64)
