@@ -578,13 +578,17 @@ pub(crate) fn arms_of(
 ) -> Value {
     let mut arms = [[0usize; 3]; 2];
     let none = BTreeSet::new();
-    for l in all.iter().filter(|l| keep(l)) {
-        let Read::In(arm, Some(k), s) = read(l, since, &none) else {
+    // Its kind first, which its row names: what else [`read`] takes of a session parses its verdicts.
+    let of_kind = |l: &Logged| {
+        l.session
+            .as_ref()
+            .and_then(|s| kind_of(s))
+            .is_some_and(|k| k == kind)
+    };
+    for l in all.iter().filter(|l| of_kind(l) && keep(l)) {
+        let Read::In(arm, _, s) = read(l, since, &none) else {
             continue;
         };
-        if k != kind {
-            continue;
-        }
         arms[arm][0] += 1;
         if let Some(ok) = s.ok {
             arms[arm][1] += 1;

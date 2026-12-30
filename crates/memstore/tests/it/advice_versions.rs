@@ -5,6 +5,10 @@
 //! reads the served version, each item shown by its id, and its verdict on each item counts toward that item's
 //! tally (an id it wasn't shown is dropped). A curated edit names items by id: a modified item keeps its id and its
 //! tally whatever id the editor wrote, a removed one is gone, and an added one gets an id of its own.
+//!
+//! A session's page counts the note's evidence from the sessions that had it, the same as the whole log gives, compares
+//! its situation over everyone's sessions for an admin and the reader's own for a member, and counts a deleted session
+//! in neither.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -251,6 +255,85 @@ fn item<'a>(note: &'a Value, word: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no item {word}: {note}"))
 }
 
+/// A session `who` starts that is handed the note holding `word` (asked again until one is): its id, and what it was
+/// handed.
+async fn served_session(s: &str, who: &str, word: &str) -> (String, String) {
+    let up = Instant::now();
+    loop {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            who,
+            "start_session",
+            json!({"context": "rank accounts by churn"}),
+        )
+        .await;
+        let (text, failed) = tool_text(&raw);
+        assert!(!failed, "{raw}");
+        let id = text
+            .split("session_id: ")
+            .nth(1)
+            .and_then(|t| t.split_whitespace().next())
+            .map(String::from)
+            .or_else(|| {
+                serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v["session_id"].as_str().map(String::from))
+            })
+            .unwrap_or_else(|| panic!("no session id: {text}"));
+        if text.contains(word) {
+            return (id, text);
+        }
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "never served: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// What session `id`'s page, read by `who`, says of the note `work/do-it`: its evidence, which is what the whole log
+/// gives ([`memstore::sessions::evidence`]), with `served` judged sessions it was handed in; and its situation's
+/// sessions given advice, `given`. Asked again until it says so.
+async fn effect_until(
+    store: &Store,
+    admin_url: &str,
+    (who, id): (&str, &str),
+    (served, given): (u64, u64),
+) {
+    let up = Instant::now();
+    loop {
+        let (status, body) = post(
+            admin_url,
+            who,
+            &json!({"op": "conversation", "org": "acme", "id": id}),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap_or_default();
+        let effect = &v["session"]["advice_effect"];
+        let note = effect["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|n| n["key"] == "work/do-it");
+        let whole = memstore::sessions::evidence(store, &Scope::org("acme").unwrap())
+            .await
+            .unwrap()
+            .remove("work/do-it")
+            .unwrap_or_default();
+        if note.is_some_and(|n| n["evidence"] == json!(whole) && n["evidence"]["served"] == served)
+            && effect["situation"]["advice"]["sessions"] == given
+        {
+            return;
+        }
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "not {served} served and {given} given: {status} {effect} beside {whole:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
     if !crate::own_process(
@@ -410,38 +493,7 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
     assert_eq!(status, 200, "{body}");
 
     // Bob's session is served the note, without its ids.
-    let up = Instant::now();
-    let (id, served) = loop {
-        let (_, raw) = mcp_call(
-            s,
-            "?org=acme",
-            &bob,
-            "start_session",
-            json!({"context": "rank accounts by churn"}),
-        )
-        .await;
-        let (text, failed) = tool_text(&raw);
-        assert!(!failed, "{raw}");
-        let id = text
-            .split("session_id: ")
-            .nth(1)
-            .and_then(|t| t.split_whitespace().next())
-            .map(String::from)
-            .or_else(|| {
-                serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v["session_id"].as_str().map(String::from))
-            })
-            .unwrap_or_else(|| panic!("no session id: {text}"));
-        if text.contains("OLD-FACT") {
-            break (id, text);
-        }
-        assert!(
-            up.elapsed() < Duration::from_secs(30),
-            "never served: {text}"
-        );
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    };
+    let (id, served) = served_session(s, &bob, "OLD-FACT").await;
     assert!(!served.contains("<!--i:"), "{served}");
 
     // The note changes mid-session: the fact reworded, keeping its id.
@@ -596,6 +648,18 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
     );
     assert!(!n.to_string().contains("0badc0de"), "{n}");
 
+    // A session of carol's, a member, handed the same note: its page counts bob's judged session in the note's evidence,
+    // as the whole log does, whoever reads it; in its situation, bob's for the org's admin and only her own for her.
+    admin(
+        s,
+        json!({"op": "invite", "org": "acme", "members": [{"user": "carol@acme.com"}]}),
+    )
+    .await;
+    let carol = id_token(&issuer, "carol@acme.com");
+    let (hers, _) = served_session(s, &carol, "KEEP-STEP").await;
+    effect_until(&store, &admin_url, (ADMIN_KEY, &hers), (1, 1)).await;
+    effect_until(&store, &admin_url, (&carol, &hers), (1, 0)).await;
+
     // Curated, enough new runs bring an edit by id: the step reworded keeps its id and tally (not the id the editor
     // wrote), the pitfall removed is gone, and the check added gets an id of its own.
     admin(
@@ -704,4 +768,15 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
         "{n}"
     );
     assert_eq!(check["served"], 0, "{n}");
+
+    // Bob's session deleted by alice, the org's admin: carol's page counts it no more, for the admin or for her.
+    let (status, body) = post(
+        &admin_url,
+        &id_token(&issuer, "alice@acme.com"),
+        &json!({"op": "session_delete", "org": "acme", "id": id}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    effect_until(&store, &admin_url, (ADMIN_KEY, &hers), (0, 0)).await;
+    effect_until(&store, &admin_url, (&carol, &hers), (0, 0)).await;
 }
