@@ -155,11 +155,39 @@ pub(super) fn is_id(id: &str) -> bool {
 
 impl Queue {
     pub(super) fn new(dir: PathBuf) -> Self {
-        Queue {
+        let q = Queue {
             dir,
             lock: Default::default(),
             busy: Default::default(),
+        };
+        if let Err(e) = q.clear() {
+            eprintln!(
+                "held: {} can't be cleared of unfinished writes: {e}",
+                q.dir.display()
+            );
         }
+        q
+    }
+
+    /// Where an item is written before it is put in place.
+    fn writing(&self) -> PathBuf {
+        self.dir.join(".tmp")
+    }
+
+    /// Deletes what a server that stopped while it wrote left: the directory is this one's alone. An older one wrote
+    /// beside the items.
+    fn clear(&self) -> std::io::Result<()> {
+        crate::whole_files::clear_all(&self.writing())?;
+        let Ok(files) = std::fs::read_dir(&self.dir) else {
+            return Ok(());
+        };
+        for path in files.flatten().map(|f| f.path()) {
+            let name = path.file_name().and_then(|n| n.to_str());
+            if name.is_some_and(|n| n.ends_with(".json.tmp")) {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
     }
 
     /// The setting of which apps' writes are approved automatically: none where it isn't kept or can't be read.
@@ -180,10 +208,8 @@ impl Queue {
     fn save_auto(&self, auto: &Auto) -> Result<()> {
         self.make_dir()?;
         let path = self.dir.join(AUTO_FILE);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(auto)?)
-            .with_context(|| format!("write {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))
+        crate::whole_files::put(&self.writing(), &path, &serde_json::to_vec_pretty(auto)?)
+            .with_context(|| format!("write {}", path.display()))
     }
 
     /// Marks `id` as being approved automatically: false where another approval has it.
@@ -235,11 +261,8 @@ impl Queue {
     fn write(&self, item: &Item) -> Result<()> {
         self.make_dir()?;
         let path = self.path(&item.id)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(item)?)
-            .with_context(|| format!("write {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))?;
-        Ok(())
+        crate::whole_files::put(&self.writing(), &path, &serde_json::to_vec(item)?)
+            .with_context(|| format!("write {}", path.display()))
     }
 
     fn read(path: &Path) -> Option<Item> {

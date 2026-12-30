@@ -1170,7 +1170,7 @@ impl Moved {
         })
     }
 
-    /// Where a file's bytes are written before they take its name ([`replace_file`]): in the warehouse, so on its disk.
+    /// Where a file's bytes are written before they take its name ([`crate::whole_files`]): in the warehouse, so on its disk.
     fn writing(&self) -> std::path::PathBuf {
         std::path::Path::new(self.now.trim_start_matches("file://")).join(".writing")
     }
@@ -1178,7 +1178,8 @@ impl Moved {
     /// Deletes what a write that never finished left in [`Moved::writing`].
     fn clear_writing(&self) -> iceberg::Result<()> {
         let dir = self.writing();
-        clear_writing(&dir).map_err(|e| io_error(format!("clear {}", dir.display()), e))
+        crate::whole_files::clear_all(&dir)
+            .map_err(|e| io_error(format!("clear {}", dir.display()), e))
     }
 
     fn props(&self) -> HashMap<String, String> {
@@ -1279,63 +1280,12 @@ impl StorageFactory for LocalStorageFactory {
     }
 }
 
-/// The files [`replace_file`] is writing now.
-static WRITING: LazyLock<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>> =
-    LazyLock::new(Default::default);
-
-/// Puts `bytes` at `to` in one step: written under a name of its own in `writing`, on the same disk, and renamed. A
-/// reader finds the file as it was or as it is now, whole.
-fn replace_file(
-    writing: &std::path::Path,
-    to: &std::path::Path,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    std::fs::create_dir_all(writing)?;
-    if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let part = writing.join(uuid::Uuid::new_v4().to_string());
-    WRITING.lock().unwrap().insert(part.clone());
-    let done = std::fs::write(&part, bytes).and_then(|()| {
-        #[cfg(debug_assertions)]
-        tokio::runtime::Handle::current()
-            .block_on(crate::pause_here("pause_before_rename"))
-            .map_err(std::io::Error::other)?;
-        std::fs::rename(&part, to)
-    });
-    if done.is_err() {
-        // What can't be deleted now goes with the next delete or start ([`clear_writing`]).
-        let _ = std::fs::remove_file(&part);
-    }
-    WRITING.lock().unwrap().remove(&part);
-    done
-}
-
-/// Deletes the files in `writing` that no write under way here is of: one process has a local store ([`own`]).
-fn clear_writing(writing: &std::path::Path) -> std::io::Result<()> {
-    let files = match std::fs::read_dir(writing) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        files => files?,
-    };
-    for file in files {
-        let path = file?.path();
-        if WRITING.lock().unwrap().contains(&path) {
-            continue;
-        }
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 fn io_error(what: String, e: std::io::Error) -> iceberg::Error {
     iceberg::Error::new(iceberg::ErrorKind::Unexpected, what).with_source(e)
 }
 
 /// A local store's files, each at its path under the store's directory now ([`Moved::reach`]), replaced in one step
-/// ([`replace_file`]); a path outside it is refused.
+/// ([`crate::whole_files`]); a path outside it is refused.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MovedStorage {
     moved: Moved,
@@ -1366,7 +1316,16 @@ impl Storage for MovedStorage {
         let to = std::path::PathBuf::from(path.trim_start_matches("file://"));
         let writing = self.moved.writing();
         // One step that no caller can leave halfway: a future dropped meanwhile doesn't stop it.
-        let done = tokio::task::spawn_blocking(move || replace_file(&writing, &to, &bs)).await;
+        let done = tokio::task::spawn_blocking(move || {
+            crate::whole_files::replace(&writing, &to, &bs, false, || {
+                #[cfg(debug_assertions)]
+                tokio::runtime::Handle::current()
+                    .block_on(crate::pause_here("pause_before_rename"))
+                    .map_err(std::io::Error::other)?;
+                Ok(())
+            })
+        })
+        .await;
         done.unwrap_or_else(|e| Err(std::io::Error::other(e)))
             .map_err(|e| io_error(format!("write {path}"), e))
     }

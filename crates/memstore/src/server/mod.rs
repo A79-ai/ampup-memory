@@ -945,6 +945,9 @@ pub async fn serve_with(
             )
         }));
     }
+    // Opened now, so what a write that never finished left in them goes now, not at the first model call.
+    crate::extract::cache::describe();
+    crate::search::embed_cache::describe();
     // The training log, if there is one, is swept of what the memory forgot by paths that don't know of it
     // (`crate::train_data`), every hour.
     if crate::extract::train_log::enabled() {

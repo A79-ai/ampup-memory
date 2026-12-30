@@ -37,6 +37,7 @@ use futures::StreamExt;
 use sha2::{Digest, Sha256};
 
 use super::embed::Provider;
+use crate::whole_files::Folder;
 
 /// How the engine turns a text into a vector; a change to that (pieces, averaging, normalization) gets a new one.
 const RECIPE: &str = "v2";
@@ -172,7 +173,7 @@ struct Shard {
 }
 
 struct Cache {
-    op: opendal::Operator,
+    files: Folder,
     /// `v2/<backend>-<model>-<dims>/`, under the operator's root.
     dir: String,
     dims: usize,
@@ -215,8 +216,8 @@ fn space(p: &Provider) -> String {
 
 /// An operator rooted at `location`: `gs://bucket/prefix`, `s3://bucket/prefix`, or a directory (`file://` or a
 /// path; `~/` is the home directory), made if missing. The model-call cache (`memstore::extract::cache`) lives the
-/// same way.
-pub fn operator(location: &str) -> Result<opendal::Operator> {
+/// same way ([`crate::whole_files::Folder`]). With the directory, where it is one.
+pub(crate) fn operator(location: &str) -> Result<(opendal::Operator, Option<std::path::PathBuf>)> {
     crate::platform::cloud_build_needed(location)?;
     opendal::init_default_registry();
     let bucket_and_root = |rest: &str| {
@@ -226,6 +227,7 @@ pub fn operator(location: &str) -> Result<opendal::Operator> {
             ("root".to_string(), format!("/{}", prefix.trim_matches('/'))),
         ]
     };
+    let mut dir = None;
     let (scheme, config) = if let Some(rest) = location.strip_prefix("gs://") {
         let mut config = bucket_and_root(rest);
         // A token given, as the gcp platform takes one (`gcloud auth print-access-token` on a laptop); else
@@ -243,25 +245,23 @@ pub fn operator(location: &str) -> Result<opendal::Operator> {
             None => std::path::PathBuf::from(path),
         };
         std::fs::create_dir_all(&path).with_context(|| format!("create {}", path.display()))?;
-        let root = path.canonicalize()?.display().to_string();
-        // Written beside, then renamed into place: a reader never sees half a segment.
-        let tmp = format!("{root}/.tmp");
-        (
-            "fs",
-            vec![("root".into(), root), ("atomic_write_dir".into(), tmp)],
-        )
+        let root = path.canonicalize()?;
+        let config = vec![("root".into(), root.display().to_string())];
+        dir = Some(root);
+        ("fs", config)
     };
     crate::install_crypto();
-    Ok(opendal::Operator::via_iter(scheme, config)
+    let op = opendal::Operator::via_iter(scheme, config)
         .with_context(|| format!("object store {location}"))?
-        .layer(opendal::layers::RetryLayer::new()))
+        .layer(opendal::layers::RetryLayer::new());
+    Ok((op, dir))
 }
 
 impl Cache {
     fn open(location: &str, provider: &Provider) -> Result<Cache> {
         let space = space(provider);
         Ok(Cache {
-            op: operator(location)?,
+            files: Folder::open(location)?,
             dir: format!("{RECIPE}/{space}/"),
             dims: provider.dims() as usize,
             location: format!("{}/{RECIPE}/{space}", location.trim_end_matches('/')),
@@ -358,6 +358,7 @@ impl Cache {
                 let base = HEADER + 32 * count as usize;
                 let (lo, hi) = (run[0].0 as usize, run[run.len() - 1].0 as usize + 1);
                 let b = self
+                    .files
                     .op
                     .read_with(&path)
                     .range((base + lo * width) as u64..(base + hi * width) as u64)
@@ -389,7 +390,7 @@ impl Cache {
     async fn list(&self, s: usize, shard: &mut Shard) -> Result<()> {
         let started = Instant::now();
         let prefix = format!("{}{s:x}/", self.dir);
-        let entries = match self.op.list(&prefix).await {
+        let entries = match self.files.op.list(&prefix).await {
             Ok(e) => e,
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e).context(format!("list {prefix}")),
@@ -406,6 +407,7 @@ impl Cache {
         let tables: Vec<_> = futures::stream::iter(new)
             .map(|(path, count)| async move {
                 let r = self
+                    .files
                     .op
                     .read_with(&path)
                     .range(0..(HEADER + 32 * count as usize) as u64)
@@ -504,18 +506,7 @@ impl Cache {
 
     /// Writes a segment unless it is there already (the same entries, written by another process).
     async fn write(&self, path: &str, b: Vec<u8>) -> Result<()> {
-        let w = self.op.write_with(path, b);
-        let r = if self.op.info().full_capability().write_with_if_not_exists {
-            w.if_not_exists(true).await
-        } else {
-            w.await
-        };
-        match r {
-            Err(e) if e.kind() != opendal::ErrorKind::ConditionNotMatch => {
-                Err(e).context(format!("write {path}"))
-            }
-            _ => Ok(()),
-        }
+        self.files.put(path, b, false).await
     }
 
     fn touch(&self, s: usize, entries: usize) {

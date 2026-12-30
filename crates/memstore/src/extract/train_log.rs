@@ -60,7 +60,7 @@ const WRITE_SECS: u64 = 5;
 const BY: &str = "_by";
 
 struct Sink {
-    op: opendal::Operator,
+    files: crate::whole_files::Folder,
     location: String,
     warned: AtomicBool,
 }
@@ -70,11 +70,11 @@ static SINK: LazyLock<Option<Sink>> = LazyLock::new(|| {
     if location.eq_ignore_ascii_case("off") {
         return None;
     }
-    match crate::search::embed_cache::operator(&location) {
-        Ok(op) => {
+    match crate::whole_files::Folder::open(&location) {
+        Ok(files) => {
             eprintln!("training log: {location}/{RECIPE}");
             Some(Sink {
-                op,
+                files,
                 location,
                 warned: AtomicBool::new(false),
             })
@@ -89,18 +89,12 @@ static SINK: LazyLock<Option<Sink>> = LazyLock::new(|| {
 impl Sink {
     /// Whether the object is there now: written, or already (a record is immutable).
     async fn put(&self, path: &str, body: Vec<u8>) -> bool {
-        let w = self.op.write_with(path, body);
         // A record is immutable: where one exists the request was logged before.
-        let w = if self.op.info().full_capability().write_with_if_not_exists {
-            w.if_not_exists(true)
-        } else {
-            w
-        };
-        let r = tokio::time::timeout(std::time::Duration::from_secs(WRITE_SECS), w).await;
+        let put = self.files.put(path, body, false);
+        let r = tokio::time::timeout(std::time::Duration::from_secs(WRITE_SECS), put).await;
         let err = match r {
-            Ok(Ok(_)) => return true,
-            Ok(Err(e)) if e.kind() == opendal::ErrorKind::ConditionNotMatch => return true,
-            Ok(Err(e)) => e.to_string(),
+            Ok(Ok(())) => return true,
+            Ok(Err(e)) => format!("{e:#}"),
             Err(_) => format!("no answer in {WRITE_SECS}s"),
         };
         if !self.warned.swap(true, Ordering::Relaxed) {
@@ -111,6 +105,13 @@ impl Sink {
         }
         false
     }
+}
+
+/// Deletes what writes that never finished left in the log ([`crate::whole_files::Folder::clear`]): with each sweep,
+/// and with each purge, which can't tell whose it is and takes all of it.
+pub async fn clear() -> Result<()> {
+    sink()?.files.clear().await;
+    Ok(())
 }
 
 /// Whether calls are being logged.
@@ -525,7 +526,7 @@ pub(crate) async fn replayed(backend: &str, model: &str, body: &str) -> Option<S
     let org = ctx.0.org.as_deref()?;
     let id = id_of(&ctx.0.scope, backend, model, body);
     let at = key(org, ctx.0.role, &id, "record.json");
-    let read = sink.op.read(&at);
+    let read = sink.files.op.read(&at);
     let b = tokio::time::timeout(std::time::Duration::from_secs(WRITE_SECS), read)
         .await
         .ok()?;
@@ -713,7 +714,7 @@ async fn said_marked(
     if matches!(forgot, Ok(false)) {
         return Ok(Some(at));
     }
-    if let Err(e) = sink.op.delete(&at).await {
+    if let Err(e) = sink.files.remove(&at).await {
         eprintln!("training log: the marker of a call that isn't kept was not removed: {e:#}");
     }
     forgot.map(|_| None)
@@ -722,9 +723,9 @@ async fn said_marked(
 /// Whether the markers of call `id`, written since, are all there still: the call is removed where one isn't.
 async fn still_marked(sink: &Sink, marked: &[String], org: &str, role: &str, id: &str) -> bool {
     for at in marked {
-        if !matches!(sink.op.exists(at).await, Ok(true)) {
+        if !matches!(sink.files.op.exists(at).await, Ok(true)) {
             let dir = key(org, role, id, "");
-            if let Err(e) = sink.op.delete_with(&dir).recursive(true).await {
+            if let Err(e) = sink.files.remove_dir(&dir).await {
                 eprintln!(
                     "training log: a call whose marker is gone, or can't be looked up, was not removed: {e:#}"
                 );
@@ -761,6 +762,7 @@ fn sink() -> Result<&'static Sink> {
 async fn list(sink: &Sink, prefix: &str) -> Result<Vec<String>> {
     let mut out = vec![];
     let mut it = sink
+        .files
         .op
         .lister_with(prefix)
         .recursive(true)
@@ -791,6 +793,7 @@ pub async fn markers(org: Option<&str>) -> Result<Markers> {
             let top = format!("{RECIPE}/");
             let mut orgs = vec![];
             let mut it = sink
+                .files
                 .op
                 .lister_with(&top)
                 .await
@@ -841,6 +844,7 @@ impl Markers {
                 let prefix = format!("{RECIPE}/{org}/{BY}/");
                 let it = self
                     .sink
+                    .files
                     .op
                     .lister_with(&prefix)
                     .recursive(true)
@@ -869,7 +873,7 @@ impl Markers {
             let body: Value = match md5.and_then(|m| self.bodies.get(m)) {
                 Some(said) => said.clone(),
                 None => {
-                    let read = self.sink.op.read(path).await;
+                    let read = self.sink.files.op.read(path).await;
                     crate::loads::read_as(
                         "training log markers",
                         read.as_ref().map_or(0, |b| b.len()),
@@ -942,18 +946,18 @@ pub async fn purge_call(m: &Marker) -> Result<()> {
         &m.call[..2.min(m.call.len())],
         m.call
     );
-    sink.op.delete_with(&dir).recursive(true).await?;
+    sink.files.remove_dir(&dir).await?;
     #[cfg(debug_assertions)]
     held("purge").await;
-    sink.op.delete(&m.path()).await?;
+    sink.files.remove(&m.path()).await?;
     // Again, for a record put since: one put after this finds its marker gone ([`record`]).
-    sink.op.delete_with(&dir).recursive(true).await?;
+    sink.files.remove_dir(&dir).await?;
     Ok(())
 }
 
 /// Whether the call a marker names still has its record.
 pub async fn call_exists(m: &Marker) -> Result<bool> {
-    Ok(sink()?.op.exists(&m.record()).await?)
+    Ok(sink()?.files.op.exists(&m.record()).await?)
 }
 
 /// Who could read what a call showed when it was made, by its record's `refs`: the ACL, or the audience a dream's call
@@ -968,7 +972,7 @@ pub fn readers(refs: &Value) -> Option<Vec<String>> {
 
 /// [`readers`] of the call the marker `m` names, read from its record: for a marker that says nobody.
 pub async fn call_readers(m: &Marker) -> Result<Vec<String>> {
-    let body = sink()?.op.read(&m.record()).await?.to_vec();
+    let body = sink()?.files.op.read(&m.record()).await?.to_vec();
     let record: Value = serde_json::from_slice(&body)?;
     readers(&record["refs"])
         .ok_or_else(|| anyhow::anyhow!("its record doesn't say who could read it"))
@@ -1004,6 +1008,7 @@ impl Records {
             let prefix = format!("{RECIPE}/{}/{}/", m.org, m.role);
             let mut calls = Listed::default();
             let mut it = sink()?
+                .files
                 .op
                 .lister_with(&prefix)
                 .recursive(true)
@@ -1034,7 +1039,7 @@ impl Records {
         let role = (m.org.clone(), m.role.clone());
         let left = (self.0.get(&role)).is_none_or(|l| l.left.contains(&hash(&m.call)));
         if !left {
-            sink()?.op.delete(&m.path()).await?;
+            sink()?.files.remove(&m.path()).await?;
             #[cfg(debug_assertions)]
             held("purge").await;
             // One put after this finds its marker gone ([`record`]).
@@ -1069,7 +1074,7 @@ impl SessionMarks {
             self.0.insert(key.clone(), marked);
         }
         // One not listed may have been marked since.
-        Ok(self.0[&key].contains(&hash(&at)) || sink.op.exists(&at).await?)
+        Ok(self.0[&key].contains(&hash(&at)) || sink.files.op.exists(&at).await?)
     }
 }
 
@@ -1083,6 +1088,7 @@ pub async fn purge_ref(scope: &Scope, kind: &str, id: &str) -> Result<usize> {
         return Ok(0);
     };
     let sink = sink()?;
+    sink.files.clear().await;
     let prefix = format!(
         "{RECIPE}/{org}/{BY}/{}/{kind}/{id}/",
         scope_dir(&scope.to_string())
@@ -1120,6 +1126,7 @@ pub async fn purge_scope(scope: &Scope) -> Result<usize> {
     };
     let sink = sink()?;
     queue::retire(|s| s == scope).await;
+    sink.files.clear().await;
     let prefix = format!("{RECIPE}/{org}/{BY}/{}/", scope_dir(&scope.to_string()));
     let mut n = 0;
     for path in list(sink, &prefix).await? {
@@ -1155,11 +1162,9 @@ pub async fn purge_org(org: &str) -> Result<()> {
     }
     crate::check_name("org", org)?;
     queue::retire(|s| s.org_name() == Some(org)).await;
-    sink()?
-        .op
-        .delete_with(&format!("{RECIPE}/{org}/"))
-        .recursive(true)
-        .await?;
+    let files = &sink()?.files;
+    files.clear().await;
+    files.remove_dir(&format!("{RECIPE}/{org}/")).await?;
     Ok(())
 }
 
@@ -1186,7 +1191,7 @@ pub async fn calls(scope: &Scope) -> Result<Vec<Logged>> {
         if p.len() != 6 || p[2] == BY {
             continue;
         }
-        let read = sink.op.read(&path).await;
+        let read = sink.files.op.read(&path).await;
         crate::loads::read_as("training log calls", read.as_ref().map_or(0, |b| b.len()));
         let Ok(b) = read else {
             continue;
