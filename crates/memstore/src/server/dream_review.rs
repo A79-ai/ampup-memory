@@ -751,7 +751,7 @@ fn records_of(
         .collect();
     records.sort_by_key(|e| std::cmp::Reverse(e.recorded_at.unwrap_or_default()));
     // The newest `cap`, and past it only the records still waiting: each is one a person may still apply or dismiss,
-    // and that applies on its own once it has waited long enough ([`apply_waited`]), so none is hidden from either
+    // and most apply on their own once they have waited long enough ([`apply_waited`]), so none is hidden from either
     // however many decisions came after it. Of each document, its newest version only, whether the cap keeps it or
     // not: an older one was released (what it rested on went) before this was decided.
     let (mut n, mut capped) = (0, false);
@@ -2018,7 +2018,8 @@ async fn act(
 /// person holds, recorded as the review's `by` and as the commits' actor.
 pub const AUTO_BY: &str = "memstore:dream-wait";
 
-/// How long a decision the model was unsure of waits for a person before it applies on its own
+/// How long a decision the model was unsure of waits for a person before it applies on its own, but for a change to a
+/// task note, which never does
 /// (`AMPUP_MEMORY_DREAM_WAIT_DAYS`, default 7 days; `0` or `off`: it waits for a person however long).
 pub fn waited_days() -> Option<u64> {
     Some(crate::settings::DREAM_WAIT_DAYS.get()).filter(|n| *n > 0)
@@ -2083,7 +2084,8 @@ async fn record_waited(store: &Store, scope: &Scope, applied: usize) -> Result<(
 }
 
 /// Applies each decision of `scope` that has waited for a person at least `days` (its record's `at`) with no one
-/// applying or dismissing it: silence is a yes. Each is applied as a person's Apply is, its review recorded under
+/// applying or dismissing it: silence is a yes. Not a change to a task note ([`crate::dream_notes`]), which waits for a
+/// person however long. Each is applied as a person's Apply is, its review recorded under
 /// [`AUTO_BY`] with `auto` and the days it waited, so Review shows it and anyone may still undo it. One whose facts
 /// its audience may no longer read, or whose audience reads it only once the owners of what it rests on approve, is
 /// left waiting (the release, or those owners, settle it), as a person's Apply would be refused. Returns how many
@@ -2127,6 +2129,8 @@ pub async fn apply_waited_by(
             .decisions
             .iter()
             .filter(|d| d.status == Status::Waiting && d.at <= cutoff && d.allows(Action::Apply))
+            // Which of a task note's items is right is a person's to say, however long it takes.
+            .filter(|d| d.kind != "task")
             // One a person dismissed whose record still waits (what took it from them failed) is theirs to dismiss.
             .filter(|d| !d.review.as_ref().is_some_and(|r| r["action"] == "dismiss"))
         {

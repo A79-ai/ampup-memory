@@ -13,10 +13,10 @@
 //!    (`apply_dream_decision`, [`apply_own`]) writes the merged or rewritten note as theirs and takes the old ones out
 //!    of what they are handed (their ACL to no one, kept, restorable); undoing it puts them back.
 //! 2. **The team's task notes.** One call per batch of notes, with the standing rules. An item that says again what
-//!    another item of its note says, or that a standing rule says not to do, comes out at once (every agent is
-//!    handed the rules, so the rule wins): the note is written as a new version, and the decision is recorded applied
-//!    under [`TASK`], with Undo, which writes the version before back. Two items of one note that can't both be
-//!    followed wait for a person: which is right is theirs to say.
+//!    another item of its note says comes out at once, as it loses nothing: the note is written as a new version, and
+//!    the decision is recorded applied under [`TASK`], with Undo, which writes the version before back. An item that a
+//!    standing rule says not to do, and two items of one note that can't both be followed, wait for a person however
+//!    long: which is right is theirs to say.
 //!
 //! **Words.** A note it writes in place of others uses only words of the notes it replaces ([`own_words`]), and an
 //! item it rewrites only words of its note and the rules: a suggestion never brings in a detail of its own.
