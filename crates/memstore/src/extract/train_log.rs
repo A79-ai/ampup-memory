@@ -918,6 +918,17 @@ impl Marker {
             self.call
         )
     }
+
+    fn path(&self) -> String {
+        marker(
+            &self.org,
+            &self.scope.to_string(),
+            &self.kind,
+            &self.id,
+            &self.role,
+            &self.call,
+        )
+    }
 }
 
 /// Removes a call: its directory (record and outcomes) and the marker `m`. The call's other markers, under what else it
@@ -934,16 +945,7 @@ pub async fn purge_call(m: &Marker) -> Result<()> {
     sink.op.delete_with(&dir).recursive(true).await?;
     #[cfg(debug_assertions)]
     held("purge").await;
-    sink.op
-        .delete(&marker(
-            &m.org,
-            &m.scope.to_string(),
-            &m.kind,
-            &m.id,
-            &m.role,
-            &m.call,
-        ))
-        .await?;
+    sink.op.delete(&m.path()).await?;
     // Again, for a record put since: one put after this finds its marker gone ([`record`]).
     sink.op.delete_with(&dir).recursive(true).await?;
     Ok(())
@@ -983,7 +985,15 @@ fn hash(path: &str) -> u64 {
 /// The calls that have their record, each role's listed once, for a pass over many markers: a call has as many markers
 /// as things it read, and asking the store about each is a request a marker.
 #[derive(Default)]
-pub struct Records(std::collections::HashMap<(String, String), std::collections::HashSet<u64>>);
+pub struct Records(std::collections::HashMap<(String, String), Listed>);
+
+/// A role's calls as they were listed, by the hash of their ids.
+#[derive(Default)]
+struct Listed {
+    recorded: std::collections::HashSet<u64>,
+    /// Those with other files and no record: an outcome written after its call was removed.
+    left: std::collections::HashSet<u64>,
+}
 
 impl Records {
     /// [`call_exists`], by the listing. One removed since it was listed is said to be there: its marker goes at the next
@@ -992,7 +1002,7 @@ impl Records {
         let role = (m.org.clone(), m.role.clone());
         if !self.0.contains_key(&role) {
             let prefix = format!("{RECIPE}/{}/{}/", m.org, m.role);
-            let mut calls = std::collections::HashSet::new();
+            let mut calls = Listed::default();
             let mut it = sink()?
                 .op
                 .lister_with(&prefix)
@@ -1000,15 +1010,39 @@ impl Records {
                 .await
                 .with_context(|| format!("list {prefix}"))?;
             while let Some(e) = it.try_next().await? {
-                // v1/<org>/<role>/<first byte>/<call>/record.json
-                if let Some(call) = e.path().strip_suffix("/record.json") {
-                    calls.insert(hash(call.rsplit('/').next().unwrap_or_default()));
+                // v1/<org>/<role>/<first byte>/<call>/<file>
+                let p: Vec<&str> = e.path().split('/').collect();
+                if p.len() != 6 || !e.metadata().is_file() {
+                    continue;
                 }
+                match p[5] {
+                    "record.json" => calls.recorded.insert(hash(p[4])),
+                    _ => calls.left.insert(hash(p[4])),
+                };
             }
+            calls.left.retain(|c| !calls.recorded.contains(c));
             self.0.insert(role.clone(), calls);
         }
         // One not listed may have been recorded since.
-        Ok(self.0[&role].contains(&hash(&m.call)) || call_exists(m).await?)
+        Ok(self.0[&role].recorded.contains(&hash(&m.call)) || call_exists(m).await?)
+    }
+
+    /// Removes the marker `m` of a call [`Records::holds`] found no record of. [`purge_call`] lists the call's directory
+    /// twice, and a removed call leaves a marker under each thing it read: only a directory listed with files in it, or
+    /// recorded in since, is gone over.
+    pub async fn purge_marker(&self, m: &Marker) -> Result<()> {
+        let role = (m.org.clone(), m.role.clone());
+        let left = (self.0.get(&role)).is_none_or(|l| l.left.contains(&hash(&m.call)));
+        if !left {
+            sink()?.op.delete(&m.path()).await?;
+            #[cfg(debug_assertions)]
+            held("purge").await;
+            // One put after this finds its marker gone ([`record`]).
+            if !call_exists(m).await? {
+                return Ok(());
+            }
+        }
+        purge_call(m).await
     }
 }
 
