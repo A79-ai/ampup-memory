@@ -6185,17 +6185,36 @@ fn delete_row(actor: &str, org: Option<&str>, incarnation: Option<i64>) -> crate
     }
 }
 
+/// How a [`clear_org`] ended.
+pub struct Clear {
+    /// Whether it began: its `org.cleared` is in the directory's log, or may be, as the store didn't say. One that
+    /// didn't changed nothing.
+    pub begun: bool,
+    pub done: Result<Value>,
+}
+
 /// `clear_org`: empty `org`'s memory and keep the org. Every namespace of it and its teams goes with its search
 /// indexes, and its ledger rows with it: every episode, fact, session, note, piece of advice and lesson. Its members,
 /// teams, keys and settings stay in the directory, so the same people sign in to an empty memory (a rehearsal org
 /// cleared between runs, a trial org started over). The operator's alone, with the org's name in `confirm`, as a
 /// delete is. For an org nobody is using while it runs: what is written to it meanwhile may outlive the clear.
 /// Recorded in the org's audit. Run again, it clears what is there then.
-pub async fn clear_org(
+///
+/// One at a time, and never beside a delete of the org or a late write being taken back ([`Store::take_late`]): it
+/// waits its turn as a delete does ([`finish_org_delete`]). An org deleted meanwhile, or made again under the name,
+/// is not cleared.
+pub async fn clear_org(store: &Store, actor: &Actor, org: &str, confirm: Option<&str>) -> Clear {
+    let mut begun = false;
+    let done = clear_in_turn(store, actor, org, confirm, &mut begun).await;
+    Clear { begun, done }
+}
+
+async fn clear_in_turn(
     store: &Store,
     actor: &Actor,
     org: &str,
     confirm: Option<&str>,
+    begun: &mut bool,
 ) -> Result<Value> {
     if !actor.superuser {
         return Err(refused(format!(
@@ -6217,27 +6236,70 @@ pub async fn clear_org(
     }
     // Another cell's org: refused here, never cleared halfway from a server that doesn't hold it.
     crate::cell::check_org(org)?;
-    let dir = Directory::load(store).await?;
+    // As it is now: by an older copy, an org made again before this was asked would look made again since.
+    let dir = Directory::fresh(store).await?;
     let Some(entry) = dir.orgs.get(org) else {
         return Err(refused(format!("no org {org}")));
     };
-    let teams: Vec<String> = entry.teams.keys().cloned().collect();
+    let made = entry.created_at;
     // Before anything changes: a catalog that can't rewrite the ledger would leave the clear halfway.
     store.check_rewrites().await?;
+    let deadline = chrono::Utc::now() + crate::team_purge::ASKED_WAIT;
+    let turn = match Turn::acquire(store, &format!("purge:{}", Scope::org(org)?), deadline).await {
+        Ok(t) => Some(t),
+        Err(e) if e.is::<Unavailable>() => None,
+        Err(e) if e.is::<Fenced>() => return Err(e),
+        Err(e) => {
+            return Err(e.context(Busy(format!(
+                "the memory of org {org} is being deleted or cleared by another request: nothing cleared, try again \
+                 in a minute"
+            ))));
+        }
+    };
+    let held = turn
+        .as_ref()
+        .map_or_else(|| store.clone(), |t| t.store(store));
+    let done = clear_held(&held, actor, org, made, begun).await;
+    if let Some(t) = turn {
+        t.finish().await;
+    }
+    done
+}
+
+/// [`clear_org`], its turn taken, of the org of this name made at `made`.
+async fn clear_held(
+    store: &Store,
+    actor: &Actor,
+    org: &str,
+    made: i64,
+    begun: &mut bool,
+) -> Result<Value> {
     // First, in the directory: from now on nothing asked or written before it is the org's, so a slow writer that
     // read it before the purge (a keep, a note's facts, a session held on a server) writes none of it after.
     let me = actor.user.clone();
-    store
-        .append_directory_with(|dir| match dir.orgs.contains_key(org) {
-            // A new op: written at the version an engine from before it stops at, rather than skipping it.
-            true => {
+    let teams = std::sync::Mutex::new(None);
+    let said = store
+        .append_directory_with(|dir| match dir.orgs.get(org) {
+            Some(o) if o.created_at == made => {
+                *teams.lock().unwrap() = Some(o.teams.keys().cloned().collect::<Vec<_>>());
+                // A new op: written at the version an engine from before it stops at, rather than skipping it.
                 let mut e = Event::new(&me, "org.cleared", org);
                 e.version = crate::people::directory::OPS_VERSION;
                 Ok(vec![e])
             }
-            false => Err(refused(format!("no org {org}"))),
+            Some(_) => Err(refused(format!(
+                "org {org} was deleted and made again while the clear waited: nothing cleared"
+            ))),
+            None => Err(refused(format!("no org {org}"))),
         })
-        .await?;
+        .await;
+    let teams = teams.into_inner().unwrap();
+    *begun = match &said {
+        Ok(_) => true,
+        Err(e) => teams.is_some() && crate::may_have_landed(e),
+    };
+    said?;
+    let teams = teams.unwrap_or_default();
     let purged = purge_memory(store, org).await;
     let row = delete_row(&actor.user, Some(org), None);
     let what = format!("clear org {org}");

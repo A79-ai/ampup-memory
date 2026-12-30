@@ -4575,6 +4575,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         Some("initech"),
     )
     .await
+    .done
     .unwrap();
     memstore::sessions::flush().await.unwrap();
     let activity = admin(s, json!({"op": "activity", "org": "initech"})).await;
@@ -15400,4 +15401,99 @@ async fn a_forgotten_sentence_is_in_no_part_of_a_search_answer() {
             assert!(said.contains("xqkepta"), "{a:?}: {said}");
         }
     }
+}
+
+/// A clear waits while something else deletes or takes back the org's memory, and empties it after. One that never began
+/// leaves all as it was, the training log too: the directory couldn't be read, or the org was made again as it waited,
+/// which asked again is no reason to refuse. One that stops partway has taken the org's calls out of that log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clear_waits_its_turn_and_one_that_never_began_changes_nothing() {
+    if !crate::own_process(
+        "offboarding::a_clear_waits_its_turn_and_one_that_never_began_changes_nothing",
+    ) {
+        return;
+    }
+    let (dir, log) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", log.path());
+        std::env::set_var("AMPUP_MEMORY_LLM", "off");
+        // The server's copy of the directory is as old as what last read it.
+        std::env::set_var("AMPUP_MEMORY_MAX_STALENESS_MS", "600000");
+    }
+    let store = crate::local_store(dir.path()).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let served = DemoteMidForget::on(store.catalog());
+    let issuer = start_idp().await;
+    let url = servers(&store, &issuer, vec![served.clone()])
+        .await
+        .remove(0);
+    let call = |org: &str| {
+        let calls = log.path().join("v1");
+        calls.join(org).join("a-call")
+    };
+    let clear = async |org: &str| {
+        let body = json!({"op": "clear_org", "org": org, "confirm": org});
+        admin_as(&url, ADMIN_KEY, body).await
+    };
+    let note = |org: &str| !files_with(dir.path(), &format!("xq{org}")).is_empty();
+    for org in ["acme", "beta", "gamma", "delta"] {
+        let make = json!({"op": "create_org", "org": org, "admin": "alice@acme.com"});
+        admin(&url, make).await;
+        let body = format!("xq{org} note");
+        let one = memstore::Episode::new("notes", body.as_bytes(), &["*"]);
+        let scope = Scope::org(org).unwrap();
+        store.commit(&scope, "alice", &[one], &[]).await.unwrap();
+        std::fs::create_dir_all(call(org).parent().unwrap()).unwrap();
+        std::fs::write(call(org), "a call").unwrap();
+    }
+
+    let system = NamespaceIdent::new(memstore::SYSTEM_NS.into());
+    let directory = TableIdent::new(system, memstore::DIRECTORY.into());
+    *served.fails.lock().unwrap() = Some(directory);
+    let (status, said) = clear("gamma").await;
+    *served.fails.lock().unwrap() = None;
+    assert_ne!(status, 200, "{said}");
+    assert!(note("gamma") && call("gamma").exists(), "{said}");
+
+    *served.refuses.lock().unwrap() = Some(NamespaceIdent::new("memory_org_delta".into()));
+    let (status, said) = clear("delta").await;
+    assert_ne!(status, 200, "{said}");
+    assert!(!call("delta").exists(), "it stopped partway: {said}");
+
+    let mut turns = vec![];
+    for org in ["acme", "beta"] {
+        let key = format!("purge:{}", Scope::org(org).unwrap());
+        let deadline = chrono::Utc::now() + Duration::from_secs(30);
+        let turn = memstore::writer::Turn::acquire(&store, &key, deadline).await;
+        turns.push(turn.unwrap());
+    }
+    let again = async || {
+        let again = ["org.delete", "org.purged", "org.create"];
+        let again = again.map(|op| Event::new("svc:platform", op, "beta"));
+        store.append_directory(&again).await.unwrap();
+    };
+    let meanwhile = async {
+        // Long enough for both to have read the directory: nothing says when they have.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let now = Directory::fresh(&store).await.unwrap();
+        for org in ["acme", "beta"] {
+            assert_eq!(now.orgs[org].cleared_at, 0, "{org}: it waits");
+            assert!(note(org), "{org}");
+        }
+        again().await;
+        for turn in turns {
+            turn.finish().await;
+        }
+    };
+    let (acme, beta, ()) = tokio::join!(clear("acme"), clear("beta"), meanwhile);
+    assert_eq!(acme.0, 200, "{}", acme.1);
+    assert!(!note("acme") && !call("acme").exists());
+    assert_eq!(beta.0, 403, "{}", beta.1);
+    assert!(note("beta") && call("beta").exists(), "the new org's");
+    // Made again once more before it is asked, not since.
+    again().await;
+    let (status, said) = clear("beta").await;
+    assert_eq!(status, 200, "{said}");
+    assert!(!note("beta") && !call("beta").exists());
 }
