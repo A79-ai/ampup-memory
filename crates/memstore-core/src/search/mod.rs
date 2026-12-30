@@ -25,6 +25,7 @@ pub mod rerank;
 pub mod rows;
 pub mod turns;
 pub mod when;
+mod whole;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -908,6 +909,7 @@ pub async fn record_coverage(
             let params = WriteParams {
                 mode: WriteMode::Create,
                 session: Some(session()),
+                store_params: Some(whole::params()),
                 ..Default::default()
             };
             Dataset::write(reader, uri.as_str(), Some(params)).await?;
@@ -2108,7 +2110,7 @@ async fn count_reads(ds: &Dataset) {
 }
 
 /// The read requests of the search indexes' files since last asked, and their bytes, as Lance counts them (a listing
-/// is one).
+/// is one), less those answered from a copy of the file ([`whole`]).
 pub(crate) fn index_reads() -> (u64, u64) {
     let mut stores = STORES.lock().unwrap();
     // Asked before its counter is read: a store that closes in between is read once more next time.
@@ -2117,7 +2119,11 @@ pub(crate) fn index_reads() -> (u64, u64) {
     let read = read.fold((0, 0), |(n, bytes), r| (n + r.0, bytes + r.1));
     let mut open = open.into_iter();
     stores.retain(|_| open.next().unwrap_or(true));
-    read
+    let saved = whole::saved();
+    (
+        read.0.saturating_add_signed(-saved.0),
+        read.1.saturating_add_signed(-saved.1),
+    )
 }
 
 static SESSION: std::sync::LazyLock<std::sync::RwLock<Arc<lance::session::Session>>> =
@@ -2420,6 +2426,7 @@ fn new_caches() {
 /// from 0.4 to 1.2 GB in six hours with nothing evicted). It only ever drops what is held: no read is answered from
 /// it. The bytes the two caches held before, as they count them.
 pub async fn clear_lance_caches() -> usize {
+    whole::forget();
     let session = session();
     let index = INDEX_CACHE.read().unwrap().clone();
     let metadata = session.file_metadata_cache();
@@ -2521,7 +2528,9 @@ pub(crate) async fn open_ds(uri: &str) -> lance::Result<Dataset> {
 /// [`open_ds`] at `version`, read straight from that version's manifest: not the newest one's, then this one's.
 async fn open_ds_at(uri: &str, version: Option<u64>) -> lance::Result<Dataset> {
     crate::cell::check_uri(uri).map_err(|e| lance::Error::invalid_input_source(Box::new(e)))?;
-    let b = lance::dataset::builder::DatasetBuilder::from_uri(uri).with_session(session());
+    let b = lance::dataset::builder::DatasetBuilder::from_uri(uri)
+        .with_session(session())
+        .with_store_params(whole::params());
     let ds = match version {
         Some(v) => b.with_version(v),
         None => b,
@@ -2637,6 +2646,7 @@ pub(crate) async fn append_rows(
                     let params = WriteParams {
                         mode: WriteMode::Create,
                         session: Some(session()),
+                        store_params: Some(whole::params()),
                         ..Default::default()
                     };
                     let reader = RecordBatchIterator::new(reader, given_id(&schema));
@@ -7969,6 +7979,7 @@ fn forget_cached() {
     rows::clear_flat();
     passages::forget_open("");
     turns::let_go(|_| true);
+    whole::forget();
     new_caches();
 }
 
