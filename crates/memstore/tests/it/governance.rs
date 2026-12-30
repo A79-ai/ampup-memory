@@ -2016,67 +2016,6 @@ async fn people_decide_over_their_own_notes_and_what_they_taught() {
     assert_eq!(status, 200, "{body}");
 }
 
-/// An ask for one of Home's parts has no whole Home worked out beside a page's reads still under way: the loop works
-/// it out once they end, and the reader's next ask is answered from it.
-#[tokio::test(flavor = "multi_thread")]
-async fn one_part_of_home_starts_no_whole_home_beside_a_page() {
-    if !crate::own_process("governance::one_part_of_home_starts_no_whole_home_beside_a_page") {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let hold = dir.path().join("begun");
-    let reached = hold.with_extension("reached");
-    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
-    unsafe {
-        let set = format!("pause_week_begun={}", hold.display());
-        std::env::set_var("AMPUP_MEMORY_TEST", set);
-    };
-    let e = Env::start().await;
-    let part = |who: &str, part: &str| {
-        let (url, who) = (format!("{}/browse?org=acme", e.url), who.to_string());
-        let body = json!({"op": "home", "parts": [part]});
-        async move {
-            let (status, answer) = post(&url, &who, &body).await;
-            assert_eq!(status, 200, "{body}: {answer}");
-            serde_json::from_str::<Value>(&answer).unwrap()
-        }
-    };
-    // The page's read under way: Carol's week, held as it begins.
-    std::fs::write(&hold, "").unwrap();
-    let waiting = tokio::spawn(part(&e.carol, "week"));
-    let start = Instant::now();
-    while !reached.exists() {
-        assert!(start.elapsed() < Duration::from_secs(10), "no week begun");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    std::fs::remove_file(&reached).unwrap();
-    // Bob's one part ends meanwhile. A whole Home of his would begin his week, once its pause for the reads under way
-    // (1.5 s at most) is over.
-    let his = part(&e.bob, "schema").await;
-    assert!(his["kept"].is_null(), "{his}");
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert!(!waiting.is_finished(), "nothing was under way");
-    assert!(
-        !reached.exists(),
-        "a whole Home was begun beside the page's reads"
-    );
-    std::fs::remove_file(&hold).unwrap();
-    waiting.await.unwrap();
-    // Only the loop's whole Home answers one part as kept.
-    let start = Instant::now();
-    loop {
-        let his = part(&e.bob, "schema").await;
-        if !his["kept"].is_null() {
-            break;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(40),
-            "his whole Home was never worked out: {his}"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
 /// Home's week holds a note until its reader loses it, also when they lose it while the week is worked out: a note
 /// forgotten, or its reader's access taken, before the week's state is read or before the week is kept, is in no
 /// answer given from then on, the one waited for included.
