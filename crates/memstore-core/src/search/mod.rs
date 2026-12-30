@@ -2126,6 +2126,12 @@ pub(crate) fn index_reads() -> (u64, u64) {
     )
 }
 
+/// [`index_reads`] by index part and kind of file, the most first ([`whole::by_file`]); none of an index on a local
+/// path, whose files Lance opens itself.
+pub(crate) fn index_reads_by_file() -> Vec<(String, u64)> {
+    whole::by_file()
+}
+
 static SESSION: std::sync::LazyLock<std::sync::RwLock<Arc<lance::session::Session>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(new_session()));
 

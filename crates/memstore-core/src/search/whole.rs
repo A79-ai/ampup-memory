@@ -58,6 +58,43 @@ static FILES: LazyLock<Mutex<Files>> = LazyLock::new(Default::default);
 /// Requests (and bytes) the stores counted that object storage didn't get, since [`saved`] was last asked.
 static SAVED: (AtomicI64, AtomicI64) = (AtomicI64::new(0), AtomicI64::new(0));
 
+/// The read requests sent to object storage since [`by_file`] was last asked, by index part and kind of file.
+static SENT: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
+
+/// What a file of an index is to the count of reads: its dataset, and a segment's file by its name (a keyword index's
+/// `part_7_docs.lance` as `part_docs`), any other by its folder (`data`, `_versions`).
+fn kind(at: &Path) -> String {
+    let parts: Vec<_> = at.parts().collect();
+    let parts: Vec<&str> = parts.iter().map(|p| p.as_ref()).collect();
+    let (file, dirs) = parts.split_last().unwrap_or((&"", &[]));
+    let set = dirs.iter().rposition(|p| p.ends_with(".lance"));
+    let name = set.map_or("other", |i| dirs[i].trim_end_matches(".lance"));
+    let what = match set.and_then(|i| dirs.get(i + 1)) {
+        Some(&"_indices") => file
+            .trim_end_matches(".lance")
+            .split('_')
+            .filter(|w| w.parse::<u64>().is_err())
+            .collect::<Vec<_>>()
+            .join("_"),
+        Some(dir) => dir.to_string(),
+        None => "other".into(),
+    };
+    format!("{name} {what}")
+}
+
+fn sent(at: &Path) {
+    *SENT.lock().unwrap().entry(kind(at)).or_default() += 1;
+}
+
+/// The read requests since last asked, the most first: which of an index's files a server reads.
+pub(super) fn by_file() -> Vec<(String, u64)> {
+    let mut by: Vec<_> = std::mem::take(&mut *SENT.lock().unwrap())
+        .into_iter()
+        .collect();
+    by.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    by
+}
+
 /// Lets go of every copy; one still being read is dropped by its readers.
 pub(super) fn forget() {
     FILES.lock().unwrap().clear();
@@ -149,9 +186,13 @@ impl Whole {
 impl ObjectStore for Whole {
     async fn get_opts(&self, at: &Path, options: GetOptions) -> Result<GetResult> {
         let Some(part) = part_of(at, &options) else {
+            if !options.head {
+                sent(at);
+            }
             return self.store.get_opts(at, options).await;
         };
         let Some(copy) = self.copy(at) else {
+            sent(at);
             let got = self.store.get_opts(at, options).await?;
             FILES
                 .lock()
@@ -168,6 +209,7 @@ impl ObjectStore for Whole {
         let mut read = 0;
         let (bytes, meta) = copy
             .get_or_try_init(|| async {
+                sent(at);
                 let got = self.store.get(at).await?;
                 let meta = got.meta.clone();
                 let bytes = got.bytes().await?;
@@ -178,6 +220,7 @@ impl ObjectStore for Whole {
         let end = part.end.min(bytes.len() as u64);
         if part.start >= end {
             // Past its end, or of nothing: the store's own answer.
+            sent(at);
             return self.store.get_opts(at, options).await;
         }
         SAVED.0.fetch_add(i64::from(read == 0), Relaxed);
@@ -193,6 +236,7 @@ impl ObjectStore for Whole {
     }
 
     async fn get_ranges(&self, at: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        sent(at);
         self.store.get_ranges(at, ranges).await
     }
 

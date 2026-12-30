@@ -299,10 +299,11 @@ fn file_kind(path: &str) -> String {
 
 /// The requests that read object storage since the last report, as one line (none when there were none): the tables'
 /// files and the engine's own, the most by caller and by kind of file, then the search indexes', which Lance counts
-/// without saying whose they are. Counting starts again.
+/// without saying whose they are, by kind of file. Counting starts again.
 pub fn report_reads() -> Option<String> {
     let reads = std::mem::take(&mut *READS.lock().unwrap());
     let (index, index_bytes) = crate::search::index_reads();
+    let index_by = crate::search::index_reads_by_file();
     let (total, bytes) = reads.values().fold((0, 0), |(n, b), r| (n + r.0, b + r.1));
     if total + index == 0 {
         return None;
@@ -319,8 +320,18 @@ pub fn report_reads() -> Option<String> {
     if more > 0 {
         top += &format!("; and {more} more");
     }
+    let index_top = index_by
+        .iter()
+        .take(12)
+        .map(|(what, n)| format!("{what} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let index_top = match index_top.is_empty() {
+        true => index_top,
+        false => format!(" ({index_top})"),
+    };
     Some(format!(
-        "{total} reads, {} MB ({top}); and {index} of search indexes, {} MB",
+        "{total} reads, {} MB ({top}); and {index} of search indexes, {} MB{index_top}",
         bytes >> 20,
         index_bytes >> 20
     ))
