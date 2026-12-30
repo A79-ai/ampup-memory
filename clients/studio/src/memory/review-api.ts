@@ -388,15 +388,17 @@ export const review = {
   /** Make a note of the caller's own the team's, or theirs alone again (`share: false`). */
   shareNote: (sel: Selection, episode_id: string, share: boolean) =>
     op<unknown>(sel, { op: "share_note", episode_id, share }),
-  /** How many conflicts there are (only those the caller settles themselves, with `mine`). */
-  conflictCount: (sel: Selection, opts: { mine?: boolean } = {}) =>
-    op<{ total?: number; conflicts?: unknown[] }>(sel, {
+  /**
+   * How many conflicts the reader may see, and whether a model reads this memory for facts: where none does, only
+   * those with a value from elsewhere are listed (a server before `extracting` lists them all).
+   */
+  conflictsSeen: (sel: Selection) =>
+    op<{ total?: number; conflicts?: unknown[]; extracting?: boolean }>(sel, {
       op: "list_conflicts",
       view: "count",
       // A server before `view` answers one conflict in full beside the total.
       limit: 1,
-      ...opts,
-    }).then((r) => r.total ?? r.conflicts?.length ?? 0),
+    }).then((r) => ({ total: r.total ?? r.conflicts?.length ?? 0, extracting: r.extracting ?? true })),
   /** One thing's conflict over one attribute, in full: what a row opens to. None once it is settled. */
   conflict: (sel: Selection, entity: string, predicate: string) =>
     op<{ conflicts: Conflict[] }>(sel, {

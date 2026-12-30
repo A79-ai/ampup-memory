@@ -225,7 +225,7 @@ function Inbox({
   const key = JSON.stringify([sel.org, sel.team]);
   const ps = useRead(() => review.proposals(sel), [key], "proposals");
   // Every conflict the reader may see, for the tab: only how many.
-  const cs = useRead(() => review.conflictCount(sel), [key], "conflicts");
+  const cs = useRead(() => review.conflictsSeen(sel), [key], "conflicts");
   // The conflicts on what the reader owns: Needs you lists a page of them as rows and counts them all, as Home does.
   const own = useRead(() => review.conflictRows(sel, { mine: true, limit: CONFLICT_PAGE }), [key], "own");
   // The dream's decisions are its builders' (an org admin's), who review the whole org's: counts and the last pass,
@@ -341,15 +341,18 @@ function Inbox({
           <span className="rv-n">{buckets.mine.length.toLocaleString()}</span>
         )}
       </button>
-      <button
-        role="tab"
-        aria-selected={view === "conflicts"}
-        className={view === "conflicts" ? "rv-view-on" : ""}
-        onClick={() => setView("conflicts")}
-      >
-        Conflicts
-        {cs.data ? <span className="rv-n">{cs.data.toLocaleString()}</span> : null}
-      </button>
+      {/* Where no model reads the memory for facts, the tab is there only while something is to settle. */}
+      {(view === "conflicts" || !cs.data || cs.data.extracting || cs.data.total > 0) && (
+        <button
+          role="tab"
+          aria-selected={view === "conflicts"}
+          className={view === "conflicts" ? "rv-view-on" : ""}
+          onClick={() => setView("conflicts")}
+        >
+          Conflicts
+          {cs.data?.total ? <span className="rv-n">{cs.data.total.toLocaleString()}</span> : null}
+        </button>
+      )}
     </div>
   );
   const banner = admin && (
@@ -409,7 +412,7 @@ function Inbox({
             proposalsLoading={view === "org" ? false : !ps.data}
             dream={view === "org" ? ds : dsMine}
             conflicts={own}
-            allConflicts={cs.data}
+            allConflicts={cs.data?.total}
             schema={schema}
             onSeeConflicts={(mine) => {
               setView("conflicts");
@@ -1777,7 +1780,7 @@ function Conflicts({
   me?: string;
   admin: boolean;
   /** How many conflicts the reader may see in all, read by the inbox for its tab. */
-  count: Read<number>;
+  count: Read<{ total: number; extracting: boolean }>;
   schema?: Map<string, OrgType>;
   onFocus: (f: Focus) => void;
 }) {
@@ -1846,7 +1849,7 @@ function Conflicts({
                 onClick={() => setMine(m)}
               >
                 {label}
-                {!m && count.data ? <span className="rv-n">{count.data}</span> : null}
+                {!m && count.data?.total ? <span className="rv-n">{count.data.total}</span> : null}
               </button>
             ))}
           </div>
@@ -1858,6 +1861,8 @@ function Conflicts({
           <EmptyState icon="check" title={mine ? "Nothing for you to settle" : "No conflicts"}>
             {mine
               ? "Conflicts on what you own, and where your org lets people settle them, on what your own notes say, show here."
+              : count.data?.extracting === false
+                ? "Fact extraction is off for this memory: only a disagreement with a record's field, or with what a person or an admin wrote, shows here."
               : admin
                 ? "Check for conflicts to compare what each source says now."
                 : "When two sources disagree about something, it shows here."}
