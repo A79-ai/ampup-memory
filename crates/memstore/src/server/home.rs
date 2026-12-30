@@ -49,7 +49,7 @@
 //! for it ([`crate::Store::main_lost_nothing`]). Its numbers may then lag what was added since: the asker's next answer is
 //! worked out in the background meanwhile once it is old enough ([`due`]), for the next open. Where it can't be told without a build,
 //! the ask goes on as below. An ask that works its parts out itself keeps its whole answer the same way, or, with
-//! parts pending, has the whole worked out in the background for its ask again. An ask for named parts alone doesn't:
+//! parts pending, has the whole worked out in the background for its ask again. An ask for some of the parts alone doesn't:
 //! a page that asks for each part on its own would have the whole worked out beside them, so its reader's whole answer
 //! is left to be worked out ahead (below).
 //!
@@ -515,7 +515,7 @@ pub(super) async fn run(
             // An ask for some parts alone (a page asks for each on its own) is one of several under way: the whole,
             // begun as the first of them ended, worked the parts out beside the others. The loop makes it, the asker
             // being watched ([`ahead_loop`]): their first on this server once the page's reads end ([`FIRST_PUT_OFF`]).
-            false if req["parts"].is_array() => {}
+            false if wanted.len() < PARTS.len() => {}
             false => refresh(&ns, &key),
         }
     }
