@@ -11814,7 +11814,8 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
 }
 
 /// A standing rule (`memstore::keep::from_rules`: what a person's graded requests asked always to be done, kept as a
-/// note of theirs alone) reaches everyone in the org once three members have each set it (`share_people` 3), as one
+/// note of theirs alone) reaches everyone in the org once three members have each set it (`share_people` 3, as acme
+/// sets it), as one
 /// sentence in words all three use (in some form: Ana writes "pushing", Ben "push", Cy "pushed"), and with none of
 /// anyone's own detail: Ana's rule also names a customer's tables (`xsecretcustomer`), and the stand-in model puts
 /// that in the sentence it groups the three notes under. Two members' rules, and an outsider's set in another org, are
@@ -11899,6 +11900,8 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
         json!({"op": "invite", "org": "acme", "members": [
             {"user": "ana@acme.com"}, {"user": "ben@acme.com"}, {"user": "cy@acme.com"},
             {"user": "dee@acme.com"}, {"user": "sam@acme.com"}]}),
+        // Three, as the org sets it: the default is 2 (`memstore::keep::SHARED_AT`).
+        json!({"op": "set_settings", "org": "acme", "settings": {"share_people": 3}}),
         json!({"op": "create_org", "org": "globex", "admin": "gus@globex.com"}),
     ] {
         admin(s, change).await;

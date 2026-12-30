@@ -18,7 +18,7 @@
 //! after the person's signature), chosen from the person's own map so far and grown when nothing fits, so a
 //! person's notes read as folders, not as one list. A note the person's notes already say isn't kept again.
 //!
-//! What at least [`people`] people (the scope's `share_people`, 3 by default, never below 2) said the same of is
+//! What at least [`people`] people (the scope's `share_people`, 2 by default, never below 2) said the same of is
 //! shared with everyone in the scope ([`share`]): a preference typed or a rule set alike, since both are kept notes.
 //! The sentence shared holds only words (up to their inflection: [`checked`]) that at least that many of those
 //! people's notes use, so no one's own detail reaches anyone else.
@@ -57,12 +57,13 @@ pub fn on() -> bool {
 }
 
 /// How many people must have said the same thing, each in their own memory, before everyone in the scope reads it,
-/// where the scope doesn't say ([`people`]).
-pub const SHARED_AT: usize = 3;
+/// where the scope doesn't say ([`people`]). At 3, a team's rule came after the repeat it was for: of one team's 178
+/// corrections a colleague had given before, 18 had 3 or more people behind them by then, and 70 had 2.
+pub const SHARED_AT: usize = 2;
 
-/// How many people must each show the same thing in their own memory before everyone in `scope` reads it: a kept
-/// note ([`share`]) or a fact of a predicate the schema marks `share` ([`crate::facts_share`]). Its team's or org's
-/// `share_people` setting, else [`SHARED_AT`]; never below 2, so one person's memory never crosses.
+/// How many people must each have kept the same note in their own memory before everyone in `scope` reads it
+/// ([`share`]). Its team's or org's `share_people` setting, else [`SHARED_AT`]; never below 2, so one person's memory
+/// never crosses. An org fact takes its own default ([`crate::facts_share::SHARED_AT`]).
 pub fn people(dir: Option<&crate::people::directory::Directory>, scope: &crate::Scope) -> usize {
     dir.and_then(|d| d.share_people(scope))
         .unwrap_or(SHARED_AT)

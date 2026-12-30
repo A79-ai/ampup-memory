@@ -1,6 +1,6 @@
 //! Org facts learned from what enough people's own memories show. A fact one person's private source holds (their
 //! coding session's record, a note only they read) is theirs: the org can't read it. When `share_people` people
-//! (3 by default) each hold the same value of a predicate the schema marks `share`, on a type it marks
+//! (3 by default, [`SHARED_AT`]) each hold the same value of a predicate the schema marks `share`, on a type it marks
 //! `org_knowledge` (a repository's commands and conventions, never what someone knows of a customer or a colleague),
 //! the org learns it once, as a fact everyone in the scope reads. Off unless the org's admins turn `share_facts` on;
 //! turned off, or a predicate unmarked, the org facts shared before end on the next pass.
@@ -42,6 +42,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
+
+/// How many people's memories must each show a value before the org learns it, where the scope doesn't say
+/// (`share_people`): more than the team's kept notes take ([`crate::keep::SHARED_AT`]), as a value can name a customer
+/// or a colleague's work where a kept note is a way of working, checked word by word.
+pub const SHARED_AT: usize = 3;
 
 use anyhow::Result;
 use memstore_core::genai_trace::with_prompt;
@@ -272,7 +277,7 @@ async fn pass(
     let org = scope.org_name().and_then(|o| dir.orgs.get(o));
     // Off (never turned on, turned off, or no org): nothing new is shared, and the org facts shared before end.
     let on = dir.shares_facts(scope) && org.is_some();
-    let n = crate::keep::people(Some(dir), scope);
+    let n = dir.share_people(scope).unwrap_or(SHARED_AT).max(2);
     let (view, vis) = match in_order {
         false => tokio::try_join!(
             store.aggregation_view(scope),

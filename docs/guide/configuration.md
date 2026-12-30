@@ -227,7 +227,7 @@ Opting out:
 
 | Variable | What it does |
 |---|---|
-| `AMPUP_MEMORY_KEEP=off` | Don't keep preferences and decisions from session text, and don't share them. While it is on, what `share_people` (3) people each said is shared with their team, and ends for everyone once fewer of them still say it (one forgot theirs, or was offboarded). |
+| `AMPUP_MEMORY_KEEP=off` | Don't keep preferences and decisions from session text, and don't share them. While it is on, what `share_people` (2; 3 for org facts) people each said is shared with their team, and ends for everyone once fewer of them still say it (one forgot theirs, or was offboarded). |
 | `AMPUP_MEMORY_PROFILE=1` | Fold each person's notes into a profile. |
 | `AMPUP_MEMORY_TRANSCRIPTS=0` | Keep no coding-agent session's whole transcript where a scope doesn't set `transcripts` (kept by default, for its person and their org's admins). |
 | `AMPUP_MEMORY_AGGREGATE_SECS` (3600) | The hourly pass for team sharing. |
