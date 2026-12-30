@@ -3538,6 +3538,11 @@ pub async fn model_reads_in(store: &Store, scope: &Scope) -> bool {
             .is_ok_and(|d| d.extracts(scope))
 }
 
+/// [`model_reads_in`], as a directory already read says.
+pub(crate) fn model_reads_by(dir: &crate::people::directory::Directory, scope: &Scope) -> bool {
+    goal_blind() == Some(true) || dir.extracts(scope)
+}
+
 /// Which of `eps` (episodes on `scope`'s main) a model reads for facts, as [`run`] picks them: none where no model
 /// reads the scope ([`model_reads_in`]); else those the schema's contract names, and of the rest those goal-blind
 /// extraction reads ([`unclaimed`]: all of them where [`goal_blind_in`], else its starter documents). Whether they

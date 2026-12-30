@@ -289,6 +289,9 @@ export interface DreamList {
   last_run?: { at: number; pass: number | null } | null;
   /** The memory the dream ran over (`org:acme`, `team:acme/eng`). */
   scope?: string;
+  /** Whether a model reads this memory for facts. False: the dream leaves its facts as they are, and none of its
+   * decisions about them waits here (a server before it answers none). */
+  extracting?: boolean;
   dreaming: {
     /** A builder may start a pass here (a dreaming model, and passes run by this server). */
     available: boolean;

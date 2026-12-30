@@ -1204,6 +1204,8 @@ async fn home_worked_out_for_an_admin_is_never_answered_to_a_member() {
             json!({"op": "add_member", "org": "acme", "user": "bob@acme.com", "role": role});
         admin(&e.url, change).await;
     };
+    let on = json!({"op": "set_settings", "org": "acme", "settings": {"extract": true}});
+    admin(&e.url, on).await;
     // The org's dream left two decisions waiting for its admins: a member's own part counts neither.
     for window in ["policy:one", "policy:two"] {
         let (_, old) = e.seed(window, "thirty").await;
@@ -1749,6 +1751,8 @@ async fn people_settle_what_their_own_notes_disagree_on() {
 #[tokio::test(flavor = "multi_thread")]
 async fn people_decide_over_their_own_notes_and_what_they_taught() {
     let e = Env::start().await;
+    let on = json!({"op": "set_settings", "org": "acme", "settings": {"extract": true}});
+    admin(&e.url, on).await;
     admin(
         &e.url,
         json!({"op":"invite","org":"acme","members":[{"user":"dan@acme.com"},{"user":"vera@acme.com","role":"viewer"}]}),

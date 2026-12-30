@@ -29,6 +29,10 @@
 //! - `dream_now`: a pass over the scope now, within the dream's budget ([`dream::Budget`]) and under its scope
 //!   lock, in the background.
 //!
+//! Where no model reads the scope for facts ([`crate::extract::model_reads_in`]) the decisions about facts
+//! ([`about_facts`]) are left alone: none waiting is listed or counted, none can be applied, and no pass starts. Those
+//! applied before are still listed and can be undone. `extracting` in the list says which it is.
+//!
 //! A decision applies to whoever may read its record (an ending's closure and a name's facts cite it, a link is
 //! it), so each of these is an ACL change of that one record: to its audience, or to no one ([`FORGOTTEN`]). Each is
 //! recorded as a review ([`dream::REVIEWED`]: the person, the action, and what no pass may decide again), committed
@@ -116,14 +120,48 @@ pub(super) async fn handle(
     });
     let only = only.as_ref();
     let id = req["id"].as_str().unwrap_or_default();
+    let extracting = crate::extract::model_reads_by(&dir, &scope);
     let result = match req["op"].as_str().unwrap_or_default() {
-        "dream_decisions" => list(store, &scope, &reader, only, req).await,
-        "undo_dream_decision" => review(store, &scope, who, &reader, only, id, Action::Undo).await,
+        "dream_decisions" => list(store, &scope, &reader, only, extracting, req).await,
+        "dream_now" if !extracting => Err(Refused(OFF.into()).into()),
+        "undo_dream_decision" => {
+            review(
+                store,
+                &scope,
+                who,
+                &reader,
+                only,
+                extracting,
+                id,
+                Action::Undo,
+            )
+            .await
+        }
         "dismiss_dream_decision" => {
-            review(store, &scope, who, &reader, only, id, Action::Dismiss).await
+            review(
+                store,
+                &scope,
+                who,
+                &reader,
+                only,
+                extracting,
+                id,
+                Action::Dismiss,
+            )
+            .await
         }
         "apply_dream_decision" => {
-            review(store, &scope, who, &reader, only, id, Action::Apply).await
+            review(
+                store,
+                &scope,
+                who,
+                &reader,
+                only,
+                extracting,
+                id,
+                Action::Apply,
+            )
+            .await
         }
         "dream_now" => now(state, store, &scope, who).await,
         _ => unreachable!(),
@@ -133,6 +171,15 @@ pub(super) async fn handle(
         crate::kept_answers::changed(&scope.namespace(), "a dream decision reviewed");
     }
     Ok(json!({"org": org, "scope": scope.to_string(), "result": result?}))
+}
+
+/// What a refusal says where the scope's extraction is off.
+pub(super) const OFF: &str =
+    "extraction is off for this memory, so the dream leaves its facts as they are";
+
+/// Whether a decision of this kind changes what facts say or are filed under, rather than a team share or a prune.
+fn about_facts(kind: &str) -> bool {
+    matches!(kind, "end" | "link" | "name" | "merge")
 }
 
 /// Whose of the org's decisions a list reads (`view`): the admin's own (`mine`, the default), those resting only on
@@ -1117,8 +1164,18 @@ async fn reasons(
 }
 
 /// `d` as the page shows it: what may be done with it, by `only` where the reader is no admin.
-fn view(d: &Decision, why: Option<&Reason>, shared_at: usize, only: Option<&Member>) -> Value {
-    let can = |a: Action| d.allows(a) && only.is_none_or(|m| m.may(d, a));
+fn view(
+    d: &Decision,
+    why: Option<&Reason>,
+    shared_at: usize,
+    only: Option<&Member>,
+    extracting: bool,
+) -> Value {
+    let can = |a: Action| {
+        d.allows(a)
+            && only.is_none_or(|m| m.may(d, a))
+            && (extracting || a != Action::Apply || !about_facts(d.kind))
+    };
     let facts: Vec<Value> = d
         .facts
         .iter()
@@ -1161,12 +1218,13 @@ fn view(d: &Decision, why: Option<&Reason>, shared_at: usize, only: Option<&Memb
 }
 
 /// The decisions `reader` reads, as `req` filters them; with `only`, that member's alone ([`theirs`]),
-/// counts and passes included.
+/// counts and passes included. Without `extracting`, none about facts that waits.
 async fn list(
     store: &Store,
     scope: &Scope,
     reader: &Principal,
     only: Option<&Member>,
+    extracting: bool,
     req: &Value,
 ) -> Result<Value> {
     use crate::people::directory::Invalid;
@@ -1215,6 +1273,7 @@ async fn list(
         .decisions
         .iter()
         .filter(|d| theirs.as_ref().is_none_or(|t| t.contains(&d.id)))
+        .filter(|d| extracting || d.status != Status::Waiting || !about_facts(d.kind))
         .collect();
     // The newest pass that decided something, for the banner: the decisions that name it. Records from before
     // passes were named name none: theirs are those decided within an hour of the newest of them (the gate keeps
@@ -1320,14 +1379,15 @@ async fn list(
     let shared_at = crate::keep::people_in(store, scope).await;
     crate::phases::mark("dream people");
     let mut out = json!({
-        "decisions": page.iter().map(|d| view(d, reasons.get(&d.id), shared_at, only)).collect::<Vec<_>>(),
+        "decisions": page.iter().map(|d| view(d, reasons.get(&d.id), shared_at, only, extracting)).collect::<Vec<_>>(),
         "next_page": next.flatten(),
         "total": total,
         "counts": counts,
         "last_pass": in_last,
         "last_run": ran,
         "scope": scope.to_string(),
-        "dreaming": dreaming(scope, here),
+        "extracting": extracting,
+        "dreaming": dreaming(scope, here, extracting),
     });
     if let Some(p) = outcomes {
         out["passes"] = p;
@@ -1491,9 +1551,10 @@ pub async fn pass_report(store: &Store, scope: &Scope, passes: usize) -> Result<
 
 /// What this process knows of `scope`'s dream, not its memory: whether it can dream, whether a pass runs here, the
 /// last pass here (`here`, [`dream::last_pass`]) and the last that failed here.
-fn dreaming(scope: &Scope, here: Option<(i64, Value)>) -> Value {
+fn dreaming(scope: &Scope, here: Option<(i64, Value)>, extracting: bool) -> Value {
     let key = scope.to_string();
-    let available = dream::internal_scheduler()
+    let available = extracting
+        && dream::internal_scheduler()
         && crate::extract::Extractor::dream_from_env()
             .ok()
             .flatten()
@@ -1508,12 +1569,14 @@ fn dreaming(scope: &Scope, here: Option<(i64, Value)>) -> Value {
 
 /// Apply, undo or dismiss one decision: its record's ACL to its audience or to no one, and a review recorded beside
 /// it (in the order below, so a failure between the two leaves the decision as it was).
+#[allow(clippy::too_many_arguments)]
 async fn review(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     reader: &Principal,
     only: Option<&Member>,
+    extracting: bool,
     id: &str,
     action: Action,
 ) -> Result<Value> {
@@ -1549,6 +1612,9 @@ async fn review(
         ))
         .into());
     }
+    if !extracting && action == Action::Apply && about_facts(d.kind) {
+        return Err(Refused(OFF.into()).into());
+    }
     if only.is_some_and(|m| !m.may(d, action)) {
         return Err(Refused(
             "someone else already decided this one: an org admin decides it from here".into(),
@@ -1564,7 +1630,7 @@ async fn review(
     Ok(after
         .iter()
         .find(|x| x.id == id)
-        .map(|x| view(x, reasons.get(id), shared_at, only))
+        .map(|x| view(x, reasons.get(id), shared_at, only, extracting))
         .unwrap_or(json!({"id": id})))
 }
 
