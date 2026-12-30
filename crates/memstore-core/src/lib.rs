@@ -6528,6 +6528,18 @@ impl Session {
         who: &Principal,
         valid_at: Option<i64>,
     ) -> Vec<Arc<Fact>> {
+        self.read_decoded_where(rows, who, valid_at, |_| true)
+    }
+
+    /// [`Session::read_decoded`] of the rows `keep` takes, asked of each as it is stored: a row it leaves out costs no
+    /// visibility check, and one it takes is still the principal's to read or not.
+    pub fn read_decoded_where(
+        &self,
+        rows: &FactRows,
+        who: &Principal,
+        valid_at: Option<i64>,
+        keep: impl Fn(&Fact) -> bool,
+    ) -> Vec<Arc<Fact>> {
         let reading = self.vis.reading(who);
         // The last commit asked about, by its address (a batch's rows share theirs), and whether it is committed.
         let mut commit_ok: (Option<&Arc<str>>, bool) = (None, false);
@@ -6535,7 +6547,7 @@ impl Session {
         // forgotten: facts drawn from one episode mostly come one after another.
         let mut cited: (&[SharedStr], bool, bool) = (&[], false, false);
         let mut out = vec![];
-        for (commit, f) in rows.iter() {
+        for (commit, f) in rows.iter().filter(|(_, f)| keep(f)) {
             if !commit_ok.0.is_some_and(|c| Arc::ptr_eq(c, commit)) {
                 commit_ok = (Some(commit), reading.committed(commit));
             }
