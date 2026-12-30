@@ -553,6 +553,8 @@ async fn a_forgotten_session_hides_its_authors_episodes_of_it_and_nothing_else()
             let session = s.pin(scope, "main").await.unwrap();
             let body = session.episode_body(s, &who, &e.episode_id).await.unwrap();
             seen.push(body.is_some());
+            let held = session.held_bodies(s, &who, [&e.episode_id]).await.unwrap();
+            seen.push(held.contains_key(&e.episode_id));
             let doc = e.document.as_deref().unwrap();
             let found = session.document(s, &who, doc, None).await.unwrap();
             seen.push(found.is_some_and(|(id, _, _)| id == e.episode_id));
