@@ -580,7 +580,8 @@ function TraceSessions({
 
   // The Filter's choices are kept between visits: a link naming none of them opens on the reader's last.
   // A topic isn't kept: it is where a "Worth a look" card went, and the sidebar's Traces starts from none.
-  useStickyOptions("studio.traces.filter", KEPT_KEYS);
+  // Nothing the Filter narrows is read until those are back on the link.
+  const settled = useStickyOptions("studio.traces.filter", KEPT_KEYS);
   const [days, setDays] = useChoice("days", WINDOWS, 30);
   const [arm, setArm] = useOption("arm");
   const [outcome, setOutcome] = useOption("outcome");
@@ -610,7 +611,7 @@ function TraceSessions({
   const [group, setGroup] = useOption("group");
   // A session's OpenTelemetry traces are one row unless asked for each trace: one conversation, one row.
   const bySession = group !== "trace";
-  const otel = useOtel(sel, true, days);
+  const otel = useOtel(sel, settled, days);
   // A search reaches the traces of the window that the list wasn't sent.
   const otelMore = useOtelSearch(sel, otel.ok && otel.total > otel.traces.length, otel.days, q);
   // Which of them were given feedback (the Filter's Feedback, and each row's "1 marked wrong"): any, or only those
@@ -625,7 +626,7 @@ function TraceSessions({
     useMemo(() => (otel.ok && otel.traces.length > 0 ? { op: "otel_scores", days: Math.min(days, OTEL_DAYS) } : null), [otel.ok, otel.traces.length > 0, days]),
   );
   const auto = useMemo(() => new Map((autoRead.a?.traces ?? []).map((t) => [t.trace_id, t])), [autoRead.a]);
-  const own = useSessions(sel, mine || !!onWhose, !mine, mine ? "" : user, named ?? "", names?.[0] ?? "", days, q, arm, outcome, kind, started, helpful);
+  const own = useSessions(sel, settled && (mine || !!onWhose), !mine, mine ? "" : user, named ?? "", names?.[0] ?? "", days, q, arm, outcome, kind, started, helpful);
   const agent = own.agent;
   // A trace opened is read as it stands, and may have been graded since the list was: the list is read again then.
   useEffect(() => {
@@ -638,7 +639,7 @@ function TraceSessions({
   const kinds = own.answer?.kinds ?? [];
   // Everyone's from the answer log: where the server lists only the reader's own (or this reader isn't an admin).
   const older = !mine && (own.older || !onWhose);
-  const all = useEveryone(sel, older, days, mine ? "" : user);
+  const all = useEveryone(sel, settled && older, days, mine ? "" : user);
   const src = older ? all : own;
 
   // What the server doesn't narrow, the list does: the search, and given advice or held out.
