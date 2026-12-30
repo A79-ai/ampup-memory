@@ -214,6 +214,7 @@ enum Cmd {
     /// Index the Claude Code sessions on this machine that started in the last N days: send the ones the memory
     /// doesn't have yet to it, as the hooks would have at their end, and work out Memory Replay: what your sessions
     /// went back for again (files, commands, errors, lookups) and what that cost, and the connectors they read most.
+    /// At a terminal it says where they go, by repository, and asks before it sends.
     /// With --open (or --report-only) it also writes the Memory Replay page, with the fact tables that would keep
     /// those connectors' answers and advice from your own corrections, written by Claude on the memory's server or
     /// through your own Claude Code (--notes-with); without, no model is asked
@@ -246,12 +247,19 @@ enum Cmd {
         /// With --estimate: tell and ask the memory nothing
         #[arg(long, hide = true, requires = "estimate")]
         local: bool,
-        /// Your own skills (~/.claude/skills) to import as the team's, by folder name, comma-separated (`all`: every
-        /// one `--estimate` lists); none unless named, since the whole org reads what is imported
+        /// Your own skills (~/.claude/skills) to import, by folder name, comma-separated (`all`: every one, those the
+        /// memory has already too); none unless named. --share says who reads them
         #[arg(long, value_delimiter = ',')]
         personal_skills: Vec<String>,
+        /// Import the skills in your projects' .claude/skills too, read by whom this says: `me` (you alone), `org`, or
+        /// `group:<name>`. Without it none is imported
+        #[arg(long, value_name = "WHO", value_parser = who_reads)]
+        project_skills: Option<String>,
+        /// Repositories to leave out, their sessions and their skills, comma-separated, as `--estimate` names them
+        #[arg(long, value_delimiter = ',')]
+        skip_repos: Vec<String>,
         /// Who reads the skills --personal-skills imports: `me` (you alone, the default), `org`, or `group:<name>`
-        #[arg(long, default_value = "me")]
+        #[arg(long, default_value = "me", value_parser = who_reads)]
         share: String,
         /// Also write the Memory Replay page and open it in the browser, asking a model for its advice and fact
         /// tables (only then: they show nowhere else). Its counts show in the org's console either way
@@ -347,6 +355,15 @@ enum SkillsCmd {
         #[arg(long, default_value = "me")]
         share: String,
     },
+}
+
+/// Who reads what `index` imports, refused before anything is sent where it is none the memory takes.
+fn who_reads(s: &str) -> Result<String, String> {
+    match s.trim() {
+        who @ ("me" | "org") => Ok(who.into()),
+        who if who.strip_prefix("group:").is_some_and(|g| !g.is_empty()) => Ok(who.into()),
+        _ => Err("me, org or group:<name>".into()),
+    }
 }
 
 fn main() -> Result<()> {
@@ -501,10 +518,18 @@ async fn run() -> Result<()> {
             estimate,
             local,
             personal_skills,
+            project_skills,
+            skip_repos,
             share,
             open,
             no_open,
         } => {
+            let named = |l: Vec<String>| -> Vec<String> {
+                l.into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            };
             hook::index::run(hook::index::Options {
                 days,
                 send: !report_only,
@@ -513,11 +538,9 @@ async fn run() -> Result<()> {
                 notes_with,
                 estimate,
                 local,
-                personal_skills: personal_skills
-                    .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
+                personal_skills: named(personal_skills),
+                project_skills,
+                skip_repos: named(skip_repos),
                 share,
                 open: open && !no_open,
             })

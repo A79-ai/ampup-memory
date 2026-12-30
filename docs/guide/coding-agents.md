@@ -168,7 +168,7 @@ values of `password=`, `token:` and similar).
 | Command | What it does |
 |---|---|
 | `/ampup-memory:login [<server>] [--org <org>]` | Signs in through the browser, then asks, where they apply, whether to send Claude Code's telemetry to the org too and whether to index your last 30 days of sessions. |
-| `/ampup-memory:index [days]` | Indexes your last days of Claude Code sessions (30 unless you say) into the memory. |
+| `/ampup-memory:index [days]` | Indexes your last days of Claude Code sessions (30 unless you say) into the memory, after asking which repositories to send and who reads their skills. |
 | `+` or `-` | Rates the session good or bad (typed alone as a prompt; never sent to Claude). |
 | `/ampup-memory:good [why]`, `/ampup-memory:bad [why]` | The same, with your reason. |
 | `/ampup-memory:outcome good\|bad [why]` | The same, as one command. |
