@@ -2500,6 +2500,21 @@ pub(crate) fn audience(acl: &[String]) -> Vec<Principal> {
         .collect()
 }
 
+/// [`audience`] in `scope`: each reader taken to hold what its org shares with all of it too, where the directory admits
+/// every reader ([`readers_hold_org_wide`]). By [`audience`] alone, someone an ACL names can't read what everyone may.
+pub(crate) fn audience_in(scope: &Scope, acl: &[String]) -> Vec<Principal> {
+    let mut readers = audience(acl);
+    if readers_hold_org_wide()
+        && let Some(org) = scope.org_name()
+    {
+        let all = crate::auth::acl::org_wide(org);
+        for r in &mut readers {
+            r.add_groups([all.clone()]);
+        }
+    }
+    readers
+}
+
 impl Extractor {
     /// One episode's grounded facts that the schema accepts, and how many it refused. With `offer` (a scope a
     /// strict schema types), read with the schema's types and predicates offered ([`goals::Offer::of_schema`]);

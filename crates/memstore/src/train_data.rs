@@ -47,14 +47,14 @@ pub struct Swept {
 /// would fetch for every episode the log names.
 async fn episode_readable(store: &Store, scope: &Scope, id: &str, acl: &[String]) -> Result<bool> {
     let now = store.pin(scope, crate::MAIN).await?;
-    Ok(crate::extract::audience(acl)
+    Ok(crate::extract::audience_in(scope, acl)
         .iter()
         .any(|who| now.can_read_episode(id, who)))
 }
 
 /// Whether anyone the episode was shared with can still read it, and its text is there.
 async fn episode_alive(store: &Store, scope: &Scope, id: &str, acl: &[String]) -> Result<bool> {
-    for who in crate::extract::audience(acl) {
+    for who in crate::extract::audience_in(scope, acl) {
         if store.episode_body(scope, &who, id).await?.is_some() {
             return Ok(true);
         }
