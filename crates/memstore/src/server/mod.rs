@@ -13453,18 +13453,19 @@ async fn skill_review_op(
                     "a revision is decided by the memory's admins, or whoever imported the skill",
                 ));
             }
-            let p = match op {
-                "approve" => rs::approve(store, scope, who, &s).await,
-                "edit" => {
-                    let (Some(at), Some(text)) = (args["at"].as_i64(), args["text"].as_str())
-                    else {
-                        return Err(bad(
-                            "edit takes text, the whole SKILL.md, and at, the proposed_at of the revision edited",
-                        ));
-                    };
+            // The revision they saw. An approval by name alone (`admin skills approve`) is of the newest.
+            let at = args["at"].as_i64();
+            let p = match (op, at, args["text"].as_str()) {
+                ("approve", at, _) => rs::approve(store, scope, who, &s, at).await,
+                ("edit", Some(at), Some(text)) => {
                     crate::skill_dream::edit(store, scope, &s, at, text).await
                 }
-                _ => crate::skill_dream::reject(store, scope, &s).await,
+                ("reject", Some(at), _) => crate::skill_dream::reject(store, scope, &s, at).await,
+                _ => {
+                    return Err(bad(
+                        "edit and reject take at, the revision's proposed_at, and edit its text, the whole SKILL.md",
+                    ));
+                }
             }
             .map_err(refused)?;
             // The Skills lists (kept answers) show it at once.

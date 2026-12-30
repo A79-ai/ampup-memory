@@ -349,11 +349,11 @@ pub async fn revise(
         ))
         .into());
     }
-    let before = match rs::kept(store, scope, skill).await? {
-        Some((b, gone)) if gone.is_empty() => Some(b),
-        Some((b, gone)) => Some(salvage(&b, &gone)),
-        None => None,
-    };
+    let read = rs::kept(store, scope, skill).await?;
+    let before = read.as_ref().map(|(b, gone)| match gone.is_empty() {
+        true => b.clone(),
+        false => salvage(b, gone),
+    });
     let rejected: Vec<Value> = before
         .as_ref()
         .and_then(|b| b["rejected"].as_array().cloned())
@@ -658,6 +658,15 @@ pub async fn revise(
         println!("{}", serde_json::to_string(&shown)?);
         return Ok(proposal);
     }
+    // Approved, edited or rejected while the model wrote it: what a person decided stands.
+    let now = rs::kept(store, scope, skill).await?;
+    if now.map(|(v, _)| v) != read.map(|(v, _)| v) {
+        return Err(rs::Refused(format!(
+            "{}'s revision changed while this review ran: that is kept, and this review isn't",
+            skill.name
+        ))
+        .into());
+    }
     rs::keep(store, scope, skill, &proposal).await?;
     Ok(proposal)
 }
@@ -753,12 +762,13 @@ fn accepted(before: &Value, skill: &Skill) -> Ledger {
     out
 }
 
-/// `skill`'s newest proposal, if it waits for a person: why not, otherwise.
-async fn waiting(store: &Store, scope: &Scope, skill: &Skill) -> Result<Value> {
+/// `skill`'s newest proposal, if it waits for a person and is the one they saw, proposed `at`: why not, otherwise.
+async fn waiting(store: &Store, scope: &Scope, skill: &Skill, at: i64) -> Result<Value> {
     let refuse = |m: String| -> anyhow::Error { rs::Refused(m).into() };
     let Some(p) = rs::current(store, scope, skill).await? else {
         return Err(refuse(format!("{} has no revision", skill.key)));
     };
+    rs::seen(&p, Some(at)).map_err(refuse)?;
     rs::revises(skill, &p).map_err(refuse)?;
     if rs::is_live(&p) {
         return Err(refuse(format!("{}'s revision is live already", skill.key)));
@@ -777,12 +787,7 @@ pub async fn edit(
     text: &str,
 ) -> Result<Value> {
     let refuse = |m: String| -> anyhow::Error { rs::Refused(m).into() };
-    let mut p = waiting(store, scope, skill).await?;
-    if p["proposed_at"].as_i64() != Some(at) {
-        return Err(refuse(
-            "this revision changed since you opened it: copy your text, and open it again".into(),
-        ));
-    }
+    let mut p = waiting(store, scope, skill, at).await?;
     if text.len() > rs::MAX_SKILL {
         return Err(refuse(format!(
             "a skill is at most {} bytes",
@@ -792,7 +797,15 @@ pub async fn edit(
     let base = own_text(&skill.body);
     let accepted = Ledger::of(&p["accepted"]);
     let mut ledger = Ledger::of(&p);
-    let said = edited(&mut ledger, &accepted, &base, text).map_err(refuse)?;
+    // Text the ledger doesn't account for (an imported copy's, proposed whole) goes with all the proposal rests on.
+    let whole: Vec<String> = match p["skill_md"] == render(&base, &ledger) {
+        true => vec![],
+        false => rs::resting_on(&p)
+            .into_iter()
+            .filter(|e| *e != skill.episode_id)
+            .collect(),
+    };
+    let said = edited(&mut ledger, &accepted, &base, text, &whole).map_err(refuse)?;
     let md = render(&base, &ledger);
     let now = p["accepted"]["skill_md"].as_str().unwrap_or(&skill.body);
     if md.trim() == now.trim() {
@@ -830,20 +843,44 @@ pub async fn edit(
     p["ledger"] = json!(ledger);
     p["proposed_at"] = json!(now_micros());
     p["approved"] = Value::Null;
+    // One undone is a waiting one again.
+    if p["undone"].is_object() {
+        p["undone"] = Value::Null;
+        p["applied"] = Value::Null;
+    }
     rs::keep(store, scope, skill, &p).await?;
     rs::shown(&mut p);
     p["stale"] = json!(false);
     Ok(p)
 }
 
+/// Words that say nothing of where a text was drawn from.
+const COMMON: [&str; 26] = [
+    "a", "an", "and", "as", "at", "be", "by", "do", "for", "from", "if", "in", "is", "it", "not",
+    "of", "on", "or", "so", "that", "the", "then", "this", "to", "with", "you",
+];
+
+/// `t`'s words, to compare it by: a word not in ASCII letter by letter, as some scripts put no space between words.
+fn words(t: &str) -> BTreeSet<String> {
+    t.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .flat_map(|w| match w.is_ascii() {
+            true => vec![w.to_string()],
+            false => w.chars().map(String::from).collect(),
+        })
+        .collect()
+}
+
 /// Makes `ledger` say what `text` does, a person's edit of the skill it renders over `base`: each item of the learned
 /// section is a rule (the one it was, reworded or not, else a new one), a rule whose item is gone is refuted, and what
-/// differs in the skill's own text is one amendment. Answers what changed (id, verb, text), or why it can't be kept.
+/// differs in the skill's own text is one amendment. All of it rests on `whole` too. Answers what changed (id, verb, text), or why it can't be kept.
 fn edited(
     ledger: &mut Ledger,
     accepted: &Ledger,
     base: &str,
     text: &str,
+    whole: &[String],
 ) -> std::result::Result<Vec<(String, &'static str, String)>, String> {
     // A browser's text box writes every line end as `\n`.
     let crlf = base.contains("\r\n") && !text.contains("\r\n");
@@ -894,10 +931,23 @@ fn edited(
         }
         gap = false;
     }
-    let words = |t: &str| -> BTreeSet<String> {
-        t.split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
+    // What a person writes goes with the sessions of any rule or amendment it takes a word from (one split in two,
+    // or moved into the skill's own text), so none of a session's words outlive it.
+    let drawn: Vec<(BTreeSet<String>, Vec<String>)> = [&*ledger, accepted]
+        .iter()
+        .flat_map(|l| {
+            let rules = l.rules.iter().map(|r| (words(&r.text), r.rests_on.clone()));
+            rules.chain(l.amends.iter().map(|a| (words(&a.new), a.rests_on.clone())))
+        })
+        .collect();
+    let drawn_from = |put: &str, was: &str| -> BTreeSet<String> {
+        let mut brought = &words(put) - &words(was);
+        brought.retain(|w| !COMMON.contains(&w.as_str()));
+        drawn
+            .iter()
+            .filter(|(w, _)| !w.is_disjoint(&brought))
+            .flat_map(|(_, on)| on.iter().cloned())
+            .chain(whole.iter().cloned())
             .collect()
     };
     let (mut was, mut out): (Vec<Rule>, Vec<Rule>) = std::mem::take(&mut ledger.rules)
@@ -936,6 +986,12 @@ fn edited(
             Some(r) if lines(&r.text) == lines(&t) => r,
             Some(mut r) => {
                 said.push((r.id.clone(), "Reworded", t.clone()));
+                let on = drawn_from(&t, &r.text).into_iter();
+                r.rests_on = on
+                    .chain(r.rests_on)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
                 r.text = t;
                 r
             }
@@ -944,6 +1000,7 @@ fn edited(
                 said.push((id.clone(), "Added", t.clone()));
                 Rule {
                     id,
+                    rests_on: drawn_from(&t, "").into_iter().collect(),
                     text: t,
                     ..Default::default()
                 }
@@ -1028,6 +1085,7 @@ fn edited(
             .iter()
             .filter(|m| lines(&m.new).iter().any(|l| old.contains(l)))
             .flat_map(|m| m.rests_on.iter().cloned())
+            .chain(drawn_from(&put, &a[start..a.len() - end].concat()))
             .collect();
         let id = ledger.id("A");
         let (verb, shown) = match put.replace(START, "").trim() {
@@ -1072,8 +1130,8 @@ fn lines(t: &str) -> Vec<&str> {
 /// Rejects `skill`'s waiting revision: all of it goes, nothing is kept of it, and the skill is as it was, an imported
 /// one's last approved revision served still. When its sessions were read is kept, so only new ones make another.
 /// Answers the proposal as `get` serves it.
-pub async fn reject(store: &Store, scope: &Scope, skill: &Skill) -> Result<Value> {
-    let mut p = waiting(store, scope, skill).await?;
+pub async fn reject(store: &Store, scope: &Scope, skill: &Skill, at: i64) -> Result<Value> {
+    let mut p = waiting(store, scope, skill, at).await?;
     if p["pr"]["state"] == "open" {
         return Err(rs::Refused(format!(
             "{}'s pull request is open: close it to reject the revision",

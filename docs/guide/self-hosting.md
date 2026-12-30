@@ -134,7 +134,7 @@ most 10 a scope a night within 10 minutes. Each is two calls to the learning mod
 that into operations on the skill's rule ledger (add, reword, merge, refute, amend), each citing the sessions it rests
 on, which code applies. The revision keeps the skill's own text and adds a section of what was learned. A revision
 waits for a person: the memory's admins, or whoever imported the skill. They approve it (`/skills/review {op: approve}`),
-edit its text first (`{op: edit, at, text}`), or reject all of it (`{op: reject}`), which leaves the skill as it
+edit its text first (`{op: edit, at, text}`), or reject all of it (`{op: reject, at}`), which leaves the skill as it
 was. An imported skill is served revised once approved, and its last approved revision while a newer one waits
 (`{op: undo}` serves it as imported again); a repository skill's
 revision can become a pull request where a connector opens them (the hosted console's GitHub connector): on its own

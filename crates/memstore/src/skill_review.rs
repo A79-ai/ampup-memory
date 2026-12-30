@@ -1546,7 +1546,13 @@ pub async fn undo(store: &Store, scope: &Scope, who: &Principal, skill: &Skill) 
         return Err(refuse(format!("{} has no revision", skill.key)));
     };
     if !is_live(&p) {
-        return Err(refuse(format!("{} has no revision applied", skill.key)));
+        return Err(refuse(match p["accepted"]["applied"].is_object() {
+            true => format!(
+                "a newer revision of {} waits: reject it first, then undo the one agents are served",
+                skill.key
+            ),
+            false => format!("{} has no revision applied", skill.key),
+        }));
     }
     // Every rule and amendment the revision held is rejected, not only what its last pass changed, with the
     // sessions they rest on (they go with them).
@@ -1573,8 +1579,8 @@ pub async fn undo(store: &Store, scope: &Scope, who: &Principal, skill: &Skill) 
     }));
     let from = rejected.len().saturating_sub(MAX_REJECTED);
     p["rejected"] = json!(rejected[from..]);
+    // Its ledger stays, for it to be approved again: the next revision of one undone starts from nothing.
     p["undone"] = json!({"by": who.user(), "at": now_micros()});
-    p["ledger"] = Value::Null;
     keep(store, scope, skill, &p).await?;
     shown(&mut p);
     p["stale"] = json!(false);
@@ -1712,6 +1718,18 @@ async fn current_revision(store: &Store, scope: &Scope, skill: &Skill) -> Result
     Ok(p)
 }
 
+/// Whether proposal `p` is the one a person decides on, proposed `at` (the newest, where they don't say): a review may
+/// have replaced it since they opened it.
+pub(crate) fn seen(p: &Value, at: Option<i64>) -> std::result::Result<(), String> {
+    match at.is_none() || p["proposed_at"].as_i64() == at {
+        true => Ok(()),
+        false => Err(
+            "this revision changed since you opened it: reload the page to see it (copy any text you edited first)"
+                .into(),
+        ),
+    }
+}
+
 /// Whether proposal `p` revises the version of `skill` read now: why not, otherwise.
 pub(crate) fn revises(skill: &Skill, p: &Value) -> std::result::Result<(), String> {
     if p["verdict"] != "revise" || !p["skill_md"].is_string() {
@@ -1734,11 +1752,13 @@ pub async fn approve(
     scope: &Scope,
     who: &Principal,
     skill: &Skill,
+    at: Option<i64>,
 ) -> Result<Value> {
     if skill.origin == Origin::Imported {
-        return apply(store, scope, who, skill).await;
+        return apply(store, scope, who, skill, at).await;
     }
     let mut p = current_revision(store, scope, skill).await?;
+    seen(&p, at).map_err(Refused)?;
     p["approved"] = json!({"by": who.user(), "at": now_micros()});
     keep(store, scope, skill, &p).await?;
     shown(&mut p);
@@ -1748,11 +1768,18 @@ pub async fn approve(
 
 /// An imported skill's revision approved, one waiting or one undone: it is served revised at once, in place of the one
 /// approved before it.
-async fn apply(store: &Store, scope: &Scope, who: &Principal, skill: &Skill) -> Result<Value> {
+async fn apply(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    skill: &Skill,
+    at: Option<i64>,
+) -> Result<Value> {
     let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
     let Some(mut p) = current(store, scope, skill).await? else {
         return Err(refuse(format!("{} has no revision", skill.key)));
     };
+    seen(&p, at).map_err(refuse)?;
     if p["verdict"] != "revise" || p["skill_md"].as_str().is_none_or(|md| md.trim().is_empty()) {
         return Err(refuse(format!("{} has no revision to apply", skill.key)));
     }

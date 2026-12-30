@@ -1498,7 +1498,7 @@ function SkillPage({
   const approve = () => {
     setOpening(true);
     setError(null);
-    call<{ proposal: Proposal }>(sel, "skills", { op: "approve", skill })
+    call<{ proposal: Proposal }>(sel, "skills", { op: "approve", at: d?.proposal?.proposed_at, skill })
       .then((r) => {
         setD((was) => (was ? { ...was, proposal: r.proposal } : was));
         // An imported skill's is live: there is no pull request to wait for.
@@ -1525,10 +1525,10 @@ function SkillPage({
       .finally(() => setOpening(false));
   };
   // The revision's text edited, or all of it rejected.
-  const decide = (args: { op: "edit"; at?: number; text: string } | { op: "reject" }) => {
+  const decide = (args: { op: "edit"; text: string } | { op: "reject" }) => {
     setOpening(true);
     setError(null);
-    return call<{ proposal: Proposal }>(sel, "skills", { ...args, skill })
+    return call<{ proposal: Proposal }>(sel, "skills", { ...args, at: d?.proposal?.proposed_at, skill })
       .then((r) => {
         setD((was) => (was ? { ...was, proposal: r.proposal } : was));
         return true;
@@ -1853,7 +1853,7 @@ function SkillPage({
           d={d}
           onClose={(unsaved) => void closeReview(unsaved)}
           approve={approve}
-          edit={(text) => decide({ op: "edit", at: p.proposed_at, text })}
+          edit={(text) => decide({ op: "edit", text })}
           reject={() => void reject()}
           opening={opening}
           error={error}

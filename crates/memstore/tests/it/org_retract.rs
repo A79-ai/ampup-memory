@@ -1984,7 +1984,11 @@ async fn an_imported_skill_s_revision_goes_with_its_sessions() {
         let md = served(&bob).await;
         assert!(md.contains(&alpha) && !md.contains(&beta), "{md}");
         if reject {
-            let (status, v) = skills(&alice, json!({"op": "reject", "skill": "ship"})).await;
+            let mut no = json!({"op": "reject", "skill": "ship", "at": 1});
+            let (status, v) = skills(&alice, no.clone()).await;
+            assert_eq!(status, 400, "not the revision they saw: {v}");
+            no["at"] = waits["proposed_at"].clone();
+            let (status, v) = skills(&alice, no).await;
             assert_eq!(status, 200, "{v}");
             assert!(!v.to_string().contains(&beta), "nothing is kept of it: {v}");
             assert!(v["proposal"]["applied"].is_object(), "{v}");
@@ -1998,6 +2002,13 @@ async fn an_imported_skill_s_revision_goes_with_its_sessions() {
     let md = waits["skill_md"].as_str().unwrap();
     assert!(md.contains(&rule) && md.contains("name: ship\n"), "{md}");
     let text = md.replace(&rule, &format!("- {said}"));
+    // The first session's rule split in two: the new half goes with that session too.
+    let first_rule = format!("- Run the {alpha} check before you ship.");
+    assert!(text.contains(&first_rule), "{text}");
+    let text = text.replace(
+        &first_rule,
+        &format!("{first_rule}\n- Read what {alpha} prints."),
+    );
     let text = text.replacen("name: ship\n", "name: ship\nowner: release\n", 1);
     let change = json!({"op": "edit", "skill": "ship", "at": waits["proposed_at"], "text": text});
     let (status, v) = skills(&bob, change.clone()).await;
@@ -2037,6 +2048,10 @@ async fn an_imported_skill_s_revision_goes_with_its_sessions() {
     let v = revised(|| skills(&alice, json!({"op": "review", "skill": "ship"}))).await;
     let kept = v.to_string();
     assert!(kept.contains(&beta) && !kept.contains(&alpha), "{v}");
+    assert!(
+        kept.contains("owner: release"),
+        "drawn from no session: {v}"
+    );
     for who in [&alice, &bob] {
         until(who, &|md| md.contains(&beta) && !md.contains(&alpha)).await;
     }
