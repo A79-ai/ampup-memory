@@ -15966,3 +15966,90 @@ async fn a_lost_table_is_never_made_anew_nor_dropped_for_an_org_that_is_there() 
     );
     assert_eq!(saved(), before);
 }
+
+/// What a scope's extraction cost is kept between asks, and never answered once something of the scope was taken away:
+/// the ask after a delete reads it again, though the kept one is moments old. One old enough to be read again answers
+/// at once while that is done behind it, and the asks after have the new one.
+#[tokio::test]
+async fn a_kept_extraction_price_is_not_answered_past_a_delete() {
+    if !crate::own_process("offboarding::a_kept_extraction_price_is_not_answered_past_a_delete") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    // An episode, and its extraction: one fact, for `usd`.
+    let extracted = async |tag: &str, usd: f64| -> (String, memstore::FactId) {
+        let ep = Episode::new("notes", tag.as_bytes(), &["*"]);
+        let id = ep.episode_id.to_string();
+        store.commit(&scope, "alice", &[ep], &[]).await.unwrap();
+        let mut fact = Fact::new(&format!("project:{tag}"), "status", tag);
+        fact.source_episodes = [id.as_str().into()].into();
+        fact.quote = Some(tag.into());
+        let read = memstore::Extraction {
+            episode_id: id.clone(),
+            extractor: "llm:test@v1".into(),
+            facts: 1,
+            tokens: Some((10, 1)),
+            usd: Some(usd),
+        };
+        let of = fact.fact_id.clone();
+        store
+            .commit_extracted(&scope, "llm:test@v1", &[fact], &[read], &[], None)
+            .await
+            .unwrap();
+        (id, of)
+    };
+    // The figure of a session whose one read served one fact: extracting it, at what a fact of the scope costs.
+    let priced = async |kinds: &std::collections::BTreeMap<String, memstore::fact_reuse::Kind>| {
+        let v = memstore::fact_reuse::session(&store, &scope, kinds)
+            .await
+            .unwrap();
+        v["extraction_usd"].as_f64().unwrap()
+    };
+    // The same, as the tables have it now.
+    let stored = async || {
+        let spend = store.extraction_spend(&scope, 0).await.unwrap();
+        spend.per_fact().unwrap()
+    };
+    let (served, fact) = extracted("xqpriceserved", 1.0).await;
+    let (gone, _) = extracted("xqpricegone", 2.0).await;
+    let from = memstore::now_micros();
+    memstore::fact_reuse::note(&scope, "alice", "search", &[(fact, vec![served])]);
+    let kinds = memstore::fact_reuse::of_session(&scope, "alice", from, memstore::now_micros());
+    // Main's state built once here: a first build counts a loss of its own.
+    store.pin(&scope, memstore::MAIN).await.unwrap();
+    let before = priced(&kinds).await;
+    assert_eq!(before, 1.5);
+
+    // Kept: another extraction only adds, and the figure is the one read before it.
+    extracted("xqpricelater", 6.0).await;
+    assert_ne!(stored().await, before);
+    assert_eq!(priced(&kinds).await, before, "read again at every ask");
+
+    // An episode deleted: what was read before that answers no one.
+    store
+        .retract_episodes(&scope, "alice", &AclTarget::Episode(gone))
+        .await
+        .unwrap();
+    let after = priced(&kinds).await;
+    assert_ne!(after, before, "answered from before the delete");
+    assert_eq!(after, stored().await);
+
+    // From here a kept one is old enough at once: it answers, and the next one is read behind it.
+    // SAFETY: this test runs in a process of its own (`own_process`), and awaits nothing meanwhile.
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "extraction_spend_secs=0") };
+    extracted("xqpricelast", 11.0).await;
+    let now = stored().await;
+    assert_ne!(now, after);
+    assert_eq!(priced(&kinds).await, after, "waited for the read");
+    let t = Instant::now();
+    while priced(&kinds).await != now {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "never read again in the background"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
