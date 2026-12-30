@@ -919,6 +919,7 @@ async fn what_lands_late_in_an_org_made_again_is_taken_back_and_taught_to_no_one
             false => {
                 memstore::offboard::clear_org(&store, &operator, org, Some(org))
                     .await
+                    .done
                     .unwrap();
             }
         }

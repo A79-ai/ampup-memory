@@ -1279,7 +1279,9 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
         PeopleCmd::Org(OrgCmd::Clear { org, confirm }) => {
             let v = match to.store {
                 Some(store) => {
-                    crate::offboard::clear_org(store, &owner(), org, confirm.as_deref()).await?
+                    crate::offboard::clear_org(store, &owner(), org, confirm.as_deref())
+                        .await
+                        .done?
                 }
                 None => {
                     let body = json!({"op": "clear_org", "org": org, "confirm": confirm});

@@ -9371,6 +9371,13 @@ async fn handle(
                         None if let Some(g) = e.downcast_ref::<crate::offboard::OrgGone>() => {
                             reply(StatusCode::CONFLICT, g.answer())
                         }
+                        // Nothing changed, or what is left is done by the same request later, as it says.
+                        None if let Some(b) = (e
+                            .downcast_ref::<crate::people::directory::Busy>())
+                        .filter(|_| !memstore_core::is_transient(&e)) =>
+                        {
+                            in_a_while(&b.0, 60)
+                        }
                         None if memstore_core::is_transient(&e) => {
                             let message = match e.downcast_ref::<crate::people::directory::Busy>() {
                                 Some(b) => b.0.clone(),
@@ -17036,20 +17043,15 @@ async fn directory_change(
                     "sessions held here couldn't be written before the clear: nothing cleared",
                 )?;
             }
-            let done = crate::offboard::clear_org(&store, &actor, &org, confirm.as_deref()).await;
+            let clear = crate::offboard::clear_org(&store, &actor, &org, confirm.as_deref()).await;
             // Not held through the training log's purge below: the store is replaced, and its caches go with it.
             drop(store);
             // Nothing of what was there is served from this server's caches, nor kept in the training log: also
-            // after a clear that stopped partway (run again, it finishes). Not after a refusal, which changed nothing.
-            let refused = done.as_ref().err().is_some_and(|e| {
-                e.downcast_ref::<crate::people::directory::Invalid>()
-                    .is_some()
-                    || e.downcast_ref::<crate::people::directory::Refused>()
-                        .is_some()
-            });
-            if superuser && !refused {
+            // after a clear that stopped partway (run again, it finishes). One that never began changed nothing.
+            if clear.begun {
                 after_org_delete(&state, &org).await;
             }
+            let done = clear.done;
             match &done {
                 Ok(v) => eprintln!("clear_org {org}: done: {v}"),
                 Err(e) => eprintln!("clear_org {org}: failed: {e:#}"),
