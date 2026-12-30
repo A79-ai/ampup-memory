@@ -45,6 +45,7 @@ pub mod metrics;
 pub mod missing;
 pub mod offboard;
 pub mod origin;
+pub mod own_rows;
 pub mod people;
 pub mod phases;
 pub mod pins;
@@ -7745,6 +7746,8 @@ struct DirState {
     stood: std::sync::Mutex<std::collections::VecDeque<(Instant, i64)>>,
     /// The marks forgets left in the ledger ([`forgets`]).
     marks: forgets::Marks,
+    /// The making of its org or team that a side table is of, by the table's uuid ([`own_rows`]).
+    made: std::sync::Mutex<HashMap<uuid::Uuid, i64>>,
     /// The tables that have no metadata file ([`missing`]).
     missing: missing::Missing,
     /// The last load's transient failure, when, and how long until the catalog is read again

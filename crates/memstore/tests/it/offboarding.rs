@@ -9276,6 +9276,223 @@ async fn a_commit_under_way_is_refused_once_its_memory_is_made_again() {
     }
 }
 
+/// Usage totals, spans, model calls, scores and scripts whose write began before their org or team was deleted, cleared
+/// or purged are refused, also as their rows are about to be added, and leave nothing in the one of that name now. What
+/// begins after is kept, but while a clear runs it is refused: the clear may be about to take the table it went to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_row_is_kept_only_by_the_org_its_write_began_in() {
+    const KINDS: [&str; 5] = [
+        "usage_days",
+        "otel_spans",
+        "otel_calls",
+        "otel_scores",
+        "advice_scripts",
+    ];
+    async fn write(
+        s: Store,
+        scope: Scope,
+        kind: &str,
+        tag: &str,
+        began: i64,
+    ) -> anyhow::Result<()> {
+        let (id, episode) = (tag.to_string(), "00".to_string());
+        let kept = async {
+            match kind {
+                "usage_days" => {
+                    let day = ("2026-01-01".to_string(), json!({"skills": tag}).to_string());
+                    s.put_usage_days(&scope, "alice@acme.com", "m-1", &[day])
+                        .await
+                }
+                "otel_spans" => {
+                    let span = memstore::otel_spans::SpanRow {
+                        trace_id: "ab".repeat(16).into(),
+                        span_id: id.into(),
+                        episode: episode.into(),
+                        span: "{}".into(),
+                        ..Default::default()
+                    };
+                    s.write_otel_spans(&scope, &[span]).await
+                }
+                "otel_calls" => {
+                    let call = memstore::otel_calls::CallRow {
+                        call_id: id.into(),
+                        episode: episode.into(),
+                        ..Default::default()
+                    };
+                    s.write_otel_calls(&scope, &[call]).await
+                }
+                "otel_scores" => {
+                    let score = memstore::otel_scores::ScoreRow {
+                        trace_id: "ab".repeat(16),
+                        rule: id,
+                        episodes: vec![episode],
+                        ..Default::default()
+                    };
+                    s.write_otel_scores(&scope, &[score]).await
+                }
+                _ => {
+                    let script = memstore::scripts::ScriptRow {
+                        script_id: id,
+                        owner: String::new(),
+                        generation: 0,
+                        episodes: vec![episode],
+                        body: "{}".into(),
+                    };
+                    s.write_scripts(&scope, "", &[script]).await
+                }
+            }
+        };
+        let began = memstore::forgets::Begun::At(began);
+        memstore::log_org::since(Some(began), kept).await
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let issuer = start_idp().await;
+    let url = servers(&store, &issuer, vec![store.catalog()])
+        .await
+        .remove(0);
+    let served = sends_again(&store.catalog(), &store);
+    let writer = Store::new(served.clone());
+    let make = json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"});
+    let team = json!({"op": "create_team", "org": "acme", "team": "t"});
+    let clear = json!({"op": "clear_org", "org": "acme", "confirm": "acme"});
+    admin(&url, make.clone()).await;
+    admin(&url, team.clone()).await;
+    let now = async || {
+        let read = store.directory_loaded_after(Some(std::time::Instant::now()));
+        read.await.unwrap().last_at
+    };
+    let (org, t) = (
+        Scope::org("acme").unwrap(),
+        Scope::team("acme", "t").unwrap(),
+    );
+    let purge = json!({"op": "purge_team", "org": "acme", "team": "t", "confirm": "t"});
+    let delete = json!({"op": "delete_org", "org": "acme", "confirm": "acme"});
+    let cases = [
+        ("cleared", &org, vec![clear.clone()]),
+        (
+            "made",
+            &org,
+            vec![delete.clone(), make.clone(), team.clone()],
+        ),
+        ("purged", &t, vec![purge, team.clone()]),
+        ("teamcleared", &t, vec![clear]),
+        (
+            "teammade",
+            &t,
+            vec![delete.clone(), make.clone(), team.clone()],
+        ),
+    ];
+    for ((case, scope, ends), held) in cases.into_iter().zip(KINDS) {
+        let before = now().await;
+        for kind in KINDS {
+            write(writer.clone(), scope.clone(), kind, "xqfirst", before)
+                .await
+                .unwrap_or_else(|e| panic!("{case}, {kind}: {e:#}"));
+        }
+        let (reached, at) = tokio::sync::oneshot::channel();
+        let (go, wait) = tokio::sync::oneshot::channel();
+        let hold = Held {
+            ns: NamespaceIdent::new(scope.namespace()),
+            reached,
+            go: wait,
+        };
+        *served.late.lock().unwrap() = Some((held, 1, hold));
+        let late = format!("xqlate{case}");
+        let under_way = tokio::spawn({
+            let (w, scope, late) = (writer.clone(), scope.clone(), late.clone());
+            async move { write(w, scope, held, &late, before).await }
+        });
+        tokio::time::timeout(Duration::from_secs(20), at)
+            .await
+            .expect("the rows were never added")
+            .unwrap();
+        for end in ends {
+            admin(&url, end).await;
+        }
+        // The one of that name now has a table of its own by then.
+        write(store.clone(), scope.clone(), held, "xqnew", now().await)
+            .await
+            .unwrap();
+        go.send(()).unwrap();
+        let said = under_way.await.unwrap();
+        assert!(said.is_err(), "{case}, {held}: answered as saved");
+        for kind in KINDS {
+            let said = write(writer.clone(), scope.clone(), kind, &late, before).await;
+            let why = said.expect_err(&format!("{case}, {kind}")).to_string();
+            assert!(
+                why.contains(memstore::retry::DELETED),
+                "{case}, {kind}: {why}"
+            );
+        }
+        let left = files_with(dir.path(), &late);
+        assert!(left.is_empty(), "{case}: {left:?}");
+        let (after, tag) = (now().await, format!("xqafter{case}"));
+        for kind in KINDS {
+            write(writer.clone(), scope.clone(), kind, &tag, after)
+                .await
+                .unwrap_or_else(|e| panic!("{case}, {kind}: {e:#}"));
+        }
+        assert!(!files_with(dir.path(), &tag).is_empty(), "{case}");
+    }
+
+    // Deleted and made again as a server that knows nothing of it yet looks for the table: the one it finds is the new
+    // org's.
+    let before = now().await;
+    let (reached, at) = tokio::sync::oneshot::channel();
+    let (go, wait) = tokio::sync::oneshot::channel();
+    *served.waits.lock().unwrap() = Some(("usage_days", reached, wait));
+    let knows_nothing = Store::new(served.clone());
+    let late = write(knows_nothing, org.clone(), "usage_days", "xqlate", before);
+    let late = tokio::spawn(late);
+    at.await.unwrap();
+    for end in [delete, make, team] {
+        admin(&url, end).await;
+    }
+    write(
+        store.clone(),
+        org.clone(),
+        "usage_days",
+        "xqnew",
+        now().await,
+    )
+    .await
+    .unwrap();
+    go.send(()).unwrap();
+    late.await
+        .unwrap()
+        .expect_err("kept in the new org's table");
+
+    let before = now().await;
+    write(writer.clone(), org.clone(), "usage_days", "xqfirst", before)
+        .await
+        .unwrap();
+    let key = format!("purge:{org}");
+    let deadline = chrono::Utc::now() + Duration::from_secs(30);
+    let turn = memstore::writer::Turn::acquire(&store, &key, deadline).await;
+    let turn = turn.unwrap();
+    let begins = Event::new("svc:platform", "org.cleared", "acme");
+    store.append_directory(&[begins]).await.unwrap();
+    let during = now().await;
+    let said = write(
+        writer.clone(),
+        org.clone(),
+        "usage_days",
+        "xqduring",
+        during,
+    )
+    .await;
+    let why = said
+        .expect_err("kept in a table the clear takes")
+        .to_string();
+    assert!(why.contains("being cleared"), "{why}");
+    turn.finish().await;
+    write(writer, org, "usage_days", "xqduring", during)
+        .await
+        .unwrap();
+}
+
 /// Nothing written to an org as it was deleted outlives it: a write held before its text is stored, one begun after the
 /// delete by a server that holds the org's tables, and what a writer that was killed left, which the delete run again
 /// takes, the org's and its teams' alike. Names that begin like the org's keep every file. While a delete looks at the

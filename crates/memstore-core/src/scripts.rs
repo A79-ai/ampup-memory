@@ -86,8 +86,7 @@ impl Store {
         rows: &[ScriptRow],
     ) -> Result<()> {
         let ns = scope.namespace();
-        self.ensure_table(&ns, SCRIPTS, scripts_schema()?).await?;
-        let table = self.write_target(&ns, SCRIPTS).await?;
+        let (table, _) = self.own_target(scope, SCRIPTS, scripts_schema).await?;
         let generation = now_micros();
         let generation_now = generation;
         let marker = [ScriptRow {

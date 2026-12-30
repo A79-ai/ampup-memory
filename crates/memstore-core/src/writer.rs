@@ -432,12 +432,7 @@ impl Lease {
             return Ok(());
         }
         let listed = op.list("/").await.context("list the writer lease")?;
-        let number = |prefix: &str| -> Vec<u64> {
-            listed
-                .iter()
-                .filter_map(|e| e.name().strip_prefix(prefix)?.parse::<u64>().ok())
-                .collect()
-        };
+        let number = |prefix: &str| numbered(&listed, prefix);
         let epochs = number("epoch-");
         let top = epochs.iter().copied().max();
         // The next epoch is past every one ever seen here, heartbeats included: an epoch object that went
@@ -595,6 +590,28 @@ impl Lease {
             }
         }
     }
+}
+
+fn numbered(listed: &[opendal::Entry], prefix: &str) -> Vec<u64> {
+    let number = |e: &opendal::Entry| e.name().strip_prefix(prefix)?.parse().ok();
+    listed.iter().filter_map(number).collect()
+}
+
+/// Whether the turn of `key` is anyone's now, this server's own work included, without asking for it. As for one who
+/// asks, a holder that stopped without letting go counts until its heartbeat was seen unchanged for [`TTL`]. False where
+/// no lease can be kept ([`Unavailable`]).
+pub(crate) async fn is_held(store: &Store, key: &str) -> Result<bool> {
+    let lease = task_lease(key);
+    let Located::At(place) = locate(store, &lease.directory()).await? else {
+        return Ok(false);
+    };
+    let listed = place.op.list("/").await.context("list the task lease")?;
+    let held = match numbered(&listed, "epoch-").into_iter().max() {
+        None => false,
+        Some(n) => !lease.lapsed(&place.op, n).await?,
+    };
+    keep(&lease);
+    Ok(held)
 }
 
 enum Located {

@@ -340,7 +340,9 @@ pub async fn keep(store: &Store, scope: &Scope, who: &Principal, args: &Value) -
         }
         rows.push((PLANS.into(), serde_json::to_string(plans)?));
     }
-    let held = store.usage_days(scope).await?;
+    let org = scope.org_name().unwrap_or(crate::DEFAULT_ORG);
+    let made = since(&store.directory().await?.dir, org);
+    let held = store.usage_days(scope, made).await?;
     let machines: BTreeSet<&str> = held
         .iter()
         .filter(|r| r.person == me)
@@ -408,7 +410,7 @@ pub async fn quiet(store: &Store, scope: &Scope) -> Result<usize> {
             .extend(days.filter(|d| (first..=last).contains(d)));
     }
     let mut heard: HashMap<String, i64> = HashMap::new();
-    for r in store.usage_days(scope).await? {
+    for r in store.usage_days(scope, since(&directory.dir, org)).await? {
         let at = heard.entry(r.person).or_default();
         *at = r.at.max(*at);
     }
@@ -450,14 +452,22 @@ pub fn log_refused(org: &str, who: &Principal, why: &str) {
     }
 }
 
-/// Drops what is no longer read: days past [`KEPT_DAYS`] and those a later send replaced. For the nightly window.
+/// Since when (µs) what `org`'s machines sent is its own: its making, or the last time its memory was cleared.
+pub(crate) fn since(dir: &crate::people::directory::Directory, org: &str) -> i64 {
+    dir.orgs.get(org).map_or(0, |o| o.since())
+}
+
+/// Drops what is no longer read: days past [`KEPT_DAYS`], what was sent before the org was made or cleared, and those a
+/// later send replaced. For the nightly window.
 pub async fn prune(store: &Store, scope: &Scope) -> Result<usize> {
     let oldest = chrono::Utc::now().date_naive() - chrono::Days::new(KEPT_DAYS as u64);
+    let org = scope.org_name().unwrap_or(crate::DEFAULT_ORG);
+    let made = since(&store.directory().await?.dir, org);
     store
         .prune_usage_days(
             &scope.namespace(),
             &oldest.to_string(),
-            crate::now_micros() - KEPT_DAYS * 86_400 * 1_000_000,
+            made.max(crate::now_micros() - KEPT_DAYS * 86_400 * 1_000_000),
             500,
         )
         .await

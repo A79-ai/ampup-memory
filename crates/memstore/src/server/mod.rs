@@ -7235,11 +7235,14 @@ async fn operator_ingest_scope(
         };
     };
     let store = state.store.read().unwrap().clone();
-    let dir = crate::people::directory::Directory::load(&store).await?;
+    let read = store.directory().await?;
+    // What is written began with the directory that names the org, one made a moment ago included.
+    crate::log_org::asked(read.last_at);
+    let dir = &read.dir;
     let Some(o) = dir.orgs.get(org) else {
         return Err(bad(format!("no org {org} in the directory")));
     };
-    if let Some(ws) = crate::workspace::spec_of(&dir, org)
+    if let Some(ws) = crate::workspace::spec_of(dir, org)
         && ws.expired(crate::now_micros())
     {
         return Err(bad(format!("workspace {org} is past its time to live")));
@@ -7723,6 +7726,10 @@ fn ingest_reply(done: Result<Value>) -> (StatusCode, Value) {
         ),
         Err(ref e) if let Some(f) = e.downcast_ref::<Forbidden>() => {
             (StatusCode::FORBIDDEN, json!({"error": f.0}))
+        }
+        // Its memory was deleted or cleared meanwhile: not retried, and no failure of the server's.
+        Err(ref e) if let Some(why) = crate::retry::refused_for_good(e) => {
+            (StatusCode::FORBIDDEN, json!({"error": why}))
         }
         // Widening who reads an episode that facts on owned entities cite waits for those owners: not retried,
         // as the same batch gets the same answer until they approve.
@@ -11578,7 +11585,14 @@ async fn handle(
                     }
                     None => {
                         eprintln!("usage/local failed: {e:#}");
-                        crate::report::failure("usage_local", &e);
+                        // Its memory was deleted or cleared meanwhile, or that couldn't be told: no failure of the
+                        // server's, answered 403 or 503 ([`crate::retry::watching`]). The client sends it again
+                        // after either.
+                        let refused = crate::retry::refused_for_good(&e).is_some()
+                            || crate::retry::send_again(&e).is_some();
+                        if !refused {
+                            crate::report::failure("usage_local", &e);
+                        }
                         reply(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             json!({"error": "usage couldn't be kept"}),
