@@ -2418,7 +2418,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
 
 /// On an org's own cell, where a server works out its latest readers' Homes as soon as it is ready: whoever lost what
 /// they read between being written down and the start (Gina her group, Fay disabled, Dave forgotten) isn't answered it,
-/// nor whoever loses it between their Home being made and their first ask (Hal his group, Ivy her note forgotten).
+/// nor whoever loses it between their Home being made and their first ask (Hal his group, Ivy her note, taken back).
 /// Bob's first Home, answered from the one kept with his own note, shows they were made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() {
@@ -2478,8 +2478,7 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
     for (n, club) in [("gina", &gina_club), ("hal", &hal_club)] {
         closure(a.to_string(), json!({"user": id(n), "add": [club]})).await;
     }
-    // Ivy's is one she wrote herself, so hers to forget.
-    let notes: Vec<Episode> = names[..5]
+    let notes: Vec<Episode> = names
         .iter()
         .map(|n| {
             let acl = match *n {
@@ -2494,10 +2493,6 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
         .collect();
     store.commit(&scope, "test", &notes, &[]).await.unwrap();
     let bearer = |n: &str| id_token(&issuer, &id(n));
-    let note = json!({"source": format!("{}:note", tag("ivy")), "body": format!("a note for ivy in {run}"), "mine": true});
-    let (status, text) = post(&format!("{a}/remember{sel}"), &bearer("ivy"), &note).await;
-    assert_eq!(status, 200, "ivy's note not written: {text}");
-    let ivys = serde_json::from_str::<Value>(&text).unwrap()["episode_id"].clone();
     // Once A reads each one's note: a Home asked for before it does is kept without it, and answered for a while.
     for n in names {
         let token = bearer(n);
@@ -2558,7 +2553,7 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
         matches!(made, Some(4 | 5)),
         "B made {made:?} Homes right after it was ready: {log}"
     );
-    // Asked before anything is forgotten through B, which would drop every Home it keeps.
+    // Asked before anything is taken back through B, which would drop every Home it keeps.
     let ask = json!({"op": "home"});
     let (status, his) = post(&format!("{b}/browse{sel}"), &bearer("bob"), &ask).await;
     assert_eq!(status, 200, "{his}");
@@ -2575,12 +2570,12 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
         }
         if n == "ivy" {
             let (status, text) = post(
-                &format!("{b}/forget{sel}"),
-                &bearer("ivy"),
-                &json!({"episode_id": ivys}),
+                &format!("{b}/retract{sel}"),
+                ADMIN_KEY,
+                &json!({"source": format!("{}:note", tag("ivy"))}),
             )
             .await;
-            assert_eq!(status, 200, "ivy's note not forgotten: {text}");
+            assert_eq!(status, 200, "ivy's note not taken back: {text}");
         }
         let (_, first) = post(&format!("{b}/browse{sel}"), &bearer(n), &ask).await;
         assert!(
