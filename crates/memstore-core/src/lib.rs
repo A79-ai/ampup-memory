@@ -3501,29 +3501,7 @@ impl Vis {
         // ways the state alone can't rule out. A new file's row of a commit main doesn't hold (its ledger row comes
         // after it, or never) changes only when its episode ages out ([`retimed`]): a build reads nothing else of it but
         // the conversation it names, where that was forgotten.
-        let known = |e: &str| {
-            self.acls.contains_key(e)
-                || self.retracted.contains(e)
-                || self.documents.of.contains_key(e)
-        };
-        let mut again: Vec<(&RecordBatch, usize)> = vec![];
-        let look = |b: &'_ RecordBatch, all: bool| {
-            let (commit, id) = (
-                string_column(b, "commit_id"),
-                string_column(b, "episode_id"),
-            );
-            (0..b.num_rows())
-                .filter(|&i| (all || commits.contains(commit.value(i))) && known(id.value(i)))
-                .collect::<Vec<_>>()
-        };
-        for &b in &episodes {
-            again.extend(look(b, true).into_iter().map(|i| (b, i)));
-        }
-        if !commits.is_empty() {
-            for b in now[1].iter() {
-                again.extend(look(b, false).into_iter().map(|i| (b, i)));
-            }
-        }
+        let again = self.rows_again(&episodes, &now[1], &commits);
         let mut under_deleted = UnderDeleted::of(&self.source_deletes, &ledger, &now[0], &|c| {
             commits.contains(c)
         });
@@ -3751,6 +3729,42 @@ impl Vis {
         Ok(added)
     }
 
+    /// The rows written since of episodes this state knows, for main's state ([`Vis::added_since`]) and a branch's
+    /// ([`Vis::branch_unchanged`]) alike: every such row of the files `added` since, and those of the new `commits`
+    /// in every file of `now`. The ledger and the episodes are read apart, so a row can be read before the commit it
+    /// is of: it counts once that lands, in whichever file it is.
+    fn rows_again<'a>(
+        &self,
+        added: &[&'a RecordBatch],
+        now: &'a [RecordBatch],
+        commits: &HashSet<&str>,
+    ) -> Vec<(&'a RecordBatch, usize)> {
+        let known = |e: &str| {
+            self.acls.contains_key(e)
+                || self.retracted.contains(e)
+                || self.documents.of.contains_key(e)
+        };
+        let look = |b: &RecordBatch, all: bool| {
+            let (commit, id) = (
+                string_column(b, "commit_id"),
+                string_column(b, "episode_id"),
+            );
+            (0..b.num_rows())
+                .filter(|&i| (all || commits.contains(commit.value(i))) && known(id.value(i)))
+                .collect::<Vec<_>>()
+        };
+        let mut again = vec![];
+        for &b in added {
+            again.extend(look(b, true).into_iter().map(|i| (b, i)));
+        }
+        if !commits.is_empty() {
+            for b in now {
+                again.extend(look(b, false).into_iter().map(|i| (b, i)));
+            }
+        }
+        again
+    }
+
     /// Why this state of a branch other than main, built from the tables `built_from`, must be built again for the
     /// tables `now`; Ok when a build of `now` gives this same state, so it is served as it is. A branch reads main
     /// for what takes memory away (a delete, a retraction, a narrowed ACL, retention: main's word holds on every
@@ -3759,10 +3773,11 @@ impl Vis {
     /// before its commit landed), but for retraction rows whose commit isn't in the ledger yet
     /// ([`only_uncommitted_rows`]); the ledger and episodes were only appended to; none of the scope's new commits
     /// is on this branch; each new commit on main follows only main's commits (no merge brings another branch's
-    /// commits to main, where its deletes would hold here); and no new episode row is one of a commit this state
-    /// holds (read after its commit), is one this state knows under readers other than those it holds it under (a
-    /// row written again can narrow its ACL, which main's newest row governs here), carries a deleted source, or
-    /// ages out under retention before this state would. Anything else is built.
+    /// commits to main, where its deletes would hold here); no row since of an episode this state knows
+    /// ([`Vis::rows_again`], as main's state looks for them) names readers other than those it holds it under (main's
+    /// newest row governs them here) or is of someone else's words ([`Vis::sayers`]); and no new episode row is one
+    /// of a commit this state holds (read after its commit), carries a deleted source, or ages out under retention
+    /// before this state would. Anything else is built.
     fn branch_unchanged(
         &self,
         ns: &str,
@@ -3825,15 +3840,9 @@ impl Vis {
                 return Err("a merge brings another branch's commits to main");
             }
         }
-        let known = |e: &str| {
-            self.acls.contains_key(e)
-                || self.retracted.contains(e)
-                || self.documents.of.contains_key(e)
-        };
         for b in &episodes {
             let text = |c: &str| crate::text(b, c).expect(c);
-            let (id, source) = (text("episode_id"), text("source"));
-            let (commit, acl) = (text("commit_id"), text("acl"));
+            let (commit, source) = (text("commit_id"), text("source"));
             for i in 0..b.num_rows() {
                 // The ledger and the episodes are read apart, so a state can be built from a ledger that holds a
                 // commit and episodes that don't hold its rows yet: they arrive later, as new rows of a commit
@@ -3841,24 +3850,38 @@ impl Vis {
                 if self.committed.contains(commit.value(i)) {
                     return Err("rows of a commit the branch holds, read after it");
                 }
-                // A row written again on main governs the branch's readers of it by its ACL alone (its document,
-                // kind and time count only on the commits the branch holds, which this one isn't): one naming the
-                // readers the branch holds it under (a record sent again) changes nothing here. Its source and
-                // its age are looked at below, as a new episode's are.
-                if known(id.value(i))
-                    && !self
-                        .acls
-                        .get(id.value(i))
-                        .is_some_and(|held| same_readers(held, &split_list(acl.value(i))))
-                {
-                    return Err("an episode written again");
-                }
                 // A delete naming a source takes what was written under it until then ([`retracted`]): a build says.
                 if self
                     .retraction_targets
                     .contains(&format!("source:{}", source.value(i)))
                 {
                     return Err("an episode of a deleted source");
+                }
+            }
+        }
+        // A row written again on main governs the branch's readers of it by its ACL, and adds whose words it is (its
+        // document, kind and time count only on the commits the branch holds, which this one isn't): one naming the
+        // readers and the person the branch holds it under (a record sent again) changes nothing here. Its age is
+        // looked at below, as a new episode's is.
+        for (b, i) in self.rows_again(&episodes, &now[1], &commits) {
+            let e = string_column(b, "episode_id").value(i);
+            let acl = split_list(string_column(b, "acl").value(i));
+            if !(self.acls.get(e)).is_some_and(|held| same_readers(held, &acl)) {
+                return Err(WRITTEN_AGAIN);
+            }
+            let source = string_column(b, "source").value(i);
+            if self
+                .retraction_targets
+                .contains(&format!("source:{source}"))
+            {
+                return Err("an episode of a deleted source");
+            }
+            if episode_types::name_of_source(source).is_some()
+                && let Some((_, _, said)) = self.kinds.get(e)
+            {
+                let sayer = origin::sayer_id(source);
+                if *said != sayer && !(self.sayers.get(e)).is_some_and(|all| all.contains(&sayer)) {
+                    return Err("an episode someone else said too");
                 }
             }
         }
@@ -13014,7 +13037,7 @@ impl Store {
         if last.fresh_until.is_some_and(|t| now_micros() >= t) {
             return Ok(None);
         }
-        let (_, tables, _) = self.vis_tables(&ns).await?;
+        let (_, tables, _) = self.vis_tables_of(&key).await?;
         let (ledger, episodes, quotes, schemas, closures, retractions, retention, decisions) =
             tables;
         let stamp: VisStamp = [
@@ -14520,6 +14543,50 @@ impl Store {
         Ok((read_at, tables, Instant::now()))
     }
 
+    /// [`Store::vis_tables`], for the state held or built for `key`. Another branch's than main: where the ledger names
+    /// commits of the scope since the state held was made, every other table is read again unless it was read after
+    /// that ledger. A commit's rows are written before it, so none it names is missing from what is read then. Main's
+    /// is made from the tables as they were last read, and made up to the rest as they come.
+    async fn vis_tables_of(&self, key: &(String, String)) -> Result<(Instant, VisTables, Instant)> {
+        let ns = key.0.as_str();
+        let (read_at, mut tables, read) = self.vis_tables(ns).await?;
+        if !side_state(&key.1) {
+            return Ok((read_at, tables, read));
+        }
+        let held = self.held_vis(key).map(|(built_from, _)| built_from);
+        let added = held.as_ref().map(|h| added_batches(&h[0], &tables.0.rows));
+        if let Some(Some(added)) = added
+            && !added.iter().any(|b| {
+                let scope = string_column(b, "scope");
+                (0..b.num_rows()).any(|i| scope.value(i) == ns)
+            })
+        {
+            return Ok((read_at, tables, read));
+        }
+        // The ledger may have been read again since: its later time asks for no less.
+        let ledger = format!("{SYSTEM_NS}.{LEDGER}");
+        let since = (self.cache.entries.lock().unwrap().get(&ledger)).map_or(read, |e| e.loaded);
+        let again = |name: &'static str| self.rows_read_since(ns, name, since);
+        let (episodes, quotes, schemas, closures, retractions, retention, decisions) = tokio::try_join!(
+            again(EPISODES),
+            again(QUOTES),
+            again(SCHEMAS),
+            again(CLOSURES),
+            again(RETRACTIONS),
+            again(RETENTION),
+            again(governance::TABLE)
+        )?;
+        tables.1 = episodes.unwrap_or(tables.1);
+        tables.2 = quotes.unwrap_or(tables.2);
+        // One that isn't there stays the empty one read above: a state goes by the very tables it was built from.
+        tables.3 = schemas.map_or(tables.3, |s| s.rows);
+        tables.4 = closures.map_or(tables.4, |s| s.rows);
+        tables.5 = retractions.map_or(tables.5, |s| s.rows);
+        tables.6 = retention.map_or(tables.6, |s| s.rows);
+        tables.7 = decisions.map_or(tables.7, |s| s.rows);
+        Ok((read_at, tables, Instant::now()))
+    }
+
     /// [`Store::view_of`] without the request's state.
     async fn view_read(
         &self,
@@ -14529,7 +14596,12 @@ impl Store {
         may_lag: bool,
     ) -> Result<(Arc<Vis>, Arc<Added>)> {
         let ns = scope.namespace();
-        let (mut read_at, tables, read_done) = self.vis_tables(&ns).await?;
+        let key = match pinned {
+            None => (ns.clone(), branch.to_string()),
+            // No branch name holds '@'.
+            Some((pin, _)) => (ns.clone(), format!("{branch}@{pin}")),
+        };
+        let (mut read_at, tables, read_done) = self.vis_tables_of(&key).await?;
         // A pin that waited on a table's load (one written here since, or past the hard limit) says so in its
         // slow-request line, apart from a build it waited on.
         if read_done.duration_since(read_at) >= Duration::from_millis(100) {
@@ -14562,11 +14634,6 @@ impl Store {
             (&ledger, &episodes, &quotes),
             [&schemas, &closures, &retractions, &retention, &decisions],
         );
-        let key = match pinned {
-            None => (ns.clone(), branch.to_string()),
-            // No branch name holds '@'.
-            Some((pin, _)) => (ns.clone(), format!("{branch}@{pin}")),
-        };
         // Episodes age out with no write to mark it: past `fresh_until` the state is rebuilt.
         let cached = |stamp: &VisStamp| {
             self.held_vis(&key)
@@ -14588,7 +14655,7 @@ impl Store {
         // table that shrank since: a team's memory purged), the state is built from what was read, as before.
         if behind_held(&self.vis, &key, &stamp) {
             let tables;
-            (read_at, tables, _) = self.vis_tables(&ns).await?;
+            (read_at, tables, _) = self.vis_tables_of(&key).await?;
             (
                 ledger,
                 episodes,
@@ -14802,7 +14869,7 @@ impl Store {
             // and every reader queued here with it): it builds what it read.
             if VIS_BACKGROUND.try_with(|_| ()).is_err() {
                 let tables;
-                (read_at, tables, _) = self.vis_tables(&ns).await?;
+                (read_at, tables, _) = self.vis_tables_of(&key).await?;
                 (
                     ledger,
                     episodes,
@@ -15718,7 +15785,18 @@ impl Store {
     /// that runs on every commit (the publication gate) then kept an org's tables from ever serving warm. Calls that
     /// come while one loads wait for one load between them, begun after they came.
     pub async fn side_rows_now(&self, ns: &str, name: &str) -> Result<Arc<Vec<RecordBatch>>> {
+        let snap = self.rows_read_since(ns, name, Instant::now()).await?;
+        Ok(snap.map(|s| s.rows).unwrap_or_default())
+    }
+
+    /// A table as a load begun at `at` or later read it: the one cached where it was, else one made now, as
+    /// [`Store::side_rows_now`] makes it. None when the table doesn't exist.
+    async fn rows_read_since(&self, ns: &str, name: &str, at: Instant) -> Result<Option<Snapshot>> {
         let key = format!("{ns}.{name}");
+        let since = |e: &&CacheEntry| e.fetched.is_some() && e.began.is_some_and(|b| b >= at);
+        if let Some(e) = self.cache.entries.lock().unwrap().get(&key).filter(since) {
+            return Ok(Some(e.snap.clone()));
+        }
         let known = self.cache.entries.lock().unwrap().contains_key(&key);
         if !known {
             let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
@@ -15727,7 +15805,7 @@ impl Store {
                     .lock()
                     .unwrap()
                     .insert(key, Instant::now());
-                return Ok(Arc::default());
+                return Ok(None);
             }
             self.forget_missing(ns, name);
         }
@@ -15738,9 +15816,8 @@ impl Store {
         let loading = self.cache.loading(&key);
         let _turn = loading.lock().await;
         let waited = started.elapsed();
-        let since = |e: &&CacheEntry| e.fetched.is_some() && e.began.is_some_and(|b| b >= started);
         if let Some(e) = self.cache.entries.lock().unwrap().get(&key).filter(since) {
-            return Ok(e.snap.rows.clone());
+            return Ok(Some(e.snap.clone()));
         }
         let loading_at = Instant::now();
         let snap = refresh(&*self.catalog(), &self.cache, ns, name).await?;
@@ -15751,7 +15828,7 @@ impl Store {
             Some(loading_at.elapsed()),
         );
         self.trim(ns);
-        Ok(snap.rows)
+        Ok(Some(snap))
     }
 
     /// [`Store::side_rows_now`], shared by the callers whose store waits between reads ([`Store::reads_apart`]): a read
