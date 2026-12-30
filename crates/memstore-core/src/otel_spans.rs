@@ -244,6 +244,11 @@ fn newest(mut rows: Vec<(i64, SpanRow)>) -> Vec<SpanRow> {
     all
 }
 
+/// How long before a late span of a trace its conversation may have started to be found
+/// ([`Store::otel_trace_conversations`]): traces last minutes. The spans of one that lasts longer are kept, listed as
+/// spans of no conversation.
+const LATE_SPANS: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
 impl Store {
     /// The table, loaded in one round trip to the catalog: whether it exists is asked (two more) only when the load
     /// fails.
@@ -416,22 +421,31 @@ impl Store {
         .await
     }
 
-    /// The episode of each trace of `traces` whose conversation `writer` sent before (none for a trace it sent
-    /// only spans of no conversation of, or nothing): the newest.
+    /// The episode of each trace of `traces` (its id, and when the earliest of its spans at hand started, in µs) whose
+    /// conversation `writer` sent before (none for a trace it sent only spans of no conversation of, or nothing): the
+    /// newest. Looked for among the spans that started at most [`LATE_SPANS`] before: trace ids are random, and no
+    /// file's bounds rule one out, so without that bound every export with a trace of no conversation read every file
+    /// of the table.
     pub async fn otel_trace_conversations(
         &self,
         scope: &Scope,
         writer: &str,
-        traces: &[String],
+        traces: &[(String, i64)],
     ) -> Result<HashMap<String, String>> {
-        if traces.is_empty() {
+        let Some(first) = traces.iter().map(|(_, at)| *at).min() else {
             return Ok(HashMap::new());
-        }
-        let wanted: std::collections::HashSet<&str> = traces.iter().map(String::as_str).collect();
+        };
+        let since = first.saturating_sub(LATE_SPANS.as_micros() as i64);
+        let wanted: std::collections::HashSet<&str> =
+            traces.iter().map(|(t, _)| t.as_str()).collect();
         let wanted = &wanted;
         self.spans_read(scope, |table| async move {
             let is = iceberg::expr::Reference::new("trace_id")
-                .is_in(traces.iter().map(iceberg::spec::Datum::string));
+                .is_in(traces.iter().map(|(t, _)| iceberg::spec::Datum::string(t)))
+                .and(
+                    iceberg::expr::Reference::new("started_at")
+                        .greater_than_or_equal_to(iceberg::spec::Datum::timestamptz_micros(since)),
+                );
             let cols = ["trace_id", "episodes", "writer", "listed", "recorded_at"];
             let mut newest: HashMap<String, (i64, String)> = HashMap::new();
             for b in crate::scan_rows(&table, Some(&cols), Some(is)).await? {
