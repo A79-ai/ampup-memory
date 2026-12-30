@@ -1160,15 +1160,18 @@ function ReviewModal({
   const holds =
     p.pr?.state === "open" && p.pr.holds?.proposed_at === p.proposed_at;
   const waiting = awaitingPr(p);
+  const canPr = d.may_review && d.origin === "repo" && !p.stale && !holds && prs;
+  const canOpen = canPr && !waiting && p.pr?.state !== "open";
   return (
     <Modal
       title={
         <>
-          {live ? "Changes" : "Review changes"}
+          <span className="rs-kicker">Skill revision</span>
+          {d.name}
           {live && <> <span className="rs-badge is-keep">Approved</span></>}
         </>
       }
-      sub={`${d.name} · ${d.origin !== "compiled" ? "SKILL.md" : "skill"}`}
+      sub={p.proposed_at ? `Proposed ${when(p.proposed_at)}` : undefined}
       onClose={() => onClose(editing !== null && editing !== revised)}
       footer={
         <>
@@ -1176,9 +1179,8 @@ function ReviewModal({
             {d.origin === "repo" ? (
               prs ? (
                 <>
-                  A {forgeOf(d.repo) === "GitLab" ? "merge" : "pull"} request changes <code>{d.path}</code> in{" "}
-                  {repoName(d.repo)} and nothing else; a person merges it on {forgeOf(d.repo)}. Closing it
-                  unmerged tells the next review not to propose it again.
+                  {canOpen ? "Opens" : "Nothing changes without"} a{" "}
+                  {forgeOf(d.repo) === "GitLab" ? "merge" : "pull"} request in {repoName(d.repo)}.
                 </>
               ) : (
                 <>
@@ -1220,7 +1222,7 @@ function ReviewModal({
               <Icon name="branch" size={13} /> View pull request
             </a>
           )}
-          {d.may_review && d.origin === "repo" && !p.stale && !holds && prs && (
+          {canPr && (
             <button
               type="button"
               className="btn btn-primary"
@@ -1254,12 +1256,22 @@ function ReviewModal({
         <ol className="rs-numbered">
           {p.changes.map((c, i) => (
             <li key={i}>
-              <span className="rs-num">{i + 1}</span>
-              <div>
-                <strong className="rs-change">{c.title ?? c.what}</strong>
-                {c.why && <div className="muted rs-small">{c.why}</div>}
-                <Source d={d} ids={c.sessions} onTrace={onTrace} />
-              </div>
+              <details>
+                <summary>
+                  <span className="rs-num">{i + 1}</span>
+                  <strong className="rs-change">{c.title ?? c.what}</strong>
+                  <Icon name="chevron" size={14} />
+                </summary>
+                <div className="rs-change-body">
+                  {c.title && c.what && <div>{c.what}</div>}
+                  {c.why && (
+                    <div className="muted">
+                      <strong>Why:</strong> {c.why}
+                    </div>
+                  )}
+                  <Source d={d} ids={c.sessions} onTrace={onTrace} />
+                </div>
+              </details>
             </li>
           ))}
         </ol>
