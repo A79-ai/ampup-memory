@@ -57,6 +57,9 @@ use crate::{Episode, Scope, Store};
 pub const ACTOR: &str = "memstore:dream-rules";
 /// The step's record of what it last saw: a fingerprint and when, no text.
 pub const RECORD: &str = "dream/rules/last";
+/// Bumped when a prompt or a rule of the step changes meaning: part of what it last saw, so every scope's rules are
+/// read again once (a step that only ever saw them unchanged would never look with the new prompt).
+const VERSION: &str = "r2";
 /// The most notes one call reads to back the rules.
 const NOTES_SHOWN: usize = 300;
 /// The most of a note's text it reads: as much as the share pass reads.
@@ -338,6 +341,7 @@ fn fingerprint(rules: &[Rule], notes: &[crate::advice::TeamNote], people: usize)
                 .map(|n| format!("note {} {}", n.key, n.version)),
         )
         .chain(std::iter::once(format!("people {people}")))
+        .chain(std::iter::once(format!("version {VERSION}")))
         .collect();
     crate::keep::fingerprint(&state)
 }

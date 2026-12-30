@@ -586,6 +586,9 @@ pub struct Report {
     /// What the step over the team's standing rules did in the same look ([`crate::dream_rules`]), as counts: None
     /// where it doesn't run (a pass by hand).
     pub rules: Option<Value>,
+    /// What the step over people's own notes and the team's task notes did in the same look
+    /// ([`crate::dream_notes`]), as counts: None where it doesn't run.
+    pub notes: Option<Value>,
     /// What the night's look at the decisions that waited for a person did in the same look ([`waited_step`]), as
     /// counts: None where it doesn't run (a pass by hand, or decisions that wait however long).
     pub waited: Option<Value>,
@@ -631,6 +634,8 @@ pub async fn pass_with(
 pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Result<Report> {
     // The team's standing rules first, on a gate of their own: the facts' pass may take the night step's whole time.
     let rules = rules_step(store, scope, ex, gate).await;
+    // Then the notes: each person's own, and the team's task notes, against the rules as they now stand.
+    let notes = notes_step(store, scope, ex, gate).await;
     // Then what waited long enough for a person, before the pass weighs anything new: no model call, and due whether
     // or not new facts wait.
     let waited = waited_step(store, scope, gate).await;
@@ -645,6 +650,7 @@ pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> 
     )
     .await?;
     report.rules = rules;
+    report.notes = notes;
     report.waited = waited;
     Ok(report)
 }
@@ -686,6 +692,30 @@ async fn waited_step(store: &Store, scope: &Scope, gate: &Gate) -> Option<Value>
 /// The step over the team's standing rules ([`crate::dream_rules::step`]) in a look at `scope`: at most once a night
 /// as `gate` counts them ([`Gate::since`]), never while the window is open for a look that only falls back on it, under
 /// a task lease of its own, and never failing the look: what it did, or why it didn't, as counts.
+/// The notes step ([`crate::dream_notes`]) in a look at `scope`: never while the window is open for a look that only
+/// falls back on it, and never failing the look.
+pub(crate) async fn notes_step(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    gate: &Gate,
+) -> Option<Value> {
+    let now = now_micros();
+    if gate.held(now) {
+        return Some(json!({"result": "skipped", "skipped_for": "window"}));
+    }
+    if !crate::settings::DREAM_NOTES.get() {
+        return Some(json!({"result": "skipped", "skipped_for": "off"}));
+    }
+    match crate::dream_notes::step(store, scope, ex, gate.since(now), gate.budget.until).await {
+        Ok(r) => Some(r.counts()),
+        Err(e) => {
+            eprintln!("dream notes {scope}: failed: {e:#}");
+            Some(json!({"result": "failed", "error": crate::server::writer::redacted(&e)}))
+        }
+    }
+}
+
 pub(crate) async fn rules_step(
     store: &Store,
     scope: &Scope,
@@ -741,7 +771,7 @@ impl Report {
             "refused": self.refused,
             "refused_by": self.refused_by, "released": self.released,
             "recorded": self.recorded, "commits": self.commits, "duration_ms": self.duration_ms,
-            "rules": self.rules, "waited": self.waited,
+            "rules": self.rules, "notes": self.notes, "waited": self.waited,
         })
     }
 
@@ -1058,6 +1088,7 @@ pub(crate) fn pass_actor(a: &str) -> bool {
         && a != REVIEW_SOURCE
         && a != crate::prune::RECORD_SOURCE
         && !a.starts_with(crate::notes_dream::ACTOR)
+        && a != crate::dream_notes::SOURCE
         && !a.ends_with(&format!("/{RELEASE}"))
 }
 
@@ -2636,10 +2667,11 @@ async fn release(
         };
         // A person's review rests on no fact and is never released: it is what keeps a pass from deciding again.
         // Nor is a prune's record (`crate::prune`): it rests on no fact, and it is what undoes the prune; nor when the
-        // prune last planned.
+        // prune last planned. Nor a decision about notes (`crate::dream_notes`): it rests on notes, not facts.
         if source == REVIEW_SOURCE
             || key.starts_with(crate::prune::PRUNED)
             || key == crate::prune::PLANNED
+            || source == crate::dream_notes::SOURCE
         {
             continue;
         }

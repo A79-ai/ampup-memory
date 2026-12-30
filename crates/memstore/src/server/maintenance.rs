@@ -351,7 +351,8 @@ pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Resul
             gate.budget.until = Some(Instant::now() + budget.mul_f64(0.85));
             gate.window = running();
             Ok(
-                json!({"result": "rules_only", "rules": crate::dream::rules_step(store, scope, &ex, &gate).await}),
+                json!({"result": "rules_only", "rules": crate::dream::rules_step(store, scope, &ex, &gate).await,
+                    "notes": crate::dream::notes_step(store, scope, &ex, &gate).await}),
             )
         }
         _ => Ok(json!({"result": "none"})),
