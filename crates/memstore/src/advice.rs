@@ -10901,6 +10901,50 @@ pub async fn trim_team_notes(
     actor: &str,
     trims: &[Trim],
 ) -> Result<(Vec<(usize, String)>, usize)> {
+    let changes: Vec<NoteChange> = trims
+        .iter()
+        .map(|t| NoteChange {
+            key: t.key.clone(),
+            version: t.version.clone(),
+            text: t.text.clone(),
+            kind: "trimmed".into(),
+            summary: format!(
+                "{} items that only said what {} standing team rules say taken out",
+                t.removed,
+                t.rules.len()
+            ),
+        })
+        .collect();
+    let out = write_team_notes(store, scope, actor, &changes).await?;
+    if !out.0.is_empty() {
+        crate::kept_answers::changed(&scope.namespace(), "team notes trimmed of team rules");
+    }
+    Ok(out)
+}
+
+/// A change to a team task note ([`write_team_notes`]): its new text, written as the version after `version`, and
+/// how the note's history names it (`kind`, `summary`).
+pub struct NoteChange {
+    pub key: String,
+    /// The version it was read as, kept readable: the new text is written as the next.
+    pub version: String,
+    pub text: String,
+    pub kind: String,
+    pub summary: String,
+}
+
+/// Writes each of `changes` as a new version of its team note, as `actor`, with the change in the note's history
+/// ([`Map::edits`], `from` the version it replaces, which stays readable and can be written again as an admin
+/// restores any version). Only under the scope's learn claim, as [`hold`] writes the map, and only a note still at
+/// the version it was read as. Answers which were written (by index, with the new version's id), and how many were
+/// left as they were: all of them while a learn holds the claim, or one whose note changed meanwhile.
+pub async fn write_team_notes(
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    changes: &[NoteChange],
+) -> Result<(Vec<(usize, String)>, usize)> {
+    let trims = changes;
     let Some(_claim) = crate::advice_loop::claim(scope) else {
         return Ok((vec![], trims.len()));
     };
@@ -10936,12 +10980,8 @@ pub async fn trim_team_notes(
         map.edits.entry(t.key.clone()).or_default().push(NoteEdit {
             at: crate::now_micros(),
             by: actor.to_string(),
-            kind: "trimmed".into(),
-            summary: format!(
-                "{} items that only said what {} standing team rules say taken out",
-                t.removed,
-                t.rules.len()
-            ),
+            kind: t.kind.clone(),
+            summary: t.summary.clone(),
             from: t.version.clone(),
         });
         docs.push(e);
@@ -10950,7 +10990,6 @@ pub async fn trim_team_notes(
         return Ok((vec![], left));
     }
     write_admin_map(store, scope, &mut map, actor, docs).await?;
-    crate::kept_answers::changed(&scope.namespace(), "team notes trimmed of team rules");
     Ok((written, left))
 }
 

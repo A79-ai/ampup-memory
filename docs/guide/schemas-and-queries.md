@@ -273,6 +273,8 @@ filed under two ids.
   with at least `AMPUP_MEMORY_DREAM_FACTS` (20) new facts of its own, each within 100
   model calls a pass. A pass that was cut off or left work is gone on with later that day, hourly, until nothing is
   left or the scope's passes made `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (2000) calls that day.
+- Where the scope's `extract` is off (the default), it leaves facts as they are: no new decisions, none that waited
+  applies, and Review lists none waiting. What it applied before stands and can be undone. Turned on, it goes on.
 - `ampup-memory dream [scope] [--dry-run] [--calls N] [--local DIR]` runs a pass now.
 - Undo: `ampup-memory retract-facts <scope> --extractor dream:<model>@s2` takes back everything a dreamer wrote.
 

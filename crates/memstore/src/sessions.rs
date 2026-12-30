@@ -47,6 +47,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::extract::Extractor;
+use crate::forgets::Begun;
+use crate::late::{Entry, InTable, Landing, NotAsked, WrittenLate};
 use crate::people::directory::Directory;
 use crate::qa_log::{Ended, Logged, SessionPart};
 use crate::runs::Refused;
@@ -1483,7 +1485,7 @@ struct Held {
     actor: String,
     version: u64,
     /// When the work it is from began ([`crate::forgets`]): its first step's held here since the last flush.
-    began: Option<crate::forgets::Begun>,
+    began: Option<Begun>,
 }
 
 /// A held row's key: the server it is held for ([`Store::server_id`]), its namespace and its session's id.
@@ -1518,7 +1520,9 @@ struct HeldTranscript {
     /// What was forgotten of the session's conversation when this was made ([`forgotten`]).
     forgot: BTreeSet<String>,
     /// When the end that holds it began ([`crate::forgets`]).
-    began: Option<crate::forgets::Begun>,
+    began: Option<Begun>,
+    /// The last change of the directory it was last checked against ([`stays`]).
+    stood: Option<i64>,
     /// The last delete of its source that had landed when it arrived ([`last_deleted`]): a later one takes it. Both
     /// are the ledger's times, so no server's clock is compared with another's.
     deleted: Option<i64>,
@@ -1626,6 +1630,7 @@ async fn hold_record(
         session: session.to_string(),
         forgot,
         began: crate::log_org::begun(),
+        stood: None,
         deleted,
         rounds: 0,
     };
@@ -2340,8 +2345,17 @@ pub fn flush_interval() -> Duration {
 }
 
 /// What one flush commits: per catalog (its index among the flush's), namespace and actor, the store, scope, rows,
-/// and their keys and versions.
-type Groups = BTreeMap<(usize, String, String), (Store, Scope, Vec<Logged>, Vec<(Key, u64)>)>;
+/// their keys and versions, and when the work each is from began, by session ([`begun_at`]).
+type Groups = BTreeMap<
+    (usize, String, String),
+    (
+        Store,
+        Scope,
+        Vec<Logged>,
+        Vec<(Key, u64)>,
+        std::collections::HashMap<String, Option<Begun>>,
+    ),
+>;
 
 /// Commits the held session rows, one commit per catalog, scope and actor; returns how many. Each row goes to the
 /// catalog it was held for, checked against that catalog's directory: a process serving several (as the tests run
@@ -2376,6 +2390,11 @@ pub async fn flush_last() -> Result<usize> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// How many session rows are held for the next [`flush`].
+pub fn rows_held() -> usize {
+    BUFFER.lock().len()
 }
 
 /// How many session records are held for the next [`flush`].
@@ -2423,7 +2442,7 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
     let began = std::time::Instant::now();
     recheck().await;
     // Each row is asked of its own beginning ([`goes`]), by the directory read next; its commit, of this one.
-    let round = Some(crate::forgets::Begun::Round(std::time::Instant::now()));
+    let round = Some(Begun::Round(std::time::Instant::now()));
     let mut catalogs = Catalogs::new();
     let mut failed = None;
     let transcripts = match only {
@@ -2497,7 +2516,8 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
         }
         let g = groups
             .entry((at, key.1.clone(), h.actor))
-            .or_insert_with(|| (h.store, h.scope, vec![], vec![]));
+            .or_insert_with(|| (h.store, h.scope, vec![], vec![], Default::default()));
+        g.4.insert(h.l.answer_id.clone(), begun_at(&g.0, h.began));
         g.2.push(h.l);
         if !still_held {
             g.3.push((key, h.version));
@@ -2518,12 +2538,22 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
         }
     }
     let (mut written, mut waits) = (0, false);
-    for ((_, ns, actor), (store, scope, rows, keys)) in groups {
+    // Those whose files are gone ([`crate::retry::files_gone`]): not tried for each of their people, as every other
+    // org's rows wait. Theirs stay held.
+    let mut gone = std::collections::HashSet::new();
+    for ((at, ns, actor), (store, scope, rows, keys, started)) in groups {
+        if gone.contains(&(at, ns.clone())) {
+            continue;
+        }
+        let stood = catalogs[at].1.as_ref().map(|d| d.last_at);
         // One org's commit failing, a panic included, leaves the others' to land.
         let mut wait = None;
         let write = crate::log_org::since(round, async {
             let (rows, vis) = as_flushed(&store, &scope, &rows, began).await?;
-            let written = store.write_qa_rows(&scope, &actor, &rows).await;
+            let write = async |rows: &[Logged]| {
+                write_rows(&store, &scope, &actor, rows, &started, stood).await
+            };
+            let written = write(&rows).await;
             // Its log can't take what the rows the server made on its own need: the people's go without waiting.
             let rows = match written {
                 Err(e) if e.chain().any(|c| c.is::<crate::NoColumn>()) => {
@@ -2531,14 +2561,14 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
                         .filter(|l| l.made_from_at.is_none())
                         .collect();
                     wait = Some(e);
-                    store.write_qa_rows(&scope, &actor, &steps).await?;
+                    write(&steps).await?;
                     steps
                 }
                 Err(e) => return Err(e),
                 Ok(()) => rows,
             };
             let again = forgotten_as_written(&store, &scope, &rows, &vis).await?;
-            store.write_qa_rows(&scope, &actor, &again).await
+            write(&again).await
         });
         match crate::rounds::tried("session_flush", &scope, write).await {
             Ok(()) => {
@@ -2562,11 +2592,6 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
                     }
                 };
                 written += rows.len();
-                // Checked before the rows leave the buffer's care: a forget that ran while they were committed
-                // found none of them, and runs again ([`recheck`]) until it has.
-                RECHECK
-                    .lock()
-                    .push((store.clone(), scope.clone(), Arc::new(rows)));
                 settle(&keys).await;
             }
             Err(e) => {
@@ -2574,12 +2599,14 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
                     "memstore: {} session rows in {ns} not written yet (kept): {e:#}",
                     rows.len()
                 );
-                // It may have panicked once the rows had landed: looked at as rows committed are.
-                if e.is::<crate::rounds::Panicked>() {
-                    let of = (store.clone(), scope.clone(), Arc::new(rows));
-                    RECHECK.lock().push(of);
+                let files_gone = crate::retry::files_gone(&e);
+                if files_gone {
+                    gone.insert((at, ns));
                 }
-                failed = Some(e);
+                // Who asked for these rows alone goes on only once they are written.
+                if !files_gone || only.is_some() {
+                    failed = Some(e);
+                }
             }
         }
     }
@@ -2597,7 +2624,7 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
 /// log once a row needed it ([`stays`]).
 type Catalogs = Vec<(
     std::sync::Arc<dyn iceberg::Catalog>,
-    Option<Directory>,
+    Option<Arc<crate::people::directory::Folded>>,
     Option<Vec<crate::people::directory::Event>>,
 )>;
 
@@ -2608,11 +2635,11 @@ async fn stays(
     at: usize,
     store: &Store,
     scope: &Scope,
-    held: (&Logged, Option<crate::forgets::Begun>),
+    held: (&Logged, Option<Begun>),
     failed: &mut Option<anyhow::Error>,
 ) -> Option<bool> {
     let (_, dir, log) = &mut catalogs[at];
-    match goes(store, dir.as_ref()?, log, scope, held).await {
+    match goes(store, &dir.as_ref()?.dir, log, scope, held).await {
         Ok(goes) => Some(!goes),
         Err(e) => {
             eprintln!(
@@ -2632,7 +2659,7 @@ async fn goes(
     dir: &Directory,
     log: &mut Option<Vec<crate::people::directory::Event>>,
     scope: &Scope,
-    (l, began): (&Logged, Option<crate::forgets::Begun>),
+    (l, began): (&Logged, Option<Begun>),
 ) -> Result<bool> {
     // Forgotten since, and maybe invited again: none of what they did before is theirs any more.
     if let Some(org) = scope.org_name().and_then(|o| dir.orgs.get(o))
@@ -2670,7 +2697,7 @@ async fn directory_of(
     {
         return at;
     }
-    let read = Directory::fresh(store);
+    let read = store.directory_loaded_after(Some(std::time::Instant::now()));
     let dir = match crate::rounds::tried("session_flush", "the directory", read).await {
         Ok(dir) => Some(dir),
         Err(e) => {
@@ -2732,7 +2759,7 @@ async fn flush_transcripts(
     }
     let mut groups: BTreeMap<(usize, String, String), Vec<(Key, HeldTranscript)>> = BTreeMap::new();
     let mut gone = vec![];
-    for (k, t) in held {
+    for (k, mut t) in held {
         let at = directory_of(catalogs, &t.store, failed).await;
         match stays(
             catalogs,
@@ -2745,10 +2772,13 @@ async fn flush_transcripts(
         .await
         {
             None => {}
-            Some(true) => groups
-                .entry((at, k.1.clone(), t.asker.clone()))
-                .or_default()
-                .push((k, t)),
+            Some(true) => {
+                t.stood = catalogs[at].1.as_ref().map(|d| d.last_at);
+                groups
+                    .entry((at, k.1.clone(), t.asker.clone()))
+                    .or_default()
+                    .push((k, t))
+            }
             // Dropped with what an earlier flush may have stored of it, or kept until that can be.
             Some(false) => match t.store.drop_left_out(&t.scope, &[&*t.ep]).await {
                 Ok(()) => gone.push((k, t)),
@@ -2768,8 +2798,21 @@ async fn flush_transcripts(
             gone.len()
         );
     }
-    let done: Vec<(Key, HeldTranscript, Result<()>)> = futures::stream::iter(groups.into_values())
-        .map(commit_held)
+    // The memories (catalog and namespace) whose files are gone: found so once, not by each of their people's.
+    let files_gone = parking_lot::Mutex::new(std::collections::HashSet::new());
+    let done: Vec<(Key, HeldTranscript, Result<()>)> = futures::stream::iter(groups)
+        .map(async |((at, ns, _), group)| {
+            if files_gone.lock().contains(&(at, ns.clone())) {
+                return vec![];
+            }
+            let done = commit_held(group).await;
+            let is_gone =
+                |(_, _, r): &(_, _, Result<()>)| r.as_ref().is_err_and(crate::retry::files_gone);
+            if done.iter().any(is_gone) {
+                files_gone.lock().insert((at, ns));
+            }
+            done
+        })
         .buffer_unordered(TRANSCRIPT_GROUPS_AT_ONCE)
         .flat_map(futures::stream::iter)
         .collect()
@@ -2779,10 +2822,6 @@ async fn flush_transcripts(
     for (k, t, r) in done {
         match r {
             Ok(()) => {
-                // As a row is: a forget that ran during the commit found none of it, and runs again until it has.
-                RECHECK
-                    .lock()
-                    .push((t.store.clone(), t.scope.clone(), Arc::new(vec![t.row()])));
                 landed.push((k, t));
             }
             Err(e) if refused_for_good(&e) => {
@@ -2797,17 +2836,14 @@ async fn flush_transcripts(
                     "memstore: session {}'s transcript in {} not written yet (kept): {e:#}",
                     t.session, t.scope
                 );
-                // As a row's.
-                if e.is::<crate::rounds::Panicked>() {
-                    let of = (t.store.clone(), t.scope.clone(), Arc::new(vec![t.row()]));
-                    RECHECK.lock().push(of);
-                }
                 if e.is::<NotChecked>()
                     && let Some(h) = TRANSCRIPTS.lock().by_id.get_mut(&k)
                 {
                     h.rounds += 1;
                 }
-                *failed = Some(e);
+                if !crate::retry::files_gone(&e) {
+                    *failed = Some(e);
+                }
             }
         }
     }
@@ -2877,6 +2913,10 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
         Err(e) if e.is::<NotChecked>() => group
             .into_iter()
             .map(|(k, t)| (k, t, Err(NotChecked.into())))
+            .collect(),
+        Err(e) if crate::retry::files_gone(&e) => group
+            .into_iter()
+            .map(|(k, t)| (k, t, Err(anyhow::anyhow!("{e:#}"))))
             .collect(),
         Err(e) if group.len() == 1 => {
             let (k, t) = group.into_iter().next().expect("one");
@@ -2998,8 +3038,22 @@ async fn commit_checked(records: &[&HeldTranscript]) -> Result<Unwritten> {
         let landed = match rest.is_empty() {
             true => None,
             false => {
+                // Looked at again once it has ended ([`recheck`]), however its answer comes.
+                let of = records.iter().map(|t| (t, &t.ep.episode_id));
+                let of = of.filter(|(_, id)| rest.iter().any(|e| e.episode_id == **id));
+                let of = of.map(|(t, id)| WroteOf {
+                    entry: entry(&t.row()),
+                    record: Some(id.clone()),
+                    began: begun_at(store, t.began),
+                });
+                let stood = records.iter().map(|t| t.stood).min().flatten();
+                let w = Wrote::begin(store, scope, crate::EPISODES, of.collect(), stood);
+                let _writing = w.landing.writing();
+                let check = check.clone().landing(&w.landing);
                 let landed = store.commit_arrived(scope, &first.asker, &rest, &check);
-                let landed = landed.await.inspect_err(|e| {
+                let landed = landed.await;
+                w.answered.store(landed.is_ok(), Ordering::Relaxed);
+                let landed = landed.inspect_err(|e| {
                     if e.is::<NotChecked>() {
                         crate::metrics::RECORDS_KEPT_BACK.inc_by(rest.len() as u64);
                     }
@@ -3103,82 +3157,301 @@ async fn settle_transcripts(
     ROOM.notify_waiters();
 }
 
-/// Session rows committed whose askers may have been forgotten as they were: see [`recheck`].
-type Committed = Vec<(Store, Scope, Arc<Vec<Logged>>)>;
-static RECHECK: std::sync::LazyLock<parking_lot::Mutex<Committed>> =
-    std::sync::LazyLock::new(Default::default);
+/// What a commit wrote of one session: its row, or one of its records.
+struct WroteOf {
+    entry: Entry,
+    /// The record's id.
+    record: Option<String>,
+    /// When its work began, as a place in the directory's log ([`crate::forgets`]).
+    began: Option<Begun>,
+}
 
-/// For the rows each flush committed, reads the directory again and, for each asker forgotten meanwhile (a forget
-/// that ran during the commit, and found none of them; [`goes`]), forgets them in that scope again. What fails (the directory
-/// or a forget) stays for the next flush, and the rest go on: what a forgotten person wrote never outlives it.
-///
-/// An entry leaves the list only once it is done, so one cut short or that panics is gone over again too. A flush alone
-/// takes from the list, one at a time ([`FLUSHING`]); what is added meanwhile goes at its end.
-async fn recheck() {
-    let (mut at, held) = (0, RECHECK.lock().len());
-    for _ in 0..held {
-        let (store, scope, rows) = RECHECK.lock()[at].clone();
-        let look = forget_departed(&store, &scope, &rows);
-        let left = crate::rounds::caught("session_flush", &scope, look).await;
+/// A write of session rows or records, from before it is made until it is known that none of it was late: see
+/// [`recheck`].
+struct Wrote {
+    store: Store,
+    scope: Scope,
+    /// The table it writes.
+    table: &'static str,
+    of: Vec<WroteOf>,
+    /// The last change of the directory that what it writes was checked against. None: nothing says.
+    stood: Option<i64>,
+    landing: Landing,
+    /// Whether it was answered: what it wrote is there. Else it may be, or may come.
+    answered: std::sync::atomic::AtomicBool,
+    made: std::time::Instant,
+    waits: parking_lot::Mutex<Waits>,
+}
+
+/// What a [`Wrote`] waits for.
+#[derive(Default)]
+struct Waits {
+    /// Where its table stood when its commit wasn't there.
+    table: Option<crate::late::Stood>,
+    /// Not looked at before then.
+    until: Option<std::time::Instant>,
+    /// Whether the directory couldn't be read for it, and when that was last said.
+    unread: bool,
+    said: Option<std::time::Instant>,
+}
+
+static RECHECK: std::sync::LazyLock<parking_lot::Mutex<Vec<Arc<Wrote>>>> =
+    std::sync::LazyLock::new(Default::default);
+/// The writes [`RECHECK`] holds at most: past it, the oldest go, one waiting for the directory last.
+const RECHECK_MAX: usize = 50_000;
+/// How long a write waits for a delete of its memory to end, or to be known, before it is let go. One whose directory
+/// can't be read is never let go for its age: that it waits is said once in this time.
+const RECHECK_FOR: Duration = Duration::from_secs(24 * 3600);
+/// How long one that found its memory being deleted waits to look again: each look asks the store for the delete's turn.
+const RECHECK_AGAIN: Duration = Duration::from_secs(10);
+/// How long one waits where even that couldn't be asked. Never let go for its age, as one whose directory can't be read.
+const RECHECK_UNASKED: Duration = Duration::from_secs(60);
+
+impl Wrote {
+    /// A write of `of` to `table` of `scope`, about to be made.
+    fn begin(
+        store: &Store,
+        scope: &Scope,
+        table: &'static str,
+        of: Vec<WroteOf>,
+        stood: Option<i64>,
+    ) -> Arc<Wrote> {
+        let w = Arc::new(Wrote {
+            store: store.clone(),
+            scope: scope.clone(),
+            table,
+            of,
+            stood,
+            landing: Landing::default(),
+            answered: Default::default(),
+            made: std::time::Instant::now(),
+            waits: Default::default(),
+        });
         let mut list = RECHECK.lock();
-        match left {
-            Ok(left) if left.is_empty() => {
-                list.remove(at);
-                continue;
-            }
-            Ok(left) => list[at].2 = Arc::new(left),
-            Err(_) => {}
+        if list.len() >= RECHECK_MAX {
+            let first = list.iter().position(|w| !w.waits.lock().unread);
+            let gone = list.remove(first.unwrap_or(0));
+            eprintln!(
+                "memstore: more than {RECHECK_MAX} session writes to look at again: the oldest, in {}, is let go",
+                gone.scope
+            );
         }
-        at += 1;
+        list.push(w.clone());
+        w
+    }
+
+    /// Off the list.
+    fn done(self: &Arc<Self>) {
+        RECHECK.lock().retain(|w| !Arc::ptr_eq(w, self));
+    }
+
+    /// Stays for a later look, unless it has for [`RECHECK_FOR`].
+    fn wait(self: &Arc<Self>, why: &str) {
+        self.waits.lock().until = Some(std::time::Instant::now() + RECHECK_AGAIN);
+        if self.made.elapsed() < RECHECK_FOR {
+            return;
+        }
+        eprintln!(
+            "memstore: {} session rows or records in {} let go, not looked at again: {why}",
+            self.of.len(),
+            self.scope
+        );
+        self.done();
+    }
+
+    /// Stays until the directory can be read.
+    fn unread(&self) {
+        let mut waits = self.waits.lock();
+        waits.unread = true;
+        let last = waits.said.unwrap_or(self.made);
+        if last.elapsed() >= RECHECK_FOR {
+            waits.said = Some(std::time::Instant::now());
+            eprintln!(
+                "memstore: {} session rows or records in {} still wait, after {} hours, to be checked against the \
+                 directory, which can't be read",
+                self.of.len(),
+                self.scope,
+                self.made.elapsed().as_secs() / 3600
+            );
+        }
     }
 }
 
-/// Forgets in `scope` again each asker of `rows` forgotten since ([`recheck`]). The rows to go over again: all where the
-/// directory can't be read, else those of the askers whose forget failed.
-async fn forget_departed(store: &Store, scope: &Scope, rows: &[Logged]) -> Vec<Logged> {
-    let now = match Directory::fresh(store).await {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!(
-                "memstore: session rows in {scope} not checked yet against the directory: {e:#}"
-            );
-            return rows.to_vec();
+/// Writes `rows` to the log of `scope`, as [`StoreQaLog::write_qa_rows`] does, to be looked at again ([`recheck`]).
+async fn write_rows(
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    rows: &[Logged],
+    began: &std::collections::HashMap<String, Option<Begun>>,
+    stood: Option<i64>,
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let of = rows.iter().map(|l| WroteOf {
+        entry: entry(l),
+        record: None,
+        began: began.get(&l.answer_id).copied().flatten(),
+    });
+    let w = Wrote::begin(store, scope, crate::QA_LOG, of.collect(), stood);
+    let writing = w.landing.writing();
+    let r = (store.write_qa_rows_as(scope, actor, rows, &w.landing)).await;
+    w.answered.store(r.is_ok(), Ordering::Relaxed);
+    drop(writing);
+    r
+}
+
+fn entry(l: &Logged) -> Entry {
+    Entry {
+        answer_id: l.answer_id.clone(),
+        asker: l.asker.clone(),
+        asked_at: l.asked_at,
+    }
+}
+
+/// `began`, by the place in the directory's log it stands for: a server keeps for a while only where it stood when.
+fn begun_at(store: &Store, began: Option<Begun>) -> Option<Begun> {
+    began.and_then(|b| store.place_of(b)).map(Begun::At)
+}
+
+/// What is late in one scope, and the writes it is of.
+type LateIn = (WrittenLate, Vec<Arc<Wrote>>);
+
+/// Looks at each write of session rows and records that has ended ([`Wrote`]), by the directory as it is then: what was
+/// written of someone forgotten meanwhile, or in memory deleted, emptied or made again meanwhile, is taken back, by the
+/// commit that wrote it ([`Store::take_late`]). A forget or a delete that ran during the commit found none of it. Nothing
+/// else of theirs is touched: someone invited again keeps what they have written since.
+///
+/// A write leaves the list only once it is done, so one cut short or that panics is gone over again too. A flush alone
+/// takes from the list ([`FLUSHING`]). One still under way, or whose memory is being deleted, waits for a later flush.
+async fn recheck() {
+    let all: Vec<Arc<Wrote>> = RECHECK.lock().clone();
+    let mut ended = vec![];
+    // Tables that couldn't be read just now: not read again for each write to them.
+    let mut unreadable = std::collections::HashSet::new();
+    for w in all {
+        let now = std::time::Instant::now();
+        if w.waits.lock().until.is_some_and(|t| now < t) {
+            continue;
         }
-    };
-    let mut left = std::collections::BTreeSet::new();
-    let mut log = None;
-    for l in rows {
-        // Its commit was asked when it began ([`crate::forgets`]).
-        let landed = Some(crate::forgets::Begun::At(i64::MAX));
-        match goes(store, &now, &mut log, scope, (l, landed)).await {
-            Ok(true) => {
-                left.insert(l.asker.clone());
+        let Some(commits) = w.landing.ended() else {
+            continue;
+        };
+        if commits.is_empty() {
+            w.done();
+            continue;
+        }
+        // Known before the directory is read: what lands after that read may be late by a change it doesn't have.
+        if !w.answered.load(Ordering::Relaxed) {
+            let mut stood = w.waits.lock().table;
+            let ns = w.scope.namespace();
+            let table = (w.store.server_id(), ns.clone(), w.table);
+            if unreadable.contains(&table) {
+                w.wait("their table can't be read");
+                continue;
             }
-            Ok(false) => {}
-            Err(e) => {
+            let look = w.store.in_table(&ns, w.table, &commits, &mut stood);
+            let there = crate::rounds::tried("session_flush", &w.scope, look).await;
+            w.waits.lock().table = stood;
+            match there {
+                Ok(InTable::Yes) => {}
+                Ok(InTable::Never) => {
+                    w.done();
+                    continue;
+                }
+                Ok(InTable::NotYet) => {
+                    w.wait("nothing says whether they were written");
+                    continue;
+                }
+                Err(e) => {
+                    w.wait(&format!("their table can't be read: {e:#}"));
+                    unreadable.insert(table);
+                    continue;
+                }
+            }
+        }
+        ended.push((w, commits));
+    }
+    let mut catalogs = Catalogs::new();
+    let mut late: BTreeMap<(usize, String), LateIn> = BTreeMap::new();
+    for (w, commits) in ended {
+        let at = directory_of(&mut catalogs, &w.store, &mut None).await;
+        let Some(dir) = &catalogs[at].1 else {
+            w.unread();
+            continue;
+        };
+        w.waits.lock().unread = false;
+        let goes = w.of.iter().filter(|of| is_late(&w, &dir.dir, of));
+        let goes: Vec<&WroteOf> = goes.collect();
+        if goes.is_empty() {
+            w.done();
+            continue;
+        }
+        // Those of a scope together: a record is kept by a commit that stays, not by another of these.
+        let (all, of) = late.entry((at, w.scope.namespace())).or_default();
+        for g in goes {
+            all.entries.insert(g.entry.clone());
+            all.records.extend(g.record.clone());
+        }
+        all.commits.extend(commits);
+        of.push(w);
+    }
+    for ((at, _), (late, of)) in late {
+        let (store, scope) = (&of[0].store, &of[0].scope);
+        let dir = catalogs[at].1.clone().expect("it was read");
+        let take = store.take_late(scope, &dir.dir, &late);
+        match crate::rounds::tried("session_flush", scope, take).await {
+            Ok(None) => of
+                .iter()
+                .for_each(|w| w.wait("their memory is still being deleted")),
+            Ok(Some(took)) => {
                 eprintln!(
-                    "memstore: session rows in {scope} not checked yet against the directory's log: {e:#}"
+                    "memstore: {} session rows and {} records in {scope} taken back, {} records kept for another's \
+                     commit: their asker was forgotten, or their memory deleted, before they were written",
+                    took.rows, took.records, took.shared
                 );
-                return rows.to_vec();
+                match took.again {
+                    true => of
+                        .iter()
+                        .for_each(|w| w.wait("a record of theirs is written again")),
+                    false => of.iter().for_each(Wrote::done),
+                }
+            }
+            Err(e) => {
+                // The store is slow to say either: not asked at every flush. A table whose files are gone has none of theirs
+                // to take. Any other take that was begun is made again by the next.
+                if e.is::<NotAsked>() || crate::retry::is_swept(&e) {
+                    let until = Some(std::time::Instant::now() + RECHECK_UNASKED);
+                    of.iter().for_each(|w| w.waits.lock().until = until);
+                }
+                eprintln!(
+                    "memstore: late session rows in {scope} not taken back yet (a later flush does): {e:#}"
+                );
             }
         }
     }
-    let mut failed = vec![];
-    for asker in left {
-        eprintln!(
-            "memstore: session rows in {scope} forgotten again: their asker was, or their org deleted"
-        );
-        let ns = scope.namespace();
-        let forget = store.forget_in(&ns, &asker);
-        if let Err(e) = crate::rounds::tried("session_flush", scope, forget).await {
-            eprintln!(
-                "memstore: forgetting a departed asker's session rows in {scope} again failed: {e:#}"
-            );
-            failed.push(asker);
-        }
-    }
-    let kept = rows.iter().filter(|l| failed.contains(&l.asker));
-    kept.cloned().collect()
+}
+
+/// Whether what `w` wrote `of` a session was late, by the directory `dir` read since it landed: its org or team deleted,
+/// emptied or made again after the directory it was checked against, or its asker forgotten after its work began.
+/// Changes of the directory are compared with each other, never with a clock, but for a write nothing says the
+/// place of.
+fn is_late(w: &Wrote, dir: &Directory, of: &WroteOf) -> bool {
+    let Some(name) = w.scope.org_name() else {
+        return false;
+    };
+    let gone = |stood: i64| {
+        dir.purging.contains(name)
+            || dir.purged.contains(name)
+            || (dir.orgs.get(name).and_then(|o| o.since_in(&w.scope)))
+                .is_none_or(|since| since > stood)
+    };
+    let Some(org) = dir.orgs.get(name) else {
+        return true;
+    };
+    gone(w.stood.unwrap_or(of.entry.asked_at))
+        || (w.store).begun_before_forget(org, &of.entry.asker, of.began)
 }
 
 /// Drops the rows `done` from the buffer, each unless it changed since it was read for the flush.
@@ -3927,6 +4200,8 @@ pub fn held_mark(store: &Store, scope: &Scope) -> (usize, u64) {
 
 /// The scope's sessions as they stand: the log's, with the rows held for the next flush over them (an end its
 /// agent made is final, as in the log).
+/// Every row the log has, from before the org was made again or emptied too: anything handed to a model goes through
+/// [`own_of`].
 pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Arc<Logged>>> {
     list_where(store, scope, |_| true).await
 }
@@ -3934,6 +4209,8 @@ pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Arc<Logged>>> {
 /// [`list`], only the sessions `keep` keeps, which reads fields every row of a session shares (its id, asker,
 /// kind): only those are listed ([`crate::qa_log::list_where`]). The log's entries are shared, never copied; a held
 /// row replaces its entry.
+/// Every row the log has, from before the org was made again or emptied too: anything handed to a model goes through
+/// [`own_of`].
 pub async fn list_where(
     store: &Store,
     scope: &Scope,
@@ -3945,7 +4222,7 @@ pub async fn list_where(
 
 /// [`list_where`], from the log as it is now, not as this store last read it: for what a model is shown of it, which a
 /// forget another server took may have changed since. Three catalog reads, shared by whatever reads the scope next. The
-/// ledger first: the rows of each commit it names are written by then.
+/// ledger first: the rows of each commit it names are written by then. Only the scope's own ([`own_of`]).
 pub async fn list_now(
     store: &Store,
     scope: &Scope,
@@ -3961,7 +4238,68 @@ pub async fn list_now(
     )?;
     // In a request, what it read before is not what the listing is served from.
     crate::request_wrote_to(scope);
-    list_where(store, scope, keep).await
+    own_of(store, scope, list_where(store, scope, keep).await?).await
+}
+
+/// How far a session's time, a server's clock's, is trusted beside the directory's: one within this of the change
+/// it is compared with counts as from before it.
+const CLOCKS_APART: i64 = 5 * 60 * 1_000_000;
+
+/// Those of `logged` that are of `scope`'s memory as it is now: not of an org or a team deleted or emptied before, whose
+/// name this one has, nor of someone from before they were forgotten. A row says only when its session was asked, by a
+/// server's clock, so one that can't be told ([`CLOCKS_APART`]) is left out. An org that had no memory before its own
+/// keeps every session, however old: its memory may be older than its entry in the directory.
+pub(crate) async fn own_of(
+    store: &Store,
+    scope: &Scope,
+    mut logged: Vec<Arc<Logged>>,
+) -> Result<Vec<Arc<Logged>>> {
+    let (Some(name), Some(first)) = (scope.org_name(), logged.iter().map(|l| l.asked_at).min())
+    else {
+        return Ok(logged);
+    };
+    let now = std::time::Instant::now();
+    let folded = store.directory_loaded_after(Some(now)).await?;
+    let dir = &folded.dir;
+    let Some(org) = dir.orgs.get(name) else {
+        if dir.purging.contains(name) || dir.purged.contains(name) {
+            logged.clear();
+        }
+        return Ok(logged);
+    };
+    let before = |l: &Logged, at: i64| l.asked_at <= at.saturating_add(CLOCKS_APART);
+    // A team never purged has all that was written for it (0).
+    let mut since = scope.team_name().map_or(0, |t| org.ledger_since(t));
+    since = since.max(org.cleared_at);
+    if since < org.created_at && first <= org.created_at.saturating_add(CLOCKS_APART) {
+        let log = store.directory_events().await?;
+        if log.iter().any(|e| e.org == name && e.op == "org.delete") {
+            since = org.created_at;
+        }
+    }
+    logged.retain(|l| {
+        let forgotten = |(u, f): (&String, &crate::forgets::Forgot)| {
+            crate::people::directory::forgets(&l.asker, u) && f.done.is_none_or(|at| before(l, at))
+        };
+        (since == 0 || !before(l, since)) && !org.forgot.iter().any(forgotten)
+    });
+    Ok(logged)
+}
+
+/// Whether `l`, one of a sweep's `sessions`, is of `scope`'s own ([`own_of`]), read into `own` by the first that asks.
+async fn is_own(
+    store: &Store,
+    scope: &Scope,
+    sessions: &[Arc<Logged>],
+    own: &mut Option<std::collections::HashSet<(String, String)>>,
+    l: &Logged,
+) -> Result<bool> {
+    let of = |l: &Logged| (l.answer_id.clone(), l.asker.clone());
+    if own.is_none() {
+        let read = own_of(store, scope, sessions.to_vec()).await?;
+        *own = Some(read.iter().map(|l| of(l)).collect());
+    }
+    Ok(own.as_ref().is_some_and(|o| o.contains(&of(l))))
 }
 
 /// A session as a model is shown it ([`as_kept`]).
@@ -4009,13 +4347,18 @@ pub(crate) fn read_from(vis: &crate::Vis, l: &Logged) -> Vec<String> {
 
 /// Session `l` as it stands, to show a model, with its person's next message among the scope's sessions `all`: read
 /// once the sweep has read the tables as they are now ([`list_now`]), so never from before a forget another server had
-/// taken by then. None where the session isn't listed, or its row names a record forgotten since: a later sweep reads the row that replaces it.
+/// taken by then. None where the session isn't listed (`all` has the scope's own alone, [`own_of`]), or its row names a
+/// record forgotten since: a later sweep reads the row that replaces it.
 async fn as_kept(
     store: &Store,
     scope: &Scope,
     l: &Logged,
     all: &Arc<Vec<Arc<Logged>>>,
 ) -> Result<Option<AsKept>> {
+    let own = |n: &Arc<Logged>| n.answer_id == l.answer_id && n.asker == l.asker;
+    if !all.iter().any(own) {
+        return Ok(None);
+    }
     let read_at = store.newest_commit_at(scope).await?;
     let vis = store.visibility(scope, MAIN).await?;
     let mine = |n: &Logged| n.asker == l.asker && n.kind.as_deref() == Some(KIND);
@@ -4489,9 +4832,10 @@ pub(crate) async fn forgot_whole(
     l: &Logged,
     since: Option<std::time::Instant>,
 ) -> Result<bool> {
-    match crate::qa_log::conversation_of(l) {
-        Some(of) => forgot_conversation(store, scope, &of, &l.asker, since).await,
-        None => Ok(false),
+    let of: Vec<String> = crate::qa_log::forgotten_as(l).collect();
+    match of.is_empty() {
+        true => Ok(false),
+        false => forgot_any(store, scope, &of, &l.asker, since).await,
     }
 }
 
@@ -4502,17 +4846,18 @@ pub(crate) async fn forgot_whole_here(store: &Store, scope: &Scope, l: &Logged) 
     Ok(crate::qa_log::forgot(&vis, l))
 }
 
-/// Whether `asker` forgot their conversation `of` whole ([`forgot_whole`]).
-pub(crate) async fn forgot_conversation(
+/// Whether `asker` forgot any of the conversations `of` whole ([`forgot_whole`]): one read for all of them.
+async fn forgot_any(
     store: &Store,
     scope: &Scope,
-    of: &str,
+    of: &[String],
     asker: &str,
     since: Option<std::time::Instant>,
 ) -> Result<bool> {
     let rows = store.forget_rows_now(scope, since, forgets_whole).await?;
     let vis = store.lagging_visibility(scope, MAIN).await?;
-    if vis.forgot_conversation(of, asker) {
+    let forgot = |vis: &crate::Vis| of.iter().any(|c| vis.forgot_conversation(c, asker));
+    if forgot(&vis) {
         return Ok(true);
     }
     if rows.iter().all(|e| vis.is_forgotten(e)) {
@@ -4521,7 +4866,7 @@ pub(crate) async fn forgot_conversation(
     // One this server hasn't seen: whether it was committed.
     store.side_rows_now(crate::SYSTEM_NS, crate::LEDGER).await?;
     crate::request_wrote_to(scope);
-    Ok((store.visibility(scope, MAIN).await?).forgot_conversation(of, asker))
+    Ok(forgot(&*store.visibility(scope, MAIN).await?))
 }
 
 /// Whether a row under `document` says a conversation was forgotten whole, whoever's.
@@ -4542,7 +4887,7 @@ async fn as_flushed(
     since: std::time::Instant,
 ) -> Result<(Vec<Logged>, Arc<crate::Vis>)> {
     let mut vis = store.lagging_visibility(scope, MAIN).await?;
-    if (rows.iter()).any(|l| crate::qa_log::conversation_of(l).is_some()) {
+    if (rows.iter()).any(|l| crate::qa_log::forgotten_as(l).next().is_some()) {
         let markers = store
             .forget_rows_now(scope, Some(since), forgets_whole)
             .await?;
@@ -5523,10 +5868,13 @@ pub(crate) async fn forgotten_of(
         let forgot = vis.forgotten_by(me).chain(said.map(|(_, e)| e));
         return Ok(forgot.map(String::from).collect());
     }
+    // Deleted by its own id (`session_delete`), whatever conversation it ran in or none.
+    let deleted = memstore_core::deleted_session(id);
     let theirs = |source: &str, d: Option<&str>| {
         d.is_some_and(|d| {
             of_conversation(d, &ids)
-                || of.is_some_and(|of| memstore_core::forgets_conversation(d, source, of, asker))
+                || (of.into_iter().chain([deleted.as_str()]))
+                    .any(|of| memstore_core::forgets_conversation(d, source, of, asker))
         }) || record_session(source, asker).is_some_and(|s| ids.iter().any(|id| id == s))
     };
     let rows = store.forget_rows_now(scope, None, theirs).await?;
@@ -9638,6 +9986,7 @@ async fn judge(
             session: l.answer_id.clone(),
             forgot: forgot.clone(),
             began: crate::log_org::begun(),
+            stood: crate::log_org::begun().and_then(|b| store.place_of(b)),
             deleted: kept.read_at,
             rounds: 0,
         };
@@ -9653,9 +10002,6 @@ async fn judge(
             };
             // One whose source was deleted is named too: its session goes with it.
             if u.forgotten.is_empty() || !u.deleted.is_empty() {
-                // As a flush's records are ([`recheck`]).
-                let of = (t.store.clone(), t.scope.clone(), Arc::new(vec![t.row()]));
-                RECHECK.lock().push(of);
                 return Ok(true);
             }
             Ok(false)
@@ -11246,6 +11592,9 @@ pub async fn sweep(
     // A first index's sessions, to grade and judge together once the rest are gone over.
     let mut later = vec![];
     let mut round = None;
+    // Which of them are the scope's own ([`own_of`]): read once a sweep, and only by one that has words of theirs to
+    // show a model, or to keep notes of.
+    let mut own: Option<std::collections::HashSet<(String, String)>> = None;
     // Each copied only while it is gone over.
     for l in sessions.iter().map(|l| Logged::clone(l)) {
         // Its verdicts' outcome and its reward follow how it went now ([`sync_outcome`]): a PR landed, a rating
@@ -11361,7 +11710,10 @@ pub async fn sweep(
             && crate::served_checks::holds(scope, &l.asker);
         if checkable && waits(&l, settled) {
             done.facts_waiting += 1;
-        } else if checkable && let Some(d) = decider.as_ref() {
+        } else if checkable
+            && let Some(d) = decider.as_ref()
+            && is_own(store, scope, &sessions, &mut own, &l).await?
+        {
             // Reads a little before its start count as its own (a hook's recall beside its start), never ones
             // before the end of the person's session that came before it.
             let before = sessions
@@ -11406,7 +11758,8 @@ pub async fn sweep(
                     put_after(store, scope, &l.asker, f, from);
                 }
             } else if done.unread >= MAX_READ_AGAIN
-                || read_again(store, scope, &l, &signed(&l.asker), was)
+                || (is_own(store, scope, &sessions, &mut own, &l).await?
+                    && read_again(store, scope, &l, &signed(&l.asker), was))
             {
                 done.unread += 1;
             }
@@ -11505,7 +11858,8 @@ pub async fn sweep(
             if at > now_micros() {
                 done.due = Some(done.due.map_or(at, |d| d.min(at)));
             } else if done.rules_waiting >= MAX_GRADED
-                || keep_rules_later(store, scope, &l, &signed(&l.asker))
+                || (is_own(store, scope, &sessions, &mut own, &l).await?
+                    && keep_rules_later(store, scope, &l, &signed(&l.asker)))
             {
                 done.rules_waiting += 1;
             }

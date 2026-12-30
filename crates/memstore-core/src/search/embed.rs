@@ -679,7 +679,15 @@ fn normalize(e: &mut [f32]) {
     e.iter_mut().for_each(|x| *x /= n);
 }
 
-static HTTP: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
+/// A request that hears nothing for two minutes has failed, and is tried again as one. With no limit, a reply that never
+/// comes would hold up an index round and every one after it.
+static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(120))
+        .build()
+        .expect("a client with only time limits set")
+});
 
 /// `text` as API inputs: never empty (the API refuses that), and in pieces of at most
 /// `max_bytes` when it is longer than one input may be. The pieces' vectors are averaged back

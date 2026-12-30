@@ -502,10 +502,21 @@ as if it didn't exist.
 - `/admin {"op": "forget_source", "org": "...", "source_prefix": "..."}` deletes the same from storage at once,
   however lately it was stored. Stop the source before running this; what it sends meanwhile may be removed too,
   even where the send was answered as saved.
+- `/admin {"op": "session_delete", "org": "...", "id": "..."}` deletes one session by the id Traces lists it under,
+  with the rest of its conversation: its records, its transcript and what its agent sent of it. Its person deletes
+  their own and an org's admin anyone's in the org's own memory, not a team's (where the org shows its admins its
+  activity); a service key deletes none. It is
+  hidden from every read at once, nothing sent of it later is kept, and the next purge takes its rows from storage.
+  Asked again after it stopped part way, it finishes.
 - `/admin` `purge_retracted`, `forget_source`, `forget_repo_seeds` and `forget_user`, and
   `POST /tenants/{id}/users/{user}/forget`, answer 409 `{error, "code": "written_again", "finished": false, left_for_later}` where that many
   records were still being written again as they ran: run it again to finish it. A 200 is a finished one, with
   `left_for_later` from a purge too (above).
+- A forget that stopped as its org was deleted, or made again, meanwhile answers 409 `{error, "code": "org_gone", "finished": false}`.
+  One that another run finished meanwhile answers 200 and says so in `changes`; its counts are what it deleted itself.
+- Adding someone (`add_member`, `add_to_team`, `invite`) whose forget isn't done answers 409
+  `{error, "code": "forget_unfinished"}`: run the forget again if it isn't running any more, then add them. `sync` leaves
+  them out, names them in `left_out` (`{user, why}`) and applies the rest.
 - Those and the other deletes answer 503 `{error, "code": "index_left"}` where what they found to delete is erased from
   the tables and only the old search index is left, because an update of it was still running or a file of it couldn't be
   deleted. Its files may hold some of the text until they are deleted too. No search shows erased text from it. A server deletes it at its

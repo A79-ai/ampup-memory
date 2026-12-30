@@ -482,6 +482,9 @@ struct Record {
     docs: Vec<(String, Vec<String>)>,
     /// Those not deleted or aged out, as the table holds them, with no body.
     rows: HashMap<String, Episode>,
+    /// Whether its author need not be one who may still write here: a delete the server makes in their name
+    /// ([`forget_listed`]), which holds for a person who left too.
+    for_author: bool,
 }
 
 impl Record {
@@ -528,6 +531,7 @@ impl Record {
             print,
             docs,
             rows,
+            for_author: false,
         })
     }
 
@@ -682,7 +686,7 @@ impl Record {
                 narrowed,
                 &holds,
                 deleted,
-                &|dir| may(dir, scope, who.user()),
+                &|dir| self.for_author || may(dir, scope, who.user()),
             )
             .await
     }
@@ -928,6 +932,10 @@ pub async fn forget(
     args: &Value,
 ) -> Result<Value> {
     let (app, session) = named(args)?;
+    // The server's own name for the sessions deleted by their ids (`session_delete`): no harness's.
+    if app == memstore_core::DELETED_APP {
+        return Err(refuse("app: not a name a harness has"));
+    }
     let seq = match &args["seq"] {
         Value::Null => None,
         v => Some(
@@ -936,7 +944,7 @@ pub async fn forget(
                 .ok_or_else(|| refuse("seq is a message's number, 1 or more"))?,
         ),
     };
-    let what = seq.map_or(What::Session(signed), What::Message);
+    let what = seq.map_or(What::Session(signed, true), What::Message);
     let found = take(store, scope, who, copies_of, (&app, &session), what).await?;
     let mut v = json!({"app": app, "session_id": session, "forgotten": seq.is_none() || found});
     match seq {
@@ -950,6 +958,28 @@ pub async fn forget(
         }
     }
     Ok(v)
+}
+
+/// Forgets conversation `session` of `app` whole for `who`, its author, as [`forget`] does: for a delete of a session
+/// the server listed (`session_delete`), made by the author or their org's admin. Whether anything of it was found.
+/// Marked either way, and never refused for how many its author marked today: the session is one the server holds,
+/// not any id a caller made up.
+pub(crate) async fn forget_listed(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    signed: &str,
+    copies_of: Option<&str>,
+    of: (&str, &str),
+) -> Result<bool> {
+    let what = What::Session(signed, false);
+    take(store, scope, who, copies_of, of, what).await
+}
+
+/// Whether `app` and `session` name a conversation ([`forget`]'s own check), for a caller that checks before it
+/// changes anything.
+pub(crate) fn names(app: &str, session: &str) -> bool {
+    id_ok(app) && app.len() <= 64 && id_ok(session)
 }
 
 /// `forget_memory` and `/forget` of episode `id`, a version of block `doc`: forgets every message of the block. Whether
@@ -976,8 +1006,9 @@ pub(crate) async fn forget_block(
 /// What of a session is forgotten.
 #[derive(Clone, Copy)]
 enum What<'a> {
-    /// All of it, by who signs so.
-    Session(&'a str),
+    /// All of it, by who signs so; and whether a mark of one nothing was found of counts against its author's marks a
+    /// day ([`room_to_mark`]): not one the server makes for a delete of a session it listed ([`forget_listed`]).
+    Session(&'a str, bool),
     Message(u64),
     /// Every message of the block from this number on.
     Block(u64),
@@ -997,7 +1028,7 @@ async fn take(
     // A whole session's lands whatever else does, so it waits for no append queued for a turn, only for another such
     // forget of it, which leaves this one nothing to mark.
     let _turn = match what {
-        What::Session(_) => turn(store, scope, who, app, &format!("{session}/forgotten")).await,
+        What::Session(..) => turn(store, scope, who, app, &format!("{session}/forgotten")).await,
         _ => turn(store, scope, who, app, session).await,
     };
     let unfinished = |e: anyhow::Error| {
@@ -1005,12 +1036,17 @@ async fn take(
         crate::NotFinished::some()
     };
     for _ in 0..FORGET_TRIES {
-        let record = Record::read(store, scope, who, app, session).await?;
+        let mut record = Record::read(store, scope, who, app, session).await?;
+        // One the server makes for a delete of a session it listed is neither counted nor its author's own write.
+        let counted = !matches!(what, What::Session(_, false));
+        record.for_author = !counted;
         let kept = match what {
-            What::Session(_) => Kept::read(store, scope, &record.pinned, who, app, session).await?,
+            What::Session(..) => {
+                Kept::read(store, scope, &record.pinned, who, app, session).await?
+            }
             _ => Kept::default(),
         };
-        let whole = matches!(what, What::Session(_));
+        let whole = matches!(what, What::Session(..));
         if record.docs.is_empty() && !whole {
             return Ok(false);
         }
@@ -1026,7 +1062,7 @@ async fn take(
                 same = Same::Nothing;
                 (vec![], vec![])
             }
-            What::Session(signed) => {
+            What::Session(signed, _) => {
                 // Whatever lands meanwhile goes too, by what says the session was forgotten.
                 same = Same::Marker;
                 let says = |name: &str| {
@@ -1049,7 +1085,7 @@ async fn take(
                 let (first, seqs) = match what {
                     What::Message(n) => (block_of(n), n..n + 1),
                     What::Block(n) => (n, n..n + BLOCK),
-                    What::Session(_) => unreachable!(),
+                    What::Session(..) => unreachable!(),
                 };
                 let Some(mut b) = record.block(store, scope, first).await? else {
                     return Ok(false);
@@ -1110,7 +1146,7 @@ async fn take(
             settled.map_err(unfinished)?;
             return Ok(found || !whole);
         }
-        if !found {
+        if !found && counted {
             room_to_mark(store, scope, who).await?;
         }
         match record

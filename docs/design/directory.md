@@ -56,7 +56,7 @@ change it can't read: a newer version, or an op not in `directory::OPS` at any v
 The fold also keeps state that belongs to no single org: `retired_keys`, `purging`, `purged`, and each
 org's `removed`, `forgotten` and `created_at`, and for each team name when it was last purged (`team_purged`) and first
 made again since (`team_since_purge`, which `team.delete` keeps and `team.purged` clears), and the claims of team purges not ended (`team_purges`). Snapshots keep all of it (`SnapOrg`, `SnapKey`,
-`Directory::snapshot_json`). `SNAPSHOT_FORMAT` is 24 (an imported key's user is kept since 9; since 10 an `org.create` while the name is purging isn't folded, and an unknown op stops the fold; since 15 it keeps the platforms' `templates`, the `tenants` mapping, each org's `tenant`, its members' `attrs` and its `forgotten`, and each org's own settings and limits apart from what it inherits; since 22 it keeps `team_since_purge`; since 23, `team_purges`; since 24, each org's `forgot`).
+`Directory::snapshot_json`). `SNAPSHOT_FORMAT` is 25 (an imported key's user is kept since 9; since 10 an `org.create` while the name is purging isn't folded, and an unknown op stops the fold; since 15 it keeps the platforms' `templates`, the `tenants` mapping, each org's `tenant`, its members' `attrs` and its `forgotten`, and each org's own settings and limits apart from what it inherits; since 22 it keeps `team_since_purge`; since 23, `team_purges`; since 24, each org's `forgot`; since 25, whether each of those came to its end).
 
 ### Tenants
 
@@ -394,7 +394,16 @@ though they are invited again before it lands; one begun once they are back is s
   it into its scope; carried through the group commit, its tries and the tasks it starts; its rows; then, at each try of its ledger row, the
   org's newest mark in the snapshot the row goes on. With a mark newer than the directory held, the directory is read
   first, once for all that wait. It is refused if it began before the forget of a person it names was over, and so is
-  one that doesn't say when it began. A forget is over with its `member.forget`, or once the person is invited again.
+  one that doesn't say when it began. A forget is over with its `member.forget`.
+- **Who is let in, and when:** nobody is added again before their forget is over (`Org::forgetting`). `plan` refuses
+  `AddMember`, `AddToTeam` and `Invite` of them: 409, `code: forget_unfinished`, with when it began. `Sync` leaves that
+  person out, applies the rest and names them in `left_out`; the next import adds them. One that stopped is run again,
+  on any server, and is over once that run ends.
+- **Two forgets of one person** delete the same, and the first to end ends both. The other stops where it next looks,
+  before each scope and in the commit of its `member.forget`, and answers 200, saying that another run finished it.
+  Neither stops the other sooner, so a request sent again and again never keeps the first from its end. A server from
+  before this doesn't look, and adds people while their forget is at work.
+- **An org deleted, or made again, during a forget:** the forget stops in the same places: 409, `code: org_gone`.
 - **Why no order slips through:** the ledger takes a row only on the snapshot it was checked against. A mark that lands
   between the two moves the ledger, and the write is checked again. A write that lands before the mark is in the ledger
   as the forget starts to read.

@@ -11814,7 +11814,8 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
 }
 
 /// A standing rule (`memstore::keep::from_rules`: what a person's graded requests asked always to be done, kept as a
-/// note of theirs alone) reaches everyone in the org once three members have each set it (`share_people` 3), as one
+/// note of theirs alone) reaches everyone in the org once three members have each set it (`share_people` 3, as acme
+/// sets it), as one
 /// sentence in words all three use (in some form: Ana writes "pushing", Ben "push", Cy "pushed"), and with none of
 /// anyone's own detail: Ana's rule also names a customer's tables (`xsecretcustomer`), and the stand-in model puts
 /// that in the sentence it groups the three notes under. Two members' rules, and an outsider's set in another org, are
@@ -11899,6 +11900,8 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
         json!({"op": "invite", "org": "acme", "members": [
             {"user": "ana@acme.com"}, {"user": "ben@acme.com"}, {"user": "cy@acme.com"},
             {"user": "dee@acme.com"}, {"user": "sam@acme.com"}]}),
+        // Three, as the org sets it: the default is 2 (`memstore::keep::SHARED_AT`).
+        json!({"op": "set_settings", "org": "acme", "settings": {"share_people": 3}}),
         json!({"op": "create_org", "org": "globex", "admin": "gus@globex.com"}),
     ] {
         admin(s, change).await;
@@ -15308,4 +15311,81 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
     }
     let (status, said) = forgets(&carol, "t-full").await;
     assert_eq!(status, 200, "{said}");
+}
+
+/// A branch's state follows main's in whichever order a server reads the ledger and the other tables: a record given
+/// other readers on main, or forgotten there, reads the same on a branch made before, whether its rows were read
+/// ahead of the ledger or after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_follows_main_in_whichever_order_its_tables_are_read() {
+    if !crate::own_process(
+        "isolation::a_branch_follows_main_in_whichever_order_its_tables_are_read",
+    ) {
+        return;
+    }
+    // Each table is read when this test says so. SAFETY: this test runs in a process of its own (`own_process`),
+    // before any store.
+    unsafe { std::env::set_var("AMPUP_MEMORY_MAX_STALENESS_MS", "600000") };
+    let (amy, ben) = ("amy@acme.com", "ben@acme.com");
+    let me = |user: &str| memstore::Principal::from_parts(user.into(), vec![]);
+    let acme = Scope::org("acme").unwrap();
+    let ns = acme.namespace();
+    let mut found = vec![];
+    for change in ["other readers", "a forget"] {
+        for ledger_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let writer = crate::local_store(dir.path()).await;
+            for s in [&Scope::Org, &acme] {
+                writer.ensure_scope(s).await.unwrap();
+            }
+            let note = |acl: &[&str]| {
+                let source = format!("mcp:remember_memory:{amy}:n1");
+                let mut e = Episode::new(&source, b"the rollout moves to friday", acl);
+                e.occurred_at = 1_790_000_000_000_000;
+                e
+            };
+            let commit = async |e: Episode| {
+                let e = std::slice::from_ref(&e);
+                writer.commit(&acme, "test", e, &[]).await.unwrap();
+            };
+            commit(note(&["*"])).await;
+            writer.create_branch(&acme, "draft", amy).await.unwrap();
+            let id = note(&["*"]).episode_id;
+            // Another server, which has read the branch.
+            let reader = Store::new(writer.catalog());
+            let reads = async |user: &str| {
+                let vis = reader.visibility(&acme, "draft").await;
+                vis.map(|v| v.can_see_episode(&id, &me(user))).ok()
+            };
+            assert_eq!([reads(ben).await, reads(amy).await], [Some(true); 2]);
+
+            match change {
+                "a forget" => {
+                    let by = |source: &str| source.contains(amy);
+                    assert!(writer.forget(&acme, amy, &id, by).await.unwrap());
+                }
+                _ => commit(note(&[&format!("user:{amy}")])).await,
+            }
+            let ledger = (memstore::SYSTEM_NS, memstore::LEDGER);
+            let rows = (ns.as_str(), memstore::EPISODES);
+            let tables = match ledger_first {
+                true => [ledger, rows],
+                false => [rows, ledger],
+            };
+            let mut read = vec![];
+            for (ns, name) in tables {
+                reader.side_rows_now(ns, name).await.unwrap();
+                read.push(reads(ben).await);
+            }
+            // Rows whose commit isn't read yet change nothing; from the ledger that names it on, it holds.
+            let after = &read[usize::from(!ledger_first)..];
+            let hers = reads(amy).await;
+            if after.iter().any(|r| *r != Some(false)) || hers != Some(change != "a forget") {
+                found.push(format!(
+                    "{change}, ledger first {ledger_first}: {read:?}, {hers:?}"
+                ));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
 }

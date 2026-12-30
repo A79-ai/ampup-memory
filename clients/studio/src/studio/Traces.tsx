@@ -10,7 +10,8 @@
 import "./traces.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
-import { browse, keptBrowse } from "../memory/api";
+import { browse, call, keptBrowse } from "../memory/api";
+import { useConfirm } from "../memory/modal";
 import { ago, humanize, when } from "../memory/format";
 import { optionsOf, setOptions, useChoice, useOption, useStickyOptions } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
@@ -41,6 +42,7 @@ import {
   useTableView,
   CARD_DEFAULTS,
   CARD_FIELDS,
+  type RowAction,
   type TRow,
 } from "./traceTable";
 import { KIND_ORDER, SPECS, factsOfListed, specOf } from "./traceKinds";
@@ -842,8 +844,58 @@ function TraceSessions({
     panel.show();
     setOpen(key);
   };
+  // A session's More menu: delete it for good, asked once more first. The list is the reader's own sessions, or
+  // everyone's to an org admin: both may.
+  const [ask, askDialog] = useConfirm();
+  const [actError, setActError] = useState<unknown>(null);
+  // The rows being deleted, or deleted since the list was last read.
+  const [deleting, setDeleting] = useState<ReadonlySet<string>>(new Set());
+  const actionsOf = (r: TRow): RowAction[] | undefined =>
+    // A person's own, or anyone's to an org's admin: whom the server lets delete it.
+    r.what !== "session" || !(mine || onWhose)
+      ? undefined
+      : [
+          {
+            label: "Delete…",
+            sub: "Its transcript, record and facts, for everyone",
+            danger: true,
+            run: async () => {
+              if (
+                !(await ask({
+                  title: "Delete this trace for everyone?",
+                  body: (
+                    <>
+                      <b>{r.name}</b> is deleted from this memory, with its transcript, its record and the facts
+                      learned from it. It can't be brought back, and nothing more of it is kept if it is sent again.
+                    </>
+                  ),
+                  action: "Delete for everyone",
+                  danger: true,
+                }))
+              )
+                return;
+              setActError(null);
+              if (open === r.key) setOpen(null);
+              // Out of the table at once: a busy memory takes its time over the delete. Back only if it failed.
+              setDeleting((d) => new Set(d).add(r.key));
+              call(sel, "admin", { op: "session_delete", id: r.key }).then(own.retry, (e) => {
+                setDeleting((d) => {
+                  const left = new Set(d);
+                  left.delete(r.key);
+                  return left;
+                });
+                setActError(e);
+                own.retry();
+              });
+            },
+          },
+        ];
   const tableOf = (who: boolean, list: ({ s: AgentRow } | Grouped)[], tail?: React.ReactNode) => {
-    const rows = sortRows(list.map(rowOf), (r) => r, view.sort);
+    const rows = sortRows(
+      list.map(rowOf).filter((r) => !deleting.has(r.key)),
+      (r) => r,
+      view.sort,
+    );
     const scale = scaleOf(rows);
     return (
       <>
@@ -858,6 +910,7 @@ function TraceSessions({
               scale={scale}
               meta={cardMeta.shown}
               pick={() => openRow(r.key)}
+              actions={actionsOf(r)}
             />
           ))}
           {tail}
@@ -1200,6 +1253,16 @@ function TraceSessions({
           </p>
         </div>
       </header>
+      {/* The dialog's styles hold inside `.memory`: the studio's pages sit outside it. */}
+      {askDialog && <div className="memory lv-modal-host">{askDialog}</div>}
+      {actError ? (
+        <p className="ap-pad ap-error" role="alert">
+          {errorText(actError)}{" "}
+          <button className="ap-btn2" onClick={() => setActError(null)}>
+            Dismiss
+          </button>
+        </p>
+      ) : null}
       {mine && names && !names.length && !named ? (
         otelRows.length > 0 ? (
           <ListSplit

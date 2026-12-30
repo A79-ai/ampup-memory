@@ -743,6 +743,9 @@ fn error_reply(e: anyhow::Error) -> Reply {
     if let Some(w) = e.downcast_ref::<crate::offboard::WrittenAgain>() {
         return json_reply(StatusCode::CONFLICT, w.answer());
     }
+    if let Some(g) = e.downcast_ref::<crate::offboard::OrgGone>() {
+        return json_reply(StatusCode::CONFLICT, g.answer());
+    }
     if let Some(s) = e.downcast_ref::<crate::offboard::ForgetStopped>() {
         eprintln!("tenants: {e:#}");
         crate::report::failure("tenants", &e);

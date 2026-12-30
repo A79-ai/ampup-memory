@@ -2260,7 +2260,7 @@ export function Trace({
           <button className="tr-fold tr-more-fold" aria-expanded={details} onClick={() => setDetails(!details)}>
             <span className="tr-cost-said">
               {[
-                `${all.length} steps`,
+                plural(all.length, "step"),
                 c.session?.arm ? `arm ${c.session.arm}` : null,
                 c.reward != null ? `reward ${c.reward}` : null,
                 `${c.episodes.length} episode${c.episodes.length === 1 ? "" : "s"}`,

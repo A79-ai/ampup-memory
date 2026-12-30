@@ -2179,13 +2179,32 @@ impl Exec<'_> {
         Ok(out)
     }
 
-    /// Titles of these passages' episodes.
+    /// Titles of these passages' episodes: where one would say what its sayer forgot, the next line's.
     async fn titles<'p>(
         &self,
         ps: impl Iterator<Item = &'p crate::search::passages::Passage>,
     ) -> Result<HashMap<String, String>> {
-        let ids: Vec<String> = ps.map(|p| p.episode_id.clone()).collect();
-        crate::search::passages::titles(self.store, self.session.scope(), &ids).await
+        let (scope, vis) = (self.session.scope(), self.session.vis());
+        let mut less = HashMap::new();
+        let mut ids = vec![];
+        for p in ps {
+            if vis.may_hold_forgotten(&p.episode_id, &p.source) {
+                less.insert(p.episode_id.clone(), &p.source);
+            }
+            ids.push(p.episode_id.clone());
+        }
+        let mut titles = crate::search::passages::titles(self.store, scope, &ids).await?;
+        if !less.is_empty() {
+            let read = less.keys().cloned().collect();
+            let bodies = self.store.episode_bodies(scope, read).await?;
+            for (id, source) in less {
+                let body = bodies.get(&id).map(|b| String::from_utf8_lossy(b));
+                let body = body.as_deref().unwrap_or_default();
+                let body = vis.without_forgotten(&id, source, body);
+                titles.insert(id, crate::search::passages::title(&body));
+            }
+        }
+        Ok(titles)
     }
 
     /// `find: passages` with `id`: the text of those passages' episodes.

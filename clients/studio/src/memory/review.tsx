@@ -225,7 +225,7 @@ function Inbox({
   const key = JSON.stringify([sel.org, sel.team]);
   const ps = useRead(() => review.proposals(sel), [key], "proposals");
   // Every conflict the reader may see, for the tab: only how many.
-  const cs = useRead(() => review.conflictCount(sel), [key], "conflicts");
+  const cs = useRead(() => review.conflictsSeen(sel), [key], "conflicts");
   // The conflicts on what the reader owns: Needs you lists a page of them as rows and counts them all, as Home does.
   const own = useRead(() => review.conflictRows(sel, { mine: true, limit: CONFLICT_PAGE }), [key], "own");
   // The dream's decisions are its builders' (an org admin's), who review the whole org's: counts and the last pass,
@@ -341,15 +341,18 @@ function Inbox({
           <span className="rv-n">{buckets.mine.length.toLocaleString()}</span>
         )}
       </button>
-      <button
-        role="tab"
-        aria-selected={view === "conflicts"}
-        className={view === "conflicts" ? "rv-view-on" : ""}
-        onClick={() => setView("conflicts")}
-      >
-        Conflicts
-        {cs.data ? <span className="rv-n">{cs.data.toLocaleString()}</span> : null}
-      </button>
+      {/* Where no model reads the memory for facts, the tab is there only while something is to settle. */}
+      {(view === "conflicts" || !cs.data || cs.data.extracting || cs.data.total > 0) && (
+        <button
+          role="tab"
+          aria-selected={view === "conflicts"}
+          className={view === "conflicts" ? "rv-view-on" : ""}
+          onClick={() => setView("conflicts")}
+        >
+          Conflicts
+          {cs.data?.total ? <span className="rv-n">{cs.data.total.toLocaleString()}</span> : null}
+        </button>
+      )}
     </div>
   );
   const banner = admin && (
@@ -409,7 +412,7 @@ function Inbox({
             proposalsLoading={view === "org" ? false : !ps.data}
             dream={view === "org" ? ds : dsMine}
             conflicts={own}
-            allConflicts={cs.data}
+            allConflicts={cs.data?.total}
             schema={schema}
             onSeeConflicts={(mine) => {
               setView("conflicts");
@@ -658,6 +661,10 @@ function dreamVerb(d: DreamDecision): { icon: string; label: string } {
       return { icon: "branch", label: "Merged" };
     case "prune":
       return { icon: "close", label: "Pruned" };
+    case "own":
+      return { icon: "user", label: "Your notes" };
+    case "task":
+      return { icon: "branch", label: "Task note" };
   }
 }
 
@@ -1028,11 +1035,13 @@ function NeedsYou({
   if (!loading && mine.length + waiting.length + mineToSettle.length === 0)
     return (
       <EmptyState icon="check" title={org ? "Nothing waits for the org's review" : "Nothing needs you"}>
-        {org
-          ? "When the dream isn't sure of something anywhere in the org, it waits here for an admin."
-          : othersN > 0
-            ? others
-            : "When a change waits for your approval, the dream isn't sure of something, or two sources disagree about what you own, it shows here."}
+        {org && dream.data?.extracting === false
+          ? "Fact extraction is off for this memory, so the dream leaves its facts as they are."
+          : org
+            ? "When the dream isn't sure of something anywhere in the org, it waits here for an admin."
+            : othersN > 0
+              ? others
+              : "When a change waits for your approval, the dream isn't sure of something, or two sources disagree about what you own, it shows here."}
       </EmptyState>
     );
   // Everything waiting, by the thing it changes: what waits on the reader as an owner first, then what disagrees about
@@ -1294,6 +1303,9 @@ function DreamBanner({
     [sel.org, sel.team],
   );
   if (!list) return null;
+  // Where extraction is off the dream leaves facts alone: only the skills it revised have anything to say here.
+  const off = list.extracting === false;
+  if (off && !live && !skills) return null;
   const st = dreamState(list);
   const start = () => {
     setBusy(true);
@@ -1318,13 +1330,13 @@ function DreamBanner({
         {live ? (
           <b>Dreaming over this memory…</b>
         ) : (
-          <DreamSaid st={st} whenClass="muted" />
+          !off && <DreamSaid st={st} whenClass="muted" />
         )}
         {!live && !!skills && <span> {revisionsSaid(skills)}.</span>}
-        {!live && st.applied > 0 && (
+        {!live && !off && st.applied > 0 && (
           <span className="muted"> Applied on its own: {appliedSaid(st)}.</span>
         )}
-        {list.dreaming.failed && !live && (
+        {list.dreaming.failed && !live && !off && (
           <span className="error-text rv-small"> The last pass failed: {list.dreaming.failed.error}</span>
         )}
         {err && (
@@ -1351,6 +1363,8 @@ const KIND_FILTERS: [DreamKind | "all", string][] = [
   ["merge", "Merged"],
   ["share", "Shared with team"],
   ["prune", "Pruned"],
+  ["own", "Your notes"],
+  ["task", "Task notes"],
 ];
 
 /** A page at a time of the dream's decisions in some status, with a filter by kind: the org's, or the reader's own
@@ -1395,7 +1409,7 @@ function DreamList({
   return (
     <div className="rv-dreamlist">
       <div className="rv-filters" role="tablist" aria-label="Filter by what it did">
-        {KIND_FILTERS.filter(([k]) => view === "org" || (k !== "share" && k !== "prune")).map(([k, label]) => (
+        {KIND_FILTERS.filter(([k]) => view === "org" || (k !== "share" && k !== "prune" && k !== "task")).map(([k, label]) => (
           <button
             key={k}
             role="tab"
@@ -1449,6 +1463,8 @@ const DREAM_KIND: Record<DreamKind, { label: string; icon: string }> = {
   merge: { label: "Merged", icon: "branch" },
   share: { label: "Shared with team", icon: "user" },
   prune: { label: "Pruned", icon: "close" },
+  own: { label: "Your notes", icon: "user" },
+  task: { label: "Task notes", icon: "branch" },
 };
 
 const DREAM_STATUS: Record<DreamStatus, [string, string]> = {
@@ -1772,7 +1788,7 @@ function Conflicts({
   me?: string;
   admin: boolean;
   /** How many conflicts the reader may see in all, read by the inbox for its tab. */
-  count: Read<number>;
+  count: Read<{ total: number; extracting: boolean }>;
   schema?: Map<string, OrgType>;
   onFocus: (f: Focus) => void;
 }) {
@@ -1841,7 +1857,7 @@ function Conflicts({
                 onClick={() => setMine(m)}
               >
                 {label}
-                {!m && count.data ? <span className="rv-n">{count.data}</span> : null}
+                {!m && count.data?.total ? <span className="rv-n">{count.data.total}</span> : null}
               </button>
             ))}
           </div>
@@ -1853,6 +1869,8 @@ function Conflicts({
           <EmptyState icon="check" title={mine ? "Nothing for you to settle" : "No conflicts"}>
             {mine
               ? "Conflicts on what you own, and where your org lets people settle them, on what your own notes say, show here."
+              : count.data?.extracting === false
+                ? "Fact extraction is off for this memory: only a disagreement with a record's field, or with what a person or an admin wrote, shows here."
               : admin
                 ? "Check for conflicts to compare what each source says now."
                 : "When two sources disagree about something, it shows here."}

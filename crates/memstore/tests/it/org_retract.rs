@@ -1176,6 +1176,194 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
         .await
         .unwrap();
     stays_deleted(&sid).await;
+
+    // A session deleted from Traces by its id (`session_delete`): its person deletes their own, acme's admin anyone's,
+    // and nobody else does. It stays deleted through the sweep and through its client ending it afterwards.
+    let delete = async |bearer: &str, sid: &str| {
+        let body = json!({"op": "session_delete", "org": "acme", "id": sid});
+        post(&format!("{s}/admin"), bearer, &[], &body).await
+    };
+    let end = async |bearer: &str, sid: &str| -> Value {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "end_session",
+            "arguments": {"session_id": sid, "transcript": "User: xqbench again\nAssistant: done", "outcome": "done"}}});
+        let (status, v) = post(&format!("{s}/mcp?org=acme"), bearer, &[], &call).await;
+        assert_eq!(status, 200, "{v}");
+        v
+    };
+    let (mine, admins, open_one) = (open().await, open().await, open().await);
+    end(&bob, &mine).await;
+    end(&bob, &admins).await;
+    let _ = memstore::sessions::flush().await;
+    fresh();
+    assert_eq!((kept(&mine).await, kept(&admins).await), (1, 1));
+    assert!(listed(&mine).await && listed(&admins).await && listed(&open_one).await);
+    // Alice's own session, which bob (a member) may not delete, nor may another org's admin delete anything of acme's.
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+        "arguments": {"context": "xqbench alice plans the offsite"}}});
+    let (status, v) = post(&format!("{s}/mcp?org=acme"), &alice, &[], &call).await;
+    assert_eq!(status, 200, "{v}");
+    let started: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap_or("{}")).unwrap();
+    let hers = started["session_id"].as_str().unwrap().to_string();
+    end(&alice, &hers).await;
+    let _ = memstore::sessions::flush().await;
+    fresh();
+    for (who, bearer, sid) in [
+        ("a member, another's session", bob.as_str(), hers.as_str()),
+        ("another org's admin", gary.as_str(), mine.as_str()),
+        ("a member, no such session", bob.as_str(), "no-such-session"),
+    ] {
+        let (status, v) = delete(bearer, sid).await;
+        assert_eq!(status, 403, "{who}: {v}");
+    }
+    let body = json!({"op": "session_delete", "org": "acme"});
+    let (status, v) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &body).await;
+    assert_eq!(status, 400, "no id: {v}");
+    assert!(
+        listed(&hers).await && listed(&mine).await,
+        "a refused delete took something"
+    );
+    // Bob deletes his own, acme's admin another of his, and one still open with nothing written of it yet.
+    for (bearer, sid) in [(&bob, &mine), (&alice, &admins), (&alice, &open_one)] {
+        let (status, v) = delete(bearer, sid).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(&v["sessions"], &json!(1), "{v}");
+    }
+    // Its client ends it afterwards: nothing of it is kept or listed again.
+    let v = end(&bob, &open_one).await;
+    assert!(
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("forgotten"),
+        "{v}"
+    );
+    for sid in [&mine, &admins, &open_one] {
+        stays_deleted(sid).await;
+    }
+    assert!(
+        listed(&hers).await,
+        "a delete took another person's session"
+    );
+    // Asked again (a delete whose server stopped part way), it goes on from its mark and finds nothing more; to
+    // anyone else it is still no session of theirs.
+    let (status, v) = delete(&bob, &mine).await;
+    assert_eq!((status, &v["episodes"]), (200, &json!(0)), "{v}");
+    assert_eq!(delete(&gary, &mine).await.0, 403);
+    // The purge takes their rows from the log, the one with no conversation of its own too: nothing is left to
+    // delete again. Alice's stays.
+    crate::put_long_ago(dir.path());
+    fresh();
+    store.purge_retracted_in(&acme.namespace()).await.unwrap();
+    fresh();
+    let log = store
+        .rows(&acme.namespace(), memstore::QA_LOG)
+        .await
+        .unwrap();
+    let left: Vec<String> = (log.rows.iter())
+        .flat_map(|b| memstore::strings(b, "answer_id"))
+        .collect();
+    for sid in [&mine, &admins, &open_one] {
+        let there = left.iter().any(|id| id.starts_with(sid.as_str()));
+        assert!(!there, "its row outlived the purge: {sid}");
+    }
+    assert!(left.contains(&hers), "{left:?}");
+    assert!(
+        listed(&hers).await,
+        "the purge took another person's session"
+    );
+
+    // Its client ends one after the purge took its row: still nothing of it is kept or listed.
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "end_session",
+        "arguments": {"session_id": open_one, "transcript": "User: xqbench once more\nAssistant: done"}}});
+    let (status, v) = post(&format!("{s}/mcp?org=acme"), &bob, &[], &call).await;
+    assert_eq!(status, 200, "{v}");
+    stays_deleted(&open_one).await;
+
+    // A team's memory is its members' alone: acme's admin, a member of it too, deletes no teammate's session there,
+    // and its person does.
+    for change in [
+        json!({"op": "create_team", "org": "acme", "team": "xq"}),
+        json!({"op": "add_to_team", "org": "acme", "team": "xq", "users": ["bob@acme.com", "alice@acme.com"]}),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+        "arguments": {"context": "xqbench a team task"}}});
+    let (status, v) = post(&format!("{s}/mcp?org=acme&team=xq"), &bob, &[], &call).await;
+    assert_eq!(status, 200, "{v}");
+    let started: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap_or("{}")).unwrap();
+    let teams = started["session_id"].as_str().unwrap().to_string();
+    let xq = Scope::team("acme", "xq").unwrap();
+    let in_team = async || {
+        let _ = memstore::sessions::flush().await;
+        store.invalidate(memstore::SYSTEM_NS, memstore::LEDGER);
+        store.invalidate(&xq.namespace(), memstore::QA_LOG);
+        (memstore::sessions::list(&store, &xq).await.unwrap().iter()).any(|l| l.answer_id == teams)
+    };
+    assert!(in_team().await, "the session isn't the team's");
+    let body = json!({"op": "session_delete", "org": "acme", "team": "xq", "id": teams});
+    let (status, v) = post(&format!("{s}/admin"), &alice, &[], &body).await;
+    assert_eq!(
+        status, 403,
+        "an org admin deleted a teammate's session in a team: {v}"
+    );
+    assert!(in_team().await, "a refused delete took something");
+    let (status, v) = post(&format!("{s}/admin"), &bob, &[], &body).await;
+    assert_eq!((status, &v["sessions"]), (200, &json!(1)), "{v}");
+
+    // A conversation a harness named, in two sessions (it was cut at a new task): deleted by either's id, both go.
+    // No key deletes it, nor acme's admin while acme keeps each person's activity to themselves; and once bob has
+    // left acme, the admin's delete still holds for all of it.
+    let threaded = async |task: &str| -> String {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+            "arguments": {"context": task, "harness": "claude-code", "thread": "conv-xq-1", "fresh": true}}});
+        let (status, v) = post(&format!("{s}/mcp?org=acme"), &bob, &[], &call).await;
+        assert_eq!(status, 200, "{v}");
+        let started: Value =
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap_or("{}"))
+                .unwrap();
+        started["session_id"].as_str().unwrap().to_string()
+    };
+    let one = threaded("xqbench first task").await;
+    end(&bob, &one).await;
+    let two = threaded("xqbench second task").await;
+    end(&bob, &two).await;
+    assert_ne!(one, two);
+    let _ = memstore::sessions::flush().await;
+    fresh();
+    assert!(listed(&one).await && listed(&two).await);
+    assert_ne!(
+        delete(&a_ingest, &one).await.0,
+        200,
+        "a key deleted a session"
+    );
+    let activity =
+        |on: bool| json!({"op": "set_settings", "org": "acme", "settings": {"activity": on}});
+    let (status, v) = post(&format!("{s}/admin"), &alice, &[], &activity(false)).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = delete(&alice, &one).await;
+    assert_eq!(
+        status, 403,
+        "an admin who reads no one's activity deleted it: {v}"
+    );
+    let (status, v) = post(&format!("{s}/admin"), &alice, &[], &activity(true)).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(
+        listed(&one).await && listed(&two).await,
+        "a refused delete took something"
+    );
+    let change = json!({"op": "remove_member", "org": "acme", "user": "bob@acme.com"});
+    let (status, v) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = delete(&alice, &two).await;
+    assert_eq!((status, &v["sessions"]), (200, &json!(2)), "{v}");
+    for sid in [&one, &two] {
+        stays_deleted(sid).await;
+    }
+    assert!(listed(&hers).await);
 }
 
 /// A skill's proposed revision (`/skills/review`) goes with what it rests on. It is the engine's own record, read by
@@ -2891,6 +3079,74 @@ async fn a_forgotten_sentence_leaves_passage_search() {
             sorted(vec![hit(1), hit(2), hit(3)])
         );
         passages::forget_open("");
+    }
+}
+
+/// A sentence someone forgot stays forgotten where another person saved the same text: whoever saved it first, no reader
+/// finds the text or a fact drawn from it. What another says in a text of their own stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_sentence_stays_so_in_a_text_two_people_saved() {
+    if !crate::own_process("org_retract::a_forgotten_sentence_stays_so_in_a_text_two_people_saved")
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    let (hers, his) = (
+        "mcp:remember_memory:alice@acme.com",
+        "mcp:remember_memory:bob@acme.com",
+    );
+    let readers = ["alice", "bob"].map(|u| Principal::new(&format!("{u}@acme.com"), &["all"]));
+    let said = |n: &str| format!("the xqslips launch {n} moves to the spring");
+    let mut facts = vec![];
+    for (n, by) in [("one", [hers, his]), ("two", [his, hers])] {
+        for source in by {
+            let e = Episode::new(source, said(n).as_bytes(), &["*"]);
+            let f = Fact::new(&format!("launch {n}"), "said", &said(n)).from_episodes(&[&e]);
+            store
+                .commit(&scope, "test", &[e], std::slice::from_ref(&f))
+                .await
+                .unwrap();
+            facts.push(f.fact_id);
+        }
+    }
+    let own = format!("bob heard {}", said("one"));
+    let e = Episode::new(his, own.as_bytes(), &["*"]);
+    let f = Fact::new("bob", "heard", &said("one")).from_episodes(&[&e]);
+    store
+        .commit(&scope, "test", &[e], std::slice::from_ref(&f))
+        .await
+        .unwrap();
+    passages::update(&store, &scope).await.unwrap();
+    for who in &readers {
+        assert_eq!(passages_found(&store, &scope, who).await.len(), 3);
+    }
+
+    for n in ["one", "two"] {
+        let key = memstore::sentence_key("alice@acme.com", &said(n));
+        store
+            .forget_fact(&scope, "alice@acme.com", &key, Some(&said(n)))
+            .await
+            .unwrap();
+    }
+    // The server that ran then, and one that starts now.
+    let index = store.index_base().to_string();
+    let started = Store::new(store.catalog()).with_index_base(index);
+    for store in [&store, &started] {
+        for who in &readers {
+            assert_eq!(
+                passages_found(store, &scope, who).await,
+                [(his.to_string(), own.clone())]
+            );
+            for id in &facts {
+                let shown = store.fact_seen(&scope, who, id).await.unwrap();
+                assert!(shown.is_none(), "{shown:?}");
+            }
+            let shown = store.fact_seen(&scope, who, &f.fact_id).await.unwrap();
+            assert!(shown.is_some());
+        }
     }
 }
 

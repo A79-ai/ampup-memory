@@ -445,7 +445,7 @@ async fn titled(
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let found = reads.episodes(store, who, &ids).await?;
+    let found = reads.episodes_to_answer(store, who, &ids).await?;
     Ok(found
         .into_iter()
         .filter(|(_, (_, ep))| slug(whole_title(&String::from_utf8_lossy(&ep.body))) == asked)
@@ -671,7 +671,7 @@ async fn records(
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    let found = reads.episodes(store, who, ids).await?;
+    let found = reads.episodes_to_answer(store, who, ids).await?;
     let mut out = vec![];
     for id in ids {
         let Some((i, ep)) = found.get(id) else {
@@ -685,7 +685,7 @@ async fn records(
             episode_id: id.clone(),
             source: ep.source.clone(),
             occurred_at: ep.occurred_at,
-            title: title_of(&text),
+            title: title_or_source(&text, &ep.source, ep.occurred_at),
             text: super::best_window(readable(&text), query, super::PASSAGE_CHARS),
             score: 0.0,
             named: true,
@@ -984,6 +984,15 @@ fn title_of(text: &str) -> String {
     }
 }
 
+/// [`title_of`], or when it happened and its source for a text no line of which says anything.
+fn title_or_source(text: &str, source: &str, occurred_at: i64) -> String {
+    let title = title_of(text);
+    match title.is_empty() {
+        true => format!("{} · {source}", crate::profile::day(occurred_at)),
+        false => title,
+    }
+}
+
 /// A pull request's state, from its record's first line: `# <title> (pr OWNER/REPO#N, merged 2026-12-10)` (or `open`,
 /// `closed`; `mr` for a GitLab merge request). None for any other record, or a first line that says none of them.
 fn pr_state(text: &str) -> Option<&'static str> {
@@ -1138,6 +1147,18 @@ pub(super) async fn source_text(
             i
         })
         .collect();
+    // A title that would say what its sayer forgot is the next line's: a passage of the rest was found.
+    for s in reads.sessions() {
+        let named = items
+            .iter()
+            .map(|i| (i.episode_id.as_str(), i.source.as_str()));
+        let less = reads.with_forgotten(store, s, who, named).await?;
+        for i in &mut items {
+            if let Some(body) = less.get(&i.episode_id) {
+                i.title = title_or_source(body, &i.source, i.occurred_at);
+            }
+        }
+    }
     // A pull request's state and title from its record's whole first line: the title held for it is cut at 120
     // characters, which for a long title cuts off the `(pr …, merged …)` tail that says both.
     let prs: Vec<String> = items
@@ -1146,7 +1167,7 @@ pub(super) async fn source_text(
         .map(|i| i.episode_id.clone())
         .collect();
     if !prs.is_empty() {
-        let found = reads.episodes(store, who, &prs).await?;
+        let found = reads.episodes_to_answer(store, who, &prs).await?;
         for i in items
             .iter_mut()
             .filter(|i| i.kind == "pr" && i.state.is_none())
@@ -1173,7 +1194,7 @@ pub(super) async fn source_text(
         .map(|i| i.episode_id.clone())
         .collect();
     if !skills.is_empty() {
-        let found = reads.episodes(store, who, &skills).await?;
+        let found = reads.episodes_to_answer(store, who, &skills).await?;
         for i in items.iter_mut().filter(|i| i.kind == "skill") {
             if let Some((_, ep)) = found.get(&i.episode_id) {
                 let body = String::from_utf8_lossy(&ep.body);

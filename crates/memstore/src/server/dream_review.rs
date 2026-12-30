@@ -29,6 +29,10 @@
 //! - `dream_now`: a pass over the scope now, within the dream's budget ([`dream::Budget`]) and under its scope
 //!   lock, in the background.
 //!
+//! Where no model reads the scope for facts ([`crate::extract::model_reads_in`]) the decisions about facts
+//! ([`about_facts`]) are left alone: none waiting is listed or counted, none can be applied, and no pass starts. Those
+//! applied before are still listed and can be undone. `extracting` in the list says which it is.
+//!
 //! A decision applies to whoever may read its record (an ending's closure and a name's facts cite it, a link is
 //! it), so each of these is an ACL change of that one record: to its audience, or to no one ([`FORGOTTEN`]). Each is
 //! recorded as a review ([`dream::REVIEWED`]: the person, the action, and what no pass may decide again), committed
@@ -116,14 +120,48 @@ pub(super) async fn handle(
     });
     let only = only.as_ref();
     let id = req["id"].as_str().unwrap_or_default();
+    let extracting = crate::extract::model_reads_by(&dir, &scope);
     let result = match req["op"].as_str().unwrap_or_default() {
-        "dream_decisions" => list(store, &scope, &reader, only, req).await,
-        "undo_dream_decision" => review(store, &scope, who, &reader, only, id, Action::Undo).await,
+        "dream_decisions" => list(store, &scope, &reader, only, extracting, req).await,
+        "dream_now" if !extracting => Err(Refused(OFF.into()).into()),
+        "undo_dream_decision" => {
+            review(
+                store,
+                &scope,
+                who,
+                &reader,
+                only,
+                extracting,
+                id,
+                Action::Undo,
+            )
+            .await
+        }
         "dismiss_dream_decision" => {
-            review(store, &scope, who, &reader, only, id, Action::Dismiss).await
+            review(
+                store,
+                &scope,
+                who,
+                &reader,
+                only,
+                extracting,
+                id,
+                Action::Dismiss,
+            )
+            .await
         }
         "apply_dream_decision" => {
-            review(store, &scope, who, &reader, only, id, Action::Apply).await
+            review(
+                store,
+                &scope,
+                who,
+                &reader,
+                only,
+                extracting,
+                id,
+                Action::Apply,
+            )
+            .await
         }
         "dream_now" => now(state, store, &scope, who).await,
         _ => unreachable!(),
@@ -133,6 +171,15 @@ pub(super) async fn handle(
         crate::kept_answers::changed(&scope.namespace(), "a dream decision reviewed");
     }
     Ok(json!({"org": org, "scope": scope.to_string(), "result": result?}))
+}
+
+/// What a refusal says where the scope's extraction is off.
+pub(super) const OFF: &str =
+    "extraction is off for this memory, so the dream leaves its facts as they are";
+
+/// Whether a decision of this kind changes what facts say or are filed under, rather than a team share or a prune.
+fn about_facts(kind: &str) -> bool {
+    matches!(kind, "end" | "link" | "name" | "merge")
 }
 
 /// Whose of the org's decisions a list reads (`view`): the admin's own (`mine`, the default), those resting only on
@@ -394,6 +441,10 @@ impl Decision {
                     .as_i64()
                     .is_some_and(|t| crate::now_micros() < t);
         }
+        // A change to a task note taken back stays taken back: the note may have moved on since.
+        if self.kind == "task" && self.status == Status::Undone {
+            return false;
+        }
         self.status.allows(action) && !(self.status == Status::Released && self.kind == "share")
     }
 }
@@ -618,6 +669,8 @@ fn decided(e: &Episode) -> bool {
             || d.starts_with(ALIASES)
             || d.starts_with(MERGES)
             || d.starts_with(crate::prune::PRUNED)
+            || d.starts_with(crate::dream_notes::OWN)
+            || d.starts_with(crate::dream_notes::TASK)
     }) && e.source.starts_with(dream::SOURCE)
         && e.source != REVIEW_SOURCE
 }
@@ -719,9 +772,17 @@ fn dream_episode(source: &str, document: Option<&str>) -> bool {
     let doc = document.unwrap_or_default();
     (source.starts_with(dream::SOURCE)
         && source != REVIEW_SOURCE
-        && [ENDS, DREAM_SAME, ALIASES, MERGES, crate::prune::PRUNED]
-            .iter()
-            .any(|p| doc.starts_with(p)))
+        && [
+            ENDS,
+            DREAM_SAME,
+            ALIASES,
+            MERGES,
+            crate::prune::PRUNED,
+            crate::dream_notes::OWN,
+            crate::dream_notes::TASK,
+        ]
+        .iter()
+        .any(|p| doc.starts_with(p)))
         || is_share(source)
         || source == REVIEW_SOURCE
         || (dream::pass_actor(source) && doc.starts_with(dream::WEIGHED))
@@ -837,6 +898,10 @@ async fn decisions(
                     ("end", key, vec![("old", "old"), ("by", "by")])
                 } else if key.starts_with(crate::prune::PRUNED) {
                     ("prune", key, vec![])
+                } else if key.starts_with(crate::dream_notes::OWN) {
+                    ("own", key, vec![])
+                } else if key.starts_with(crate::dream_notes::TASK) {
+                    ("task", key, vec![])
                 } else if key.starts_with(DREAM_SAME) {
                     ("link", key, vec![("keep", "keep"), ("dup", "dup")])
                 } else if key.starts_with(MERGES) {
@@ -870,7 +935,18 @@ async fn decisions(
         let all_read = match kind {
             // A share is the team's (`*`): any member reads it while it stands. A prune's record holds ids and
             // sizes only, for the org's admins (who alone list decisions) to undo.
-            "share" | "prune" => true,
+            "share" | "prune" | "task" => true,
+            // A suggestion about a person's own notes quotes them: theirs alone to read, whoever lists.
+            // A local server's one caller ([`SERVICE_PRINCIPAL`]) holds the whole memory it serves.
+            "own" => {
+                reader.user() == SERVICE_PRINCIPAL
+                    || b["audience"]
+                        .as_str()
+                        .and_then(|a| a.strip_prefix("user:"))
+                        .is_some_and(|u| {
+                            crate::auth::norm_id(u) == crate::auth::norm_id(reader.user())
+                        })
+            }
             "end" | "link" | "merge" => fs.len() == 2 && fs.iter().all(|(_, _, r)| *r),
             _ => fs.len() == 1 && fs[0].2,
         };
@@ -890,6 +966,10 @@ async fn decisions(
         } else {
             Status::Applied
         };
+        // Another's suggestion about their own notes isn't listed at all: not even that it exists.
+        if kind == "own" && !all_read {
+            continue;
+        }
         let alias = fs.iter().find(|(r, _, _)| *r == "alias" || *r == "name");
         out.push(Decision {
             id: e.episode_id.clone(),
@@ -938,6 +1018,8 @@ async fn decisions(
                     }
                     b
                 }
+                // What it suggests or changed, and why: the page shows it from here.
+                "own" | "task" => b.clone(),
                 _ => Value::Null,
             },
             review,
@@ -1072,6 +1154,77 @@ fn summary(d: &Decision) -> String {
                 if texts == 1 { "" } else { "s" }
             )
         }
+        "own" => {
+            let b = &d.pruned;
+            let quoted = |v: &Value| {
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|t| format!("\"{}\"", clip(t)))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            };
+            let text = b["text"].as_str().map(clip).unwrap_or_default();
+            match (b["change"].as_str().unwrap_or_default(), waiting) {
+                ("merge", true) => format!(
+                    "Merge your notes {} into one: \"{text}\"",
+                    quoted(&b["texts"])
+                ),
+                ("merge", false) => format!(
+                    "Merged your notes {} into one: \"{text}\"",
+                    quoted(&b["texts"])
+                ),
+                ("rewrite", true) => {
+                    format!("Rewrite your note {} as \"{text}\"", quoted(&b["texts"]))
+                }
+                ("rewrite", false) => {
+                    format!("Rewrote your note {} as \"{text}\"", quoted(&b["texts"]))
+                }
+                (_, w) => format!(
+                    "{} your older note {}{}",
+                    if w { "End" } else { "Ended" },
+                    quoted(&b["texts"]),
+                    b["by_text"]
+                        .as_str()
+                        .map(|t| format!(": your newer note says \"{}\"", clip(t)))
+                        .unwrap_or_default()
+                ),
+            }
+        }
+        "task" => {
+            let b = &d.pruned;
+            let items = b["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|x| {
+                    let t = clip(x["text"].as_str().unwrap_or_default());
+                    let w = clip(x["with"].as_str().unwrap_or_default());
+                    match x["kind"].as_str() {
+                        Some("rule") => format!("\"{t}\" (the team rule \"{w}\" says otherwise)"),
+                        Some("clash") => format!("\"{t}\" (it clashes with \"{w}\")"),
+                        _ => format!("\"{t}\" (the note already says \"{w}\")"),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let task = b["key"]
+                .as_str()
+                .unwrap_or_default()
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .replace('-', " ");
+            format!(
+                "{} the task note \"{task}\": {items}",
+                if waiting {
+                    "Take out of"
+                } else {
+                    "Took out of"
+                }
+            )
+        }
         "prune" => {
             let n = d.pruned["episodes"].as_array().map_or(0, Vec::len);
             let mb = d.pruned["bytes"].as_u64().unwrap_or(0) as f64 / 1_048_576.0;
@@ -1117,8 +1270,18 @@ async fn reasons(
 }
 
 /// `d` as the page shows it: what may be done with it, by `only` where the reader is no admin.
-fn view(d: &Decision, why: Option<&Reason>, shared_at: usize, only: Option<&Member>) -> Value {
-    let can = |a: Action| d.allows(a) && only.is_none_or(|m| m.may(d, a));
+fn view(
+    d: &Decision,
+    why: Option<&Reason>,
+    shared_at: usize,
+    only: Option<&Member>,
+    extracting: bool,
+) -> Value {
+    let can = |a: Action| {
+        d.allows(a)
+            && only.is_none_or(|m| m.may(d, a))
+            && (extracting || a != Action::Apply || !about_facts(d.kind))
+    };
     let facts: Vec<Value> = d
         .facts
         .iter()
@@ -1134,6 +1297,17 @@ fn view(d: &Decision, why: Option<&Reason>, shared_at: usize, only: Option<&Memb
         "share" => Some(format!(
             "At least {shared_at} people said the same, each in their own memory"
         )),
+        "own" => d.pruned["why"].as_str().map(str::to_string),
+        "task" => Some(
+            d.pruned["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x["why"].as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+        .filter(|w| !w.is_empty()),
         _ => None,
     });
     json!({
@@ -1161,20 +1335,26 @@ fn view(d: &Decision, why: Option<&Reason>, shared_at: usize, only: Option<&Memb
 }
 
 /// The decisions `reader` reads, as `req` filters them; with `only`, that member's alone ([`theirs`]),
-/// counts and passes included.
+/// counts and passes included. Without `extracting`, none about facts that waits.
 async fn list(
     store: &Store,
     scope: &Scope,
     reader: &Principal,
     only: Option<&Member>,
+    extracting: bool,
     req: &Value,
 ) -> Result<Value> {
     use crate::people::directory::Invalid;
     let kind = req["kind"].as_str().filter(|k| !k.is_empty());
     if let Some(k) = kind
-        && !["end", "link", "name", "merge", "share", "prune"].contains(&k)
+        && ![
+            "end", "link", "name", "merge", "share", "prune", "own", "task",
+        ]
+        .contains(&k)
     {
-        return Err(Invalid("kind is end, link, name, merge, share or prune".into()).into());
+        return Err(
+            Invalid("kind is end, link, name, merge, share, prune, own or task".into()).into(),
+        );
     }
     let statuses: Vec<&str> = match &req["status"] {
         Value::Null => vec![],
@@ -1215,6 +1395,7 @@ async fn list(
         .decisions
         .iter()
         .filter(|d| theirs.as_ref().is_none_or(|t| t.contains(&d.id)))
+        .filter(|d| extracting || d.status != Status::Waiting || !about_facts(d.kind))
         .collect();
     // The newest pass that decided something, for the banner: the decisions that name it. Records from before
     // passes were named name none: theirs are those decided within an hour of the newest of them (the gate keeps
@@ -1222,7 +1403,7 @@ async fn list(
     let dreamt: Vec<&Decision> = all
         .iter()
         .copied()
-        .filter(|d| d.kind != "share" && d.kind != "prune")
+        .filter(|d| !matches!(d.kind, "share" | "prune" | "own" | "task"))
         .collect();
     let newest = dreamt.iter().filter_map(|d| d.pass).max();
     let unnamed = dreamt
@@ -1320,14 +1501,15 @@ async fn list(
     let shared_at = crate::keep::people_in(store, scope).await;
     crate::phases::mark("dream people");
     let mut out = json!({
-        "decisions": page.iter().map(|d| view(d, reasons.get(&d.id), shared_at, only)).collect::<Vec<_>>(),
+        "decisions": page.iter().map(|d| view(d, reasons.get(&d.id), shared_at, only, extracting)).collect::<Vec<_>>(),
         "next_page": next.flatten(),
         "total": total,
         "counts": counts,
         "last_pass": in_last,
         "last_run": ran,
         "scope": scope.to_string(),
-        "dreaming": dreaming(scope, here),
+        "extracting": extracting,
+        "dreaming": dreaming(scope, here, extracting),
     });
     if let Some(p) = outcomes {
         out["passes"] = p;
@@ -1491,9 +1673,10 @@ pub async fn pass_report(store: &Store, scope: &Scope, passes: usize) -> Result<
 
 /// What this process knows of `scope`'s dream, not its memory: whether it can dream, whether a pass runs here, the
 /// last pass here (`here`, [`dream::last_pass`]) and the last that failed here.
-fn dreaming(scope: &Scope, here: Option<(i64, Value)>) -> Value {
+fn dreaming(scope: &Scope, here: Option<(i64, Value)>, extracting: bool) -> Value {
     let key = scope.to_string();
-    let available = dream::internal_scheduler()
+    let available = extracting
+        && dream::internal_scheduler()
         && crate::extract::Extractor::dream_from_env()
             .ok()
             .flatten()
@@ -1508,12 +1691,14 @@ fn dreaming(scope: &Scope, here: Option<(i64, Value)>) -> Value {
 
 /// Apply, undo or dismiss one decision: its record's ACL to its audience or to no one, and a review recorded beside
 /// it (in the order below, so a failure between the two leaves the decision as it was).
+#[allow(clippy::too_many_arguments)]
 async fn review(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     reader: &Principal,
     only: Option<&Member>,
+    extracting: bool,
     id: &str,
     action: Action,
 ) -> Result<Value> {
@@ -1549,6 +1734,9 @@ async fn review(
         ))
         .into());
     }
+    if !extracting && action == Action::Apply && about_facts(d.kind) {
+        return Err(Refused(OFF.into()).into());
+    }
     if only.is_some_and(|m| !m.may(d, action)) {
         return Err(Refused(
             "someone else already decided this one: an org admin decides it from here".into(),
@@ -1564,14 +1752,14 @@ async fn review(
     Ok(after
         .iter()
         .find(|x| x.id == id)
-        .map(|x| view(x, reasons.get(id), shared_at, only))
+        .map(|x| view(x, reasons.get(id), shared_at, only, extracting))
         .unwrap_or(json!({"id": id})))
 }
 
 /// Whether `d` can be applied: what it rests on is there, still readable by its audience.
 fn may_apply(vis: &crate::Vis, d: &Decision) -> Result<()> {
     use crate::people::directory::Refused;
-    if d.kind == "share" {
+    if matches!(d.kind, "share" | "own" | "task") {
         return Ok(());
     }
     let audience = crate::extract::audience(std::slice::from_ref(&d.audience))
@@ -1668,6 +1856,14 @@ async fn act(
         // longer waiting, so never applied again and never shown as applied on its own.
         Action::Apply => {
             may_apply(&read.vis, d)?;
+            // What it suggests is done first: one failing leaves it waiting, to be applied again.
+            match d.kind {
+                "own" => crate::dream_notes::apply_own(store, scope, by, &d.id, &d.pruned)
+                    .await
+                    .context("the notes are as they were: apply it again")?,
+                "task" => crate::dream_notes::apply_task(store, scope, by, &d.pruned).await?,
+                _ => {}
+            }
             let change = change_of(read, d, &d.audience, mark);
             let changed = store.change_acls_recorded(scope, by, &[change]).await;
             let n = match changed {
@@ -1713,6 +1909,13 @@ async fn act(
             // A prune undone brings its versions (or its passages) back before its record says so: one failing between
             // them leaves the record standing, to be undone again (and the review keeps the next pass from pruning them
             // again).
+            match d.kind {
+                "own" => crate::dream_notes::undo_own(store, scope, by, &d.id, &d.pruned)
+                    .await
+                    .context("the notes are not back yet: undo it again")?,
+                "task" => crate::dream_notes::undo_task(store, scope, by, &d.pruned).await?,
+                _ => {}
+            }
             if d.kind == "prune" {
                 let record = store
                     .episode_bodies(scope, vec![d.id.clone()])

@@ -575,6 +575,13 @@ where
                 let paused = json!({"result": "paused_by_org_limits", "limit": l.limit.as_str()});
                 return (Ok(paused), Usage::default());
             }
+            // A pass asked for changes no facts where the scope's extraction is off, as a scheduled one doesn't
+            // (`crate::dream::tick`).
+            if !scheduled && !crate::extract::model_reads_in(store, scope).await {
+                eprintln!("dream {scope}: not run: extraction is off here");
+                let off = json!({"result": "skipped", "skipped_for": crate::dream::EXTRACTION_OFF});
+                return (Ok(off), Usage::default());
+            }
             let pass = if scheduled {
                 // The server's nightly gate, on the window: a pass a night however the schedule's times fall.
                 match crate::dream::Gate::scheduled() {

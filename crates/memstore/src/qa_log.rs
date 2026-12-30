@@ -21,6 +21,7 @@ use arrow_array::{ArrayRef, Float64Array, StringArray};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::late::Landing;
 use crate::{
     FactId, Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, SharedStr, Store, View, appended,
     join_fact_ids, now_micros, optional_f64, optional_strings, split_fact_ids, split_list, strings,
@@ -1263,6 +1264,8 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
 /// (committed, not retracted, not erased or forgotten) is applied to them from main's visibility as it is now, in a
 /// pass shared by the calls that read the same state ([`PASSES`]): a later view of it that only knows more reads only
 /// what is new to it, and any other view (a removal's) makes the pass again. Never cached by time.
+/// Every row the log has, from before the org was made again or emptied too: anything handed to a model goes through
+/// `crate::sessions::own_of`.
 pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Vec<Arc<Logged>>> {
     list_where(store, scope, goal, |_| true).await
 }
@@ -1271,6 +1274,8 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
 /// review), kept or not, so `list_where(.., f)` is `list(..)` filtered by `f`. Neither has the records that nothing is
 /// to be kept of a session ([`crate::sessions::keep_none`]), which only [`list_ids`] reads. A caller after one session, one person's
 /// or one kind's entries lists only those.
+/// Every row the log has, from before the org was made again or emptied too: anything handed to a model goes through
+/// `crate::sessions::own_of`.
 pub async fn list_where(
     store: &Store,
     scope: &Scope,
@@ -1287,6 +1292,8 @@ pub async fn list_where(
 
 /// [`list`]'s entries of answers `ids` only (each answer's entry as `list` gives it, newest first), without making
 /// the listing of every answer: a session's steps read their own session by its id, many times a minute each.
+/// Every row the log has, from before the org was made again or emptied too: anything handed to a model goes through
+/// `crate::sessions::own_of`.
 pub async fn list_ids(store: &Store, scope: &Scope, ids: &[&str]) -> Result<Vec<Arc<Logged>>> {
     let (view, chunks) = snapshot(store, scope).await?;
     let mut pass = Pass::default();
@@ -1304,10 +1311,20 @@ pub async fn list_ids(store: &Store, scope: &Scope, ids: &[&str]) -> Result<Vec<
     Ok(listed(&chunks, &pass.picks(&chunks), None, |_| true))
 }
 
-/// Whether logged session `l` is of a conversation its asker forgot whole, as `vis` has it.
+/// Whether logged session `l` is of a conversation its asker forgot whole, as `vis` has it, or is a session deleted
+/// from Traces by its id ([`memstore_core::deleted_session`]).
 pub(crate) fn forgot(vis: &crate::Vis, l: &Logged) -> bool {
-    vis.forgot_conversations()
-        && conversation_of(l).is_some_and(|c| vis.forgot_conversation(&c, &l.asker))
+    vis.forgot_conversations() && forgotten_as(l).any(|c| vis.forgot_conversation(&c, &l.asker))
+}
+
+/// The conversations whose forgetting takes logged session `l` with it: the one it ran in, and the session by its own
+/// id ([`memstore_core::deleted_session`]). None for an answer or a run.
+pub(crate) fn forgotten_as(l: &Logged) -> impl Iterator<Item = String> + '_ {
+    let own = l
+        .session
+        .as_ref()
+        .map(|_| memstore_core::deleted_session(&l.answer_id));
+    conversation_of(l).into_iter().chain(own)
 }
 
 /// The conversation logged session `l` ran in ([`memstore_core::conversation_of`]); None for an answer or a run.
@@ -2676,7 +2693,18 @@ impl Pass {
 
 /// The QA log's reads and writes on a [`Store`] (an inherent impl until the store moved to memstore-core).
 pub(crate) trait StoreQaLog {
-    async fn write_qa_rows(&self, scope: &Scope, actor: &str, rows: &[Logged]) -> Result<()>;
+    async fn write_qa_rows(&self, scope: &Scope, actor: &str, rows: &[Logged]) -> Result<()> {
+        let landing = Landing::default();
+        self.write_qa_rows_as(scope, actor, rows, &landing).await
+    }
+    /// [`StoreQaLog::write_qa_rows`], its commit named to `landing` before it is made.
+    async fn write_qa_rows_as(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        rows: &[Logged],
+        landing: &Landing,
+    ) -> Result<()>;
     async fn write_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()>;
     async fn qa_rows_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<usize> {
         Ok(self.qa_row_times_since(scope, asker, since).await?.len())
@@ -2747,13 +2775,21 @@ impl StoreQaLog for Store {
 
     /// Rows in one commit, recorded a microsecond apart in their order, so a later row of an entry (its reward)
     /// is the newer one.
-    async fn write_qa_rows(&self, scope: &Scope, actor: &str, rows: &[Logged]) -> Result<()> {
+    async fn write_qa_rows_as(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        rows: &[Logged],
+        landing: &Landing,
+    ) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
+        let _writing = landing.writing();
         self.ensure_scope(scope).await?;
         let ns = scope.namespace();
         let id = uuid::Uuid::new_v4().to_string();
+        landing.name(&id);
         #[cfg(debug_assertions)]
         crate::pause_here("pause_before_bodies").await?;
         let table = self.write_target(&ns, QA_LOG).await?;

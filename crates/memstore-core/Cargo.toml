@@ -94,6 +94,7 @@ ort = { workspace = true, optional = true }
 tar.workspace = true
 flate2.workspace = true
 lance-linalg.workspace = true
+object_store.workspace = true
 roaring.workspace = true
 jsonwebtoken.workspace = true
 reqsign-crypto-rustcrypto.workspace = true

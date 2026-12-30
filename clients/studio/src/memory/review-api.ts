@@ -211,7 +211,7 @@ export interface NewFact {
 /** What a dream decision did: ended a replaced fact, linked two that say the same, named a thing, merged one thing
  * filed under two spellings of its id into one, pruned older versions of session notes a newer version holds whole,
  * or (the server's own) shared with the team what several people said. */
-export type DreamKind = "end" | "link" | "name" | "merge" | "share" | "prune";
+export type DreamKind = "end" | "link" | "name" | "merge" | "share" | "prune" | "own" | "task";
 /** `applied`: in force; `waiting`: the dream was unsure and waits for a builder; `undone` / `dismissed`: a builder
  * took it back (the dream won't make it again); `released`: the dream let it go (what it rested on is gone). */
 export type DreamStatus = "applied" | "waiting" | "undone" | "dismissed" | "released";
@@ -289,6 +289,9 @@ export interface DreamList {
   last_run?: { at: number; pass: number | null } | null;
   /** The memory the dream ran over (`org:acme`, `team:acme/eng`). */
   scope?: string;
+  /** Whether a model reads this memory for facts. False: the dream leaves its facts as they are, and none of its
+   * decisions about them waits here (a server before it answers none). */
+  extracting?: boolean;
   dreaming: {
     /** A builder may start a pass here (a dreaming model, and passes run by this server). */
     available: boolean;
@@ -385,15 +388,17 @@ export const review = {
   /** Make a note of the caller's own the team's, or theirs alone again (`share: false`). */
   shareNote: (sel: Selection, episode_id: string, share: boolean) =>
     op<unknown>(sel, { op: "share_note", episode_id, share }),
-  /** How many conflicts there are (only those the caller settles themselves, with `mine`). */
-  conflictCount: (sel: Selection, opts: { mine?: boolean } = {}) =>
-    op<{ total?: number; conflicts?: unknown[] }>(sel, {
+  /**
+   * How many conflicts the reader may see, and whether a model reads this memory for facts: where none does, only
+   * those with a value from elsewhere are listed (a server before `extracting` lists them all).
+   */
+  conflictsSeen: (sel: Selection) =>
+    op<{ total?: number; conflicts?: unknown[]; extracting?: boolean }>(sel, {
       op: "list_conflicts",
       view: "count",
       // A server before `view` answers one conflict in full beside the total.
       limit: 1,
-      ...opts,
-    }).then((r) => r.total ?? r.conflicts?.length ?? 0),
+    }).then((r) => ({ total: r.total ?? r.conflicts?.length ?? 0, extracting: r.extracting ?? true })),
   /** One thing's conflict over one attribute, in full: what a row opens to. None once it is settled. */
   conflict: (sel: Selection, entity: string, predicate: string) =>
     op<{ conflicts: Conflict[] }>(sel, {
