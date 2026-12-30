@@ -673,7 +673,14 @@ impl Drop for Commit {
     }
 }
 
-/// A cross-process task lock. Drop fences it immediately; after an abort its heartbeat must expire.
+/// How long the turn of work given up for its silence ([`crate::silence`]) is still held: longer than a request to
+/// storage may take with its retries. The process goes on, so one already sent may land that much later, and no one
+/// else is to write there meanwhile. Tasks of Lance's own that outlive a dropped build write only files of an index
+/// no version names; the version is committed by the dropped work itself.
+const LATE: Duration = Duration::from_secs(240);
+
+/// A cross-process task lock. Drop fences it immediately (that of work given up, after [`LATE`]); after an abort its
+/// heartbeat must expire.
 /// Normal completion releases it only after the operation and every commit made under it have settled.
 pub struct Turn {
     lease: Arc<Lease>,
@@ -818,6 +825,21 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
+        if crate::silence::giving_up() && self.lease.holds() {
+            let (lease, heartbeat) = (self.lease.clone(), self.heartbeat.abort_handle());
+            let commits = self.commits.clone();
+            tokio::spawn(async move {
+                let late = crate::settings::fixed("index_late_secs", LATE.as_secs());
+                // And for as long as a commit made under it is out, as in [`Turn::finish`].
+                tokio::join!(
+                    tokio::time::sleep(Duration::from_secs(late)),
+                    commits.settled()
+                );
+                lease.stop();
+                heartbeat.abort();
+            });
+            return;
+        }
         self.lease.stop();
         self.heartbeat.abort();
         if let Some(monitor) = &self.monitor {

@@ -273,6 +273,7 @@ pub(crate) fn read(path: &str, bytes: usize) {
 
 /// [`read`], of a file that is no table's, named by what it is (`training log`).
 pub fn read_as(what: impl Into<String>, bytes: usize) {
+    crate::silence::moved();
     let mut reads = READS.lock().unwrap();
     let n = reads.entry((caller(), what.into())).or_default();
     n.0 += 1;

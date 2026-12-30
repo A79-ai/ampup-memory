@@ -25,6 +25,7 @@ use crate::people::team;
 pub use crate::writer;
 use crate::{
     Episode, FactId, MAIN, NotFinished, Principal, Scope, Session, Store, platform, query, search,
+    silence,
 };
 use crate::{audit, auth, metrics};
 use reads::Reads;
@@ -228,6 +229,9 @@ struct State {
     /// Stopping (SIGTERM): `/ready` answers 503 so the server is taken out of rotation, while it goes on
     /// answering for a few seconds ([`shutdown_drain`]).
     stopping: std::sync::atomic::AtomicBool,
+    /// A worker's own end, asked for when its index updates get nowhere ([`given_up`]): it stops as on SIGTERM and
+    /// exits with an error, to be started again.
+    ending: tokio::sync::Notify,
     /// Past the drain (true): each open connection answers the request it is on and closes, an idle one at
     /// once. Every open connection holds a receiver, so the last one closing is seen here.
     closing: tokio::sync::watch::Sender<bool>,
@@ -821,6 +825,7 @@ pub async fn serve_with(
         background: Default::default(),
         writing: Default::default(),
         stopping: Default::default(),
+        ending: Default::default(),
         closing: Default::default(),
         warm_error: Default::default(),
         team_file,
@@ -2638,6 +2643,7 @@ pub async fn serve_with(
         );
     // Boxed, not pinned in place: dropped once the drain is over, which stops taking connections.
     let mut serving = Box::pin(listen(state.clone(), &bind, port, Port::Public, public));
+    let mut ended = false;
     tokio::select! {
         r = &mut serving => {
             // The port stopped: no one is served here, so the next server takes the writing over.
@@ -2645,6 +2651,10 @@ pub async fn serve_with(
             return r;
         }
         _ = stop => eprintln!("shutting down"),
+        () = state.ending.notified() => {
+            ended = true;
+            eprintln!("shutting down, to be started again: the search index updates got nowhere");
+        }
     }
     // Out of rotation first (`/ready` answers 503), while still answering: until the load balancer has
     // seen it, callers are still sent here, and a closed port would refuse them. Meanwhile the background
@@ -2729,6 +2739,11 @@ pub async fn serve_with(
     tokio::join!(
         memstore_core::genai_trace::flush(Duration::from_secs(5)),
         crate::extract::train_log::queue::drain(),
+    );
+    // With an error, for a supervisor that starts only a failed process again.
+    anyhow::ensure!(
+        !ended,
+        "stopped to be started again: the search index updates got nowhere"
     );
     Ok(())
 }
@@ -6836,7 +6851,7 @@ impl ScopeWalk {
         self.left_out = before - scopes.len();
         WALKS.lock().unwrap().insert(
             crate::loads::caller(),
-            (scopes.len(), before - scopes.len()),
+            (scopes.len(), before - scopes.len(), now),
         );
         self.rotated(scopes)
     }
@@ -6852,11 +6867,12 @@ impl ScopeWalk {
     }
 }
 
-/// Per loop, how many scopes its last round went over and how many it left out as settled: said once a minute
-/// with the catalog's loads.
-static WALKS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::BTreeMap<&'static str, (usize, usize)>>,
-> = std::sync::LazyLock::new(Default::default);
+/// Per loop, how many scopes its last round went over, how many it left out as settled, and when it began: said once a
+/// minute with the catalog's loads. A loop with nothing to do begins its rounds all the same; one that waits for
+/// something begins none, and its last gets older.
+static WALKS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<&'static str, Walked>>> =
+    std::sync::LazyLock::new(Default::default);
+type Walked = (usize, usize, Instant);
 
 /// [`WALKS`] as one line.
 fn walks_report() -> String {
@@ -6864,7 +6880,12 @@ fn walks_report() -> String {
         .lock()
         .unwrap()
         .iter()
-        .map(|(name, (over, quiet))| format!("{name} {over} ({quiet} settled)"))
+        .map(|(name, (over, quiet, at))| {
+            format!(
+                "{name} {over} ({quiet} settled) {} s ago",
+                at.elapsed().as_secs()
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -7895,12 +7916,23 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
             // partway, whoever uses the org.
             let deletes = {
                 let store = store.clone();
-                tokio::spawn(async move { search::dropping::finish_pending(&store).await })
+                tokio::spawn(silence::watched("deletes", async move {
+                    search::dropping::finish_pending(&store).await
+                }))
             };
             // Requests select the scopes a serving server indexes; a worker is sent none, so it indexes every
             // scope in the directory that holds memory.
             if st.role == Role::Worker {
-                scopes = WALK.lock().await.next(&st, &store).await;
+                let walk = async { WALK.lock().await.next(&st, &store).await };
+                scopes = match silence::watched("orgs", walk).await {
+                    Ok(scopes) => scopes,
+                    Err(e) => {
+                        eprintln!("index round: the orgs to go over not found: {e}");
+                        deletes.abort();
+                        given_up(&st, None);
+                        return;
+                    }
+                };
             }
             let started = std::time::Instant::now();
             let mut all = true;
@@ -7910,13 +7942,21 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                     all = false;
                     break;
                 }
-                round.step(format!("index round {scope}"));
-                // Its index is being deleted: the round after that builds it again.
-                if search::dropping::pending(&store, &scope.namespace()).await.unwrap_or(false) {
+                // Given up not long ago: left out for now, so that it keeps no other waiting round after round.
+                if STUCK.lock().unwrap().rests(&scope) {
                     all = false;
                     continue;
                 }
-                let r = crate::log_org::with(scope.org_name(), async {
+                round.step(format!("index round {scope}"));
+                // Given up, it is dropped where it is. What it already sent to storage may still land, so its turn is
+                // kept from everyone, this server too, until that is past (`writer::Turn`). The next update goes on
+                // from what it finds: rows recorded as written are kept, any others are cleared and written again.
+                let r = crate::log_org::with(scope.org_name(), silence::watched("update", async {
+                    // Its index is being deleted: the round after that builds it again.
+                    let ns = scope.namespace();
+                    if search::dropping::pending(&store, &ns).await.unwrap_or(false) {
+                        return Ok(None);
+                    }
                     let turn = writer::Turn::acquire(
                         &store,
                         &format!("index:{scope}"),
@@ -7933,14 +7973,35 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                     // Caught inside the turn, which is given back either way.
                     let result = crate::rounds::tried("index", &scope, update).await;
                     turn.finish().await;
-                    result
-                })
+                    result.map(Some)
+                }))
                 .await;
+                let r = match r {
+                    Ok(r) => r,
+                    Err(e) => {
+                        all = false;
+                        metrics.index_failures.inc();
+                        eprintln!(
+                            "index update of {scope} {e} (search keeps the previous index; tried again later)"
+                        );
+                        if given_up(&st, Some(&scope)) {
+                            deletes.abort();
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                if matches!(r, Ok(Some(_))) {
+                    let mut stuck = STUCK.lock().unwrap();
+                    stuck.in_a_row = 0;
+                    stuck.resting.remove(&scope);
+                }
                 match r {
+                    Ok(None) => all = false,
                     // Up to date with what it holds: nothing to index until something is committed there.
                     // (Unless a first build of the deduplicated passage layout stopped at its budget: more to do.)
                     // (Nor while people's turns are still being built.)
-                    Ok(turns)
+                    Ok(Some(turns))
                         if turns
                             && st.role == Role::Worker
                             && !crate::search::passages::v2::unfinished(&scope) =>
@@ -7961,19 +8022,34 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                 *index_ok.lock().unwrap() = Some(started);
             }
             // The next round builds the index of each again.
-            match deletes.await.map_err(anyhow::Error::from).flatten() {
-                Ok(dropped) => {
+            match deletes.await.map_err(anyhow::Error::from) {
+                Ok(Err(e)) => {
+                    eprintln!("index deletes that stopped partway: {e} (tried again next round)");
+                    if given_up(&st, None) {
+                        return;
+                    }
+                }
+                Ok(Ok(Err(e))) | Err(e) => {
+                    eprintln!("index deletes that stopped partway not looked for: {e:#}")
+                }
+                Ok(Ok(Ok(dropped))) => {
                     let mut walk = WALK.lock().await;
                     dropped.iter().for_each(|scope| walk.unsettle(scope));
                 }
-                Err(e) => eprintln!("index deletes that stopped partway not looked for: {e:#}"),
             }
             // A worker answers no searches, so what its round loaded into the index and metadata caches (largely the
             // segments and versions the round itself replaced) is let go once the round is done; the next round
             // loads what it needs. Only a round that went over a scope: one with nothing to do loaded nothing.
             if st.role == Role::Worker && went {
                 round.step("index round: letting go of the index caches");
-                let held = search::clear_lance_caches().await;
+                let held = match silence::watched("end", search::clear_lance_caches()).await {
+                    Ok(held) => held,
+                    Err(e) => {
+                        eprintln!("index round: the index caches not let go of: {e}");
+                        given_up(&st, None);
+                        0
+                    }
+                };
                 if held >= 1 << 20 {
                     eprintln!(
                         "index round done: let go of {} MB of index and metadata caches (a worker serves no searches)",
@@ -7983,11 +8059,66 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
             }
             drop(turn);
             round.step("index round: hot vectors past their time");
-            search::hot::sweep(&store).await;
+            if let Err(e) = silence::watched("end", search::hot::sweep(&store)).await {
+                eprintln!("index round: hot vectors past their time: {e}");
+            }
         });
         return true;
     }
     false
+}
+
+/// What of the index rounds was given up ([`silence`]).
+struct Stuck {
+    /// How many parts since an update last finished.
+    in_a_row: u32,
+    /// The orgs whose update was, and hasn't finished since: how many times, and until when it is left out.
+    resting: BTreeMap<Scope, (u32, Instant)>,
+}
+
+static STUCK: std::sync::Mutex<Stuck> = std::sync::Mutex::new(Stuck {
+    in_a_row: 0,
+    resting: BTreeMap::new(),
+});
+
+impl Stuck {
+    fn rests(&self, scope: &Scope) -> bool {
+        self.resting
+            .get(scope)
+            .is_some_and(|(_, until)| Instant::now() < *until)
+    }
+
+    /// 30 minutes the first time, twice as long each time after, 4 hours at most.
+    fn rest(&mut self, scope: &Scope) {
+        let first = crate::settings::fixed("index_rest_secs", 1_800);
+        let (times, until) = self
+            .resting
+            .entry(scope.clone())
+            .or_insert((0, Instant::now()));
+        *until = Instant::now() + Duration::from_secs(first << (*times).min(3));
+        *times += 1;
+    }
+}
+
+/// Part of an index round (`scope`'s update) was given up: the next starts with nothing the last may have left held.
+/// If the one before it was too, with no update finished between them, that wasn't enough, and a worker ends itself
+/// to be started again: true. A server that answers people goes on, and tries again next round.
+fn given_up(state: &State, scope: Option<&Scope>) -> bool {
+    search::start_anew();
+    let mut stuck = STUCK.lock().unwrap();
+    stuck.in_a_row += 1;
+    if let Some(scope) = scope {
+        stuck.rest(scope);
+    }
+    if stuck.in_a_row < 2 || state.role != Role::Worker {
+        return false;
+    }
+    eprintln!(
+        "index round: {} parts given up in a row and no update finished between them: this worker ends itself",
+        stuck.in_a_row
+    );
+    state.ending.notify_one();
+    true
 }
 
 async fn handle(

@@ -83,9 +83,9 @@ pub struct Running(u64);
 /// Notes that `what` runs until the returned guard is dropped.
 pub fn running(what: impl Into<String>) -> Running {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    NOW.lock()
-        .unwrap()
-        .insert(id, (label(what.into()), "", Instant::now()));
+    let what = label(what.into());
+    crate::silence::step(&what);
+    NOW.lock().unwrap().insert(id, (what, "", Instant::now()));
     Running(id)
 }
 
@@ -106,6 +106,7 @@ impl Running {
     /// Says it has moved on to `what`, timed from now.
     pub fn step(&self, what: impl Into<String>) {
         let what = label(what.into());
+        crate::silence::step(&what);
         let was = NOW
             .lock()
             .unwrap()
