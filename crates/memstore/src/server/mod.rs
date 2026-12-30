@@ -229,8 +229,8 @@ struct State {
     /// Stopping (SIGTERM): `/ready` answers 503 so the server is taken out of rotation, while it goes on
     /// answering for a few seconds ([`shutdown_drain`]).
     stopping: std::sync::atomic::AtomicBool,
-    /// A worker's own end, asked for when its index updates get nowhere ([`given_up`]): it stops as on SIGTERM and
-    /// exits with an error, to be started again.
+    /// A worker's own end, asked for when its index updates ([`given_up`]) or another background loop
+    /// ([`loops_watched`]) get nowhere: it stops as on SIGTERM and exits with an error, to be started again.
     ending: tokio::sync::Notify,
     /// Past the drain (true): each open connection answers the request it is on and closes, an idle one at
     /// once. Every open connection holds a receiver, so the last one closing is seen here.
@@ -302,7 +302,7 @@ impl State {
         // the task starting it works for (a request's, whose model work it goes on with), none for a server's loop.
         // A panic no round of it caught ends it, and is said and counted as one a round caught is.
         let work = async move {
-            let _ = crate::rounds::caught(name, "the job, ended", work).await;
+            let _ = crate::rounds::whole(name, "the job, ended", work).await;
         };
         let task = crate::log_org::spawn(crate::loads::by(name, work));
         let mut tasks = self.background.lock().unwrap();
@@ -968,7 +968,7 @@ pub async fn serve_with(
         let store = state.store.read().unwrap().clone();
         follow_train_log(&store).await;
         let st = state.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::loads::by("train_log_follow", async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 let _round = crate::running::running("train_log_follow round");
@@ -976,9 +976,9 @@ pub async fn serve_with(
                 let follow = follow_train_log(&store);
                 let _ = crate::rounds::caught("train_log_follow", "a round", follow).await;
             }
-        });
+        }));
         let st = state.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::loads::by("train_log_sweep", async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 if !st.writer.holds() {
@@ -988,7 +988,7 @@ pub async fn serve_with(
                 let sweep = sweep_train_log(&st, None);
                 let _ = crate::rounds::caught("train_log_sweep", "a round", sweep).await;
             }
-        });
+        }));
     }
     // Each note is a fact too (`crate::note_facts`): the notes written before, or by a path that didn't write their
     // fact, get it here, each scope checked once every few hours.
@@ -2481,6 +2481,15 @@ pub async fn serve_with(
             crate::running::watch_pressure(crate::metrics::memory_for_pressure)
         }));
     }
+    // Each background loop's round that stopped getting on (`crate::loops`). A worker, which answers no one, ends
+    // itself to be started again: what it waited for goes with the process, and the next one goes on from what is
+    // committed. Any other server says so and goes on answering.
+    {
+        let st = state.clone();
+        tokio::spawn(crate::rounds::restarted("loop_watch", move || {
+            loops_watched(st.clone())
+        }));
+    }
     // A stall of the async runtime of a second or more, with why and what ran then (`crate::running`).
     crate::running::watch_stalls(Duration::from_secs(1));
     {
@@ -2667,7 +2676,7 @@ pub async fn serve_with(
         _ = stop => eprintln!("shutting down"),
         () = state.ending.notified() => {
             ended = true;
-            eprintln!("shutting down, to be started again: the search index updates got nowhere");
+            eprintln!("shutting down, to be started again: background work got nowhere");
         }
     }
     // Out of rotation first (`/ready` answers 503), while still answering: until the load balancer has
@@ -2757,7 +2766,7 @@ pub async fn serve_with(
     // With an error, for a supervisor that starts only a failed process again.
     anyhow::ensure!(
         !ended,
-        "stopped to be started again: the search index updates got nowhere"
+        "stopped to be started again: background work got nowhere"
     );
     Ok(())
 }
@@ -6693,6 +6702,8 @@ impl Indexing {
             if chrono::Utc::now() >= deadline {
                 return None;
             }
+            // It ends at its deadline: a night's may be hours away.
+            crate::loops::moved();
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
@@ -6992,6 +7003,26 @@ impl ScopeWalk {
         }
         self.round = self.round.wrapping_add(1);
         scopes
+    }
+}
+
+/// A background round without a sign of life for this long is taken for stuck ([`loops_watched`]). A healthy one's
+/// longest silence is one model request ([`crate::settings::MODEL_TIMEOUT_SECS`], ten minutes unless set), and a few
+/// minutes of computing over a large org's rows.
+const LOOP_SILENT_SECS: u64 = 3_600;
+
+async fn loops_watched(state: Arc<State>) {
+    let limit = Duration::from_secs(
+        crate::settings::fixed("loop_silent_secs", LOOP_SILENT_SECS)
+            .max(3 * crate::settings::MODEL_TIMEOUT_SECS.get()),
+    );
+    let look = (limit / 10).clamp(Duration::from_millis(100), Duration::from_secs(10));
+    loop {
+        tokio::time::sleep(look).await;
+        if crate::loops::stuck(limit) > 0 && state.role == Role::Worker {
+            eprintln!("background work is stuck: this worker ends itself");
+            state.ending.notify_one();
+        }
     }
 }
 
@@ -8051,9 +8082,9 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
             // partway, whoever uses the org.
             let deletes = {
                 let store = store.clone();
-                tokio::spawn(silence::watched("deletes", async move {
+                tokio::spawn(crate::loops::carry(silence::watched("deletes", async move {
                     search::dropping::finish_pending(&store).await
-                }))
+                })))
             };
             // Requests select the scopes a serving server indexes; a worker is sent none, so it indexes every
             // scope in the directory that holds memory.

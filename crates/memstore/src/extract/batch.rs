@@ -103,8 +103,15 @@ pub(crate) async fn ask(
             .clone();
         match queue.send(job) {
             Ok(()) => {
-                return rx
-                    .await
+                let mut rx = rx;
+                // The batch may take its provider hours, a day at most: whoever waits for it is at work meanwhile.
+                let reply = loop {
+                    match tokio::time::timeout(Duration::from_secs(60), &mut rx).await {
+                        Ok(reply) => break reply,
+                        Err(_) => crate::loops::moved(),
+                    }
+                };
+                return reply
                     .map_err(|_| {
                         anyhow!("{}: the batch ended without an answer", batches(kind, url))
                     })?
