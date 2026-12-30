@@ -1042,14 +1042,17 @@ pub fn databricks_props(
     Ok(props)
 }
 
-/// Local filesystem catalog for tests and development.
+/// Local filesystem catalog for tests and development. A file is replaced in one step, as in [`local_dir`]: an episode's
+/// text is read and put again by whatever changes who may read it, two at a time too, and a half-written one read then
+/// would be put back as the text.
 pub async fn local(warehouse: &str) -> Result<Arc<dyn Catalog>> {
+    let files = Moved {
+        now: warehouse.trim_end_matches('/').to_string(),
+        from: vec![],
+    };
     let catalog = MemoryCatalogBuilder::default()
-        .with_storage_factory(Arc::new(OpenDalStorageFactory::Fs))
-        .load(
-            "local",
-            HashMap::from([(MEMORY_CATALOG_WAREHOUSE.into(), warehouse.into())]),
-        )
+        .with_storage_factory(Arc::new(LocalStorageFactory))
+        .load("local", files.props())
         .await?;
     Ok(Arc::new(catalog))
 }
