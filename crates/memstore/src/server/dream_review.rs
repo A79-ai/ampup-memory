@@ -623,9 +623,15 @@ async fn record_bodies(store: &Store, scope: &Scope, want: &[String]) -> Result<
     Ok(held.iter().map(|(id, b)| (id.clone(), b.clone())).collect())
 }
 
-/// The bodies of `ids`, suggestions of the dream's: those [`BODIES`] holds, the rest from storage, holding no more. One
-/// with no text stored is left out; one that can't be read is an error.
-pub(crate) async fn held_bodies(store: &Store, scope: &Scope, ids: Vec<String>) -> Result<Bodies> {
+/// The bodies of `ids`, suggestions of the dream's: those [`BODIES`] holds, the rest from storage. `keep`: what is read
+/// is held from then on, as a list holds it, up to as many as a list reads; the next list lets go of what it doesn't
+/// show. One with no text stored is left out; one that can't be read is an error.
+pub(crate) async fn held_bodies(
+    store: &Store,
+    scope: &Scope,
+    ids: Vec<String>,
+    keep: bool,
+) -> Result<Bodies> {
     use futures::{StreamExt, TryStreamExt};
     let mut out = Bodies::new();
     let mut unread = vec![];
@@ -647,7 +653,14 @@ pub(crate) async fn held_bodies(store: &Store, scope: &Scope, ids: Vec<String>) 
         .buffer_unordered(64)
         .try_collect()
         .await?;
-    out.extend(read.into_iter().flatten());
+    let read: Vec<(String, Arc<Vec<u8>>)> = read.into_iter().flatten().collect();
+    if keep && !read.is_empty() {
+        let mut all = BODIES.lock().unwrap();
+        let held = all.entry(scope.namespace()).or_default();
+        let room = MAX_READ.saturating_sub(held.len());
+        held.extend(read.iter().take(room).cloned());
+    }
+    out.extend(read);
     Ok(out)
 }
 

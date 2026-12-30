@@ -938,7 +938,9 @@ async fn settle_once(
         return Ok(());
     }
     let ids = records.keys().cloned().collect();
-    let bodies = crate::server::dream_review::held_bodies(store, scope, ids).await?;
+    // A person's forget keeps what it reads, for the next one. The night, which reads every scope's, doesn't.
+    let keep = person.is_some();
+    let bodies = crate::server::dream_review::held_bodies(store, scope, ids, keep).await?;
     let mut all: Vec<Own> = vec![];
     for (id, e) in records {
         let body = bodies.get(&id).and_then(|b| serde_json::from_slice(b).ok());
