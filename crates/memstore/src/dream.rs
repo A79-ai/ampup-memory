@@ -679,7 +679,12 @@ async fn waited_step(store: &Store, scope: &Scope, gate: &Gate) -> Option<Value>
 /// The step over the team's standing rules ([`crate::dream_rules::step`]) in a look at `scope`: at most once a night
 /// as `gate` counts them ([`Gate::since`]), never while the window is open for a look that only falls back on it, under
 /// a task lease of its own, and never failing the look: what it did, or why it didn't, as counts.
-async fn rules_step(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Option<Value> {
+pub(crate) async fn rules_step(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    gate: &Gate,
+) -> Option<Value> {
     let now = now_micros();
     if gate.held(now) {
         return Some(json!({"result": "skipped", "skipped_for": "window"}));

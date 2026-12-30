@@ -344,6 +344,16 @@ pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Resul
             gate.window = running();
             Ok(crate::dream::tick(store, scope, &ex, &gate).await?.counts())
         }
+        // Where the dream is off, the team's standing rules are still tidied (`AMPUP_MEMORY_DREAM_RULES`): rewordings
+        // and conflicts stood, and were handed, for as long as nothing named the scope.
+        (false, Some(ex)) if crate::settings::DREAM_RULES.get() => {
+            let mut gate = crate::dream::Gate::from_env();
+            gate.budget.until = Some(Instant::now() + budget.mul_f64(0.85));
+            gate.window = running();
+            Ok(
+                json!({"result": "rules_only", "rules": crate::dream::rules_step(store, scope, &ex, &gate).await}),
+            )
+        }
         _ => Ok(json!({"result": "none"})),
     }
 }
