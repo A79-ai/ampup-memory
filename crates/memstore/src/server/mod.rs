@@ -19102,8 +19102,20 @@ async fn search_rows(
 /// `hits` and a search for each name alone find. Plain words never count: a search for them always finds
 /// something near. At most four names, of a query of at most 300 characters: each name
 /// costs two searches.
-/// Source text a search shows of an item: this many characters around the match.
+/// Source text a search shows of an item: at most [`NOTE_CHARS`] of what the query names and of its first
+/// [`NOTE_ROWS`] other rows, so most notes come whole (the words a query matches and the answer are often in different
+/// parts of one), and [`PASSAGE_CHARS`] of the rows after them, so a long list stays short.
+const NOTE_CHARS: usize = 1_500;
+const NOTE_ROWS: usize = 10;
 const PASSAGE_CHARS: usize = 600;
+
+/// The most characters of its text a search shows of its hybrid list's row `n`, from 0.
+fn row_chars(n: usize) -> usize {
+    match n < NOTE_ROWS {
+        true => NOTE_CHARS,
+        false => PASSAGE_CHARS,
+    }
+}
 /// Episodes not read for facts yet that a dated search names, newest first ([`crate::arrivals`]).
 const ARRIVALS_LISTED: usize = 5;
 
@@ -19126,9 +19138,14 @@ fn episode_kinds(v: &Value) -> std::result::Result<Vec<&'static str>, String> {
         .collect()
 }
 
-/// The part of a passage's text that best matches `query`, at most [`PASSAGE_CHARS`]: a whole thread or call kept as
-/// JSON reads as its lines (`[0] Dana Reyes: …`).
-fn passage_text(reads: &Reads, p: &search::passages::PassageHit, query: &str) -> String {
+/// What a search shows of a passage's text ([`shown`]): a whole thread or call kept as JSON reads as its lines
+/// (`[0] Dana Reyes: …`).
+fn passage_text(
+    reads: &Reads,
+    p: &search::passages::PassageHit,
+    query: &str,
+    n: usize,
+) -> (String, Option<usize>) {
     let text = reads
         .episode_type(&p.passage.episode_id)
         .and_then(|k| crate::episode_types::by_name(k).ok())
@@ -19139,22 +19156,36 @@ fn passage_text(reads: &Reads, p: &search::passages::PassageHit, query: &str) ->
         })
         .map(|u| crate::episode_types::render(&u))
         .unwrap_or_else(|| p.passage.text.clone());
-    // A whole episode (a call, a long thread, a session) is longer than any chunk: what matched may be a few places
-    // in it, so the reader is shown up to three of them rather than one.
-    if text.chars().count() > LONG_PASSAGE_CHARS {
-        return best_windows(&text, query, PASSAGE_CHARS * 2 / 3, 3);
-    }
-    best_window(&text, query, PASSAGE_CHARS)
+    shown(&text, query, n)
 }
 
-/// A passage this long (characters) is a whole episode rather than a chunk of one (chunks are about 1,500 bytes):
-/// [`passage_text`] shows several windows of it.
+/// `text` whole where it has at most `n` characters, else the part of it that best matches `query` and how many
+/// characters the whole has. What matched may be a few places (its title, and a line near its end that says how it
+/// went), so up to three are shown rather than one, where `n` has room for three or the text is a long one
+/// ([`LONG_PASSAGE_CHARS`]: a call, a long thread, a session).
+fn shown(text: &str, query: &str, n: usize) -> (String, Option<usize>) {
+    let len = text.chars().count();
+    if len <= n {
+        return (text.to_string(), None);
+    }
+    let each = (n / 3).max(400);
+    let fits = each * 3 <= n;
+    let part = match fits || len > LONG_PASSAGE_CHARS {
+        true => best_windows(text, query, each, 3, fits),
+        false => best_window(text, query, n),
+    };
+    (part, Some(len))
+}
+
+/// A text longer than this (characters) is a whole episode rather than a chunk of one (chunks are about 1,500
+/// bytes): [`shown`] gives several windows of it.
 const LONG_PASSAGE_CHARS: usize = 3_000;
 
 /// Up to `k` windows of `n` characters of `body` (longer than `n`) holding the most of the query's informative
-/// terms, apart from each other, in the order they come in `body` and joined by ` … `; the first `n` characters
-/// when no window holds any. Windows step by half their length, as [`best_window`]'s do.
-pub(crate) fn best_windows(body: &str, query: &str, n: usize, k: usize) -> String {
+/// terms (the start, when no window holds any), and with `fill` those nearest the best of them up to `k`, in the order
+/// they come in `body`, those apart joined by ` … `. Windows step by half their length, as [`best_window`]'s do, and the last ends
+/// where `body` does: stepping alone can stop short of its last lines.
+fn best_windows(body: &str, query: &str, n: usize, k: usize, fill: bool) -> String {
     let chars: Vec<char> = body.chars().collect();
     if chars.len() <= n {
         return body.to_string();
@@ -19170,38 +19201,54 @@ pub(crate) fn best_windows(body: &str, query: &str, n: usize, k: usize) -> Strin
             .map(|t| w.matches(t.as_str()).count())
             .sum::<usize>()
     };
-    let step = (n / 2).max(1);
-    let mut scored: Vec<(usize, usize)> = (0..chars.len() - n + 1)
-        .step_by(step)
+    let last = chars.len() - n;
+    let windows: Vec<(usize, usize)> = (0..last)
+        .step_by((n / 2).max(1))
+        .chain([last])
         .map(|start| (hits(&chars[start..start + n]), start))
-        .filter(|(h, _)| *h > 0)
         .collect();
-    // Most hits first; among equals, the earlier.
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut picked: Vec<usize> = vec![];
-    for (_, start) in scored {
-        if picked.len() >= k {
-            break;
-        }
-        if picked.iter().all(|&p| start + n <= p || p + n <= start) {
+    let pick = |picked: &mut Vec<usize>, start: usize| {
+        let free = picked.len() < k && picked.iter().all(|p| p.abs_diff(start) >= n);
+        if free {
             picked.push(start);
+        }
+        free
+    };
+    // Most hits first; among equals, the earlier.
+    let mut best: Vec<usize> = (0..windows.len()).filter(|&i| windows[i].0 > 0).collect();
+    best.sort_by_key(|&i| (std::cmp::Reverse(windows[i].0), i));
+    for i in best {
+        let (held, start) = windows[i];
+        // Where the next one, half over this one, holds as many, they are in its first half, and what is said of
+        // them follows: the next one, then.
+        let next = windows.get(i + 1).filter(|w| w.0 == held).map(|w| w.1);
+        if !next.is_some_and(|next| pick(&mut picked, next)) {
+            pick(&mut picked, start);
         }
     }
     if picked.is_empty() {
-        return chars[..n].iter().collect();
+        picked.push(0);
+    }
+    if fill {
+        let from = picked[0];
+        let mut near: Vec<usize> = windows.iter().map(|w| w.1).collect();
+        near.sort_by_key(|s| s.abs_diff(from));
+        for start in near {
+            pick(&mut picked, start);
+        }
     }
     picked.sort_unstable();
-    picked
-        .iter()
-        .map(|&s| {
-            chars[s..s + n]
-                .iter()
-                .collect::<String>()
-                .trim()
-                .to_string()
-        })
-        .collect::<Vec<_>>()
-        .join(" … ")
+    let mut out = String::new();
+    let mut end = None;
+    for s in picked {
+        if end.is_some_and(|e| e < s) {
+            out.push_str(" … ");
+        }
+        out.extend(&chars[s..s + n]);
+        end = Some(s + n);
+    }
+    out
 }
 
 /// `/search`'s options, its sixth argument: absent or `true` (none), or an object naming any of [`SEARCH_OPTIONS`]
@@ -21861,7 +21908,8 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     or 5G) that nothing in memory mentions, the answer says so: memory holds no answer about \
                     it. format \"json\" returns the facts one by one instead, with fact ids, scores and \
                     full citations (and {hits, note} when the query names something nothing mentions; each fact names its \
-                    episode_type, and the first page adds `passages`: the matching source text, which the facts are linked to, \
+                    episode_type, and the first page adds `passages`: the matching source text, which the facts are linked to (one with \
+                    `cut_from` shows a part of that many characters: get_episode reads the rest), \
                     and with dates `arrived`: {from, to, episodes, by_kind, unread, unread_episodes}; \
                     `left_out_contradicted` counts claims of absence left out). \
                     Every fact comes from an episode of a type (sales_call, slack_thread, email, crm_update, incident, doc): \

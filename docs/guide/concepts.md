@@ -98,8 +98,9 @@ A fact is `(entity, predicate, value)` with a valid-time window, a verbatim quot
 - **Passages.** Episode bodies are cut into chunks of about 1,500 bytes and indexed too. `query_memory` /
   `POST /query` with `{"find": "passages"}` searches them. Passage search works with no extraction model at all.
 - `search_memory`'s text answer shows the matching source text first, an episode a line, then the linked facts
-  grouped by entity. It cites each as `[e1 t3]` (episode 1, turn 3) and ends with the episode ids `get_episode`
-  reads.
+  grouped by entity. The room left in its 8,000 characters (`max_chars`) then shows the best of those episodes whole,
+  or of a long one its matching parts, saying so. It cites each as `[e1 t3]` (episode 1, turn 3) and ends with the
+  episode ids `get_episode` reads.
 - **Arrivals.** A search with `start_date` or `end_date` also says what arrived in that window, counted from the
   episodes' own rows rather than searched: per kind of source (`linear`, `sentry`, `slack`: the source up to its
   first `:`), how many episodes occurred in it and when the latest did, how many no extraction has read for facts
