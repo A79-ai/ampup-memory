@@ -161,8 +161,8 @@ static SPEND: LazyLock<Mutex<HashMap<String, Spent>>> = LazyLock::new(Default::d
 #[derive(Clone, Copy)]
 struct Spent {
     read: Instant,
-    /// The scope's loss count ([`crate::losses`]) before it was read: past [`ANSWER_FOR`], answered only while nothing
-    /// of the scope was taken away since.
+    /// The scope's loss count ([`crate::losses`]) before it was read: answered only while nothing of the scope was taken
+    /// away since.
     losses: u64,
     spend: crate::reuse::ExtractionSpend,
 }
@@ -369,21 +369,18 @@ pub async fn session(
 async fn spend_of(store: &Store, scope: &Scope) -> Result<crate::reuse::ExtractionSpend> {
     let ns = scope.namespace();
     let kept = SPEND.lock().unwrap().get(&ns).copied();
-    match kept {
-        Some(k) if k.read.elapsed() < ANSWER_FOR => return Ok(k.spend),
-        Some(k) if k.read.elapsed() < STALE_FOR && k.losses == crate::losses(&ns) => {
-            if SPEND_REFRESHING.lock().unwrap().insert(ns.clone()) {
-                let (store, scope) = (store.clone(), scope.clone());
-                tokio::spawn(crate::loads::by("fact_reuse", async move {
-                    if let Err(e) = read_spend(&store, &scope).await {
-                        eprintln!("extraction spend of {scope}: not read again: {e:#}");
-                    }
-                    SPEND_REFRESHING.lock().unwrap().remove(&scope.namespace());
-                }));
-            }
-            return Ok(k.spend);
+    if let Some(k) = kept.filter(|k| k.losses == crate::losses(&ns) && k.read.elapsed() < STALE_FOR)
+    {
+        if k.read.elapsed() >= ANSWER_FOR && SPEND_REFRESHING.lock().unwrap().insert(ns.clone()) {
+            let (store, scope) = (store.clone(), scope.clone());
+            tokio::spawn(crate::loads::by("fact_reuse", async move {
+                if let Err(e) = read_spend(&store, &scope).await {
+                    eprintln!("extraction spend of {scope}: not read again: {e:#}");
+                }
+                SPEND_REFRESHING.lock().unwrap().remove(&scope.namespace());
+            }));
         }
-        _ => {}
+        return Ok(k.spend);
     }
     read_spend(store, scope).await
 }
