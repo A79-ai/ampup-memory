@@ -583,6 +583,7 @@ settings! {
     // Dreaming and pruning.
     DREAM_ON = "AMPUP_MEMORY_DREAM_ON": String, TEXT, None, plain, "The scopes that are dreamed over, comma-separated; unset, none.";
     DREAM_RULES = "AMPUP_MEMORY_DREAM_RULES": bool, SWITCH, Some(true), plain, "Tidy the team's standing rules each night on every scope, where the dream is off: merge rewordings, rewrite garbled ones, end the older of two that conflict.";
+    DREAM_NOTES = "AMPUP_MEMORY_DREAM_NOTES": bool, SWITCH, Some(true), plain, "Check people's own notes and the team's task notes each night: suggest to each person what to merge, end or rewrite in their own notes, and take out of a task note an item said twice or against a standing rule.";
     DREAM_FACTS = "AMPUP_MEMORY_DREAM_FACTS": usize, positive(), Some(20), plain, "New facts of its own an audience waits for before a pass.";
     DREAM_CALLS_PER_DAY = "AMPUP_MEMORY_DREAM_CALLS_PER_DAY": usize, positive(), Some(2_000), plain, "Model calls a scope's passes may make in a day.";
     DREAM_WAIT_DAYS = "AMPUP_MEMORY_DREAM_WAIT_DAYS": u64, DAYS_OR_OFF, Some(7), plain, "Days an unsure decision waits for a person before it applies; 0 or off, forever.";

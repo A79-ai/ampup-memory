@@ -211,7 +211,7 @@ export interface NewFact {
 /** What a dream decision did: ended a replaced fact, linked two that say the same, named a thing, merged one thing
  * filed under two spellings of its id into one, pruned older versions of session notes a newer version holds whole,
  * or (the server's own) shared with the team what several people said. */
-export type DreamKind = "end" | "link" | "name" | "merge" | "share" | "prune";
+export type DreamKind = "end" | "link" | "name" | "merge" | "share" | "prune" | "own" | "task";
 /** `applied`: in force; `waiting`: the dream was unsure and waits for a builder; `undone` / `dismissed`: a builder
  * took it back (the dream won't make it again); `released`: the dream let it go (what it rested on is gone). */
 export type DreamStatus = "applied" | "waiting" | "undone" | "dismissed" | "released";

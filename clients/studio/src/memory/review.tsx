@@ -661,6 +661,10 @@ function dreamVerb(d: DreamDecision): { icon: string; label: string } {
       return { icon: "branch", label: "Merged" };
     case "prune":
       return { icon: "close", label: "Pruned" };
+    case "own":
+      return { icon: "user", label: "Your notes" };
+    case "task":
+      return { icon: "branch", label: "Task note" };
   }
 }
 
@@ -1359,6 +1363,8 @@ const KIND_FILTERS: [DreamKind | "all", string][] = [
   ["merge", "Merged"],
   ["share", "Shared with team"],
   ["prune", "Pruned"],
+  ["own", "Your notes"],
+  ["task", "Task notes"],
 ];
 
 /** A page at a time of the dream's decisions in some status, with a filter by kind: the org's, or the reader's own
@@ -1403,7 +1409,7 @@ function DreamList({
   return (
     <div className="rv-dreamlist">
       <div className="rv-filters" role="tablist" aria-label="Filter by what it did">
-        {KIND_FILTERS.filter(([k]) => view === "org" || (k !== "share" && k !== "prune")).map(([k, label]) => (
+        {KIND_FILTERS.filter(([k]) => view === "org" || (k !== "share" && k !== "prune" && k !== "task")).map(([k, label]) => (
           <button
             key={k}
             role="tab"
@@ -1457,6 +1463,8 @@ const DREAM_KIND: Record<DreamKind, { label: string; icon: string }> = {
   merge: { label: "Merged", icon: "branch" },
   share: { label: "Shared with team", icon: "user" },
   prune: { label: "Pruned", icon: "close" },
+  own: { label: "Your notes", icon: "user" },
+  task: { label: "Task notes", icon: "branch" },
 };
 
 const DREAM_STATUS: Record<DreamStatus, [string, string]> = {
