@@ -102,6 +102,16 @@ pub(crate) fn may_be_saved(e: &anyhow::Error) -> bool {
 /// A write in the name of someone forgotten since it began ([`crate::forgets`]), to them.
 pub const FORGOTTEN: &str = "nothing was saved: you were removed from this org while this was being saved. If you have been invited again, send it again";
 
+/// A write to an org or a team deleted since it began ([`crate::offboard::Making`]). Not to be sent again: one of the
+/// same name made since is another's.
+pub const DELETED: &str = "nothing was saved: this memory was deleted while this was being saved";
+
+/// Whether `e` is a refusal that sending again doesn't change: [`FORGOTTEN`] or [`DELETED`], as its sender is told.
+pub fn refused_for_good(e: &anyhow::Error) -> Option<&'static str> {
+    let text = format!("{e:#}");
+    [FORGOTTEN, DELETED].into_iter().find(|m| text.contains(m))
+}
+
 /// A write that holds something of someone forgotten since it began ([`crate::forgets`]), to whoever else sent it.
 pub(crate) const NAMES_FORGOTTEN: &str = "nothing was saved: someone this is from was removed from this org while it was being saved. Send it again";
 
@@ -140,15 +150,14 @@ tokio::task_local! {
 
 /// `e`, noted for the request it failed ([`watching`]) when only sending again settles it.
 pub fn heard(e: anyhow::Error) -> anyhow::Error {
-    let refused = || format!("{e:#}").contains(FORGOTTEN).then_some(FORGOTTEN);
-    if let Some(m) = send_again(&e).or_else(refused) {
+    if let Some(m) = send_again(&e).or_else(|| refused_for_good(&e)) {
         let _ = HEARD.try_with(|h| h.set(Some(m)));
     }
     e
 }
 
 /// `fut` (a request's work), and what to tell its sender if a save of its failed so that it should be sent again
-/// ([`send_again`]), or was refused as [`FORGOTTEN`]: a handler that answers it as a failure (500) is answered that instead.
+/// ([`send_again`]), or was refused ([`refused_for_good`]): a handler that answers it as a failure (500) is answered that instead.
 pub async fn watching<F: std::future::Future>(fut: F) -> (F::Output, Option<&'static str>) {
     HEARD
         .scope(Default::default(), async {

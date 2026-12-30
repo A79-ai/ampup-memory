@@ -1111,6 +1111,7 @@ pub async fn local_dir(dir: &std::path::Path) -> Result<Arc<dyn Catalog>> {
         inner,
         file,
         saved: std::sync::Mutex::new(saved),
+        dropping: Default::default(),
         _lock: lock,
     };
     // Kept from the first open after a move on, so a table written before it is found again after the next one.
@@ -1464,6 +1465,8 @@ struct LocalDirCatalog {
     inner: Arc<dyn Catalog>,
     file: std::path::PathBuf,
     saved: std::sync::Mutex<SavedCatalog>,
+    /// Held to write by a drop of a namespace, and to read by whatever puts a table in one.
+    dropping: tokio::sync::RwLock<()>,
     /// Held for the process's life: see [`own`].
     _lock: std::fs::File,
 }
@@ -1555,7 +1558,17 @@ impl Catalog for LocalDirCatalog {
             s.namespaces.push((key, props));
         })
     }
+    /// Refused while it has a table, as other catalogs do: the in-memory catalog would drop the table with it, and leave
+    /// its files and its entry in catalog.json, which then can't be opened again.
     async fn drop_namespace(&self, ns: &iceberg::NamespaceIdent) -> iceberg::Result<()> {
+        let _dropping = self.dropping.write().await;
+        let tables = self.inner.list_tables(ns).await?.len();
+        if tables > 0 {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::PreconditionFailed,
+                format!("namespace {ns:?} still has {tables} tables"),
+            ));
+        }
         self.inner.drop_namespace(ns).await?;
         let key = ns.clone().inner();
         self.save(|s| s.namespaces.retain(|(n, _)| *n != key))
@@ -1571,6 +1584,7 @@ impl Catalog for LocalDirCatalog {
         ns: &iceberg::NamespaceIdent,
         creation: iceberg::TableCreation,
     ) -> iceberg::Result<iceberg::table::Table> {
+        let _dropping = self.dropping.read().await;
         let t = self.inner.create_table(ns, creation).await?;
         self.remember_table(&t)?;
         Ok(t)
@@ -1602,6 +1616,7 @@ impl Catalog for LocalDirCatalog {
         src: &iceberg::TableIdent,
         dest: &iceberg::TableIdent,
     ) -> iceberg::Result<()> {
+        let _dropping = self.dropping.read().await;
         self.inner.rename_table(src, dest).await?;
         self.forget_table(src)?;
         let t = self.inner.load_table(dest).await?;
@@ -1612,6 +1627,7 @@ impl Catalog for LocalDirCatalog {
         ident: &iceberg::TableIdent,
         metadata_location: String,
     ) -> iceberg::Result<iceberg::table::Table> {
+        let _dropping = self.dropping.read().await;
         let t = self.inner.register_table(ident, metadata_location).await?;
         self.remember_table(&t)?;
         Ok(t)

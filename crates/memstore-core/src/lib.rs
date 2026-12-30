@@ -8645,11 +8645,13 @@ impl Store {
             (FEEDBACK, feedback_schema()?),
             (governance::TABLE, governance::table_schema()?),
         ];
+        // One check of the directory before the first table that is missing, and one after the last is made.
+        let making = offboard::Making::default();
         // Each boxed: a dozen table checks held inline overflowed a debug build's stack.
         futures::future::try_join_all(tables.iter().map(|(name, schema)| {
-            let ns = &ns;
+            let (ns, making) = (&ns, &making);
             Box::pin(with_retries(move || {
-                Box::pin(self.ensure_table(ns, name, schema.clone()))
+                Box::pin(self.ensure_table_in(ns, name, schema.clone(), making))
             }))
         }))
         .await?;
@@ -8667,7 +8669,8 @@ impl Store {
             absent.remove(&format!("{ns}.{}", governance::TABLE));
         }
         let facts = facts_schema()?;
-        with_retries(|| Box::pin(self.ensure_table(&ns, FACTS, facts.clone()))).await
+        with_retries(|| Box::pin(self.ensure_table_in(&ns, FACTS, facts.clone(), &making))).await?;
+        with_retries(|| Box::pin(making.ended(self, &ns))).await
     }
 
     /// Commit `schema` as the scope's schema on `branch` (main, or a branch to try it on). Facts
@@ -9025,6 +9028,19 @@ impl Store {
     }
 
     async fn ensure_table(&self, ns: &str, name: &str, schema: Schema) -> Result<()> {
+        let making = offboard::Making::default();
+        self.ensure_table_in(ns, name, schema, &making).await?;
+        making.ended(self, ns).await
+    }
+
+    /// [`Store::ensure_table`], one of those its caller makes at once: `making` checks that they may be made.
+    async fn ensure_table_in(
+        &self,
+        ns: &str,
+        name: &str,
+        schema: Schema,
+        making: &offboard::Making,
+    ) -> Result<()> {
         let ns_ident = NamespaceIdent::new(ns.into());
         // A table that exists with every column (all but a scope's first request ever, or a new engine's): one
         // catalog call. Anything else goes the long way below, which creates, waits out a rewrite, and evolves.
@@ -9047,6 +9063,12 @@ impl Store {
                     return Err(e).with_context(|| format!("load {ns}.{name}"));
                 }
             }
+        }
+        // Of a namespace it doesn't have, a catalog may refuse to say.
+        if !self.catalog().namespace_exists(&ns_ident).await?
+            || !self.catalog().table_exists(&ident).await?
+        {
+            making.begins(self, ns).await?;
         }
         // Two processes starting at once both see "missing" and both create: losing that race is
         // fine as long as the object exists afterwards.

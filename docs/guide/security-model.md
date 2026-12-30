@@ -210,6 +210,7 @@ appear twice.
 ampup-memory org export acme --out ./acme-export      # org admins, or the operator
 ampup-memory users forget carol@acme.com --org acme   # delete what she wrote, and remove her
 ampup-memory org purge acme                           # delete from storage what was retracted or aged out
+ampup-memory org clear acme --confirm acme            # the operator only; empties its memory and keeps the org
 ampup-memory org delete acme --confirm acme           # the operator only; no undo
 ```
 
@@ -270,6 +271,11 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   given for it. The count and the deletion look at a table's data and metadata files. The stored text of a note whose
   save was cut short before its record was written isn't among them. `org delete` and a team's purge delete both with
   the tables.
+- **Clear** deletes all of an org's memory, its teams' too, and keeps its people, keys and settings. It is for an org
+  nobody is using while it runs: what is written to it meanwhile may outlive the clear, and may go with it, even where
+  its sender was told that it was saved. Run it again to clear what is there then.
+- **Delete** goes over the org's tables again until none is left, and only then says it is done. A save still on its way
+  makes none of them again: it is refused, and its sender told that nothing was saved.
 - **Stored texts:** the nightly window also counts each memory's stored texts against its records, both ways: texts older
   than 7 days that no record names, and current records whose text isn't there. It logs numbers only, with an `ALERT`
   line when a record has lost its text (`memstore_stored_texts_counted_total`), and changes nothing. A memory where

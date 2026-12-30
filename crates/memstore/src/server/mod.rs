@@ -3057,7 +3057,7 @@ async fn listen(
                                             (Ok(r), None) if r.status().is_server_error() => {
                                                 Ok(match again {
                                                     None => r,
-                                                    Some(why) if why == crate::retry::FORGOTTEN => {
+                                                    Some(why) if [crate::retry::FORGOTTEN, crate::retry::DELETED].contains(&why) => {
                                                         Response::builder().status(StatusCode::FORBIDDEN).header("content-type", "application/json").body(Full::new(Bytes::from(json!({"error": why}).to_string()))).unwrap()
                                                     }
                                                     // An answer that says so itself keeps its words.
@@ -3463,6 +3463,12 @@ fn upstream_failure(e: &anyhow::Error) -> bool {
         }
         false
     })
+}
+
+/// Whether `e` is the catalog's or the object store's own, whatever it was, and so says nothing about who asked.
+fn storage_failed(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.is::<iceberg::Error>() || c.is::<opendal::Error>())
 }
 
 async fn request_principal(
@@ -9581,7 +9587,13 @@ async fn handle(
         Ok(s) => s,
         // The catalog or the object store failed (BigLake throttles a burst of reads, as when every pod restarts
         // at once): not a refusal, which a client takes for "not a member", but a moment to wait.
-        Err(e) if upstream_failure(&e) => {
+        // Nor is any other error of theirs, as of a table whose files are gone, nor one its sender is told to send
+        // again for, whatever stopped it.
+        Err(e)
+            if upstream_failure(&e)
+                || storage_failed(&e)
+                || crate::retry::send_again(&e).is_some() =>
+        {
             eprintln!("scope unavailable for {path} ({user}): {e:#}");
             let mut r = reply(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -10845,10 +10857,11 @@ async fn handle(
             if view.at.is_none() && crate::retry::is_swept(&e) {
                 return Ok(send_again_reply(crate::retry::UNREADABLE));
             }
-            return Ok(reply(
-                StatusCode::BAD_REQUEST,
-                json!({"error": e.to_string()}),
-            ));
+            let why = match storage_failed(&e) {
+                true => "the memory asked for can't be read".to_string(),
+                false => e.to_string(),
+            };
+            return Ok(reply(StatusCode::BAD_REQUEST, json!({"error": why})));
         }
     };
     if path == "/mcp" {
@@ -20987,9 +21000,9 @@ async fn mcp(
                     answer["_meta"] = json!({"retry_after_secs": crate::retry::SEND_AGAIN_SECS, "send_again": true});
                     ok(answer)
                 }
-                Err(e) if format!("{e:#}").contains(crate::retry::FORGOTTEN) => {
+                Err(e) if let Some(why) = crate::retry::refused_for_good(&e) => {
                     eprintln!("mcp tool failed: {e:#}");
-                    ok(text(crate::retry::FORGOTTEN.into(), true))
+                    ok(text(why.into(), true))
                 }
                 Err(e) => {
                     eprintln!("mcp tool failed: {e:#}");

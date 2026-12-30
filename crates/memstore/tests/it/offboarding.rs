@@ -822,7 +822,7 @@ pub(crate) fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
     files_with_bytes(root, tag.as_bytes())
 }
 
-/// Every file under `root` whose bytes hold `tag`, as [`files_with`].
+/// Every file under `root` whose bytes hold `tag`, as [`files_with`]; with an empty one, every file.
 fn files_with_bytes(root: &Path, tag: &[u8]) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut stack = vec![root.to_path_buf()];
@@ -835,7 +835,7 @@ fn files_with_bytes(root: &Path, tag: &[u8]) -> Vec<PathBuf> {
             if p.is_dir() {
                 stack.push(p);
             } else if let Some(bytes) = crate::stored_bytes(&p)
-                && bytes.windows(tag.len()).any(|w| w == tag)
+                && (tag.is_empty() || bytes.windows(tag.len()).any(|w| w == tag))
             {
                 out.push(p);
             }
@@ -971,6 +971,29 @@ async fn seed(store: &Store, scope: &Scope, tag: &str) -> String {
     let f = Fact::new(&format!("deal:{tag}"), "owner", tag).from_episodes(&[&ep]);
     store.commit(scope, "test", &[ep], &[f]).await.unwrap();
     id
+}
+
+/// The tables of `scope`, made as a server from before a delete refused it makes them, of an org or a team that is
+/// deleted: with the default org's schemas.
+async fn made_by_an_older_server(catalog: &Arc<dyn Catalog>, scope: &Scope) {
+    let ns = NamespaceIdent::new(scope.namespace());
+    if !catalog.namespace_exists(&ns).await.unwrap() {
+        let made = catalog.create_namespace(&ns, HashMap::new()).await;
+        made.unwrap();
+    }
+    let like = NamespaceIdent::new(Scope::Org.namespace());
+    for table in catalog.list_tables(&like).await.unwrap() {
+        let to = TableIdent::new(ns.clone(), table.name().into());
+        if catalog.table_exists(&to).await.unwrap() {
+            continue;
+        }
+        let from = catalog.load_table(&table).await.unwrap();
+        let creation = TableCreation::builder()
+            .name(table.name().into())
+            .schema((**from.metadata().current_schema()).clone())
+            .build();
+        catalog.create_table(&ns, creation).await.unwrap();
+    }
 }
 
 /// A fact extracted from episodes already committed (as extraction would): entity and value carry `tag`.
@@ -4421,7 +4444,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // A server whose directory lagged wrote to initech after the purge. Taking the name again purges
     // that first: the new initech starts with nothing of the old one's.
     let lagging = Store::new(catalog.clone());
-    seed(&lagging, &Scope::org("initech").unwrap(), "xqlatewrite").await;
+    let initech = Scope::org("initech").unwrap();
+    made_by_an_older_server(&catalog, &initech).await;
+    seed(&lagging, &initech, "xqlatewrite").await;
     assert!(!in_files("xqlatewrite").is_empty());
     // Its audit buffer held a sign-in to initech too, flushed now: the delete took initech's rows, and none comes
     // after it.
@@ -4866,7 +4891,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let t2 = Scope::team("initech", "t2").unwrap();
     let late = Episode::new("notes", b"xqteamlag the old t2 note", &["*"]);
     let lagging = Store::new(catalog.clone());
-    lagging.ensure_scope(&t2).await.unwrap();
+    made_by_an_older_server(&catalog, &t2).await;
     lagging.commit(&t2, "test", &[late], &[]).await.unwrap();
     assert!(!in_files("xqteamlag").is_empty());
     for c in &made_t2 {
@@ -9416,7 +9441,7 @@ async fn a_deleted_org_leaves_no_text_of_a_write_under_way() {
     let run = again();
     looked(at, run.abort_handle()).await;
     let lagging = Store::new(store.catalog());
-    lagging.ensure_scope(&acme).await.unwrap();
+    made_by_an_older_server(&store.catalog(), &acme).await;
     save(&lagging, &acme, "xqbehind").await.unwrap();
     let there = left("xqbehind").len();
     go.send(()).unwrap();
@@ -9759,7 +9784,12 @@ async fn an_import_empties_a_purged_name_before_it_makes_the_team() {
     let lagging = Store::new(catalog.clone());
     for t in ["t1", "t4"] {
         let scope = Scope::team("acme", t).unwrap();
-        lagging.ensure_scope(&scope).await.unwrap();
+        // A server of this release makes no tables under a purged name.
+        let refused = format!("{:#}", lagging.ensure_scope(&scope).await.unwrap_err());
+        assert!(refused.contains(memstore::retry::DELETED), "{refused}");
+        let ns = NamespaceIdent::new(scope.namespace());
+        assert!(!catalog.namespace_exists(&ns).await.unwrap(), "{t}");
+        made_by_an_older_server(&catalog, &scope).await;
         let late = Episode::new("notes", format!("xqlate{t} an old note").as_bytes(), &["*"]);
         lagging.commit(&scope, "test", &[late], &[]).await.unwrap();
     }
@@ -10113,10 +10143,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
         let tag = format!("xqraced{t}");
         admin(b, create(t)).await;
         admin(b, purge(t)).await;
-        let late = Store::new(catalog.clone());
-        late.ensure_scope(&Scope::team("acme", t).unwrap())
-            .await
-            .unwrap();
+        made_by_an_older_server(&catalog, &Scope::team("acme", t).unwrap()).await;
         let (reached, about_to) = tokio::sync::oneshot::channel();
         let (go, held) = tokio::sync::oneshot::channel();
         *served.holds.lock().unwrap() = Some(Held {
@@ -10239,7 +10266,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
 
     // Written under t2's name after its purge: counted, and deleted once asked for.
     let lagging = Store::new(catalog.clone());
-    lagging.ensure_scope(&t2).await.unwrap();
+    made_by_an_older_server(&catalog, &t2).await;
     let left = Episode::new("notes", b"xqleftover the old t2 note", &["*"]);
     lagging.commit(&t2, "test", &[left], &[]).await.unwrap();
     let r = memstore::team_purge::retry(&store, false, night())
@@ -10255,7 +10282,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
 
     // The import makes t2 again, with nothing of what was written under its name after the purge.
     let lagging = Store::new(catalog.clone()); // with no copy of the tables purged
-    lagging.ensure_scope(&t2).await.unwrap();
+    made_by_an_older_server(&catalog, &t2).await;
     let left = Episode::new("notes", b"xqimported the old t2 note", &["*"]);
     lagging.commit(&t2, "test", &[left], &[]).await.unwrap();
     let said = admin(b, import).await;
@@ -10296,10 +10323,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
     let purged_with_tables = async |t: &str| {
         admin(b, create(t)).await;
         admin(b, purge(t)).await;
-        let late = Store::new(catalog.clone());
-        late.ensure_scope(&Scope::team("acme", t).unwrap())
-            .await
-            .unwrap();
+        made_by_an_older_server(&catalog, &Scope::team("acme", t).unwrap()).await;
     };
     let there = async |t: &str| {
         let dir = memstore::people::directory::Directory::fresh(&store)
@@ -10335,10 +10359,7 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
     let first = ask(a, create("t8"));
     about_to.await.unwrap();
     lose_lease("t8");
-    let late = Store::new(catalog.clone());
-    late.ensure_scope(&Scope::team("acme", "t8").unwrap())
-        .await
-        .unwrap();
+    made_by_an_older_server(&catalog, &Scope::team("acme", "t8").unwrap()).await;
     let (held, about_to, go_second) = hold("t8");
     *other.holds.lock().unwrap() = Some(held);
     let second = ask(b, purge("t8"));
@@ -15496,4 +15517,297 @@ async fn a_clear_waits_its_turn_and_one_that_never_began_changes_nothing() {
     let (status, said) = clear("beta").await;
     assert_eq!(status, 200, "{said}");
     assert!(!note("beta") && !call("beta").exists());
+}
+
+/// A catalog that can do three things while a delete or a save is at work.
+struct Meanwhile {
+    inner: Arc<dyn Catalog>,
+    /// Once a table of this namespace is dropped, it is made again, as by a save that began before.
+    again: std::sync::Mutex<Option<NamespaceIdent>>,
+    /// And as the tables are listed after it, this org's delete ends, as another run ends it, and the org is made
+    /// again, with a note.
+    taken: std::sync::Mutex<Option<&'static str>>,
+    /// Once a table is made in this org's namespace, the directory says the org is deleted.
+    deleted: std::sync::Mutex<Option<&'static str>>,
+    /// Where each table has a folder of its own under its name.
+    apart: Option<String>,
+}
+
+impl Meanwhile {
+    async fn on(dir: &Path, apart: bool) -> Arc<Meanwhile> {
+        let warehouse = format!("file://{}/warehouse", dir.canonicalize().unwrap().display());
+        Arc::new(Meanwhile {
+            inner: platform::local_dir(dir).await.unwrap(),
+            again: Default::default(),
+            taken: Default::default(),
+            deleted: Default::default(),
+            apart: apart.then_some(warehouse),
+        })
+    }
+}
+
+impl std::fmt::Debug for Meanwhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Meanwhile")
+    }
+}
+
+#[async_trait::async_trait]
+impl Catalog for Meanwhile {
+    async fn list_namespaces(
+        &self,
+        parent: Option<&NamespaceIdent>,
+    ) -> iceberg::Result<Vec<NamespaceIdent>> {
+        self.inner.list_namespaces(parent).await
+    }
+    async fn create_namespace(
+        &self,
+        ns: &NamespaceIdent,
+        props: HashMap<String, String>,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        self.inner.create_namespace(ns, props).await
+    }
+    async fn get_namespace(&self, ns: &NamespaceIdent) -> iceberg::Result<iceberg::Namespace> {
+        self.inner.get_namespace(ns).await
+    }
+    async fn namespace_exists(&self, ns: &NamespaceIdent) -> iceberg::Result<bool> {
+        self.inner.namespace_exists(ns).await
+    }
+    async fn update_namespace(
+        &self,
+        ns: &NamespaceIdent,
+        props: HashMap<String, String>,
+    ) -> iceberg::Result<()> {
+        self.inner.update_namespace(ns, props).await
+    }
+    async fn drop_namespace(&self, ns: &NamespaceIdent) -> iceberg::Result<()> {
+        self.inner.drop_namespace(ns).await
+    }
+    async fn list_tables(&self, ns: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
+        let next = self.again.lock().unwrap().is_none();
+        let taken = (self.taken.lock().unwrap())
+            .take_if(|org| next && Scope::org(org).unwrap().namespace() == ns.to_url_string());
+        if let Some(org) = taken {
+            let ops = ["org.purged", "org.create"].map(|op| Event::new("svc:platform", op, org));
+            let store = Store::new(self.inner.clone());
+            store.append_directory(&ops).await.unwrap();
+            let scope = Scope::org(org).unwrap();
+            store.ensure_scope(&scope).await.unwrap();
+            let note = Episode::new("notes", b"xqnew note", &["*"]);
+            (store.commit(&scope, "bob", &[note], &[]).await).unwrap();
+        }
+        self.inner.list_tables(ns).await
+    }
+    async fn create_table(
+        &self,
+        ns: &NamespaceIdent,
+        mut creation: TableCreation,
+    ) -> iceberg::Result<Table> {
+        if let Some(warehouse) = &self.apart {
+            let own = uuid::Uuid::new_v4().simple();
+            let at = format!("{warehouse}/{}/{}/{own}", ns.to_url_string(), creation.name);
+            creation.location = Some(at);
+        }
+        let made = self.inner.create_table(ns, creation).await?;
+        let gone = (self.deleted.lock().unwrap())
+            .take_if(|org| Scope::org(org).unwrap().namespace() == ns.to_url_string());
+        if let Some(org) = gone {
+            let deleted = Event::new("svc:platform", "org.delete", org);
+            let store = Store::new(self.inner.clone());
+            store.append_directory(&[deleted]).await.unwrap();
+        }
+        Ok(made)
+    }
+    async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
+        self.inner.load_table(table).await
+    }
+    async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        let again = (self.again.lock().unwrap()).take_if(|ns| ns == table.namespace());
+        let Some(ns) = again else {
+            return self.inner.drop_table(table).await;
+        };
+        let was = self.inner.load_table(table).await?;
+        self.inner.drop_table(table).await?;
+        let creation = TableCreation::builder()
+            .name(table.name().into())
+            .schema((**was.metadata().current_schema()).clone())
+            .build();
+        self.inner.create_table(&ns, creation).await?;
+        Ok(())
+    }
+    async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        self.inner.purge_table(table).await
+    }
+    async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+        self.inner.table_exists(table).await
+    }
+    async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
+        self.inner.rename_table(src, dest).await
+    }
+    async fn register_table(&self, table: &TableIdent, location: String) -> iceberg::Result<Table> {
+        self.inner.register_table(table, location).await
+    }
+    async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
+        self.inner.update_table(commit).await
+    }
+}
+
+/// Deletes the metadata file of `org`'s table of facts in `dir`: the catalog still lists it, and can't load it. The
+/// table's other files.
+fn unloadable(dir: &Path, org: &str) -> Vec<PathBuf> {
+    let facts = dir.join(format!("warehouse/memory_org_{org}/facts"));
+    let files = files_with_bytes(&facts, b"");
+    let (meta, rest): (Vec<_>, Vec<_>) =
+        (files.into_iter()).partition(|p| p.to_string_lossy().ends_with(".metadata.json"));
+    assert!(!meta.is_empty() && !rest.is_empty(), "{org}");
+    for p in meta {
+        std::fs::remove_file(p).unwrap();
+    }
+    rest
+}
+
+/// A delete of an org says it is done once nothing of the org is in the catalog or in storage, and a clear leaves tables
+/// that work, with these meanwhile:
+/// - a table the catalog lists and can't load, as its metadata file is gone;
+/// - a table made again as it was dropped: it goes with a delete, and is the org's own in a clear;
+/// - and where the org itself was made again by then, it is the new org's, and is left;
+/// - files that go on landing in a table for a while;
+/// - a save that began before and makes its tables only then: refused, and it makes none.
+///
+/// And where a table's folder can't be told by its name, one that can't be loaded keeps every file, and the delete says
+/// it isn't done. Another org's memory stays through all of it, and the directory opens again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_ends_with_nothing_of_the_org_left_whatever_is_made_or_lost_meanwhile() {
+    let owner = Actor {
+        user: "owner@acme.com".into(),
+        superuser: true,
+        owner: true,
+        ..Default::default()
+    };
+    let filled = async |dir: &Path, apart: bool, orgs: &[&str]| {
+        let catalog = Meanwhile::on(dir, apart).await;
+        let store =
+            Store::new(catalog.clone()).with_index_base(dir.join("index").display().to_string());
+        store.ensure_scope(&Scope::Org).await.unwrap();
+        for org in orgs {
+            let make = json!({"op": "create_org", "org": org, "admin": "alice@acme.com"});
+            let make = serde_json::from_value(make).unwrap();
+            let made = memstore::people::directory::apply(&store, &owner, &make).await;
+            made.unwrap();
+            let one = Episode::new("notes", format!("xq{org} note").as_bytes(), &["*"]);
+            let fact = Fact::new("alice", "said", &format!("xq{org}")).from_episodes(&[&one]);
+            let scope = Scope::org(org).unwrap();
+            (store.commit(&scope, "alice", &[one], &[fact]).await).unwrap();
+        }
+        (catalog, store)
+    };
+    let delete = async |store: &Store, org: &str| {
+        let gone = json!({"op": "delete_org", "org": org, "confirm": org});
+        let gone = serde_json::from_value(gone).unwrap();
+        memstore::people::directory::apply(store, &owner, &gone).await
+    };
+    let ns = |org: &str| NamespaceIdent::new(Scope::org(org).unwrap().namespace());
+
+    let dir = tempfile::tempdir().unwrap();
+    let orgs = ["acme", "beta", "gamma", "delta", "late", "taken", "other"];
+    let (catalog, store) = filled(dir.path(), false, &orgs).await;
+    let folder = |org: &str| dir.path().join(format!("warehouse/memory_org_{org}"));
+    let nothing_left = async |org: &str| {
+        assert!(!catalog.namespace_exists(&ns(org)).await.unwrap(), "{org}");
+        let left = files_with_bytes(&folder(org), b"");
+        assert!(left.is_empty(), "{org}: {left:?}");
+    };
+
+    unloadable(dir.path(), "acme");
+    delete(&store, "acme").await.unwrap();
+    nothing_left("acme").await;
+
+    *catalog.again.lock().unwrap() = Some(ns("beta"));
+    delete(&store, "beta").await.unwrap();
+    assert!(catalog.again.lock().unwrap().is_none());
+    nothing_left("beta").await;
+
+    *catalog.again.lock().unwrap() = Some(ns("taken"));
+    *catalog.taken.lock().unwrap() = Some("taken");
+    let left = format!("{:#}", delete(&store, "taken").await.unwrap_err());
+    assert!(left.contains("what is in it now is left"), "{left}");
+    let read = Store::new(catalog.clone());
+    let scope = Scope::org("taken").unwrap();
+    assert_eq!(read.current_episodes(&scope).await.unwrap().len(), 1);
+    assert!(!files_with(&folder("taken"), "xqnew").is_empty());
+    assert!(files_with(&folder("taken"), "xqtaken").is_empty());
+
+    // Another server's save: it hasn't written there since the delete.
+    let other = Store::new(catalog.clone());
+    let refused = other.ensure_scope(&Scope::org("beta").unwrap()).await;
+    let refused = format!("{:#}", refused.unwrap_err());
+    assert!(refused.contains(memstore::retry::DELETED), "{refused}");
+    nothing_left("beta").await;
+
+    // And one whose org is deleted as it makes a table.
+    let feedback = TableIdent::new(ns("late"), "feedback".into());
+    catalog.drop_table(&feedback).await.unwrap();
+    *catalog.deleted.lock().unwrap() = Some("late");
+    let refused = other.ensure_scope(&Scope::org("late").unwrap()).await;
+    let refused = format!("{:#}", refused.unwrap_err());
+    assert!(refused.contains(memstore::retry::DELETED), "{refused}");
+    // The table it made goes with the delete.
+    assert!(catalog.table_exists(&feedback).await.unwrap());
+    delete(&store, "late").await.unwrap();
+    nothing_left("late").await;
+
+    // Files land in the log for a second and a half: the delete outlasts them.
+    let (log, still) = (folder("gamma").join("qa_log"), catalog.clone());
+    let lands = tokio::spawn(async move {
+        let table = TableIdent::new(
+            NamespaceIdent::new("memory_org_gamma".into()),
+            "qa_log".into(),
+        );
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(1500)
+            && matches!(still.table_exists(&table).await, Ok(true))
+        {
+            _ = std::fs::create_dir_all(log.join("data"));
+            _ = std::fs::write(log.join("data/late.parquet"), "xqgamma");
+        }
+    });
+    delete(&store, "gamma").await.unwrap();
+    lands.await.unwrap();
+    nothing_left("gamma").await;
+
+    // In a clear: the table made again is the org's from then on.
+    *catalog.again.lock().unwrap() = Some(ns("delta"));
+    let cleared = memstore::offboard::clear_org(&store, &owner, "delta", Some("delta")).await;
+    cleared.done.unwrap();
+    assert!(files_with(&folder("delta"), "xqdelta").is_empty());
+    for table in catalog.list_tables(&ns("delta")).await.unwrap() {
+        let loaded = catalog.load_table(&table).await;
+        assert!(loaded.is_ok(), "{table:?}: {:?}", loaded.err());
+    }
+    let note = Episode::new("notes", b"xqsince note", &["*"]);
+    let scope = Scope::org("delta").unwrap();
+    store.commit(&scope, "alice", &[note], &[]).await.unwrap();
+
+    // A namespace is never dropped with a table in it.
+    catalog.drop_namespace(&ns("other")).await.unwrap_err();
+    assert!(!files_with(&folder("other"), "xqother").is_empty());
+    let read = Store::new(catalog.clone());
+    let scope = Scope::org("other").unwrap();
+    assert_eq!(read.current_episodes(&scope).await.unwrap().len(), 1);
+    let copy = tempfile::tempdir().unwrap();
+    let to = copy.path().join("copy");
+    let copied = Command::new("cp")
+        .arg("-R")
+        .arg(dir.path())
+        .arg(&to)
+        .status();
+    assert!(copied.unwrap().success());
+    platform::local_dir(&to).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, store) = filled(dir.path(), true, &["acme"]).await;
+    let files = unloadable(dir.path(), "acme");
+    let refused = format!("{:#}", delete(&store, "acme").await.unwrap_err());
+    assert!(refused.contains("nothing of it was deleted"), "{refused}");
+    assert!(files.iter().all(|p| p.exists()), "{files:?}");
 }
