@@ -103,8 +103,15 @@ impl Store {
 
     /// The scope's recent Home readers, as last written ([`bounded`]): none when it has none, or no facts table.
     pub async fn recent_readers(&self, scope: &Scope) -> Result<Vec<RecentReader>> {
-        let table = self.readers_table(&scope.namespace()).await?;
-        Self::readers_in(table).await
+        Ok(self.recent_readers_of(scope).await?.unwrap_or_default())
+    }
+
+    /// [`Store::recent_readers`], and none where the scope is gone, as [`Store::put_recent_readers`] finds it.
+    pub async fn recent_readers_of(&self, scope: &Scope) -> Result<Option<Vec<RecentReader>>> {
+        match self.readers_table(&scope.namespace()).await? {
+            None => Ok(None),
+            table => Ok(Some(Self::readers_in(table).await?)),
+        }
     }
 
     /// [`Store::recent_readers`] from the facts table as this store holds it, when it holds it: what a server's warm-up
