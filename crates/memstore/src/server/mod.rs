@@ -882,7 +882,8 @@ pub async fn serve_with(
     // What this process counts (usage, alert readings), written for whichever process sends telemetry.
     let st = state.clone();
     tokio::spawn(crate::rounds::restarted("reports", move || {
-        reports::run(st.clone(), Duration::from_secs(60))
+        let every = crate::settings::fixed("reports_ms", 60_000);
+        reports::run(st.clone(), Duration::from_millis(every))
     }));
     // Another cell's orgs can't be opened by the sender: such a cell measures what they hold itself, for its reports.
     if !cell::is_default() {
@@ -5818,6 +5819,7 @@ async fn warm_up(st: &Arc<State>) -> StudioWarmup {
 }
 
 async fn warm_serving(st: &Arc<State>) -> Result<StudioWarmup> {
+    let began = chrono::Utc::now();
     crate::loads::by("start", warm_needed(st)).await?;
     let mut studio = StudioWarmup::default();
     // Workers take no query traffic and never need the serving indexes.
@@ -5925,8 +5927,9 @@ async fn warm_serving(st: &Arc<State>) -> Result<StudioWarmup> {
         }
         studio.warmed.push(warmed);
     }
-    // Last, every scope's serving data being loaded: bounded, and nothing it meets fails the start.
-    home_readers::prime_first(st, homes).await;
+    // Last, every scope's serving data being loaded: bounded, only while another server answers, and nothing it
+    // meets fails the start.
+    home_readers::prime_first(st, homes, began).await;
     Ok(studio)
 }
 

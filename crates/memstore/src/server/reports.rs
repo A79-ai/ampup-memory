@@ -47,6 +47,10 @@ pub struct Report {
     pub holder: String,
     pub cell: String,
     pub role: String,
+    /// Whether it took requests as it wrote this: ready, and not shutting down. A process writes reports while it
+    /// still warms up too. False from an older process, which doesn't say.
+    #[serde(default)]
+    pub serving: bool,
     pub written_at: DateTime<Utc>,
     /// Totals since the process started.
     pub readings: crate::alerts::Readings,
@@ -192,6 +196,7 @@ pub async fn run(state: Arc<State>, every: Duration) {
             holder: holder().to_string(),
             cell: super::cell::me().to_string(),
             role: format!("{:?}", state.role).to_ascii_lowercase(),
+            serving: *state.ready.borrow() && !*state.closing.borrow(),
             written_at: Utc::now(),
             readings: super::alert_readings(&state, &dirs),
             usage: crate::usage::collapsed(&book),
@@ -257,6 +262,23 @@ async fn write_once(store: &crate::Store, report: &Report) -> Result<()> {
 pub async fn others(state: &State) -> Result<Vec<Arc<Report>>> {
     let store = state.store.read().unwrap().clone();
     others_in(&store).await
+}
+
+/// Whether another server of this cell takes requests now: by a report it wrote as it did, after `since` and in the
+/// last two minutes. With `since` when this process started, the last report of a server that crashed just before
+/// never counts, however fresh. False when the reports can't be read in `within`, and where there are none.
+pub async fn another_serves(state: &State, since: DateTime<Utc>, within: Duration) -> bool {
+    let Ok(Ok(others)) = tokio::time::timeout(within, others(state)).await else {
+        return false;
+    };
+    let now = Utc::now();
+    others.iter().any(|r| {
+        r.serving
+            && r.cell == super::cell::me()
+            && r.role != "worker"
+            && r.written_at > since
+            && now - r.written_at < TimeDelta::minutes(2)
+    })
 }
 
 /// [`others`], for `store`'s catalog.
@@ -680,6 +702,7 @@ pub async fn standalone<T>(
             holder: holder().to_string(),
             cell: super::cell::me().to_string(),
             role: role.to_string(),
+            serving: false,
             written_at: Utc::now(),
             readings: Default::default(),
             usage: crate::usage::collapsed(&book),

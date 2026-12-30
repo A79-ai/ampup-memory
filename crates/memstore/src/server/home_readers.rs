@@ -1585,8 +1585,7 @@ async fn make_ahead(state: &Arc<State>, scope: &Scope) -> Result<(usize, usize, 
     Ok((readers, made, asked))
 }
 
-/// The most a start waits for its latest readers' Homes ([`prime_first`]), whatever they meet: a server started after
-/// a crash, when no other may answer, waits no longer than this either.
+/// The most a start waits for its latest readers' Homes ([`prime_first`]), whatever they meet.
 const BEFORE_READY: Duration = Duration::from_secs(20);
 
 /// Before readiness, the Homes of the latest readers of `scopes` (the cell's own org, what its Home reads loaded):
@@ -1595,11 +1594,25 @@ const BEFORE_READY: Duration = Duration::from_secs(20);
 /// [`BEFORE_READY`] has time for, and none while memory is short. The rest, and every reader's other reads, are
 /// [`prime_readers`]'s as before.
 ///
+/// Only while another server of the cell answers ([`super::reports::another_serves`], since this one began to warm
+/// up, at `began`): a server started after a crash, or the first of its cell, is ready at once instead, as every
+/// request waits for it.
+///
 /// On a task of its own, so neither a panic nor a read that never ends keeps the server from being ready: past the
 /// time the task is stopped and no other Home begun. What the one it was on had already started may still end, as it
 /// does when an ask stops waiting for it ([`crate::kept_answers`]).
-pub(super) async fn prime_first(state: &Arc<State>, scopes: Vec<Scope>) {
+pub(super) async fn prime_first(
+    state: &Arc<State>,
+    scopes: Vec<Scope>,
+    began: chrono::DateTime<chrono::Utc>,
+) {
     if scopes.is_empty() || crate::running::shed("home_prime") {
+        return;
+    }
+    if !super::reports::another_serves(state, began, Duration::from_secs(2)).await {
+        eprintln!(
+            "warm-up: no other server of this cell is known to answer: ready without its latest readers' Homes"
+        );
         return;
     }
     let t = Instant::now();
@@ -1643,10 +1656,14 @@ async fn prime_homes(
     let mut written = store.recent_readers_held(scope).await?;
     written.sort_by_key(|r| std::cmp::Reverse(r.seen));
     sync_closures(state).await?;
-    let dir = crate::people::directory::Directory::behind(&store).await?;
+    // As [`prime_readers`]: a server that signs no one in has no directory to ask.
+    let dir = match state.fixed() {
+        true => None,
+        false => Some(crate::people::directory::Directory::behind(&store).await?),
+    };
     let mut once = HashSet::new();
     for r in &written {
-        let Some((who, via)) = reader_of(state, Some(&dir), scope, r) else {
+        let Some((who, via)) = reader_of(state, dir.as_ref(), scope, r) else {
             continue;
         };
         if !once.insert(format!(
@@ -1809,6 +1826,10 @@ pub(super) async fn prime_readers(
                 every_session,
                 teams: &[],
             };
+            // Made before readiness ([`prime_first`]).
+            if home::made_already(&store, scope, reader, via, false).await {
+                return Ok(true);
+            }
             home::prime(state, scope, reader, via, false).await
         }))
         .await;
