@@ -336,6 +336,11 @@ ledger last. A backup holds what was deleted after it: apply forgets and deletes
   `memstore_model_cache_total`, `memstore_writer_lease_held`, `memstore_directory_blocked`,
   `memstore_background_panics_total` (by `job`: background work that panicked, counted as a failed round while the rest
   goes on; above 0, look for `ERROR background` in the log).
+  `memstore_index_update_silent_seconds` (how long the search index work under way has done nothing) and
+  `memstore_index_updates_given_up_total`: at 30 minutes it is given up, so that it keeps no other org's waiting, and
+  that org is left out for 30 minutes, then longer each time, up to 4 hours. A worker (`AMPUP_MEMORY_ROLE=worker`)
+  that gives up twice with no update finished in between stops with an error, to be started again. Alert on the first
+  above 900, or on any rise of the second.
   Where the time goes, by stage only: `memstore_search_stage_seconds` (stages overlap, so they don't add up to a
   search's time) and `memstore_write_stage_seconds`; `memstore_search_rows_read_total` (index rows searches read from
   storage) and `memstore_write_searchable_seconds` (from a commit to the first state reads are served from that holds

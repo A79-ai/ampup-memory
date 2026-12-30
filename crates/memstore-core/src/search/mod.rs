@@ -2126,6 +2126,24 @@ pub(crate) fn index_reads() -> (u64, u64) {
     )
 }
 
+/// What the object stores of the search indexes' files have counted since [`index_reads`] was last asked: it changes
+/// with every request they are sent or answer.
+pub(crate) fn index_requests() -> u64 {
+    let stores = STORES.lock().unwrap();
+    let open = stores.iter().filter_map(|(s, _)| s.upgrade());
+    open.map(|s| s.io_tracker().stats())
+        .map(|s| s.read_iops + s.write_iops)
+        .sum()
+}
+
+/// Everything this process shares between index updates, made again: the Lance session and its caches, and the
+/// object stores (their HTTP clients, and Lance's limiter of requests a bucket) the index files are read through.
+/// After an update that stopped getting on ([`crate::silence`]): something else may still hold what it waited for.
+pub fn start_anew() {
+    whole::new_stores();
+    forget_cached();
+}
+
 /// [`index_reads`] by index part and kind of file, the most first ([`whole::by_file`]); none of an index on a local
 /// path, whose files Lance opens itself.
 pub(crate) fn index_reads_by_file() -> Vec<(String, u64)> {
@@ -2590,6 +2608,7 @@ where
     let mut wait = std::time::Duration::from_secs(2);
     let mut attempt = 0;
     loop {
+        crate::silence::step(what);
         match write().await {
             Ok(v) => return Ok(v),
             Err(e) if attempt < retries && transient(&e) => {

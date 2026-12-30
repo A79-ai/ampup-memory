@@ -53,6 +53,7 @@ pub mod query;
 pub mod recent_readers;
 pub mod resident;
 pub mod shared_str;
+pub mod silence;
 pub use coded::{Text, text, text_of};
 pub mod otel_calls;
 pub mod otel_feedback;

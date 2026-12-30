@@ -812,6 +812,7 @@ async fn post_json(
             tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)).await;
         }
         attempt += 1;
+        crate::silence::moved();
         let mut req = HTTP.post(url).bearer_auth(bearer).json(body);
         if openrouter {
             req = crate::genai_trace::to_openrouter(req);
@@ -850,7 +851,10 @@ async fn post_json(
         let parsed = serde_json::from_slice::<serde_json::Value>(&body);
         if status.is_success() {
             match parsed {
-                Ok(out) if out["data"].is_array() => return Ok(out),
+                Ok(out) if out["data"].is_array() => {
+                    crate::silence::moved();
+                    return Ok(out);
+                }
                 // OpenRouter answers 200 when the host it picked failed after the reply had begun, with the error
                 // (if any) in the body and no vectors: retried like the server error it is.
                 Ok(out) => {

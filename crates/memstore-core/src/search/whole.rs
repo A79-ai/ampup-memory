@@ -116,17 +116,27 @@ pub(super) fn saved() -> (i64, i64) {
     (SAVED.0.swap(0, Relaxed), SAVED.1.swap(0, Relaxed))
 }
 
-/// What the index datasets are opened with. One wrapper for the process: Lance tells stores apart by it.
+/// The wrapper the index files' stores are made with ([`params`]).
+static WRAP: LazyLock<Mutex<Arc<Wrap>>> = LazyLock::new(|| Mutex::new(Arc::new(Wrap(0))));
+
+/// What the index datasets are opened with. One wrapper for the process: Lance tells stores, and the limiters of
+/// requests they share, apart by it.
 pub(super) fn params() -> ObjectStoreParams {
-    static WRAP: LazyLock<Arc<Wrap>> = LazyLock::new(|| Arc::new(Wrap));
     ObjectStoreParams {
-        object_store_wrapper: Some(WRAP.clone()),
+        object_store_wrapper: Some(WRAP.lock().unwrap().clone()),
         ..Default::default()
     }
 }
 
+/// With which making of the stores it is ([`new_stores`]).
 #[derive(Debug)]
-struct Wrap;
+struct Wrap(u64);
+
+/// Datasets opened from now on get stores and limiters of their own, shared with none opened before.
+pub(super) fn new_stores() {
+    let mut wrap = WRAP.lock().unwrap();
+    *wrap = Arc::new(Wrap(wrap.0 + 1));
+}
 
 impl WrappingObjectStore for Wrap {
     fn wrap(&self, prefix: &str, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {

@@ -386,7 +386,10 @@ pub(super) async fn delete_objects(dir: &str) -> Result<()> {
     let (os, path) = lance::io::ObjectStore::from_uri(dir).await?;
     let files = os.read_dir_all(&path, None).map_ok(|f| f.location).boxed();
     os.remove_stream(files)
-        .try_for_each(|_| async { Ok(()) })
+        .try_for_each(|_| async {
+            crate::silence::moved();
+            Ok(())
+        })
         .await
         .with_context(|| format!("delete index {dir}"))
 }

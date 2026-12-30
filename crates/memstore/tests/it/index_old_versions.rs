@@ -59,3 +59,56 @@ async fn an_idle_index_update_drops_old_versions() {
         .unwrap();
     assert!(hits.iter().any(|h| h.fact.value == "blocked"));
 }
+
+/// An update given up for its silence keeps its turn while what it sent to storage may still land: a delete of the
+/// index, which waits for that turn, is not done before a file of the deleted memory could come after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_given_up_keeps_deletes_waiting_for_what_it_sent() {
+    const NAME: &str =
+        "index_old_versions::an_update_given_up_keeps_deletes_waiting_for_what_it_sent";
+    if !crate::own_process(NAME) {
+        return;
+    }
+    // SAFETY: this test runs alone in its process (`own_process`).
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "index_silent_secs=1") };
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let scope = Scope::Team("t".into());
+    store.ensure_scope(&scope).await.unwrap();
+    let key = format!("index:{scope}");
+    let soon = || chrono::Utc::now() + chrono::Duration::seconds(5);
+
+    let update = async {
+        let _turn = memstore::writer::Turn::acquire(&store, &key, soon())
+            .await
+            .unwrap();
+        std::future::pending::<()>().await
+    };
+    let given_up = memstore::silence::watched("update", update).await;
+    assert!(given_up.is_err());
+
+    // Its holder goes on saying that it has the turn: every 10 s, and it lapses a minute after the last.
+    let said = || {
+        let mut files = vec![dir.path().to_path_buf()];
+        let mut said = vec![];
+        while let Some(p) = files.pop() {
+            match std::fs::read_dir(&p) {
+                Ok(inside) => files.extend(inside.flatten().map(|e| e.path())),
+                Err(_) if p.to_string_lossy().contains("_task-") => {
+                    said.push(std::fs::read(p).ok())
+                }
+                Err(_) => {}
+            }
+        }
+        said
+    };
+    let first = said();
+    assert!(!first.is_empty());
+    let since = std::time::Instant::now();
+    while said() == first {
+        assert!(since.elapsed().as_secs() < 30, "the turn was let go");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let taken = memstore::writer::Turn::at_once(&store, &key).await.unwrap();
+    assert!(taken.is_none(), "a delete would have begun");
+}
