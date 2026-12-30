@@ -64,6 +64,8 @@ pub const SKILLS_PER_NIGHT: usize = 10;
 pub const MAX_RULES: usize = 40;
 /// The longest rule or amendment kept, in characters.
 pub const MAX_RULE: usize = 800;
+/// The longest title of a change, in characters.
+const MAX_TITLE: usize = 160;
 /// Sessions one revision reads, newest first.
 const MAX_SESSIONS: usize = 20;
 /// Of what happened after the skill was loaded: its start and its end, in characters.
@@ -455,8 +457,14 @@ pub async fn revise(
          occur once>\", \"new\": \"<what replaces it>\", \"sessions\": [...], \"because\": ...}}  Where the \
          skill's own text is wrong, out of date, or lacks a detail of what it already instructs; for anything else, \
          add a rule.\n\n\
-         Reply with only a JSON object: {{\"summary\": \"one or two sentences for the skill's owners, in general \
-         terms\", \"ops\": [...]}}\n\n\
+         Every operation also has a \"title\" and a \"because\", read by owners who haven't seen the sessions or the \
+         rule, so each must make sense on its own, in plain words, with no rule ids:\n\
+         - \"title\": what the agent will now do, and when, as an instruction of at most 15 words (\"Don't file a \
+         ticket unless the person asks for a new one\", not \"Check the request\").\n\
+         - \"because\": one or two short sentences: what happened in the sessions, then why that calls for this change \
+         (\"In 4 sessions the skill loaded but nobody wanted a new ticket. Filing one would have been noise.\").\n\n\
+         Reply with only a JSON object: {{\"summary\": \"two short sentences for the skill's owners, at most 35 words \
+         in all, in general terms\", \"ops\": [...]}}\n\n\
          The ledger's live rules and amendments:\n{f}\n{ledger_text}\n{f}\n\n\
          The skill as served ({described}):\n{f}\n{served}\n{f}\n\n\
          The reconciliation of its sessions:\n{f}\n{note}\n{f}\n\n\
@@ -471,7 +479,23 @@ pub async fn revise(
         bail!("the model's ledger update of {} wasn't JSON", skill.name);
     };
     let ops: Vec<Value> = v["ops"].as_array().cloned().unwrap_or_default();
-    let changes = apply(&mut ledger, &ops, &labels, &known, &base);
+    let mut changes = apply(&mut ledger, &ops, &labels, &known, &base);
+    // Each change's sessions by the id the skill's page lists them under ([`rs::uses_of`]), which says of each only
+    // what its reader may see.
+    for c in &mut changes {
+        let ids: Vec<&str> = used
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                let label = format!("S{}", i + 1);
+                c["sessions"]
+                    .as_array()
+                    .is_some_and(|s| s.iter().any(|x| *x == label))
+            })
+            .map(|(_, l)| l.answer_id.as_str())
+            .collect();
+        c["sessions"] = json!(ids);
+    }
     let revised = render(&base, &ledger);
     // A revision is what the ledger makes of the skill, whether this pass changed the ledger or an earlier one did
     // (a pull request not merged yet, an imported skill served revised).
@@ -609,7 +633,7 @@ pub fn salvage(before: &Value, gone: &BTreeSet<String>) -> Value {
 /// Applies the model's `ops` to `ledger`, keeping only what code allows: each cites a session `labels` holds, a
 /// refutation names why, an amendment's passage occurs exactly once in `base` (the skill's own text), and a rule is
 /// observed only when it cites a session in `known` (one with an outcome or a correction). Answers the changes as
-/// owners read them (`what`, `why`).
+/// owners read them, one a rule: its `title`, the full text (`what`), `why`, and the `sessions` it cites (labels).
 pub fn apply(
     ledger: &mut Ledger,
     ops: &[Value],
@@ -639,6 +663,16 @@ pub fn apply(
         let text = op["text"].as_str().map(str::trim).filter(|t| ok_text(t));
         let because =
             rs::cut(op["because"].as_str().unwrap_or_default().trim(), MAX_RULE).to_string();
+        let from: Vec<&str> = op["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| labels.contains_key(*s))
+            .collect();
+        let title = op["title"].as_str().unwrap_or_default().trim();
+        let title = rs::cut(if ok_text(title) { title } else { "" }, MAX_TITLE);
         let live = |l: &Ledger, id: &str| {
             l.rules
                 .iter()
@@ -670,7 +704,7 @@ pub fn apply(
                     because: because.clone(),
                     rests_on: cited,
                 });
-                changes.push(json!({"what": format!("added {id}: {text}"), "why": because}));
+                changed(&mut changes, &id, "Added", title, text, &because, &from);
             }
             "reword" => {
                 let id = op["id"].as_str().unwrap_or_default();
@@ -687,7 +721,7 @@ pub fn apply(
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
-                changes.push(json!({"what": format!("reworded {id}: {text}"), "why": because}));
+                changed(&mut changes, id, "Reworded", title, text, &because, &from);
             }
             "merge" => {
                 let ids: Vec<&str> = op["ids"]
@@ -717,9 +751,7 @@ pub fn apply(
                 if observed {
                     r.status = "observed".into();
                 }
-                changes.push(
-                    json!({"what": format!("merged {}: {text}", ids.join(", ")), "why": because}),
-                );
+                changed(&mut changes, ids[0], "Merged", title, text, &because, &from);
             }
             "refute" => {
                 let id = op["id"].as_str().unwrap_or_default();
@@ -739,7 +771,7 @@ pub fn apply(
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
-                changes.push(json!({"what": format!("removed {id}: {}", r.text), "why": because}));
+                changed(&mut changes, id, "Removed", title, &r.text, &because, &from);
             }
             "promote" => {
                 let id = op["id"].as_str().unwrap_or_default();
@@ -759,8 +791,18 @@ pub fn apply(
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
-                changes
-                    .push(json!({"what": format!("confirmed {id}: {}", r.text), "why": because}));
+                // Reworded in this pass too: said once, as that.
+                if !changes.iter().any(|c| c["id"] == id) {
+                    changed(
+                        &mut changes,
+                        id,
+                        "Confirmed",
+                        title,
+                        &r.text,
+                        &because,
+                        &from,
+                    );
+                }
             }
             "amend" => {
                 let (old, new) = (
@@ -784,12 +826,34 @@ pub fn apply(
                     because: because.clone(),
                     rests_on: cited,
                 });
-                changes.push(json!({"what": format!("changed the skill's text ({id}): {new}"), "why": because}));
+                changed(&mut changes, &id, "Changed", title, new, &because, &from);
             }
             _ => {}
         }
     }
     changes
+}
+
+/// Says what became of rule or amendment `id` among a pass's `changes`, in place of what was said of it before.
+fn changed(
+    changes: &mut Vec<Value>,
+    id: &str,
+    verb: &str,
+    title: &str,
+    text: &str,
+    why: &str,
+    sessions: &[&str],
+) {
+    let title = match title {
+        "" => Value::Null,
+        t => json!(format!("{verb}: {t}")),
+    };
+    let said = json!({"id": id, "title": title, "what": format!("{verb}: {text}"), "why": why,
+        "sessions": sessions});
+    match changes.iter_mut().find(|c| c["id"] == id) {
+        Some(c) => *c = said,
+        None => changes.push(said),
+    }
 }
 
 /// Whether a rule's text may be kept: some words, within [`MAX_RULE`], and no email address in it.
@@ -813,6 +877,11 @@ pub fn own_text(body: &str) -> String {
     }
 }
 
+/// A rule as one list item: its own lines, a list among them included, stay inside it.
+fn bullet(r: &&Rule) -> String {
+    format!("- {}", r.text.replace('\n', "\n  "))
+}
+
 /// The skill as revised: `base` (its own text, [`own_text`]) with `ledger`'s amendments applied where each passage
 /// still occurs once, and the section of what was learned where [`START`] marks it, else at its end.
 pub fn render(base: &str, ledger: &Ledger) -> String {
@@ -833,7 +902,7 @@ pub fn render(base: &str, ledger: &Ledger) -> String {
         let rules: Vec<String> = live
             .iter()
             .filter(|r| r.section == section && r.status == "observed")
-            .map(|r| format!("- {}", r.text))
+            .map(bullet)
             .collect();
         if !rules.is_empty() {
             out.push(format!("{title}\n\n{}\n", rules.join("\n")));
@@ -842,7 +911,7 @@ pub fn render(base: &str, ledger: &Ledger) -> String {
     let hyps: Vec<String> = live
         .iter()
         .filter(|r| r.status == "hypothesis")
-        .map(|r| format!("- {}", r.text))
+        .map(bullet)
         .collect();
     if !hyps.is_empty() {
         out.push(format!("### Check, don't assume\n\n{}\n", hyps.join("\n")));

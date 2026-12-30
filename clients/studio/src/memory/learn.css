@@ -606,9 +606,11 @@
     border-bottom: 1px solid var(--line);
   }
   .rs-tab {
+    margin-bottom: -1px;
     padding: 6px 10px;
     border: 0;
     border-bottom: 2px solid transparent;
+    border-radius: 0;
     background: none;
     color: var(--ink-2);
     font: inherit;
@@ -1183,6 +1185,32 @@
   .rs-numbered li {
     display: flex;
     gap: var(--s2);
+  }
+  .rs-numbered li > div {
+    flex: 1;
+    min-width: 0;
+  }
+  /* A change made before changes had titles shows its whole text: two lines of it, the rest in the diff below. */
+  .rs-change {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+  .rs-source summary {
+    width: fit-content;
+    cursor: pointer;
+    color: var(--muted);
+  }
+  .rs-source ul {
+    margin: var(--s1) 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .rs-source li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--s2);
   }
   .rs-num {
     flex-shrink: 0;
