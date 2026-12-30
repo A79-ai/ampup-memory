@@ -1296,6 +1296,8 @@ pub async fn judge(
             && l.asked_at <= cutoff
     })
     .await?;
+    // A model reads them: the scope's own alone.
+    todo = crate::sessions::own_of(store, scope, todo).await?;
     todo.reverse();
     todo.truncate(max);
     let mut done = Judged::default();

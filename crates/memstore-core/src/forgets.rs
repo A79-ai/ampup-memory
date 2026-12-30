@@ -169,7 +169,8 @@ impl Store {
         self.place_of(crate::log_org::begun()?)
     }
 
-    fn place_of(&self, began: Begun) -> Option<i64> {
+    /// The place in the directory's log `began` stands for. None: too long ago for this server to say.
+    pub fn place_of(&self, began: Begun) -> Option<i64> {
         match began {
             Begun::At(at) => Some(at),
             Begun::Round(t) => self.stood_at(t),
