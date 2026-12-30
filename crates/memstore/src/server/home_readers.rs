@@ -1,5 +1,6 @@
 //! Recent Studio readers ([`crate::recent_readers`]) whose pages the server prepares in the background
-//! after readiness. A visit that gets there first works out its answer on demand.
+//! after readiness. A visit that gets there first works out its answer on demand. On an org's own cell the
+//! [`LATEST_HOMES`] latest readers' Homes are worked out as soon as the server is ready ([`prime_latest`]).
 //!
 //! - **Written down.** Each Home ask on main notes its reader ([`seen`]): who they are and how they signed in, as the
 //!   ask had them ([`ReadsAs`]): not their groups, worked out again when they are read. Only a person's own sign-in (or
@@ -1584,6 +1585,82 @@ async fn make_ahead(state: &Arc<State>, scope: &Scope) -> Result<(usize, usize, 
     Ok((readers, made, asked))
 }
 
+/// Readers whose Homes are worked out as soon as the server is ready ([`prime_latest`]). Few, for the agents' first
+/// calls then have the server nearly to themselves ([`super::warm_studio`] waits for them to be over).
+const LATEST_HOMES: usize = 3;
+
+/// The Homes of the [`LATEST_HOMES`] latest readers of `scope` (the cell's own org, what its Home reads loaded) who
+/// still read it as they did ([`reader_of`]), right after readiness: [`prime_readers`] begins only once the agents'
+/// first calls are over, and a visit until then worked out every part of its Home itself. One at a time, each once no
+/// read is under way (or a moment later, [`crate::priority::pause_for_reads`]), and none while memory is short. The
+/// rest, and every reader's other reads, are [`prime_readers`]'s as before, which leaves out the Homes still kept.
+pub(super) async fn prime_latest(state: &Arc<State>, scope: &Scope) {
+    let t = Instant::now();
+    match latest_homes(state, scope).await {
+        Ok(n) => eprintln!(
+            "warm-up: worked out {n} of {scope}'s latest readers' Homes in {} ms, right after readiness",
+            t.elapsed().as_millis()
+        ),
+        Err(e) => eprintln!(
+            "warm-up: {scope}'s latest readers' Homes not worked out: {}",
+            crate::writer::redacted(&e)
+        ),
+    }
+}
+
+async fn latest_homes(state: &Arc<State>, scope: &Scope) -> Result<usize> {
+    crate::priority::pause_for_reads().await;
+    let store = state.store.read().unwrap().clone();
+    let mut written = store.recent_readers_held(scope).await?;
+    if written.is_empty() {
+        return Ok(0);
+    }
+    written.sort_by_key(|r| std::cmp::Reverse(r.seen));
+    sync_closures(state).await?;
+    // As [`prime_readers`]: a server that signs no one in has no directory to ask.
+    let dir = match state.fixed() {
+        true => None,
+        false => Some(crate::people::directory::Directory::behind(&store).await?),
+    };
+    // Removed since the start's warm-up read the directory.
+    if dir.as_ref().is_some_and(|d| super::gone(d, scope)) {
+        return Ok(0);
+    }
+    let mut once = HashSet::new();
+    let readers = written
+        .iter()
+        .filter_map(|r| reader_of(state, dir.as_ref(), scope, r))
+        .filter(|(who, via)| {
+            once.insert(format!("{}\n{via:?}", crate::kept_answers::reader_key(who)))
+        })
+        .take(LATEST_HOMES);
+    let mut made = 0;
+    for (who, via) in readers {
+        let _turn = crate::priority::heavy_turn().await;
+        crate::priority::pause_for_reads().await;
+        if *state.closing.borrow() || crate::running::shed("home_prime") {
+            break;
+        }
+        let _running = crate::running::running(format!("prime {scope}: a latest reader's Home"));
+        let store = state.store.read().unwrap().clone();
+        // No one written down reads as a superuser.
+        let every_session = every_session(&store, scope, &who, &via, false).await;
+        let reader = crate::browse::Reader {
+            who: &who,
+            every_session,
+            teams: &[],
+        };
+        match home::prime(state, scope, reader, &via, false).await {
+            Ok(_) => made += 1,
+            Err(e) => eprintln!(
+                "warm-up: a Home of {scope} not worked out right after readiness: {}",
+                crate::writer::redacted(&e)
+            ),
+        }
+    }
+    Ok(made)
+}
+
 /// Prime recent readers who still have access. Skip new batches for other cells' scopes once their shared
 /// budget runs out, but still prune readers and keep the file watched. Never wait for this in `/ready`.
 pub(super) async fn prime_readers(
@@ -1715,6 +1792,10 @@ pub(super) async fn prime_readers(
                 every_session,
                 teams: &[],
             };
+            // Made right after readiness ([`prime_latest`]).
+            if home::made_already(&store, scope, reader, via, false).await {
+                return Ok(true);
+            }
             home::prime(state, scope, reader, via, false).await
         }))
         .await;

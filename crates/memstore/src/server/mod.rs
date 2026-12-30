@@ -6112,7 +6112,14 @@ async fn warm_studio(st: Arc<State>, plan: StudioWarmup) {
     // Give the first burst of agent calls the cell's I/O and CPU. Studio
     // requests still load on demand. Hold no turn or store during this delay.
     if !st.standalone && !memstore_core::cell::is_default() {
-        tokio::time::sleep(Duration::from_secs(90)).await;
+        let rest = tokio::time::Instant::now() + Duration::from_secs(90);
+        // But the Homes of the few people most likely to open the console next, whose data is loaded.
+        for scope in &plan.warmed {
+            if matches!(scope, Scope::NamedOrg(_)) && scope.org_name().is_some_and(own_org) {
+                crate::loads::by("home_prime", home_readers::prime_latest(&st, scope)).await;
+            }
+        }
+        tokio::time::sleep_until(rest).await;
         if *st.closing.borrow() {
             return;
         }
