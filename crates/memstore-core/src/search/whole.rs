@@ -1,16 +1,18 @@
-//! Small vector files of the search indexes, read whole.
+//! The search indexes' vector files, read by the block.
 //!
-//! Lance reads a vector segment's codes (its `auxiliary.idx`) one partition at a time, whatever the file's size. An
-//! update's delta holds a few rows to a few thousand, spread over the hundreds of partitions of the index it adds to:
-//! merging two of them ([`super::tidy`]) was 835 requests to object storage for 290 partitions, and loading the merged
-//! one before searches use it 83, of files of some 40 KB. So the object store the indexes are read through
-//! ([`params`]) reads such a file whole the second time it is asked for a part of it, and answers the rest of the reads
-//! from that copy.
+//! Lance reads a vector segment's codes (its `auxiliary.idx`) one partition at a time, whatever the file's size, and
+//! each partition's row ids and factors, a few KB, with requests of their own. An update's delta holds a few rows to a
+//! few thousand, spread over the hundreds of partitions of the index it adds to: merging two of them
+//! ([`super::tidy`]) was 835 requests to object storage for 290 partitions, and loading the merged one before searches
+//! use it 83, of files of some 40 KB. A settled segment of 300,000 rows took some 1,450 to load, nearly all of them for
+//! its small columns, and 8,000 for a merge of it. So the object store the indexes are read through
+//! ([`params`]) reads a file's block ([`BLOCK`]; a smaller file is one) whole the second time it is asked for a small
+//! part of it, and answers the rest of the reads from that copy.
 //!
 //! A copy is no cache to size: it is held for the merge or the warm-up at hand, [`HELD_FOR`] at most (looked at as the
-//! next such file is read), all of them together at most [`HELD_BYTES`], past which files are read a part at a time as
-//! before. They go with Lance's own caches when those are let go ([`forget`]), as an index deleted must be. A segment's
-//! file is written once, under an id of its own, so a copy is never out of date.
+//! next such file is read), all of them together at most [`HELD_BYTES`], past which the one longest unused goes. They
+//! go with Lance's own caches when those are let go ([`forget`]), as an index deleted must be. A segment's file is
+//! written once, under an id of its own, so a copy is never out of date.
 use std::{
     collections::HashMap,
     ops::Range,
@@ -26,34 +28,37 @@ use futures::{StreamExt, stream::BoxStream};
 use lance::io::{ObjectStoreParams, WrappingObjectStore};
 use object_store::{
     CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, RenameOptions, Result, list::PaginatedListStore, path::Path,
+    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Result, list::PaginatedListStore, path::Path,
 };
 
-/// The largest file read whole. A day's updates merge into one delta until the night's merge, and at some hundred bytes
-/// a row it stays under this for tens of thousands of new rows.
-const WHOLE: u64 = 4 << 20;
+/// A block, from a multiple of this on. A day's updates merge into one delta until the night's merge, and at some
+/// hundred bytes a row it stays within one for tens of thousands of new rows.
+const BLOCK: u64 = 4 << 20;
+/// A read of this much is no small part: it is made as asked.
+const LARGE: u64 = BLOCK / 4;
 /// How long a copy is held.
 const HELD_FOR: Duration = Duration::from_secs(60);
 /// What all copies may come to.
 const HELD_BYTES: u64 = 32 << 20;
 
-/// A file's bytes and metadata, empty until its first reader has them.
+/// A block's bytes and its file's metadata, empty until its first reader has them.
 type Held = Arc<tokio::sync::OnceCell<(Bytes, ObjectMeta)>>;
 
-struct File {
+struct Block {
     seen: Instant,
-    /// Its size, which the first read of it told.
+    used: Instant,
+    /// Its size, which the first read of its file told.
     size: u64,
     /// Whether it is being, or was, read whole: its size then counts toward [`HELD_BYTES`].
     whole: bool,
     copy: Held,
 }
 
-type Files = HashMap<(Arc<str>, Path), File>;
+type Blocks = HashMap<(Arc<str>, Path, u64), Block>;
 
-/// The vector files read in the last [`HELD_FOR`], by store and path.
-static FILES: LazyLock<Mutex<Files>> = LazyLock::new(Default::default);
+/// The blocks of vector files read in the last [`HELD_FOR`], by store, path and where they start.
+static BLOCKS: LazyLock<Mutex<Blocks>> = LazyLock::new(Default::default);
 
 /// Requests (and bytes) the stores counted that object storage didn't get, since [`saved`] was last asked.
 static SAVED: (AtomicI64, AtomicI64) = (AtomicI64::new(0), AtomicI64::new(0));
@@ -97,7 +102,7 @@ pub(super) fn by_file() -> Vec<(String, u64)> {
 
 /// Lets go of every copy; one still being read is dropped by its readers.
 pub(super) fn forget() {
-    FILES.lock().unwrap().clear();
+    BLOCKS.lock().unwrap().clear();
 }
 
 /// The read requests answered from a copy since last asked, and by how many bytes the parts asked for were more than
@@ -165,42 +170,56 @@ fn part_of(at: &Path, o: &GetOptions) -> Option<Range<u64>> {
 }
 
 impl Whole {
-    /// The copy to answer a read of `at` from (empty until the first to ask has read it); none for a file not seen yet,
-    /// too large, or one there is no room for.
-    fn copy(&self, at: &Path) -> Option<Held> {
-        let mut files = FILES.lock().unwrap();
-        files.retain(|_, f| f.seen.elapsed() < HELD_FOR);
-        let held: u64 = files.values().filter(|f| f.whole).map(|f| f.size).sum();
-        let f = files.get_mut(&(self.prefix.clone(), at.clone()))?;
-        if !f.whole {
-            if f.size > WHOLE || held + f.size > HELD_BYTES {
-                return None;
-            }
-            f.whole = true;
+    /// The copy of the block of `at` that starts at `from` to answer a read of it from (empty until the first to ask
+    /// has read it); none for a block not seen yet.
+    fn copy(&self, at: &Path, from: u64) -> Option<Held> {
+        let mut blocks = BLOCKS.lock().unwrap();
+        blocks.retain(|_, b| b.seen.elapsed() < HELD_FOR);
+        let b = blocks.get_mut(&(self.prefix.clone(), at.clone(), from))?;
+        b.used = Instant::now();
+        b.whole = true;
+        let copy = b.copy.clone();
+        let mut held: u64 = blocks.values().filter(|b| b.whole).map(|b| b.size).sum();
+        while held > HELD_BYTES {
+            let oldest = blocks.iter().filter(|(_, b)| b.whole);
+            let Some((key, size)) = oldest
+                .min_by_key(|(_, b)| b.used)
+                .map(|(k, b)| (k.clone(), b.size))
+            else {
+                break;
+            };
+            blocks.remove(&key);
+            held -= size;
         }
-        Some(f.copy.clone())
+        Some(copy)
     }
 }
 
 #[async_trait::async_trait]
 impl ObjectStore for Whole {
     async fn get_opts(&self, at: &Path, options: GetOptions) -> Result<GetResult> {
-        let Some(part) = part_of(at, &options) else {
+        let part = part_of(at, &options).filter(|p| {
+            p.start < p.end && p.end - p.start < LARGE && p.start / BLOCK == (p.end - 1) / BLOCK
+        });
+        let Some(part) = part else {
             if !options.head {
                 sent(at);
             }
             return self.store.get_opts(at, options).await;
         };
-        let Some(copy) = self.copy(at) else {
+        let from = part.start / BLOCK * BLOCK;
+        let Some(copy) = self.copy(at, from) else {
             sent(at);
             let got = self.store.get_opts(at, options).await?;
-            FILES
+            let now = Instant::now();
+            BLOCKS
                 .lock()
                 .unwrap()
-                .entry((self.prefix.clone(), at.clone()))
-                .or_insert_with(|| File {
-                    seen: Instant::now(),
-                    size: got.meta.size,
+                .entry((self.prefix.clone(), at.clone(), from))
+                .or_insert_with(|| Block {
+                    seen: now,
+                    used: now,
+                    size: got.meta.size.saturating_sub(from).min(BLOCK),
                     whole: false,
                     copy: Default::default(),
                 });
@@ -210,22 +229,26 @@ impl ObjectStore for Whole {
         let (bytes, meta) = copy
             .get_or_try_init(|| async {
                 sent(at);
-                let got = self.store.get(at).await?;
+                let block = GetOptions {
+                    range: Some(GetRange::Bounded(from..from + BLOCK)),
+                    ..Default::default()
+                };
+                let got = self.store.get_opts(at, block).await?;
                 let meta = got.meta.clone();
                 let bytes = got.bytes().await?;
                 read = bytes.len() as i64;
                 Ok::<_, object_store::Error>((bytes, meta))
             })
             .await?;
-        let end = part.end.min(bytes.len() as u64);
+        let end = part.end.min(from + bytes.len() as u64);
         if part.start >= end {
-            // Past its end, or of nothing: the store's own answer.
+            // Past its end: the store's own answer.
             sent(at);
             return self.store.get_opts(at, options).await;
         }
         SAVED.0.fetch_add(i64::from(read == 0), Relaxed);
         SAVED.1.fetch_add((end - part.start) as i64 - read, Relaxed);
-        let bytes = bytes.slice(part.start as usize..end as usize);
+        let bytes = bytes.slice((part.start - from) as usize..(end - from) as usize);
         Ok(GetResult {
             payload: GetResultPayload::Stream(futures::stream::iter([Ok(bytes)]).boxed()),
             meta: meta.clone(),
