@@ -1527,27 +1527,32 @@ impl Ledger {
     }
 
     /// The commit graph by number, worked out on first use and kept with the ledger: once it is, each branch's heads
-    /// are read from it.
+    /// are read from it. Worked out once: a read that finds it being made waits for it, off the async workers as the
+    /// making is ([`running::cpu`]). Several of a page's reads ask for it at once, and each held a worker while it
+    /// waited.
     pub(crate) fn graph(&self) -> &LedgerGraph {
-        self.graph.get_or_init(|| {
-            let Some((base, from)) = self.base.lock().unwrap().take() else {
-                return Arc::new(running::cpu(self.big(), || LedgerGraph::of(&self.rows)));
-            };
-            // The ledger it was appended to is let go of by now, as a rule: its graph is taken, not copied.
-            let g = running::cpu(self.big(), || {
+        if let Some(g) = self.graph.get() {
+            return g;
+        }
+        let g: &Arc<LedgerGraph> = running::cpu(self.big(), || {
+            self.graph.get_or_init(|| {
+                let Some((base, from)) = self.base.lock().unwrap().take() else {
+                    return Arc::new(LedgerGraph::of(&self.rows));
+                };
+                // The ledger it was appended to is let go of by now, as a rule: its graph is taken, not copied.
                 let mut g = Arc::try_unwrap(base).unwrap_or_else(|g| (*g).clone());
                 g.extend(&self.rows[from..]);
-                g
-            });
-            if governance::governance_oracle() {
-                let full = LedgerGraph::of(&self.rows);
-                assert!(
-                    g.names == full.names && g.parents == full.parents && g.heads == full.heads,
-                    "governance oracle: the commit graph carried across appends differs from one worked out anew"
-                );
-            }
-            Arc::new(g)
-        })
+                if governance::governance_oracle() {
+                    let full = LedgerGraph::of(&self.rows);
+                    assert!(
+                        g.names == full.names && g.parents == full.parents && g.heads == full.heads,
+                        "governance oracle: the commit graph carried across appends differs from one worked out anew"
+                    );
+                }
+                Arc::new(g)
+            })
+        });
+        g
     }
 
     /// [`Ledger::reachable`] as a walk of [`Ledger::graph`].

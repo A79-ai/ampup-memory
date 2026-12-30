@@ -1283,9 +1283,9 @@ impl Store {
 
     /// Work out what the first commit to `scope`'s main after a start otherwise does inside the ledger's
     /// compare-and-set, and what the pages asked for beside it wait on: the scope's ledger, what main sees in it, its
-    /// digest, who owns what, and the aggregates loaded. Each is carried to the next ledger with the rows appended
-    /// since ([`Store::ledger_at`]). It decides nothing: a commit reads the ledger and every table of its check as they
-    /// are when it lands, and is checked on those.
+    /// digest, its commit graph, who owns what, and the aggregates loaded. Each is carried to the next ledger with the
+    /// rows appended since ([`Store::ledger_at`]). It decides nothing: a commit reads the ledger and every table of its
+    /// check as they are when it lands, and is checked on those.
     pub async fn warm_commit_check(&self, scope: &Scope) -> Result<()> {
         let ns = scope.namespace();
         let (governed, aggregates) =
@@ -1294,6 +1294,8 @@ impl Store {
         let visible = self.main_visible_held(&ns, &ledger).await;
         // The commit's check asks the ledger itself ([`Ledger::main_visible`]).
         ledger.take_check(visible);
+        // Every commit numbered: the first page's list of branches and its proposals each wait for it ([`Ledger::graph`]).
+        ledger.graph();
         aggregates?;
         Ok(())
     }
