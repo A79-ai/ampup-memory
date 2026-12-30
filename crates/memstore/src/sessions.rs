@@ -1127,6 +1127,7 @@ pub async fn start(
             buffer.len()
         )));
     }
+    can_be_written(Holds::Rows, server, &ns, buffer.keys().cloned())?;
     if named.is_some() && buffer.contains_key(&key(store, scope, &l.answer_id)) {
         return Err(refuse(format!("session {} is open already", l.answer_id)));
     }
@@ -1656,6 +1657,7 @@ async fn hold_record(
         room.as_mut().enable();
         {
             let mut held = TRANSCRIPTS.lock();
+            can_be_written(Holds::Transcripts, k.0, &k.1, held.by_id.keys().cloned())?;
             // The same transcript held already (its end sent again) takes its place.
             let had = held.by_id.get(&k).map_or(0, HeldTranscript::size);
             let others = held.bytes - had;
@@ -1866,6 +1868,51 @@ static SETTLING: std::sync::LazyLock<tokio::sync::RwLock<()>> =
 static SETTLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FLUSH_NOW: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(Default::default);
+/// The memories (server and namespace) whose held rows, or whose held transcripts, the last flush couldn't write as a
+/// table of theirs is missing ([`crate::missing`]).
+static WAIT_FOR_A_TABLE: std::sync::LazyLock<parking_lot::Mutex<ShortOfATable>> =
+    std::sync::LazyLock::new(Default::default);
+type ShortOfATable = std::collections::HashSet<(Holds, usize, String)>;
+
+/// What a flush writes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Holds {
+    Rows,
+    Transcripts,
+}
+
+/// Notes how a write of `what` held for `server`'s `ns` went ([`WAIT_FOR_A_TABLE`]).
+fn note_missing(what: Holds, server: usize, ns: &str, wrote: Result<(), &anyhow::Error>) {
+    let of = (what, server, ns.to_string());
+    let mut waits = WAIT_FOR_A_TABLE.lock();
+    match wrote {
+        Err(e) if crate::missing::is_missing(e) => waits.insert(of),
+        _ => waits.remove(&of),
+    };
+}
+
+/// An error where some of `what` is held for `server`'s `ns` that a missing table keeps from being written: no more is
+/// held for it then. All orgs share the room there is ([`MAX_HELD`], [`TRANSCRIPT_BUDGET`]), and one org's would fill it.
+fn can_be_written(
+    what: Holds,
+    server: usize,
+    ns: &str,
+    mut held: impl Iterator<Item = Key>,
+) -> Result<()> {
+    let mut waits = WAIT_FOR_A_TABLE.lock();
+    let of = (what, server, ns.to_string());
+    if !waits.contains(&of) {
+        return Ok(());
+    }
+    if !held.any(|(s, n, _)| s == server && n == ns) {
+        waits.remove(&of);
+        return Ok(());
+    }
+    Err(crate::retry::heard(anyhow::anyhow!(
+        crate::retry::TABLE_GONE
+    )))
+}
+
 /// One flush at a time.
 static FLUSHING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(Default::default);
@@ -2584,7 +2631,14 @@ async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<us
             let again = forgotten_as_written(&store, &scope, &rows, &vis).await?;
             write(&again).await
         });
-        match crate::rounds::tried("session_flush", &scope, write).await {
+        let wrote = crate::rounds::tried("session_flush", &scope, write).await;
+        note_missing(
+            Holds::Rows,
+            store.server_id(),
+            &ns,
+            wrote.as_ref().map(|_| ()),
+        );
+        match wrote {
             Ok(()) => {
                 let (rows, keys) = match wait {
                     None => (rows, keys),
@@ -2834,6 +2888,7 @@ async fn flush_transcripts(
     let mut landed = vec![];
     let mut refused = vec![];
     for (k, t, r) in done {
+        note_missing(Holds::Transcripts, k.0, &k.1, r.as_ref().map(|_| ()));
         match r {
             Ok(()) => {
                 landed.push((k, t));

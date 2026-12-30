@@ -71,6 +71,9 @@ pub(crate) const MAY_BE_SAVED: &str =
 pub(crate) const FILES_GONE: &str =
     "nothing was saved: files of this memory are gone, as while it is being deleted. Send it again";
 
+/// Any use of a memory one of whose tables has no metadata file ([`crate::missing`]).
+pub const TABLE_GONE: &str = "this memory can't be read or written now: a file of it is missing, and has to be put back. Nothing was saved. Send it again later";
+
 /// Whether `e` is [`FILES_GONE`].
 pub fn files_gone(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains(FILES_GONE)
@@ -78,6 +81,14 @@ pub fn files_gone(e: &anyhow::Error) -> bool {
 
 /// A read that met [`FILES_GONE`]'s table ([`is_swept`]) after the tries a compaction needs.
 pub const UNREADABLE: &str = "this memory can't be read just now: files of it are gone, as while it is being deleted. Send it again";
+
+/// What a read is told that met a table whose files are gone ([`is_swept`]).
+pub fn unreadable(e: &anyhow::Error) -> &'static str {
+    match crate::missing::is_missing(e) {
+        true => TABLE_GONE,
+        false => UNREADABLE,
+    }
+}
 
 /// A commit one of whose tables may hold its rows ([`MAY_BE_SAVED`]): it never got to the ledger, so nothing names them
 /// and no one reads them. Not made again here either, for the same reason.
@@ -138,6 +149,7 @@ pub(crate) fn says_send_again(text: &str) -> Option<&'static str> {
         FILES_GONE,
         NAMES_FORGOTTEN,
         NOT_CHECKED,
+        TABLE_GONE,
     ]
     .into_iter()
     .find(|m| text.contains(m))
@@ -314,7 +326,7 @@ where
     let mut tries = 0;
     loop {
         match op().await {
-            Err(e) if is_swept(&e) && tries < 5 => {
+            Err(e) if is_swept(&e) && !crate::missing::is_missing(&e) && tries < 5 => {
                 tries += 1;
                 tokio::time::sleep(Duration::from_millis(20 * tries)).await;
             }

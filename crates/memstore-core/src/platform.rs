@@ -1097,28 +1097,55 @@ pub async fn local_dir(dir: &std::path::Path) -> Result<Arc<dyn Catalog>> {
             .create_namespace(&iceberg::NamespaceIdent::from_strs(ns)?, props.clone())
             .await?;
     }
+    let mut without_namespace = vec![];
     for t in &saved.tables {
-        let ident = iceberg::TableIdent::new(
-            iceberg::NamespaceIdent::from_strs(&t.namespace)?,
-            t.name.clone(),
-        );
-        inner
-            .register_table(&ident, t.metadata_location.clone())
-            .await
-            .with_context(|| format!("reopen table {}", t.name))?;
+        let ident = t.ident()?;
+        if !saved.namespaces.iter().any(|(ns, _)| *ns == t.namespace) {
+            without_namespace.push((ident, t.metadata_location.clone()));
+            continue;
+        }
+        let opened = inner.register_table(&ident, t.metadata_location.clone());
+        if let Err(e) = opened.await {
+            let e = anyhow::Error::from(e);
+            let ns = ident.namespace().to_url_string();
+            // An org's or a team's, whose metadata file is gone: the others are opened all the same. The in-memory catalog
+            // has entered it before it read the file, so it is listed, no table can be made in its place, what needs it is
+            // refused until the file is back ([`crate::missing`]), and a delete of the org takes it.
+            if crate::retry::is_swept(&e) && crate::missing::is_an_orgs(&ns) {
+                eprintln!("{}", crate::missing::said(&ns, &t.name));
+                continue;
+            }
+            return Err(e).with_context(|| cannot_open(&dir, &ident, &t.metadata_location));
+        }
     }
-    let catalog = LocalDirCatalog {
+    let catalog = Arc::new(LocalDirCatalog {
         inner,
         file,
         saved: std::sync::Mutex::new(saved),
         dropping: Default::default(),
         _lock: lock,
-    };
+    });
+    if !without_namespace.is_empty() {
+        catalog
+            .forget_deleted(&dir, &moved, &without_namespace)
+            .await?;
+    }
     // Kept from the first open after a move on, so a table written before it is found again after the next one.
     if recorded {
         catalog.save(|_| {})?;
     }
-    Ok(Arc::new(catalog))
+    Ok(catalog)
+}
+
+/// What a start says of a table that stops it.
+fn cannot_open(dir: &std::path::Path, table: &iceberg::TableIdent, metadata: &str) -> String {
+    format!(
+        "{}: table {}.{} can't be opened. Nothing was changed. Put its files back from a backup of this directory (its \
+         metadata file is {metadata}), then start again",
+        dir.display(),
+        table.namespace().to_url_string(),
+        table.name()
+    )
 }
 
 /// A local store's file IO property: its warehouse now (`file://<dir>/warehouse`).
@@ -1419,6 +1446,13 @@ struct SavedTable {
     metadata_location: String,
 }
 
+impl SavedTable {
+    fn ident(&self) -> iceberg::Result<iceberg::TableIdent> {
+        let ns = iceberg::NamespaceIdent::from_strs(&self.namespace)?;
+        Ok(iceberg::TableIdent::new(ns, self.name.clone()))
+    }
+}
+
 #[derive(Debug)]
 struct LocalDirCatalog {
     inner: Arc<dyn Catalog>,
@@ -1473,6 +1507,62 @@ impl LocalDirCatalog {
                 .retain(|t| !(t.namespace == namespace && t.name == ident.name()))
         })
     }
+
+    /// Takes `tables`, whose namespaces this directory has no more, out of catalog.json: a delete before
+    /// [`Catalog::drop_namespace`] refused one with tables left them. Only where the directory of people says that each
+    /// one's org or team was deleted, and has none of its name now; else none goes. No file is deleted.
+    async fn forget_deleted(
+        self: &Arc<Self>,
+        dir: &std::path::Path,
+        moved: &Moved,
+        tables: &[(iceberg::TableIdent, String)],
+    ) -> Result<()> {
+        let store = crate::Store::new(self.clone());
+        let people = crate::people::directory::Directory::fresh(&store).await;
+        let mut left = vec![];
+        for (table, metadata) in tables {
+            let cannot = || cannot_open(dir, table, metadata);
+            let people = match &people {
+                Ok(people) => people,
+                Err(e) => anyhow::bail!("{}: {e:#}", cannot()),
+            };
+            let ns = table.namespace().to_url_string();
+            anyhow::ensure!(crate::offboard::is_deleted(people, &ns), cannot());
+            let at = moved.reach(metadata)?;
+            let at = std::path::Path::new(at.trim_start_matches("file://"));
+            let folder = at.parent().and_then(std::path::Path::parent);
+            let folder = folder.with_context(cannot)?.to_path_buf();
+            left.push((table, files_under(&folder).with_context(cannot)?, folder));
+        }
+        for (table, files, folder) in left {
+            self.forget_table(table)?;
+            eprintln!(
+                "table {}.{} of a deleted org or team is out of {}: its namespace was gone. {files} files are left in {}",
+                table.namespace().to_url_string(),
+                table.name(),
+                self.file.display(),
+                folder.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// How many files are under `dir`.
+fn files_under(dir: &std::path::Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        entries => entries?,
+    };
+    let mut files = 0;
+    for entry in entries {
+        let entry = entry?;
+        files += match entry.file_type()?.is_dir() {
+            true => files_under(&entry.path())?,
+            false => 1,
+        };
+    }
+    Ok(files)
 }
 
 #[async_trait::async_trait]

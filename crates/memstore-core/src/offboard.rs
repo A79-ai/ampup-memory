@@ -5896,7 +5896,7 @@ impl Making {
 
 /// Whether `dir` says the org or the team whose namespace `ns` is was deleted, its memory too or about to be, and has
 /// none of its name now.
-fn is_deleted(dir: &Directory, ns: &str) -> bool {
+pub(crate) fn is_deleted(dir: &Directory, ns: &str) -> bool {
     let Some(org) = crate::cell::org_of_namespace(ns) else {
         return false;
     };
