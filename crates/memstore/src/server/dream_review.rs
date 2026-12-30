@@ -782,7 +782,7 @@ fn dream_episode(source: &str, document: Option<&str>) -> bool {
             crate::dream_notes::TASK,
         ]
         .iter()
-            .any(|p| doc.starts_with(p)))
+        .any(|p| doc.starts_with(p)))
         || is_share(source)
         || source == REVIEW_SOURCE
         || (dream::pass_actor(source) && doc.starts_with(dream::WEIGHED))
@@ -1167,10 +1167,20 @@ fn summary(d: &Decision) -> String {
             };
             let text = b["text"].as_str().map(clip).unwrap_or_default();
             match (b["change"].as_str().unwrap_or_default(), waiting) {
-                ("merge", true) => format!("Merge your notes {} into one: \"{text}\"", quoted(&b["texts"])),
-                ("merge", false) => format!("Merged your notes {} into one: \"{text}\"", quoted(&b["texts"])),
-                ("rewrite", true) => format!("Rewrite your note {} as \"{text}\"", quoted(&b["texts"])),
-                ("rewrite", false) => format!("Rewrote your note {} as \"{text}\"", quoted(&b["texts"])),
+                ("merge", true) => format!(
+                    "Merge your notes {} into one: \"{text}\"",
+                    quoted(&b["texts"])
+                ),
+                ("merge", false) => format!(
+                    "Merged your notes {} into one: \"{text}\"",
+                    quoted(&b["texts"])
+                ),
+                ("rewrite", true) => {
+                    format!("Rewrite your note {} as \"{text}\"", quoted(&b["texts"]))
+                }
+                ("rewrite", false) => {
+                    format!("Rewrote your note {} as \"{text}\"", quoted(&b["texts"]))
+                }
                 (_, w) => format!(
                     "{} your older note {}{}",
                     if w { "End" } else { "Ended" },
@@ -1208,7 +1218,11 @@ fn summary(d: &Decision) -> String {
                 .replace('-', " ");
             format!(
                 "{} the task note \"{task}\": {items}",
-                if waiting { "Take out of" } else { "Took out of" }
+                if waiting {
+                    "Take out of"
+                } else {
+                    "Took out of"
+                }
             )
         }
         "prune" => {
@@ -1333,7 +1347,10 @@ async fn list(
     use crate::people::directory::Invalid;
     let kind = req["kind"].as_str().filter(|k| !k.is_empty());
     if let Some(k) = kind
-        && !["end", "link", "name", "merge", "share", "prune", "own", "task"].contains(&k)
+        && ![
+            "end", "link", "name", "merge", "share", "prune", "own", "task",
+        ]
+        .contains(&k)
     {
         return Err(
             Invalid("kind is end, link, name, merge, share, prune, own or task".into()).into(),

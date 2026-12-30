@@ -694,7 +694,12 @@ async fn waited_step(store: &Store, scope: &Scope, gate: &Gate) -> Option<Value>
 /// a task lease of its own, and never failing the look: what it did, or why it didn't, as counts.
 /// The notes step ([`crate::dream_notes`]) in a look at `scope`: never while the window is open for a look that only
 /// falls back on it, and never failing the look.
-pub(crate) async fn notes_step(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Option<Value> {
+pub(crate) async fn notes_step(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    gate: &Gate,
+) -> Option<Value> {
     let now = now_micros();
     if gate.held(now) {
         return Some(json!({"result": "skipped", "skipped_for": "window"}));

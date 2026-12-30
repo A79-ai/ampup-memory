@@ -633,7 +633,8 @@ async fn task_step(
                 r.refused += 1;
                 continue;
             }
-            let entry = json!({"item": item, "kind": kind, "text": text, "with": other, "why": why});
+            let entry =
+                json!({"item": item, "kind": kind, "text": text, "with": other, "why": why});
             // Only a repeat goes on its own: it loses nothing. An item a rule seems to contradict waits for a person,
             // as a clash does: a loose rule read against a safety step (read production only) would take the step.
             match kind {
@@ -751,7 +752,13 @@ async fn task_step(
 /// Applies a suggestion about a person's own notes, `body` its record's, as `by` (the person): the note it writes,
 /// theirs alone and filed where the first of the old ones was, and the old ones taken out of what they are handed
 /// (their ACL to no one: kept, restorable).
-pub async fn apply_own(store: &Store, scope: &Scope, by: &str, decision: &str, body: &Value) -> Result<()> {
+pub async fn apply_own(
+    store: &Store,
+    scope: &Scope,
+    by: &str,
+    decision: &str,
+    body: &Value,
+) -> Result<()> {
     let audience = body["audience"].as_str().context("no audience")?;
     // A note whose words the merge kept as they are is that note itself (an episode's id is its source and words):
     // it stays, and only the others go.
@@ -779,18 +786,39 @@ pub async fn apply_own(store: &Store, scope: &Scope, by: &str, decision: &str, b
         .filter(|id| Some(*id) != kept.as_deref())
     {
         store
-            .change_acl(scope, by, &AclTarget::Episode(id.to_string()), &[FORGOTTEN.to_string()])
+            .change_acl(
+                scope,
+                by,
+                &AclTarget::Episode(id.to_string()),
+                &[FORGOTTEN.to_string()],
+            )
             .await?;
     }
     Ok(())
 }
 
 /// Takes back [`apply_own`]: the old notes theirs again, the one it wrote taken out.
-pub async fn undo_own(store: &Store, scope: &Scope, by: &str, decision: &str, body: &Value) -> Result<()> {
+pub async fn undo_own(
+    store: &Store,
+    scope: &Scope,
+    by: &str,
+    decision: &str,
+    body: &Value,
+) -> Result<()> {
     let audience = body["audience"].as_str().context("no audience")?;
-    for id in body["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+    for id in body["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
         store
-            .change_acl(scope, by, &AclTarget::Episode(id.to_string()), &[audience.to_string()])
+            .change_acl(
+                scope,
+                by,
+                &AclTarget::Episode(id.to_string()),
+                &[audience.to_string()],
+            )
             .await?;
     }
     let doc = format!("{WRITTEN}{decision}");
@@ -849,10 +877,7 @@ async fn rewrite_task(
         .find(|n| n.key == key)
         .ok_or_else(|| Refused("the task note is gone".into()))?;
     if note.text.trim() != expect.trim() {
-        return Err(Refused(
-            "the task note changed since: it is left as it is now".into(),
-        )
-        .into());
+        return Err(Refused("the task note changed since: it is left as it is now".into()).into());
     }
     let change = crate::advice::NoteChange {
         key: key.to_string(),
@@ -866,7 +891,10 @@ async fn rewrite_task(
     };
     let (written, _) = crate::advice::write_team_notes(store, scope, by, &[change]).await?;
     if written.is_empty() {
-        return Err(Refused("a learn is writing the team's notes now: try again in a minute".into()).into());
+        return Err(Refused(
+            "a learn is writing the team's notes now: try again in a minute".into(),
+        )
+        .into());
     }
     crate::kept_answers::changed(&scope.namespace(), "a dream change to a team note reviewed");
     Ok(())
