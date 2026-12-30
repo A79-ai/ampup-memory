@@ -1096,8 +1096,9 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
             assert_ne!(status, 200, "the first try was to stop halfway: {body}");
             drop(stops);
             // The rerun's caller hangs up long before the paced purge is done (the CLI's wait, a proxy's): the
-            // purge goes on without it. Asked again while it runs, the server says so; once it's done, acme is
-            // no org to delete.
+            // purge goes on without it. Asked again while it runs, the server says so. Its end is read from dry
+            // runs, never from another delete, which would do itself what this one left: a dry run lists nothing
+            // while the purge is under way, and once it's done, the delete an org already purged can be given again.
             let again = serve(&rest, &limited, dir.path(), &issuer).await;
             let hangs_up = reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
@@ -1116,16 +1117,21 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
             // Acme's own admin may not delete it, and isn't told a delete is under way.
             let (status, body) = admin_as(&again.url, &alice, &delete).await;
             assert_eq!(status, 403, "alice's delete during the purge: {body}");
+            let (status, body) = admin_as(&again.url, ADMIN_KEY, &delete).await;
+            assert!(
+                status == 200 && body["purging"] == true,
+                "a delete asked again while one runs: {status} {body}"
+            );
+            let mut look = delete.clone();
+            look["dry_run"] = json!(true);
             let t = std::time::Instant::now();
             loop {
-                let (status, body) = admin_as(&again.url, ADMIN_KEY, &delete).await;
-                if status == 403 {
+                let (status, body) = admin_as(&again.url, ADMIN_KEY, &look).await;
+                assert_eq!(status, 200, "a dry run of the delete: {body}");
+                if body["changes"] == json!([format!("delete org {acme}")]) {
                     break;
                 }
-                assert!(
-                    status == 200 && body["purging"] == true,
-                    "a delete asked again while one runs: {status} {body}"
-                );
+                assert_eq!(body["changes"], json!([]), "a dry run of the delete");
                 assert!(
                     t.elapsed() < Duration::from_secs(300),
                     "acme's purge never finished once its caller hung up"
