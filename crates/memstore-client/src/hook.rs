@@ -6939,32 +6939,55 @@ fn advice_handed(v: &Value) -> Option<(String, Option<String>)> {
 /// A person's turn in a trace, unless it is the one just before it again: a message sent while the agent worked
 /// ([`queued`]) that the harness also hands on as a prompt of its own once the turn ends.
 fn asked(steps: &mut Vec<Step>, said: &str) {
-    let said = transcripts::without_note_words(said.trim());
-    let said = said.as_ref();
+    let said = words_first(&transcripts::without_note_words(said.trim()));
     let again = steps
         .iter()
         .rev()
         .find_map(|s| match s {
-            Step::Asked(t) => Some(t == said),
+            Step::Asked(t) => Some(*t == said),
             _ => None,
         })
         .unwrap_or(false);
     if !said.is_empty() && !again {
-        steps.push(Step::Asked(said.to_string()));
+        steps.push(Step::Asked(said));
     }
 }
 
 /// What the person typed while the agent worked, from Claude Code's transcript: not a user turn but an attachment
-/// (`queued_command`) the running turn is handed. A queued shell command (`!…`) is not something they said.
-fn queued(v: &Value) -> Option<&str> {
+/// (`queued_command`) the running turn is handed, its text or (with an image) its blocks. A queued shell command
+/// (`!…`) is not something they said, nor is what another agent sent (`isMeta`, or a sub-agent's own line).
+fn queued(v: &Value) -> Option<String> {
     let a = &v["attachment"];
-    (v["type"] == "attachment"
+    let theirs = v["type"] == "attachment"
         && a["type"] == "queued_command"
-        && a["commandMode"].as_str().is_none_or(|m| m == "prompt"))
-    .then(|| a["prompt"].as_str())
-    .flatten()
-    .map(persons_part)
-    .filter(|t| !injected(t))
+        && a["commandMode"].as_str().is_none_or(|m| m == "prompt")
+        && a["isMeta"] != true
+        && v["isSidechain"] != true;
+    if !theirs {
+        return None;
+    }
+    let sent = json!({"role": "user", "content": a["prompt"]});
+    let (_, text) = message_of(&sent)?;
+    typed_text(persons_part(&text)).map(str::to_string)
+}
+
+/// A message with what the person wrote before what they pasted (`<pasted_content>` blocks, each marked `[pasted]`):
+/// a trace keeps a message's start, and the server takes its first line for the request and a title.
+pub fn words_first(text: &str) -> String {
+    let (mut own, mut pasted, mut pasting) = (String::new(), String::new(), false);
+    for line in text.lines() {
+        if line.starts_with("<pasted_content") {
+            pasting = true;
+            pasted.push_str("[pasted] ");
+        } else if line.starts_with("</pasted_content") {
+            pasting = false;
+        } else {
+            let part = if pasting { &mut pasted } else { &mut own };
+            part.push_str(line);
+            part.push('\n');
+        }
+    }
+    format!("{}\n{pasted}", own.trim()).trim().to_string()
 }
 
 /// How each block AmpUp Memory adds to an agent's context begins: its recall, its advice, the session's line and
@@ -7019,7 +7042,7 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
             continue;
         }
         if let Some(said) = queued(v) {
-            asked(&mut steps, said);
+            asked(&mut steps, &said);
             continue;
         }
         if let Some((event, key)) = advice_handed(v) {
@@ -7088,11 +7111,9 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                     _ => {}
                 }
                 let text = said.join("\n");
-                let text = text.trim();
-                if !injected(text) {
-                    asked(&mut steps, persons_part(text));
-                } else {
-                    typed = command_typed(text);
+                match typed_text(&text) {
+                    Some(t) => asked(&mut steps, persons_part(t)),
+                    None => typed = command_typed(&text),
                 }
             }
             Some("assistant") => {
@@ -7155,8 +7176,10 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                 }
             }
             _ => match message_of(&v) {
-                Some(("user", text)) if !injected(text.trim()) => {
-                    asked(&mut steps, persons_part(text.trim()))
+                Some(("user", text)) => {
+                    if let Some(t) = typed_text(&text) {
+                        asked(&mut steps, persons_part(t));
+                    }
                 }
                 Some(("assistant" | "model", text)) if !text.trim().is_empty() => {
                     steps.push(Step::Said(text.trim().to_string()))
@@ -7802,6 +7825,23 @@ fn injected(text: &str) -> bool {
         || text.starts_with(OLD_RECALL_LEAD)
 }
 
+/// What an app puts before the person's words in their own message: the desktop app its reminders (a worktree's note),
+/// Claude in Chrome its instructions.
+const APP_NOTES: [&str; 2] = ["system-reminder", "browser_instruction"];
+
+/// What the person sent in a user turn: `text` without an app's notes before it ([`APP_NOTES`]). None where nothing of
+/// it is theirs ([`injected`]); what they pasted (`<pasted_content>`) is, as they chose to send it.
+fn typed_text(text: &str) -> Option<&str> {
+    let mut text = text.trim();
+    while let Some(rest) = APP_NOTES.iter().find_map(|tag| {
+        let note = text.strip_prefix(&format!("<{tag}>"))?;
+        Some(note.split_once(&format!("</{tag}>"))?.1)
+    }) {
+        text = rest.trim_start();
+    }
+    (text.starts_with("<pasted_content") || !injected(text)).then_some(text)
+}
+
 /// A user turn the harness wrote for the person: a resumed session's summary, an interrupt, a deferred tool's
 /// `Tool loaded.` (the server's `sessions::an_ask` reads them the same way).
 fn said_for_user(text: &str) -> bool {
@@ -7907,7 +7947,7 @@ pub fn condense_in(
             continue;
         }
         if let Some(said) = queued(&v) {
-            let said = transcripts::without_note_words(said);
+            let said = words_first(&transcripts::without_note_words(&said));
             if turns.last() != Some(&format!("User: {said}")) {
                 asked += 1;
                 turns.push(format!("User: {said}"));
@@ -7919,10 +7959,13 @@ pub fn condense_in(
             if let Some((role, text)) = message_of(&v) {
                 let text = text.trim();
                 match role {
-                    "user" if !injected(text) => {
-                        asked += 1;
-                        let said = transcripts::without_note_words(persons_part(text));
-                        turns.push(format!("User: {said}"));
+                    "user" => {
+                        if let Some(t) = typed_text(text) {
+                            asked += 1;
+                            let said =
+                                words_first(&transcripts::without_note_words(persons_part(t)));
+                            turns.push(format!("User: {said}"));
+                        }
                     }
                     "assistant" | "model" if !text.is_empty() => {
                         turns.push(format!("{}: {text}", harness.label()));
@@ -7945,13 +7988,12 @@ pub fn condense_in(
                         .join("\n"),
                     _ => String::new(),
                 };
-                let text = text.trim();
                 // Command echoes, reminders and other injected text, not the person.
-                if injected(text) {
+                let Some(text) = typed_text(&text) else {
                     continue;
-                }
+                };
                 asked += 1;
-                let said = transcripts::without_note_words(persons_part(text));
+                let said = words_first(&transcripts::without_note_words(persons_part(text)));
                 turns.push(format!("User: {said}"));
             }
             Some("assistant") => {

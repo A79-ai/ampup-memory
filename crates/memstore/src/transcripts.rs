@@ -953,19 +953,20 @@ async fn titles(store: &Store, scope: &Scope, traces: &[&Open]) -> Result<Vec<Op
 }
 
 /// The first line of the first thing the person asked in a part's text (its `User:` turns, each line of one indented),
-/// past what the harness said for them.
+/// past what the harness said for them, their own words before what they pasted.
 fn asked_first(text: &str) -> Option<String> {
     let mut lines = text.lines();
     while let Some(l) = lines.next() {
         if l != "User:" {
             continue;
         }
-        let said = lines
+        let turn: Vec<&str> = lines
             .by_ref()
             .take_while(|l| l.starts_with("  "))
             .map(str::trim)
-            .find(|l| !l.is_empty());
-        if let Some(t) = said.filter(|t| crate::sessions::an_ask(t)) {
+            .collect();
+        let said = crate::hook::words_first(&turn.join("\n"));
+        if let Some(t) = said.lines().next().filter(|t| crate::sessions::an_ask(t)) {
             // Masked before it is cut: half an address is no address to the mask.
             return Some(unnamed(t).chars().take(OPEN_TITLE).collect());
         }

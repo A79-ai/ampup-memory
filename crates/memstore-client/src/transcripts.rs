@@ -33,9 +33,9 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::{
-    Client, Gone, Harness, Unreached, cwd_of, ended, injected, marker, message_of, normalized,
-    outbox_file, read_item, redact, repo_name, session_of, signed_out, transcript_entries,
-    transcript_of, tried_soon, warn, worth_retrying,
+    Client, Gone, Harness, Unreached, cwd_of, ended, marker, message_of, normalized, outbox_file,
+    queued, read_item, redact, repo_name, session_of, signed_out, transcript_entries,
+    transcript_of, tried_soon, typed_text, warn, worth_retrying,
 };
 
 /// A tool call's input or result kept whole up to this many bytes; past it, its first and last [`BLOCK_END`].
@@ -653,9 +653,13 @@ fn turns(
         );
     };
     if harness.claude_lines() {
-        // What a hook added to the session: memstore's hooks', a reference to what it named ([`left_out`]); any other
-        // hook's isn't part of the conversation.
+        // What the person sent while the agent worked, and what a hook added to the session: memstore's hooks', a
+        // reference to what it named ([`left_out`]); any other hook's isn't part of the conversation.
         if v["type"] == "attachment" {
+            if let Some(said) = queued(v) {
+                paragraphs("User:", &said, &mut out);
+                return out;
+            }
             let a = &v["attachment"];
             let text = match &a["content"] {
                 Value::Array(xs) => xs
@@ -686,8 +690,10 @@ fn turns(
         }
         let content = &v["message"]["content"];
         match (v["type"].as_str(), content) {
-            (Some("user"), Value::String(s)) if !injected(s.trim()) => {
-                paragraphs("User:", s.trim(), &mut out)
+            (Some("user"), Value::String(s)) => {
+                if let Some(t) = typed_text(s) {
+                    paragraphs("User:", t, &mut out);
+                }
             }
             (Some("user"), Value::Array(blocks)) => {
                 let typed: Vec<&str> = blocks
@@ -699,8 +705,8 @@ fn turns(
                     })
                     .collect();
                 let text = typed.join("\n");
-                if !injected(text.trim()) {
-                    paragraphs("User:", text.trim(), &mut out);
+                if let Some(t) = typed_text(&text) {
+                    paragraphs("User:", t, &mut out);
                 }
                 for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
                     result(
@@ -776,7 +782,11 @@ fn turns(
     if let Some((role, text)) = message_of(&normalized(v.clone())) {
         let text = text.trim();
         match role {
-            "user" if !injected(text) => paragraphs("User:", text, &mut out),
+            "user" => {
+                if let Some(t) = typed_text(text) {
+                    paragraphs("User:", t, &mut out);
+                }
+            }
             "assistant" | "model" if !text.is_empty() => {
                 paragraphs(&format!("{who}:"), text, &mut out)
             }
