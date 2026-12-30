@@ -1069,7 +1069,7 @@ pub fn row(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
         "feedback": g.feedback.to_json(),
         // Its pull request (what the list's badge says of it) and whether an admin approved one.
         "proposal": p.as_ref().map(|p| json!({
-            "verdict": p["verdict"], "stale": p["stale"], "approved": p["approved"],
+            "verdict": p["verdict"], "stale": p["stale"], "approved": p["approved"], "applied": is_live(p),
             "pr": p["pr"].is_object().then(|| json!({
                 "number": p["pr"]["number"], "url": p["pr"]["url"], "state": p["pr"]["state"],
             })),
@@ -1085,7 +1085,7 @@ pub fn summary(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
     v["feedback"] = g.feedback.to_json();
     v["proposal"] = json!(p.as_ref().map(|p| json!({
         "verdict": p["verdict"], "summary": p["summary"], "stale": p["stale"], "proposed_at": p["proposed_at"],
-        "pr": p["pr"], "approved": p["approved"],
+        "pr": p["pr"], "approved": p["approved"], "applied": is_live(p),
     })));
     v
 }
@@ -1155,11 +1155,14 @@ pub async fn list(
         .await
 }
 
-/// A skill whose newest review proposes a change nobody has acted on yet (no pull request of it merged, nor the
-/// skill changed since): what Skills' "Needs attention" lists.
+/// A skill whose newest review proposes a change nobody has acted on yet (not live, no pull request of it merged, nor
+/// the skill changed since): what Skills' "Needs attention" lists.
 fn needs_attention(row: &Value) -> bool {
     let p = &row["proposal"];
-    p["verdict"] == "revise" && p["stale"] != true && p["pr"]["state"] != "merged"
+    p["verdict"] == "revise"
+        && p["stale"] != true
+        && p["applied"] != true
+        && p["pr"]["state"] != "merged"
 }
 
 /// What a [`page`] lists: the rows `q` names, with `attention` only those needing it, and of `origin` and `source`
@@ -1485,9 +1488,9 @@ pub async fn review(
     crate::skill_dream::revise(store, scope, who, cx, skill, excerpts, false).await
 }
 
-/// `skills` as agents are served them: an imported skill whose revision the dream applied ([`crate::skill_dream`]) is
-/// its revised text, while that revision stands: made from the version read now, not undone, and every session it
-/// rests on still there ([`proposal`]). Its `episode_id` then names the revision too, so a client that holds the
+/// `skills` as agents are served them: an imported skill with an approved revision ([`crate::skill_dream`]) is its
+/// revised text, while that revision stands: made from the version read now, not undone, and every session it rests on
+/// still there ([`proposal`]). Its `episode_id` then names the revision too, so a client that holds the
 /// imported version alone reads the revised one. Others are as they are.
 pub async fn with_revisions(
     session: &Session,
@@ -1500,30 +1503,32 @@ pub async fn with_revisions(
         if s.origin == Origin::Imported
             && there.contains(&proposal_key(&s))
             && let Some(p) = proposal(session, store, &s).await?
-            && let Some(md) = applied(&p)
+            && let Some((md, at)) = applied(&p)
         {
             s.body = md.to_string();
-            s.episode_id = format!(
-                "{}+{}",
-                s.episode_id,
-                p["proposed_at"].as_i64().unwrap_or(0)
-            );
+            s.episode_id = format!("{}+{at}", s.episode_id);
         }
         out.push(s);
     }
     Ok(out)
 }
 
-/// The revised text proposal `p` (as [`proposal`] serves it) applies: a revision the dream applied, made from the
-/// version read now, not undone.
-pub fn applied(p: &Value) -> Option<&str> {
-    (p["verdict"] == "revise"
-        && p["applied"].is_object()
-        && p["undone"].is_null()
-        && p["stale"] == false)
-        .then(|| p["skill_md"].as_str())
-        .flatten()
-        .filter(|md| !md.trim().is_empty())
+/// Whether proposal `p` is an imported skill's approved revision, not undone since.
+pub(crate) fn is_live(p: &Value) -> bool {
+    p["verdict"] != "keep" && p["applied"].is_object() && p["undone"].is_null()
+}
+
+/// The revised text proposal `p` (as [`proposal`] serves it) applies, and when it was proposed: its own once approved,
+/// else that of the revision approved before it, while it waits. Made from the version read now.
+fn applied(p: &Value) -> Option<(&str, i64)> {
+    let from = match is_live(p) {
+        true => p,
+        false => &p["accepted"],
+    };
+    let md = from["skill_md"]
+        .as_str()
+        .filter(|md| p["stale"] == false && !md.trim().is_empty())?;
+    Some((md, from["proposed_at"].as_i64().unwrap_or(0)))
 }
 
 /// An admin undoes an imported skill's applied revision: it is served as imported again, its ledger is cleared, and
@@ -1540,7 +1545,7 @@ pub async fn undo(store: &Store, scope: &Scope, who: &Principal, skill: &Skill) 
     let Some(mut p) = current(store, scope, skill).await? else {
         return Err(refuse(format!("{} has no revision", skill.key)));
     };
-    if !p["applied"].is_object() || !p["undone"].is_null() {
+    if !is_live(&p) {
         return Err(refuse(format!("{} has no revision applied", skill.key)));
     }
     // Every rule and amendment the revision held is rejected, not only what its last pass changed, with the
@@ -1569,9 +1574,6 @@ pub async fn undo(store: &Store, scope: &Scope, who: &Principal, skill: &Skill) 
     let from = rejected.len().saturating_sub(MAX_REJECTED);
     p["rejected"] = json!(rejected[from..]);
     p["undone"] = json!({"by": who.user(), "at": now_micros()});
-    // Later revisions wait for an admin to apply them ([`approve`]): the dream doesn't serve again by itself what
-    // an admin took away.
-    p["held"] = p["undone"].clone();
     p["ledger"] = Value::Null;
     keep(store, scope, skill, &p).await?;
     shown(&mut p);
@@ -1579,8 +1581,8 @@ pub async fn undo(store: &Store, scope: &Scope, who: &Principal, skill: &Skill) 
     Ok(p)
 }
 
-/// `p` as it is served: without the episodes it rests on (its own, its ledger's, its rejected revisions' and its
-/// pull request's), which are the engine's to check.
+/// `p` as it is served: without the episodes it rests on (its own, its ledger's, its rejected revisions', its pull
+/// request's and those of what was accepted before it), which are the engine's to check.
 pub fn shown(p: &mut Value) {
     // Read with `pointer_mut`: indexing a missing field mutably would add it.
     p.as_object_mut().map(|o| o.remove("rests_on"));
@@ -1597,6 +1599,10 @@ pub fn shown(p: &mut Value) {
     if let Some(o) = p.pointer_mut("/pr/holds").and_then(Value::as_object_mut) {
         o.remove("rests_on");
     }
+    if let Some(o) = p.pointer_mut("/accepted").and_then(Value::as_object_mut) {
+        o.remove("rests_on");
+        o.remove("ledger");
+    }
 }
 
 /// A request about a skill that can't be met, said back to its caller as is.
@@ -1612,10 +1618,10 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// Every episode `proposal` rests on: what it says it does, and what it keeps of earlier revisions (the rejected ones,
-/// the one its pull request holds), whose words were drawn from their sessions, so they go with them.
+/// the one its pull request holds, the one accepted before it), whose words were drawn from their sessions, so they go with them.
 pub(crate) fn resting_on(proposal: &Value) -> std::collections::BTreeSet<String> {
     let earlier = proposal["rejected"].as_array().into_iter().flatten();
-    let earlier = earlier.chain(std::iter::once(&proposal["pr"]["holds"]));
+    let earlier = earlier.chain([&proposal["pr"]["holds"], &proposal["accepted"]]);
     std::iter::once(proposal)
         .chain(earlier)
         .filter_map(|v| v["rests_on"].as_array())
@@ -1707,7 +1713,7 @@ async fn current_revision(store: &Store, scope: &Scope, skill: &Skill) -> Result
 }
 
 /// Whether proposal `p` revises the version of `skill` read now: why not, otherwise.
-fn revises(skill: &Skill, p: &Value) -> std::result::Result<(), String> {
+pub(crate) fn revises(skill: &Skill, p: &Value) -> std::result::Result<(), String> {
     if p["verdict"] != "revise" || !p["skill_md"].is_string() {
         return Err(format!("{}'s newest review proposes no change", skill.key));
     }
@@ -1720,7 +1726,7 @@ fn revises(skill: &Skill, p: &Value) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// An admin approves `skill`'s proposed revision: a repository's for a pull request, kept on the proposal
+/// A person approves `skill`'s proposed revision: a repository's for a pull request, kept on the proposal
 /// (`approved`), which the org's connector then opens (or updates, while one is open); an imported one's is applied
 /// ([`apply`]). Answers the proposal as `get` serves it.
 pub async fn approve(
@@ -1740,8 +1746,8 @@ pub async fn approve(
     Ok(p)
 }
 
-/// An admin applies an imported skill's revision the dream holds (one made after an undo) or one undone: it is
-/// served revised at once, and later revisions are applied by the dream again.
+/// An imported skill's revision approved, one waiting or one undone: it is served revised at once, in place of the one
+/// approved before it.
 async fn apply(store: &Store, scope: &Scope, who: &Principal, skill: &Skill) -> Result<Value> {
     let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
     let Some(mut p) = current(store, scope, skill).await? else {
@@ -1756,7 +1762,7 @@ async fn apply(store: &Store, scope: &Scope, who: &Principal, skill: &Skill) -> 
             skill.key
         )));
     }
-    if p["applied"].is_object() && p["undone"].is_null() {
+    if is_live(&p) {
         return Err(refuse(format!(
             "{}'s revision is applied already",
             skill.key
@@ -1765,7 +1771,7 @@ async fn apply(store: &Store, scope: &Scope, who: &Principal, skill: &Skill) -> 
     p["applied"] = json!({"by": who.user(), "at": now_micros()});
     if let Some(o) = p.as_object_mut() {
         o.remove("undone");
-        o.remove("held");
+        o.remove("accepted");
     }
     keep(store, scope, skill, &p).await?;
     shown(&mut p);

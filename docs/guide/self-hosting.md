@@ -132,11 +132,13 @@ since its last revision (three sessions that used it, one that failed, a new vot
 most 10 a scope a night within 10 minutes. Each is two calls to the learning model: one reconciles the sessions that went wrong against what shows why
 (an error, the person's correction, a reward's reason, a vote's reason) and notes what went right; the other turns
 that into operations on the skill's rule ledger (add, reword, merge, refute, amend), each citing the sessions it rests
-on, which code applies. The revision keeps the skill's own text and adds a section of what was learned. An imported
-skill is served revised at once (`/skills/review {op: undo}` serves it as imported again, and later revisions wait
-until an admin applies one with `{op: approve}`); a repository skill's
+on, which code applies. The revision keeps the skill's own text and adds a section of what was learned. A revision
+waits for a person: the memory's admins, or whoever imported the skill. They approve it (`/skills/review {op: approve}`),
+edit its text first (`{op: edit, at, text}`), or reject all of it (`{op: reject}`), which leaves the skill as it
+was. An imported skill is served revised once approved, and its last approved revision while a newer one waits
+(`{op: undo}` serves it as imported again); a repository skill's
 revision can become a pull request where a connector opens them (the hosted console's GitHub connector): on its own
-where the org turned that on, else once an admin approves it (`/skills/review {op: approve}`). The org's own ingest
+where the org turned that on, else once an admin approves it. The org's own ingest
 key lists what to open (`connector_list`) and says what came of each (`pr`: open, merged, or closed with the
 reviewers' reason, which the next revision is told so it doesn't propose the same again). A revision rests on the
 sessions it was drawn from: forgetting any of them takes it away at once, and that night's pass keeps the rules that
