@@ -615,6 +615,11 @@ pub async fn serve_with(
                 eprintln!("memstore: catalog unavailable at start, retrying in {wait:?}: {e:#}");
                 tokio::time::sleep(wait).await;
             }
+            // Every other org is served all the same ([`crate::missing`]).
+            Err(e) if crate::missing::is_missing(&e) => {
+                eprintln!("memstore: starting without a part of {scope}: {e:#}");
+                break;
+            }
             r => {
                 r?;
                 break;
@@ -695,6 +700,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
     metrics.register(Box::new(crate::metrics::TEAM_PURGE_RETRY_FAILURES.clone()));
     metrics.register(Box::new(crate::metrics::NOTES_LEFT_OUT.clone()));
+    metrics.register(Box::new(crate::metrics::ORGS_MISSING_A_TABLE.clone()));
     metrics.register(Box::new(crate::metrics::SESSIONS_READ_LATER.clone()));
     metrics.register(Box::new(crate::metrics::PURGED_TABLE_METADATA_LEFT.clone()));
     metrics.register(Box::new(crate::metrics::RECORDS_KEPT_BACK.clone()));
@@ -2352,6 +2358,13 @@ pub async fn serve_with(
         maintenance::start(&state, window, Duration::from_secs(every.min(60)));
         compaction::watch_directory(&state);
         compaction::watch_scopes(&state, day_window);
+    }
+    {
+        let st = state.clone();
+        tokio::spawn(crate::loads::by(
+            "missing_tables",
+            crate::rounds::restarted("missing_tables", move || watch_missing(st.clone())),
+        ));
     }
     // A slow or failed startup must leave the previous replica serving traffic. Only the
     // successful serving pass opens admission. Optional Studio work follows it.
@@ -5751,10 +5764,9 @@ async fn warm_needed(st: &State) -> Result<()> {
     }
     // The served scope, where it is this cell's (on an org's own cell `serve org`'s is the default cell's).
     if memstore_core::cell::holds(&st.scope) {
-        store
-            .pin(&st.scope, crate::MAIN)
-            .await
-            .with_context(|| format!("load {}", st.scope))?;
+        let pinned = store.pin(&st.scope, crate::MAIN).await;
+        let pinned = pinned.with_context(|| format!("load {}", st.scope));
+        unless_missing(&st.scope, pinned)?;
     }
     Ok(())
 }
@@ -5799,8 +5811,8 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
     }
     let store = st.store.read().unwrap().clone();
     if cell::mine(&st.scope) {
-        warm_selected(st, &store, st.scope.clone()).await?;
-        studio.warmed.push(st.scope.clone());
+        let warmed = warm_selected(st, &store, st.scope.clone()).await;
+        studio.warmed.extend(unless_missing(&st.scope, warmed)?);
     }
     if st.fixed() && !st.workspaces {
         return Ok(studio);
@@ -5849,16 +5861,19 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
     for scope in scopes {
         let own = matches!(scope, Scope::NamedOrg(_)) && scope.org_name().is_some_and(own_org);
         if !own || !crate::settings::STUDIO_PRELOAD.get() || crate::running::shed("studio_warm") {
-            studio.warmed.push(warm_selected(st, &store, scope).await?);
+            let warmed = warm_selected(st, &store, scope.clone()).await;
+            studio.warmed.extend(unless_missing(&scope, warmed)?);
             continue;
         }
         // What Studio's Home reads of the cell's own org, beside its serving data: a visit in the minutes before
         // [`warm_studio`] got to it read every fact and every dream record itself, 25 s on a large org, and every
         // page beside it waited. Before readiness it takes nothing from the first agent calls, which is why
         // [`warm_studio`] waits after it.
-        st.serve(&store, &scope)
-            .await
-            .with_context(|| format!("check {scope}'s tables"))?;
+        let served = st.serve(&store, &scope).await;
+        let served = served.with_context(|| format!("check {scope}'s tables"));
+        if unless_missing(&scope, served)?.is_none() {
+            continue;
+        }
         // Within a background loop's share of the storage turns, so the serving data isn't held up by it; main's state,
         // which both wait on, is built as the start's own.
         let home = async {
@@ -5879,7 +5894,9 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
                 () = &mut home, if !loaded => loaded = true,
             }
         };
-        let warmed = warmed?;
+        let Some(warmed) = unless_missing(&scope, warmed)? else {
+            continue;
+        };
         if !loaded
             && tokio::time::timeout(HOME_AFTER_SERVING, home)
                 .await
@@ -5899,6 +5916,59 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
 /// after a crash, when no other server answers, is never longer than this for it.
 const HOME_AFTER_SERVING: Duration = Duration::from_secs(10);
 
+/// What the start read of `scope`: none where a table it needs is missing ([`crate::missing`]). What needs that table is
+/// refused, and nothing else waits for it. Any other failure is one of the start.
+fn unless_missing<T>(scope: &Scope, read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Err(e) if crate::missing::is_missing(&e) => {
+            eprintln!("warm-up: going on without a part of {scope}: {e:#}");
+            Ok(None)
+        }
+        read => read.map(Some),
+    }
+}
+
+/// How often a missing table is looked for again, and how often the log says that it is still missing.
+const LOOK_FOR_MISSING: Duration = Duration::from_secs(30);
+const SAY_MISSING: Duration = Duration::from_secs(3600);
+
+/// Looks for the tables found missing ([`Store::missing`]) until each is there again. Without one it reads nothing.
+async fn watch_missing(st: Arc<State>) {
+    let mut said: HashMap<(String, String), Instant> = HashMap::new();
+    loop {
+        #[cfg(debug_assertions)]
+        let every = crate::settings::test("look_for_missing_secs").map_or(LOOK_FOR_MISSING, |s| {
+            Duration::from_secs(s.parse().unwrap())
+        });
+        #[cfg(not(debug_assertions))]
+        let every = LOOK_FOR_MISSING;
+        tokio::time::sleep(every).await;
+        let store = st.store.read().unwrap().clone();
+        let missing = store.missing();
+        said.retain(|t, _| missing.contains(t));
+        for (ns, name) in missing {
+            match store.look_for_missing(&ns, &name).await {
+                Ok(crate::missing::Found::Over(why)) => {
+                    eprintln!("table {ns}.{name} isn't missing any more: {why}");
+                    // Checked with its other tables by the next request, as at a start.
+                    let back = |s: &Scope| s.namespace() == ns;
+                    st.served.lock().unwrap().retain(|s| !back(s));
+                    continue;
+                }
+                Ok(crate::missing::Found::Missing) => {}
+                Err(e) => eprintln!("table {ns}.{name} can't be looked for: {e:#}"),
+            }
+            let at = said
+                .entry((ns.clone(), name.clone()))
+                .or_insert_with(Instant::now);
+            if at.elapsed() >= SAY_MISSING {
+                eprintln!("{}", crate::missing::said(&ns, &name));
+                *at = Instant::now();
+            }
+        }
+    }
+}
+
 /// Exercise the local reads a new agent session needs. An empty index or a scope with
 /// no advice is valid. A failed read must propagate all the way to the readiness gate.
 async fn warm_selected(st: &State, store: &Store, scope: Scope) -> Result<Scope> {
@@ -5914,15 +5984,21 @@ async fn warm_selected(st: &State, store: &Store, scope: Scope) -> Result<Scope>
         search::warm_for_serving(store, &scope).await
     }
     .with_context(|| format!("warm search for {scope}"))?;
-    warm_advice(store, &scope)
-        .await
-        .with_context(|| format!("warm advice for {scope}"))?;
-    warm_qa_log(store, &scope)
-        .await
-        .with_context(|| format!("warm sessions for {scope}"))?;
-    warm_extractions(store, &scope)
-        .await
-        .with_context(|| format!("warm extractions for {scope}"))?;
+    let advice = warm_advice(store, &scope).await;
+    unless_missing(
+        &scope,
+        advice.with_context(|| format!("warm advice for {scope}")),
+    )?;
+    let sessions = warm_qa_log(store, &scope).await;
+    unless_missing(
+        &scope,
+        sessions.with_context(|| format!("warm sessions for {scope}")),
+    )?;
+    let extractions = warm_extractions(store, &scope).await;
+    unless_missing(
+        &scope,
+        extractions.with_context(|| format!("warm extractions for {scope}")),
+    )?;
     eprintln!(
         "warmed {scope} in {} ms ({})",
         t.elapsed().as_millis(),
@@ -9598,10 +9674,11 @@ async fn handle(
                 || crate::retry::send_again(&e).is_some() =>
         {
             eprintln!("scope unavailable for {path} ({user}): {e:#}");
-            let mut r = reply(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error": "memory is unavailable for a moment, try again"}),
-            );
+            let why = match crate::missing::is_missing(&e) {
+                true => crate::retry::TABLE_GONE,
+                false => "memory is unavailable for a moment, try again",
+            };
+            let mut r = reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": why}));
             r.headers_mut()
                 .insert(hyper::header::RETRY_AFTER, "5".parse().unwrap());
             return Ok(r);
@@ -10858,7 +10935,7 @@ async fn handle(
             eprintln!("refused {path}: {e:#} (app {app})");
             // A past state named by the caller may be gone for good: that isn't one to send again.
             if view.at.is_none() && crate::retry::is_swept(&e) {
-                return Ok(send_again_reply(crate::retry::UNREADABLE));
+                return Ok(send_again_reply(crate::retry::unreadable(&e)));
             }
             let why = match storage_failed(&e) {
                 true => "the memory asked for can't be read".to_string(),
@@ -21029,7 +21106,7 @@ async fn mcp(
                 }
                 Err(e) if name == "start_session" && crate::retry::is_swept(&e) => {
                     eprintln!("mcp tool failed: {e:#}");
-                    let mut answer = text(crate::retry::UNREADABLE.into(), true);
+                    let mut answer = text(crate::retry::unreadable(&e).into(), true);
                     answer["_meta"] = json!({"retry_after_secs": crate::retry::SEND_AGAIN_SECS, "send_again": true});
                     ok(answer)
                 }
@@ -25023,7 +25100,7 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
         None if crate::retry::is_swept(&e) => {
             eprintln!("sessions failed: {e:#}");
             crate::report::failure("sessions", &e);
-            send_again_reply(crate::retry::UNREADABLE)
+            send_again_reply(crate::retry::unreadable(&e))
         }
         None => {
             eprintln!("sessions failed: {e:#}");

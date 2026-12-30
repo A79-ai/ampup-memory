@@ -48,6 +48,8 @@ ampup-memory service install                 # or keep it running in the backgro
 
 - `DIR/warehouse` holds the tables, `DIR/index` the search index, `DIR/embeddings` the embedding cache, and
   `DIR/catalog.json` names each table's current metadata file, so a restart picks up where it stopped.
+  A shared table that can't be opened stops the start, and the message names the table and its metadata file. Put
+  the file back from a backup of `DIR`.
 - No Docker, no catalog service, no sign-in. Every request reads as one caller in group `local` (or the groups
   given after the port). It binds to 127.0.0.1 and refuses to start if `AMPUP_MEMORY_SERVE_BIND` names anything else;
   requests whose `Host` or `Origin` isn't this machine are refused.
@@ -278,6 +280,15 @@ Any number of servers may share a catalog.
   interval before returning 503. Check the server log if startup stalls. For rolling deployments use `maxUnavailable: 0` and
   room for a surge replica so the previous server stays available. A failed cold start without an older
   replica leaves traffic unavailable until the dependency recovers.
+- **A missing table file.** When the storage says that the metadata file of one org's table isn't there, the server
+  starts and serves every other org. In that org, what needs the table is refused: over HTTP with a 503, and by an MCP
+  tool with an error that says when to call again. A server that starts without one of the tables an org's memory is
+  built from (`episodes`, `facts`, `fact_quotes`, `fact_closures`, `episode_retractions`, `retention`, `governance`,
+  `schemas`) refuses the whole org. One that was running goes on searching it, unless the table is `schemas`. No empty
+  table is made in its place. The log names the table, at once and then every hour, and
+  `memstore_orgs_missing_a_table` counts such orgs by table. The server looks for the file every 30 seconds, so once
+  you put it back from a backup the org is served again without a restart. Session records that couldn't be written
+  are held in the server's memory until then, and lost if it stops first. Deleting the org works meanwhile.
 - **One writer.** Background writing (extraction, compiling, advice learning, session sweeps, index updates) runs
   on one server per catalog at a time: the holder of a lease kept beside the system tables. A commit is refused
   once the lease is lost. `AMPUP_MEMORY_WRITER_LEASE=off` skips it, for a catalog no other server shares. Alert on

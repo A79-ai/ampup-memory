@@ -42,6 +42,7 @@ pub mod limits;
 pub mod loads;
 pub mod log_org;
 pub mod metrics;
+pub mod missing;
 pub mod offboard;
 pub mod origin;
 pub mod people;
@@ -7712,6 +7713,8 @@ struct DirState {
     stood: std::sync::Mutex<std::collections::VecDeque<(Instant, i64)>>,
     /// The marks forgets left in the ledger ([`forgets`]).
     marks: forgets::Marks,
+    /// The tables that have no metadata file ([`missing`]).
+    missing: missing::Missing,
     /// The last load's transient failure, when, and how long until the catalog is read again
     /// ([`retry::cooldown`]): meanwhile a load returns it at once rather than each request spending the quota.
     failed: std::sync::Mutex<Option<(Instant, Duration, String)>>,
@@ -7891,7 +7894,9 @@ impl Store {
             if !self.cache.refreshing.lock().unwrap().insert(key.clone()) {
                 continue;
             }
-            if let Err(e) = refresh(&*self.catalog(), &self.cache, ns, name).await {
+            if let Err(e) =
+                refresh(&*self.catalog(), &self.cache, &self.dir.missing, ns, name).await
+            {
                 eprintln!("memstore: reloading {key} failed (serving the cached copy): {e:#}");
             }
             self.cache.refreshing.lock().unwrap().remove(&key);
@@ -7900,7 +7905,15 @@ impl Store {
         for ns in planned {
             let started = self.plan_generation.lock().unwrap().get(&ns).copied();
             let base = self.plans.lock().unwrap().get(&ns).cloned();
-            match load_plan(&*self.catalog(), &ns, base.as_ref(), "background").await {
+            match load_plan(
+                &*self.catalog(),
+                &self.dir.missing,
+                &ns,
+                base.as_ref(),
+                "background",
+            )
+            .await
+            {
                 Ok(plan) => {
                     let mut plans = self.plans.lock().unwrap();
                     // Not over a plan our own write made stale meanwhile.
@@ -7973,7 +7986,7 @@ impl Store {
             return Ok(snap);
         }
         let loading_at = Instant::now();
-        let snap = refresh(&*self.catalog(), &self.cache, ns, name).await?;
+        let snap = refresh(&*self.catalog(), &self.cache, &self.dir.missing, ns, name).await?;
         slow_table_read(&key, why, waited, Some(loading_at.elapsed()));
         self.trim(ns);
         Ok(snap)
@@ -8319,7 +8332,7 @@ impl Store {
                 .unwrap()
                 .insert(key.to_string())
         {
-            let (catalog, cache) = (self.catalog(), self.cache.clone());
+            let (catalog, cache, dir) = (self.catalog(), self.cache.clone(), self.dir.clone());
             let (ns, name) = (ns.to_string(), name.to_string());
             tokio::spawn(loads::later(async move {
                 let load = loads::turn().await;
@@ -8327,7 +8340,7 @@ impl Store {
                 // waits for this one rather than reading the whole table again beside it.
                 let loading = cache.loading(&format!("{ns}.{name}"));
                 let turn = loading.lock().await;
-                let refreshed = refresh(&*catalog, &cache, &ns, &name).await;
+                let refreshed = refresh(&*catalog, &cache, &dir.missing, &ns, &name).await;
                 drop((turn, load));
                 if let Err(e) = refreshed {
                     eprintln!("memstore: background refresh of {ns}.{name} failed: {e:#}");
@@ -8436,7 +8449,7 @@ impl Store {
                 .get(&key)
                 .is_some_and(|e| e.fetched.is_none_or(|at| at.elapsed() >= age));
             let refreshed = match still {
-                true => refresh(&*self.catalog(), &self.cache, ns, name)
+                true => refresh(&*self.catalog(), &self.cache, &self.dir.missing, ns, name)
                     .await
                     .map(|_| true),
                 false => Ok(false),
@@ -8487,7 +8500,7 @@ impl Store {
         let _load = loads::turn().await;
         let loading = self.cache.loading(&key);
         let _turn = loading.lock().await;
-        refresh(&*self.catalog(), &self.cache, ns, name).await?;
+        refresh(&*self.catalog(), &self.cache, &self.dir.missing, ns, name).await?;
         self.trim(ns);
         Ok(())
     }
@@ -8676,9 +8689,12 @@ impl Store {
         // Each boxed: a dozen table checks held inline overflowed a debug build's stack.
         futures::future::try_join_all(tables.iter().map(|(name, schema)| {
             let (ns, making) = (&ns, &making);
-            Box::pin(with_retries(move || {
-                Box::pin(self.ensure_table_in(ns, name, schema.clone(), making))
-            }))
+            Box::pin(async move {
+                let ensured = with_retries(|| {
+                    Box::pin(self.ensure_table_in(ns, name, schema.clone(), making))
+                });
+                missing::left_to_its_reader(ensured.await)
+            })
         }))
         .await?;
         {
@@ -8695,7 +8711,9 @@ impl Store {
             absent.remove(&format!("{ns}.{}", governance::TABLE));
         }
         let facts = facts_schema()?;
-        with_retries(|| Box::pin(self.ensure_table_in(&ns, FACTS, facts.clone(), &making))).await?;
+        let ensured =
+            with_retries(|| Box::pin(self.ensure_table_in(&ns, FACTS, facts.clone(), &making)));
+        missing::left_to_its_reader(ensured.await)?;
         with_retries(|| Box::pin(making.ended(self, &ns))).await
     }
 
@@ -9071,7 +9089,7 @@ impl Store {
         // A table that exists with every column (all but a scope's first request ever, or a new engine's): one
         // catalog call. Anything else goes the long way below, which creates, waits out a rewrite, and evolves.
         let ident = TableIdent::new(ns_ident.clone(), name.into());
-        match Box::pin(self.catalog().load_table(&ident)).await {
+        match Box::pin(self.loaded(ns, name)).await {
             Ok(t) => {
                 let current = t.metadata().current_schema();
                 let mut lacks = (schema.as_struct().fields().iter())
@@ -9084,8 +9102,9 @@ impl Store {
                 }
             }
             Err(e) => {
-                let e = anyhow::Error::from(e);
-                if is_transient(&e) {
+                // One whose metadata file is gone is never made anew: that would hide what was lost. Below, none is made
+                // where the catalog lists one either; here its caller is told why.
+                if is_transient(&e) || missing::is_missing(&e) {
                     return Err(e).with_context(|| format!("load {ns}.{name}"));
                 }
             }
@@ -12774,7 +12793,14 @@ impl Store {
         // `refresh` waits out a rewrite of the ledger.
         let loading = self.cache.loading(&format!("{SYSTEM_NS}.{LEDGER}"));
         let _turn = loading.lock().await;
-        refresh(&*self.catalog(), &self.cache, SYSTEM_NS, LEDGER).await
+        refresh(
+            &*self.catalog(),
+            &self.cache,
+            &self.dir.missing,
+            SYSTEM_NS,
+            LEDGER,
+        )
+        .await
     }
 
     /// Whether the catalog has a ledger (a fresh one has none until its first scope), or one being rewritten.
@@ -15897,7 +15923,7 @@ impl Store {
             return Ok(Some(e.snap.clone()));
         }
         let loading_at = Instant::now();
-        let snap = refresh(&*self.catalog(), &self.cache, ns, name).await?;
+        let snap = refresh(&*self.catalog(), &self.cache, &self.dir.missing, ns, name).await?;
         slow_table_read(
             &key,
             "read as it is now",
@@ -16101,8 +16127,9 @@ impl Store {
                     .unwrap()
                     .insert(format!("plan:{ns}"))
             {
-                let (catalog, plans, generations, cache) = (
+                let (catalog, dir, plans, generations, cache) = (
                     self.catalog(),
+                    self.dir.clone(),
                     self.plans.clone(),
                     self.plan_generation.clone(),
                     self.cache.clone(),
@@ -16111,7 +16138,8 @@ impl Store {
                 tokio::spawn(loads::later(async move {
                     let started = generations.lock().unwrap().get(&ns).copied();
                     let base = plans.lock().unwrap().get(&ns).cloned();
-                    match load_plan(&*catalog, &ns, base.as_ref(), "background").await {
+                    match load_plan(&*catalog, &dir.missing, &ns, base.as_ref(), "background").await
+                    {
                         Ok(plan) => {
                             let mut plans = plans.lock().unwrap();
                             // Not over a plan our own write made stale meanwhile.
@@ -16159,7 +16187,7 @@ impl Store {
             Some(_) => "hard: past the hard staleness limit",
         };
         let started = self.plan_generation.lock().unwrap().get(ns).copied();
-        let plan = load_plan(&*self.catalog(), ns, base.as_ref(), why).await?;
+        let plan = load_plan(&*self.catalog(), &self.dir.missing, ns, base.as_ref(), why).await?;
         crate::phases::mark("facts plan waited");
         {
             let mut plans = self.plans.lock().unwrap();
@@ -18904,9 +18932,7 @@ impl Store {
     }
 
     async fn table(&self, ns: &str, name: &str) -> Result<Table> {
-        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
-        self.catalog()
-            .load_table(&ident)
+        self.loaded(ns, name)
             .await
             .with_context(|| format!("load table {ns}.{name}"))
     }
@@ -20434,7 +20460,9 @@ async fn commit_tries(
     let load = || async { Ok(catalog.load_table(table.identifier()).await?) };
     let mut table = match on_conflict {
         // `table` may be a cached copy: as the catalog has it now.
-        OnConflict::Recommit => with_retries(load).await?,
+        OnConflict::Recommit => {
+            with_retries(|| missing::load(catalog, table.identifier(), false)).await?
+        }
         OnConflict::Fail => table.clone(),
     };
     for attempt in 0u32.. {
@@ -21495,12 +21523,18 @@ pub fn take_ledger_wait() -> Duration {
     Duration::from_micros(LEDGER_WAIT_MAX_US.swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
-async fn refresh(catalog: &dyn Catalog, cache: &Cache, ns: &str, name: &str) -> Result<Snapshot> {
+async fn refresh(
+    catalog: &dyn Catalog,
+    cache: &Cache,
+    missing: &missing::Missing,
+    ns: &str,
+    name: &str,
+) -> Result<Snapshot> {
     // Named in a memory jump's line while it loads: a cold table's decode is often what took the memory.
     let _running = running::running(format!("table load {ns}.{name}"));
     let waited = Instant::now();
     loop {
-        let load = || with_retries(|| refresh_once(catalog, cache, ns, name));
+        let load = || with_retries(|| refresh_once(catalog, cache, missing, ns, name));
         match with_reloads(load).await {
             Err(e)
                 if ns == SYSTEM_NS
@@ -21519,6 +21553,7 @@ async fn refresh(catalog: &dyn Catalog, cache: &Cache, ns: &str, name: &str) -> 
 async fn refresh_once(
     catalog: &dyn Catalog,
     cache: &Cache,
+    missing: &missing::Missing,
     ns: &str,
     name: &str,
 ) -> Result<Snapshot> {
@@ -21535,11 +21570,8 @@ async fn refresh_once(
     };
     let started_generation = generation_now();
     let began = Some(Instant::now());
-    let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
-    let table = catalog
-        .load_table(&ident)
-        .await
-        .with_context(|| format!("load table {key}"))?;
+    let table =
+        (missing.load(catalog, ns, name).await).with_context(|| format!("load table {key}"))?;
     if ns == SYSTEM_NS
         && name == LEDGER
         && table
@@ -21733,26 +21765,25 @@ fn in_order(
 /// metric's trigger (the part before any `:`).
 async fn load_plan(
     catalog: &dyn Catalog,
+    missing: &missing::Missing,
     ns: &str,
     base: Option<&Plan>,
     why: &str,
 ) -> Result<Plan> {
     // Named in a memory jump's line while it loads.
     let _running = running::running(format!("facts plan {ns} ({why})"));
-    with_reloads(|| with_retries(|| load_plan_once(catalog, ns, base, why))).await
+    with_reloads(|| with_retries(|| load_plan_once(catalog, missing, ns, base, why))).await
 }
 
 async fn load_plan_once(
     catalog: &dyn Catalog,
+    missing: &missing::Missing,
     ns: &str,
     base: Option<&Plan>,
     why: &str,
 ) -> Result<Plan> {
-    let ident = TableIdent::new(NamespaceIdent::new(ns.into()), FACTS.into());
     let t0 = Instant::now();
-    let table = catalog
-        .load_table(&ident)
-        .await
+    let table = (missing.load(catalog, ns, FACTS).await)
         .with_context(|| format!("load table {ns}.{FACTS}"))?;
     let loaded = t0.elapsed();
     let on = match base {

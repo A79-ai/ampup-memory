@@ -15811,3 +15811,135 @@ async fn a_delete_ends_with_nothing_of_the_org_left_whatever_is_made_or_lost_mea
     assert!(refused.contains("nothing of it was deleted"), "{refused}");
     assert!(files.iter().all(|p| p.exists()), "{files:?}");
 }
+
+/// A local directory where an org's table has lost its metadata file:
+/// - it opens, and the other org's memory is there;
+/// - the table is still the org's: a save that needs it is refused, and no empty table is made in its place;
+/// - with the file back, the org's memory is read without opening the directory again;
+/// - a delete of the org takes the table;
+/// - an entry of a table whose namespace is gone goes only where the directory says the org was deleted, and its files
+///   stay. For an org that is there, and for a system table, the directory doesn't open, and nothing is changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_table_is_never_made_anew_nor_dropped_for_an_org_that_is_there() {
+    let owner = Actor {
+        user: "owner@acme.com".into(),
+        superuser: true,
+        owner: true,
+        ..Default::default()
+    };
+    let apply = async |store: &Store, change: Value| {
+        let change = serde_json::from_value(change).unwrap();
+        memstore::people::directory::apply(store, &owner, &change).await
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let open = async || platform::local_dir(dir).await;
+    let on = |catalog| Store::new(catalog).with_index_base(dir.join("index").display().to_string());
+    let note = |org: &str, said: &str| {
+        let one = Episode::new("notes", format!("{said} note").as_bytes(), &["*"]);
+        let fact = Fact::new("alice", "said", said).from_episodes(&[&one]);
+        (Scope::org(org).unwrap(), one, fact)
+    };
+    let store = on(open().await.unwrap());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    for org in ["acme", "beta", "other"] {
+        let make = json!({"op": "create_org", "org": org, "admin": "alice@acme.com"});
+        apply(&store, make).await.unwrap();
+        let (scope, one, fact) = note(org, &format!("xq{org}"));
+        (store.commit(&scope, "alice", &[one], &[fact]).await).unwrap();
+    }
+    drop(store);
+    let metadata = |table: &str| -> Vec<PathBuf> {
+        let files = files_with_bytes(&dir.join("warehouse").join(table), b"");
+        let of = |p: &PathBuf| p.to_string_lossy().ends_with(".metadata.json");
+        files.into_iter().filter(of).collect()
+    };
+    let take = |table: &str| {
+        let files = metadata(table).into_iter();
+        let taken: Vec<_> = (files.map(|p| (p.clone(), std::fs::read(p).unwrap()))).collect();
+        assert!(!taken.is_empty());
+        taken
+            .iter()
+            .for_each(|(p, _)| std::fs::remove_file(p).unwrap());
+        taken
+    };
+    let put_back = |files: Vec<(PathBuf, Vec<u8>)>| {
+        files
+            .into_iter()
+            .for_each(|(p, b)| std::fs::write(p, b).unwrap());
+    };
+    let saved = || std::fs::read_to_string(dir.join("catalog.json")).unwrap();
+    let count = async |store: &Store, org: &str| {
+        let scope = Scope::org(org).unwrap();
+        store.current_episodes(&scope).await.map(|e| e.len())
+    };
+
+    for table in ["facts", "episodes", "episode_retractions"] {
+        let at = format!("memory_org_acme/{table}");
+        let lost = take(&at);
+        let store = on(open().await.unwrap());
+        assert_eq!(count(&store, "other").await.unwrap(), 1, "{table}");
+        let (scope, one, fact) = note("acme", "xqmeanwhile");
+        let refused = store.commit(&scope, "alice", &[one], &[fact]).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(
+            refused.contains(memstore::retry::TABLE_GONE),
+            "{table}: {refused}"
+        );
+        assert!(metadata(&at).is_empty(), "{table}");
+        put_back(lost);
+        assert_eq!(count(&store, "acme").await.unwrap(), 1, "{table}");
+    }
+
+    // A delete takes one that is lost.
+    take("memory_org_acme/facts");
+    let store = on(open().await.unwrap());
+    let gone = json!({"op": "delete_org", "org": "acme", "confirm": "acme"});
+    apply(&store, gone).await.unwrap();
+    assert!(!saved().contains("memory_org_acme"));
+    drop(store);
+
+    // A namespace gone from catalog.json, with its tables still there.
+    let before = saved();
+    let without = |org: &str, table: &str| {
+        let ns = json!([format!("memory_org_{org}")]);
+        let mut all: Value = serde_json::from_str(&before).unwrap();
+        let spaces = all["namespaces"].as_array_mut().unwrap();
+        spaces.retain(|n| n[0] != ns);
+        let tables = all["tables"].as_array_mut().unwrap();
+        tables.retain(|t| t["namespace"] != ns);
+        let at = format!(
+            "file://{}/warehouse/{table}/metadata/00000-a.metadata.json",
+            dir.canonicalize().unwrap().display()
+        );
+        tables.push(json!({"namespace": ns, "name": "facts", "metadata_location": at}));
+        std::fs::write(dir.join("catalog.json"), all.to_string()).unwrap();
+    };
+    let left = dir.join("warehouse/memory_org_acme/facts/data/left.parquet");
+    std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+    std::fs::write(&left, "xqleft").unwrap();
+    without("acme", "memory_org_acme/facts");
+    let store = on(open().await.unwrap());
+    assert!(!saved().contains("memory_org_acme"));
+    assert!(left.exists());
+    assert_eq!(count(&store, "beta").await.unwrap(), 1);
+    drop(store);
+
+    without("beta", "memory_org_beta/facts");
+    let written = saved();
+    let stops = format!("{:#}", open().await.unwrap_err());
+    assert!(
+        stops.contains("memory_org_beta.facts can't be opened"),
+        "{stops}"
+    );
+    assert_eq!(saved(), written);
+
+    std::fs::write(dir.join("catalog.json"), &before).unwrap();
+    take("memory_system/directory");
+    let stops = format!("{:#}", open().await.unwrap_err());
+    assert!(
+        stops.contains("memory_system.directory can't be opened"),
+        "{stops}"
+    );
+    assert_eq!(saved(), before);
+}
