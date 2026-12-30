@@ -931,14 +931,23 @@ async fn decisions(
                 .iter()
                 .all(|e| eps.get(e.as_str()).is_some_and(decided) || vis.can_see_episode(e, reader))
     };
-    // A suggestion about a person's notes goes with any of them they forgot, for every reader and every action.
-    let own: Vec<(&str, Value)> = (records.iter())
-        .filter(|e| key_of(e).starts_with(crate::dream_notes::OWN))
-        .map(|e| (e.episode_id.as_str(), json_of(&e.episode_id)))
-        .filter(|(_, b)| !b.is_null())
-        .collect();
+    // A suggestion about a person's notes goes with any of them they forgot, for every reader and every action, and a
+    // change to a task note with what it quotes.
+    let under = |prefix: &str| -> Vec<(&str, Value)> {
+        (records.iter())
+            .filter(|e| key_of(e).starts_with(prefix))
+            .map(|e| (e.episode_id.as_str(), json_of(&e.episode_id)))
+            .filter(|(_, b)| !b.is_null())
+            .collect()
+    };
+    let (own, task) = (
+        under(crate::dream_notes::OWN),
+        under(crate::dream_notes::TASK),
+    );
     let own = own.iter().map(|(id, b)| (*id, b));
-    let gone_notes = crate::dream_notes::resting_on_gone(store, scope, &vis, own).await?;
+    let task = task.iter().map(|(id, b)| (*id, b));
+    let mut gone_notes = crate::dream_notes::resting_on_gone(store, scope, &vis, own).await?;
+    gone_notes.extend(crate::dream_notes::changes_on_gone(store, scope, &vis, task).await?);
     let mut out = vec![];
     for e in records {
         if gone_notes.contains(&e.episode_id) {

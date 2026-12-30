@@ -2362,6 +2362,60 @@ impl Reviewed {
         (id, written)
     }
 
+    /// Keeps the team's task note `key`, one version of each of `texts`: their ids.
+    async fn task_note<const N: usize>(&self, key: &str, texts: [&str; N]) -> [String; N] {
+        let doc = format!("advice/team/{key}");
+        let versions = texts.map(|t| crate::advice_versions::doc(&doc, t));
+        for v in &versions {
+            let v = std::slice::from_ref(v);
+            self.store.commit(&self.acme, "test", v, &[]).await.unwrap();
+        }
+        versions.map(|v| v.episode_id)
+    }
+
+    /// A rule of the team's.
+    async fn rule(&self, text: &str) -> String {
+        let e = Episode::sourced(
+            "mcp:remember_memory:memstore:shared",
+            text.as_bytes(),
+            &["*"],
+        );
+        let made = std::slice::from_ref(&e);
+        self.store
+            .commit(&self.acme, "server", made, &[])
+            .await
+            .unwrap();
+        e.episode_id
+    }
+
+    /// Records a change to a task note as the dream's step does: made from version `from`, whose words are `before`, and
+    /// where it is applied, `to` the one it wrote. `named`: what its item is against, as the record says it.
+    async fn change(&self, from: &str, to: Option<&str>, before: &str, named: Value) -> String {
+        let key = format!("dream/notes/task/team/x/{from}/clash");
+        let mut item = json!({"item": "two", "kind": "rule", "text": before, "why": ""});
+        let fields = named.as_object().unwrap().clone();
+        item.as_object_mut().unwrap().extend(fields);
+        let body = json!({
+            "kind": "task", "audience": "*", "at": memstore::now_micros(), "key": "team/x", "from": from, "to": to,
+            "before": before, "after": "", "items": [item], "doc": key,
+        });
+        let acl = if to.is_some() {
+            "*"
+        } else {
+            memstore::dream::WAITING_ACL
+        };
+        let source = memstore::NOTE_REVIEW_SOURCE;
+        let e = Episode::sourced(source, body.to_string().as_bytes(), &[acl])
+            .without_text_index()
+            .version_of(&key);
+        let made = std::slice::from_ref(&e);
+        self.store
+            .commit(&self.acme, "server", made, &[])
+            .await
+            .unwrap();
+        e.episode_id
+    }
+
     async fn act(&self, person: &str, op: &str, id: &str) -> u16 {
         let req = json!({"op": format!("{op}_dream_decision"), "org": "acme", "id": id});
         post(&format!("{}/admin", self.s), &self.key(person), &req)
@@ -2457,8 +2511,9 @@ fn tests_ask(more: &str) {
 
 /// The dream suggests changes to a person's notes, quoting them, and one they apply writes their words into another note.
 /// A note they forget is in none of that any more, whatever became of the suggestion, however far the forget came, and
-/// whatever they do in Review meanwhile. One that only aged out takes the suggestions with it and nothing they kept. And
-/// forgetting a person takes the suggestions made to them.
+/// whatever they do in Review meanwhile. One that only aged out takes the suggestions with it and nothing they kept. So
+/// with a team task note, or a rule, and the changes to task notes that quote it. And forgetting a person takes the
+/// suggestions made to them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_note_is_not_kept_or_given_back_by_a_suggestion_about_it() {
     if !crate::own_process(
@@ -2620,12 +2675,76 @@ async fn a_forgotten_note_is_not_kept_or_given_back_by_a_suggestion_about_it() {
             .all(|id| !now.contains_key(*id))
     );
 
+    // A change to a team task note quotes it, and the rule it names: gone with either, whoever deleted it. Not with a rule
+    // the dream replaced, nor where the note has a newer version.
+    let gone_rule = r.rule("rules zqpa").await;
+    let back_rule = r.rule("rules zqpb").await;
+    let replaced = r.rule("rules zqpc").await;
+    r.rule("rules zqpd").await;
+    let named = |id: &str| json!({"with": "a rule", "rule": id});
+    let own = json!({"with": "of the note", "rule": null});
+    let (mut lost, mut kept) = (vec![], vec![]);
+    let [v] = r.task_note("na", ["task zqna"]).await;
+    lost.push(r.change(&v, None, "task zqna", own.clone()).await);
+    let [w, wrote] = r.task_note("nb", ["task zqnb", "less zqnb"]).await;
+    lost.push(r.change(&w, Some(&wrote), "task zqnb", own.clone()).await);
+    for (key, words, by) in [
+        ("nc", "task zqnc", named(&gone_rule)),
+        ("nd", "task zqnd", named(&back_rule)),
+        // As one recorded before it named the rule's id.
+        ("ne", "task zqne", json!({"with": "rules zqgone"})),
+    ] {
+        let [v] = r.task_note(key, [words]).await;
+        lost.push(r.change(&v, None, words, by).await);
+    }
+    for (key, words, by) in [
+        ("nf", "task zqnf", named(&replaced)),
+        ("ng", "task zqng", json!({"with": "rules  zqpd"})),
+        (
+            "nh",
+            "task zqnh of  the note",
+            json!({"with": "of the note"}),
+        ),
+    ] {
+        let [v, _] = r.task_note(key, [words, "newer"]).await;
+        kept.push(r.change(&v, None, words, by).await);
+    }
+    for id in lost.iter().chain(&kept) {
+        eventually!("not in Review", {
+            (r.lists("alice", id).await || *id == lost[4], id.clone())
+        });
+    }
+    let targets = [v, wrote, gone_rule].map(AclTarget::Episode);
+    let deleted = r.store.retract_all(&r.acme, "admin", &targets).await;
+    assert_eq!(deleted.unwrap().len(), 3);
+    for (id, by) in [
+        (back_rule, "alice@acme.com"),
+        (replaced, memstore::dream_rules::ACTOR),
+    ] {
+        let no_one = [memstore::FORGOTTEN.to_string()];
+        let rule = AclTarget::Episode(id);
+        let hid = r.store.change_acl(&r.acme, by, &rule, &no_one).await;
+        hid.unwrap();
+    }
+    for id in &lost {
+        r.gone_from_review("alice", id).await;
+        assert_ne!(r.act("alice", "apply", id).await, 200);
+    }
+    r.night().await;
+    let now = r.store.current_episodes(&r.acme).await.unwrap();
+    assert!(!lost.iter().any(|id| now.contains_key(id)));
+    for id in &kept {
+        assert!(now.contains_key(id) && r.lists("alice", id).await);
+    }
+
     // A purge deletes every suggestion about a forgotten note, and what each wrote (its last letter an m or an n). Not what
     // a refused commit put, which no reader sees.
     let operator = |op: &str| json!({"op": op, "org": "acme", "user": "bob@acme.com"});
     crate::put_long_ago(r.dir.path());
     admin(&r.s, json!({"op": "purge_retracted", "org": "acme"})).await;
-    for t in ["zqam", "zqbm", "zqbn", "zqem", "zqka", "zqkn", "zqko"] {
+    for t in [
+        "zqam", "zqbm", "zqbn", "zqem", "zqka", "zqkn", "zqko", "zqna",
+    ] {
         assert_eq!(files_with(r.dir.path(), t), Vec::<PathBuf>::new(), "{t}");
     }
     assert!(
