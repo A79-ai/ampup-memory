@@ -49,7 +49,11 @@ pub fn by<F: Future>(caller: &'static str, fut: F) -> impl Future<Output = F::Ou
     // Its model calls outside a named unit of work are traced in rounds ([`crate::genai_trace::rounds`]), which boxes
     // `fut` now. Not an `async fn`: that would carry `fut` unboxed until its first poll and box it on that poll's
     // stack, copies of it and all.
-    CALLER.scope(caller, crate::genai_trace::rounds(fut))
+    // Watched for a round that stops getting on ([`crate::loops`]).
+    CALLER.scope(
+        caller,
+        crate::loops::watched(caller, crate::genai_trace::rounds(fut)),
+    )
 }
 
 /// `fut`, its catalog loads counted as [`caller`]'s (read now, before it is spawned) but made in the background:
@@ -215,6 +219,7 @@ type Key = (&'static str, String, String);
 static COUNTS: LazyLock<Mutex<HashMap<Key, u64>>> = LazyLock::new(Default::default);
 
 fn count(table: &TableIdent) {
+    crate::loops::moved();
     let ns = table.namespace().to_url_string();
     *COUNTS
         .lock()
@@ -473,7 +478,9 @@ async fn paced<T>(
                     "no turn at the ledger came up in time",
                 ));
             }
+            crate::loops::moved();
             let r = update.await;
+            crate::loops::moved();
             update_throttled(table, &r);
             r
         })

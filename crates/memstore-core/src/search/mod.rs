@@ -2633,7 +2633,7 @@ where
     let mut attempt = 0;
     loop {
         crate::silence::step(what);
-        match write().await {
+        match crate::loops::index_work(write()).await {
             Ok(v) => return Ok(v),
             Err(e) if attempt < retries && transient(&e) => {
                 attempt += 1;

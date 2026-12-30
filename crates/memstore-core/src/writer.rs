@@ -802,6 +802,8 @@ impl Turn {
                 keep(&turn.lease);
                 anyhow::bail!("timed out waiting for task lease");
             }
+            // It ends at its deadline: a night's may be hours away.
+            crate::loops::moved();
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         keep(&turn.lease);

@@ -2057,6 +2057,7 @@ impl Extractor {
     ) -> Result<(reqwest::StatusCode, String)> {
         let req = self.signed(self.post(url, body, key)).await?;
         let down = |e: reqwest::Error| anyhow::Error::new(e).context(format!("POST {url}"));
+        crate::loops::moved();
         let res = match HTTP
             .execute(req.try_clone().expect("a string body clones"))
             .await
@@ -2069,6 +2070,7 @@ impl Extractor {
             // stopping as if the API were down (one compile batch was reset every time it was sent).
             Err(_) => {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                crate::loops::moved();
                 match HTTP.execute(req).await {
                     Ok(r) => r,
                     Err(e) if e.is_connect() || e.is_timeout() => return Err(down(e)),
@@ -2087,6 +2089,7 @@ impl Extractor {
             (429, Some(wait)) => {
                 MODEL_CALLS.with_label_values(&["rate_limited"]).inc();
                 tokio::time::sleep(wait).await;
+                crate::loops::moved();
                 let again = self.signed(self.post(url, body, key)).await?;
                 HTTP.execute(again).await.map_err(down)?
             }
@@ -2097,6 +2100,7 @@ impl Extractor {
             MODEL_CALLS.with_label_values(&["ok"]).inc();
         }
         let text = res.text().await?;
+        crate::loops::moved();
         Ok((status, text))
     }
 

@@ -354,6 +354,10 @@ ledger last. A backup holds what was deleted after it: apply forgets and deletes
   above 900, or on any rise of the second.
   `memstore_side_writes_given_up_total` (by `table`): writes of usage totals, traces, scores and advice scripts given up
   after 5 seconds because the directory couldn't be read or their org was being cleared.
+  `memstore_background_silent_seconds` (by `loop`: how long that background loop's round under way has shown no sign of
+  life, 0 while it waits for its next) and `memstore_background_stuck_total`: at an hour the log says which loop, and
+  what it was working on, and a worker stops with an error, to be started again. It goes on from what is committed.
+  Any other server only says so. Alert on the first above 1800, or on any rise of the second.
   Where the time goes, by stage only: `memstore_search_stage_seconds` (stages overlap, so they don't add up to a
   search's time) and `memstore_write_stage_seconds`; `memstore_search_rows_read_total` (index rows searches read from
   storage) and `memstore_write_searchable_seconds` (from a commit to the first state reads are served from that holds

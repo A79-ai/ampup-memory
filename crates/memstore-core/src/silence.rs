@@ -65,11 +65,13 @@ tokio::task_local! {
 
 /// The watched work this task does (if any) got on.
 pub fn moved() {
+    crate::loops::moved();
     let _ = SEEN.try_with(|s| s.0.lock().unwrap().0 = Instant::now());
 }
 
 /// [`moved`], to the step `what`.
 pub fn step(what: &str) {
+    crate::loops::step(what);
     let _ = SEEN.try_with(|s| *s.0.lock().unwrap() = (Instant::now(), what.to_string()));
 }
 
@@ -139,6 +141,8 @@ pub async fn watched<T>(part: &'static str, work: impl Future<Output = T>) -> Re
             (requests, requested) = (now, Instant::now());
         }
         looked = Instant::now();
+        // Watched here, by what this work alone shows: the loop it is part of isn't stuck meanwhile.
+        crate::loops::moved();
         let (moved, at) = seen.0.lock().unwrap().clone();
         let silent = moved.max(requested).elapsed();
         SILENT

@@ -483,6 +483,7 @@ async fn turn() -> Turn {
     let permit = STORAGE_REQUESTS.acquire().await.unwrap();
     *HOLDERS.lock().unwrap().entry(who).or_default() += 1;
     waited_turn(who, asked.elapsed());
+    crate::loops::moved();
     Turn {
         _permit: permit,
         _of_loops: of_loops,

@@ -41,6 +41,7 @@ pub mod late;
 pub mod limits;
 pub mod loads;
 pub mod log_org;
+pub mod loops;
 pub mod metrics;
 pub mod missing;
 pub mod offboard;
@@ -7560,6 +7561,8 @@ type Arrived<'a> = (&'a str, String, &'a [Episode], &'a Arrival);
 struct Group {
     queue: Vec<PendingCommit>,
     leading: bool,
+    /// Of the leader's commits, for the background loops that wait for them.
+    signs: loops::Signs,
 }
 
 /// Where a group commit's time went ([`Store::commit_batch`]): the tables' appends (all, then the slowest scope's
@@ -10419,7 +10422,7 @@ impl Store {
         // A turn let go meanwhile takes no more: refused as by its fence, before anything is written.
         let under: Option<Vec<_>> = self.turns.iter().map(|t| t.begin()).collect();
         let under = under.ok_or(Fenced)?;
-        let lead = {
+        let (lead, signs) = {
             let mut g = self.group.lock().unwrap();
             g.queue.push(PendingCommit {
                 scope: scope.clone(),
@@ -10446,16 +10449,18 @@ impl Store {
                 arrived,
                 began: self.place(),
             });
-            !std::mem::replace(&mut g.leading, true)
+            (!std::mem::replace(&mut g.leading, true), g.signs.clone())
         };
         if lead {
             // In a task of its own: the commits it takes on must land even if this caller goes away. Unfenced:
             // it writes other callers' commits too, each checked against its own fence.
             let mut store = self.clone();
             store.fence = None;
-            tokio::spawn(async move { store.lead_commits().await });
+            let signs = signs.clone();
+            tokio::spawn(async move { signs.of(store.lead_commits()).await });
         }
-        let committed = wait
+        let committed = signs
+            .heard(wait)
             .await
             .map_err(|_| anyhow::anyhow!("the group-commit leader stopped"))
             .inspect(|_| crate::phases::mark("commit: landed"))?
@@ -12750,12 +12755,12 @@ impl Store {
                     self.clone(),
                     [(commit_id.to_string(), Arc::<[Episode]>::from(episodes))],
                 );
-                let taken = tokio::spawn(async move {
+                let taken = tokio::spawn(loops::carry(async move {
                     // Whatever is committed so writes rows in one of these.
                     let tables = [EPISODES, QA_LOG, FEEDBACK, QUOTES, RETRACTIONS];
                     let had = usize::from(commits[0].1.is_empty());
                     Box::pin(store.take_back_commits(&ns, &commits, &tables[had..])).await;
-                });
+                }));
                 let _ = taken.await;
                 return Err(retry::heard(anyhow::anyhow!(why)));
             }
@@ -15094,13 +15099,13 @@ impl Store {
         );
         let key = key.clone();
         let running = running::running(format!("visibility build {} {}", key.0, key.1));
-        let build = async move {
+        let build = loops::carry(async move {
             let _building = (held, building, side, running);
             let pinned = pinned.as_ref().map(|(p, h)| (p.as_str(), h.as_slice()));
             store
                 .view_built(&branch, pinned, key, tables, stamp, read_at)
                 .await
-        };
+        });
         match VIS_BACKGROUND.try_with(|_| ()).is_ok() {
             true => tokio::spawn(VIS_BACKGROUND.scope((), build))
                 .await
@@ -20747,6 +20752,8 @@ pub async fn append_together(
     struct Group {
         waiting: Mutex<Vec<Waiting>>,
         turn: Arc<tokio::sync::Mutex<()>>,
+        /// Of the commits made in turn, for the background loops that wait for them.
+        signs: loops::Signs,
     }
     static GROUPS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Group>>>> =
         std::sync::LazyLock::new(Default::default);
@@ -20780,6 +20787,7 @@ pub async fn append_together(
     let (tx, rx) = tokio::sync::oneshot::channel();
     group.waiting.lock().unwrap().push((written, tx));
     let table = table.clone();
+    let signs = group.signs.clone();
     // On a task of its own, which answers every caller it carries; this caller is answered by whichever turn takes
     // its files, possibly an earlier one than its own task's.
     tokio::spawn(async move {
@@ -20790,13 +20798,16 @@ pub async fn append_together(
             return;
         }
         let (parts, heard): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-        let done = commit_files(&*catalog, &table, parts, OnConflict::Recommit).await;
+        let made = commit_files(&*catalog, &table, parts, OnConflict::Recommit);
+        let done = group.signs.of(made).await;
         let done = done.map(|_| ()).map_err(|e| format!("{e:#}"));
         for tx in heard {
             let _ = tx.send(done.clone());
         }
     });
-    rx.await
+    signs
+        .heard(rx)
+        .await
         .map_err(|_| anyhow::anyhow!("the commit carrying these rows stopped before it ended"))?
         .map_err(|e| retry::heard(anyhow::Error::msg(e)))
 }

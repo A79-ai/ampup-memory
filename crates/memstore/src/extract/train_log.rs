@@ -848,6 +848,8 @@ impl Markers {
                 self.listing = None;
                 continue;
             };
+            // Many are looked at without a read of their own.
+            crate::loops::moved();
             if !e.metadata().is_file() {
                 continue;
             }
