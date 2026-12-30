@@ -2487,12 +2487,14 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
                 "hal" => format!("group:{hal_club}"),
                 n => format!("user:{}", id(n)),
             };
-            Episode::new(&format!("{}:note", tag(n)), b"a note", &[acl.as_str()])
+            // Its own text: an episode's id is its text's, so notes that read the same would be one, with one ACL.
+            let text = format!("a note for {n} in {run}");
+            Episode::new(&format!("{}:note", tag(n)), text.as_bytes(), &[&acl])
         })
         .collect();
     store.commit(&scope, "test", &notes, &[]).await.unwrap();
     let bearer = |n: &str| id_token(&issuer, &id(n));
-    let note = json!({"source": format!("{}:note", tag("ivy")), "body": "a note", "mine": true});
+    let note = json!({"source": format!("{}:note", tag("ivy")), "body": format!("a note for ivy in {run}"), "mine": true});
     let (status, text) = post(&format!("{a}/remember{sel}"), &bearer("ivy"), &note).await;
     assert_eq!(status, 200, "ivy's note not written: {text}");
     let ivys = serde_json::from_str::<Value>(&text).unwrap()["episode_id"].clone();
