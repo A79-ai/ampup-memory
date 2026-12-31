@@ -306,6 +306,26 @@ fn left_out(paragraphs: Vec<String>) -> Vec<String> {
             Some("User") => injected_at(body),
             _ => None,
         };
+        // A handoff some other tool printed (a shell that ran `ampup-memory-client resume`): the session it resumes
+        // is kept by the memory already, so from its first line on it is a reference here too.
+        let resumed_at = turn
+            .filter(|t| t.starts_with("Result of ") || t.starts_with("Error from "))
+            .filter(|t| !memory_result(t))
+            .and_then(|_| body.find(RESUMED))
+            .map(|at| body[..at].rfind('\n').map_or(0, |n| n + 1));
+        if let (Some(t), Some(at)) = (turn, resumed_at) {
+            let (before, handoff) = body.split_at(at);
+            let head = if before.trim().is_empty() {
+                t.to_string()
+            } else {
+                out.push(format!("{line}\n{}", before.trim_end()));
+                format!("{t} (continued)")
+            };
+            let mut named = Named::default();
+            named.add(handoff);
+            open = Some((head, t.to_string(), ANSWER, named));
+            continue;
+        }
         // A call that writes or forgets a note, or a typed remember or forget: what its words stand as.
         let words = turn.and_then(|t| match t {
             "User" => typed_note_words(body).map(|(_, what)| what),

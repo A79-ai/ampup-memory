@@ -6381,7 +6381,15 @@ pub async fn outcome(session: Option<&str>, args: &[String]) -> Result<()> {
 /// What a hook saw of its harness session (its transcript's path, where it runs and in which agent), kept for the
 /// commands that get no hook input ([`checkpoint`]).
 fn keep_where(input: &Value, harness: Harness) {
-    let (Some(m), Some(t)) = (marker("where", session_of(input)), transcript_of(input)) else {
+    let Some(m) = marker("where", session_of(input)) else {
+        return;
+    };
+    // A session that isn't remembered leaves nothing a later command would send from.
+    if !crate::settings::CAPTURE.get() {
+        let _ = std::fs::remove_file(m);
+        return;
+    }
+    let Some(t) = transcript_of(input) else {
         return;
     };
     let v = json!({"session_id": session_of(input), "transcript_path": t, "cwd": cwd_of(input),
@@ -6392,7 +6400,8 @@ fn keep_where(input: &Value, harness: Harness) {
 /// `ampup-memory-client hook checkpoint` (`/ampup-memory:checkpoint`): sends the session's transcript to the memory
 /// now, so another agent resumes it from here ([`resume`]), and says in a line how far the memory has it. The hooks
 /// send it after each turn by themselves; this is for the middle of one, or to be sure. The command gets no hook
-/// input, so the session is the one named, else `CLAUDE_CODE_SESSION_ID`'s, else the one a hook last ran in.
+/// input, so the session is the one named, else `CLAUDE_CODE_SESSION_ID`'s, else the one a hook last ran in in this directory. Nothing is
+/// sent where sessions aren't remembered (`AMPUP_MEMORY_CAPTURE=off`).
 pub async fn checkpoint(session: Option<&str>) -> Result<()> {
     let named = session
         .map(str::to_string)
@@ -6402,11 +6411,19 @@ pub async fn checkpoint(session: Option<&str>) -> Result<()> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         });
+    if !crate::settings::CAPTURE.get() {
+        println!(
+            "AmpUp Memory: nothing checkpointed: sessions aren't remembered here (AMPUP_MEMORY_CAPTURE=off)."
+        );
+        return Ok(());
+    }
     let read = |p: &Path| {
         std::fs::read_to_string(p)
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
     };
+    // With no session named, only one that ran in this directory: never another project's.
+    let here = std::env::current_dir().ok();
     let saw = match &named {
         Some(s) => marker("where", s.trim()).and_then(|m| read(&m)),
         None => {
@@ -6421,6 +6438,9 @@ pub async fn checkpoint(session: Option<&str>) -> Result<()> {
                 else {
                     continue;
                 };
+                if here.as_deref() != v["cwd"].as_str().map(Path::new) {
+                    continue;
+                }
                 if newest.as_ref().is_none_or(|(t, _)| when > *t) {
                     newest = Some((when, v));
                 }
