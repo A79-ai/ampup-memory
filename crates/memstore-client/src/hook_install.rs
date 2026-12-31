@@ -909,7 +909,7 @@ pub fn codex_hooks_run() -> Option<bool> {
     let ours = codex_hooks();
     let start =
         |(event, trust): &(String, Option<bool>)| event == "SessionStart" && *trust == Some(true);
-    (!ours.is_empty()).then(|| ours.iter().any(start) && !codex_hooks_off())
+    (!ours.is_empty()).then(|| ours.iter().any(start) && !codex_hooks_off() && !codex_plugin_gone())
 }
 
 /// Codex's own switch for every hook (`[features] hooks = false`).
@@ -941,15 +941,13 @@ pub fn codex_plugin_without_hooks() -> bool {
         && [BY_PLUGIN, BY_PERSON].contains(&plugin_hooks().as_str())
 }
 
-/// Who put our hooks in `~/.codex/hooks.json`, where our Codex plugin has to know: [`BY_PLUGIN`], [`WITH_PLUGIN`] or
-/// [`BY_PERSON`]; no file, an install by hand or none.
+/// Who put our hooks in `~/.codex/hooks.json`, where our Codex plugin has to know: [`BY_PLUGIN`] or [`BY_PERSON`]; no
+/// file, an install by hand or none.
 fn plugin_hooks_file() -> PathBuf {
     crate::client::config_dir().join("hooks/codex-plugin")
 }
-/// The plugin set them up: they go when it does.
+/// The plugin set them up: they do nothing without it.
 const BY_PLUGIN: &str = "set up";
-/// They went with the plugin: set up again if it comes back.
-const WITH_PLUGIN: &str = "removed with the plugin";
 /// The person took them out: the plugin leaves them out.
 const BY_PERSON: &str = "uninstalled";
 
@@ -997,27 +995,10 @@ pub fn set_up_codex_plugin_hooks() -> Result<()> {
     note_plugin_hooks(BY_PLUGIN)
 }
 
-/// Whether the plugin that set up Codex's hooks is gone (or off): they do nothing from then on, and the next session's
-/// start (`start`) takes them out of `~/.codex/hooks.json`.
-pub fn codex_plugin_gone(start: bool) -> bool {
-    if ![BY_PLUGIN, WITH_PLUGIN].contains(&plugin_hooks().as_str())
-        || codex_plugin_on() != Some(false)
-    {
-        return false;
-    }
-    if start && let Err(e) = remove_codex_plugin_hooks() {
-        eprintln!("ampup-memory-client: Codex's hooks weren't taken out: {e:#}");
-    }
-    true
-}
-
-fn remove_codex_plugin_hooks() -> Result<()> {
-    let path = home()?.join(".codex/hooks.json");
-    let mut doc = read_json(&path)?;
-    set_hooks(&mut doc, &[], &path)?;
-    write(&path, &format!("{doc:#}\n"), false, false)?;
-    let _ = std::fs::remove_file(crate::hook::ran_marker(Harness::Codex));
-    note_plugin_hooks(WITH_PLUGIN)
+/// Whether the plugin that set up Codex's hooks is gone (or off): they do nothing then. They stay in
+/// `~/.codex/hooks.json`: taken out, another tool's hook after them would move up a place and lose its trust.
+pub fn codex_plugin_gone() -> bool {
+    plugin_hooks() == BY_PLUGIN && codex_plugin_on() == Some(false)
 }
 
 /// How the agent reaches the memory's MCP server.

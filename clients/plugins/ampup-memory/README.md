@@ -236,9 +236,10 @@ codex plugin marketplace add A79-ai/ampup-memory  # .agents/plugins/marketplace.
 codex plugin add ampup-memory@ampup-memory
 ```
 
-Open Codex: it asks whether to sign in to AmpUp Memory, and your browser opens the page (or ask Codex to sign you in, or
-run `~/.local/bin/ampup-memory-client join <server>`). Open it again and it says hooks need review: choose **Trust all and
-continue** (or `/hooks`; in its app, **Settings → Hooks**). From then on each conversation is kept whole, gets advice at its
+Open Codex: it asks whether to sign in to AmpUp Memory, and your browser opens the page. In several orgs or in none yet, or
+to be asked again the same day, run `~/.local/bin/ampup-memory-client join <server> --org <org>` in a terminal instead. Open
+Codex again and it says hooks need review: choose **Review hooks** (or `/hooks`; in its app, **Settings → Hooks**) and trust
+AmpUp Memory's. From then on each conversation is kept whole, gets advice at its
 first prompt, and is rated with a typed `+` or `-`. Until you trust them the agent opens and ends each session itself, and
 keeps only its own short summary.
 
@@ -251,7 +252,8 @@ stop them until you trusted them again, while in `hooks.json` one trust lasts ac
   it again. Codex and `ampup-memory-client doctor` say so.
 - With OpenAI's connector to AmpUp Memory on in Codex too, a conversation is still one session, kept whole by the hooks.
   With the connector alone, only what the agent writes of it is kept: no hook runs.
-- Remove the plugin (or turn it off) and the hooks do nothing, and the next session takes them out.
+- Remove the plugin (or turn it off) and the hooks do nothing. They stay in `hooks.json`, as taking them out would move
+  another tool's hooks after them, which you'd then have to trust again.
 - `ampup-memory-client hooks uninstall --harness codex` takes them out and keeps them out; `hooks install` puts them back.
 
 ## In ChatGPT

@@ -4793,8 +4793,10 @@ pub async fn starting(
     Some(LOCKS[(h.finish() % 64) as usize].lock().await)
 }
 
-/// The harness of a session Codex's agent opened through OpenAI's connector, not Codex's hooks (`codex`).
+/// The harness of a session Codex's agent opened itself, through OpenAI's connector or not, never its hooks (`codex`:
+/// [`codex_hooks_ran`] reads that as the hooks running).
 pub const CONNECTOR: &str = "codex:connector";
+pub const AGENT: &str = "codex:agent";
 
 /// Whether Codex's hooks have a session of `who`'s open in conversation `thread`.
 pub async fn hooks_have(
@@ -4805,15 +4807,18 @@ pub async fn hooks_have(
 ) -> Result<bool> {
     let (open, _) = open_in_thread(store, scope, who, &json!({"thread": thread})).await?;
     let harness = open.and_then(|l| l.session?.harness);
-    Ok(harness.is_some_and(|h| *h != *CONNECTOR && h.split(':').next() == Some("codex")))
+    Ok(harness.is_some_and(|h| {
+        ![CONNECTOR, AGENT].contains(&h.as_ref()) && h.split(':').next() == Some("codex")
+    }))
 }
 
-/// Open session `l` as a start with `args` finds it: one the agent opened through the connector ([`CONNECTOR`]) before
-/// Codex's hooks started is the hooks' from their start on ([`hooks_have`]).
+/// Open session `l` as a start with `args` finds it: one Codex's agent opened ([`CONNECTOR`], [`AGENT`]) before its
+/// hooks started is the hooks' from their start on ([`hooks_have`]).
 pub fn taken_by_hooks(store: &Store, scope: &Scope, mut l: Logged, args: &Value) -> Logged {
+    let agents = |h: &str| [CONNECTOR, AGENT].contains(&h);
     let by = text(args, "harness").map(|h| head(h, 40));
-    if let (Some(by), Some(s)) = (by.filter(|h| h != CONNECTOR), l.session.as_mut())
-        && s.harness.as_deref() == Some(CONNECTOR)
+    if let (Some(by), Some(s)) = (by.filter(|h| !agents(h)), l.session.as_mut())
+        && s.harness.as_deref().is_some_and(agents)
     {
         s.harness = Some(by.into());
         let actor = l.asker.clone();
