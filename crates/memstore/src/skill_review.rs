@@ -2037,13 +2037,8 @@ impl HeldImported {
 
 /// Every version of document `key`, whoever may read it, newest first.
 fn versions_of(session: &Session, key: &str) -> Vec<String> {
-    session
-        .vis()
-        .document_versions(key)
-        .into_iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, ids)| ids.into_iter().map(str::to_string).collect())
-        .unwrap_or_default()
+    let ids = session.vis().versions_of(key);
+    ids.map(str::to_string).collect()
 }
 
 /// Of the imported skills of one name `who` reads, one: their own first ([`own_key`]), then one kept under
@@ -2463,13 +2458,8 @@ pub async fn retire_copy(store: &Store, scope: &Scope, by: &str, t: &Twins) -> R
     let session = store.pin(scope, crate::MAIN).await?;
     let versions: Vec<crate::AclTarget> = session
         .vis()
-        .document_versions(&t.imported.key)
-        .into_iter()
-        .filter(|(k, _)| *k == t.imported.key)
-        .flat_map(|(_, ids)| {
-            ids.into_iter()
-                .map(|i| crate::AclTarget::Episode(i.to_string()))
-        })
+        .versions_of(&t.imported.key)
+        .map(|i| crate::AclTarget::Episode(i.to_string()))
         .collect();
     let retracted = store.retract_all(scope, by, &versions).await?;
     crate::kept_answers::changed(

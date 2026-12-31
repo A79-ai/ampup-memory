@@ -3523,12 +3523,7 @@ pub async fn repo_seed_leftovers(
         };
         for k in map.seeded.keys() {
             let key = space.note(k);
-            let ids: Vec<String> = vis
-                .document_versions(&key)
-                .into_iter()
-                .find(|(d, _)| *d == key)
-                .map(|(_, ids)| ids.into_iter().map(str::to_string).collect())
-                .unwrap_or_default();
+            let ids: Vec<String> = vis.versions_of(&key).map(str::to_string).collect();
             if !ids.is_empty() {
                 notes += 1;
                 versions.extend(ids);
