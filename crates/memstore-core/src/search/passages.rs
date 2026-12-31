@@ -1508,6 +1508,8 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
                 .collect();
             batches.push(to_batch(part, vecs)?);
         }
+        // Reading and embedding take long: asked again right before the write.
+        search::dropping::may_write(store, scope).await?;
         append(&p_uri, batches, schema()).await?;
         let through = search::through(&chunk, |k| progress.written(k));
         progress.record(&through, &parts).await?;
@@ -4692,6 +4694,7 @@ pub async fn restore_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) 
         let vecs = search::embed_cache::embed_cached(texts.to_vec()).await?;
         batches.push(to_batch(part, vecs)?);
     }
+    search::dropping::may_write(store, scope).await?;
     append(&p_uri, batches, schema()).await?;
     index_rows(store, scope, &p_uri).await?;
     {
