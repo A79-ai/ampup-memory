@@ -9305,6 +9305,10 @@ async fn a_commit_under_way_is_refused_once_its_memory_is_made_again() {
 /// begins after is kept, but while a clear runs it is refused: the clear may be about to take the table it went to.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_side_row_is_kept_only_by_the_org_its_write_began_in() {
+    // A clear writes every session row this process holds, other tests' too.
+    if !crate::own_process("offboarding::a_side_row_is_kept_only_by_the_org_its_write_began_in") {
+        return;
+    }
     const KINDS: [&str; 5] = [
         "usage_days",
         "otel_spans",
