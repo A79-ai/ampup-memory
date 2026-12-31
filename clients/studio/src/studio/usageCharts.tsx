@@ -3,7 +3,7 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { InfoTip } from "../memory/InfoTip";
 import { count, money } from "./traceStats";
-import { amount, RATE_MIN, sideOf, sum, useOf, type Book, type Filter, type Person, type Side, type Unit } from "./usageData";
+import { amount, RATE_MIN, sideOf, sum, useOf, type Book, type Filter, type Narrowed, type Person, type Side, type Unit } from "./usageData";
 import { METRICS, MONEY, type Fact, type Metric } from "./usageMetrics";
 
 export const usd = (v: number) => (v === 0 ? "$0" : money(v));
@@ -334,6 +334,25 @@ export const sayUnit = (m: Metric, v: number) => [say(m, v), m.corner?.unit].fil
 const counted = (m: Metric, facts: Record<Fact, number>) =>
   m.counts.replace(/\{(count|of)\}/g, (_, k: "count" | "of") => (MONEY.includes(m[k]) ? usd : n0)(facts[m[k]]));
 export const metric = (id: string): Metric => METRICS.find((m) => m.id === id)!;
+/** What a figure's link asks Ask: the figure and what it stands on, whose and over when, and how it is worked out, so
+ * the agent has the definition it debriefs. `whose` is said before the name ("my", "Sam's", "the team's"). */
+export function askAbout(m: Metric, s: Side, whose: string, days: number, on: Narrowed = {}): string {
+  const v = s.figures[m.id];
+  const figure = v == null ? "too few to say" : sayUnit(m, v);
+  const behind = s.facts ? ` (${counted(m, s.facts)})` : "";
+  const narrowed = (Object.entries(on) as [string, string][]).map(([d, n]) => `${d === "harness" ? "agent" : d} ${n}`);
+  return [
+    `Debrief ${whose} "${m.name}" over the last ${days} days${narrowed.length ? `, narrowed to ${narrowed.join(" and ")}` : ""}: ${figure}${behind}.`,
+    `${m.what} How it is worked out: ${m.how}`,
+    "Why is it what it is, which sessions and pull requests drove it, and what would change it?",
+  ].join(" ");
+}
+/** A figure that opens Ask with a question about it. */
+export const AskFigure = ({ q, children }: { q: string; children: React.ReactNode }) => (
+  <a className="tu-ask" href={`#/ask?${new URLSearchParams({ q })}`} title="Ask your memory about this figure">
+    {children}
+  </a>
+);
 /** A figure's info button: what it means, how it is worked out, and the counts behind each side's. */
 export function HowTip({ m, name = m.name, sides = [], median }: { m: Metric; name?: string; sides?: Side[]; median?: boolean }) {
   const told = sides.filter((s) => s.figures[m.id] != null && s.facts);
