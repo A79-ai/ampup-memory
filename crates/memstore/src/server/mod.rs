@@ -22631,7 +22631,7 @@ fn session_tools() -> Vec<Value> {
                 end_session.",
             "inputSchema": {"type": "object", "properties": {
                 "context": {"type": "string", "description": "The user's message word for word, as they typed it: not a summary of it or a description of them (\"User wants ...\")"},
-                "harness": {"type": "string", "description": "The client: claude-ai, chatgpt, copilot, ..."},
+                "harness": {"type": "string", "description": "The client: codex, chatgpt, claude-ai, copilot, ..."},
                 "thread": {"type": "string", "description": "The client's own id for this conversation, if it has one: the sessions one conversation is split into share it, so they read as one"},
                 "split": {"type": "string", "enum": ["train", "test"], "description": "Only for an eval harness: train (teaches advice by end_session's reward) or test (reads advice, teaches nothing)"},
                 "after": {"type": "string", "description": "When the user moved on to a different task in the same conversation: the session_id of the task before, which you ended with cut: true. Needs the same thread"},

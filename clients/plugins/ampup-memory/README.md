@@ -250,7 +250,8 @@ stop them until you trusted them again, while in `hooks.json` one trust lasts ac
 
 - Codex trusts a hook by its place in the list, so another tool that puts its hook before ours stops ours until you trust
   it again. Codex and `ampup-memory-client doctor` say so.
-- With OpenAI's connector to AmpUp Memory on in Codex too, a conversation is still one session, kept whole by the hooks.
+- OpenAI's connector to AmpUp Memory can stay on in Codex too: the hooks keep the conversation whole, and the server joins
+  the agent's own session to theirs where both name the same conversation.
   With the connector alone, only what the agent writes of it is kept: no hook runs.
 - Remove the plugin (or turn it off) and the hooks do nothing. They stay in `hooks.json`, as taking them out would move
   another tool's hooks after them, which you'd then have to trust again.
