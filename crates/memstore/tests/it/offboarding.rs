@@ -12012,6 +12012,77 @@ async fn a_purge_keeps_a_released_record_written_again_and_nothing_of_a_deleted_
     }
 }
 
+/// A purge that merges a table in the same rewrite deletes the files it replaced, also where the table gained a column
+/// after its last write: nothing is left of what it erased, and the rest stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_purge_that_merges_a_table_with_a_new_column_deletes_the_files_it_replaced() {
+    let name = "a_purge_that_merges_a_table_with_a_new_column_deletes_the_files_it_replaced";
+    if !crate::own_process(&format!("offboarding::{name}")) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let acme = Scope::org("acme").unwrap();
+    store.ensure_scope(&acme).await.unwrap();
+    let me = memstore::Principal::from_parts("carol@acme.com".into(), vec![]);
+    let mut gone = None;
+    for tag in ["xqgone", "xqstays"] {
+        let e = Episode::new(
+            &format!("mail:{tag}"),
+            format!("{tag} body").as_bytes(),
+            &["*"],
+        );
+        let fact = Fact::new("deal:x", "says", &format!("{tag} fact")).from_episodes(&[&e]);
+        let (one, facts) = (std::slice::from_ref(&e), std::slice::from_ref(&fact));
+        store.commit(&acme, "test", one, facts).await.unwrap();
+        let cited = json!({"question": format!("{tag} question"), "cited": [fact.fact_id]});
+        memstore::qa_log::log(&store, &acme, &me, &cited)
+            .await
+            .unwrap();
+        gone.get_or_insert(e.episode_id);
+    }
+    let target = AclTarget::Episode(gone.unwrap());
+    store
+        .retract_episodes(&acme, "test", &target)
+        .await
+        .unwrap();
+    for (table, column) in [
+        (memstore::QA_LOG, "replaces"),
+        (memstore::FACTS, "time_basis"),
+    ] {
+        last_written_without(&store.catalog(), &acme, table, column).await;
+    }
+    let store = Store::new(store.catalog()).with_index_base(store.index_base().to_string());
+    let left = |what: &str| files_with(dir.path(), what).len();
+    for what in ["fact", "question"] {
+        assert!(left(&format!("xqgone {what}")) > 0, "no {what} to erase");
+    }
+    let mut plan = store.purge_plan(&acme, Duration::ZERO).await.unwrap();
+    for table in memstore::offboard::ERASED_TABLES {
+        store
+            .rewrite_in(
+                Some(&acme),
+                table,
+                true,
+                plan.as_mut(),
+                &memstore::offboard::quiet,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{table}: {e:#}"));
+    }
+    for what in ["fact", "question"] {
+        assert_eq!(
+            left(&format!("xqgone {what}")),
+            0,
+            "the erased {what} is in a file"
+        );
+        assert!(
+            left(&format!("xqstays {what}")) > 0,
+            "the other {what} went"
+        );
+    }
+}
+
 /// A purge leaves a released record whole while its body was put within the hour, says so, and takes all of it later,
 /// also when it stopped between the body and the rows. `forget_source` takes such a record at once.
 #[tokio::test(flavor = "multi_thread")]

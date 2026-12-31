@@ -358,7 +358,9 @@ pub struct Compacted {
 }
 
 /// A count of rows and a checksum of their contents that ignores their order and their files: the sum of a
-/// hash of each row's values. A row lost, added, duplicated or changed changes it.
+/// hash of each row's values. A row lost, added, duplicated or changed changes it. A null isn't hashed: a scan reads
+/// the columns its snapshot was written with, so a column added since reads as null after a rewrite and not at all
+/// before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Digest {
     pub rows: usize,
@@ -373,14 +375,11 @@ impl Digest {
             let mut rows = vec![sha2::Sha256::new(); b.num_rows()];
             for (field, col) in b.schema().fields().iter().zip(b.columns()) {
                 for (i, h) in rows.iter_mut().enumerate() {
-                    h.update(field.name().as_bytes());
-                    match cell(col.as_ref(), i)? {
-                        None => h.update([0u8]),
-                        Some(v) => {
-                            h.update([1u8]);
-                            h.update((v.len() as u64).to_le_bytes());
-                            h.update(&v);
-                        }
+                    if let Some(v) = cell(col.as_ref(), i)? {
+                        h.update(field.name().as_bytes());
+                        h.update([1u8]);
+                        h.update((v.len() as u64).to_le_bytes());
+                        h.update(&v);
                     }
                 }
             }
