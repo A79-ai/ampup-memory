@@ -4115,6 +4115,90 @@ async fn turns_reach_only_their_author(
             checked += 1;
         }
     }
+    // Her session's page says where its work went (`/admin {op: "conversation", chain: true}`): her own two sessions
+    // and never Bob's, which only says it took hers up. A session of the chain is read through it (`member`), and no
+    // other; Bob, a member of her org, and Gary, of another, are refused her page whole, and Bob's own page names
+    // none of her sessions.
+    let started = |who: &str, harness: &str, thread: &str| {
+        let args =
+            json!({"context": "mount the gyroscope again", "harness": harness, "thread": thread});
+        let (who, s) = (who.to_string(), s.to_string());
+        async move {
+            let (_, raw) = mcp_call(&s, "?org=acme", &who, "start_session", args).await;
+            serde_json::from_str::<Value>(&tool_text(&raw).0).unwrap_or_default()["session_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a session started: {raw}"))
+                .to_string()
+        }
+    };
+    let page = started(carol, "claude-code", hers).await;
+    let bobs = started(&bob, "codex", his).await;
+    let read = |id: &str, more: Value| {
+        let mut req = json!({"op": "conversation", "org": "acme", "id": id});
+        req.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        req
+    };
+    let (status, raw) = post(
+        &format!("{s}/admin"),
+        carol,
+        &read(&page, json!({"chain": true})),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&raw).unwrap_or_default();
+    let ids: Vec<&str> = v["chain"]["members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["session_id"].as_str())
+        .collect();
+    assert!(
+        status == 200
+            && ids == [hers, next]
+            && v["full_transcript"].is_null()
+            && !raw.contains("gyroscope mounted")
+            && !raw.contains("gyroscope calibrated")
+            && !raw.contains(his),
+        "her chain is her sessions, with no text: {status} {raw}"
+    );
+    let member = json!({"full": true, "member": {"app": "codex", "session_id": next}});
+    let (_, raw) = post(&format!("{s}/admin"), carol, &read(&page, member)).await;
+    assert!(
+        raw.contains("xturncarolnext") && !raw.contains("xturnbob"),
+        "a session of her chain: {raw}"
+    );
+    for other in [his, both, nobodys] {
+        let member = json!({"full": true, "member": {"app": "codex", "session_id": other}});
+        let (_, raw) = post(&format!("{s}/admin"), carol, &read(&page, member)).await;
+        assert!(
+            !raw.contains("xturnbob") && !raw.contains("xturncarolb"),
+            "LEAK a session not of her chain ({other}): {raw}"
+        );
+    }
+    for (who, bearer) in [("bob", bob.as_str()), ("gary", &gary)] {
+        for more in [
+            json!({"chain": true}),
+            json!({"full": true, "member": {"app": "codex", "session_id": next}}),
+        ] {
+            let (status, raw) = post(&format!("{s}/admin"), bearer, &read(&page, more)).await;
+            assert!(
+                status != 200 && !raw.contains(next) && !raw.contains("xturncarol"),
+                "LEAK {who} reads her chain's page: {status} {raw}"
+            );
+        }
+    }
+    let (_, raw) = post(
+        &format!("{s}/admin"),
+        &bob,
+        &read(&bobs, json!({"chain": true})),
+    )
+    .await;
+    assert!(
+        !raw.contains(hers) && !raw.contains(next) && !raw.contains("xturncarol"),
+        "LEAK Bob's page names her sessions: {raw}"
+    );
+    checked += 10;
     // The session that took hers up, forgotten: its link went with its part, so her chain's id reads hers again
     // and nothing of the forgotten one, by either id.
     let (_, body) = ask(

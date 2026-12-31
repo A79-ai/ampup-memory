@@ -16216,10 +16216,21 @@ async fn directory_change(
                 who.user()
             );
             session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
-            if req["full"] == true {
+            if req["full"] == true || req["chain"] == true {
                 let from = req["from"].as_u64().unwrap_or(0);
                 full_transcript(
-                    state, &store, &dir, who, via, org, &scope, &log, id, from, &mut v,
+                    state,
+                    &store,
+                    &dir,
+                    who,
+                    via,
+                    org,
+                    &scope,
+                    &log,
+                    id,
+                    (req["full"] == true).then_some(from),
+                    &req["member"],
+                    &mut v,
                 )
                 .await?;
             }
@@ -16290,11 +16301,22 @@ async fn directory_change(
             };
             eprintln!("conversation: {} read {id} in {scope}", who.user());
             session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
-            if req["full"] == true {
+            if req["full"] == true || req["chain"] == true {
                 let from = req["from"].as_u64().unwrap_or(0);
                 let dir = Directory::load(&store).await?;
                 full_transcript(
-                    state, &store, &dir, who, via, org, &scope, &log, id, from, &mut v,
+                    state,
+                    &store,
+                    &dir,
+                    who,
+                    via,
+                    org,
+                    &scope,
+                    &log,
+                    id,
+                    (req["full"] == true).then_some(from),
+                    &req["member"],
+                    &mut v,
                 )
                 .await?;
             }
@@ -18848,7 +18870,8 @@ async fn full_transcript(
     scope: &Scope,
     log: &[Arc<crate::qa_log::Logged>],
     id: &str,
-    from: u64,
+    from: Option<u64>,
+    member: &Value,
     v: &mut Value,
 ) -> Result<()> {
     use crate::people::directory::user_id;
@@ -18866,6 +18889,34 @@ async fn full_transcript(
     let Some((harness, session)) = crate::transcripts::of_session(l) else {
         v["full_transcript_why"] =
             json!("the session names no conversation of a harness whose transcripts are kept");
+        return Ok(());
+    };
+    // The chain its work was carried along, where it was (`chain`): the same reader, the same author's sessions
+    // alone, and no text; asked for alone with `chain` (no `from`). `member` reads another session of that chain in
+    // place of this one, and no other.
+    let chain = crate::transcripts::chain(store, scope, log, &l.asker, harness, session).await?;
+    let asked = (member["app"].as_str(), member["session_id"].as_str());
+    let (harness, session) = match asked {
+        (Some(app), Some(sid)) => {
+            let of_it = chain
+                .as_ref()
+                .and_then(|c| c.value["members"].as_array())
+                .is_some_and(|m| m.iter().any(|m| m["app"] == app && m["session_id"] == sid));
+            if !of_it {
+                v["full_transcript_why"] =
+                    json!("that session isn't of this one's chain of resumed sessions");
+                return Ok(());
+            }
+            (app, sid)
+        }
+        _ => (harness, session),
+    };
+    if let Some(c) = chain {
+        let route = crate::audit::TRANSCRIPT_READS[1];
+        audit_transcripts(state, dir, who, via, org, scope, route, &c);
+        v["chain"] = c.value;
+    }
+    let Some(from) = from else {
         return Ok(());
     };
     match crate::transcripts::read(store, scope, Some(&l.asker), harness, session, from).await? {

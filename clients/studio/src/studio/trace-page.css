@@ -675,6 +675,52 @@ a.tr-repo:hover {
   flex-wrap: wrap;
   margin-bottom: 6px;
 }
+/* A piece of work carried from agent to agent. */
+.tr-chain {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.tr-chain-m {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  box-shadow: 1px 0 0 var(--rule), 0 1px 0 var(--rule);
+}
+.tr-chain-holds {
+  background: color-mix(in srgb, var(--within) 7%, var(--sheet));
+}
+.tr-chain-name,
+.tr-chain-foot {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+.tr-chain-foot {
+  margin-top: 4px;
+}
+.tr-chain-part + .tr-chain-part {
+  margin-top: 6px;
+}
+.tr-chain-row {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin: 6px 0;
+  background: var(--band);
+  border-radius: 6px;
+  font-size: 13px;
+}
 .tr-fold {
   font: inherit;
   background: none;
