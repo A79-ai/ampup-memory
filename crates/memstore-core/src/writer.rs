@@ -15,8 +15,15 @@
 //! A server takes epoch n+1 only when epoch n's holder released it, or when epoch n's heartbeat hasn't
 //! changed for [`TTL`] as the waiting server's own clock runs (it compares what it reads, never the holder's
 //! clock with its own). A holder stops writing as soon as it sees a newer epoch, and once its last heartbeat
-//! is [`FENCE`] old by its own clock (less than [`TTL`], so it has stopped before anyone may take over),
-//! however long a heartbeat write hangs. Its background work goes through a store fenced by the lease
+//! is [`FENCE`] old by its own clock, which goes on while the machine sleeps (less than [`TTL`], so it has
+//! stopped before anyone may take over), however long a heartbeat write hangs.
+//!
+//! A heartbeat (or an epoch with none yet) that can't be read, cut short by a server that stopped while it wrote
+//! it, lapses the same way, and no two hold by that: a heartbeat counts for its holder only once it has landed
+//! whole, so the holder of one cut short is past its fence, counted from the one before, sooner than anyone has
+//! seen this one unchanged for [`TTL`]; and an epoch that took its server [`FENCE`] or longer to take is given up.
+//!
+//! Its background work goes through a store fenced by the lease
 //! ([`crate::Store::fenced`]), so a commit is refused, not written, once the lease is lost, even mid-round.
 //! On a rolling deploy the old server stops its background work and releases the lease on SIGTERM, and the
 //! new one starts writing within a [`BEAT`] of that.
@@ -140,16 +147,27 @@ pub fn redacted(e: &anyhow::Error) -> String {
     out
 }
 
-/// µs since this process started, on a clock that never goes back.
+/// µs on a clock that never goes back and goes on while the machine sleeps, which [`Instant`] doesn't: a holder that
+/// slept is past its fence when it wakes. How long a waiting server saw a heartbeat unchanged is an [`Instant`]'s: its
+/// own sleep makes it wait longer, never less.
 fn mono() -> i64 {
-    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    START.elapsed().as_micros() as i64
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_MONOTONIC;
+    #[cfg(not(target_os = "macos"))]
+    let clock = libc::CLOCK_BOOTTIME;
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `t` is this function's own.
+    let r = unsafe { libc::clock_gettime(clock, &mut t) };
+    assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+    t.tv_sec * 1_000_000 + t.tv_nsec / 1_000
 }
 
 impl Lease {
     fn new(alone: bool, reader: bool) -> Arc<Lease> {
         let host = std::env::var("HOSTNAME").unwrap_or_default();
-        mono();
         Arc::new(Lease {
             directory: None,
             alone,
@@ -491,6 +509,7 @@ impl Lease {
             at: crate::now_micros(),
             released: false,
         })?;
+        let began = mono();
         match op.write_with(&epoch(next), body).if_not_exists(true).await {
             Ok(_) => {}
             Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => return Ok(()),
@@ -498,6 +517,12 @@ impl Lease {
         }
         *mine = Some(next);
         self.beat(op, next, false).await?;
+        // Another server may have seen the epoch unchanged for as long as it takes to lapse, and taken the next: the
+        // machine slept in here, which the beat's own time limit doesn't count.
+        if mono() - began >= FENCE.as_micros() as i64 {
+            *mine = None;
+            anyhow::bail!("epoch {next} took too long to take: given up");
+        }
         self.held.store(true, Ordering::Release);
         eprintln!(
             "writer lease: epoch {next} is ours ({}): this server does the background writing",
@@ -508,8 +533,8 @@ impl Lease {
 
     /// Whether epoch `n`'s holder let it go: released, or its heartbeat (or, before its first, the epoch
     /// itself) unchanged for [`TTL`] since this server first read it so. Only this server's clock is used:
-    /// a holder's clock that runs ahead or behind never shortens the wait. One that can't be read is held:
-    /// never two writers on a guess.
+    /// a holder's clock that runs ahead or behind never shortens the wait. One the store doesn't answer for is held:
+    /// never two writers on a guess. One it answers cut short lapses as any other does (see the module's notes).
     async fn lapsed(&self, op: &opendal::Operator, n: u64) -> Result<bool> {
         let read = |path: String| async move {
             let read = op.read(&path).await;
@@ -528,15 +553,20 @@ impl Lease {
                 None => return Ok(false),
             },
         };
-        let parsed = serde_json::from_slice::<Beat>(&body)
-            .with_context(|| format!("epoch {n}'s heartbeat is unreadable: held"))?;
-        if parsed.released {
+        let parsed = serde_json::from_slice::<Beat>(&body);
+        if parsed.as_ref().is_ok_and(|b| b.released) {
             return Ok(true);
         }
         let mut seen = self.seen.lock().unwrap();
         match &*seen {
             Some((m, b, since)) if *m == n && *b == body => Ok(since.elapsed() >= TTL),
             _ => {
+                if parsed.is_err() {
+                    eprintln!(
+                        "writer lease: epoch {n}'s heartbeat can't be read: it lapses if it stays so for {} s",
+                        TTL.as_secs()
+                    );
+                }
                 *seen = Some((n, body, Instant::now()));
                 Ok(false)
             }
@@ -552,7 +582,7 @@ impl Lease {
             at: crate::now_micros(),
             released,
         })?;
-        op.write(&beat(n), body)
+        put(op, &beat(n), body)
             .await
             .context("write the writer heartbeat")?;
         if !released {
@@ -1026,6 +1056,25 @@ fn bucket_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
         && ends(name.chars().next())
         && ends(name.chars().last())
+}
+
+/// Puts `body` at `name` in place of what is there, whole: a directory's file by way of one beside it
+/// ([`crate::whole_files`]), as an object store does it itself.
+async fn put(op: &opendal::Operator, name: &str, body: Vec<u8>) -> Result<()> {
+    if op.info().scheme() != "fs" {
+        op.write(name, body).await?;
+        return Ok(());
+    }
+    let dir = std::path::PathBuf::from(op.info().root());
+    let to = dir.join(name);
+    let write = tokio::task::spawn_blocking(move || {
+        crate::whole_files::put(&dir, &to, &body)?;
+        // What a server that stopped between the two left.
+        crate::whole_files::clear_later(dir);
+        std::io::Result::Ok(())
+    });
+    tokio::time::timeout(BEAT, write).await???;
+    Ok(())
 }
 
 /// Whether the lease can be kept through `op`: an object written, listed and deleted.
