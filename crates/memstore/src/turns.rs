@@ -745,11 +745,75 @@ fn shown(t: &Turn) -> String {
 /// A session by its agent and its id there.
 type Name = (String, String);
 
+/// The chain a link names.
+fn name_of_link(link: &Value) -> Option<Name> {
+    name_in(&link["chain"])
+}
+
 fn name_in(v: &Value) -> Option<Name> {
     Some((
         v["app"].as_str()?.to_string(),
         v["session_id"].as_str()?.to_string(),
     ))
+}
+
+/// Most of a person's sessions in one repository read to find which took a chain up ([`resume`]).
+const CHAIN: usize = 200;
+/// What parts say of their sessions, by part: a part's id is of its text, so what it says never changes, and a part
+/// read once to follow a chain isn't read again by this process. Ids and names only ([`crate::transcripts::about_of`]);
+/// asked of parts their reader sees now alone, and emptied when it holds [`ABOUTS_MAX`].
+static ABOUTS: LazyLock<Mutex<HashMap<String, Option<Value>>>> = LazyLock::new(Default::default);
+const ABOUTS_MAX: usize = 20_000;
+
+/// What each of the parts `ids` says of its session, for those that say anything.
+async fn abouts(
+    store: &Store,
+    pinned: &Session,
+    ids: Vec<String>,
+) -> Result<HashMap<String, Value>> {
+    let mut out: HashMap<String, Value> = HashMap::new();
+    let mut unread = vec![];
+    {
+        let known = ABOUTS.lock().unwrap();
+        for id in ids {
+            match known.get(&id) {
+                Some(Some(a)) => {
+                    out.insert(id, a.clone());
+                }
+                Some(None) => {}
+                None => unread.push(id),
+            }
+        }
+    }
+    if unread.is_empty() {
+        return Ok(out);
+    }
+    let mut read: Vec<(String, Option<Value>)> = vec![];
+    let mut bodies = Box::pin(
+        store
+            .episode_body_stream(pinned.scope(), unread, READS)
+            .await?,
+    );
+    while let Some((id, body)) = bodies.next().await {
+        // A body that couldn't be read is asked for again next time.
+        if let Some(b) = body {
+            read.push((
+                id,
+                crate::transcripts::about_of(&String::from_utf8_lossy(&b)),
+            ));
+        }
+    }
+    let mut known = ABOUTS.lock().unwrap();
+    if known.len() + read.len() > ABOUTS_MAX {
+        known.clear();
+    }
+    for (id, about) in read {
+        if let Some(a) = &about {
+            out.insert(id.clone(), a.clone());
+        }
+        known.insert(id, about);
+    }
+    Ok(out)
 }
 
 /// What the newest part a hook sent of a session says of it ([`crate::transcripts::about_of`]): the session it
@@ -877,7 +941,6 @@ pub async fn resume(
     let root: Name = link(&about)
         .and_then(|l| name_in(&l["chain"]))
         .unwrap_or_else(|| named.clone());
-    let began = parts[0].at;
     let taken = |about: &Option<Value>| link(about).and_then(|l| l["at"].as_i64()).unwrap_or(0);
     let mut members = vec![Member {
         at: taken(&about),
@@ -886,27 +949,49 @@ pub async fn resume(
         about,
     }];
     if !ask.exact {
-        let mut read = 0;
-        for other in &all {
-            let key: Name = (other[0].app.to_string(), other[0].session.to_string());
-            if key == named {
-                continue;
-            }
-            // The one it began with is in it by its name; any other by what its newest part says, which is read
-            // only of those that went on since this one began.
-            let is_root = key == root;
-            if !is_root && (last(other) < began || read >= CANDIDATES) {
-                continue;
-            }
-            let Some((parts, repo)) = own(other.clone()).await? else {
+        // The one it began with is in it by its name; any other by what its newest part says: read of the reader's
+        // sessions in this repository, the newest [`CHAIN`] of them (a part's `at` is when it was last sent, so no
+        // time tells which began after the chain did).
+        let name_of = |p: &[&Part]| -> Name { (p[0].app.to_string(), p[0].session.to_string()) };
+        let others: Vec<&Vec<&Part>> = all.iter().filter(|p| name_of(p) != named).collect();
+        let ids = others
+            .iter()
+            .flat_map(|p| p.iter().map(|p| p.id.to_string()))
+            .collect();
+        let repos = authored(store, pinned, who, ids).await?;
+        // Each one's own parts, and the newest a hook sent.
+        let here = members[0].repo.clone();
+        let mut theirs: Vec<(Vec<&Part>, String)> = vec![];
+        for other in others {
+            let parts: Vec<&Part> = other
+                .iter()
+                .copied()
+                .filter(|p| repos.contains_key(p.id))
+                .collect();
+            let Some(repo) = parts.first().map(|p| repos[p.id].clone()) else {
                 continue;
             };
-            read += 1;
-            let about = about_now(store, pinned, &parts).await?;
+            let is_first = name_of(&parts) == root;
+            if is_first || (repo == here && theirs.len() < CHAIN) {
+                theirs.push((parts, repo));
+            }
+        }
+        let newest: Vec<String> = theirs
+            .iter()
+            .filter_map(|(parts, _)| parts.iter().rev().find(|p| !p.appended()))
+            .map(|p| p.id.to_string())
+            .collect();
+        let says = abouts(store, pinned, newest).await?;
+        for (parts, repo) in theirs {
+            let about = parts
+                .iter()
+                .rev()
+                .find(|p| !p.appended())
+                .and_then(|p| says.get(p.id).cloned());
             let in_chain = link(&about)
-                .and_then(|l| name_in(&l["chain"]))
+                .and_then(|l| name_of_link(&l))
                 .is_some_and(|c| c == root);
-            if is_root || in_chain {
+            if name_of(&parts) == root || in_chain {
                 let at = if in_chain { taken(&about) } else { 0 };
                 members.push(Member {
                     at,

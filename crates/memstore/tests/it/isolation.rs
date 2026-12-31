@@ -4115,7 +4115,35 @@ async fn turns_reach_only_their_author(
             checked += 1;
         }
     }
-    checked
+    // The session that took hers up, forgotten: its link went with its part, so her chain's id reads hers again
+    // and nothing of the forgotten one, by either id.
+    let (_, body) = ask(
+        carol,
+        "/turns/resume",
+        &json!({"session_id": next, "exact": true}),
+    )
+    .await;
+    let part = serde_json::from_str::<Value>(&body).unwrap()["episodes"][0]
+        .as_str()
+        .expect("the part read")
+        .to_string();
+    let forget = json!({"episode_id": part});
+    let (_, raw) = mcp_call(s, "?org=acme", carol, "forget_memory", forget).await;
+    assert!(raw.contains("forgot"), "{raw}");
+    for req in [json!({"session_id": hers}), json!({"session_id": next})] {
+        let (_, body) = ask(carol, "/turns/resume", &req).await;
+        assert!(
+            !body.contains("xturncarolnext"),
+            "a forgotten session is still handed on: {req}: {body}"
+        );
+        checked += 1;
+    }
+    let (_, body) = ask(carol, "/turns/resume", &json!({"session_id": hers})).await;
+    assert!(
+        body.contains("xturncarola"),
+        "her chain goes on from the session it began with: {body}"
+    );
+    checked + 1
 }
 
 /// An org that opens its traces (`Settings::open_traces`, which only the operator turns on): its members read each

@@ -3084,11 +3084,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                     }
                     None => None,
                 };
+                let offer = limit_offer(&input, harness);
                 return say(
                     harness,
                     &input,
                     harness.event(true),
-                    &[local_note, opened, recalled],
+                    &[local_note, opened, offer, recalled],
                 );
             }
             // This copy publishes the session marker inside open_session, independently
@@ -6441,13 +6442,15 @@ fn micros_now() -> i64 {
         .map_or(0, |d| d.as_micros() as i64)
 }
 
-/// A handoff's first line (`Session resumed from AmpUp Memory (<app> session <id> in <repo>, …; chain <app>/<id>).`)
-/// as the session it hands over and the chain that is of: None for any other text.
+/// A handoff's first line (`Session resumed from AmpUp Memory (<app> session <id> in <repo>, …; chain <app>/<id>).`),
+/// wherever it stands in `text` (a tool's result may hold it inside JSON), as the session it hands over and the chain
+/// that is of: None for any other text. Read only from what the memory itself answered: `resume_session`'s result in
+/// a transcript ([`resume_result`]) and `/turns/resume`'s answer to [`resume`], never from text a person or another
+/// tool put in a session.
 pub(crate) fn handed_over(text: &str) -> Option<Value> {
-    let line = text
-        .lines()
-        .find_map(|l| l.trim_start().strip_prefix(transcripts::RESUMED))?;
-    let (app, rest) = line.split_once(" session ")?;
+    let (_, after) = text.split_once(transcripts::RESUMED)?;
+    let (head, _) = after.split_once(").")?;
+    let (app, rest) = head.split_once(" session ")?;
     let (id, rest) = rest.split_once(" in ")?;
     let ok = |s: &str| {
         !s.is_empty()
@@ -6460,11 +6463,80 @@ pub(crate) fn handed_over(text: &str) -> Option<Value> {
     }
     let chain = rest
         .rsplit_once("; chain ")
-        .and_then(|(_, c)| c.split_once(')'))
-        .and_then(|(c, _)| c.split_once('/'))
+        .and_then(|(_, c)| c.split_once('/'))
         .filter(|(a, s)| ok(a) && ok(s));
     let (chain_app, chain_id) = chain.unwrap_or((app, id));
     Some(json!({"app": app, "session_id": id, "chain": {"app": chain_app, "session_id": chain_id}}))
+}
+
+/// Whether a transcript's paragraph is what `resume_session` answered (`Result of <the tool> (call n):`, the tool
+/// under any server's name, or a script's call of it).
+pub(crate) fn resume_result(paragraph: &str) -> bool {
+    let head = paragraph.split_once('\n').map_or(paragraph, |(h, _)| h);
+    head.strip_prefix("Result of ")
+        .and_then(|h| h.rsplit_once(" (call "))
+        .is_some_and(|(tool, _)| tool.ends_with("resume_session") && transcripts::memory_tool(tool))
+}
+
+/// Where what must outlast a restart is kept of a session (the link to the session it took up): beside the client's
+/// settings, not in the temp directory a reboot or a cleanup empties.
+fn kept_marker(kind: &str, session: &str) -> Option<std::path::PathBuf> {
+    if session.is_empty() || session.contains(['/', '\\']) || session.starts_with('.') {
+        return None;
+    }
+    let dir = crate::client::config_dir().join("hooks");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{kind}-{session}")))
+}
+
+fn kept(kind: &str, session: &str) -> Option<Value> {
+    let t = std::fs::read_to_string(kept_marker(kind, session)?).ok()?;
+    serde_json::from_str(&t).ok()
+}
+
+/// `git` in `cwd`, read-only and taking nothing from the checkout that could run a program: no fsmonitor, no
+/// hooks, no optional lock (the agent's own git may be running), no prompt. None where it fails.
+fn git_in(cwd: &str, args: &[&str]) -> Option<String> {
+    std::process::Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ])
+        .args(["-c", "core.hooksPath=/dev/null", "-C", cwd])
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// A remote as a checkpoint names it: its host and path, with nothing that signs in to it (a user, a token), no
+/// query and no fragment. `https://user:token@example.com/acme/app.git?x#y` and `git@example.com:acme/app.git` are
+/// both `example.com/acme/app.git`.
+pub fn remote_name(remote: &str) -> String {
+    let r = remote.trim();
+    let r = r.split_once("://").map_or(r, |(_, rest)| rest);
+    let r = r.split(['?', '#']).next().unwrap_or_default();
+    let (host, path) = match r.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (r, String::new()),
+    };
+    // What stands before an `@` in the host signs in; an scp-style `host:path` is a path too.
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let named = match host.split_once(':') {
+        Some((h, p)) if !p.is_empty() && !p.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{h}/{p}{path}")
+        }
+        _ => format!("{host}{path}"),
+    };
+    redact(&named)
 }
 
 /// Session `session` of `harness` took up the session `from` names ([`handed_over`]): kept on this machine so each
@@ -6478,11 +6550,11 @@ pub(crate) fn note_resumed(session: &str, harness: Harness, from: &Value) {
     if id == session || !crate::settings::CAPTURE.get() {
         return;
     }
-    let Some(m) = marker("resumed", session) else {
+    let Some(m) = kept_marker("resumed", session) else {
         return;
     };
     // The same handoff seen again (its entry sent twice) keeps when it was first taken up.
-    let at = marked("resumed", session)
+    let at = kept("resumed", session)
         .filter(|was| was["session_id"] == id && was["app"] == app)
         .and_then(|was| was["at"].as_i64())
         .unwrap_or_else(micros_now);
@@ -6542,40 +6614,30 @@ fn carried_on(input: &Value) -> Option<String> {
     ))
 }
 
-/// Where a session's checkout stands, for the next agent to find its work: the origin (without what signs in to
-/// it), the branch, the commit, and how many files are uncommitted and commits unpushed. Names and counts only.
+/// Where a session's checkout stands, for the next agent to find its work: the origin ([`remote_name`]), the
+/// branch, the commit, and how many files are uncommitted and commits unpushed. Names and counts only. The count of
+/// uncommitted files is left out where the checkout's own settings name a filter program, which counting would run.
 fn checkout_of(cwd: &str) -> Option<Value> {
     if cwd.is_empty() {
         return None;
     }
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(["-C", cwd])
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
+    let git = |args: &[&str]| git_in(cwd, args);
     let head = git(&["rev-parse", "HEAD"])?;
     let mut out = json!({"head": head});
     if let Some(b) = git(&["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD") {
-        out["branch"] = json!(b);
+        out["branch"] = json!(redact(&b));
     }
     if let Some(r) = git(&["remote", "get-url", "origin"]) {
-        let r = match r.split_once("://") {
-            Some((scheme, rest)) => {
-                let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-                let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-                format!("{scheme}://{host}/{path}")
-            }
-            None => r,
-        };
-        out["remote"] = json!(r);
+        out["remote"] = json!(remote_name(&r));
     }
-    out["dirty"] = json!(git(&["status", "--porcelain"]).map_or(0, |s| s.lines().count()));
+    let filters = git(&[
+        "config",
+        "--get-regexp",
+        r"^filter\..*\.(clean|smudge|process)$",
+    ]);
+    if filters.is_none_or(|f| f.trim().is_empty()) {
+        out["dirty"] = json!(git(&["status", "--porcelain"]).map_or(0, |s| s.lines().count()));
+    }
     // Commits no remote has: on another machine they aren't there.
     let ahead = git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]);
     out["ahead"] = json!(ahead.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0));
@@ -6586,11 +6648,7 @@ fn checkout_of(cwd: &str) -> Option<Value> {
 /// ([`note_resumed`]), its checkout, and that its agent stopped it at a usage limit ([`limit_reached`]).
 pub(crate) fn about_session(input: &Value, session: &str) -> Value {
     let mut out = json!({});
-    if let Some(link) = marked("resumed", session) {
-        // Written again, so it lasts as long as the session is sent from.
-        if let Some(m) = marker("resumed", session) {
-            let _ = std::fs::write(m, link.to_string());
-        }
+    if let Some(link) = kept("resumed", session) {
         out["resumes"] = link;
     }
     if let Some(c) = checkout_of(cwd_of(input)) {
@@ -6814,15 +6872,7 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
         note_resumed(t, ask.harness, &from);
     }
     if v["session_id"].is_string() {
-        let git = |args: &[&str]| {
-            std::process::Command::new("git")
-                .args(["-C", &cwd])
-                .args(args)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        };
+        let git = |args: &[&str]| git_in(&cwd, args);
         if let (Some(branch), Some(head)) = (
             git(&["rev-parse", "--abbrev-ref", "HEAD"]),
             git(&["rev-parse", "--short", "HEAD"]),

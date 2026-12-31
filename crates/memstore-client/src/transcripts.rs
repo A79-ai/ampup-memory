@@ -1087,7 +1087,12 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
         .iter()
         .map(|v| {
             let turns = turns(v, harness, who, &calls);
-            if let Some(from) = turns.iter().find_map(|t| super::handed_over(t)) {
+            // Only what the memory's own tool answered says so: no text a person or another tool put here.
+            let handed = turns
+                .iter()
+                .filter(|t| super::resume_result(t))
+                .find_map(|t| super::handed_over(t));
+            if let Some(from) = handed {
                 took_up = Some(from);
             }
             // Codex's rollout says which of its usage limits a turn reached.

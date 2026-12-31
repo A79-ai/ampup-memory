@@ -222,25 +222,13 @@ fn word(v: &Value, max: usize) -> Option<String> {
         .then(|| t.to_string())
 }
 
-/// A remote's address without what signs in to it (`https://user:token@host/…` is `https://host/…`).
-fn unsigned(remote: &str) -> String {
-    match remote.split_once("://") {
-        Some((scheme, rest)) => {
-            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-            let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-            format!("{scheme}://{host}/{path}")
-        }
-        None => remote.to_string(),
-    }
-}
-
 /// What a part's sender says of its session beside its turns, as the part keeps it ([`ABOUT`]): the session it
 /// carries on (`resumes`: its `app` and `session_id`, `at` when in µs, and `chain`, the session the whole chain began
 /// with, whose id names it in every agent), where its checkout stood (`checkout`: `remote`, `branch`, `head`, and how
 /// many files were `dirty` and commits `ahead` of the remote) and why its agent stopped it (`stopped`). Ids and
 /// names only, never text of a session, and each left out where it isn't well formed: it is kept in the part's body,
 /// so it goes when the part does.
-fn about(args: &Value, harness: &str, session: &str) -> Option<Value> {
+fn about(args: &Value, harness: &str, session: &str, pii: bool) -> Option<Value> {
     let mut out = serde_json::Map::new();
     let named = |v: &Value| {
         let (app, id) = (v["app"].as_str()?, v["session_id"].as_str()?);
@@ -264,11 +252,17 @@ fn about(args: &Value, harness: &str, session: &str) -> Option<Value> {
     let c = &args["checkout"];
     if c.is_object() {
         let mut co = serde_json::Map::new();
+        // As any text a sender wrote: nothing that signs in, no secret-looking word, and no personal identifier
+        // where the org has those replaced.
+        let clean = |t: String| match pii {
+            true => crate::pii::redact(&t).0,
+            false => t,
+        };
         if let Some(r) = word(&c["remote"], 300) {
-            co.insert("remote".into(), json!(unsigned(&r)));
+            co.insert("remote".into(), json!(clean(crate::hook::remote_name(&r))));
         }
         if let Some(b) = word(&c["branch"], 200) {
-            co.insert("branch".into(), json!(b));
+            co.insert("branch".into(), json!(clean(crate::hook::redact(&b))));
         }
         if let Some(h) = word(&c["head"], 64).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())) {
             co.insert("head".into(), json!(h));
@@ -438,7 +432,10 @@ pub async fn keep(
     };
     // Nothing a sender wrote opens a line as what says where the session stands: only [`about`] does.
     let body = body.replace(&format!("\n{ABOUT}"), "\nAbout the session: ");
-    let body = with_about(&body, about(args, harness, session).as_ref());
+    let body = with_about(
+        &body,
+        about(args, harness, session, dir.redacts_pii(scope)).as_ref(),
+    );
     let ends = to.map(|to| ending(from, to)).unwrap_or_default();
     let source = format!("{signed}{SOURCE}{harness}:{repo}:{session}");
     let doc = document(harness, session, from);
