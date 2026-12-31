@@ -96,6 +96,10 @@ enum Cmd {
         /// How much of its end to print, in bytes: 24000 unless said, at most 96000
         #[arg(long)]
         bytes: Option<u64>,
+        /// Read the session named itself: not the one the work was last taken up in, where it was carried from
+        /// agent to agent
+        #[arg(long)]
+        exact: bool,
         /// Read from stdin what a person typed after the command: an agent's name, or a session's id
         #[arg(long)]
         stdin: bool,
@@ -533,6 +537,7 @@ async fn run() -> Result<()> {
             mut session,
             this_session,
             bytes,
+            mut exact,
             stdin,
             mut words,
         } => {
@@ -547,6 +552,7 @@ async fn run() -> Result<()> {
                 match w.as_str() {
                     "--from" => from = words.next().or(from),
                     "--session" => session = words.next().or(session),
+                    "--exact" => exact = true,
                     w if hook::Harness::parse(w).is_ok() => from = Some(w.into()),
                     w => session = Some(w.into()),
                 }
@@ -557,6 +563,7 @@ async fn run() -> Result<()> {
                 session: session.as_deref(),
                 this: this_session.as_deref(),
                 bytes,
+                exact,
             })
             .await
         }

@@ -237,6 +237,8 @@ pub(super) async fn resume(
         repo: word(args, "repo"),
         not_session: word(args, "not_session_id"),
         bytes: number(args, "max_bytes")?.map(|n| n as usize),
+        exact: args["exact"].as_bool() == Some(true),
+        status: args["status"].as_bool() == Some(true),
     };
     crate::turns::resume(store, session, who, &ask).await
 }
@@ -249,14 +251,20 @@ pub(super) fn resume_tool() -> Value {
         "description": "Pick up a session this user ran in another coding agent (Claude Code, Codex, ...) where it \
             stopped: what they first asked and its last turns, from the transcript AmpUp Memory keeps after each \
             turn. Call it when the user asks to resume, continue or pick up their earlier session, then carry on \
-            from where it stops. With no session_id, their newest session in repo that isn't this agent's.",
+            from where it stops. With no session_id, their newest session in repo that isn't this agent's. The \
+            answer says where its checkout stood and whether its agent stopped it at a usage limit.",
         "inputSchema": {"type": "object", "properties": {
             "repo": {"type": "string", "description": "The repository's name (its origin's last word, else its \
                 folder's), to resume the newest session there"},
             "not_app": {"type": "string", "description": "This agent (claude-code, codex, ...): its own sessions \
                 are passed over"},
             "app": {"type": "string", "description": "Only a session of this agent"},
-            "session_id": {"type": "string", "description": "One session, by the id search_sessions lists it by"},
+            "session_id": {"type": "string", "description": "One session, by the id search_sessions lists it by. \
+                Work carried from agent to agent is one chain, named by its first session's id: whichever of its \
+                sessions is named, the one it was last taken up in is read"},
+            "exact": {"type": "boolean", "description": "Read the session named itself, not the one its chain was \
+                last taken up in"},
+            "not_session_id": {"type": "string", "description": "This agent's own session, where it knows its id"},
             "max_bytes": {"type": "integer", "description": "How much of its end to hand over: default 24000, at \
                 most 96000"},
         }},

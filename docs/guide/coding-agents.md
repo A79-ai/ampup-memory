@@ -139,7 +139,15 @@ once, and 3 days later the client updates it in the background. `AMPUP_MEMORY_PL
   [`/turns/search`](http-api.md#your-own-sessions)), and nobody else's. It is sent after each turn (30 seconds apart
   at least), so it is also a checkpoint: a session you began in one agent is picked up in another where it stopped
   (`/ampup-memory:resume` in Claude Code, the `ampup-memory-resume` skill elsewhere, both the `resume_session` tool),
-  and `/ampup-memory:checkpoint` sends it at once. You read whole parts of your own, and so do
+  and `/ampup-memory:checkpoint` sends it at once. Carried on again from there, the sessions are one chain that the
+  first one's id names in every agent: whoever names any of them gets the session that took the work up last, which
+  holds it (`--exact`, or `exact`, reads the one named). A session whose work was taken up elsewhere says so once at
+  its next prompt, and what it does from then on is a branch. Each checkpoint also says where the checkout stood
+  (origin, branch, commit, and whether anything was uncommitted or unpushed), so a run on another machine, a cloud
+  sandbox or a fresh clone, is told which commit to be on and what it can't have. Where Claude Code stops a turn at
+  a usage limit (its `StopFailure` hook, `rate_limit`) the session is checkpointed at once and marked so, and the
+  next session another agent starts in that directory offers to carry it on; Codex's rollouts say which limit was
+  reached, and are marked the same. You read whole parts of your own, and so do
   your org's admins, through `/admin`
   (`transcripts`, `transcript`, and `conversation` with `full`), each of their reads in the org's audit naming whose
   it was; no other member does. An org stops its admins reading them with `transcripts_admins: false` (or `activity:

@@ -78,7 +78,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /turns/forget` | `{app, session_id, seq?}` | Forgets one message appended to a session of the caller's, or everything kept of the conversation |
 | `POST /turns/search` | `{query?, session_id?, app?, role?, since?, until?, limit?}` | The caller's own past sessions, by keyword ([below](#your-own-sessions)) |
 | `POST /turns/read` | `{session_id, app?, from_seq?, kind?, limit?}` | One of the caller's own sessions, its turns in order |
-| `POST /turns/resume` | `{repo?, not_app?, app?, session_id?, max_bytes?}` | Where one of the caller's own sessions stopped, to carry on in another agent ([below](#your-own-sessions)) |
+| `POST /turns/resume` | `{repo?, not_app?, app?, session_id?, exact?, status?, not_session_id?, max_bytes?}` | Where one of the caller's own sessions stopped, to carry on in another agent ([below](#your-own-sessions)) |
 | `POST /browse` | `{op, path?, …}` | Memory as file trees: `sources/`, `entities/`, `skills/` |
 | `POST /facts/list` | `{entity?, entity_type?, predicate?, source?, tags?, status?, text?, limit?, cursor?}` | Facts the caller may read, newest first |
 | `POST /advice/list` | `{space?, category?, situation?, text?, …}` | Situations whose advice the caller may read, with evidence tallies |
@@ -240,6 +240,18 @@ turn.
   `max_bytes` (24,000 by default, 96,000 at most), each cut short (4,000 characters of a prompt or an answer, 600 of a
   tool's call or result), and always the last thing the person said. It is as current as the hooks' last send, which
   follows each turn. `session_id` is null where there is none to resume.
+
+  Work carried from agent to agent is one chain: a session that took another up says so in its checkpoints
+  (`/transcripts`' `resumes`), and the chain is named by the id of the session it began with (`chain`), in every
+  agent. Whichever of its sessions `session_id` names, the one read is the chain's holder, the session that took it
+  up last (`members` lists them in order), so a third agent carries on from the second; `exact: true` reads the
+  session named itself. A session that went on after another took its work up is a branch: the handoff says it is
+  there, and it is read by its own id with `exact`. The session asking (`not_session_id`), where it holds the chain
+  already, is handed nothing. `status: true` answers only `{chain, members, holder, holds}`, none of its turns.
+  The handoff also says where the session's checkout stood (`checkout`: the origin without what signs in to it, the
+  branch, the commit, and whether files were uncommitted or commits unpushed, which another machine doesn't have) and
+  whether its agent stopped it at a usage limit (`stopped: "usage_limit"`). Only the caller's own sessions are ever
+  looked at: an id of someone else's session, or of a chain of theirs, names nothing.
 
 A turn's `kind` is `transcript` (sent by a hook to `/transcripts`) or `turns` (appended), each with numbers of its own;
 one session may hold both, the transcript's first. `id` names a turn whole.

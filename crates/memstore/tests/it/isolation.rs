@@ -4064,7 +4064,86 @@ async fn turns_reach_only_their_author(
             }
         }
     }
-    checked
+    // Work carried from agent to agent is one chain, named by its first session's id (a part's sender says which
+    // session its own took up: `resumes`). Hers is read through it by her alone: Bob, who says a session of his took
+    // hers up, reads his own and nothing of hers, and whichever of her ids anyone else names, they are handed none.
+    let (next, his) = ("s-xturnnext", "s-xturnhisnext");
+    for (who, session, tag) in [
+        (carol, next, "xturncarolnext"),
+        (bob.as_str(), his, "xturnbobnext"),
+    ] {
+        let part = json!({"harness": "codex", "repo": "launch", "session_id": session, "from": 0,
+            "resumes": {"app": "claude-code", "session_id": hers},
+            "checkout": {"remote": "https://carol:xturnsecret@example.com/acme/launch.git", "branch": "main"},
+            "text": format!("Codex session {session} in launch: its transcript from entry 0.\n\n\
+                             User:\n  {tag} mount the gyroscope\n\n\
+                             Codex:\n  {tag} gyroscope mounted")});
+        let (status, body) = post(&format!("{s}/transcripts?org=acme"), who, &part).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""kept":true"#), "{body}");
+    }
+    let (_, body) = ask(carol, "/turns/resume", &json!({"session_id": hers})).await;
+    assert!(
+        body.contains("xturncarolnext") && body.contains(next) && !body.contains("xturnbob"),
+        "her chain's id reads the session of hers that took it up: {body}"
+    );
+    assert!(
+        !body.contains("xturnsecret"),
+        "what signs in to a remote is kept: {body}"
+    );
+    let exact = json!({"session_id": hers, "exact": true});
+    let (_, body) = ask(carol, "/turns/resume", &exact).await;
+    assert!(
+        body.contains("xturncarola") && !body.contains("xturncarolnext"),
+        "the session named itself: {body}"
+    );
+    checked += 3;
+    for (who, bearer) in [("bob", bob.as_str()), ("alice", &alice), ("gary", &gary)] {
+        for req in [
+            json!({"session_id": hers}),
+            json!({"session_id": hers, "status": true}),
+            json!({"session_id": next}),
+            json!({"session_id": his}),
+            json!({"session_id": his, "status": true}),
+            json!({"repo": "launch", "not_app": "gemini"}),
+        ] {
+            let (_, body) = ask(bearer, "/turns/resume", &req).await;
+            assert!(
+                !body.contains("xturncarol") && !body.contains(next),
+                "LEAK {who} reads her chain: {req}: {body}"
+            );
+            checked += 1;
+        }
+    }
+    // The session that took hers up, forgotten: its link went with its part, so her chain's id reads hers again
+    // and nothing of the forgotten one, by either id.
+    let (_, body) = ask(
+        carol,
+        "/turns/resume",
+        &json!({"session_id": next, "exact": true}),
+    )
+    .await;
+    let part = serde_json::from_str::<Value>(&body).unwrap()["episodes"][0]
+        .as_str()
+        .expect("the part read")
+        .to_string();
+    let forget = json!({"episode_id": part});
+    let (_, raw) = mcp_call(s, "?org=acme", carol, "forget_memory", forget).await;
+    assert!(raw.contains("forgot"), "{raw}");
+    for req in [json!({"session_id": hers}), json!({"session_id": next})] {
+        let (_, body) = ask(carol, "/turns/resume", &req).await;
+        assert!(
+            !body.contains("xturncarolnext"),
+            "a forgotten session is still handed on: {req}: {body}"
+        );
+        checked += 1;
+    }
+    let (_, body) = ask(carol, "/turns/resume", &json!({"session_id": hers})).await;
+    assert!(
+        body.contains("xturncarola"),
+        "her chain goes on from the session it began with: {body}"
+    );
+    checked + 1
 }
 
 /// An org that opens its traces (`Settings::open_traces`, which only the operator turns on): its members read each

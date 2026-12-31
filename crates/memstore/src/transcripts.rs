@@ -5,7 +5,7 @@
 //! returned, which is what a later pass checks a note against. Where the scope keeps transcripts
 //! (`Settings::transcripts`, else the server's `AMPUP_MEMORY_TRANSCRIPTS`; on by default), the plugin's hooks
 //! (`memstore_client::hook`) send each session's transcript as it grows, in parts: `POST /transcripts {harness,
-//! repo, session_id, from, text}`, `text` the entries the transcript gained from entry `from` on (prompts, answers,
+//! repo, session_id, from, text}` (and, of the session itself, `resumes`, `checkout` and `stopped`: [`about`]), `text` the entries the transcript gained from entry `from` on (prompts, answers,
 //! each tool call with its input and its result; never thinking), secret-looking words redacted on the machine and
 //! again here. `{check: true}` asks whether the scope keeps them and how far the caller's parts of a session go.
 //! Where the scope keeps none, the route says so to any caller ([`kept_in`]); only where it keeps them is a caller
@@ -210,6 +210,97 @@ fn holds(kept: &str, sent: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with("\n\n"))
 }
 
+/// What opens the line of a part's first paragraph that says where its session stands beside its turns ([`about`]).
+pub(crate) const ABOUT: &str = "About this session: ";
+/// Why a session's agent stopped it, where its hook could tell: at its usage limit.
+pub(crate) const STOPPED: [&str; 1] = ["usage_limit"];
+
+/// A short word of a checkout (a branch, a remote): no control characters, at most `max` characters.
+fn word(v: &Value, max: usize) -> Option<String> {
+    let t = v.as_str()?.trim();
+    (!t.is_empty() && t.chars().count() <= max && !t.chars().any(char::is_control))
+        .then(|| t.to_string())
+}
+
+/// What a part's sender says of its session beside its turns, as the part keeps it ([`ABOUT`]): the session it
+/// carries on (`resumes`: its `app` and `session_id`, `at` when in µs, and `chain`, the session the whole chain began
+/// with, whose id names it in every agent), where its checkout stood (`checkout`: `remote`, `branch`, `head`, and how
+/// many files were `dirty` and commits `ahead` of the remote) and why its agent stopped it (`stopped`). Ids and
+/// names only, never text of a session, and each left out where it isn't well formed: it is kept in the part's body,
+/// so it goes when the part does.
+fn about(args: &Value, harness: &str, session: &str, pii: bool) -> Option<Value> {
+    let mut out = serde_json::Map::new();
+    let named = |v: &Value| {
+        let (app, id) = (v["app"].as_str()?, v["session_id"].as_str()?);
+        (HARNESSES.contains(&app) && id_ok(id)).then(|| json!({"app": app, "session_id": id}))
+    };
+    let r = &args["resumes"];
+    if let Some(mut link) =
+        named(r).filter(|l| !(l["app"] == harness && l["session_id"] == session))
+    {
+        let now = crate::now_micros();
+        link["at"] = json!(
+            r["at"]
+                .as_i64()
+                .filter(|t| *t > 0 && *t <= now)
+                .unwrap_or(now)
+        );
+        link["chain"] = named(&r["chain"])
+            .unwrap_or_else(|| json!({"app": link["app"], "session_id": link["session_id"]}));
+        out.insert("resumes".into(), link);
+    }
+    let c = &args["checkout"];
+    if c.is_object() {
+        let mut co = serde_json::Map::new();
+        // As any text a sender wrote: nothing that signs in, no secret-looking word, and no personal identifier
+        // where the org has those replaced.
+        let clean = |t: String| match pii {
+            true => crate::pii::redact(&t).0,
+            false => t,
+        };
+        if let Some(r) = word(&c["remote"], 300) {
+            co.insert("remote".into(), json!(clean(crate::hook::remote_name(&r))));
+        }
+        if let Some(b) = word(&c["branch"], 200) {
+            co.insert("branch".into(), json!(clean(crate::hook::redact(&b))));
+        }
+        if let Some(h) = word(&c["head"], 64).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())) {
+            co.insert("head".into(), json!(h));
+        }
+        for k in ["dirty", "ahead"] {
+            if let Some(n) = c[k].as_u64() {
+                co.insert(k.into(), json!(n));
+            }
+        }
+        if !co.is_empty() {
+            out.insert("checkout".into(), Value::Object(co));
+        }
+    }
+    if let Some(why) = args["stopped"].as_str().filter(|w| STOPPED.contains(w)) {
+        out.insert("stopped".into(), json!(why));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// `body` with `about` as the last line of its first paragraph, which says what the part is and is no turn.
+fn with_about(body: &str, about: Option<&Value>) -> String {
+    let Some(about) = about else {
+        return body.to_string();
+    };
+    let (head, turns) = body.split_once("\n\n").unwrap_or((body, ""));
+    match turns.is_empty() {
+        true => format!("{head}\n{ABOUT}{about}"),
+        false => format!("{head}\n{ABOUT}{about}\n\n{turns}"),
+    }
+}
+
+/// What a kept part says of its session beside its turns ([`about`]), if anything.
+pub(crate) fn about_of(body: &str) -> Option<Value> {
+    let head = body.split_once("\n\n").map_or(body, |(h, _)| h);
+    let line = head.lines().rev().find_map(|l| l.strip_prefix(ABOUT))?;
+    serde_json::from_str(line).ok()
+}
+
 /// `{check: true}` where the scope keeps them: given `harness` and `session_id`, also where the caller's parts of
 /// that session stand, `from` the entry its last part starts at and `bytes` what the parts before it hold. A hook
 /// that lost its marker sends again from there, replacing that part, instead of sending the session twice. Where
@@ -339,6 +430,12 @@ pub async fn keep(
         true => crate::pii::redact(&body).0,
         false => body,
     };
+    // Nothing a sender wrote opens a line as what says where the session stands: only [`about`] does.
+    let body = body.replace(&format!("\n{ABOUT}"), "\nAbout the session: ");
+    let body = with_about(
+        &body,
+        about(args, harness, session, dir.redacts_pii(scope)).as_ref(),
+    );
     let ends = to.map(|to| ending(from, to)).unwrap_or_default();
     let source = format!("{signed}{SOURCE}{harness}:{repo}:{session}");
     let doc = document(harness, session, from);

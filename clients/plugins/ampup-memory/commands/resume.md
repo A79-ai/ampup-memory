@@ -1,6 +1,6 @@
 ---
 description: Pick up a session you ran in another coding agent (Codex, Cursor, Gemini CLI) where it stopped, from the team memory (AmpUp Memory)
-argument-hint: "[agent, or a session's id]"
+argument-hint: "[agent, or a session's id] [--exact]"
 allowed-tools: Bash("${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client" resume:*)
 disable-model-invocation: true
 ---

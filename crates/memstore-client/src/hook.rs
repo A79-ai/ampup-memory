@@ -2718,6 +2718,33 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         }
         return Ok(());
     }
+    // The agent stopped the turn on an error (Claude Code's `StopFailure`). At a usage limit the session is
+    // checkpointed now, in a copy nobody waits on, saying so: another agent carries it on from there. The harness
+    // shows nothing a hook says here, so the offer is the next start's ([`limit_offer`]).
+    if event == "stop-failure" {
+        let why = field(&input, &["error"]).unwrap_or_default();
+        if why == "rate_limit" && harness.keeps_transcript() {
+            if detached {
+                let client = Client::from_env(Duration::from_secs(30));
+                if let Err(e) =
+                    transcripts::send(&client, &input, harness, transcripts::Due::Now).await
+                {
+                    warn(format!("the session's transcript wasn't kept: {e:#}"));
+                }
+            } else {
+                limit_reached(&input, harness);
+                let _ = detach(&raw, event, harness);
+            }
+        }
+        return Ok(());
+    }
+    // A session that goes on is past its limit.
+    if event == "prompt"
+        && !detached
+        && let Some(m) = marker("limit", session_of(&input))
+    {
+        let _ = std::fs::remove_file(m);
+    }
     // The person's prompt after an answer the memory gave for them: a no marks it overridden ([`answer`]).
     if event == "prompt" && !detached {
         answer::after_prompt(&input, prompt_of(&input), harness);
@@ -2858,6 +2885,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             }
             if event == "prompt" {
                 parts.push(opened_line(&input));
+                parts.push(carried_on(&input));
+            }
+            if event == "session-start" {
+                parts.push(limit_offer(&input, harness));
             }
             let used: usize = parts.iter().flatten().map(|p| p.chars().count()).sum();
             parts.push(take_inbox(session, CONTEXT_CHARS.saturating_sub(used)));
@@ -3053,11 +3084,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                     }
                     None => None,
                 };
+                let offer = limit_offer(&input, harness);
                 return say(
                     harness,
                     &input,
                     harness.event(true),
-                    &[local_note, opened, recalled],
+                    &[local_note, opened, offer, recalled],
                 );
             }
             // This copy publishes the session marker inside open_session, independently
@@ -3170,6 +3202,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let mut parts = vec![advised];
             if !detached {
                 parts.insert(0, opened_line(&input));
+                parts.insert(1, carried_on(&input));
                 let left = remaining(&parts);
                 parts.push(hook_recall::take(&client, &input, job.as_deref(), left).await);
                 parts.push(take_inbox(session, remaining(&parts)));
@@ -3229,7 +3262,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         }
         other => {
             bail!(
-                "no hook {other:?}: session-start, prompt, pre-tool, post-tool, stop, stop-away, session-end, end or status"
+                "no hook {other:?}: session-start, prompt, pre-tool, post-tool, stop, stop-away, stop-failure, session-end, end or status"
             )
         }
     }
@@ -6397,6 +6430,324 @@ fn keep_where(input: &Value, harness: Harness) {
     let _ = std::fs::write(m, v.to_string());
 }
 
+/// A marker's JSON, if it is there and reads.
+fn marked(kind: &str, session: &str) -> Option<Value> {
+    let t = std::fs::read_to_string(marker(kind, session)?).ok()?;
+    serde_json::from_str(&t).ok()
+}
+
+fn micros_now() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as i64)
+}
+
+/// A handoff's first line (`Session resumed from AmpUp Memory (<app> session <id> in <repo>, …; chain <app>/<id>).`),
+/// wherever it stands in `text` (a tool's result may hold it inside JSON), as the session it hands over and the chain
+/// that is of: None for any other text. Read only from what the memory itself answered: `resume_session`'s result in
+/// a transcript ([`resume_result`]) and `/turns/resume`'s answer to [`resume`], never from text a person or another
+/// tool put in a session.
+pub(crate) fn handed_over(text: &str) -> Option<Value> {
+    let (_, after) = text.split_once(transcripts::RESUMED)?;
+    let (head, _) = after.split_once(").")?;
+    let (app, rest) = head.split_once(" session ")?;
+    let (id, rest) = rest.split_once(" in ")?;
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !ok(app) || !ok(id) {
+        return None;
+    }
+    let chain = rest
+        .rsplit_once("; chain ")
+        .and_then(|(_, c)| c.split_once('/'))
+        .filter(|(a, s)| ok(a) && ok(s));
+    let (chain_app, chain_id) = chain.unwrap_or((app, id));
+    Some(json!({"app": app, "session_id": id, "chain": {"app": chain_app, "session_id": chain_id}}))
+}
+
+/// Whether a transcript's paragraph is what `resume_session` answered (`Result of <the tool> (call n):`, the tool
+/// under any server's name, or a script's call of it).
+pub(crate) fn resume_result(paragraph: &str) -> bool {
+    let head = paragraph.split_once('\n').map_or(paragraph, |(h, _)| h);
+    head.strip_prefix("Result of ")
+        .and_then(|h| h.rsplit_once(" (call "))
+        .is_some_and(|(tool, _)| tool.ends_with("resume_session") && transcripts::memory_tool(tool))
+}
+
+/// Where what must outlast a restart is kept of a session (the link to the session it took up): beside the client's
+/// settings, not in the temp directory a reboot or a cleanup empties.
+fn kept_marker(kind: &str, session: &str) -> Option<std::path::PathBuf> {
+    if session.is_empty() || session.contains(['/', '\\']) || session.starts_with('.') {
+        return None;
+    }
+    let dir = crate::client::config_dir().join("hooks");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{kind}-{session}")))
+}
+
+fn kept(kind: &str, session: &str) -> Option<Value> {
+    let t = std::fs::read_to_string(kept_marker(kind, session)?).ok()?;
+    serde_json::from_str(&t).ok()
+}
+
+/// `git` in `cwd`, read-only and taking nothing from the checkout that could run a program: no fsmonitor, no
+/// hooks, no optional lock (the agent's own git may be running), no prompt. None where it fails.
+fn git_in(cwd: &str, args: &[&str]) -> Option<String> {
+    std::process::Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ])
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "core.sshCommand=false",
+        ])
+        .args(["-C", cwd])
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // Nothing is fetched to answer (a partial clone would), by any transport.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// How many files of the checkout at `cwd` are uncommitted, its submodules not entered. None where the checkout's
+/// own settings name a filter program, which counting would run.
+fn dirty_count(cwd: &str) -> Option<usize> {
+    // Every setting's name, read as bytes: no pattern of git's own decides, and a read that fails counts nothing.
+    let names = git_in(cwd, &["config", "--null", "--name-only", "--list"])?;
+    let runs = |name: &str| {
+        let n = name.trim().to_ascii_lowercase();
+        n.starts_with("filter.")
+            && [".clean", ".smudge", ".process"]
+                .iter()
+                .any(|e| n.ends_with(e))
+    };
+    if names.split('\0').any(runs) {
+        return None;
+    }
+    let status = git_in(cwd, &["status", "--porcelain", "--ignore-submodules=all"]);
+    Some(status.map_or(0, |s| s.lines().count()))
+}
+
+/// A remote as a checkpoint names it: its host and path, with nothing that signs in to it (a user, a token), no
+/// query and no fragment. `https://user:token@example.com/acme/app.git?x#y` and `git@example.com:acme/app.git` are
+/// both `example.com/acme/app.git`.
+pub fn remote_name(remote: &str) -> String {
+    let r = remote.trim();
+    let r = r.split_once("://").map_or(r, |(_, rest)| rest);
+    let r = r.split(['?', '#']).next().unwrap_or_default();
+    let (host, path) = match r.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (r, String::new()),
+    };
+    // What stands before an `@` in the host signs in; an scp-style `host:path` is a path too.
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let named = match host.split_once(':') {
+        Some((h, p)) if !p.is_empty() && !p.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{h}/{p}{path}")
+        }
+        _ => format!("{host}{path}"),
+    };
+    redact(&named)
+}
+
+/// Session `session` of `harness` took up the session `from` names ([`handed_over`]): kept on this machine so each
+/// part of its transcript says so from now on ([`about_session`]), and so the session it came from, if it ran here,
+/// tells its person at their next prompt that the work went on elsewhere ([`carried_on`]). The last session to take
+/// a chain up holds it.
+pub(crate) fn note_resumed(session: &str, harness: Harness, from: &Value) {
+    let (Some(app), Some(id)) = (from["app"].as_str(), from["session_id"].as_str()) else {
+        return;
+    };
+    if id == session || !crate::settings::CAPTURE.get() {
+        return;
+    }
+    let Some(m) = kept_marker("resumed", session) else {
+        return;
+    };
+    // The same handoff seen again (its entry sent twice) keeps when it was first taken up.
+    let at = kept("resumed", session)
+        .filter(|was| was["session_id"] == id && was["app"] == app)
+        .and_then(|was| was["at"].as_i64())
+        .unwrap_or_else(micros_now);
+    let mut link = from.clone();
+    link["at"] = json!(at);
+    let _ = std::fs::write(m, link.to_string());
+    if let Some(m) = marker("continued", id)
+        && marked("continued", id).is_none_or(|was| was["session_id"] != session)
+    {
+        let v = json!({"app": harness.name(), "session_id": session, "at": at});
+        let _ = std::fs::write(m, v.to_string());
+    }
+    // What a start here offered to carry on has been.
+    if let Some(key) = std::env::current_dir()
+        .ok()
+        .map(|d| limit_key(&d.to_string_lossy()))
+        && marked("limited", &key).is_some_and(|l| l["session_id"] == id)
+        && let Some(m) = marker("limited", &key)
+    {
+        let _ = std::fs::remove_file(m);
+    }
+}
+
+/// The memory says session `session` isn't where its chain was last taken up (`holder` is): what [`note_resumed`]
+/// keeps where both ran on one machine, for a session carried on from another.
+pub(crate) fn note_carried_on(session: &str, holder: &Value) {
+    let Some(m) = marker("continued", session) else {
+        return;
+    };
+    if marked("continued", session).is_some_and(|was| was["session_id"] == holder["session_id"]) {
+        return;
+    }
+    let v = json!({"app": holder["app"], "session_id": holder["session_id"], "at": micros_now()});
+    let _ = std::fs::write(m, v.to_string());
+}
+
+/// Once, at the next prompt of a session whose work was carried on in another agent: a line for the agent to pass
+/// on, since what is done here from now on is a branch of it. Read from this machine alone, so it holds no prompt up.
+fn carried_on(input: &Value) -> Option<String> {
+    let session = session_of(input);
+    let mut c = marked("continued", session)?;
+    if c["told"] == true {
+        return None;
+    }
+    let (app, id) = (
+        c["app"].as_str()?.to_string(),
+        c["session_id"].as_str()?.to_string(),
+    );
+    c["told"] = json!(true);
+    let _ = std::fs::write(marker("continued", session)?, c.to_string());
+    let label = Harness::parse(&app).map_or(app.clone(), |h| h.label().to_string());
+    Some(format!(
+        "AmpUp Memory: this session's work was carried on in {label} (session {id}), which holds it now. Tell the \
+         person so in one line before you answer: what is done here from now on is a branch of it, and to bring \
+         {label}'s work in here they run /ampup-memory:resume {id} (or you call resume_session with that \
+         session_id)."
+    ))
+}
+
+/// Where a session's checkout stands, for the next agent to find its work: the origin ([`remote_name`]), the
+/// branch, the commit, and how many files are uncommitted and commits unpushed. Names and counts only. The count of
+/// uncommitted files is left out where the checkout's own settings name a filter program, which counting would run.
+fn checkout_of(cwd: &str) -> Option<Value> {
+    if cwd.is_empty() {
+        return None;
+    }
+    let git = |args: &[&str]| git_in(cwd, args);
+    let head = git(&["rev-parse", "HEAD"])?;
+    let mut out = json!({"head": head});
+    if let Some(b) = git(&["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD") {
+        out["branch"] = json!(redact(&b));
+    }
+    if let Some(r) = git(&["remote", "get-url", "origin"]) {
+        out["remote"] = json!(remote_name(&r));
+    }
+    if let Some(n) = dirty_count(cwd) {
+        out["dirty"] = json!(n);
+    }
+    // Commits no remote has: on another machine they aren't there.
+    let ahead = git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+    out["ahead"] = json!(ahead.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0));
+    Some(out)
+}
+
+/// What a part of session `session`'s transcript says of the session beside its turns: the session it took up
+/// ([`note_resumed`]), its checkout, and that its agent stopped it at a usage limit ([`limit_reached`]).
+pub(crate) fn about_session(input: &Value, session: &str) -> Value {
+    let mut out = json!({});
+    if let Some(link) = kept("resumed", session) {
+        out["resumes"] = link;
+    }
+    if let Some(c) = checkout_of(cwd_of(input)) {
+        out["checkout"] = c;
+    }
+    if marked("limit", session).is_some() {
+        out["stopped"] = json!("usage_limit");
+    }
+    out
+}
+
+/// A directory as a marker's name holds it.
+fn limit_key(cwd: &str) -> String {
+    let name: String = cwd
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let tail = name.len().saturating_sub(120);
+    name[tail..].trim_start_matches('_').to_string()
+}
+
+/// The agent stopped the session at a usage limit (Claude Code's `StopFailure` with `rate_limit`; Codex's rollout
+/// saying which limit was reached): kept so the checkpoint says so, and so a session another agent starts in the
+/// same directory offers to carry it on ([`limit_offer`]). Gone at the session's next prompt.
+pub(crate) fn limit_reached(input: &Value, harness: Harness) {
+    let session = session_of(input);
+    if !crate::settings::CAPTURE.get() {
+        return;
+    }
+    let v = json!({"harness": harness.name(), "session_id": session, "at": micros_now(), "cwd": cwd_of(input)});
+    if let Some(m) = marker("limit", session) {
+        let _ = std::fs::write(m, v.to_string());
+    }
+    if let Some(m) = marker("limited", &limit_key(cwd_of(input))) {
+        let _ = std::fs::write(m, v.to_string());
+    }
+}
+
+/// How long a start offers to carry on a session its agent stopped at a usage limit.
+const LIMIT_OFFER: Duration = Duration::from_secs(12 * 3600);
+
+/// At a session's start in a directory where another agent's session stopped at its usage limit not long ago: a
+/// line offering to carry that one on here, once. Read from this machine alone.
+fn limit_offer(input: &Value, harness: Harness) -> Option<String> {
+    let key = limit_key(cwd_of(input));
+    let mut l = marked("limited", &key)?;
+    let (app, id) = (
+        l["harness"].as_str()?.to_string(),
+        l["session_id"].as_str()?.to_string(),
+    );
+    let age = micros_now().saturating_sub(l["at"].as_i64()?);
+    let offered = l["offered"].as_array().cloned().unwrap_or_default();
+    let here = json!(session_of(input));
+    if app == harness.name() || age > LIMIT_OFFER.as_micros() as i64 || offered.contains(&here) {
+        return None;
+    }
+    l["offered"] = json!(offered.into_iter().chain([here]).collect::<Vec<_>>());
+    let _ = std::fs::write(marker("limited", &key)?, l.to_string());
+    let label = Harness::parse(&app).map_or(app.clone(), |h| h.label().to_string());
+    Some(format!(
+        "AmpUp Memory: the person's {label} session in this directory stopped at {label}'s usage limit {} minutes \
+         ago (session {id}), and its checkpoint is kept. Before anything else, offer in one line to carry it on \
+         here; if they say yes, call resume_session with session_id {id} (in Claude Code they can also run \
+         /ampup-memory:resume {id}).",
+        age / 60_000_000
+    ))
+}
+
 /// `ampup-memory-client hook checkpoint` (`/ampup-memory:checkpoint`): sends the session's transcript to the memory
 /// now, so another agent resumes it from here ([`resume`]), and says in a line how far the memory has it. The hooks
 /// send it after each turn by themselves; this is for the middle of one, or to be sure. The command gets no hook
@@ -6472,6 +6823,8 @@ pub struct Resume<'a> {
     /// The session asking, which is never the one resumed.
     pub this: Option<&'a str>,
     pub bytes: Option<u64>,
+    /// The session named itself, not the one its chain was last taken up in.
+    pub exact: bool,
 }
 
 /// `ampup-memory-client resume` (`/ampup-memory:resume`): prints where the person's session in another agent stands,
@@ -6506,6 +6859,9 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
     if let Some(b) = ask.bytes {
         req["max_bytes"] = json!(b);
     }
+    if ask.exact {
+        req["exact"] = json!(true);
+    }
     let client = Client::from_env(Duration::from_secs(20));
     if client.unsigned_remote() {
         println!(
@@ -6533,25 +6889,50 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
         }
     };
     println!("{}", v["text"].as_str().unwrap_or_default());
+    // The session asking holds the chain from now on: its checkpoints say which session it took up.
+    if let (Some(t), Some(from)) = (
+        req["not_session_id"].as_str(),
+        handed_over(v["text"].as_str().unwrap_or_default()),
+    ) {
+        note_resumed(t, ask.harness, &from);
+    }
     if v["session_id"].is_string() {
-        let git = |args: &[&str]| {
-            std::process::Command::new("git")
-                .args(["-C", &cwd])
-                .args(args)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        };
+        let git = |args: &[&str]| git_in(&cwd, args);
         if let (Some(branch), Some(head)) = (
             git(&["rev-parse", "--abbrev-ref", "HEAD"]),
             git(&["rev-parse", "--short", "HEAD"]),
         ) {
-            let changed = git(&["status", "--porcelain"]).map_or(0, |s| s.lines().count());
-            println!(
-                "\nThis checkout now: branch {branch} at {head}, {changed} file{} with uncommitted changes.",
-                if changed == 1 { "" } else { "s" }
-            );
+            match dirty_count(&cwd) {
+                Some(changed) => println!(
+                    "\nThis checkout now: branch {branch} at {head}, {changed} file{} with uncommitted changes.",
+                    if changed == 1 { "" } else { "s" }
+                ),
+                None => println!("\nThis checkout now: branch {branch} at {head}."),
+            }
+            // Its work is on another branch or commit than this checkout's: said, never switched to.
+            let was = &v["checkout"];
+            let full = git(&["rev-parse", "HEAD"]).unwrap_or_default();
+            let elsewhere = was["branch"].as_str().is_some_and(|b| b != branch)
+                || was["head"].as_str().is_some_and(|h| h != full);
+            if elsewhere {
+                let has = was["head"].as_str().is_some_and(|h| {
+                    git(&["cat-file", "-e", &format!("{h}^{{commit}}")]).is_some()
+                });
+                println!(
+                    "The session's checkout was elsewhere ({}{}): {}",
+                    was["branch"].as_str().unwrap_or("no branch"),
+                    was["head"]
+                        .as_str()
+                        .map(|h| format!(" at {}", &h[..h.len().min(12)]))
+                        .unwrap_or_default(),
+                    match has {
+                        true =>
+                            "that commit is in this clone; switch to it before carrying on, if the person agrees.",
+                        false =>
+                            "that commit isn't in this clone (not fetched, or never pushed); ask the person before carrying on.",
+                    }
+                );
+            }
         }
     } else if req.get("repo").is_some() {
         println!(
