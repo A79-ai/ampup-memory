@@ -78,6 +78,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /turns/forget` | `{app, session_id, seq?}` | Forgets one message appended to a session of the caller's, or everything kept of the conversation |
 | `POST /turns/search` | `{query?, session_id?, app?, role?, since?, until?, limit?}` | The caller's own past sessions, by keyword ([below](#your-own-sessions)) |
 | `POST /turns/read` | `{session_id, app?, from_seq?, kind?, limit?}` | One of the caller's own sessions, its turns in order |
+| `POST /turns/resume` | `{repo?, not_app?, app?, session_id?, max_bytes?}` | Where one of the caller's own sessions stopped, to carry on in another agent ([below](#your-own-sessions)) |
 | `POST /browse` | `{op, path?, …}` | Memory as file trees: `sources/`, `entities/`, `skills/` |
 | `POST /facts/list` | `{entity?, entity_type?, predicate?, source?, tags?, status?, text?, limit?, cursor?}` | Facts the caller may read, newest first |
 | `POST /advice/list` | `{space?, category?, situation?, text?, …}` | Situations whose advice the caller may read, with evidence tallies |
@@ -219,7 +220,7 @@ curl -s localhost:8080/browse -d '{"op": "ls", "path": ["entities", "deal", "42"
 
 ### Your own sessions
 
-`/turns/search`, `/turns/sessions` and `/turns/read` answer from the transcripts the coding-agent hooks keep
+`/turns/search`, `/turns/sessions`, `/turns/read` and `/turns/resume` answer from the transcripts the coding-agent hooks keep
 ([coding-agents.md](coding-agents.md)) and the messages any app appends with `POST /turns`, to the person whose sessions they are and to nobody else. Another member, an
 admin, the operator and every service key get the answer an unknown session gets. `/search` and `/advice` never return a
 turn.
@@ -232,6 +233,13 @@ turn.
   `first_at` is when the session began, and null while more than the server reads at once isn't indexed yet.
 - `/turns/read` answers `{session_id, turns: [{…, text}], next_seq, next_kind}`, from turn `from_seq` on, 20 turns by default, 200 or
   about 1 MB at most. `next_seq` is where the next page starts, or null, and `next_kind` the `kind` to send with it.
+
+- `/turns/resume` answers `{session_id, app, repo, title, last_at, turns, from_seq, whole, document, episodes, text}`
+  for the session named, else the caller's newest in `repo` that `not_app` didn't run (or that `app` ran). `text` is a
+  handoff for another agent to carry on from: what the session first asked, then its last turns, as many as fit
+  `max_bytes` (24,000 by default, 96,000 at most), each cut short (4,000 characters of a prompt or an answer, 600 of a
+  tool's call or result), and always the last thing the person said. It is as current as the hooks' last send, which
+  follows each turn. `session_id` is null where there is none to resume.
 
 A turn's `kind` is `transcript` (sent by a hook to `/transcripts`) or `turns` (appended), each with numbers of its own;
 one session may hold both, the transcript's first. `id` names a turn whole.

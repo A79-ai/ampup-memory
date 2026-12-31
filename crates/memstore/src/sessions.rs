@@ -469,7 +469,7 @@ pub async fn hand_over(store: &Store, scope: &Scope, who: &Principal, id: &str) 
 }
 
 /// `us` microseconds before now, in words.
-fn ago(us: i64) -> String {
+pub(crate) fn ago(us: i64) -> String {
     let m = us.max(0) / 60_000_000;
     match (m / (60 * 24), m / 60, m) {
         (d, _, _) if d >= 2 => format!("{d} days ago"),

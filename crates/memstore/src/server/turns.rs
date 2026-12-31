@@ -1,5 +1,6 @@
 //! `POST /turns/search`, `/turns/sessions`, `/turns/read` and the `search_sessions` tool: a person's own past sessions,
-//! turn by turn ([`crate::turns`]); `POST /turns` and `/turns/forget`, which add to them ([`crate::turns_append`]).
+//! turn by turn ([`crate::turns`]); `POST /turns/resume` and the `resume_session` tool, which hand one on to another
+//! agent where it stopped; `POST /turns` and `/turns/forget`, which add to them ([`crate::turns_append`]).
 //!
 //! Whose they are is the caller's sign-in's to say ([`reader`]), whatever the request holds. A caller with no sessions of
 //! their own to read here is not refused in words of its own: they get what a person gets who names a session that
@@ -13,6 +14,8 @@ use crate::turns::{KINDS, Reader};
 
 /// The tool's name.
 pub(super) const TOOL: &str = "search_sessions";
+/// The tool that hands a session on to another agent.
+pub(super) const RESUME: &str = "resume_session";
 /// Longest line a cut leaves the rest of that may be a tool's answer: a trace keeps 200 characters of one, after its
 /// arrow and size.
 const HALF_LINE: usize = 240;
@@ -217,6 +220,47 @@ pub(super) async fn read(
         ..Default::default()
     };
     crate::turns::read(store, session, who, &filter, from, kind.as_deref(), limit).await
+}
+
+/// `/turns/resume`, and the `resume_session` tool: where one of the reader's sessions stands, to carry on from
+/// ([`crate::turns::resume`]).
+pub(super) async fn resume(
+    store: &Store,
+    session: &Session,
+    who: Option<&Reader>,
+    args: &Value,
+) -> anyhow::Result<Value> {
+    let ask = crate::turns::Resume {
+        session: word(args, "session_id"),
+        app: word(args, "app"),
+        not_app: word(args, "not_app"),
+        repo: word(args, "repo"),
+        not_session: word(args, "not_session_id"),
+        bytes: number(args, "max_bytes")?.map(|n| n as usize),
+    };
+    crate::turns::resume(store, session, who, &ask).await
+}
+
+/// `resume_session` as `tools/list` says it.
+pub(super) fn resume_tool() -> Value {
+    json!({
+        "name": RESUME,
+        "annotations": {"readOnlyHint": true, "openWorldHint": false},
+        "description": "Pick up a session this user ran in another coding agent (Claude Code, Codex, ...) where it \
+            stopped: what they first asked and its last turns, from the transcript AmpUp Memory keeps after each \
+            turn. Call it when the user asks to resume, continue or pick up their earlier session, then carry on \
+            from where it stops. With no session_id, their newest session in repo that isn't this agent's.",
+        "inputSchema": {"type": "object", "properties": {
+            "repo": {"type": "string", "description": "The repository's name (its origin's last word, else its \
+                folder's), to resume the newest session there"},
+            "not_app": {"type": "string", "description": "This agent (claude-code, codex, ...): its own sessions \
+                are passed over"},
+            "app": {"type": "string", "description": "Only a session of this agent"},
+            "session_id": {"type": "string", "description": "One session, by the id search_sessions lists it by"},
+            "max_bytes": {"type": "integer", "description": "How much of its end to hand over: default 24000, at \
+                most 96000"},
+        }},
+    })
 }
 
 /// The tool's answer: a line a turn (or a session), and how to read around one.
