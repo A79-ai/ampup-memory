@@ -15553,3 +15553,51 @@ async fn a_branch_follows_main_in_whichever_order_its_tables_are_read() {
     }
     assert!(found.is_empty(), "{found:#?}");
 }
+
+/// Commits queued together are written as one batch. Where one memory's part fails, its sender hears why, and the sender
+/// of another's hears only that nothing of its own was saved: also where one's name begins the other's, and where one
+/// is a person's.
+#[tokio::test]
+async fn a_sender_hears_only_of_its_own_part_of_a_batch() {
+    let org = |o: &str| Scope::org(o).unwrap();
+    let person = || Scope::User("xdana".into());
+    let note = |t: &str| {
+        [Episode::sourced(
+            &format!("note:{t}"),
+            t.as_bytes(),
+            &["user:alice"],
+        )]
+    };
+    for (gone, here) in [
+        (org("xacme"), org("xacme2")),
+        (org("xacme2"), org("xacme")),
+        (person(), org("xacme")),
+        (org("xacme"), person()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::local_store(dir.path()).await;
+        for scope in [&here, &gone] {
+            store.ensure_scope(scope).await.unwrap();
+            let first = note("first");
+            store.commit(scope, "agent", &first, &[]).await.unwrap();
+        }
+        let ns = iceberg::NamespaceIdent::new(gone.namespace());
+        for table in store.catalog().list_tables(&ns).await.unwrap() {
+            store.catalog().drop_table(&table).await.unwrap();
+        }
+        store.catalog().drop_namespace(&ns).await.unwrap();
+        let (one, two, three) = (note("one"), note("two"), note("three"));
+        let (a, b, c) = tokio::join!(
+            store.commit(&here, "agent", &one, &[]),
+            store.commit(&gone, "agent", &two, &[]),
+            store.commit(&here, "agent", &three, &[]),
+        );
+        let failed = format!("{:#}", b.expect_err("saved to a memory that is gone"));
+        assert!(failed.contains(&gone.namespace()), "its own: {failed}");
+        for heard in [a, c].into_iter().filter_map(Result::err) {
+            let heard = format!("{heard:#}");
+            assert!(!heard.contains("memory_"), "{here} heard: {heard}");
+            assert!(heard.starts_with("nothing was saved"), "{heard}");
+        }
+    }
+}

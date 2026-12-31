@@ -7456,6 +7456,40 @@ impl PendingCommit {
     }
 }
 
+/// What the sender of a commit to `to` hears of `e`, which failed its whole `batch`: `e` where it names no memory but `to`,
+/// else that nothing was saved. What decides how it is answered stays: that it may be saved, that the storage failed
+/// and when to try again.
+fn own_words(e: &str, to: &Scope, batch: &[PendingCommit]) -> String {
+    let own = (to.namespace(), to.to_string());
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    // Whether `name` is in `e` whole, not as part of a longer one.
+    let named = |name: &str| {
+        e.match_indices(name).any(|(at, _)| {
+            !e[..at].ends_with(part) && !e[at + name.len()..].starts_with(|c| part(c) || c == '/')
+        })
+    };
+    // Any memory's tables or files, one's that isn't in the batch too.
+    let tables = e.match_indices("memory_").any(|(at, _)| {
+        let name = &e[at..];
+        let name = &name[..name.find(|c| !part(c)).unwrap_or(name.len())];
+        let of = ["memory_org", "memory_team", "memory_user"];
+        name != own.0 && of.iter().any(|o| name.starts_with(o))
+    });
+    // The default org is written as the word alone, which names no one.
+    let scopes = batch.iter().map(|o| o.scope.to_string());
+    let mut scopes = scopes.filter(|o| *o != own.1 && o.contains(':'));
+    if !tables && !scopes.any(|o| named(&o)) {
+        return e.to_string();
+    }
+    if e.contains(retry::MAY_BE_SAVED) {
+        return retry::MAY_BE_SAVED.to_string();
+    }
+    match retry::kind_of(e) {
+        Some(kind) => format!("{}: {kind}", retry::NOT_SAVED),
+        None => retry::NOT_SAVED.to_string(),
+    }
+}
+
 /// Why a commit was left out of its batch.
 #[derive(Clone, Copy)]
 enum Out {
@@ -11023,7 +11057,10 @@ impl Store {
                     each
                 }
                 Ok(out) => ids.iter().map(|id| hear(id, out)).collect(),
-                Err(e) => vec![Err(e.clone()); batch.len()],
+                Err(e) => batch
+                    .iter()
+                    .map(|p| Err(own_words(e, &p.scope, &batch)))
+                    .collect(),
             };
             // A commit refused for its own content (it needs owner approval: extraction then holds it for the
             // owners), or because its source was deleted since it arrived, it couldn't be checked or what it changes was
