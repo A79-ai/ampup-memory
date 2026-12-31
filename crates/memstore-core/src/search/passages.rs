@@ -1534,6 +1534,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             fresh.iter().map(|(k, _)| k.as_str()),
         ))],
     )?;
+    search::join_marks(store, scope, &f_uri).await?;
     search::dropping::may_write(store, scope).await?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
     if recorded {
