@@ -167,7 +167,8 @@ curl -s localhost:8080/runs/reward -d '{"run_id": "…", "reward": 1, "reason": 
 
 1. **Sort.** Rewarded runs and sessions are sorted, 60 tasks a batch, into a map: category, then situation. Only
    the task text is shown to the model.
-2. **Link.** Each situation is linked to up to three compiled procedures that serve it.
+2. **Link.** Each situation is linked to up to three compiled procedures that serve it. Only new or changed situations are
+   linked again, or all of them when the procedures change.
 3. **Write.** For each situation with at least `--min-wrong` (default 2) runs that went wrong, the learning model
    reads up to 40 of its runs (newest wrong and newest right, at least 10 right when it has them) and the linked
    procedures, and writes one note: *When*, *Steps*, *Pitfalls*, *Evidence*. It is a general procedure and never
