@@ -6529,10 +6529,15 @@ fn git_in(cwd: &str, args: &[&str]) -> Option<String> {
 }
 
 /// How many files of the checkout at `cwd` are uncommitted, its submodules not entered. None where the checkout's
-/// own settings name a filter program, which counting would run.
+/// own settings (its repository's or worktree's, or ones given on a command line: not the person's own or the
+/// machine's, such as Git LFS set up for every repository) name a filter program, which counting would run.
 fn dirty_count(cwd: &str) -> Option<usize> {
-    // Every setting's name, read as bytes: no pattern of git's own decides, and a read that fails counts nothing.
-    let names = git_in(cwd, &["config", "--null", "--name-only", "--list"])?;
+    // Every setting's scope and name, read as bytes: no pattern of git's own decides, and a read that fails
+    // counts nothing.
+    let listed = git_in(
+        cwd,
+        &["config", "--null", "--show-scope", "--name-only", "--list"],
+    )?;
     let runs = |name: &str| {
         let n = name.trim().to_ascii_lowercase();
         n.starts_with("filter.")
@@ -6540,7 +6545,12 @@ fn dirty_count(cwd: &str) -> Option<usize> {
                 .iter()
                 .any(|e| n.ends_with(e))
     };
-    if names.split('\0').any(runs) {
+    let fields: Vec<&str> = listed.split('\0').collect();
+    let theirs = |scope: &str| !matches!(scope.trim(), "global" | "system");
+    if fields
+        .chunks(2)
+        .any(|c| c.len() == 2 && theirs(c[0]) && runs(c[1]))
+    {
         return None;
     }
     let status = git_in(cwd, &["status", "--porcelain", "--ignore-submodules=all"]);
@@ -6888,7 +6898,12 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
             return Ok(());
         }
     };
-    println!("{}", v["text"].as_str().unwrap_or_default());
+    let Some(text) = v["text"].as_str() else {
+        bail!(
+            "this AmpUp Memory server doesn't resume sessions yet (it answered without a handoff): it needs a newer engine"
+        );
+    };
+    println!("{text}");
     // The session asking holds the chain from now on: its checkpoints say which session it took up.
     if let (Some(t), Some(from)) = (
         req["not_session_id"].as_str(),

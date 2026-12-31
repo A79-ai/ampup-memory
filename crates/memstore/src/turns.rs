@@ -1196,13 +1196,16 @@ pub async fn resume(
         if let Some(r) = co["remote"].as_str() {
             line.push_str(&format!(" of {r}"));
         }
-        let (dirty, ahead) = (
-            co["dirty"].as_u64().unwrap_or(0),
-            co["ahead"].as_u64().unwrap_or(0),
-        );
-        line.push_str(&match (dirty, ahead) {
-            (0, 0) => ", with nothing uncommitted or unpushed.".to_string(),
-            _ => format!(
+        let ahead = co["ahead"].as_u64().unwrap_or(0);
+        line.push_str(&match (co["dirty"].as_u64(), ahead) {
+            (Some(0), 0) => ", with nothing uncommitted or unpushed.".to_string(),
+            // Its uncommitted files weren't counted (its client couldn't without running a program of the checkout).
+            (None, 0) => ", with nothing unpushed; its uncommitted files weren't counted.".to_string(),
+            (None, _) => format!(
+                ", with commits no remote has ({ahead}), and its uncommitted files weren't counted: those are only \
+                 on the machine it ran on, so on another machine its last changes may be missing."
+            ),
+            (Some(dirty), _) => format!(
                 ", with uncommitted files ({dirty}) or commits no remote has ({ahead}): those are only on the \
                  machine it ran on, so on another machine its last changes may be missing."
             ),
