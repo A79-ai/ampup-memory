@@ -12,7 +12,7 @@ import { ImportSkills } from "./importSkills";
 import { audience } from "./entity";
 import "./playground.css";
 import { useOption } from "./hashOptions";
-import { SessionTable, WentChip } from "../studio/sessionTable";
+import { personLabel, SessionTable, WentChip } from "../studio/sessionTable";
 import {
   BackLink,
   FilterSection,
@@ -1104,6 +1104,10 @@ function VersionModal({
   );
 }
 
+/** Whose conversation a session is, and its day: "Ada's conversation on 30 December". */
+const conversation = (u: Use) =>
+  `${u.mine || !u.person ? "Your" : `${personLabel(u.person)}'s`} conversation on ${new Date(u.at / 1000).toLocaleDateString(undefined, { day: "numeric", month: "long" })}`;
+
 /** The sessions a change came from that the reader may read, opened from a small "Source": each opens its trace. */
 function Source({
   d,
@@ -1123,9 +1127,11 @@ function Source({
         {from.map((u) => (
           <li key={u.id}>
             <button type="button" className="link" onClick={() => onTrace(u.id)}>
-              {u.task}
+              {conversation(u)}
+              {/* Two of one person's on one day are told apart by their time. */}
+              {from.some((o) => o !== u && conversation(o) === conversation(u)) &&
+                `, ${new Date(u.at / 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`}
             </button>
-            <span className="muted">{when(u.at)}</span>
           </li>
         ))}
       </ul>
