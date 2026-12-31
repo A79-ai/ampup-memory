@@ -6505,16 +6505,45 @@ fn git_in(cwd: &str, args: &[&str]) -> Option<String> {
             "-c",
             "core.untrackedCache=false",
         ])
-        .args(["-c", "core.hooksPath=/dev/null", "-C", cwd])
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "core.sshCommand=false",
+        ])
+        .args(["-C", cwd])
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Nothing is fetched to answer (a partial clone would), by any transport.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// How many files of the checkout at `cwd` are uncommitted, its submodules not entered. None where the checkout's
+/// own settings name a filter program, which counting would run.
+fn dirty_count(cwd: &str) -> Option<usize> {
+    let filters = git_in(
+        cwd,
+        &[
+            "config",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process)$",
+        ],
+    );
+    if filters.is_some_and(|f| !f.trim().is_empty()) {
+        return None;
+    }
+    let status = git_in(cwd, &["status", "--porcelain", "--ignore-submodules=all"]);
+    Some(status.map_or(0, |s| s.lines().count()))
 }
 
 /// A remote as a checkpoint names it: its host and path, with nothing that signs in to it (a user, a token), no
@@ -6630,13 +6659,8 @@ fn checkout_of(cwd: &str) -> Option<Value> {
     if let Some(r) = git(&["remote", "get-url", "origin"]) {
         out["remote"] = json!(remote_name(&r));
     }
-    let filters = git(&[
-        "config",
-        "--get-regexp",
-        r"^filter\..*\.(clean|smudge|process)$",
-    ]);
-    if filters.is_none_or(|f| f.trim().is_empty()) {
-        out["dirty"] = json!(git(&["status", "--porcelain"]).map_or(0, |s| s.lines().count()));
+    if let Some(n) = dirty_count(cwd) {
+        out["dirty"] = json!(n);
     }
     // Commits no remote has: on another machine they aren't there.
     let ahead = git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]);
@@ -6877,11 +6901,13 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
             git(&["rev-parse", "--abbrev-ref", "HEAD"]),
             git(&["rev-parse", "--short", "HEAD"]),
         ) {
-            let changed = git(&["status", "--porcelain"]).map_or(0, |s| s.lines().count());
-            println!(
-                "\nThis checkout now: branch {branch} at {head}, {changed} file{} with uncommitted changes.",
-                if changed == 1 { "" } else { "s" }
-            );
+            match dirty_count(&cwd) {
+                Some(changed) => println!(
+                    "\nThis checkout now: branch {branch} at {head}, {changed} file{} with uncommitted changes.",
+                    if changed == 1 { "" } else { "s" }
+                ),
+                None => println!("\nThis checkout now: branch {branch} at {head}."),
+            }
             // Its work is on another branch or commit than this checkout's: said, never switched to.
             let was = &v["checkout"];
             let full = git(&["rev-parse", "HEAD"]).unwrap_or_default();
