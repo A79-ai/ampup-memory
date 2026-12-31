@@ -855,6 +855,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         for part in new_rows.chunks(2048) {
             batches.push(texts_batch(part)?);
         }
+        // Reading and embedding take long: asked again right before the write.
+        search::dropping::may_write(store, scope).await?;
         append(&t_uri, batches, texts_schema()).await?;
         let mut batches = vec![];
         for part in out.chunks(4096) {
