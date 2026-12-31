@@ -109,11 +109,9 @@ answers with three lists, in this order:
   name. Each is its own row, first.
 - **The hybrid list** (`passages`). One search of the episodes' text, by keyword and by meaning together: the 50
   best episodes, each one row of its kind (`pr`, `ticket`, `thread`, `session`, `advice`, `skill`, or its source's
-  kind, `email`, …). A named row and the first 10 of these show up to 1,500 characters of their text: all of a
-  shorter one, else the up to three parts that hold the most of the query's words. The rows after them show about 600
-  (up to 1,200 of a text over 3,000). `cut_from` on a row says its `text` is a part, and how many characters the
-  whole has: `/episode` or `get_episode` reads the rest. Up to 5 advice notes and skills are searched for apart and
-  added to the 50. An episode that matches only in meaning is a row like any other. Working files (an index, a skill's
+  kind, `email`, …), shown by the part of it that holds the most
+  of the query's words, each counted once. Up to 5 advice notes and skills are searched for apart and added to
+  the 50. An episode that matches only in meaning is a row like any other. Working files (an index, a skill's
   graph, a connector's state) are never rows.
 - **The graph list** (`hits`). Facts about, and one link from, the entities the query names, or, when it names none, the
   entities the hybrid list's first 5 rows are about: at most 20, less every fact that cites an episode the hybrid

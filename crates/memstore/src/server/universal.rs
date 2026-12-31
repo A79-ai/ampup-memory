@@ -56,10 +56,10 @@ pub(super) struct Item {
     pub occurred_at: i64,
     /// What it is called: a pull request's or ticket's title, a skill's or advice note's, else its source.
     pub title: String,
-    /// Its text, or of a long one the part that best matches the query (`super::shown`).
+    /// The part of its text that best matches the query.
     pub text: String,
-    /// How many characters its whole text has, where `text` is a part of it.
-    pub cut_from: Option<usize>,
+    /// More of its text, for `search_memory`'s text answer alone: never in [`Item::to_json`].
+    pub fuller: super::Fuller,
     /// Source text's own score (reciprocal-rank fusion), or none for an item found by name.
     pub score: f32,
     /// Found by name: pinned first, never cut.
@@ -86,9 +86,6 @@ impl Item {
         });
         if let Some(s) = crate::source_sent(&self.source) {
             v["source_sent"] = json!(s);
-        }
-        if let Some(n) = self.cut_from {
-            v["cut_from"] = json!(n);
         }
         if self.named {
             v["named"] = json!(true);
@@ -685,15 +682,14 @@ async fn records(
         let text = String::from_utf8_lossy(&ep.body);
         let kind = kind_of(&ep.source, ep.document.as_deref(), &ep.about)
             .unwrap_or_else(|| search::passages::source_kind(&ep.source));
-        let (shown, cut_from) = super::shown(readable(&text), query, super::NOTE_CHARS);
         out.push(Item {
             kind,
             episode_id: id.clone(),
             source: ep.source.clone(),
             occurred_at: ep.occurred_at,
             title: title_or_source(&text, &ep.source, ep.occurred_at),
-            text: shown,
-            cut_from,
+            text: super::best_window(readable(&text), query, super::PASSAGE_CHARS),
+            fuller: super::Fuller::of(readable(&text), query),
             score: 0.0,
             named: true,
             scope: reads
@@ -1105,15 +1101,15 @@ pub(super) async fn source_text(
             continue;
         }
         seen.insert(e.clone());
-        let (text, cut_from) = super::passage_text(reads, &p, query, super::row_chars(out.len()));
+        let text = super::passage_lines(reads, &p);
         let item = Item {
             kind,
             episode_id: e.clone(),
             source: p.passage.source.clone(),
             occurred_at: p.passage.occurred_at,
             title: String::new(),
-            text,
-            cut_from,
+            text: super::passage_text(&text, query),
+            fuller: super::Fuller::of(&text, query),
             score: p.score,
             named: false,
             scope: reads
@@ -1204,16 +1200,13 @@ pub(super) async fn source_text(
         .collect();
     if !skills.is_empty() {
         let found = reads.episodes_to_answer(store, who, &skills).await?;
-        for (n, i) in items
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, i)| i.kind == "skill")
-        {
+        for i in items.iter_mut().filter(|i| i.kind == "skill") {
             if let Some((_, ep)) = found.get(&i.episode_id) {
                 let body = String::from_utf8_lossy(&ep.body);
                 let text = readable(&body);
                 i.title = title_of(text);
-                (i.text, i.cut_from) = super::shown(text, query, super::row_chars(n));
+                i.text = super::best_window(text, query, super::PASSAGE_CHARS);
+                i.fuller = super::Fuller::of(text, query);
             }
         }
     }
