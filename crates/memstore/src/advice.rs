@@ -1662,9 +1662,36 @@ pub struct Learned {
     /// Situations whose note an admin wrote ([`write_admin`]), left as it is whatever runs came in.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pinned: usize,
-    /// Situations whose task is the conversation itself ([`Situation::conversation`]): the team writes them no note.
+    /// Situations whose task is the conversation itself ([`Situation::conversation`]), with runs enough for a note: the
+    /// team writes them no note.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub conversation: usize,
+    /// Situations none of whose runs is read now (forgotten, retracted, set apart, or sorted into another since): no
+    /// note is written for them, and one they had is taken out of the map.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub no_runs: usize,
+    /// Situations whose note was written from the very runs (and procedures) they hold now: nothing to write.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unchanged: usize,
+    /// Situations whose note an admin held ([`Map::held`]): served to no one, and not written until released.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub held: usize,
+    /// Situations whose note is withheld for scoring worse ([`Map::withheld`]): not written until evidence brings it
+    /// back.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub withheld: usize,
+    /// Situations whose note an aggressive merge made this learn: edited from its runs at the next.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub merged: usize,
+    /// Situations whose rewrite on trial replaced their note this learn ([`Learned::trials_kept`]), not written again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub replaced_by_trial: usize,
+    /// Notes the learn this one picked up ([`Learned::resumed`]) wrote before it stopped: kept, not written again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub written_before: usize,
+    /// When the learn this one picked up began (µs), where it picked up one that stopped part way ([`Map::unfinished`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed: Option<i64>,
     /// Runs of the accounts the scope's admins set apart (`advice_learn_exclude`), which teach the team nothing.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub excluded: usize,
@@ -7255,6 +7282,7 @@ async fn learn_space_with(
         overridden,
         excluded: apart.len(),
         curation: curating.then(curate::Curated::default),
+        resumed: resumed.as_ref().map(|u| u.since),
         ..Default::default()
     };
     // What the sort refused before is kept only for runs still read and not sorted since; a parked run waits for a
@@ -7328,7 +7356,6 @@ async fn learn_space_with(
         converse(cx, deciding.as_ref(), scope, &mut map).await;
     }
     let conversation = map.conversation();
-    done.conversation = conversation.len();
     // Each situation's runs.
     let mut groups: BTreeMap<(String, String), Vec<&Run>> = BTreeMap::new();
     for (id, cs) in &map.assign {
@@ -7341,6 +7368,14 @@ async fn learn_space_with(
     }
     done.categories = map.categories.len();
     done.situations = map.categories.values().map(|c| c.situations.len()).sum();
+    // Each situation is counted once below, by what was done with it, so the counts add up to `situations`: those
+    // without a run read now aren't gone over at all.
+    done.no_runs = map
+        .categories
+        .iter()
+        .flat_map(|(c, cat)| cat.situations.keys().map(move |s| (c, s)))
+        .filter(|(c, s)| !groups.contains_key(&((*c).clone(), (*s).clone())))
+        .count();
     done.linked = map
         .categories
         .values()
@@ -7466,15 +7501,22 @@ async fn learn_space_with(
         // A note an aggressive merge made this learn is the union of its notes as they were: edited from its runs
         // at the next learn, which reads it back.
         if merged_now.contains_key(&k) {
+            done.merged += 1;
             continue;
         }
         // A held note is served to no one: no model call is spent on it until an admin releases it. Nor is one for
         // the conversation itself: the note it has stays, served to no one.
-        if map.held.contains(&k) || conversation.contains(&k) {
+        if map.held.contains(&k) {
+            done.held += 1;
+            continue;
+        }
+        if conversation.contains(&k) {
+            done.conversation += 1;
             continue;
         }
         // A withheld note is served to no one: no model call is spent on it until evidence brings it back.
         if map.withheld.contains_key(&k) {
+            done.withheld += 1;
             if let Some(cur) = done.curation.as_mut()
                 && !cur
                     .withheld
@@ -7559,6 +7601,7 @@ async fn learn_space_with(
                     kept_trials.push((k.clone(), String::from_utf8_lossy(&b).into_owned()));
                     done.trials_kept += 1;
                     if !rewriting {
+                        done.replaced_by_trial += 1;
                         continue;
                     }
                 }
@@ -7607,12 +7650,27 @@ async fn learn_space_with(
                         done.trials_dropped += 1;
                     }
                     if !rewriting {
+                        // A rewrite that lost leaves the note as it was: nothing to write until its runs change.
+                        match better {
+                            true => done.replaced_by_trial += 1,
+                            false => done.unchanged += 1,
+                        }
                         continue;
                     }
                 }
             }
         }
         if map.notes.get(&k) == Some(&h) && !rewriting {
+            // Written by the learn this one picked up, before it stopped, or long before.
+            let before = resumed.as_ref().is_some_and(|u| {
+                map.wrote.get(&k).is_some_and(|w| {
+                    w.at >= u.since && matches!(w.by.as_str(), "learned" | "edited")
+                })
+            });
+            match before {
+                true => done.written_before += 1,
+                false => done.unchanged += 1,
+            }
             continue;
         }
         // A note refused too often for these very runs waits for them to change ([`Map::refused_notes`]).
@@ -8051,6 +8109,7 @@ async fn learn_space_with(
                             space.tag()
                         );
                         map.written.insert(k, w);
+                        done.unchanged += 1;
                         progress.save(&mut map, docs).await?;
                         continue;
                     }
