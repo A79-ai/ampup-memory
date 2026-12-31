@@ -316,6 +316,17 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   `DROP_WITH_PURGE_ENABLED`).
 - The model-call cache, the embedding cache and backups keep what they hold after a forget. A deployment that must
   erase leaves the caches off, or clears them, and expires backups within the period it must.
+- **Exported model calls** stay where they were sent. With `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` set, the server sends
+  that tool each model call it makes, prompt and reply included, and those can hold text someone later forgets. No
+  forget, purge or org delete here reaches that copy: delete it in the tool, or have it expire there. Where the tool is
+  an AmpUp Memory server, the copy is the receiving org's: it goes with a delete by its source or a retention rule
+  there (sources start with `otel:`), then a purge, or with that org. No setting exports the calls without their
+  prompts and replies: leave the endpoint unset to export none, or name the orgs to export with
+  `AMPUP_MEMORY_TRACE_ORGS`.
+- **The server's log** can name a forgotten record. A forget can log who forgot it and parts of its source name, the
+  last part included (`mcp:…:note:…:pricing`). That part can be the writer's own words. Other lines name sources too,
+  some of them whole. No forget, purge or org delete changes the log: whoever runs the server sets how long it is
+  kept.
 
 ## Retention
 

@@ -335,6 +335,8 @@ set these in the environment Claude Code starts in:
   someone else stays, and the forget says so; an org admin can remove it. To forget a whole conversation, with
   everything the hooks kept of it, send its app and session id to `POST /turns/forget`
   ([http-api.md](http-api.md#your-own-sessions)): nothing more of it is kept, and a new conversation is kept as usual.
+  What you export to another tool stays there: no forget, purge or org delete here reaches it. Delete it in that tool,
+  or have it expire there.
 - **Caps.** A session the plugin records too counts toward the org's plan cap once: its exported copy isn't
   counted (a copy that arrives before the session's transcript counts for up to five minutes). A session only
   exported counts. At the cap an export is answered 403 with the cap's message, and an exporter does not send it
