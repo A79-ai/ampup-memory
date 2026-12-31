@@ -6528,33 +6528,43 @@ fn git_in(cwd: &str, args: &[&str]) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// How many files of the checkout at `cwd` are uncommitted, its submodules not entered. None where the checkout's
-/// own settings (its repository's or worktree's, or ones given on a command line: not the person's own or the
-/// machine's, such as Git LFS set up for every repository) name a filter program, which counting would run.
+/// How many files of the checkout at `cwd` are uncommitted, its submodules not entered. No filter program runs to
+/// count them: each one any setting names (the checkout's, the person's or the machine's, Git LFS among them) is
+/// switched off for the count, so a file a filter would have rewritten may count as changed. None where the
+/// settings can't be read.
 fn dirty_count(cwd: &str) -> Option<usize> {
-    // Every setting's scope and name, read as bytes: no pattern of git's own decides, and a read that fails
-    // counts nothing.
-    let listed = git_in(
-        cwd,
-        &["config", "--null", "--show-scope", "--name-only", "--list"],
-    )?;
-    let runs = |name: &str| {
-        let n = name.trim().to_ascii_lowercase();
-        n.starts_with("filter.")
-            && [".clean", ".smudge", ".process"]
-                .iter()
-                .any(|e| n.ends_with(e))
-    };
-    let fields: Vec<&str> = listed.split('\0').collect();
-    let theirs = |scope: &str| !matches!(scope.trim(), "global" | "system");
-    if fields
-        .chunks(2)
-        .any(|c| c.len() == 2 && theirs(c[0]) && runs(c[1]))
-    {
-        return None;
+    // Every setting's name, read as bytes: no pattern of git's own decides which is a filter's.
+    let listed = git_in(cwd, &["config", "--null", "--name-only", "--list"])?;
+    let mut off: Vec<String> = vec![];
+    for name in listed.split('\0') {
+        let n = name.trim();
+        let lower = n.to_ascii_lowercase();
+        let Some(end) = [".clean", ".smudge", ".process", ".required"]
+            .iter()
+            .find(|e| lower.ends_with(**e))
+        else {
+            continue;
+        };
+        if !lower.starts_with("filter.") || n.len() <= "filter.".len() + end.len() {
+            continue;
+        }
+        // A driver's name can't be given on a command line where it holds a line break or an `=`.
+        let driver = &n["filter.".len()..n.len() - end.len()];
+        if driver.contains(['\n', '=']) {
+            return None;
+        }
+        for (key, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            off.extend(["-c".to_string(), format!("filter.{driver}.{key}={value}")]);
+        }
     }
-    let status = git_in(cwd, &["status", "--porcelain", "--ignore-submodules=all"]);
-    Some(status.map_or(0, |s| s.lines().count()))
+    let mut args: Vec<&str> = off.iter().map(String::as_str).collect();
+    args.extend(["status", "--porcelain", "--ignore-submodules=all"]);
+    Some(git_in(cwd, &args).map_or(0, |s| s.lines().count()))
 }
 
 /// A remote as a checkpoint names it: its host and path, with nothing that signs in to it (a user, a token), no
