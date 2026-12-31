@@ -167,6 +167,18 @@ function opened(answer: string): { id?: string; context: string } {
   return { id: typeof v?.session_id === "string" ? v.session_id : undefined, context: parts.filter(Boolean).join("\n\n") }
 }
 
+// get_advice's answer as context: its advice, or, after a "No new advice" line, only what the server handed on beside
+// it (similar past errors, the person's notes that bear on this).
+function advised(answer: string): string {
+  const text = answer.trim()
+  if (!text || /^none\b/i.test(text)) return ""
+  if (/^no (new )?advice\b/i.test(text)) {
+    const end = text.indexOf("\n\n")
+    return end < 0 ? "" : text.slice(end).trim()
+  }
+  return `Advice for this, from how past runs went (follow it unless the data or the person says otherwise):\n${text}`
+}
+
 function found(answer: string): string {
   const text = answer.trim()
   // Nothing at all: not worth the room.
@@ -345,9 +357,8 @@ const plugin: OpenClawPluginDefinition = {
         const tools = await memory.tools(TURN_MS).catch(() => new Set<string>())
         if (id && tools.has("get_advice")) {
           const advice = await soft("get_advice", memory.call("get_advice", { question: clip(prompt, 2_000), session_id: id }, TURN_MS))
-          if (advice.trim() && !/^\s*(no advice|none)\b/i.test(advice)) {
-            parts.push(`Advice for this, from how past runs went (follow it unless the data or the person says otherwise):\n${advice.trim()}`)
-          }
+          const text = advised(advice)
+          if (text) parts.push(text)
         }
       }
       const f = found(await search)
