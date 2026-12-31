@@ -1528,27 +1528,32 @@ impl<'a> Text<'a> {
             first.push_str(&format!(" · {subject}"));
         }
         first.push_str(&format!(" [{r}]\n"));
-        let text = || {
-            let text = one_line(match whole {
-                true => &p.fuller.text,
-                false => &p.text,
-            });
+        // Its text without the title the row already shows.
+        let untitled = |text: &str| {
+            let text = one_line(text);
             let title = s.and_then(|s| s.header.title.as_deref()).map(one_line);
             title
                 .and_then(|t| text.strip_prefix(t.as_str()).map(str::trim_start))
                 .filter(|rest| !rest.is_empty())
                 .map_or(text.clone(), String::from)
         };
-        let line = match (whole, p.fuller.cut_from) {
-            (true, None) => format!("text: \"{}\"", text()),
-            (true, Some(n)) => format!(
-                "part of its {n} characters (get_episode reads all): \"…{}…\"",
-                text()
-            ),
-            (false, _) => match self.best_unit(e) {
+        let line = if whole {
+            let fuller = super::Fuller::of(&p.whole, self.query);
+            let text = untitled(&fuller.text);
+            match fuller.cut_from {
+                None => format!("text: \"{text}\""),
+                Some(n) => {
+                    format!("part of its {n} characters (get_episode reads all): \"…{text}…\"")
+                }
+            }
+        } else {
+            match self.best_unit(e) {
                 Some(u) => self.said(e, u),
-                None => format!("said: \"{}\"", excerpt(&text(), self.query, SNIPPET_CHARS)),
-            },
+                None => format!(
+                    "said: \"{}\"",
+                    excerpt(&untitled(&p.text), self.query, SNIPPET_CHARS)
+                ),
+            }
         };
         format!("{first}   {line}\n")
     }
