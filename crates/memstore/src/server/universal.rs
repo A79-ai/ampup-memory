@@ -58,8 +58,8 @@ pub(super) struct Item {
     pub title: String,
     /// The part of its text that best matches the query.
     pub text: String,
-    /// More of its text, for `search_memory`'s text answer alone: never in [`Item::to_json`].
-    pub fuller: super::Fuller,
+    /// Its whole text, for `search_memory`'s text answer alone ([`super::Fuller`]): never in [`Item::to_json`].
+    pub whole: String,
     /// Source text's own score (reciprocal-rank fusion), or none for an item found by name.
     pub score: f32,
     /// Found by name: pinned first, never cut.
@@ -689,7 +689,7 @@ async fn records(
             occurred_at: ep.occurred_at,
             title: title_or_source(&text, &ep.source, ep.occurred_at),
             text: super::best_window(readable(&text), query, super::PASSAGE_CHARS),
-            fuller: super::Fuller::of(readable(&text), query),
+            whole: readable(&text).to_string(),
             score: 0.0,
             named: true,
             scope: reads
@@ -1109,7 +1109,7 @@ pub(super) async fn source_text(
             occurred_at: p.passage.occurred_at,
             title: String::new(),
             text: super::passage_text(&text, query),
-            fuller: super::Fuller::of(&text, query),
+            whole: text,
             score: p.score,
             named: false,
             scope: reads
@@ -1206,7 +1206,7 @@ pub(super) async fn source_text(
                 let text = readable(&body);
                 i.title = title_of(text);
                 i.text = super::best_window(text, query, super::PASSAGE_CHARS);
-                i.fuller = super::Fuller::of(text, query);
+                i.whole = text.to_string();
             }
         }
     }
