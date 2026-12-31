@@ -10,15 +10,16 @@
 //   collector.mjs <first day, YYYY-MM-DD (UTC)> [<last day>]
 //
 // The parser holds every log it reads in memory until it is done, so the client asks for a long stretch a few days at a
-// time, the newest first, each in a process of its own: a log not written to since before the days asked for is left
-// for the run that asks for its days, and what a run read is in the cache for the next.
+// time, each in a process of its own, and a run reads only the logs that overlap its days: not one last written to
+// before them, nor one that begins after them (begins.ts).
 import "./sandbox.js";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { readUntil } from "./begins.js";
 import { folderNameOriginKey, originRepoName, projectOriginKey } from "codeburn/src/git-origin.js";
 import { billableOutputTokens } from "codeburn/src/models.js";
-import { parseAllSessions, withColdFirstPaintFloor } from "codeburn/src/parser.js";
+import { FIRST_PAINT_MTIME_MARGIN_MS, parseAllSessions, withColdFirstPaintFloor } from "codeburn/src/parser.js";
 
 type Use = {
   agent: string;
@@ -80,7 +81,10 @@ async function days(first: string, last?: string) {
     if (!d) out.set(key, (d = { use: new Map(), work: new Map(), skills: new Map() }));
     return d;
   };
-  const { result } = await withColdFirstPaintFloor(from, () => parseAllSessions({ start: from, end: to }));
+  if (stop) readUntil(to);
+  // The parser allows two days more for a clock that was wrong; the day before is enough.
+  const written = new Date(from.getTime() + FIRST_PAINT_MTIME_MARGIN_MS);
+  const { result } = await withColdFirstPaintFloor(written, () => parseAllSessions({ start: from, end: to }));
   for (const project of result) {
     const repo = repoOf(project.projectPath);
     for (const session of project.sessions) {

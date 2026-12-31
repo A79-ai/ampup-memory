@@ -39,6 +39,15 @@ const codeburn = {
     b.onResolve({ filter: /^codeburn\// }, (a) => ({
       path: join(source, a.path.slice("codeburn/".length).replace(/\.js$/, ".ts")),
     }));
+    // The one place the parser leaves a log for later, by when it was last written: here also by when it begins
+    // (src/begins.ts), so a run over older days doesn't hold every newer log too.
+    b.onLoad({ filter: /[\\/]src[\\/]parser\.ts$/ }, ({ path }) => {
+      const text = readFileSync(path, "utf8");
+      const last = "if (!shouldDeferToBackgroundFill(fp, cached, firstPaintFloorMs, firstPaintIncludesCachedFiles)) return false";
+      if (text.split(last).length !== 2) throw new Error("the parser no longer defers a log where this looks for it");
+      const both = last.replace(")) return", ") && !beginsTooLate(path)) return");
+      return { contents: `import { beginsTooLate } from ${JSON.stringify(join(here, "src/begins.ts"))}\n${text.replace(last, both)}`, loader: "ts" };
+    });
     // The server prices what is sent, so the parser's price lists (two thirds of the file) are left out.
     b.onLoad({ filter: /(litellm-snapshot|pricing-fallback)\.json$/ }, () => ({ contents: "{}", loader: "json" }));
   },

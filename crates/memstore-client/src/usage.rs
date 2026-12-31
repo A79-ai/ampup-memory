@@ -18,8 +18,9 @@
 //!   the names their own sessions gave it, and use anywhere else is sent as naming none. So no project of theirs is
 //!   named that a session of theirs hasn't.
 //!
-//! It holds what it reads in memory, so a long stretch is read [`WINDOW`] days at a time, the newest first, each in a
-//! process of its own and sent before the next is read ([`windows`]).
+//! It holds the logs it reads in memory, so a long stretch is read [`WINDOW`] days at a time, the newest first, each in a
+//! process of its own and sent before the next is read. Days that can't be read together are read one by one, and one
+//! that can't be read alone is left out, not the rest ([`collect_and_send`]).
 //!
 //! A collection that fails here says which step did ([`Failed`], a fixed word) to a memory that takes that, with this
 //! client's version and the kind of system: nothing it read, nor the words of the error.
@@ -27,6 +28,7 @@
 //! A day already sent as it is isn't sent again. `AMPUP_MEMORY_USAGE=off` turns it off here, whatever the org says, as
 //! do `AMPUP_MEMORY_CAPTURE=off` and personal mode.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -40,18 +42,27 @@ use crate::hook::Client;
 /// The build of clients/usage-collector.
 const COLLECTOR: &str = include_str!("../assets/usage-collector.mjs");
 
+/// The library Node needs that a Linux system may not have, and what stands in for it there (assets/libatomic.c).
+#[cfg(target_os = "linux")]
+const LIBATOMIC: (&str, &[u8]) = (
+    "libatomic.so.1",
+    include_bytes!(concat!(env!("OUT_DIR"), "/libatomic.so.1")),
+);
+
 const NODE: &str = "26.15.1";
 /// How often at most a session's start asks and collects.
 const EVERY: Duration = Duration::from_secs(6 * 3600);
-/// How long this client leaves it alone after it failed here (no Node for this machine, a day's logs too large to
-/// read): a scan that can't finish isn't worth starting at every session. One cut off by [`SCAN_MAX`] or by the
-/// network goes on at the next turn, and so does another version of this client, which may do better.
+/// How long this client leaves it alone after it could read nothing here (no Node for this machine): a scan that can't
+/// finish isn't worth starting at every session. One cut off by [`SCAN_MAX`] or by the network goes on at the next
+/// turn, and so does another version of this client, which may do better.
 const AFTER_FAILURE: u64 = 3 * 86_400;
 /// How long the scans of one collection may take together. What they read by then is kept ([`WINDOW`]).
 const SCAN_MAX: Duration = Duration::from_secs(20 * 60);
-/// The days one process reads: two and a half million model calls over [`FIRST_DAYS`] fit in its memory this many days
-/// at a time, and not much over a million at once.
+/// The days one process reads: it holds the logs that overlap them, and not many over a million model calls fit.
 const WINDOW: i64 = 5;
+/// How long what was read of the newest days is kept for the next collection, which then reads only what is new: all
+/// of it is held at every one, so it is begun again before it is many days' worth.
+const CACHE_FOR: Duration = Duration::from_secs(7 * 86_400);
 /// How far back the first send goes: the pages show 30 days beside the 30 before.
 const FIRST_DAYS: i64 = 60;
 /// The days sent in one request.
@@ -115,6 +126,11 @@ impl std::fmt::Display for Failed {
 
 impl Failed {
     const TIME: &str = "time";
+
+    /// Whether what was read made it fail, so that less of it, or other days, may do.
+    fn of_these_days(self) -> bool {
+        matches!(self.0, "memory" | "killed" | "crash" | "output")
+    }
 }
 
 /// What is known of one org's memory: whether it takes usage, and each day as it was last sent (its hash).
@@ -205,12 +221,13 @@ pub async fn run() -> Result<()> {
     }
     // One known only since the last send names use sent before it was: those days are worked out again.
     let told = Repos::of(&state.v["repos"]);
-    if repos.0.iter().any(|r| !told.0.contains(r)) {
-        state.v["last_day"] = Value::Null;
-    }
-    // So are those sent before the memory kept which agent each kind of work and skill was in.
-    if by_agent && state.v["by_agent"] != true {
-        state.v["last_day"] = Value::Null;
+    if repos.0.iter().any(|r| !told.0.contains(r))
+        // So are those sent before the memory kept which agent each kind of work and skill was in.
+        || (by_agent && state.v["by_agent"] != true)
+    {
+        for k in ["last_day", "todo", "unread"] {
+            state.v[k] = Value::Null;
+        }
     }
     state.v["repos"] = json!(repos.0);
     state.v["by_agent"] = json!(by_agent);
@@ -222,7 +239,9 @@ pub async fn run() -> Result<()> {
         // Read, and not taken by the memory: that says nothing of this machine.
         return Err(failed);
     };
-    let again = f.0 == Failed::TIME || failed.chain().any(|c| c.is::<reqwest::Error>());
+    let again = f.of_these_days()
+        || f.0 == Failed::TIME
+        || failed.chain().any(|c| c.is::<reqwest::Error>());
     if !again {
         state.v["not_before"] = json!(now() + AFTER_FAILURE);
         state.v["failed_by"] = json!(crate::naming::CLIENT_VERSION);
@@ -235,8 +254,11 @@ pub async fn run() -> Result<()> {
     Err(failed)
 }
 
-/// The days not sent yet, and the two before the last send, which may have gone on since: [`WINDOW`] at a time, each
-/// sent before the next is read, so what was read stays sent whatever comes of the rest.
+/// The days not sent yet, and the two before the last send, which may have gone on since: [`WINDOW`] at a time, the
+/// newest first, each sent before the next is read. The state holds the ones still to read (`todo`), so a collection
+/// cut off goes on where it stopped. Days that can't be read together are read one by one, and one that can't be read
+/// alone is left out (`unread`) and the rest read: it is tried again after [`AFTER_FAILURE`], or by another version
+/// of this client. Fails by the first of those, once all is done.
 async fn collect_and_send(
     client: &Client,
     state: &mut State,
@@ -245,47 +267,103 @@ async fn collect_and_send(
 ) -> Result<()> {
     let today = (now() / 86_400) as i64;
     let oldest = today - FIRST_DAYS + 1;
-    let first = state.v["last_day"]
-        .as_i64()
-        .map_or(oldest, |d| (d - 2).max(oldest));
+    let listed = |v: &Value| -> BTreeSet<i64> {
+        (v.as_array().into_iter().flatten())
+            .filter_map(Value::as_i64)
+            .collect()
+    };
+    let mut todo = listed(&state.v["todo"]);
+    let mut unread = listed(&state.v["unread"]["days"]);
+    let mut unread_at = state.v["unread"]["at"].as_u64().unwrap_or_else(now);
+    if state.v["unread"]["by"] != crate::naming::CLIENT_VERSION
+        || now() >= unread_at + AFTER_FAILURE
+    {
+        todo.append(&mut unread);
+        unread_at = now();
+    }
+    todo.extend(
+        state.v["last_day"]
+            .as_i64()
+            .map_or(oldest, |d| d.min(today) - 2)..=today,
+    );
+    todo.retain(|d| (oldest..=today).contains(d));
+    unread.retain(|d| *d >= oldest && !todo.contains(d));
+
     let node = node().await?;
     let began = Instant::now();
-    for (from, to) in windows(first, today) {
-        let mut found = scan(&node, from, to, began).await?;
-        if to.is_some() {
-            // As they stand now: the newest days' scan said so.
-            found["plans"] = Value::Null;
+    let mut failed = None;
+    let mut progress = false;
+    // The days from this one on are read one by one.
+    let mut alone = i64::MAX;
+    while let Some(last) = todo.last().copied() {
+        let one = last >= alone || state.v["one_by_one"] == true;
+        let size = if one { 1 } else { WINDOW };
+        let from = (last - size + 1..=last)
+            .rev()
+            .take_while(|d| todo.contains(d))
+            .last()
+            .unwrap_or(last);
+        match scan(&node, (from, last), today, began).await {
+            Ok(mut found) => {
+                if last < today {
+                    // As they stand now: the newest days' scan said so.
+                    found["plans"] = Value::Null;
+                }
+                if !send(client, state, &found, repos, by_agent).await? {
+                    return Ok(());
+                }
+                todo.retain(|d| *d < from);
+            }
+            Err(e) => {
+                let why = e.downcast_ref::<Failed>().copied();
+                let time = why.is_some_and(|f| f.0 == Failed::TIME);
+                let days = why.is_some_and(Failed::of_these_days);
+                if days && from < last {
+                    alone = from;
+                    continue;
+                }
+                if time && !progress && !one {
+                    // Not one window in all the time there is: a day at a time from now on.
+                    state.v["one_by_one"] = json!(true);
+                    state.save()?;
+                }
+                if days || (time && !progress && one) {
+                    todo.remove(&last);
+                    unread.insert(last);
+                    failed.get_or_insert(e);
+                } else {
+                    return Err(e);
+                }
+            }
         }
-        if !send(client, state, &found, repos, by_agent).await? {
-            return Ok(());
+        progress = true;
+        state.v["last_day"] = json!(today);
+        state.v["todo"] = json!(todo);
+        state.v["unread"] =
+            json!({"days": unread, "at": unread_at, "by": crate::naming::CLIENT_VERSION});
+        state.save()?;
+        if began.elapsed() > SCAN_MAX {
+            break;
         }
+    }
+    let _ = std::fs::remove_dir_all(dir().join("cache-older"));
+    if todo.is_empty() {
+        state.v["one_by_one"] = Value::Null;
     }
     // A day no longer collected needs no hash.
-    let oldest = date(today - FIRST_DAYS);
+    let before = date(oldest - 1);
     if let Some(d) = state.v["days"].as_object_mut() {
-        d.retain(|k, _| *k >= oldest);
+        d.retain(|k, _| *k >= before);
     }
-    state.v["last_day"] = json!(today);
-    state.save()
+    state.save()?;
+    failed.map_or(Ok(()), Err)
 }
 
-/// The days from `first` to `today`, [`WINDOW`] at a time, the newest first. That one has no last day: it goes on to
-/// now, which may be past midnight by the time it is read.
-fn windows(first: i64, today: i64) -> impl Iterator<Item = (i64, Option<i64>)> {
-    (0..)
-        .map(move |n| today - n * WINDOW)
-        .take_while(move |last| *last >= first)
-        .map(move |last| {
-            let from = (last - WINDOW + 1).max(first);
-            (from, (last < today).then_some(last))
-        })
-}
-
-/// Runs the collector over the days `from` to `to` (to now without one), of a collection whose scans `began` then.
-async fn scan(node: &Path, from: i64, to: Option<i64>, began: Instant) -> Result<Value> {
+/// Runs the collector over the days `from` to `last`, of a collection whose scans `began` then. `today` goes on to now,
+/// which may be past midnight by the time it is read.
+async fn scan(node: &Path, (from, last): (i64, i64), today: i64, began: Instant) -> Result<Value> {
     let dir = dir();
-    let cache = dir.join("cache");
-    std::fs::create_dir_all(&cache)?;
+    let cache = cache(last == today)?;
     let script = dir.join("collector.mjs");
     if std::fs::read(&script).ok().as_deref() != Some(COLLECTOR.as_bytes()) {
         std::fs::write(&script, COLLECTOR)?;
@@ -298,7 +376,7 @@ async fn scan(node: &Path, from: i64, to: Option<i64>, began: Instant) -> Result
         .arg(format!("--allow-fs-write={}", cache.display()))
         .arg(&script)
         .arg(date(from))
-        .args(to.map(date))
+        .args((last < today).then(|| date(last)))
         .env_clear()
         .env("CODEBURN_CACHE_DIR", &cache)
         .env("CODEBURN_PRICING_SNAPSHOT_ONLY", "1")
@@ -331,6 +409,12 @@ async fn scan(node: &Path, from: i64, to: Option<i64>, began: Instant) -> Result
             cmd.env(k, v);
         }
     }
+    #[cfg(target_os = "linux")]
+    let lib = dir.join("lib");
+    #[cfg(target_os = "linux")]
+    if lib.is_dir() {
+        cmd.env("LD_LIBRARY_PATH", &lib);
+    }
     let mut child = cmd.spawn().context(Failed("node_start"))?;
     let status = loop {
         if let Some(s) = child.try_wait()? {
@@ -350,9 +434,51 @@ async fn scan(node: &Path, from: i64, to: Option<i64>, began: Instant) -> Result
     let _ = std::fs::remove_file(&out);
     let _ = std::fs::remove_file(&errors);
     if !status.success() {
-        return Err(anyhow!("{status}").context(why(status, &String::from_utf8_lossy(&said))));
+        let said = String::from_utf8_lossy(&said);
+        #[cfg(target_os = "linux")]
+        if said.contains(LIBATOMIC.0) && !lib.exists() {
+            std::fs::create_dir_all(&lib)?;
+            std::fs::write(lib.join(LIBATOMIC.0), LIBATOMIC.1)?;
+            return Box::pin(scan(node, (from, last), today, began)).await;
+        }
+        return Err(anyhow!("{status}").context(why(status, &said)));
     }
     serde_json::from_slice(&text?).context(Failed("output"))
+}
+
+/// The folder a scan may write: the one kept for the newest days, else an empty one, as older days aren't read again.
+fn cache(newest: bool) -> Result<PathBuf> {
+    // The repository each folder was a checkout of, which outlives the folder.
+    const REPOS: &str = "git-origins.json";
+    let dir = dir();
+    let (kept, began, once) = (
+        dir.join("cache"),
+        dir.join("cache-began"),
+        dir.join("cache-older"),
+    );
+    let _ = std::fs::remove_dir_all(&once);
+    let known = std::fs::read(kept.join(REPOS));
+    let empty = |cache: &Path| -> std::io::Result<()> {
+        std::fs::create_dir_all(cache)?;
+        known
+            .as_ref()
+            .map_or(Ok(()), |k| std::fs::write(cache.join(REPOS), k))
+    };
+    if !newest {
+        empty(&once)?;
+        return Ok(once);
+    }
+    let fresh = std::fs::metadata(&began)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() < CACHE_FOR);
+    if !fresh || !kept.is_dir() {
+        if kept.is_dir() {
+            std::fs::remove_dir_all(&kept)?;
+        }
+        empty(&kept)?;
+        std::fs::write(&began, b"")?;
+    }
+    Ok(kept)
 }
 
 /// Why a scan ended early, by how it did and what it `said`, which stays here.
@@ -430,7 +556,8 @@ async fn send(
     for (i, batch) in batches.iter().enumerate() {
         let mut body =
             json!({"machine": id, "days": batch.iter().map(|d| &d.1).collect::<Vec<_>>()});
-        if i == 0 {
+        // None says nothing: an empty list would take the place of the plans sent before.
+        if i == 0 && !plans.is_empty() {
             body["plans"] = json!(plans);
         }
         let v = client.post("/usage/local", &body).await?;
