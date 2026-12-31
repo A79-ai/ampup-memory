@@ -12,7 +12,7 @@ import { skillsWaiting, useRead, type Read, type SkillsWaiting, type SkillWaitin
 import type { Focus, Selection } from "./types";
 import { ErrorState, Icon, Skeleton } from "./ui";
 import { useCanWrite } from "./writes";
-import { NoteBody, needsReview, type Lesson, type Lessons } from "../studio/Learned";
+import { Overview, needsReview, type Lesson, type Lessons } from "../studio/Learned";
 import { personLabel } from "../studio/sessionTable";
 import "./learn.css";
 import "./decide.css";
@@ -26,8 +26,8 @@ const PAGE = 50;
 type Decisions = { ds: DreamDecision[]; total: number };
 
 /** The dream's decisions about advice in `status`, newest first: about people's own notes as `view` says whose, and,
- * for an admin, about the team's task notes (the admins' to decide, so in Mine too). A kind the reader may not ask for
- * is none. */
+ * in an admin's Everyone (`org`), about the team's task notes too. Mine holds only the reader's own notes. A kind the
+ * reader may not ask for is none. */
 function adviceDecisions(
   sel: Selection,
   admin: boolean,
@@ -36,9 +36,9 @@ function adviceDecisions(
   since?: number,
 ): Promise<Decisions> {
   const one = (kind: "own" | "task") =>
-    (kind === "task" && !admin
+    (kind === "task" && !(admin && view === "org")
       ? Promise.resolve({ decisions: [], total: 0 })
-      : review.dream(sel, { view: kind === "task" ? "org" : view, status, kind, since, limit: PAGE })
+      : review.dream(sel, { view, status, kind, since, limit: PAGE })
     ).then(
       (r) => ({ ds: r.decisions, total: r.total ?? r.decisions.length }),
       // Not the reader's to read (a member's view): none. Any other refusal, such as a request a proxy doesn't
@@ -780,11 +780,6 @@ function NoteModal({ sel, l, onClose }: { sel: Selection; l: Lesson; onClose: (d
         </>
       }
     >
-      {l.when && (
-        <p className="rs-review-summary">
-          <strong>When:</strong> {l.when}
-        </p>
-      )}
       <div className="dc-stats">
         <div>
           <span className="dc-stat-n">
@@ -818,13 +813,13 @@ function NoteModal({ sel, l, onClose }: { sel: Selection; l: Lesson; onClose: (d
         </div>
       )}
       <div className="rs-tabs">
-        <span className="rs-tab is-on">Full note as served</span>
+        <span className="rs-tab is-on">The note</span>
       </div>
       {whole.error && !whole.data ? (
         <p className="rs-error">{whole.error}</p>
       ) : text ? (
         <div className="dc-note">
-          <NoteBody note={text} />
+          <Overview l={{ ...l, lesson: text }} />
         </div>
       ) : whole.data === undefined ? (
         <Skeleton rows={4} title={false} />

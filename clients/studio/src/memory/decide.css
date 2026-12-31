@@ -430,6 +430,96 @@
   .dc-note .lr-more .lr-sec {
     margin-top: 8px;
   }
+  /* The note's Overview, as the Advice page lays it out (studio/learned.css): When to use, Steps, then folds. */
+  .dc-note .lv-overview {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .dc-note .lv-fold {
+    display: block;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  .dc-note .lv-fold-head {
+    all: unset;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 12px 16px;
+    cursor: pointer;
+  }
+  .dc-note .lv-fold-head:focus-visible {
+    outline: 2px solid var(--accent);
+    border-radius: 12px;
+  }
+  .dc-note .lv-chev {
+    color: var(--muted);
+    transition: transform 0.15s;
+  }
+  .dc-note .lv-fold.open .lv-chev {
+    transform: rotate(90deg);
+  }
+  .dc-note .lv-fold-title {
+    flex: 1;
+    font-size: 15px;
+    font-weight: 500;
+  }
+  .dc-note .lv-fold-aside {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .dc-note .lv-fold-body {
+    display: block;
+    padding: 0 18px 14px 40px;
+  }
+  .dc-note .lv-fold-body p {
+    margin: 0 0 6px;
+  }
+  .dc-note .lv-fold-body code {
+    font-family: var(--mono, ui-monospace, monospace);
+    font-size: 0.88em;
+    background: var(--code-bg);
+    border-radius: 4px;
+    padding: 0 4px;
+    overflow-wrap: anywhere;
+  }
+  .dc-note .lv-when {
+    margin: 0;
+    display: grid;
+    gap: 12px;
+  }
+  .dc-note .lv-when > div {
+    display: grid;
+    grid-template-columns: 84px minmax(0, 1fr);
+    gap: 14px;
+    align-items: baseline;
+  }
+  .dc-note .lv-when dt {
+    justify-self: start;
+    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    white-space: nowrap;
+  }
+  .dc-note .lv-when-use {
+    background: color-mix(in srgb, var(--ok) 16%, transparent);
+    color: var(--ok);
+  }
+  .dc-note .lv-when-not {
+    background: color-mix(in srgb, var(--error) 14%, transparent);
+    color: var(--error);
+  }
+  .dc-note .lv-when dd {
+    margin: 0;
+  }
+  .dc-note .lv-fold-body .lr-items li {
+    display: list-item;
+    margin: 6px 0;
+  }
 
   @media (max-width: 1100px) and (min-width: 761px) {
     .dc-cols,

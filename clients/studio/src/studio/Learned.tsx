@@ -745,7 +745,7 @@ const FOLD_TITLE: Record<string, string> = {
   Triggers: "Watch for",
 };
 
-function Overview({ l }: { l: Lesson }) {
+export function Overview({ l }: { l: Lesson }) {
   const all = sections(l.lesson ?? "");
   const use = all.find((s) => s.name === "When");
   const not = all.find((s) => s.name === "Withhold when");
