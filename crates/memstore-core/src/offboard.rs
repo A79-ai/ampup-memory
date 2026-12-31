@@ -3550,21 +3550,10 @@ impl Store {
         again.retain(|id| !left.contains(id));
         gone.retain(|id| !left.contains(id));
         // A person's profile version that names any of them goes with them (its lines hold their notes' words), as
-        // does one an earlier purge should have taken and didn't finish.
-        gone.extend(self.profiles_naming(ns, &episodes, &gone).await?);
-        for id in episodes.iter().flat_map(crate::session_markers) {
-            gone.remove(id);
-        }
-        // Only those still stored: a purge run again finds the rest of what it left, nothing more.
-        let stored: HashSet<String> = episodes
-            .iter()
-            .flat_map(|b| strings(b, "episode_id"))
-            .filter(|id| gone.contains(id))
-            .collect();
-        gone.retain(|id| !stored.contains(id) && !left.contains(id));
-        let unwritten = self.logged_citing(ns, &gone).await?;
-        again.retain(|id| stored.contains(id));
+        // does one an earlier purge should have taken and didn't finish. So does one naming what its author forgot, whose
+        // row stays when its text goes: by this purge or, by what the row says, an earlier one.
         let mut forgot = forgotten::Due::default();
+        let mut named = gone.clone();
         if crate::settings::PURGE_FORGOTTEN.get() {
             forgot = self
                 .forgotten_due(
@@ -3577,9 +3566,35 @@ impl Store {
                     cutoff,
                 )
                 .await?;
-            due.extend(forgot.waiting.iter().map(|(id, at)| (id.clone(), *at)));
-            left.extend(forgot.waiting.keys().cloned());
+            named.extend(forgot.emptied.keys().cloned());
+            // One saved again since is its author's again, beside that row.
+            let (mut erased, mut live) = (HashSet::new(), HashSet::new());
+            for b in &episodes {
+                let done: HashSet<usize> = forgotten::erased(b).collect();
+                for (i, id) in strings(b, "episode_id").into_iter().enumerate() {
+                    match done.contains(&i) {
+                        true => erased.insert(id),
+                        false => live.insert(id),
+                    };
+                }
+            }
+            named.extend(erased.into_iter().filter(|id| !live.contains(id)));
         }
+        gone.extend(self.profiles_naming(ns, &episodes, &named).await?);
+        for id in episodes.iter().flat_map(crate::session_markers) {
+            gone.remove(id);
+        }
+        // Only those still stored: a purge run again finds the rest of what it left, nothing more.
+        let stored: HashSet<String> = episodes
+            .iter()
+            .flat_map(|b| strings(b, "episode_id"))
+            .filter(|id| gone.contains(id))
+            .collect();
+        gone.retain(|id| !stored.contains(id) && !left.contains(id));
+        let unwritten = self.logged_citing(ns, &gone).await?;
+        again.retain(|id| stored.contains(id));
+        due.extend(forgot.waiting.iter().map(|(id, at)| (id.clone(), *at)));
+        left.extend(forgot.waiting.keys().cloned());
         Ok(Picked {
             gone: stored,
             sessions,
