@@ -24,6 +24,7 @@ pub mod passages;
 pub mod rerank;
 pub mod rows;
 pub mod turns;
+mod unlisted;
 pub mod when;
 mod whole;
 
@@ -4408,15 +4409,12 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     }
     if files.is_empty() && stale == 0 {
         running.step(format!("fact index of {scope}: old versions"));
+        let now = clear_unlisted(store, scope).await?;
         record_facts_coverage(store, scope, heads).await?;
         let dir = base_uri(base, scope);
-        for (part, name) in [
-            (Part::Open, "open"),
-            (Part::Closed, "closed"),
-            (Part::Files, "files"),
-        ] {
-            if let Some(ds) = open_part(base, scope, part).await? {
-                drop_old_versions_idle(&ds, &dir, name).await;
+        for (ds, name) in now.iter().zip(["open", "closed", "files"]) {
+            if let Some(ds) = ds {
+                drop_old_versions_idle(ds, &dir, name).await;
             }
         }
         return Ok((0, 0));
@@ -4566,6 +4564,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     dropping::may_write(store, scope).await?;
     append_part(base, scope, Part::Files, vec![marks], files_schema()).await?;
     progress.clear().await?;
+    let now = clear_unlisted(store, scope).await?;
     let dir = base_uri(base, scope);
     drop_open(|k| k == dir);
     record_facts_coverage(store, scope, heads).await?;
@@ -4577,16 +4576,37 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             delete_tree(&uri).await?;
         }
     }
-    for (part, name) in [
-        (Part::Open, "open"),
-        (Part::Closed, "closed"),
-        (Part::Files, "files"),
-    ] {
-        if let Some(ds) = open_part(base, scope, part).await? {
-            drop_old_versions(&ds, &dir, name).await;
+    for (ds, name) in now.iter().zip(["open", "closed", "files"]) {
+        if let Some(ds) = ds {
+            drop_old_versions(ds, &dir, name).await;
         }
     }
     Ok((n_rows, files.len()))
+}
+
+/// Delete the rows of data files the table doesn't have ([`unlisted`]). Returns the parts as they are then: `open`,
+/// `closed` and `files`.
+async fn clear_unlisted(store: &Store, scope: &Scope) -> Result<[Option<Dataset>; 3]> {
+    let base = store.index_base();
+    let [open, closed] = [Part::Open, Part::Closed].map(|p| p.uri(base, scope));
+    let now = async || {
+        anyhow::Ok([
+            open_part(base, scope, Part::Open).await?,
+            open_part(base, scope, Part::Closed).await?,
+            open_part(base, scope, Part::Files).await?,
+        ])
+    };
+    let parts = now().await?;
+    let at = (&*base_uri(base, scope), &parts[2]);
+    let rows = [(&*open, &parts[0]), (&*closed, &parts[1])];
+    let found = unlisted::find(store, scope, at, &rows, crate::FACTS).await?;
+    if found.is_empty() {
+        return Ok(parts);
+    }
+    for u in found {
+        passages::clear_keys(&u.uri, false, &u.files).await?;
+    }
+    now().await
 }
 
 /// Record in the facts index's manifest that it covers `heads`, with its parts' versions.
@@ -8079,6 +8099,7 @@ fn forget_cached() {
     KEYED_ROWS.clear();
     rows::clear_flat();
     passages::forget_open("");
+    unlisted::forget();
     turns::let_go(|_| true);
     whole::forget();
     new_caches();

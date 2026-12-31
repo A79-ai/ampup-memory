@@ -1259,13 +1259,24 @@ impl Store {
 
     /// The data files `ns.name` holds now; none where there is no such table.
     async fn files_now(&self, ns: &str, name: &str) -> Result<HashSet<String>> {
+        let tasks = self.tasks_now(ns, name).await?;
+        Ok(tasks.into_iter().map(|t| t.data_file_path).collect())
+    }
+
+    /// [`Store::files_now`], each with its delete files, as an index names them ([`crate::file_key`]).
+    pub(crate) async fn file_keys_now(&self, ns: &str, name: &str) -> Result<HashSet<String>> {
+        let tasks = self.tasks_now(ns, name).await?;
+        Ok(tasks.iter().map(crate::file_key).collect())
+    }
+
+    async fn tasks_now(&self, ns: &str, name: &str) -> Result<Vec<iceberg::scan::FileScanTask>> {
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
         if !self.has_table(&ident).await? {
-            return Ok(HashSet::new());
+            return Ok(vec![]);
         }
         crate::with_reloads(|| async {
             let (tasks, _) = crate::plan_full(&self.load_fresh(&ident).await?).await?;
-            Ok(tasks.into_iter().map(|t| t.data_file_path).collect())
+            Ok(tasks)
         })
         .await
     }
