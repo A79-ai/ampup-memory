@@ -18,6 +18,12 @@
 //!   the names their own sessions gave it, and use anywhere else is sent as naming none. So no project of theirs is
 //!   named that a session of theirs hasn't.
 //!
+//! It holds what it reads in memory, so a long stretch is read [`WINDOW`] days at a time, the newest first, each in a
+//! process of its own and sent before the next is read ([`windows`]).
+//!
+//! A collection that fails here says which step did ([`Failed`], a fixed word) to a memory that takes that, with this
+//! client's version and the kind of system: nothing it read, nor the words of the error.
+//!
 //! A day already sent as it is isn't sent again. `AMPUP_MEMORY_USAGE=off` turns it off here, whatever the org says, as
 //! do `AMPUP_MEMORY_CAPTURE=off` and personal mode.
 
@@ -25,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -37,11 +43,15 @@ const COLLECTOR: &str = include_str!("../assets/usage-collector.mjs");
 const NODE: &str = "26.15.1";
 /// How often at most a session's start asks and collects.
 const EVERY: Duration = Duration::from_secs(6 * 3600);
-/// How long it is left alone after it failed here (no Node for this machine, logs too large to read): a scan that
-/// can't finish isn't worth starting at every session.
+/// How long this client leaves it alone after it failed here (no Node for this machine, a day's logs too large to
+/// read): a scan that can't finish isn't worth starting at every session. One cut off by [`SCAN_MAX`] or by the
+/// network goes on at the next turn, and so does another version of this client, which may do better.
 const AFTER_FAILURE: u64 = 3 * 86_400;
-/// How long a first scan may take: it reads every log of the window; later ones read what is new.
+/// How long the scans of one collection may take together. What they read by then is kept ([`WINDOW`]).
 const SCAN_MAX: Duration = Duration::from_secs(20 * 60);
+/// The days one process reads: two and a half million model calls over [`FIRST_DAYS`] fit in its memory this many days
+/// at a time, and not much over a million at once.
+const WINDOW: i64 = 5;
 /// How far back the first send goes: the pages show 30 days beside the 30 before.
 const FIRST_DAYS: i64 = 60;
 /// The days sent in one request.
@@ -91,6 +101,20 @@ pub fn in_background() {
                 .stderr(Stdio::null()),
         );
     }
+}
+
+/// The step a collection failed at, in the word the memory takes for it: an error's context.
+#[derive(Clone, Copy, Debug)]
+struct Failed(&'static str);
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "usage totals not worked out ({})", self.0)
+    }
+}
+
+impl Failed {
+    const TIME: &str = "time";
 }
 
 /// What is known of one org's memory: whether it takes usage, and each day as it was last sent (its hash).
@@ -151,6 +175,7 @@ pub async fn run() -> Result<()> {
     let mut state = State::of(&client).await;
     let mut repos = Repos::default();
     let mut by_agent = false;
+    let mut told_of_failures = false;
     // Asked first: where the org doesn't take it (or its server is from before this), nothing is fetched or read.
     let asked = client.post("/usage/local", &json!({"check": true})).await;
     if asked.is_err() {
@@ -162,6 +187,7 @@ pub async fn run() -> Result<()> {
         Ok(v) => {
             repos = Repos::of(&v["repos"]);
             by_agent = v["by_agent"] == true;
+            told_of_failures = v["failures"] == true;
             v["local_usage"] == true
         }
         // Not reached, or signed out: that says nothing of what the org takes.
@@ -172,7 +198,9 @@ pub async fn run() -> Result<()> {
         state.v["on"] = json!(takes);
         state.save()?;
     }
-    if !takes || state.v["not_before"].as_u64().is_some_and(|t| t > now()) {
+    let waits = state.v["not_before"].as_u64().is_some_and(|t| t > now())
+        && state.v["failed_by"] == crate::naming::CLIENT_VERSION;
+    if !takes || waits {
         return Ok(());
     }
     // One known only since the last send names use sent before it was: those days are worked out again.
@@ -184,31 +212,77 @@ pub async fn run() -> Result<()> {
     if by_agent && state.v["by_agent"] != true {
         state.v["last_day"] = Value::Null;
     }
-    let found = match collect(&state).await {
-        Ok(v) => v,
-        Err(e) => {
-            // A network that dropped is tried again at the next turn.
-            if !e.chain().any(|c| c.is::<reqwest::Error>()) {
-                state.v["not_before"] = json!(now() + AFTER_FAILURE);
-                state.save()?;
-            }
-            return Err(e);
-        }
-    };
     state.v["repos"] = json!(repos.0);
     state.v["by_agent"] = json!(by_agent);
-    send(&client, &mut state, &found, &repos, by_agent).await
+    let failed = match collect_and_send(&client, &mut state, &repos, by_agent).await {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let Some(f) = failed.downcast_ref::<Failed>() else {
+        // Read, and not taken by the memory: that says nothing of this machine.
+        return Err(failed);
+    };
+    let again = f.0 == Failed::TIME || failed.chain().any(|c| c.is::<reqwest::Error>());
+    if !again {
+        state.v["not_before"] = json!(now() + AFTER_FAILURE);
+        state.v["failed_by"] = json!(crate::naming::CLIENT_VERSION);
+        state.save()?;
+    }
+    if told_of_failures {
+        let said = json!({"failed": f.0, "client": crate::naming::CLIENT_VERSION, "os": std::env::consts::OS});
+        let _ = client.post("/usage/local", &said).await;
+    }
+    Err(failed)
 }
 
-/// Runs the collector over the days not sent yet, and the two before the last send, which may have gone on since.
-async fn collect(state: &State) -> Result<Value> {
+/// The days not sent yet, and the two before the last send, which may have gone on since: [`WINDOW`] at a time, each
+/// sent before the next is read, so what was read stays sent whatever comes of the rest.
+async fn collect_and_send(
+    client: &Client,
+    state: &mut State,
+    repos: &Repos,
+    by_agent: bool,
+) -> Result<()> {
     let today = (now() / 86_400) as i64;
+    let oldest = today - FIRST_DAYS + 1;
     let first = state.v["last_day"]
         .as_i64()
-        .map_or(today - FIRST_DAYS + 1, |d| {
-            (d - 2).max(today - FIRST_DAYS + 1)
-        });
+        .map_or(oldest, |d| (d - 2).max(oldest));
     let node = node().await?;
+    let began = Instant::now();
+    for (from, to) in windows(first, today) {
+        let mut found = scan(&node, from, to, began).await?;
+        if to.is_some() {
+            // As they stand now: the newest days' scan said so.
+            found["plans"] = Value::Null;
+        }
+        if !send(client, state, &found, repos, by_agent).await? {
+            return Ok(());
+        }
+    }
+    // A day no longer collected needs no hash.
+    let oldest = date(today - FIRST_DAYS);
+    if let Some(d) = state.v["days"].as_object_mut() {
+        d.retain(|k, _| *k >= oldest);
+    }
+    state.v["last_day"] = json!(today);
+    state.save()
+}
+
+/// The days from `first` to `today`, [`WINDOW`] at a time, the newest first. That one has no last day: it goes on to
+/// now, which may be past midnight by the time it is read.
+fn windows(first: i64, today: i64) -> impl Iterator<Item = (i64, Option<i64>)> {
+    (0..)
+        .map(move |n| today - n * WINDOW)
+        .take_while(move |last| *last >= first)
+        .map(move |last| {
+            let from = (last - WINDOW + 1).max(first);
+            (from, (last < today).then_some(last))
+        })
+}
+
+/// Runs the collector over the days `from` to `to` (to now without one), of a collection whose scans `began` then.
+async fn scan(node: &Path, from: i64, to: Option<i64>, began: Instant) -> Result<Value> {
     let dir = dir();
     let cache = dir.join("cache");
     std::fs::create_dir_all(&cache)?;
@@ -217,18 +291,20 @@ async fn collect(state: &State) -> Result<Value> {
         std::fs::write(&script, COLLECTOR)?;
     }
     let out = dir.join("found.json");
-    let mut cmd = lowest_priority(&node);
+    let errors = dir.join("errors.txt");
+    let mut cmd = lowest_priority(node);
     cmd.args(["--no-warnings", "--max-old-space-size=1536", "--permission"])
         .arg("--allow-fs-read=*")
         .arg(format!("--allow-fs-write={}", cache.display()))
         .arg(&script)
-        .arg(date(first))
+        .arg(date(from))
+        .args(to.map(date))
         .env_clear()
         .env("CODEBURN_CACHE_DIR", &cache)
         .env("CODEBURN_PRICING_SNAPSHOT_ONLY", "1")
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&out)?)
-        .stderr(Stdio::null());
+        .stderr(std::fs::File::create(&errors)?);
     #[cfg(unix)]
     cmd.env("PATH", "/usr/bin:/bin");
     // Where a home and the agents' own folders are, and what a program needs to start on Windows.
@@ -255,8 +331,7 @@ async fn collect(state: &State) -> Result<Value> {
             cmd.env(k, v);
         }
     }
-    let mut child = cmd.spawn().context("start the usage collector")?;
-    let began = Instant::now();
+    let mut child = cmd.spawn().context(Failed("node_start"))?;
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
@@ -264,19 +339,38 @@ async fn collect(state: &State) -> Result<Value> {
         if began.elapsed() > SCAN_MAX {
             let _ = child.kill();
             let _ = child.wait();
-            bail!(
-                "the usage collector took over {} minutes",
-                SCAN_MAX.as_secs() / 60
+            return Err(
+                anyhow!("over {} minutes", SCAN_MAX.as_secs() / 60).context(Failed(Failed::TIME))
             );
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     let text = std::fs::read(&out);
+    let said = std::fs::read(&errors).unwrap_or_default();
     let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&errors);
     if !status.success() {
-        bail!("the usage collector failed ({status})");
+        return Err(anyhow!("{status}").context(why(status, &String::from_utf8_lossy(&said))));
     }
-    serde_json::from_slice(&text?).context("read what the usage collector found")
+    serde_json::from_slice(&text?).context(Failed("output"))
+}
+
+/// Why a scan ended early, by how it did and what it `said`, which stays here.
+fn why(status: std::process::ExitStatus, said: &str) -> Failed {
+    #[cfg(unix)]
+    let killed = std::os::unix::process::ExitStatusExt::signal(&status) == Some(9);
+    #[cfg(not(unix))]
+    let killed = false;
+    Failed(if said.contains("heap out of memory") {
+        "memory"
+    } else if killed {
+        // What a system out of memory does; or the person.
+        "killed"
+    } else if status.code() == Some(127) || said.contains("error while loading shared libraries") {
+        "node_start"
+    } else {
+        "crash"
+    })
 }
 
 /// Node at the machine's lowest priority: a scan never slows the person's own work.
@@ -300,13 +394,14 @@ fn lowest_priority(node: &Path) -> Command {
     Command::new(node)
 }
 
+/// Sends the days of `found` that changed since they were last sent, and its plans; whether the org still takes them.
 async fn send(
     client: &Client,
     state: &mut State,
     found: &Value,
     repos: &Repos,
     by_agent: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let id = machine()?;
     let mut days: Vec<(String, Value, String)> = vec![];
     for v in found["days"].as_array().into_iter().flatten() {
@@ -326,8 +421,7 @@ async fn send(
         .take(8)
         .collect();
     if days.is_empty() && plans.is_empty() {
-        state.v["last_day"] = json!((now() / 86_400) as i64);
-        return state.save();
+        return Ok(true);
     }
     let mut batches: Vec<&[(String, Value, String)]> = days.chunks(BATCH).collect();
     if batches.is_empty() {
@@ -342,7 +436,8 @@ async fn send(
         let v = client.post("/usage/local", &body).await?;
         if v["local_usage"] != true {
             state.v["on"] = json!(false);
-            return state.save();
+            state.save()?;
+            return Ok(false);
         }
         if !state.v["days"].is_object() {
             state.v["days"] = json!({});
@@ -352,14 +447,7 @@ async fn send(
         }
         state.save()?;
     }
-    let today = (now() / 86_400) as i64;
-    // A day no longer collected needs no hash.
-    let oldest = date(today - FIRST_DAYS);
-    if let Some(d) = state.v["days"].as_object_mut() {
-        d.retain(|k, _| *k >= oldest);
-    }
-    state.v["last_day"] = json!(today);
-    state.save()
+    Ok(true)
 }
 
 /* ---------- What may leave the machine ---------- */
@@ -605,28 +693,21 @@ async fn node() -> Result<PathBuf> {
     if bin.is_file() {
         return Ok(bin);
     }
-    let d = dist().context("nodejs.org has no Node for this machine")?;
+    let d = dist()
+        .context("nodejs.org has none for this machine")
+        .context(Failed("no_node"))?;
     let url = format!("https://nodejs.org/dist/v{NODE}/{}", d.file);
-    let bytes = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(900))
-        .user_agent(crate::naming::CLIENT_BIN)
-        .build()?
-        .get(&url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await
-        .with_context(|| format!("download {url}"))?;
+    let bytes = download(&url).await.context(Failed("node_download"))?;
     let got = hex(&sha2::Sha256::digest(&bytes));
     if got != d.sha256 {
-        bail!("{url} has sha256 {got}, not {}: refused", d.sha256);
+        // What a proxy that answers in nodejs.org's place does.
+        return Err(anyhow!("{url} has sha256 {got}, not {}: refused", d.sha256)
+            .context(Failed("node_refused")));
     }
     let staging = dir().join(format!("node-{NODE}.{}", std::process::id()));
     let placed = unpack(&bytes, &d, &staging, &bin);
     let _ = std::fs::remove_dir_all(&staging);
-    placed?;
+    placed.context(Failed("node_unpack"))?;
     // The Node of an older client, which nothing uses now.
     for e in std::fs::read_dir(dir())?.flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
@@ -635,6 +716,19 @@ async fn node() -> Result<PathBuf> {
         }
     }
     Ok(bin)
+}
+
+async fn download(url: &str) -> Result<Vec<u8>> {
+    let answer = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(900))
+        .user_agent(crate::naming::CLIENT_BIN)
+        .build()?
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(answer.bytes().await?.to_vec())
 }
 
 /// The program alone, out of the archive (nothing else in it is used), moved into place whole.
