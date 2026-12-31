@@ -36,7 +36,7 @@
 
 use crate::advice_timing::measure;
 use crate::qa_log::StoreQaLog as _;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -3081,9 +3081,10 @@ async fn commit_checked(records: &[&HeldTranscript]) -> Result<Unwritten> {
         let unwritten = unwritten.clone();
         move |vis, deletes| {
             let mut u = unwritten.lock().unwrap();
+            let said = Said::of(vis, records.iter().map(|t| (&*t.session, &*t.asker)));
             for t in &records {
                 let id = || t.ep.episode_id.clone();
-                if says_forgotten(vis, t) {
+                if says_forgotten(vis, &said, t) {
                     u.forgotten.insert(id());
                 }
                 // A delete by source takes what had arrived by then, though another server took it.
@@ -4128,7 +4129,7 @@ fn read_again(store: &Store, scope: &Scope, l: &Logged, signed: &str, was: Value
             {
                 return Ok(true);
             }
-            let read = read_from(&vis, &l);
+            let read = read_from(&vis, [&l]).await?.concat();
             let Some(body) = bodies(&store, &scope, vec![e.clone()]).await?.remove(&e) else {
                 return Ok(false);
             };
@@ -4402,16 +4403,36 @@ impl AsKept {
 
 /// The episodes that what is read of `l` comes from: its records, and every version of its conversation its person
 /// hasn't forgotten. One of them forgotten later, what was made of `l` may say what was forgotten.
-pub(crate) fn read_from(vis: &crate::Vis, l: &Logged) -> Vec<String> {
-    let said = match l.kind.as_deref() {
-        Some(KIND) => said_in(vis, &l.answer_id, &l.asker),
-        _ => vec![],
-    };
-    let said = said.into_iter().map(|(_, v)| v);
-    let all = l.episodes.iter().map(String::as_str).chain(said);
-    all.filter(|e| !vis.is_forgotten(e))
-        .map(String::from)
-        .collect()
+///
+/// Of each of `sessions`, in order, all by the one state `vis`: found together ([`Said`]), on a thread of its own, as
+/// it goes over every document there is.
+pub(crate) async fn read_from(
+    vis: &Arc<crate::Vis>,
+    sessions: impl IntoIterator<Item = &Logged>,
+) -> Result<Vec<Vec<String>>> {
+    type Of = (Option<(String, String)>, Arc<Vec<String>>);
+    let sessions: Vec<Of> = sessions
+        .into_iter()
+        .map(|l| {
+            let session = l.kind.as_deref() == Some(KIND);
+            let named = session.then(|| (l.answer_id.clone(), l.asker.clone()));
+            (named, l.episodes.clone())
+        })
+        .collect();
+    let vis = vis.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let named = |(named, _): &Of| named.clone();
+        let all: Vec<(String, String)> = sessions.iter().filter_map(named).collect();
+        let said = Said::of(&vis, all.iter().map(|(id, asker)| (&**id, &**asker)));
+        let read = sessions.into_iter().map(|(named, episodes)| {
+            let said = named.map(|(id, asker)| said.of_session(&id, &asker));
+            let said = said.into_iter().flatten().map(|(_, v)| v.to_string());
+            let all = episodes.iter().cloned().chain(said);
+            all.filter(|e| !vis.is_forgotten(e)).collect()
+        });
+        read.collect()
+    });
+    Ok(read.await?)
 }
 
 /// Session `l` as it stands, to show a model, with its person's next message among the scope's sessions `all`: read
@@ -4440,9 +4461,17 @@ async fn as_kept(
         return Ok(None);
     };
     // Against the newest forgets read here: the check before the last session's write read them again.
-    let mut read = read_from(&vis, &l);
-    let mut shown = async |within, same_client| {
-        let (n, gap) = next_message(&l, all, within, same_client)?;
+    let next = next_message(&l, all, next_within(), false);
+    let next_same_client = next_message(&l, all, NEXT_SESSION_WITHIN, true);
+    let beside = [next, next_same_client];
+    let of = beside.iter().flatten().map(|(n, _)| &***n);
+    let mut from = read_from(&vis, std::iter::once(&*l).chain(of))
+        .await?
+        .into_iter();
+    let mut read = from.next().unwrap_or_default();
+    let mut shown = async |found: Option<(&Arc<Logged>, i64)>| {
+        let (n, gap) = found?;
+        let its = from.next().unwrap_or_default();
         if n.episodes.iter().any(|e| vis.is_forgotten(e)) {
             return None;
         }
@@ -4451,11 +4480,11 @@ async fn as_kept(
         if ask.trim().is_empty() {
             return None;
         }
-        read.extend(read_from(&vis, n));
+        read.extend(its);
         Some((n.clone(), gap))
     };
-    let next = shown(next_within(), false).await;
-    let next_same_client = shown(NEXT_SESSION_WITHIN, true).await;
+    let next = shown(next).await;
+    let next_same_client = shown(next_same_client).await;
     if !store.forgotten_held(scope, &read).await?.is_empty() {
         return Ok(None);
     }
@@ -5892,18 +5921,68 @@ fn base_of<'a>(id: &'a str, asker: &str) -> &'a str {
 /// conversation kept whole ([`conversation_key`]): under each id the session of `asker`'s goes by (a copy another server
 /// opened of it, [`named_copy`]).
 fn said_in<'a>(vis: &'a crate::Vis, id: &str, asker: &str) -> Vec<(Option<Part>, &'a str)> {
-    let base = base_of(id, asker);
-    let mut out = vec![];
-    for id in [base, &named_copy(base, asker)] {
-        let whole = conversation_key(id);
-        for (k, versions) in vis.document_versions(&whole) {
-            let part = part_of(id, k);
-            if k == whole || part.is_some() {
-                out.extend(versions.into_iter().map(|v| (part, v)));
+    Said::of(vis, [(id, asker)]).of_session(id, asker)
+}
+
+/// [`said_in`] of several sessions, found together: one pass over the memory's documents, however many they are.
+struct Said<'a>(HashMap<String, Vec<SaidIn<'a>>>);
+
+/// One document of a session's conversation: the part of it that it is, none where it is all of it, and its versions.
+type SaidIn<'a> = (Option<Part>, Vec<&'a str>);
+
+impl<'a> Said<'a> {
+    /// Of `sessions`, each by its id and whose it is.
+    fn of<'b>(vis: &'a crate::Vis, sessions: impl IntoIterator<Item = (&'b str, &'b str)>) -> Self {
+        let ids = sessions
+            .into_iter()
+            .flat_map(|(id, asker)| ids_of(id, asker));
+        let mut said: HashMap<String, Vec<_>> =
+            ids.map(|id| (conversation_key(&id), vec![])).collect();
+        if said.is_empty() {
+            return Said(said);
+        }
+        // Of a few, each is tried on every document there is; of many, the one a document can be of is looked up.
+        let few = said.len() <= FEW_SAID;
+        let found = vis.document_versions_where(|k| match few {
+            true => said.keys().any(|whole| k.starts_with(whole)),
+            false => k.starts_with("sessions/") && said.contains_key(whole_of(k)),
+        });
+        for (k, versions) in found {
+            let whole = whole_of(k);
+            let id = whole
+                .strip_prefix("sessions/")
+                .and_then(|w| w.strip_suffix("/conversation"));
+            let part = id.and_then(|id| part_of(id, k));
+            if let Some(of) = said.get_mut(whole)
+                && (k == whole || part.is_some())
+            {
+                of.push((part, versions));
             }
         }
+        Said(said)
     }
-    out
+
+    /// What was found of session `id` of `asker`'s, one of those asked for.
+    fn of_session(&self, id: &str, asker: &str) -> Vec<(Option<Part>, &'a str)> {
+        ids_of(id, asker)
+            .iter()
+            .filter_map(|id| self.0.get(&conversation_key(id)))
+            .flatten()
+            .flat_map(|(part, versions)| versions.iter().map(|v| (*part, *v)))
+            .collect()
+    }
+}
+
+/// The most conversations each document is compared with one by one ([`Said::of`]).
+const FEW_SAID: usize = 8;
+
+/// The conversation document `k` can be some of: itself where its last name is a whole one's ([`conversation_key`]), else
+/// the one it would be a part of ([`part_of`]).
+fn whole_of(k: &str) -> &str {
+    match k.rsplit_once('/') {
+        Some((whole, part)) if part != "conversation" => whole,
+        _ => k,
+    }
 }
 
 /// What their person forgot of session `id`'s conversation ([`said_in`]). Not what a delete by source or retention
@@ -6100,12 +6179,12 @@ pub async fn unkept_why(
     NOT_KEPT
 }
 
-/// Whether record `t` was made before something more of its session's conversation was forgotten, as `vis` has it: it
-/// may say it. A part of the conversation is told from another by its entries ([`taken_there`]), so of it, only what
+/// Whether record `t` was made before something more of its session's conversation (`said`) was forgotten, as `vis`
+/// has it: it may say it. A part of the conversation is told from another by its entries ([`taken_there`]), so of it, only what
 /// was forgotten of the conversation kept whole counts.
-fn says_forgotten(vis: &crate::Vis, t: &HeldTranscript) -> bool {
+fn says_forgotten(vis: &crate::Vis, said: &Said, t: &HeldTranscript) -> bool {
     let part = t.ep.document.as_deref().and_then(session_part).is_some();
-    said_in(vis, &t.session, &t.asker)
+    said.of_session(&t.session, &t.asker)
         .iter()
         .any(|(p, v)| vis.is_forgotten(v) && !t.forgot.contains(*v) && (p.is_none() || !part))
 }

@@ -2002,12 +2002,11 @@ async fn runs_and_overrides(
     // A session ended a moment ago has its transcript held for the next flush: read from there.
     let bodies = crate::sessions::unforgotten(store, scope, traces).await?;
     let vis = store.visibility(scope, crate::MAIN).await?;
+    let from = crate::sessions::read_from(&vis, logged.iter().map(|l| &**l)).await?;
     let read: HashMap<String, Arc<Vec<String>>> = logged
         .iter()
-        .map(|l| {
-            let from = crate::sessions::read_from(&vis, l);
-            (l.answer_id.clone(), Arc::new(from))
-        })
+        .zip(from)
+        .map(|(l, from)| (l.answer_id.clone(), Arc::new(from)))
         .collect();
     drop(vis);
     let mut overrides = 0;
@@ -10877,14 +10876,9 @@ pub async fn team_notes(store: &Store, scope: &Scope) -> Result<Vec<TeamNote>> {
             continue;
         }
         let doc = space.note(k);
-        let newest = vis
-            .document_versions(&doc)
-            .into_iter()
-            .find(|(d, _)| *d == doc)
-            .and_then(|(_, ids)| ids.into_iter().find(|id| !vis.is_gone(id)))
-            .map(str::to_string);
+        let newest = vis.versions_of(&doc).find(|id| !vis.is_gone(id));
         if let Some(v) = newest {
-            versions.push((k.clone(), v));
+            versions.push((k.clone(), v.to_string()));
         }
     }
     let mut bodies = HashMap::new();

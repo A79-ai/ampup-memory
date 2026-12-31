@@ -296,13 +296,14 @@ pub async fn revise(
     // judged come from all it said, not its last record alone.
     let vis = store.visibility(scope, crate::MAIN).await?;
     let mut labels: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let from = crate::sessions::read_from(&vis, used.iter().copied()).await?;
     let sessions: Vec<Value> = used
         .iter()
+        .zip(from)
         .enumerate()
-        .map(|(i, l)| {
+        .map(|(i, (l, mut read))| {
             let label = format!("S{}", i + 1);
             let transcript = l.episodes.last().and_then(|e| transcripts.get(e));
-            let mut read = crate::sessions::read_from(&vis, l);
             read.retain(|e| !vis.is_gone(e));
             if !read.is_empty() {
                 labels.insert(label.clone(), read);
