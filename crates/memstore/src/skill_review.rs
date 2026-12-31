@@ -1070,6 +1070,9 @@ pub fn row(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
         // Its pull request (what the list's badge says of it) and whether an admin approved one.
         "proposal": p.as_ref().map(|p| json!({
             "verdict": p["verdict"], "stale": p["stale"], "approved": p["approved"], "applied": is_live(p),
+            // When it was proposed and how many changes it makes: Review's list says both.
+            "proposed_at": p["proposed_at"],
+            "changes": p["changes"].as_array().map_or(0, Vec::len),
             "pr": p["pr"].is_object().then(|| json!({
                 "number": p["pr"]["number"], "url": p["pr"]["url"], "state": p["pr"]["state"],
             })),

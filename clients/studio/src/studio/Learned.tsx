@@ -75,7 +75,7 @@ interface ServedIn {
 
 /** One learned advice note with its trails. A list read `light` leaves out its text (`lesson`), which a read of the
  * lesson itself (`key`) brings. */
-interface Lesson {
+export interface Lesson {
   key: string;
   space: "mine" | "team";
   owner: string | null;
@@ -287,7 +287,7 @@ function NoteSec({ s }: { s: NoteSection }) {
   );
 }
 
-function NoteBody({ note }: { note: string }) {
+export function NoteBody({ note }: { note: string }) {
   const all = sections(note);
   const main = MAIN.flatMap((n) => all.filter((s) => s.name === n));
   const rest = all.filter((s) => s.name !== "When" && !MAIN.includes(s.name));
@@ -341,7 +341,7 @@ function Empty({ filtered }: { filtered: boolean }) {
 }
 
 /** Waiting for an admin, as Serving's queue counts it: a team note served in the window, neither ratified nor held. */
-const needsReview = (l: Lesson) =>
+export const needsReview = (l: Lesson) =>
   l.space === "team" &&
   l.served_in.sessions > 0 &&
   !(l.ratified ?? l.evidence?.ratified) &&
