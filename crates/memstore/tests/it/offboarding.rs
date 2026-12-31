@@ -11896,6 +11896,92 @@ async fn a_save_held_while_a_local_table_is_swept_leaves_it_readable() {
         assert_eq!(facts.len(), 3, "{table}");
     }
 }
+
+/// A save fails while another of its appends has written its files and waits for the catalog: that append still ends, as
+/// saved or cleaned up. Sent again, saved and then deleted for good, the record's text is in no file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_saves_other_append_leaves_no_text_behind() {
+    let acme = Scope::org("acme").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local_dir(dir.path()).await.unwrap();
+    let served = Arc::new(DemoteMidForget {
+        inner: catalog.clone(),
+        store: Store::new(catalog.clone()),
+        aside: Default::default(),
+        rewrite: Default::default(),
+        armed: Default::default(),
+        leaves: Default::default(),
+        panics: Default::default(),
+        compacts: Default::default(),
+        holds: Default::default(),
+        refuses: Default::default(),
+        stalls: Default::default(),
+        late: Default::default(),
+        made: Default::default(),
+        dropped: Default::default(),
+        gone: Default::default(),
+        absent: Default::default(),
+        after: Default::default(),
+        resends: Default::default(),
+        waits: Default::default(),
+        loses: Default::default(),
+        before: Default::default(),
+        fails: Default::default(),
+        unheard: Default::default(),
+    });
+    let store = Store::new(served.clone());
+    store.ensure_scope(&acme).await.unwrap();
+    let first = Episode::new("note:first", b"first", &["*"]);
+    let fact = Fact::new("deal:first", "owner", "first").from_episodes(&[&first]);
+    store
+        .commit(&acme, "test", &[first], &[fact])
+        .await
+        .unwrap();
+
+    let record = Episode::new("note:xqends", b"xqends text", &["*"]);
+    let fact = Fact::new("deal:one", "owner", "xqends value").from_episodes(&[&record]);
+    let save = || {
+        let (store, acme, record, fact) =
+            (store.clone(), acme.clone(), record.clone(), fact.clone());
+        tokio::spawn(async move { store.commit(&acme, "test", &[record], &[fact]).await })
+    };
+    let ns = NamespaceIdent::new(acme.namespace());
+    let (reached, facts_wait) = tokio::sync::oneshot::channel();
+    let (go, told) = tokio::sync::oneshot::channel();
+    let hold = Held {
+        ns: ns.clone(),
+        reached,
+        go: told,
+    };
+    *served.late.lock().unwrap() = Some((memstore::FACTS, 1, hold));
+    let (said, episodes_wait) = tokio::sync::oneshot::channel();
+    let (fail, told) = tokio::sync::oneshot::channel();
+    *served.waits.lock().unwrap() = Some((memstore::EPISODES, said, told));
+    let failed = save();
+    facts_wait.await.unwrap();
+    episodes_wait.await.unwrap();
+    let text = || files_with(dir.path(), "xqends value");
+    assert!(!text().is_empty(), "the facts' files aren't written yet");
+    *served.fails.lock().unwrap() = Some(TableIdent::new(ns, memstore::EPISODES.into()));
+    fail.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _ = go.send(());
+    let heard = failed.await.unwrap();
+    assert!(heard.is_err(), "saved, though its episode wasn't");
+    *served.fails.lock().unwrap() = None;
+
+    save().await.unwrap().unwrap();
+    let target = AclTarget::Episode(record.episode_id.clone());
+    store
+        .retract_episodes(&acme, "test", &target)
+        .await
+        .unwrap();
+    store.purge_retracted_in(&acme.namespace()).await.unwrap();
+    assert_eq!(text(), Vec::<PathBuf>::new(), "its fact");
+    let left = files_with(dir.path(), "xqends text");
+    assert_eq!(left, Vec::<PathBuf>::new(), "its text");
+}
+
 /// A record deleted without holding it back and written again while a purge takes it is a new one: its new rows and
 /// what cites them stay, with its body, however far the purge has come and also where they say what the old ones said.
 /// The rows from before go. Of a record deleted for good beside it everything goes, what was written or logged meanwhile

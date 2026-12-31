@@ -70,6 +70,25 @@ pub async fn committing<F: Future>(caller: &'static str, fut: F) -> F::Output {
     CALLER.scope(caller, COMMITTING.scope((), fut)).await
 }
 
+/// `fut`, to run in a task of its own that this one waits for: its loads and updates count, wait and are held to a rate
+/// as this one's are.
+pub fn carry<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    let fut = Box::pin(fut);
+    let later = LATER.try_with(|l| *l).unwrap_or(false);
+    let committing = COMMITTING.try_with(|_| ()).is_ok();
+    let appending = APPENDING.try_with(|a| *a).ok().flatten();
+    let fut = CALLER.scope(
+        caller(),
+        LATER.scope(later, APPENDING.scope(appending, fut)),
+    );
+    async move {
+        match committing {
+            true => COMMITTING.scope((), fut).await,
+            false => fut.await,
+        }
+    }
+}
+
 /// Who this task's loads count for.
 pub fn caller() -> &'static str {
     CALLER.try_with(|c| *c).unwrap_or("other")

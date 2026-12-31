@@ -320,6 +320,8 @@ impl Store {
         tables: &[&str],
     ) {
         let took = async {
+            let ids: Vec<&str> = commits.iter().map(|(id, _)| id.as_str()).collect();
+            self.appends_ended(&ids).await;
             for (id, episodes) in commits.iter().filter(|(_, e)| !e.is_empty()) {
                 self.take_back_texts(ns, id, episodes).await;
             }
