@@ -16104,7 +16104,19 @@ async fn a_lost_table_is_never_made_anew_nor_dropped_for_an_org_that_is_there() 
     };
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let open = async || platform::local_dir(dir).await;
+    // Once what the store dropped before left running has let go of the directory: it may a moment after it answered.
+    let open = async || {
+        let up = Instant::now();
+        loop {
+            match platform::local_dir(dir).await {
+                Err(e) if e.to_string().contains("is in use by another") => {
+                    assert!(up.elapsed() < Duration::from_secs(10), "{e:#}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                opened => break opened,
+            }
+        }
+    };
     let on = |catalog| Store::new(catalog).with_index_base(dir.join("index").display().to_string());
     let note = |org: &str, said: &str| {
         let one = Episode::new("notes", format!("{said} note").as_bytes(), &["*"]);
