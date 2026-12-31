@@ -2535,7 +2535,10 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
     // As they were written down, whoever A took out since.
     store.put_recent_readers(&scope, written).await.unwrap();
 
-    let sb = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env).await;
+    // Serving alone, as an org's cell does: with every role on loopback it would be a personal server, which has no
+    // agents' first calls to wait for and works out everyone's Homes at once.
+    let env_b = [&env[..], &[("AMPUP_MEMORY_ROLE", "serve")]].concat();
+    let sb = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env_b).await;
     ready(&sb).await;
     let b = sb.url.clone();
     let (log, _) = wait_until(
